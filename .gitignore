@@ -1,0 +1,16 @@
+node_modules/
+dist/
+bin/
+obj/
+host/**/bin/
+host/**/obj/
+.turbo/
+.pnpm-store/
+*.log
+coverage/
+.tmp-*/
+WindowsControlMcp/
+AGENTS.md
+WINDOWS_CONTROL_MCP_*.md
+docs/
+!README*.md

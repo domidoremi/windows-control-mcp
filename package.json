@@ -1,0 +1,44 @@
+{
+  "name": "windows-control-mcp-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.12.1",
+  "engines": {
+    "node": ">=22 <25"
+  },
+  "scripts": {
+    "build": "corepack pnpm -r --workspace-concurrency=1 build",
+    "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter \"./packages/**\" build",
+    "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
+    "test": "node --test packages/core/dist/test/*.test.js packages/agent/dist/test/*.test.js packages/mcp/dist/test/*.test.js",
+    "test:unit": "node --test packages/core/dist/test/*.test.js packages/agent/dist/test/*.test.js packages/mcp/dist/test/*.test.js",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
+    "smoke:host-named-pipe": "node scripts/host-named-pipe-smoke.mjs",
+    "smoke:host-exec-probe": "node scripts/host-exec-probe-smoke.mjs",
+    "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",
+    "smoke:dom-provider": "node scripts/dom-provider-smoke.mjs",
+    "smoke:maa-provider": "node scripts/maa-provider-smoke.mjs",
+    "smoke:maa-native-health": "node scripts/maa-native-health-smoke.mjs",
+    "smoke:maa-native-win32": "node scripts/maa-native-win32-smoke.mjs",
+    "smoke:maa-win32": "node scripts/maa-provider-smoke.mjs win32",
+    "smoke:maa-action": "node scripts/maa-provider-smoke.mjs action",
+    "smoke:maa-workflow": "node scripts/maa-provider-smoke.mjs workflow",
+    "smoke:uia-action": "node scripts/uia-action-smoke.mjs",
+    "smoke:minimized-window": "node scripts/minimized-window-smoke.mjs",
+    "smoke:optional": "node scripts/optional-smoke.mjs",
+    "smoke:performance": "node scripts/performance-smoke.mjs",
+    "start:agent": "node packages/agent/dist/src/cli.js start",
+    "status:agent": "node packages/agent/dist/src/cli.js status",
+    "stop:agent": "node packages/agent/dist/src/cli.js stop",
+    "install:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1",
+    "uninstall:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-dev.ps1",
+    "check:client-config": "node scripts/check-client-config.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "@types/node": "24.0.4",
+    "typescript": "5.8.3"
+  }
+}

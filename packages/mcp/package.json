@@ -1,0 +1,21 @@
+{
+  "name": "@windows-control-mcp/mcp",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/src/server.js",
+  "bin": {
+    "windows-control-mcp": "./dist/src/server.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "@windows-control-mcp/core": "workspace:*",
+    "zod": "4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.4",
+    "typescript": "5.8.3"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@windows-control-mcp/agent",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "bin": {
+    "windows-control-agent": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@windows-control-mcp/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.4",
+    "typescript": "5.8.3"
+  }
+}
