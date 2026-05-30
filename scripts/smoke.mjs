@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,6 +60,42 @@ async function directRuntimeSmoke() {
     assert.equal(click.ok, false);
     assert.equal(click.error?.code, "intrusive_fallback_required");
 
+    const step = await runtime.runTool("automation.step", {
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+      },
+      action: { type: "preview" }
+    });
+    assert.equal(step.ok, true, JSON.stringify(step.error ?? step.evidence));
+    assert.equal(step.data.resolvedTarget.route, "guarded-point");
+    assert.deepEqual(step.data.stepResults.map((item) => item.tool), ["target.resolve", "target.preview"]);
+    assert.equal(step.data.auditRequired, false);
+    assert.equal(step.data.budget.plannedSteps, 2);
+    assert.equal(step.data.budget.plannedScreenshots, 0);
+    assert.equal(step.data.policyClassification.level, "observe-only");
+    assert.equal(step.evidence.auditPath, undefined);
+
+    const plan = await runtime.runTool("automation.step", {
+      dryRun: true,
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+      },
+      action: { type: "click" },
+      verify: { preview: true },
+      budget: { maxSteps: 3, maxScreenshots: 0 }
+    });
+    assert.equal(plan.ok, true, JSON.stringify(plan.error ?? plan.evidence));
+    assert.equal(plan.data.dryRun, true);
+    assert.equal(typeof plan.data.planId, "string");
+    assert.equal(plan.data.planAccepted, true);
+    assert.deepEqual(plan.data.plannedStepResults.map((item) => item.tool), ["target.resolve", "action.click", "target.preview"]);
+    assert.deepEqual(plan.data.stepResults, []);
+    assert.equal(plan.evidence.auditPath, undefined);
+
     log("runtime-smoke-ok", { toolCount: visible.length });
   } finally {
     await runtime.dispose();
@@ -90,10 +128,63 @@ async function mcpStdioSmoke() {
     const payload = JSON.parse(hidden.content[0].text);
     assert.equal(payload.error.code, "capability_disabled");
 
-    const health = await client.callTool({ name: "health", arguments: {} });
+    const health = await client.callTool({ name: "health", arguments: { evidenceLevel: "debug" } });
     assert.equal(health.isError, false);
     const healthPayload = JSON.parse(health.content[0].text);
     assert.equal(healthPayload.data.agentAutoStart, false);
+
+    const step = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        resolve: {
+          kind: "point",
+          query: { x: 4, y: 5 },
+          guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+        },
+        action: { type: "preview" }
+      }
+    });
+    assert.equal(step.isError, false);
+    const stepPayload = JSON.parse(step.content[0].text);
+    assert.equal(stepPayload.data, undefined);
+    assert.equal(stepPayload.summary.resolvedTarget, undefined);
+    assert.equal(stepPayload.summary.actionResult, undefined);
+    assert.equal(stepPayload.summary.targetSummary.route, "guarded-point");
+    assert.equal(stepPayload.summary.targetSummary.actionEligible, false);
+    assert.equal(stepPayload.summary.actionSummary.type, "preview");
+    assert.equal(stepPayload.summary.actionSummary.provider, "point-guard");
+    assert.equal(stepPayload.summary.auditRequired, false);
+    assert.equal(stepPayload.summary.budget.plannedSteps, 2);
+    assert.equal(stepPayload.summary.budget.plannedScreenshots, 0);
+    assert.equal(stepPayload.summary.policyClassification.level, "observe-only");
+
+    const plan = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: true,
+        resolve: {
+          kind: "point",
+          query: { x: 4, y: 5 },
+          guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+        },
+        action: { type: "click" },
+        verify: { preview: true },
+        budget: { maxSteps: 3, maxScreenshots: 0 }
+      }
+    });
+    assert.equal(plan.isError, false);
+    const planPayload = JSON.parse(plan.content[0].text);
+    assert.equal(planPayload.summary.dryRun, true);
+    assert.equal(typeof planPayload.summary.planId, "string");
+    assert.equal(planPayload.summary.planAccepted, true);
+    assert.equal(planPayload.data, undefined);
+    assert.equal(planPayload.summary.plannedStepResults, undefined);
+    assert.equal(planPayload.summary.stepResults, undefined);
+    assert.deepEqual(planPayload.summary.stepSummary.plannedTools, ["target.resolve", "action.click", "target.preview"]);
+    assert.equal(planPayload.summary.stepSummary.runCount, 0);
+    assert.deepEqual(planPayload.summary.stepSummary.runTools, []);
+    assert.equal(planPayload.evidence.auditPath, undefined);
+    assert.equal(stepPayload.evidence.auditPath, undefined);
     log("mcp-stdio-smoke-ok", { toolCount: names.length });
   } finally {
     await client.close();
@@ -102,18 +193,20 @@ async function mcpStdioSmoke() {
 
 async function mcpStdioFullAutoSmoke() {
   const serverPath = resolve(root, "packages/mcp/dist/src/server.js");
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [serverPath],
-    env: {
-      ...process.env,
-      WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1"
-    },
-    cwd: root
-  });
+  const runtimeDir = await mkdtemp(resolve(tmpdir(), "wcm-stdio-full-auto-"));
   const client = new Client({ name: "windows-control-mcp-full-auto-smoke", version: "0.1.0" });
-  await client.connect(transport);
   try {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverPath],
+      env: {
+        ...process.env,
+        WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
+        WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+      },
+      cwd: root
+    });
+    await client.connect(transport);
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((tool) => tool.name);
     assert.equal(names.length, DEFAULT_TOOL_NAMES.length + HIDDEN_TOOL_NAMES.length);
@@ -123,7 +216,7 @@ async function mcpStdioFullAutoSmoke() {
 
     const exec = await client.callTool({
       name: "exec.run",
-      arguments: { argv: [process.execPath, "-e", "console.log('mcp-full-auto')"] }
+      arguments: { argv: [process.execPath, "-e", "console.log('mcp-full-auto')"], evidenceLevel: "debug" }
     });
     assert.equal(exec.isError, false);
     const payload = JSON.parse(exec.content[0].text);
@@ -133,7 +226,8 @@ async function mcpStdioFullAutoSmoke() {
 
     log("mcp-stdio-full-auto-ok", { toolCount: names.length });
   } finally {
-    await client.close();
+    await client.close().catch(() => undefined);
+    await rm(runtimeDir, { recursive: true, force: true });
   }
 }
 

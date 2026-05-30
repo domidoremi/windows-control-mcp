@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 
 import type { JsonObject, RuntimeEnv } from "./types.js";
 
@@ -16,6 +17,26 @@ type CdpResponse = {
   error?: JsonObject;
 };
 
+type DomProviderErrorCode = "provider_unavailable" | "target_not_found" | "stale_target" | "validation_failed";
+
+type PageConstraints = {
+  pageId?: string;
+  pageUrl?: string;
+  pageTitle?: string;
+};
+
+export class DomProviderError extends Error {
+  readonly code: DomProviderErrorCode;
+  readonly evidence: JsonObject;
+
+  constructor(code: DomProviderErrorCode, message: string, evidence: JsonObject = {}) {
+    super(message);
+    this.name = "DomProviderError";
+    this.code = code;
+    this.evidence = evidence;
+  }
+}
+
 function endpoint(env: RuntimeEnv): string {
   return (env.WINDOWS_CONTROL_MCP_CDP_ENDPOINT ?? "").replace(/\/+$/, "");
 }
@@ -23,7 +44,7 @@ function endpoint(env: RuntimeEnv): string {
 function assertConfigured(env: RuntimeEnv): string {
   const value = endpoint(env);
   if (!value) {
-    throw new Error("WINDOWS_CONTROL_MCP_CDP_ENDPOINT is not configured.");
+    throw new DomProviderError("provider_unavailable", "WINDOWS_CONTROL_MCP_CDP_ENDPOINT is not configured.");
   }
   return value;
 }
@@ -44,39 +65,58 @@ async function fetchJson<T>(url: string, timeoutMs = 2000): Promise<T> {
 
 async function listPages(env: RuntimeEnv): Promise<CdpPage[]> {
   const base = assertConfigured(env);
-  return await fetchJson<CdpPage[]>(`${base}/json/list`);
+  try {
+    return await fetchJson<CdpPage[]>(`${base}/json/list`);
+  } catch (error) {
+    if (error instanceof DomProviderError) {
+      throw error;
+    }
+    throw new DomProviderError(
+      "provider_unavailable",
+      error instanceof Error ? error.message : "CDP page list is unavailable.",
+      { endpoint: base }
+    );
+  }
 }
 
 async function cdpCall(wsUrl: string, method: string, params: JsonObject, timeoutMs = 3000): Promise<CdpResponse> {
-  return await new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    const id = 1;
-    const timer = setTimeout(() => {
-      ws.close();
-      reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+  try {
+    return await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const id = 1;
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
-    ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({ id, method, params }));
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+      ws.addEventListener("message", (event) => {
+        const payload = JSON.parse(String(event.data)) as CdpResponse;
+        if (payload.id !== id) {
+          return;
+        }
+        clearTimeout(timer);
+        ws.close();
+        if (payload.error) {
+          reject(new Error(String(payload.error.message ?? `CDP ${method} failed`)));
+          return;
+        }
+        resolve(payload);
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error(`CDP websocket error for ${wsUrl}`));
+      });
     });
-    ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(String(event.data)) as CdpResponse;
-      if (payload.id !== id) {
-        return;
-      }
-      clearTimeout(timer);
-      ws.close();
-      if (payload.error) {
-        reject(new Error(String(payload.error.message ?? `CDP ${method} failed`)));
-        return;
-      }
-      resolve(payload);
-    });
-    ws.addEventListener("error", () => {
-      clearTimeout(timer);
-      reject(new Error(`CDP websocket error for ${wsUrl}`));
-    });
-  });
+  } catch (error) {
+    throw new DomProviderError(
+      "provider_unavailable",
+      error instanceof Error ? error.message : `CDP ${method} failed.`,
+      { method }
+    );
+  }
 }
 
 function domFindExpression(query: JsonObject): string {
@@ -125,18 +165,118 @@ export async function domHealth(env: RuntimeEnv): Promise<JsonObject> {
   };
 }
 
-function pageMatches(page: CdpPage, pageId: string | undefined): boolean {
-  return !pageId || page.id === pageId;
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function pageConstraintsFromQuery(query: JsonObject): PageConstraints {
+  return {
+    pageId: asNonEmptyString(query.pageId),
+    pageUrl: asNonEmptyString(query.pageUrl) ?? asNonEmptyString(query.url),
+    pageTitle: asNonEmptyString(query.pageTitle) ?? asNonEmptyString(query.title)
+  };
+}
+
+function pageConstraintsFromTarget(target: JsonObject): PageConstraints {
+  const pageInfo = target.page && typeof target.page === "object" ? target.page as JsonObject : {};
+  const pageId = asNonEmptyString(pageInfo.id);
+  if (pageId) {
+    return { pageId };
+  }
+  return {
+    pageUrl: asNonEmptyString(pageInfo.url),
+    pageTitle: asNonEmptyString(pageInfo.title)
+  };
+}
+
+function pagePreview(page: CdpPage): JsonObject {
+  return {
+    id: page.id ?? null,
+    type: page.type ?? null,
+    title: page.title ?? null,
+    url: page.url ?? null
+  };
+}
+
+function hasPageConstraints(constraints: PageConstraints): boolean {
+  return Boolean(constraints.pageId || constraints.pageUrl || constraints.pageTitle);
+}
+
+function pageSatisfiesConstraints(page: CdpPage, constraints: PageConstraints): boolean {
+  if (constraints.pageId && page.id !== constraints.pageId) {
+    return false;
+  }
+  if (constraints.pageUrl) {
+    const url = page.url ?? "";
+    if (url !== constraints.pageUrl && !url.includes(constraints.pageUrl)) {
+      return false;
+    }
+  }
+  if (constraints.pageTitle) {
+    const title = page.title ?? "";
+    if (title !== constraints.pageTitle && !title.includes(constraints.pageTitle)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function selectablePages(pages: CdpPage[]): CdpPage[] {
+  const withWebsocket = pages.filter((page) => page.webSocketDebuggerUrl);
+  const browserPages = withWebsocket.filter((page) => page.type === "page");
+  return browserPages.length > 0 ? browserPages : withWebsocket;
+}
+
+function selectPage(pages: CdpPage[], constraints: PageConstraints, source: "query" | "target"): CdpPage {
+  const candidates = selectablePages(pages);
+  if (candidates.length === 0) {
+    throw new DomProviderError("provider_unavailable", "No CDP page websocket is available.", {
+      pageCount: pages.length
+    });
+  }
+
+  const constrained = hasPageConstraints(constraints);
+  const matches = constrained
+    ? candidates.filter((page) => pageSatisfiesConstraints(page, constraints))
+    : candidates;
+
+  if (matches.length === 1) {
+    return matches[0];
+  }
+
+  const evidence = {
+    source,
+    pageCount: candidates.length,
+    pageMatches: matches.length,
+    requestedPageId: constraints.pageId ?? null,
+    requestedPageUrl: constraints.pageUrl ?? null,
+    requestedPageTitle: constraints.pageTitle ?? null,
+    pages: candidates.slice(0, 8).map(pagePreview)
+  };
+
+  if (matches.length === 0) {
+    throw new DomProviderError(
+      source === "target" && constraints.pageId ? "stale_target" : "target_not_found",
+      source === "target"
+        ? "DOM target page is no longer available."
+        : "DOM page constraints did not match a current CDP page.",
+      evidence
+    );
+  }
+
+  throw new DomProviderError(
+    "validation_failed",
+    "DOM page selection is ambiguous; provide pageId, pageUrl, or pageTitle.",
+    evidence
+  );
 }
 
 async function pageForTarget(env: RuntimeEnv, target: JsonObject): Promise<CdpPage> {
   const pages = await listPages(env);
-  const pageInfo = target.page && typeof target.page === "object" ? target.page as JsonObject : {};
-  const pageId = typeof pageInfo.id === "string" ? pageInfo.id : undefined;
-  const page = pages.find((item) => pageMatches(item, pageId) && item.webSocketDebuggerUrl)
-    ?? pages.find((item) => item.webSocketDebuggerUrl);
+  const constraints = pageConstraintsFromTarget(target);
+  const page = selectPage(pages, constraints, "target");
   if (!page?.webSocketDebuggerUrl) {
-    throw new Error("No CDP page websocket is available.");
+    throw new DomProviderError("provider_unavailable", "No CDP page websocket is available.");
   }
   return page;
 }
@@ -167,9 +307,9 @@ function domTargetLookupExpression(target: JsonObject): string {
 
 export async function domFind(env: RuntimeEnv, query: JsonObject): Promise<JsonObject> {
   const pages = await listPages(env);
-  const page = pages.find((item) => item.type === "page" && item.webSocketDebuggerUrl) ?? pages.find((item) => item.webSocketDebuggerUrl);
+  const page = selectPage(pages, pageConstraintsFromQuery(query), "query");
   if (!page?.webSocketDebuggerUrl) {
-    throw new Error("No CDP page websocket is available.");
+    throw new DomProviderError("provider_unavailable", "No CDP page websocket is available.");
   }
 
   const response = await cdpCall(page.webSocketDebuggerUrl, "Runtime.evaluate", {
@@ -180,7 +320,9 @@ export async function domFind(env: RuntimeEnv, query: JsonObject): Promise<JsonO
   const result = response.result?.result as JsonObject | undefined;
   const value = result?.value as JsonObject | undefined;
   if (!value?.found) {
-    throw new Error("DOM target was not found.");
+    throw new DomProviderError("target_not_found", "DOM target was not found.", {
+      page: pagePreview(page)
+    });
   }
 
   return {
@@ -251,5 +393,36 @@ export async function domScroll(env: RuntimeEnv, target: JsonObject, direction: 
   return {
     ...value,
     page: target.page ?? null
+  };
+}
+
+export async function domCapture(env: RuntimeEnv, target: JsonObject, outputPath: string): Promise<JsonObject> {
+  const page = await pageForTarget(env, target);
+  const response = await cdpCall(page.webSocketDebuggerUrl!, "Page.captureScreenshot", {
+    format: "png",
+    fromSurface: true
+  }, 10_000);
+  const data = typeof response.result?.data === "string" ? response.result.data : "";
+  if (!data) {
+    throw new Error("CDP screenshot response did not include image data.");
+  }
+  const image = Buffer.from(data, "base64");
+  await writeFile(outputPath, image);
+  return {
+    ok: true,
+    provider: "dom",
+    mode: "cdp",
+    path: outputPath,
+    bytes: image.length,
+    width: null,
+    height: null,
+    left: null,
+    top: null,
+    captureMethod: "cdp-page-capture",
+    captureReliable: true,
+    fallbackRequired: false,
+    windowState: "content-captured",
+    targetId: target.targetId ?? null,
+    page: target.page ?? page
   };
 }

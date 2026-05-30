@@ -176,7 +176,7 @@ try {
   await stdout.waitForLine((line) => line === "READY", 10000);
   log("uia-smoke-window-ready", { title });
 
-  runtime = new WindowsControlRuntime({});
+  runtime = new WindowsControlRuntime(process.env);
 
   const scrollTarget = await runtime.runTool("target.resolve", {
     kind: "uia",
@@ -188,6 +188,8 @@ try {
   assert.match(scrollTarget.data.targetId, /^uia:/);
   assert.equal(typeof scrollTarget.data.confidence, "number");
   assert.equal(scrollTarget.data.stalenessMs, 0);
+  assert.equal(scrollTarget.data.targetWindowEvidence.captureReliable, false);
+  assert.equal(scrollTarget.data.targetWindowEvidence.targetScope, "foreground-or-root");
   log("uia-resolve-scroll-ok", {
     targetId: scrollTarget.data.targetId,
     patterns: scrollTarget.data.uia.supportedPatterns
@@ -197,6 +199,8 @@ try {
   assert.equal(scrollPreview.ok, true, JSON.stringify(scrollPreview.error ?? scrollPreview.evidence));
   assert.equal(scrollPreview.data.providerEvidence.captureMethod, "uia");
   assert.equal(scrollPreview.data.providerEvidence.previewOnly, true);
+  assert.equal(scrollPreview.data.providerEvidence.captureReliable, false);
+  assert.equal(scrollPreview.data.providerEvidence.targetScope, "foreground-or-root");
   log("uia-preview-scroll-ok", { targetId: scrollPreview.data.targetId });
 
   const scroll = await runtime.runTool("action.scroll", {
@@ -220,6 +224,8 @@ try {
   assert.equal(buttonTarget.data.actionEligible, true);
   assert.equal(typeof buttonTarget.data.confidence, "number");
   assert.equal(buttonTarget.data.stalenessMs, 0);
+  assert.equal(buttonTarget.data.targetWindowEvidence.captureReliable, false);
+  assert.equal(buttonTarget.data.targetWindowEvidence.targetScope, "foreground-or-root");
   log("uia-resolve-button-ok", {
     targetId: buttonTarget.data.targetId,
     patterns: buttonTarget.data.uia.supportedPatterns
@@ -229,6 +235,8 @@ try {
   assert.equal(buttonPreview.ok, true, JSON.stringify(buttonPreview.error ?? buttonPreview.evidence));
   assert.equal(buttonPreview.data.providerEvidence.captureMethod, "uia");
   assert.equal(buttonPreview.data.providerEvidence.previewOnly, true);
+  assert.equal(buttonPreview.data.providerEvidence.captureReliable, false);
+  assert.equal(buttonPreview.data.providerEvidence.targetScope, "foreground-or-root");
   log("uia-preview-button-ok", { targetId: buttonPreview.data.targetId });
 
   const click = await runtime.runTool("action.click", {

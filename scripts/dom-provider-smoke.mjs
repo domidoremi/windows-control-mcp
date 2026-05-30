@@ -45,8 +45,21 @@ function decodeFrame(buffer) {
 }
 
 async function startMockCdp() {
+  let pages = [
+    {
+      id: "page-1",
+      type: "page",
+      title: "Mock Page",
+      url: "https://example.test/",
+      webSocketDebuggerUrl: ""
+    }
+  ];
   const server = createServer((request, response) => {
     const port = server.address().port;
+    pages = pages.map((page) => ({
+      ...page,
+      webSocketDebuggerUrl: page.webSocketDebuggerUrl || `ws://127.0.0.1:${port}/devtools/page/${page.id}`
+    }));
     if (request.url === "/json/version") {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ Browser: "MockChrome/1.0", "Protocol-Version": "1.3" }));
@@ -54,15 +67,7 @@ async function startMockCdp() {
     }
     if (request.url === "/json/list") {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify([
-        {
-          id: "page-1",
-          type: "page",
-          title: "Mock Page",
-          url: "https://example.test/",
-          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/page-1`
-        }
-      ]));
+      response.end(JSON.stringify(pages));
       return;
     }
     response.writeHead(404);
@@ -93,6 +98,16 @@ async function startMockCdp() {
         return;
       }
       const message = JSON.parse(frame.text);
+      if (message.method === "Page.captureScreenshot") {
+        const response = {
+          id: message.id,
+          result: {
+            data: Buffer.from("mock-png").toString("base64")
+          }
+        };
+        socket.write(encodeFrame(JSON.stringify(response)));
+        return;
+      }
       const expression = String(message.params?.expression ?? "");
       const value = expression.includes("action: \"click\"")
         ? {
@@ -130,6 +145,16 @@ async function startMockCdp() {
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  server.setPages = (nextPages) => {
+    const port = server.address().port;
+    pages = nextPages.map((page) => ({
+      type: "page",
+      title: "Mock Page",
+      url: "https://example.test/",
+      ...page,
+      webSocketDebuggerUrl: page.webSocketDebuggerUrl || `ws://127.0.0.1:${port}/devtools/page/${page.id}`
+    }));
+  };
   return server;
 }
 
@@ -178,6 +203,37 @@ try {
   assert.equal(scrolled.data.action.action, "scroll");
   assert.equal(scrolled.evidence.pointerMoved, false);
   console.log(JSON.stringify({ step: "dom-scroll-ok", targetId: scrolled.data.targetId }));
+
+  const captured = await runtime.runTool("screenshot.capture", { targetId: resolved.data.targetId });
+  assert.equal(captured.ok, true);
+  assert.equal(captured.data.captureMethod, "cdp-page-capture");
+  assert.equal(captured.data.captureReliable, true);
+  assert.equal(captured.data.fallbackRequired, false);
+  console.log(JSON.stringify({ step: "dom-capture-ok", bytes: captured.data.bytes }));
+
+  server.setPages([
+    { id: "page-1", title: "Mock Page", url: "https://example.test/" },
+    { id: "page-2", title: "Other Page", url: "https://example.test/other" }
+  ]);
+  const ambiguous = await runtime.runTool("dom.find", { selector: "#save", text: "Save" });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.error.code, "validation_failed");
+  console.log(JSON.stringify({ step: "dom-ambiguous-page-block-ok", pageCount: ambiguous.evidence.pageCount }));
+
+  const constrained = await runtime.runTool("dom.find", { selector: "#save", text: "Save", pageId: "page-1" });
+  assert.equal(constrained.ok, true);
+  assert.equal(constrained.data.target.page.id, "page-1");
+  console.log(JSON.stringify({ step: "dom-page-constraint-ok", targetId: constrained.data.target.targetId }));
+
+  server.setPages([
+    { id: "page-2", title: "Other Page", url: "https://example.test/other" }
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 1050));
+  const staleCapture = await runtime.runTool("screenshot.capture", { targetId: constrained.data.target.targetId });
+  assert.equal(staleCapture.ok, false);
+  assert.equal(staleCapture.error.code, "stale_target");
+  assert.equal(staleCapture.evidence.captureReliable, false);
+  console.log(JSON.stringify({ step: "dom-stale-page-block-ok", code: staleCapture.error.code }));
 
   console.log(JSON.stringify({ step: "dom-provider-smoke-ok" }));
 } finally {

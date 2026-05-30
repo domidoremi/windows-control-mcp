@@ -43,7 +43,7 @@ static object ExecuteCommand(string command, string[] args, string mode)
         "health" => Health(mode),
         "window.list" => WindowList(ParseInt(args, "--limit", 50), HasFlag(args, "--include-untitled"), mode),
         "window.active" => WindowActive(mode),
-        "clipboard.get" => ClipboardGet(ParseInt(args, "--max-chars", 200000), !HasFlag(args, "--metadata-only"), mode),
+        "clipboard.get" => ClipboardGet(ParseInt(args, "--max-chars", 200000), HasFlag(args, "--include-text"), mode),
         "screenshot.capture" => ScreenshotCapture(RequireValue(args, "--output"), OptionalValue(args, "--window-handle-hash"), mode),
         "uia.find" => UiaFind(
             OptionalValue(args, "--name"),
@@ -142,7 +142,7 @@ static object ExecuteNamedPipeCommand(string command, JsonElement root)
         "health" => Health("named-pipe"),
         "window.list" => WindowList(ReadInt(args, "limit", 50), ReadBool(args, "includeUntitled", false), "named-pipe"),
         "window.active" => WindowActive("named-pipe"),
-        "clipboard.get" => ClipboardGet(ReadInt(args, "maxChars", 200000), ReadBool(args, "includeText", true), "named-pipe"),
+        "clipboard.get" => ClipboardGet(ReadInt(args, "maxChars", 200000), ReadBool(args, "includeText", false), "named-pipe"),
         "screenshot.capture" => ScreenshotCapture(
             ReadString(args, "output") ?? throw new ArgumentException("args.output is required."),
             ReadString(args, "windowHandleHash"),
@@ -328,6 +328,10 @@ static object ScreenshotCapture(string outputPath, string? windowHandleHash, str
     Native.Rect targetRect = default;
     var hasTarget = !string.IsNullOrWhiteSpace(windowHandleHash);
     var minimized = false;
+    if (!hasTarget)
+    {
+        return new ErrorPayload(false, "validation_failed", "screenshot.capture requires windowHandleHash.");
+    }
     if (hasTarget)
     {
         targetHandle = FindWindowHandleByHash(windowHandleHash!);
@@ -362,8 +366,8 @@ static object ScreenshotCapture(string outputPath, string? windowHandleHash, str
             ? new Rectangle(targetRect.Left, targetRect.Top, Math.Max(1, targetRect.Right - targetRect.Left), Math.Max(1, targetRect.Bottom - targetRect.Top))
             : SystemInformation.VirtualScreen;
         captureMethod = hasTarget ? "desktop-copy-from-screen-target-visible" : "desktop-copy-from-screen";
-        captureReliable = true;
-        fallbackRequired = false;
+        captureReliable = false;
+        fallbackRequired = true;
         windowState = "visible";
         using var bitmap = new Bitmap(bounds.Width, bounds.Height);
         using var graphics = Graphics.FromImage(bitmap);
@@ -404,13 +408,17 @@ static object UiaFind(
     var condition = BuildUiaCondition(name, automationId, controlType, className);
     AutomationElement? match = null;
     AutomationElement? root = null;
+    var rootScope = "none";
+    var targetScope = string.IsNullOrWhiteSpace(windowHandleHash) ? "foreground-or-root" : "window";
 
     while (started.ElapsedMilliseconds <= Math.Clamp(timeoutMs, 50, 5000))
     {
         foreach (var candidateRoot in ResolveUiaRoots(windowHandleHash))
         {
-            root = candidateRoot;
-            match = candidateRoot.FindFirst(TreeScope.Descendants, condition);
+            root = candidateRoot.Element;
+            rootScope = candidateRoot.RootScope;
+            targetScope = candidateRoot.TargetScope;
+            match = candidateRoot.Element.FindFirst(TreeScope.Descendants, condition);
             if (match is not null)
             {
                 break;
@@ -436,7 +444,7 @@ static object UiaFind(
         provider = "windows-host",
         mode,
         route = "uia",
-        target = UiaTargetInfo(match, root ?? AutomationElement.RootElement, windowHandleHash),
+        target = UiaTargetInfo(match, root ?? AutomationElement.RootElement, windowHandleHash, rootScope, targetScope),
         latencyMs = started.ElapsedMilliseconds
     };
 }
@@ -574,7 +582,7 @@ static object UiaScroll(
     };
 }
 
-static IEnumerable<AutomationElement> ResolveUiaRoots(string? windowHandleHash)
+static IEnumerable<(AutomationElement Element, string RootScope, string TargetScope)> ResolveUiaRoots(string? windowHandleHash)
 {
     if (!string.IsNullOrWhiteSpace(windowHandleHash))
     {
@@ -584,23 +592,24 @@ static IEnumerable<AutomationElement> ResolveUiaRoots(string? windowHandleHash)
             throw new ArgumentException("windowHandleHash did not match a current top-level window.");
         }
 
-        yield return AutomationElement.FromHandle(handle);
+        yield return (AutomationElement.FromHandle(handle), "window", "window");
         yield break;
     }
 
     var foreground = Native.GetForegroundWindow();
     if (foreground != IntPtr.Zero)
     {
-        yield return AutomationElement.FromHandle(foreground);
+        yield return (AutomationElement.FromHandle(foreground), "foreground", "foreground-or-root");
     }
 
-    yield return AutomationElement.RootElement;
+    yield return (AutomationElement.RootElement, "desktop-root", "foreground-or-root");
 }
 
 static AutomationElement? FindFirstAcrossRoots(string? windowHandleHash, Condition condition, string? runtimeIdHash = null)
 {
-    foreach (var root in ResolveUiaRoots(windowHandleHash))
+    foreach (var candidateRoot in ResolveUiaRoots(windowHandleHash))
     {
+        var root = candidateRoot.Element;
         if (!string.IsNullOrWhiteSpace(runtimeIdHash))
         {
             var matches = root.FindAll(TreeScope.Descendants, condition);
@@ -688,7 +697,7 @@ static ControlType? ParseControlType(string? value)
     throw new ArgumentException($"Unsupported UIA control type: {value}");
 }
 
-static object UiaTargetInfo(AutomationElement element, AutomationElement root, string? windowHandleHash)
+static object UiaTargetInfo(AutomationElement element, AutomationElement root, string? windowHandleHash, string rootScope, string targetScope)
 {
     var current = element.Current;
     var rect = current.BoundingRectangle;
@@ -704,6 +713,9 @@ static object UiaTargetInfo(AutomationElement element, AutomationElement root, s
         runtimeIdHash,
         rootRuntimeIdHash = RuntimeIdHash(root),
         windowHandleHash,
+        rootScope,
+        targetScope,
+        captureReliable = !string.IsNullOrWhiteSpace(windowHandleHash),
         bounds = new
         {
             left = rect.Left,

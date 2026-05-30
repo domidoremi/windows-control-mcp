@@ -323,8 +323,8 @@ export async function hostWindowActive(env: RuntimeEnv = process.env): Promise<J
 
 export async function hostClipboardGet(maxChars: number, includeText: boolean, env: RuntimeEnv = process.env): Promise<JsonObject> {
   const args = ["--max-chars", String(Math.max(0, Math.min(maxChars, 200000)))];
-  if (!includeText) {
-    args.push("--metadata-only");
+  if (includeText) {
+    args.push("--include-text");
   }
   return runHostCommand("clipboard.get", { maxChars: Math.max(0, Math.min(maxChars, 200000)), includeText }, args, env);
 }

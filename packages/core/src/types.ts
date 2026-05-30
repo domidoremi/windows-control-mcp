@@ -1,5 +1,7 @@
 export type JsonObject = Record<string, unknown>;
 
+export type EvidenceLevel = "summary" | "standard" | "debug";
+
 export type JsonSchema = {
   type: "object";
   properties?: Record<string, unknown>;
@@ -38,6 +40,7 @@ export type ToolErrorCode =
   | "stale_target"
   | "provider_unavailable"
   | "budget_exceeded"
+  | "verification_failed"
   | "validation_failed";
 
 export type ToolError = {
@@ -57,7 +60,28 @@ export type ToolResult<TData extends JsonObject = JsonObject> = {
   traceId: string;
   stalenessMs: number | null;
   warnings: string[];
+  warningCount?: number;
+  outputBudget?: {
+    evidenceLevel: EvidenceLevel;
+    payloadBytes: number;
+    estimatedTokens: number;
+    estimateMethod: "utf8-json-bytes-div-4";
+    dataIncluded: boolean;
+    summaryBytes: number;
+    evidenceBytes: number;
+    dataBytes: number;
+    errorBytes: number;
+    warningBytes: number;
+    warningCount: number;
+    requestedMaxTokens?: number;
+    status: "within-budget" | "over-budget" | "not-requested";
+    recommendedEvidenceLevel: EvidenceLevel;
+    canReduceEvidenceLevel: boolean;
+    minimumEvidenceLevelReached: boolean;
+  };
   evidence: JsonObject;
+  evidenceLevel?: EvidenceLevel;
+  summary?: JsonObject;
   data?: TData;
   error?: ToolError;
 };
@@ -77,6 +101,7 @@ export type ProviderStatus = {
   latencyMs: number;
   warnings: string[];
   evidence: JsonObject;
+  actionHint?: JsonObject;
 };
 
 export type RuntimeEnv = Record<string, string | undefined>;

@@ -2,7 +2,7 @@
 
 Languages: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP provides a local stdio MCP server for Windows desktop automation. It runs under the same Windows user account as the MCP client and exposes bounded tools for desktop observation, target resolution, UI Automation actions, screenshot capture, optional DOM/CDP resolution, optional Maa integration, controlled local execution, and serial workflows.
+Windows Control MCP provides a local stdio MCP server for Windows desktop automation. It runs under the same Windows user account as the MCP client and exposes bounded tools for desktop observation, single-step closed-loop automation, target resolution, UI Automation actions, screenshot capture, optional DOM/CDP resolution, optional Maa integration, controlled local execution, and serial workflows.
 
 The project scope is local automation on trusted Windows desktops. It must not be used as a remote administration service and must not bypass Windows permission boundaries.
 
@@ -17,7 +17,7 @@ The project scope is local automation on trusted Windows desktops. It must not b
 ## Architecture
 
 - `packages/mcp` implements the stdio MCP adapter.
-- `packages/core` implements the tool catalog, capability gates, result model, provider routing, observation sessions, target cache, and workflow runtime.
+- `packages/core` implements the tool catalog, capability gates, result model, provider routing, observation sessions, target cache, `automation.step`, and workflow runtime.
 - `packages/agent` implements an explicit localhost HTTP agent lifecycle.
 - `packages/maa-provider` implements the optional Maa provider boundary, mock/native health checks, target resolution, low-impact action routing, and pipeline scan.
 - `host/WindowsControl.Host` implements the .NET Windows host for named-pipe transport, window metadata, screenshots, clipboard, and UIA operations.
@@ -25,11 +25,16 @@ The project scope is local automation on trusted Windows desktops. It must not b
 
 ## Capability Boundary
 
-- Default `tools/list` must expose bounded read, observe, target preview, low-impact action routing, screenshot, window read, and clipboard read tools.
-- Hidden tools must remain unavailable until their capability gate or trusted full-auto profile is enabled.
-- Hidden tools include clipboard write, window foreground/restore fallback, pointer/keyboard fallback, argv-only command execution, admin request records, Maa pipelines, DOM lookup, optional semantic actions, and serial workflows.
-- Trusted full-auto requires `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` or `WINDOWS_CONTROL_MCP_PROFILE=full-auto`.
-- Trusted full-auto records `trustedFullAuto=true` for gated actions.
+- Default `tools/list` must expose bounded read, observe, `automation.step`, target preview, low-impact action routing, screenshot, window read, and clipboard read tools.
+- `automation.step` must remain the only default high-level closed-loop tool. It resolves one target, runs one optional preview/click/scroll action, runs optional preview or screenshot verification, and returns bounded step summaries.
+- `capabilities.list` must return a compact `policyManifest` with the active automation profile, public/visible/hidden tool counts, response-control and plan-identity contract, audit-required tools, explicit env-only tools, profile gate previews, and current profile gate state without expanding the default tool surface.
+- Top-level `policyManifest.hiddenToolScope` must be `profile-gateable-hidden-tools`; `hiddenToolCount` and `hiddenToolsPreview` must not include explicit env-only tools.
+- Profile gate manifests must set `profileGateToolScope=profile-gateable-hidden-tools` and expose excluded explicit env-only tools. `allHiddenTools` applies only to profile-gateable hidden tools.
+- Hidden tools must remain unavailable until their capability gate or an automation profile enables them.
+- Hidden tools include clipboard write, window foreground/restore fallback, pointer/keyboard fallback, argv-only command execution, admin request records, Maa pipelines, DOM lookup, optional semantic actions, and serial workflows. Compact audit query remains explicit env-gated surface and must not be enabled by automation profiles alone.
+- Automation profiles are `desktop-auto`, `input-auto`, `system-auto`, and `dev-auto`.
+- Legacy `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` and `WINDOWS_CONTROL_MCP_PROFILE=full-auto` map to `dev-auto`.
+- Automation profiles record `automationProfile` and `trustedFullAuto=true` for profile-waived acknowledgement.
 - The MCP adapter must not auto-start the HTTP agent. Agent lifecycle must use explicit `start:agent`, `status:agent`, and `stop:agent` commands.
 
 ## Default Behavior
@@ -38,33 +43,129 @@ The project scope is local automation on trusted Windows desktops. It must not b
 - `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=exec-probe` remains a diagnostic fallback.
 - Runtime artifacts default to `%LOCALAPPDATA%\WindowsControlMcp`.
 - Screenshot capture is throttled with a minimum 1000 ms interval.
+- Screenshot capture requires `targetId` or `windowHandleHash`; untargeted desktop screenshots are rejected.
+- Browser targets must use DOM/CDP content capture when available. DOM/CDP page selection must be unique; when multiple pages are exposed, callers must pass `pageId`, `pageUrl`, or `pageTitle`. Stale DOM targets must return `stale_target` instead of falling back to another page.
 - Window handles returned to clients are redacted or hashed.
-- Clipboard read may return text to the caller when requested, but clipboard text must not be logged as evidence.
-- DOM/CDP and Maa providers are optional and disabled unless configured.
+- Clipboard read defaults to metadata-only output. It may return text only when `includeText=true`, and clipboard text must not be logged as evidence.
+- DOM/CDP and Maa providers are optional. `desktop-auto`, `input-auto`, `system-auto`, and `dev-auto` enable DOM lookup and Maa low-impact action routing without exposing system execution unless the selected profile allows it.
+- UIA targets resolved without `windowHandleHash` must expose `targetScope=foreground-or-root` and `captureReliable=false`. Reliable window evidence requires an explicit `windowHandleHash`.
+- `target.preview includeScreenshot=true` must return `validation_failed`; screenshot evidence must be requested with `screenshot.capture`.
+- Maa mock targets and mock captures must return `captureReliable=false` and `fallbackRequired=true`. Native Maa Win32 background capture may return `captureReliable=true` only when the native capture succeeds.
 
 ## Input and Output Contract
 
 - MCP input is accepted through tool arguments and environment variables.
 - Local command execution accepts argv-only input and must not execute shell strings.
+- MCP tool arguments accept `evidenceLevel` with `summary`, `standard`, or `debug`, plus optional `maxOutputTokens` as a client output budget hint.
+- `summary` is the default MCP response level and returns bounded summaries plus compact evidence without bulky `data`.
+- Every response produced by `applyEvidenceLevel` must include `outputBudget` with `evidenceLevel`, `payloadBytes`, `estimatedTokens`, `estimateMethod=utf8-json-bytes-div-4`, `dataIncluded`, `summaryBytes`, `evidenceBytes`, `dataBytes`, `errorBytes`, `warningBytes`, `warningCount`, `status`, `recommendedEvidenceLevel`, `canReduceEvidenceLevel`, and `minimumEvidenceLevelReached`. `payloadBytes` must estimate the returned JSON before adding `outputBudget`; `estimatedTokens` must be `ceil(payloadBytes / 4)`. When `maxOutputTokens` is supplied, `outputBudget` must include `requestedMaxTokens` and set `status=within-budget` or `status=over-budget`; otherwise it must set `status=not-requested`. Over-budget responses must set `canReduceEvidenceLevel=true` only when a lower evidence level can be selected. Over-budget `summary` responses must set `minimumEvidenceLevelReached=true`. Budget hints must not truncate or remove evidence. Callers must use this metadata for evidence-level escalation decisions instead of requesting `debug` by default.
+- Top-level `summary` scalar strings, including name, version, limit scope, route, window state, capture method, action preflight state, and verification status, must preserve short values and convert long values to `Length` and `Preview` fields.
+- `summary` returns compact `verification` status, `verificationCheckCount`, `verificationFailedCount`, `verificationFailedCheckNameCount`, bounded `verificationFailedCheckNamesPreview`, and at most 4 `verificationChecks`; `standard` and `debug` preserve complete verification details.
+- `summary.verificationChecks` must preserve short check names, convert long check names to `nameLength` and `namePreview`, preserve short scalar values, truncate long strings to `{ type, length, preview }`, summarize arrays by type and length, and summarize objects as `{ type, keyCount, keysPreview }` with bounded key preview items.
+- `summary.verification` status and nested provider fields, plus `summary.pipeline` mode and execution state, must preserve short values and convert long values to `Length` and `Preview` fields.
+- String preview fields in `summary` and `summary.evidence`, including string lists and string fields inside object previews, must cap both item count and item length. Each string preview item must be at most 80 characters.
+- Scalar allowlists in `summary` and `summary.evidence` must copy only number, boolean, and null values. Object, array, and string values must use explicit summary functions or be omitted.
+- Nested verification `artifactRef` fields and `summary.execution.cwd` must preserve short values and convert long values to `Length` and `Preview` fields.
+- `summary` returns compact `stepSummary` for automation steps and must not return full `stepResults` or `plannedStepResults`; `standard` and `debug` preserve complete step details.
+- `summary` returns compact `targetSummary` and `actionSummary` for `automation.step` and must not return full `resolvedTarget` or `actionResult`; `standard` and `debug` preserve complete target and action details.
+- Target, action, window, and provider preview object string fields must preserve short values and convert long values to `Length` and `Preview` fields.
+- `summary.windowsPreview` must contain at most 5 entries and only stable window fields: `processId`, `processName`, `titleLength`, `titlePreview`, `handleHash`, `windowState`, `minimized`, `maximized`, and `visible`; full window titles must remain in `standard` and `debug`.
+- `summary` responses must expose top-level `warningCount` and at most 4 top-level `warnings`; provider arrays must expose `providerCount` and at most 4 `providersPreview` entries. Provider summaries must expose `warningCount` and at most 4 `warningsPreview` entries, not full provider warning arrays. `provider.health` summary data must include provider status counts, bounded `issueProvidersPreview`, bounded `providerActionHintsPreview`, and bounded `unknownRequestedProvidersPreview`; `standard` and `debug` preserve full provider arrays, full provider action hints, and full unknown requested provider arrays.
+- `summary.execution` must expose `argvCount` and at most 4 `argvPreview` entries, not the full `argv` array or stdout/stderr text.
+- `summary.pipeline` must expose `blockedActionCount`, at most 4 `blockedActionsPreview` entries, and `executionState`; blocked action preview `path`, `type`, and `reason` fields must preserve short values and convert long values to `Length` and `Preview` fields. It must not return full `blockedActions` or nested `execution` details.
+- `summary.bounds` must contain only `left`, `top`, `width`, and `height`. `summary.budget` and `summary.evidence.budget` must contain only stable budget scalar fields: `maxSteps`, `maxScreenshots`, `plannedSteps`, `plannedScreenshots`, `screenshotAllowed`, and `screenshotRequested`.
+- `summary` must summarize catalog arrays with count and preview fields for `tools`, `defaultTools`, `visibleTools`, and `hiddenTools`; capability arrays must return `capabilityCount` and bounded `capabilityPreview`, not full capability records. Capability preview string fields must preserve short values and convert long values to `Length` and `Preview` fields.
+- `summary` must expose free-form automation `goal` text as `goalLength` and `goalPreview`, not the full `goal` value.
+- `summary.evidence` must expose free-form call `reason` text as `reasonLength` and `reasonPreview`, not the full `reason` value. Enumerated `auditSummary.reason` and `recoverySummary.reason` values remain unchanged.
+- `summary.evidence` runtime scalar strings, including automation profile, policy, environment key, impact, capture method, window state, mode, route, direction, preflight state, verification status, failed trace id, and provider fields, must preserve short values and convert long values to `Length` and `Preview` fields. Runtime side-effect booleans, including `pointerMoved` and `foregroundChanged`, must be preserved.
+- Screenshot throttle failures must expose `minIntervalMs`, `elapsedMs`, and computed `retryAfterMs` in `summary.evidence` so callers can wait without inspecting full evidence.
+- `summary.error` must preserve `code` and `recoverable`; `capability`, `provider`, `message`, and `nextAction` must preserve short values and convert long values to `Length` and `Preview` fields. `standard` and `debug` preserve complete error text.
+- Nested `planSummary`, `auditSummary`, `recoverySummary`, `executionSummary`, and `policyClassification` objects in `summary` and `summary.evidence` must use an allowlist of stable scalar fields. Unknown fields, nested objects, and non-approved arrays must not be returned by `summary`.
+- `summary` and `summary.evidence` must preserve short identifier/reference strings and must convert long identifier/reference strings to `Length` and `Preview` fields. This applies to `sessionId`, `artifactRef`, `planId`, `previousPlanId`, `expectedPlanId`, `idempotencyKey`, `auditId`, `sourceAuditId`, and `targetId`, including nested `targetSummary.targetId` and `actionSummary.targetId`.
+- `summary.evidence` must expose required automation profile lists as `requiredProfilesCount` and bounded `requiredProfilesPreview`, required impact lists as `requiredImpactCount` and bounded `requiredImpactPreview`, and expected impact lists as `expectedImpactCount` and bounded `expectedImpactPreview`, not full `requiredProfiles`, `requiredImpact`, or `expectedImpact` arrays.
+- `summary.evidence` must expose Maa blocked action evidence as `blockedActionCount` and at most 4 `blockedActionsPreview` entries. Blocked action preview `path`, `type`, and `reason` fields must preserve short values and convert long values to `Length` and `Preview` fields; full `blockedActions` arrays must remain in `standard` and `debug`.
+- `summary` and `summary.evidence` must expose side-effect lists as `sideEffectCount` and bounded `sideEffectsPreview`; full `sideEffects` arrays, including nested `planSummary.sideEffects` and `policyClassification.sideEffects`, must remain in `standard` and `debug`.
+- `summary.evidence` must summarize object-shaped runtime evidence without returning raw selectors or provider payloads. `query` and `providerEvidence` must return `{ type, keyCount, keysPreview }`; `requested` provider lists must return count and bounded preview fields; `guardBounds` and `bounds` must return only `left`, `top`, `width`, and `height`.
+- `standard` returns structured `data` and full evidence. `debug` preserves full runtime detail and adds a summary.
+- `automation.step` accepts `resolve`, optional `action`, optional `verify`, optional `budget`, optional `dryRun`, optional `expectedPlanId`, optional `idempotencyKey`, optional `goal`, and optional `reason`. It returns `planId`, `planAccepted`, `idempotencyKey`, `planSummary`, `planDiff`, `auditSummary`, `recoverySummary`, `executionSummary`, `resolvedTarget`, `actionResult`, `verification`, `verificationStatus`, `verificationChecks`, `stepResults`, `plannedStepResults`, `budget`, `plannedSteps`, `plannedScreenshots`, `auditRequired`, and `policyClassification`.
+- `automation.step` must return the stored completed result with `replay=true` when the same `idempotencyKey` is reused with the same current `planId` in the same runtime instance.
+- `automation.step` must return `validation_failed` before running internal steps when the same `idempotencyKey` is reused with a different current `planId`.
+- `automation.step` replay summary evidence must preserve `sourceAuditId`, `auditSummary.state`, and `recoverySummary.action=use-replay` when the stored completed result has audit provenance.
+- `automation.step` idempotency changed-plan summary evidence must preserve `previousPlanId`, `sourceAuditId`, `auditSummary.state`, and `recoverySummary.nextInputPath=idempotencyKey` when the conflicting stored completed result has audit provenance.
+- Idempotency replay records must use an internal tool namespace. The same external `idempotencyKey` value may be used by `automation.step` and `workflow.run` without cross-tool replay, plan mismatch, or cache eviction coupling. Replay cache eviction must apply independently per tool namespace with a default maximum of 100 completed records.
+- `automation.step dryRun=true` must return the plan, compact `planSummary`, policy classification, side effects, and budget without resolving targets, running actions, capturing screenshots, or writing audit files. Summary evidence must preserve the current `planId`, `stepSummary.plannedTools`, and `recoverySummary.nextInputValue` so callers can submit the accepted step plan without requesting standard evidence.
+- `automation.step` with a non-matching `expectedPlanId` must return `validation_failed` before resolving targets or running actions, set `recoverySummary.action=refresh-plan`, and expose `recoverySummary.nextInputPath=expectedPlanId` with the current `planId`. Summary evidence must preserve the current `planId` and `recoverySummary.nextInputValue` so callers can resubmit without requesting standard evidence.
+- `automation.step` dry-run, `expectedPlanId` mismatch, and idempotency changed-plan conflict evidence must include compact `planDiff`. `planDiff` status values are `baseline`, `matched`, and `changed`; it must expose `comparison`, `currentPlanId`, `expectedPlanId`, `previousPlanId` when changed, `expectedPlanRefreshRequired`, `idempotencyBindingAffected`, bounded `plannedTools`, bounded `planInputFields`, and `responseControlArgsExcluded`. Idempotency conflicts must set `comparison=idempotencyKey`, `nextInputPath=idempotencyKey`, `nextInputFeasible=false`, and `expectedPlanRefreshRequired=false`. `evidenceLevel` and `maxOutputTokens` must be reported as excluded response-control args and must not participate in plan identity.
+- `planSummary` must include `status`, `readyToRun`, `willExecute`, `blockedReason`, and `recommendedAction`. Status values are `ready`, `budget-blocked`, `plan-blocked`, and `replay`; recommended actions are `execute`, `submit-plan`, `adjust-budget`, `refresh-plan`, `change-idempotency-key`, and `use-replay`.
+- `planSummary` must include `expectedCheckCount` and bounded `expectedCheckNamesPreview` when `verify.expected` is present. It must not include expected values or full expected check name arrays in the summary.
+- `auditSummary` must include `state`, `required`, `willWrite`, `written`, and `reason`. State values are `not-required`, `skipped-dry-run`, `skipped-budget`, `skipped-plan-blocked`, `replay-not-written`, and `written`.
+- `auditSummary` must include `outcome` and `auditId` after an audit record is written. Summary evidence must expose `auditSummary` without requiring callers to inspect `auditPath`.
+- Successful `automation.step` and `workflow.run` summary evidence must preserve `auditSummary.auditId`, `auditSummary.outcome=success`, `recoverySummary.action=none`, `recoverySummary.nextRetryClass=none`, and `executionSummary.state=completed` when an audit record is written.
+- Failed `automation.step` and `workflow.run` summary evidence must preserve `auditSummary.auditId`, `auditSummary.outcome=failure`, `recoverySummary.action`, `recoverySummary.failedStep`, `executionSummary.state=stopped`, `executionSummary.failedStep`, and `executionSummary.errorCode` when a failure audit record is written.
+- Replay responses must set `auditSummary.state=replay-not-written`, must not write a new audit record, and must expose `sourceAuditId` when the stored completed record has an audit id.
+- Idempotency changed-plan failures must expose `previousPlanId` and must expose `sourceAuditId` when the conflicting stored completed record has an audit id.
+- `summary.evidence` must not return full `auditPath`; it must expose `auditPathPresent=true` when a full audit path exists. `standard` and `debug` preserve full audit paths.
+- `recoverySummary` must include `status`, `action`, `recoveryState`, `nextTool`, `nextEvidenceLevel`, `retryable`, `reason`, and `nextPlanRequired`. Action values are `none`, `submit-plan`, `use-replay`, `adjust-budget`, `wait-and-retry`, `refresh-plan`, `change-idempotency-key`, `refine-target`, `refine-verification`, and `inspect-step-results`. Automation recovery states must use stable machine labels: `not-needed`, `ready-to-submit`, `use-replay`, `idempotency-conflict`, `inspect-step-results`, `refresh-plan-id`, `refresh-plan`, `adjust-budget`, `adjust-step-budget`, `adjust-screenshot-budget`, `wait-and-retry`, `wait-for-screenshot-throttle`, `provider-health`, `refine-target`, `refine-target-input`, `refine-action-target`, `refine-verification-input`, and `refine-tool-input`. Workflow recovery states must use stable machine labels: `not-needed`, `ready-to-submit`, `use-replay`, `idempotency-conflict`, `inspect-step-results`, `refresh-plan-id`, `invalid-recovery-patch`, `refine-workflow-input`, and `refresh-plan`. `automation.step` recovery summaries must set `nextTool=automation.step` for recommended actions and `null` for `none`; `workflow.run` recovery summaries must set `nextTool=workflow.run` for recommended actions and `null` for `none`; `nextEvidenceLevel` must be `standard` for `inspect-step-results` and `summary` otherwise.
+- `recoverySummary` must include `nextInputPath`, `nextInputValue`, and `nextInputFeasible`. Automatically fillable hints must use stable `automation.step` argument paths: `budget.maxSteps`, `budget.maxScreenshots`, and `expectedPlanId`. `idempotencyKey`, `resolve.query`, and `verify.expected` may be marked with `nextInputFeasible=false` when a caller must generate or refine input. Verification failures may expose failed `verify.expected.<check>` paths. Target refinement failures must expose stable kind-specific `nextInputPaths`: DOM `resolve.query.selector`, `resolve.query.text`, `resolve.query.role`; UIA `resolve.query.name`, `resolve.query.automationId`, `resolve.query.controlType`, `resolve.query.className`; Maa text/image `resolve.query.text`, `resolve.query.templateRef`, `resolve.query.templatePath`; window-region `resolve.bounds`, `resolve.query.windowTitle`, `resolve.query.className`; plus `resolve.kind` and `action.type`.
+- `recoverySummary` must include `nextRetryClass`, `retryDelayMs`, and `retryBudgetHint`. Retry classes are `none`, `budget-adjustment`, `wait`, `plan-refresh`, `idempotency-refresh`, `input-refinement`, `provider-health`, and `inspect`. Screenshot throttle failures inside `automation.step` must use `action=wait-and-retry`, `nextRetryClass=wait`, a computed `retryDelayMs`, and `retryBudgetHint=screenshot.throttle`. Provider failures must use `nextRetryClass=provider-health` and may expose bounded `nextInputPaths` for target/action refinement.
+- Recovery actions must derive a stable default `nextRetryClass`: `adjust-budget=budget-adjustment`, `wait-and-retry=wait`, `submit-plan` and `refresh-plan=plan-refresh`, `change-idempotency-key=idempotency-refresh`, `refine-target` and `refine-verification=input-refinement`, `inspect-step-results=inspect`, and `none` or `use-replay=none`.
+- `provider_unavailable` failures must override the default `inspect-step-results` retry class with `nextRetryClass=provider-health`.
+- `provider_unavailable` recovery summaries must include `nextDiagnosticTool=provider.health` and `nextDiagnosticEvidenceLevel=summary`. When the failing provider maps to a provider.health filter, they must include `nextDiagnosticInputPath=providers`, `nextDiagnosticInputFeasible=true`, and bounded `nextDiagnosticProvidersPreview`. When exactly one diagnostic provider is available, they must include scalar `nextDiagnosticInputValue` with that provider name. `standard` and `debug` preserve the full `nextDiagnosticProviders` array.
+- `recoverySummary` must include `failedStep` when an internal step fails and `failedCheckNameCount` plus bounded `failedCheckNamesPreview` when expected verification fails. It must not include full step data, expected values, or full failed check name arrays.
+- `executionSummary` must include `state`, `serial`, `plannedSteps`, `plannedScreenshots`, `stepsRun`, and `stoppedAt`. State values are `dry-run`, `blocked`, `replay`, `completed`, and `stopped`.
+- `executionSummary` must include `lastStep` on completed runs and `failedStep`, `failedTraceId`, and `errorCode` on stopped runs. It must not replace `stepResults`; callers must use it as the compact first-read execution state.
+- `stepSummary` must include `plannedCount`, `runCount`, `failedCount`, bounded `plannedTools`, bounded `runTools`, optional bounded `lastTool`, and bounded failed step previews with `index`, bounded `tool`, and bounded `errorCode`.
+- `targetSummary` must include only stable target routing and eligibility fields: `targetId`, `route`, `confidence`, `stalenessMs`, `actionEligible`, optional reliability fields, and bounded `bounds`.
+- `actionSummary` must include only action outcome fields: `type`, `provider`, `route`, `targetId`, optional scroll values, reliability fields, pointer/foreground side-effect flags, and bounded `bounds`.
+- `automation.step` must reject a non-matching `expectedPlanId` before running internal steps.
+- `automation.step` must enforce `budget.maxSteps` before resolving the target. The default `maxSteps` is 4 and the accepted range is 1-4.
+- `automation.step` must enforce `budget.maxScreenshots` before resolving the target. The default `maxScreenshots` is 1 and the accepted range is 0-1.
+- `verify.expected` must count as one planned internal `automation.verify` step and must be blocked by `budget.maxSteps` like target, action, preview, and screenshot steps.
+- `automation.step` must evaluate `verify.expected` against existing resolve, action, preview, and screenshot evidence. Supported checks are `route`, `actionEligible`, `minConfidence`, `maxStalenessMs`, `previewCaptureReliable`, `screenshotCaptureReliable`, `actionType`, `actionProvider`, `pointerMoved`, and `foregroundChanged`. It returns `verification_failed` before caching `idempotencyKey` when any expected check fails.
+- `automation.step` must stop before click or scroll execution when the resolved target has `actionEligible=false`; it returns `intrusive_fallback_required` with `actionPreflight=actionEligibility`.
+- `policyClassification.level` must be `observe-only`, `verification-capture`, or `low-impact-action`. It must include `actionType`, `auditRequired`, side-effect summary fields, and `verificationRequired` in `summary`; `standard` and `debug` must preserve full `sideEffects`.
 - Tool output returns structured success data or structured failure data.
 - Screenshot output includes reliability fields such as `captureReliable` and `fallbackRequired`.
+- Screenshot output must identify the requested target and capture method. Captures that can include occluding windows must not return `captureReliable=true`.
 - Provider output records provider status and observable fallback state when a provider is missing, unsupported, blocked, or timed out.
 
 ## Failure Behavior
 
 - A hidden tool called without an enabled gate returns `capability_disabled`.
-- A gated intrusive, exec, admin, or workflow tool called outside trusted full-auto without acknowledgement returns `intrusive_ack_required`.
+- A gated intrusive, exec, admin, or workflow tool called outside an automation profile without acknowledgement returns `intrusive_ack_required`.
+- Preflight `capability_disabled` and `intrusive_ack_required` failures must include compact `planSummary`, `auditSummary`, `recoverySummary`, and `executionSummary` evidence before any tool execution starts. These summaries must set `auditSummary.state=skipped-plan-blocked`, `executionSummary.state=blocked`, and expose the next input path required to enable the capability, submit acknowledgement, or provide a reason. Disabled hidden-tool evidence must expose `explicitEnvOnly`, `profileGateable`, and `profileGateProfiles` so callers do not attempt profile escalation for env-only tools. Disabled hidden-tool `recoverySummary` must expose the same `profileGateProfiles`; summary evidence must return `profileGateProfileCount` and `profileGateProfilesPreview`, not the full array.
 - A low-impact action that requires pointer, keyboard, foreground, or restore fallback returns `intrusive_fallback_required`.
 - A provider boundary rejection returns `permission_boundary`.
 - A missing, crashed, timed-out, unsupported, or unconfigured provider returns `provider_unavailable`.
 - A minimized or unreliable screenshot path returns `captureReliable=false` and `fallbackRequired=true`.
+- `automation.step` stops at the first failed internal step and records `stoppedAt`, `stepResults`, `failedTraceId`, `actionPreflight` when present, and audit evidence when audit is required.
+- `automation.step` stopped failures must include compact `executionSummary` evidence with `state=stopped`, `stepsRun`, `stoppedAt`, `failedStep`, `failedTraceId`, and `errorCode`.
+- Failed expected verification records `verificationStatus=failed`, `verificationCheckCount`, `verificationFailedCount`, `verificationFailedCheckNameCount`, bounded `verificationFailedCheckNamesPreview`, bounded `verificationChecks`, and compact audit evidence.
 - A missing observation session or stale target cache entry returns `target_not_found` or `stale_target`.
 - A budget or throttle violation returns `budget_exceeded`.
+- `automation.step` budget failures must include compact `planSummary` evidence so callers can revise plans without inspecting full runtime data.
+- `automation.step` budget failures must include compact `auditSummary` evidence with `state=skipped-budget` when an audit would otherwise be required.
+- `automation.step` failures must include compact `recoverySummary` evidence so callers can select the next automation action without inspecting full runtime data.
+- `automation.step` returns `budget_exceeded` without running internal steps when `plannedSteps` exceeds `budget.maxSteps`.
+- `automation.step` returns `budget_exceeded` without running internal steps when `plannedScreenshots` exceeds `budget.maxScreenshots`.
 
 ## Risk Control
 
 - Default execution must not move the pointer, focus windows, restore minimized windows, type keyboard input, run local commands, or request elevation.
-- Full-auto must be configured only for a trusted local client.
+- `automation.step` must reuse existing target, action, screenshot, and provider gates. It must not add a separate path around low-impact, intrusive, exec, admin, workflow, DOM, Maa, or screenshot controls.
+- Automation profiles must be configured only for a trusted local client.
+- `desktop-auto` may automate desktop semantic actions and window fallback. `input-auto` additionally allows pointer and keyboard fallback. `system-auto` allows exec, admin request records, workflow, and Maa pipeline tools. `dev-auto` exposes all hidden tools for local development.
+- Exec, admin, workflow, and Maa pipeline calls must write audit records under the runtime directory.
+- `workflow.run` accepts optional `recoveryPatches` containing up to 8 `{ path, value }` entries. Paths must target `steps.<index>.arguments...`, values must be JSON scalars, and unsupported paths such as `env.*`, `external.*`, `automationProfile`, and provider filters must be rejected before executing any step or writing audit records. Requested, applied, and unapplied patch counts, `recoveryPatchState`, `recoveryPatchComplete`, rejected index, and bounded patch paths must be exposed in `planSummary`, top-level evidence, and returned data when present. `recoveryPatchState` values are `complete`, `partial`, and `rejected`; `partial` means at least one patch was applied before a later patch was rejected, and the workflow remains blocked before step execution and audit writing. Summary evidence for rejected or partial patch sets must preserve `recoveryPatchRejectedIndex` and `recoverySummary.nextInputPath=recoveryPatches` so callers can regenerate the patch set without requesting standard evidence. Generated patch provenance fields such as `sourceStepIndex` and `sourceInputPath`, and `recoveryPatchSourceAuditId`, may link the patch set to the failure audit and inner recovery hint that produced it; this provenance must be exposed in evidence, data, and audit summaries where applicable and must not participate in `planId`, replay, or idempotency binding.
+- `workflow.run dryRun=true` must validate the allowlist and profile boundary, return `planId`, compact `planSummary`, `auditSummary`, `recoverySummary`, and `executionSummary`, set `auditSummary.state=skipped-dry-run`, set `recoverySummary.action=submit-plan`, and must not execute steps or write an audit record. Summary evidence must preserve the current `planId`, `stepSummary.plannedTools`, and `recoverySummary.nextInputValue` so callers can submit the accepted plan without requesting standard evidence.
+- `workflow.run` allowlist and automation-profile preflight failures must return compact `planSummary`, `auditSummary`, `recoverySummary`, and `executionSummary` before executing any workflow step. Disallowed workflow tools must set `blockedReason=workflowAllowlist` and expose `recoverySummary.nextInputPath=steps.<index>.tool`; system-tool profile mismatches must set `blockedReason=automationProfile` and expose `recoverySummary.nextInputPath=automationProfile`.
+- Workflow plan-blocked summary evidence must expose `failedStepIndex` and bounded `stepTool` when a specific step causes the block.
+- `workflow.run` with a non-matching `expectedPlanId` must return `validation_failed` before executing steps, set `auditSummary.state=skipped-plan-blocked`, set `recoverySummary.action=refresh-plan`, and expose `recoverySummary.nextInputPath=expectedPlanId` with the current `planId`. Summary evidence must preserve the current `planId` and `recoverySummary.nextInputValue` so callers can resubmit without requesting standard evidence.
+- `workflow.run` dry-run, `expectedPlanId` mismatch, and idempotency changed-plan conflict evidence must include compact `planDiff` with the same response-control exclusion, plan refresh, idempotency impact, planned tool, and plan input field semantics as `automation.step`.
+- `workflow.run` with the same `idempotencyKey` and current `planId` must return the stored completed result with `replay=true`, set `auditSummary.state=replay-not-written`, and must not execute steps or write another audit record. Summary evidence for replay responses must preserve `sourceAuditId`, `auditSummary.state`, and `recoverySummary.action=use-replay` so callers can trust the stored outcome without requesting standard evidence. Replays of completed recovery-patch runs must preserve stored patch counts, `recoveryPatchState`, `recoveryPatchComplete`, bounded patch paths, and `recoveryPatchSourceAuditId` even when the replay request omits provenance. Reusing the same `idempotencyKey` with a different current `planId` must return `validation_failed` before executing steps and set `recoverySummary.action=change-idempotency-key`; summary evidence must preserve `previousPlanId`, `sourceAuditId`, `auditSummary.state=skipped-plan-blocked`, and `recoverySummary.nextInputPath=idempotencyKey`. When either the stored record or current request contains recovery patches, the conflict evidence must expose stored `recoveryPatch*` fields and current `currentRecoveryPatch*` fields, including `currentRecoveryPatchState`, `currentRecoveryPatchUnappliedCount`, and `currentRecoveryPatchComplete`, with bounded path previews.
+- `workflow.run` must return compact `planSummary`, `auditSummary`, `recoverySummary`, and `executionSummary` evidence after serial execution starts. Started workflow failures must write a failure audit record, set `recoverySummary.action=inspect-step-results`, set `recoverySummary.nextTool=workflow.run`, set `recoverySummary.nextEvidenceLevel=standard`, and expose bounded `stepSummary` in `summary` without returning full `stepResults`. When the failed inner step returns its own `recoverySummary`, workflow failure evidence must expose bounded `innerRecovery*` hints inside the outer `recoverySummary`, including `innerRecoveryState`; inner tool argument input hints must also expose workflow-scoped patch paths as `innerRecoveryWorkflowInputPath` or bounded `innerRecoveryWorkflowInputPathsPreview` using `steps.<index>.arguments...`. When a workflow-scoped patch path exists, `innerRecoveryWorkflowInputFeasible` must mirror whether the value can be filled automatically from the current result; a scalar inner value must be exposed as `innerRecoveryWorkflowInputValue`. When the mapped path and scalar value are auto-fillable, standard/debug evidence must expose `innerRecoveryWorkflowInputPatchReady=true` and `innerRecoveryWorkflowInputPatches`, and summary evidence must expose `innerRecoveryWorkflowInputPatchReady=true` plus bounded `innerRecoveryWorkflowInputPatchesPreview`. Generated patch entries must include bounded provenance fields `sourceStepIndex` and `sourceInputPath`; `workflow.run` recovery patch input validation must continue to execute only `path` and `value`. External configuration inputs such as `env.*`, `external.*`, `automationProfile`, and provider filters must not be mapped to workflow argument patch paths.
+- `automation.step` must write a compact audit record when it attempts click, scroll, or screenshot verification. Preview-only calls must set `auditRequired=false` and must not write an audit file.
+- `automation.step` audit records must include the same `planId`, `planAccepted`, `policyClassification`, `auditSummary`, `recoverySummary`, `executionSummary`, action preflight state, verification status, verification counts, and failed verification check names returned to the caller.
 - Named-pipe host access must remain scoped to the current local user boundary.
 - Admin elevation must be represented as a pending request record; the MCP server must not elevate itself.
 - Maa pipeline execution must scan the pipeline before execution and block high-risk or unsupported actions.
@@ -91,7 +192,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -App
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
 ```
 
-The installer writes a client entry for the current machine. It resolves the target machine's Node path, points to the built MCP server, enables trusted full-auto for the local client, and selects the named-pipe host transport.
+The installer writes a client entry for the current machine. It resolves the target machine's Node path, points to the built MCP server, enables `desktop-auto` for the local client, and selects the named-pipe host transport. Use `-Profile input-auto`, `-Profile system-auto`, or `-Profile dev-auto` to install a broader automation profile.
 
 Copying another machine's `claude_desktop_config.json` is not supported. Each target machine requires a local install run.
 
@@ -102,7 +203,7 @@ Copying another machine's `claude_desktop_config.json` is not supported. Each ta
   "command": "C:\\Path\\To\\node.exe",
   "args": ["C:\\Path\\To\\windows-control-mcp\\packages\\mcp\\dist\\src\\server.js"],
   "env": {
-    "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO": "1",
+    "WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto",
     "WINDOWS_CONTROL_MCP_HOST_TRANSPORT": "named-pipe"
   }
 }
@@ -110,13 +211,18 @@ Copying another machine's `claude_desktop_config.json` is not supported. Each ta
 
 ## Configuration
 
-- `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` enables trusted full-auto.
-- `WINDOWS_CONTROL_MCP_PROFILE=full-auto` enables the same trusted full-auto profile.
+- `WINDOWS_CONTROL_MCP_PROFILE=desktop-auto` enables desktop semantic automation and window fallback tools.
+- `WINDOWS_CONTROL_MCP_PROFILE=input-auto` also enables pointer and keyboard fallback tools.
+- `WINDOWS_CONTROL_MCP_PROFILE=system-auto` enables exec, admin request, workflow, and Maa pipeline tools.
+- `WINDOWS_CONTROL_MCP_PROFILE=dev-auto` enables all hidden tools for local development.
+- `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` and `WINDOWS_CONTROL_MCP_PROFILE=full-auto` remain legacy aliases for `dev-auto`.
 - `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=named-pipe` selects native host named-pipe transport.
 - `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=exec-probe` selects diagnostic exec-probe transport.
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR` overrides the runtime artifact directory.
 - `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` enables the optional DOM/CDP provider when `WINDOWS_CONTROL_MCP_CDP_ENDPOINT` is reachable.
+- `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1` enables compact local audit query as an explicit env-gated capability.
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1` enables mock Maa validation without a live Maa controller profile.
+- `evidenceLevel=summary` is the default per-call MCP output detail. Use `evidenceLevel=debug` for full troubleshooting output.
 
 ## Acceptance Criteria
 

@@ -1,5 +1,15 @@
 import type { CapabilityState, JsonSchema, RuntimeEnv, ToolDefinition } from "./types.js";
 
+export const AUTOMATION_PROFILE_NAMES = [
+  "manual",
+  "desktop-auto",
+  "input-auto",
+  "system-auto",
+  "dev-auto"
+] as const;
+
+export type AutomationProfile = typeof AUTOMATION_PROFILE_NAMES[number];
+
 export const DEFAULT_TOOL_NAMES = [
   "health",
   "capabilities.list",
@@ -8,6 +18,7 @@ export const DEFAULT_TOOL_NAMES = [
   "observe.snapshot",
   "observe.events",
   "observe.stop",
+  "automation.step",
   "target.resolve",
   "target.preview",
   "action.click",
@@ -65,6 +76,31 @@ const expectedImpactSchema = {
   default: []
 };
 
+const evidenceLevelSchema = {
+  type: "string",
+  enum: ["summary", "standard", "debug"],
+  default: "summary",
+  description: "Controls MCP response detail. summary omits bulky data, standard includes data and evidence, debug preserves full runtime detail."
+};
+
+const maxOutputTokensSchema = {
+  type: "number",
+  minimum: 1,
+  maximum: 200000,
+  description: "Optional client output budget hint. Results are not truncated; outputBudget reports whether the selected evidenceLevel exceeded this estimate."
+};
+
+function withCommonProperties(schema: JsonSchema): JsonSchema {
+  return {
+    ...schema,
+    properties: {
+      ...(schema.properties ?? {}),
+      evidenceLevel: evidenceLevelSchema,
+      maxOutputTokens: maxOutputTokensSchema
+    }
+  };
+}
+
 export const TOOL_CATALOG: ToolDefinition[] = [
   {
     name: "health",
@@ -79,7 +115,7 @@ export const TOOL_CATALOG: ToolDefinition[] = [
   {
     name: "capabilities.list",
     title: "List Capabilities",
-    description: "List default and optional capabilities, gates, visible tools, and risk levels.",
+    description: "List default and optional capabilities, gates, visible tools, risk levels, and the active profile policy manifest.",
     capability: "core.capabilities",
     provider: "core",
     risk: "read",
@@ -149,6 +185,79 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     risk: "observe",
     defaultVisible: true,
     inputSchema: objectSchema({ sessionId: { type: "string" } }, ["sessionId"])
+  },
+  {
+    name: "automation.step",
+    title: "Automation Step",
+    description: "Run one bounded closed-loop automation step: resolve a target, optionally act, and optionally verify.",
+    capability: "automation.step",
+    provider: "automation",
+    risk: "low-impact",
+    defaultVisible: true,
+    inputSchema: objectSchema({
+      goal: { type: "string" },
+      reason: { type: "string" },
+      dryRun: { type: "boolean", default: false },
+      expectedPlanId: { type: "string" },
+      idempotencyKey: { type: "string" },
+      resolve: {
+        type: "object",
+        properties: {
+          kind: stringEnum(["uia", "dom", "text", "image", "window-region", "point"]),
+          query: { type: "object", additionalProperties: true },
+          bounds: boundsSchema,
+          guardBounds: boundsSchema,
+          sessionId: { type: "string" },
+          timeoutMs: { type: "number", minimum: 50, maximum: 5000, default: 800 }
+        },
+        required: ["kind"],
+        additionalProperties: false
+      },
+      action: {
+        type: "object",
+        properties: {
+          type: stringEnum(["preview", "click", "scroll"]),
+          direction: stringEnum(["up", "down", "left", "right"]),
+          amount: { type: "number", minimum: 1, maximum: 20, default: 3 },
+          timeoutMs: { type: "number", minimum: 50, maximum: 5000, default: 800 }
+        },
+        required: ["type"],
+        additionalProperties: false
+      },
+      verify: {
+        type: "object",
+        properties: {
+          preview: { type: "boolean", default: false },
+          screenshot: { type: "boolean", default: false },
+          includeScreenshotPixels: { type: "boolean", default: false },
+          expected: {
+            type: "object",
+            properties: {
+              route: { type: "string" },
+              actionEligible: { type: "boolean" },
+              minConfidence: { type: "number", minimum: 0, maximum: 1 },
+              maxStalenessMs: { type: "number", minimum: 0 },
+              previewCaptureReliable: { type: "boolean" },
+              screenshotCaptureReliable: { type: "boolean" },
+              actionType: stringEnum(["preview", "click", "scroll"]),
+              actionProvider: { type: "string" },
+              pointerMoved: { type: "boolean" },
+              foregroundChanged: { type: "boolean" }
+            },
+            additionalProperties: false
+          }
+        },
+        additionalProperties: false
+      },
+      budget: {
+        type: "object",
+        properties: {
+          maxSteps: { type: "number", minimum: 1, maximum: 4, default: 4 },
+          maxScreenshots: { type: "number", minimum: 0, maximum: 1, default: 1 }
+        },
+        additionalProperties: false
+      }
+    }, ["resolve"])
   },
   {
     name: "target.resolve",
@@ -255,13 +364,13 @@ export const TOOL_CATALOG: ToolDefinition[] = [
   {
     name: "clipboard.get",
     title: "Read Clipboard",
-    description: "Read clipboard text with length/type metadata. Clipboard text is returned to the caller but not logged.",
+    description: "Read clipboard metadata by default. Clipboard text is returned only when includeText=true and is not logged.",
     capability: "clipboard.read",
     provider: "host",
     risk: "read",
     defaultVisible: true,
     inputSchema: objectSchema({
-      includeText: { type: "boolean", default: true },
+      includeText: { type: "boolean", default: false },
       maxChars: { type: "number", minimum: 0, maximum: 200000, default: 200000 }
     })
   },
@@ -436,9 +545,49 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     enableEnv: "WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW",
     inputSchema: objectSchema({
       steps: { type: "array", maxItems: 20, items: { type: "object", additionalProperties: true } },
+      recoveryPatches: {
+        type: "array",
+        maxItems: 8,
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            value: { type: ["string", "number", "boolean", "null"] }
+          },
+          required: ["path", "value"],
+          additionalProperties: false
+        }
+      },
+      dryRun: { type: "boolean" },
+      expectedPlanId: { type: "string" },
+      idempotencyKey: { type: "string" },
+      recoveryPatchSourceAuditId: { type: "string" },
       acknowledgeIntrusive: { type: "boolean" },
       reason: { type: "string" }
     }, ["steps"])
+  },
+  {
+    name: "audit.query",
+    title: "Query Audit",
+    description: "Query compact local audit records; hidden by default.",
+    capability: "audit.query",
+    provider: "audit",
+    risk: "read",
+    defaultVisible: false,
+    enableEnv: "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY",
+    inputSchema: objectSchema({
+      auditId: { type: "string" },
+      planId: { type: "string" },
+      idempotencyKey: { type: "string" },
+      sourceAuditId: { type: "string" },
+      recoveryPatchSourceAuditId: { type: "string" },
+      action: { type: "string" },
+      outcome: stringEnum(["success", "failure"]),
+      since: { type: "string", description: "ISO timestamp lower bound for createdAt." },
+      limit: { type: "number", minimum: 1, maximum: 50, default: 10 },
+      maxScan: { type: "number", minimum: 1, maximum: 1000, default: 200 },
+      includeSummary: { type: "boolean", default: false }
+    })
   },
   {
     name: "dom.find",
@@ -452,7 +601,10 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     inputSchema: objectSchema({
       selector: { type: "string" },
       text: { type: "string" },
-      role: { type: "string" }
+      role: { type: "string" },
+      pageId: { type: "string" },
+      pageUrl: { type: "string" },
+      pageTitle: { type: "string" }
     })
   },
   {
@@ -487,21 +639,127 @@ export const TOOL_CATALOG: ToolDefinition[] = [
 
 export const TOOL_BY_NAME = new Map(TOOL_CATALOG.map((tool) => [tool.name, tool]));
 
+const DESKTOP_AUTO_TOOL_NAMES = [
+  "clipboard.set",
+  "window.focus",
+  "window.restore",
+  "dom.find",
+  "action.setValue",
+  "action.select"
+] as const;
+
+const INPUT_AUTO_TOOL_NAMES = [
+  ...DESKTOP_AUTO_TOOL_NAMES,
+  "input.type",
+  "input.key",
+  "pointer.move",
+  "pointer.click"
+] as const;
+
+const SYSTEM_AUTO_TOOL_NAMES = [
+  ...DESKTOP_AUTO_TOOL_NAMES,
+  "exec.run",
+  "admin.request",
+  "maa.run",
+  "workflow.run"
+] as const;
+
+const DESKTOP_AUTO_TOOLS: ReadonlySet<string> = new Set(DESKTOP_AUTO_TOOL_NAMES);
+
+const INPUT_AUTO_TOOLS: ReadonlySet<string> = new Set(INPUT_AUTO_TOOL_NAMES);
+
+const SYSTEM_AUTO_TOOLS: ReadonlySet<string> = new Set(SYSTEM_AUTO_TOOL_NAMES);
+
+const DEV_AUTO_TOOLS: ReadonlySet<string> = new Set(HIDDEN_TOOL_NAMES);
+
+export function listEnvGatedToolNames(): string[] {
+  return TOOL_CATALOG.filter((tool) => tool.defaultVisible === false && typeof tool.enableEnv === "string")
+    .map((tool) => tool.name);
+}
+
+export function listAutomationProfileToolNames(profile: AutomationProfile): string[] {
+  if (profile === "desktop-auto") {
+    return [...DESKTOP_AUTO_TOOL_NAMES];
+  }
+  if (profile === "input-auto") {
+    return [...INPUT_AUTO_TOOL_NAMES];
+  }
+  if (profile === "system-auto") {
+    return [...SYSTEM_AUTO_TOOL_NAMES];
+  }
+  if (profile === "dev-auto") {
+    return [...HIDDEN_TOOL_NAMES];
+  }
+  return [];
+}
+
 export function isEnvEnabled(env: RuntimeEnv, name: string | undefined): boolean {
   return Boolean(name && env[name] === "1");
 }
 
+export function resolveAutomationProfile(env: RuntimeEnv = process.env): AutomationProfile {
+  if (env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1") {
+    return "dev-auto";
+  }
+
+  const profile = (env.WINDOWS_CONTROL_MCP_PROFILE ?? "manual").toLowerCase();
+  if (profile === "full-auto") {
+    return "dev-auto";
+  }
+  if ((AUTOMATION_PROFILE_NAMES as readonly string[]).includes(profile)) {
+    return profile as AutomationProfile;
+  }
+  return "manual";
+}
+
 export function isTrustedFullAuto(env: RuntimeEnv = process.env): boolean {
-  return env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1"
-    || env.WINDOWS_CONTROL_MCP_PROFILE === "full-auto";
+  return resolveAutomationProfile(env) !== "manual";
+}
+
+export function isToolEnabledByProfile(tool: ToolDefinition, env: RuntimeEnv = process.env): boolean {
+  const profile = resolveAutomationProfile(env);
+  if (profile === "desktop-auto") {
+    return DESKTOP_AUTO_TOOLS.has(tool.name);
+  }
+  if (profile === "input-auto") {
+    return INPUT_AUTO_TOOLS.has(tool.name);
+  }
+  if (profile === "system-auto") {
+    return SYSTEM_AUTO_TOOLS.has(tool.name);
+  }
+  if (profile === "dev-auto") {
+    return DEV_AUTO_TOOLS.has(tool.name);
+  }
+  return false;
 }
 
 export function isToolEnabled(tool: ToolDefinition, env: RuntimeEnv = process.env): boolean {
-  return tool.defaultVisible || isTrustedFullAuto(env) || isEnvEnabled(env, tool.enableEnv);
+  return tool.defaultVisible || isToolEnabledByProfile(tool, env) || isEnvEnabled(env, tool.enableEnv);
+}
+
+export function isDomProviderEnabled(env: RuntimeEnv = process.env): boolean {
+  const tool = TOOL_BY_NAME.get("dom.find");
+  return Boolean(tool && isToolEnabled(tool, env));
+}
+
+export function isMaaLowImpactActionEnabled(env: RuntimeEnv = process.env): boolean {
+  const profile = resolveAutomationProfile(env);
+  return env.WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION === "1"
+    || profile === "desktop-auto"
+    || profile === "input-auto"
+    || profile === "system-auto"
+    || profile === "dev-auto";
 }
 
 export function listVisibleToolDefinitions(env: RuntimeEnv = process.env): ToolDefinition[] {
   return TOOL_CATALOG.filter((tool) => isToolEnabled(tool, env));
+}
+
+export function listMcpToolDefinitions(env: RuntimeEnv = process.env): ToolDefinition[] {
+  return listVisibleToolDefinitions(env).map((tool) => ({
+    ...tool,
+    inputSchema: withCommonProperties(tool.inputSchema)
+  }));
 }
 
 export function listDefaultToolDefinitions(): ToolDefinition[] {
@@ -515,14 +773,13 @@ export function listDefaultToolDefinitions(): ToolDefinition[] {
 }
 
 export function listCapabilityStates(env: RuntimeEnv = process.env): CapabilityState[] {
-  const trustedFullAuto = isTrustedFullAuto(env);
   const byCapability = new Map<string, CapabilityState>();
   for (const tool of TOOL_CATALOG) {
     const enabled = isToolEnabled(tool, env);
     const existing = byCapability.get(tool.capability);
     if (existing) {
       existing.enabled = existing.enabled || enabled;
-      existing.defaultVisible = existing.defaultVisible || tool.defaultVisible || trustedFullAuto;
+      existing.defaultVisible = existing.defaultVisible || tool.defaultVisible;
       existing.tools.push(tool.name);
       continue;
     }
@@ -530,7 +787,7 @@ export function listCapabilityStates(env: RuntimeEnv = process.env): CapabilityS
     byCapability.set(tool.capability, {
       capability: tool.capability,
       enabled,
-      defaultVisible: tool.defaultVisible || trustedFullAuto,
+      defaultVisible: tool.defaultVisible,
       enableEnv: tool.enableEnv,
       tools: [tool.name],
       risk: tool.risk

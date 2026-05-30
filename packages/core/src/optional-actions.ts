@@ -90,7 +90,7 @@ export async function createAdminRequest(env: RuntimeEnv, input: {
     throw new Error("admin.request requires action.");
   }
   if (!reason) {
-    throw new Error("admin.request requires reason unless trusted full-auto profile supplies one.");
+    throw new Error("admin.request requires reason unless an automation profile supplies one.");
   }
 
   const id = `admin_${randomUUID()}`;
@@ -111,5 +111,34 @@ export async function createAdminRequest(env: RuntimeEnv, input: {
   return {
     request,
     path
+  };
+}
+
+export async function writeAuditRecord(env: RuntimeEnv, input: {
+  auditId?: string;
+  action: string;
+  capability: string;
+  profile: string;
+  reason: string;
+  summary: JsonObject;
+}): Promise<JsonObject> {
+  const id = typeof input.auditId === "string" && input.auditId.length > 0 ? input.auditId : `audit_${randomUUID()}`;
+  const dir = join(runtimeDir(env), "audit");
+  const path = join(dir, `${id}.json`);
+  const record = {
+    id,
+    createdAt: new Date().toISOString(),
+    action: input.action,
+    capability: input.capability,
+    profile: input.profile,
+    reason: input.reason,
+    summary: input.summary
+  };
+
+  await mkdir(dir, { recursive: true });
+  await writeFile(path, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  return {
+    auditId: id,
+    auditPath: path
   };
 }

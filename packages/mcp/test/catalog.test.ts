@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { DEFAULT_TOOL_NAMES, WindowsControlRuntime } from "@windows-control-mcp/core";
+import { applyEvidenceLevel, DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, listMcpToolDefinitions, WindowsControlRuntime } from "@windows-control-mcp/core";
+import { createServer } from "../src/server.js";
 
 test("mcp runtime exposes only the default catalog by default", () => {
   const runtime = new WindowsControlRuntime({});
@@ -14,4 +20,1053 @@ test("mcp call path returns json tool result", async () => {
   assert.equal(result.ok, true);
   assert.equal(result.capability, "core.health");
   assert.equal(result.data?.agentAutoStart, false);
+});
+
+test("mcp tool schemas expose evidenceLevel without changing default runtime catalog", () => {
+  const mcpTools = listMcpToolDefinitions({});
+  assert.deepEqual(mcpTools.map((tool) => tool.name), [...DEFAULT_TOOL_NAMES]);
+  assert.equal(mcpTools.some((tool) => tool.name === "automation.step"), true);
+  for (const tool of mcpTools) {
+    assert.equal(tool.inputSchema.properties?.evidenceLevel && typeof tool.inputSchema.properties.evidenceLevel === "object", true);
+    assert.equal(tool.inputSchema.properties?.maxOutputTokens && typeof tool.inputSchema.properties.maxOutputTokens === "object", true);
+  }
+});
+
+test("mcp tool schemas keep audit query explicit env-only across profiles", () => {
+  const profileEnvs = [
+    { WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto" },
+    { WINDOWS_CONTROL_MCP_PROFILE: "input-auto" },
+    { WINDOWS_CONTROL_MCP_PROFILE: "system-auto" },
+    { WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" },
+    { WINDOWS_CONTROL_MCP_PROFILE: "full-auto" },
+    { WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1" }
+  ];
+
+  for (const env of profileEnvs) {
+    const toolNames = new Set(listMcpToolDefinitions(env).map((tool) => tool.name));
+    assert.equal(toolNames.has("audit.query"), false, `audit.query must stay env-only for ${JSON.stringify(env)}`);
+  }
+
+  const devAutoToolNames = new Set(listMcpToolDefinitions({ WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" }).map((tool) => tool.name));
+  assert.equal(devAutoToolNames.has("workflow.run"), true);
+  assert.equal(devAutoToolNames.has("maa.run"), true);
+
+  const envOnlyToolNames = new Set(listMcpToolDefinitions({ WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY: "1" }).map((tool) => tool.name));
+  assert.equal(envOnlyToolNames.has("audit.query"), true);
+});
+
+test("mcp summary evidence level omits bulky data while debug preserves it", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const result = await runtime.runTool("health", {});
+  const summary = applyEvidenceLevel(result, "summary");
+  assert.equal(summary.evidenceLevel, "summary");
+  assert.equal(summary.data, undefined);
+  assert.equal(summary.summary?.agentAutoStart, undefined);
+  assert.equal(summary.summary?.name, "windows-control-mcp");
+  assert.equal(summary.outputBudget?.evidenceLevel, "summary");
+  assert.equal(summary.outputBudget?.dataIncluded, false);
+  assert.equal(summary.outputBudget?.estimateMethod, "utf8-json-bytes-div-4");
+  assert.equal(typeof summary.outputBudget?.estimatedTokens, "number");
+
+  const debug = applyEvidenceLevel(result, "debug");
+  assert.equal(debug.evidenceLevel, "debug");
+  assert.equal(debug.data?.agentAutoStart, false);
+  assert.equal(debug.outputBudget?.evidenceLevel, "debug");
+  assert.equal(debug.outputBudget?.dataIncluded, true);
+  assert.equal((debug.outputBudget?.estimatedTokens ?? 0) > (summary.outputBudget?.estimatedTokens ?? 0), true);
+});
+
+test("mcp output budget hint reports over-budget evidence without truncating", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const result = await runtime.runTool("health", {});
+  const debug = applyEvidenceLevel(result, "debug", 1);
+  assert.equal(debug.evidenceLevel, "debug");
+  assert.equal(debug.data?.agentAutoStart, false);
+  assert.equal(debug.outputBudget?.requestedMaxTokens, 1);
+  assert.equal(debug.outputBudget?.status, "over-budget");
+  assert.equal(debug.outputBudget?.recommendedEvidenceLevel, "standard");
+  assert.equal(debug.outputBudget?.canReduceEvidenceLevel, true);
+  assert.equal(debug.outputBudget?.minimumEvidenceLevelReached, false);
+
+  const summary = applyEvidenceLevel(result, "summary", 1);
+  assert.equal(summary.data, undefined);
+  assert.equal(summary.outputBudget?.requestedMaxTokens, 1);
+  assert.equal(summary.outputBudget?.status, "over-budget");
+  assert.equal(summary.outputBudget?.recommendedEvidenceLevel, "summary");
+  assert.equal(summary.outputBudget?.canReduceEvidenceLevel, false);
+  assert.equal(summary.outputBudget?.minimumEvidenceLevelReached, true);
+});
+
+test("mcp server applies maxOutputTokens from tool arguments", async () => {
+  const server = createServer();
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+    const tools = await client.listTools();
+    assert.deepEqual(tools.tools.map((tool) => tool.name), [...DEFAULT_TOOL_NAMES]);
+    for (const tool of tools.tools) {
+      assert.equal(tool.inputSchema.properties?.maxOutputTokens && typeof tool.inputSchema.properties.maxOutputTokens === "object", true);
+    }
+
+    const result = await client.callTool({
+      name: "health",
+      arguments: { evidenceLevel: "debug", maxOutputTokens: 1 }
+    });
+    assert.equal(result.isError, false);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    assert.equal(firstContent?.type, "text");
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as { data?: { agentAutoStart?: boolean }; outputBudget?: { requestedMaxTokens?: number; status?: string; recommendedEvidenceLevel?: string; canReduceEvidenceLevel?: boolean; minimumEvidenceLevelReached?: boolean } };
+    assert.equal(payload.data?.agentAutoStart, false);
+    assert.equal(payload.outputBudget?.requestedMaxTokens, 1);
+    assert.equal(payload.outputBudget?.status, "over-budget");
+    assert.equal(payload.outputBudget?.recommendedEvidenceLevel, "standard");
+    assert.equal(payload.outputBudget?.canReduceEvidenceLevel, true);
+    assert.equal(payload.outputBudget?.minimumEvidenceLevelReached, false);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server returns compact policy manifest with plan identity contract", async () => {
+  const server = createServer();
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const result = await client.callTool({
+      name: "capabilities.list",
+      arguments: {}
+    });
+    assert.equal(result.isError, false);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    assert.equal(firstContent?.type, "text");
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+      data?: unknown;
+      evidenceLevel?: string;
+      summary?: {
+        policyManifest?: {
+          hiddenToolScope?: string;
+          hiddenToolCount?: number;
+          hiddenTools?: unknown;
+          hiddenToolsPreview?: string[];
+          responseControlArgCount?: number;
+          responseControlArgsPreview?: string[];
+          responseControlArgsExcludedFromPlanIdentity?: boolean;
+          planIdentityExcludedArgCount?: number;
+          planIdentityExcludedArgs?: unknown;
+          planIdentityExcludedArgsPreview?: string[];
+          currentProfileGate?: {
+            profileGateToolScope?: string;
+            excludedExplicitEnvOnlyToolCount?: number;
+            excludedExplicitEnvOnlyTools?: unknown;
+            excludedExplicitEnvOnlyToolsPreview?: string[];
+            allProfileGateableHiddenTools?: boolean;
+          };
+        };
+      };
+      outputBudget?: { evidenceLevel?: string; dataIncluded?: boolean };
+    };
+    assert.equal(payload.evidenceLevel, "summary");
+    assert.equal(payload.data, undefined);
+    assert.equal(payload.outputBudget?.evidenceLevel, "summary");
+    assert.equal(payload.outputBudget?.dataIncluded, false);
+    const manifest = payload.summary?.policyManifest;
+    assert.equal(manifest?.hiddenToolScope, "profile-gateable-hidden-tools");
+    assert.equal(manifest?.hiddenToolCount, HIDDEN_TOOL_NAMES.length);
+    assert.equal(manifest?.hiddenTools, undefined);
+    assert.deepEqual(manifest?.hiddenToolsPreview, [...HIDDEN_TOOL_NAMES].slice(0, 8));
+    assert.equal(manifest?.responseControlArgCount, 2);
+    assert.deepEqual(manifest?.responseControlArgsPreview, ["evidenceLevel", "maxOutputTokens"]);
+    assert.equal(manifest?.responseControlArgsExcludedFromPlanIdentity, true);
+    assert.equal(manifest?.planIdentityExcludedArgCount, 2);
+    assert.equal(manifest?.planIdentityExcludedArgs, undefined);
+    assert.deepEqual(manifest?.planIdentityExcludedArgsPreview, ["evidenceLevel", "maxOutputTokens"]);
+    assert.equal(manifest?.currentProfileGate?.profileGateToolScope, "profile-gateable-hidden-tools");
+    assert.equal(manifest?.currentProfileGate?.excludedExplicitEnvOnlyToolCount, 1);
+    assert.equal(manifest?.currentProfileGate?.excludedExplicitEnvOnlyTools, undefined);
+    assert.deepEqual(manifest?.currentProfileGate?.excludedExplicitEnvOnlyToolsPreview, ["audit.query"]);
+    assert.equal(manifest?.currentProfileGate?.allProfileGateableHiddenTools, false);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server keeps env-only audit query hidden while returning compact recovery evidence", async () => {
+  const server = createServer();
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.some((tool) => tool.name === "audit.query"), false);
+
+    const result = await client.callTool({
+      name: "audit.query",
+      arguments: {}
+    });
+    assert.equal(result.isError, true);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    assert.equal(firstContent?.type, "text");
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+      data?: unknown;
+      error?: { code?: string };
+      evidence?: {
+        explicitEnvOnly?: boolean;
+        profileGateable?: boolean;
+        profileGateProfileCount?: number;
+        profileGateProfiles?: string[];
+        profileGateProfilesPreview?: string[];
+        recoverySummary?: { nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; profileGateProfiles?: string[]; profileGateProfileCount?: number; profileGateProfilesPreview?: string[] };
+      };
+      evidenceLevel?: string;
+      outputBudget?: { evidenceLevel?: string; dataIncluded?: boolean };
+    };
+    assert.equal(payload.evidenceLevel, "summary");
+    assert.equal(payload.data, undefined);
+    assert.equal(payload.error?.code, "capability_disabled");
+    assert.equal(payload.outputBudget?.evidenceLevel, "summary");
+    assert.equal(payload.outputBudget?.dataIncluded, false);
+    assert.equal(payload.evidence?.explicitEnvOnly, true);
+    assert.equal(payload.evidence?.profileGateable, false);
+    assert.equal(payload.evidence?.profileGateProfileCount, 0);
+    assert.equal(payload.evidence?.profileGateProfiles, undefined);
+    assert.deepEqual(payload.evidence?.profileGateProfilesPreview, []);
+    assert.equal(payload.evidence?.recoverySummary?.nextInputPath, "env.WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY");
+    assert.equal(payload.evidence?.recoverySummary?.nextInputValue, "1");
+    assert.equal(payload.evidence?.recoverySummary?.nextInputFeasible, false);
+    assert.equal(payload.evidence?.recoverySummary?.profileGateProfiles, undefined);
+    assert.equal(payload.evidence?.recoverySummary?.profileGateProfileCount, 0);
+    assert.deepEqual(payload.evidence?.recoverySummary?.profileGateProfilesPreview, []);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp summary evidence level keeps preflight recovery compact", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const result = await runtime.runTool("exec.run", { argv: ["whoami"] });
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, "capability_disabled");
+
+  const summary = applyEvidenceLevel(result, "summary");
+  assert.equal(summary.data, undefined);
+  const planSummary = summary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string; plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[] };
+  assert.equal(planSummary.status, "plan-blocked");
+  assert.equal(planSummary.blockedReason, "capability");
+  assert.equal(planSummary.recommendedAction, "enable-capability");
+  assert.equal(planSummary.plannedTools, undefined);
+  assert.equal(planSummary.plannedToolCount, 1);
+  assert.deepEqual(planSummary.plannedToolsPreview, ["exec.run"]);
+  const auditSummary = summary.evidence.auditSummary as { state?: string; required?: boolean; willWrite?: boolean; written?: boolean; reason?: string };
+  assert.equal(auditSummary.state, "skipped-plan-blocked");
+  assert.equal(auditSummary.required, false);
+  assert.equal(auditSummary.willWrite, false);
+  assert.equal(auditSummary.written, false);
+  assert.equal(auditSummary.reason, "capability_disabled");
+  const recoverySummary = summary.evidence.recoverySummary as { action?: string; recoveryState?: string; nextTool?: string; nextEvidenceLevel?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string; profileGateProfiles?: string[]; profileGateProfileCount?: number; profileGateProfilesPreview?: string[] };
+  assert.equal(recoverySummary.action, "refresh-plan");
+  assert.equal(recoverySummary.recoveryState, "refresh-plan");
+  assert.equal(recoverySummary.nextTool, "same-tool");
+  assert.equal(recoverySummary.nextEvidenceLevel, "summary");
+  assert.equal(recoverySummary.nextInputPath, "env.WINDOWS_CONTROL_MCP_ENABLE_EXEC");
+  assert.equal(recoverySummary.nextInputValue, "1");
+  assert.equal(recoverySummary.nextInputFeasible, false);
+  assert.equal(recoverySummary.nextRetryClass, "plan-refresh");
+  assert.equal(recoverySummary.profileGateProfiles, undefined);
+  assert.equal(recoverySummary.profileGateProfileCount, 2);
+  assert.deepEqual(recoverySummary.profileGateProfilesPreview, ["system-auto", "dev-auto"]);
+  const executionSummary = summary.evidence.executionSummary as { state?: string; stepsRun?: number; failedStep?: string; errorCode?: string };
+  assert.equal(executionSummary.state, "blocked");
+  assert.equal(executionSummary.stepsRun, 0);
+  assert.equal(executionSummary.failedStep, "exec.run");
+  assert.equal(executionSummary.errorCode, "capability_disabled");
+
+  const standard = applyEvidenceLevel(result, "standard");
+  const standardPlan = standard.evidence.planSummary as { plannedTools?: string[] };
+  assert.deepEqual(standardPlan.plannedTools, ["exec.run"]);
+});
+
+test("mcp summary evidence level keeps automation.step compact while debug preserves data", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-summary-"));
+  try {
+    const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir });
+    const result = await runtime.runTool("automation.step", {
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+      },
+      action: { type: "preview" },
+      verify: { expected: { route: "guarded-point", minConfidence: 1, maxStalenessMs: 0, previewCaptureReliable: false } }
+    });
+    assert.equal(result.ok, true);
+
+    const summary = applyEvidenceLevel(result, "summary");
+    assert.equal(summary.evidenceLevel, "summary");
+    assert.equal(summary.data, undefined);
+    assert.equal(summary.summary?.dryRun, undefined);
+    assert.equal(typeof summary.summary?.planId, "string");
+    assert.equal(summary.summary?.planAccepted, true);
+    assert.equal(summary.summary?.stepResults, undefined);
+    assert.equal(summary.summary?.plannedStepResults, undefined);
+    assert.equal(summary.summary?.resolvedTarget, undefined);
+    assert.equal(summary.summary?.actionResult, undefined);
+    assert.equal(summary.summary?.auditRequired, true);
+    const summaryAudit = summary.summary?.auditSummary as { state?: string; required?: boolean; willWrite?: boolean; written?: boolean; reason?: string; outcome?: string; auditId?: string };
+    assert.equal(summaryAudit.state, "written");
+    assert.equal(summaryAudit.required, true);
+    assert.equal(summaryAudit.willWrite, true);
+    assert.equal(summaryAudit.written, true);
+    assert.equal(summaryAudit.reason, "success");
+    assert.equal(summaryAudit.outcome, "success");
+    assert.equal(typeof summaryAudit.auditId, "string");
+    const summaryRecovery = summary.summary?.recoverySummary as { status?: string; action?: string; recoveryState?: string; retryable?: boolean; nextPlanRequired?: boolean };
+    assert.equal(summaryRecovery.status, "not-needed");
+    assert.equal(summaryRecovery.action, "none");
+    assert.equal(summaryRecovery.recoveryState, "not-needed");
+    assert.equal(summaryRecovery.retryable, false);
+    assert.equal(summaryRecovery.nextPlanRequired, false);
+    const summaryExecution = summary.summary?.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number | null; lastStep?: string };
+    assert.equal(summaryExecution.state, "completed");
+    assert.equal(summaryExecution.stepsRun, 3);
+    assert.equal(summaryExecution.stoppedAt, null);
+    assert.equal(summaryExecution.lastStep, "automation.verify");
+    assert.equal(summary.summary?.verificationStatus, "passed");
+    const summaryPlan = summary.summary?.planSummary as { status?: string; readyToRun?: boolean; willExecute?: boolean; blockedReason?: string | null; recommendedAction?: string; plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[]; expectedVerificationRequired?: boolean; expectedCheckCount?: number; expectedCheckNames?: string[]; expectedCheckNameCount?: number; expectedCheckNamesPreview?: string[]; screenshotRequested?: boolean };
+    assert.equal(summaryPlan.status, "ready");
+    assert.equal(summaryPlan.readyToRun, true);
+    assert.equal(summaryPlan.willExecute, true);
+    assert.equal(summaryPlan.blockedReason, null);
+    assert.equal(summaryPlan.recommendedAction, "execute");
+    assert.equal(summaryPlan.plannedTools, undefined);
+    assert.equal(summaryPlan.plannedToolCount, 3);
+    assert.deepEqual(summaryPlan.plannedToolsPreview, ["target.resolve", "target.preview", "automation.verify"]);
+    assert.equal(summaryPlan.expectedVerificationRequired, true);
+    assert.equal(summaryPlan.expectedCheckCount, 4);
+    assert.equal(summaryPlan.expectedCheckNames, undefined);
+    assert.equal(summaryPlan.expectedCheckNameCount, 4);
+    assert.deepEqual(summaryPlan.expectedCheckNamesPreview, ["route", "minConfidence", "maxStalenessMs", "previewCaptureReliable"]);
+    assert.equal(summaryPlan.screenshotRequested, false);
+    const summaryVerification = summary.summary?.verification as { status?: string; checks?: unknown[] };
+    assert.equal(summaryVerification.status, "passed");
+    assert.equal(summaryVerification.checks, undefined);
+    assert.equal(summary.summary?.verificationCheckCount, 4);
+    assert.equal(summary.summary?.verificationFailedCount, 0);
+    const summaryChecks = summary.summary?.verificationChecks as Array<{ name?: string; passed?: boolean; expected?: unknown; actual?: unknown }>;
+    assert.deepEqual(summaryChecks.map((check) => check.name), ["route", "minConfidence", "maxStalenessMs", "previewCaptureReliable"]);
+    assert.deepEqual(summaryChecks.map((check) => check.passed), [true, true, true, true]);
+    assert.equal("provider" in summaryChecks[0], false);
+    const summaryBudget = summary.summary?.budget as { maxSteps?: number; plannedSteps?: number; plannedScreenshots?: number };
+    assert.equal(summaryBudget.maxSteps, 4);
+    assert.equal(summaryBudget.plannedSteps, 3);
+    assert.equal(summaryBudget.plannedScreenshots, 0);
+    const summaryTarget = summary.summary?.targetSummary as { route?: string; actionEligible?: boolean; confidence?: number; bounds?: { left?: number; top?: number; width?: number; height?: number } };
+    assert.equal(summaryTarget.route, "guarded-point");
+    assert.equal(summaryTarget.actionEligible, false);
+    assert.equal(summaryTarget.confidence, 1);
+    assert.equal(summaryTarget.bounds?.left, 4);
+    assert.equal(summaryTarget.bounds?.top, 5);
+    assert.equal(summaryTarget.bounds?.width, 1);
+    assert.equal(summaryTarget.bounds?.height, 1);
+    const summaryAction = summary.summary?.actionSummary as { type?: string; provider?: string; captureReliable?: boolean };
+    assert.equal(summaryAction.type, "preview");
+    assert.equal(summaryAction.provider, "point-guard");
+    assert.equal(summaryAction.captureReliable, false);
+    const summaryStep = summary.summary?.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; plannedTools?: string[]; runTools?: string[]; lastTool?: string };
+    assert.equal(summaryStep.plannedCount, 3);
+    assert.equal(summaryStep.runCount, 3);
+    assert.equal(summaryStep.failedCount, 0);
+    assert.deepEqual(summaryStep.plannedTools, ["target.resolve", "target.preview", "automation.verify"]);
+    assert.deepEqual(summaryStep.runTools, ["target.resolve", "target.preview", "automation.verify"]);
+    assert.equal(summaryStep.lastTool, "automation.verify");
+    const summaryPolicy = summary.summary?.policyClassification as { level?: string; auditRequired?: boolean };
+    assert.equal(summaryPolicy.level, "observe-only");
+    assert.equal(summaryPolicy.auditRequired, true);
+    assert.deepEqual(summary.evidence.auditSummary, summary.summary?.auditSummary);
+    assert.deepEqual(summary.evidence.recoverySummary, summary.summary?.recoverySummary);
+    assert.deepEqual(summary.evidence.executionSummary, summary.summary?.executionSummary);
+    const evidenceStepSummary = summary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; plannedTools?: string[]; runTools?: string[]; lastTool?: string };
+    assert.equal(evidenceStepSummary.plannedCount, 3);
+    assert.equal(evidenceStepSummary.runCount, 3);
+    assert.equal(evidenceStepSummary.failedCount, 0);
+    assert.deepEqual(evidenceStepSummary.plannedTools, ["target.resolve", "target.preview", "automation.verify"]);
+    assert.deepEqual(evidenceStepSummary.runTools, ["automation.verify"]);
+    assert.equal(evidenceStepSummary.lastTool, "automation.verify");
+    assert.equal(summary.evidence.stepResults, undefined);
+    assert.equal(summary.evidence.plannedStepResults, undefined);
+    assert.equal(summary.evidence.auditPath, undefined);
+    assert.equal(summary.evidence.auditPathPresent, true);
+
+    const debug = applyEvidenceLevel(result, "debug");
+    assert.equal(debug.evidenceLevel, "debug");
+    assert.equal(debug.data?.dryRun, undefined);
+    assert.equal(debug.data?.planId, summary.summary?.planId);
+    assert.equal(Array.isArray(debug.data?.stepResults), true);
+    assert.equal(Array.isArray(debug.data?.plannedStepResults), true);
+    assert.equal(debug.data?.verificationStatus, "passed");
+    assert.equal(Array.isArray(debug.data?.verificationChecks), true);
+    const debugVerification = debug.data?.verification as { checks?: unknown[] };
+    assert.equal(Array.isArray(debugVerification.checks), true);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level bounds verification check previews", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-check-preview-"));
+  try {
+    const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir });
+    const result = await runtime.runTool("automation.step", {
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+      },
+      action: { type: "preview" },
+      verify: {
+        expected: {
+          route: "dom",
+          actionEligible: true,
+          minConfidence: 1.1,
+          maxStalenessMs: 0,
+          previewCaptureReliable: true,
+          actionType: "click",
+          actionProvider: "dom"
+        }
+      }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error?.code, "verification_failed");
+
+    const summary = applyEvidenceLevel(result, "summary");
+    assert.equal(summary.data, undefined);
+    assert.equal(summary.evidence.verificationStatus, "failed");
+    const evidenceAudit = summary.evidence.auditSummary as { state?: string; required?: boolean; willWrite?: boolean; written?: boolean; reason?: string; outcome?: string };
+    assert.equal(evidenceAudit.state, "written");
+    assert.equal(evidenceAudit.required, true);
+    assert.equal(evidenceAudit.willWrite, true);
+    assert.equal(evidenceAudit.written, true);
+    assert.equal(evidenceAudit.reason, "failure");
+    assert.equal(evidenceAudit.outcome, "failure");
+    const evidenceRecovery = summary.evidence.recoverySummary as { status?: string; action?: string; retryable?: boolean; reason?: string; failedStep?: string; failedCheckNames?: string[]; failedCheckNameCount?: number; failedCheckNamesPreview?: string[]; nextPlanRequired?: boolean };
+    assert.equal(evidenceRecovery.status, "recommended");
+    assert.equal(evidenceRecovery.action, "refine-verification");
+    assert.equal(evidenceRecovery.retryable, true);
+    assert.equal(evidenceRecovery.reason, "verification_failed");
+    assert.equal(evidenceRecovery.failedStep, "automation.verify");
+    assert.equal(evidenceRecovery.failedCheckNames, undefined);
+    assert.equal(evidenceRecovery.failedCheckNameCount, 6);
+    assert.deepEqual(evidenceRecovery.failedCheckNamesPreview, ["route", "actionEligible", "minConfidence", "previewCaptureReliable", "actionType", "actionProvider"]);
+    assert.equal(evidenceRecovery.nextPlanRequired, false);
+    const evidenceExecution = summary.evidence.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number; failedStep?: string; errorCode?: string; lastStep?: string };
+    assert.equal(evidenceExecution.state, "stopped");
+    assert.equal(evidenceExecution.stepsRun, 3);
+    assert.equal(evidenceExecution.stoppedAt, 2);
+    assert.equal(evidenceExecution.failedStep, "automation.verify");
+    assert.equal(evidenceExecution.errorCode, "verification_failed");
+    assert.equal(evidenceExecution.lastStep, "automation.verify");
+    assert.equal(summary.evidence.verificationCheckCount, 7);
+    assert.equal(summary.evidence.verificationFailedCount, 6);
+    assert.equal(summary.evidence.verificationFailedCheckNames, undefined);
+    assert.equal(summary.evidence.verificationFailedCheckNameCount, 6);
+    assert.deepEqual(summary.evidence.verificationFailedCheckNamesPreview, ["route", "actionEligible", "minConfidence", "previewCaptureReliable", "actionType", "actionProvider"]);
+    const evidenceChecks = summary.evidence.verificationChecks as Array<{ name?: string; passed?: boolean }>;
+    assert.equal(evidenceChecks.length, 4);
+    assert.deepEqual(evidenceChecks.map((check) => check.name), ["route", "actionEligible", "minConfidence", "maxStalenessMs"]);
+    const evidenceStep = summary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; failedSteps?: Array<{ index?: number; tool?: string; errorCode?: string }> };
+    assert.equal(evidenceStep.plannedCount, 3);
+    assert.equal(evidenceStep.runCount, 3);
+    assert.equal(evidenceStep.failedCount, 1);
+    assert.deepEqual(evidenceStep.failedSteps, [{ index: 2, tool: "automation.verify", errorCode: "verification_failed" }]);
+    assert.equal(summary.evidence.stepResults, undefined);
+    assert.equal(summary.evidence.plannedStepResults, undefined);
+
+    const debug = applyEvidenceLevel(result, "debug");
+    const debugChecks = debug.evidence.verificationChecks as unknown[];
+    assert.equal(debugChecks.length, 7);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level keeps action preflight failure compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-action-preflight-"));
+  try {
+    const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir });
+    const result = await runtime.runTool("automation.step", {
+      reason: "unit mcp action preflight",
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+      },
+      action: { type: "click" }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error?.code, "intrusive_fallback_required");
+
+    const summary = applyEvidenceLevel(result, "summary");
+    assert.equal(summary.data, undefined);
+    assert.equal(summary.evidence.actionEligible, false);
+    assert.equal(summary.evidence.actionPreflight, "actionEligibility");
+    assert.equal(summary.evidence.route, "guarded-point");
+    assert.equal(summary.evidence.stepResults, undefined);
+    assert.equal(summary.evidence.auditPath, undefined);
+    assert.equal(summary.evidence.auditPathPresent, true);
+    const evidenceAudit = summary.evidence.auditSummary as { state?: string; required?: boolean; willWrite?: boolean; written?: boolean; reason?: string; outcome?: string; auditId?: string };
+    assert.equal(evidenceAudit.state, "written");
+    assert.equal(evidenceAudit.required, true);
+    assert.equal(evidenceAudit.willWrite, true);
+    assert.equal(evidenceAudit.written, true);
+    assert.equal(evidenceAudit.reason, "failure");
+    assert.equal(evidenceAudit.outcome, "failure");
+    assert.equal(typeof evidenceAudit.auditId, "string");
+    const evidenceRecovery = summary.evidence.recoverySummary as { action?: string; recoveryState?: string; reason?: string; failedStep?: string; nextPlanRequired?: boolean; nextInputPath?: string; nextInputPaths?: string[]; nextInputPathCount?: number; nextInputPathsPreview?: string[]; nextInputFeasible?: boolean };
+    assert.equal(evidenceRecovery.action, "refine-target");
+    assert.equal(evidenceRecovery.recoveryState, "refine-action-target");
+    assert.equal(evidenceRecovery.reason, "intrusive_fallback_required");
+    assert.equal(evidenceRecovery.failedStep, "action.click");
+    assert.equal(evidenceRecovery.nextPlanRequired, false);
+    assert.equal(evidenceRecovery.nextInputPath, "resolve.query");
+    assert.equal(evidenceRecovery.nextInputPaths, undefined);
+    assert.equal(evidenceRecovery.nextInputPathCount, 3);
+    assert.deepEqual(evidenceRecovery.nextInputPathsPreview, ["resolve.kind", "resolve.query", "action.type"]);
+    assert.equal(evidenceRecovery.nextInputFeasible, false);
+    const evidenceExecution = summary.evidence.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number; failedStep?: string; errorCode?: string; lastStep?: string };
+    assert.equal(evidenceExecution.state, "stopped");
+    assert.equal(evidenceExecution.stepsRun, 2);
+    assert.equal(evidenceExecution.stoppedAt, 1);
+    assert.equal(evidenceExecution.failedStep, "action.click");
+    assert.equal(evidenceExecution.errorCode, "intrusive_fallback_required");
+    assert.equal(evidenceExecution.lastStep, "action.click");
+    const evidenceStep = summary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; failedSteps?: Array<{ index?: number; tool?: string; errorCode?: string }> };
+    assert.equal(evidenceStep.plannedCount, 2);
+    assert.equal(evidenceStep.runCount, 2);
+    assert.equal(evidenceStep.failedCount, 1);
+    assert.deepEqual(evidenceStep.failedSteps, [{ index: 1, tool: "action.click", errorCode: "intrusive_fallback_required" }]);
+
+    const debug = applyEvidenceLevel(result, "debug");
+    assert.equal(Array.isArray(debug.evidence.stepResults), true);
+    assert.equal(typeof debug.evidence.auditPath, "string");
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level bounds target refinement path previews", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const runtimeHooks = runtime as unknown as {
+    targetResolve: (...args: unknown[]) => unknown;
+  };
+  runtimeHooks.targetResolve = () => ({
+    ok: false,
+    capability: "target.resolve",
+    provider: "dom",
+    durationMs: 1,
+    traceId: "trace-mcp-target-refinement",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: { provider: "dom" },
+    error: {
+      code: "target_not_found",
+      message: "DOM target was not found",
+      capability: "target.resolve",
+      provider: "dom",
+      recoverable: true,
+      nextAction: "Refine selector/text/role."
+    }
+  });
+
+  const result = await runtime.runTool("automation.step", {
+    resolve: {
+      kind: "dom",
+      query: { selector: "#missing", text: "Save" }
+    },
+    action: { type: "preview" }
+  });
+  assert.equal(result.ok, false);
+  const summary = applyEvidenceLevel(result, "summary");
+  const recoverySummary = summary.evidence.recoverySummary as { nextInputPaths?: string[]; nextInputPathCount?: number; nextInputPathsPreview?: string[] };
+  assert.equal(recoverySummary.nextInputPaths, undefined);
+  assert.equal(recoverySummary.nextInputPathCount, 5);
+  assert.deepEqual(recoverySummary.nextInputPathsPreview, ["resolve.kind", "resolve.query.selector", "resolve.query.text", "resolve.query.role", "action.type"]);
+
+  const debug = applyEvidenceLevel(result, "debug");
+  const debugRecovery = debug.evidence.recoverySummary as { nextInputPaths?: string[] };
+  assert.deepEqual(debugRecovery.nextInputPaths, ["resolve.kind", "resolve.query.selector", "resolve.query.text", "resolve.query.role", "action.type"]);
+});
+
+test("mcp summary evidence level exposes scalar provider diagnostic input hints", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const runtimeHooks = runtime as unknown as {
+    targetResolve: (...args: unknown[]) => unknown;
+  };
+  runtimeHooks.targetResolve = () => ({
+    ok: false,
+    capability: "target.resolve",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-mcp-provider-diagnostic-input",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: { provider: "windows-host" },
+    error: {
+      code: "provider_unavailable",
+      message: "provider unavailable",
+      capability: "target.resolve",
+      provider: "windows-host",
+      recoverable: true,
+      nextAction: "Check provider.health."
+    }
+  });
+
+  const result = await runtime.runTool("automation.step", {
+    resolve: {
+      kind: "uia",
+      query: { name: "Save" }
+    },
+    action: { type: "click" }
+  });
+  assert.equal(result.ok, false);
+
+  const summary = applyEvidenceLevel(result, "summary");
+  const recoverySummary = summary.evidence.recoverySummary as { nextDiagnosticTool?: string; nextDiagnosticInputPath?: string; nextDiagnosticInputValue?: string; nextDiagnosticInputFeasible?: boolean; nextDiagnosticProviders?: string[]; nextDiagnosticProviderCount?: number; nextDiagnosticProvidersPreview?: string[] };
+  assert.equal(recoverySummary.nextDiagnosticTool, "provider.health");
+  assert.equal(recoverySummary.nextDiagnosticInputPath, "providers");
+  assert.equal(recoverySummary.nextDiagnosticInputValue, "windows-host");
+  assert.equal(recoverySummary.nextDiagnosticInputFeasible, true);
+  assert.equal(recoverySummary.nextDiagnosticProviders, undefined);
+  assert.equal(recoverySummary.nextDiagnosticProviderCount, 1);
+  assert.deepEqual(recoverySummary.nextDiagnosticProvidersPreview, ["windows-host"]);
+});
+
+test("mcp summary evidence level keeps workflow failure recovery compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-workflow-failure-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const result = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow failure",
+      steps: [
+        { tool: "health", arguments: {} },
+        { tool: "observe.snapshot", arguments: { sessionId: "missing" } }
+      ]
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error?.code, "target_not_found");
+
+    const summary = applyEvidenceLevel(result, "summary");
+    assert.equal(summary.data, undefined);
+    assert.equal(summary.evidence.stepResults, undefined);
+    assert.equal(summary.evidence.auditPath, undefined);
+    assert.equal(summary.evidence.auditPathPresent, true);
+    const recoverySummary = summary.evidence.recoverySummary as { action?: string; nextTool?: string; nextEvidenceLevel?: string; failedStep?: string };
+    assert.equal(recoverySummary.action, "inspect-step-results");
+    assert.equal(recoverySummary.nextTool, "workflow.run");
+    assert.equal(recoverySummary.nextEvidenceLevel, "standard");
+    assert.equal(recoverySummary.failedStep, "observe.snapshot");
+    const executionSummary = summary.evidence.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number; failedStep?: string; errorCode?: string };
+    assert.equal(executionSummary.state, "stopped");
+    assert.equal(executionSummary.stepsRun, 2);
+    assert.equal(executionSummary.stoppedAt, 1);
+    assert.equal(executionSummary.failedStep, "observe.snapshot");
+    assert.equal(executionSummary.errorCode, "target_not_found");
+    const stepSummary = summary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; failedSteps?: Array<{ index?: number; tool?: string; errorCode?: string }> };
+    assert.equal(stepSummary.plannedCount, 2);
+    assert.equal(stepSummary.runCount, 2);
+    assert.equal(stepSummary.failedCount, 1);
+    assert.deepEqual(stepSummary.failedSteps, [{ index: 1, tool: "observe.snapshot", errorCode: "target_not_found" }]);
+
+    const standard = applyEvidenceLevel(result, "standard");
+    assert.equal(Array.isArray(standard.evidence.stepResults), true);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level keeps automation.step plan gate compact", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const args = {
+    resolve: {
+      kind: "point",
+      query: { x: 4, y: 5 },
+      guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+    },
+    action: { type: "preview" }
+  };
+  const planned = await runtime.runTool("automation.step", {
+    ...args,
+    dryRun: true,
+    reason: "unit mcp step dry run"
+  });
+  assert.equal(planned.ok, true);
+  const drySummary = applyEvidenceLevel(planned, "summary");
+  assert.equal(drySummary.data, undefined);
+  assert.equal(drySummary.evidence.planId, planned.data?.planId);
+  assert.equal(drySummary.evidence.auditPath, undefined);
+  assert.equal(drySummary.evidence.auditPathPresent, undefined);
+  assert.equal(drySummary.evidence.dryRun, true);
+  const dryPlan = drySummary.evidence.planSummary as { status?: string; readyToRun?: boolean; willExecute?: boolean; plannedToolCount?: number; plannedToolsPreview?: string[] };
+  assert.equal(dryPlan.status, "ready");
+  assert.equal(dryPlan.readyToRun, true);
+  assert.equal(dryPlan.willExecute, false);
+  assert.equal(dryPlan.plannedToolCount, 2);
+  assert.deepEqual(dryPlan.plannedToolsPreview, ["target.resolve", "target.preview"]);
+  const dryRecovery = drySummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string };
+  assert.equal(dryRecovery.action, "submit-plan");
+  assert.equal(dryRecovery.nextTool, "automation.step");
+  assert.equal(dryRecovery.nextInputPath, "expectedPlanId");
+  assert.equal(dryRecovery.nextInputValue, planned.data?.planId);
+  assert.equal(dryRecovery.nextInputFeasible, true);
+  assert.equal(dryRecovery.nextRetryClass, "plan-refresh");
+  const dryStepSummary = drySummary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; plannedTools?: string[] };
+  assert.equal(dryStepSummary.plannedCount, 2);
+  assert.equal(dryStepSummary.runCount, 0);
+  assert.equal(dryStepSummary.failedCount, 0);
+  assert.deepEqual(dryStepSummary.plannedTools, ["target.resolve", "target.preview"]);
+
+  const rejected = await runtime.runTool("automation.step", {
+    ...args,
+    expectedPlanId: "unit-mcp-step-plan-mismatch"
+  });
+  assert.equal(rejected.ok, false);
+  const rejectedSummary = applyEvidenceLevel(rejected, "summary");
+  assert.equal(rejectedSummary.data, undefined);
+  assert.equal(rejectedSummary.evidence.planId, rejected.evidence.planId);
+  assert.equal(rejectedSummary.evidence.expectedPlanId, "unit-mcp-step-plan-mismatch");
+  assert.equal(rejectedSummary.evidence.planAccepted, false);
+  assert.equal(rejectedSummary.evidence.auditPath, undefined);
+  assert.equal(rejectedSummary.evidence.auditPathPresent, undefined);
+  const rejectedPlan = rejectedSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string; plannedToolCount?: number; plannedToolsPreview?: string[] };
+  assert.equal(rejectedPlan.status, "plan-blocked");
+  assert.equal(rejectedPlan.blockedReason, "expectedPlanId");
+  assert.equal(rejectedPlan.recommendedAction, "refresh-plan");
+  assert.equal(rejectedPlan.plannedToolCount, 2);
+  assert.deepEqual(rejectedPlan.plannedToolsPreview, ["target.resolve", "target.preview"]);
+  const rejectedRecovery = rejectedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+  assert.equal(rejectedRecovery.action, "refresh-plan");
+  assert.equal(rejectedRecovery.nextTool, "automation.step");
+  assert.equal(rejectedRecovery.nextInputPath, "expectedPlanId");
+  assert.equal(rejectedRecovery.nextInputValue, rejected.evidence.planId);
+  assert.equal(rejectedRecovery.nextInputFeasible, true);
+  assert.equal(rejectedRecovery.nextRetryClass, "plan-refresh");
+  assert.equal(rejectedRecovery.failedStep, "plan");
+  const rejectedExecution = rejectedSummary.evidence.executionSummary as { state?: string; stepsRun?: number; failedStep?: string; errorCode?: string };
+  assert.equal(rejectedExecution.state, "blocked");
+  assert.equal(rejectedExecution.stepsRun, 0);
+  assert.equal(rejectedExecution.failedStep, "plan");
+  assert.equal(rejectedExecution.errorCode, "validation_failed");
+});
+
+test("mcp summary evidence level keeps workflow plan gate compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-workflow-plan-gate-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const planned = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow dry run",
+      dryRun: true,
+      steps: [
+        { tool: "health", arguments: {} },
+        { tool: "capabilities.list", arguments: {} }
+      ]
+    });
+    assert.equal(planned.ok, true);
+    const drySummary = applyEvidenceLevel(planned, "summary");
+    assert.equal(drySummary.data, undefined);
+    assert.equal(drySummary.evidence.auditPath, undefined);
+    assert.equal(drySummary.evidence.auditPathPresent, undefined);
+    assert.equal(drySummary.evidence.dryRun, true);
+    const dryRecovery = drySummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string };
+    assert.equal(dryRecovery.action, "submit-plan");
+    assert.equal(dryRecovery.nextTool, "workflow.run");
+    assert.equal(dryRecovery.nextInputPath, "expectedPlanId");
+    assert.equal(dryRecovery.nextInputValue, planned.data?.planId);
+    assert.equal(dryRecovery.nextInputFeasible, true);
+    assert.equal(dryRecovery.nextRetryClass, "plan-refresh");
+    const dryStepSummary = drySummary.evidence.stepSummary as { plannedCount?: number; runCount?: number; failedCount?: number; plannedTools?: string[] };
+    assert.equal(dryStepSummary.plannedCount, 2);
+    assert.equal(dryStepSummary.runCount, 0);
+    assert.equal(dryStepSummary.failedCount, 0);
+    assert.deepEqual(dryStepSummary.plannedTools, ["health", "capabilities.list"]);
+
+    const rejected = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow reject",
+      expectedPlanId: planned.data?.planId,
+      steps: [
+        { tool: "health", arguments: {} }
+      ]
+    });
+    assert.equal(rejected.ok, false);
+    const rejectedSummary = applyEvidenceLevel(rejected, "summary");
+    assert.equal(rejectedSummary.data, undefined);
+    assert.equal(rejectedSummary.evidence.auditPath, undefined);
+    assert.equal(rejectedSummary.evidence.auditPathPresent, undefined);
+    assert.equal(rejectedSummary.evidence.planAccepted, false);
+    const rejectedPlan = rejectedSummary.evidence.planSummary as { status?: string; blockedReason?: string; plannedToolCount?: number; plannedToolsPreview?: string[] };
+    assert.equal(rejectedPlan.status, "plan-blocked");
+    assert.equal(rejectedPlan.blockedReason, "expectedPlanId");
+    assert.equal(rejectedPlan.plannedToolCount, 1);
+    assert.deepEqual(rejectedPlan.plannedToolsPreview, ["health"]);
+    const rejectedRecovery = rejectedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextRetryClass?: string; failedStep?: string };
+    assert.equal(rejectedRecovery.action, "refresh-plan");
+    assert.equal(rejectedRecovery.nextTool, "workflow.run");
+    assert.equal(rejectedRecovery.nextInputPath, "expectedPlanId");
+    assert.equal(rejectedRecovery.nextInputValue, rejected.evidence.planId);
+    assert.equal(rejectedRecovery.nextRetryClass, "plan-refresh");
+    assert.equal(rejectedRecovery.failedStep, "plan");
+    const standard = applyEvidenceLevel(rejected, "standard");
+    assert.equal(standard.evidence.expectedPlanId, planned.data?.planId);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level keeps workflow preflight gates compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-workflow-preflight-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const denied = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow allowlist",
+      steps: [
+        { tool: "pointer.click", arguments: { x: 1, y: 1 } }
+      ]
+    });
+    assert.equal(denied.ok, false);
+    const deniedSummary = applyEvidenceLevel(denied, "summary");
+    assert.equal(deniedSummary.data, undefined);
+    assert.equal(deniedSummary.evidence.auditPath, undefined);
+    const deniedPlan = deniedSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string; plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[] };
+    assert.equal(deniedPlan.status, "plan-blocked");
+    assert.equal(deniedPlan.blockedReason, "workflowAllowlist");
+    assert.equal(deniedPlan.recommendedAction, "refresh-plan");
+    assert.equal(deniedPlan.plannedTools, undefined);
+    assert.equal(deniedPlan.plannedToolCount, 1);
+    assert.deepEqual(deniedPlan.plannedToolsPreview, ["pointer.click"]);
+    const deniedRecovery = deniedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(deniedRecovery.action, "refine-target");
+    assert.equal(deniedRecovery.nextTool, "workflow.run");
+    assert.equal(deniedRecovery.nextInputPath, "steps.0.tool");
+    assert.equal(deniedRecovery.nextInputFeasible, false);
+    assert.equal(deniedRecovery.nextRetryClass, "input-refinement");
+    assert.equal(deniedRecovery.failedStep, "steps.0.tool");
+
+    const profileBlocked = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow profile",
+      steps: [
+        { tool: "exec.run", arguments: { argv: [process.execPath, "-e", "console.log('blocked')"] } }
+      ]
+    });
+    assert.equal(profileBlocked.ok, false);
+    const profileSummary = applyEvidenceLevel(profileBlocked, "summary");
+    assert.equal(profileSummary.evidence.auditPath, undefined);
+    const profilePlan = profileSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string; plannedToolCount?: number; plannedToolsPreview?: string[] };
+    assert.equal(profilePlan.status, "plan-blocked");
+    assert.equal(profilePlan.blockedReason, "automationProfile");
+    assert.equal(profilePlan.recommendedAction, "refresh-plan");
+    assert.equal(profilePlan.plannedToolCount, 1);
+    assert.deepEqual(profilePlan.plannedToolsPreview, ["exec.run"]);
+    const profileRecovery = profileSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(profileRecovery.action, "refresh-plan");
+    assert.equal(profileRecovery.nextTool, "workflow.run");
+    assert.equal(profileRecovery.nextInputPath, "automationProfile");
+    assert.equal(profileRecovery.nextInputValue, "system-auto");
+    assert.equal(profileRecovery.nextInputFeasible, false);
+    assert.equal(profileRecovery.nextRetryClass, "plan-refresh");
+    assert.equal(profileRecovery.failedStep, "steps.0.tool");
+
+    const standard = applyEvidenceLevel(denied, "standard");
+    const standardPlan = standard.evidence.planSummary as { plannedTools?: string[] };
+    assert.deepEqual(standardPlan.plannedTools, ["pointer.click"]);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level keeps automation.step replay compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-step-replay-"));
+  try {
+    const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir });
+    const args = {
+      idempotencyKey: "unit-mcp-step-replay",
+      reason: "unit mcp step replay",
+      resolve: {
+        kind: "point",
+        query: { x: 4, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 20, height: 20 }
+      },
+      action: { type: "preview" },
+      verify: { expected: { route: "guarded-point" } }
+    };
+    const first = await runtime.runTool("automation.step", args);
+    assert.equal(first.ok, true);
+    const firstAuditId = (first.evidence.auditSummary as { auditId?: string }).auditId;
+    assert.equal(typeof firstAuditId, "string");
+
+    const replay = await runtime.runTool("automation.step", args);
+    assert.equal(replay.ok, true);
+    const replaySummary = applyEvidenceLevel(replay, "summary");
+    assert.equal(replaySummary.data, undefined);
+    assert.equal(replaySummary.evidence.replay, true);
+    assert.equal(replaySummary.evidence.sourceAuditId, firstAuditId);
+    assert.equal(replaySummary.evidence.auditPath, undefined);
+    assert.equal(replaySummary.evidence.auditPathPresent, undefined);
+    assert.equal(replaySummary.evidence.stepResults, undefined);
+    const replayPlan = replaySummary.evidence.planSummary as { status?: string; recommendedAction?: string; plannedToolCount?: number; plannedToolsPreview?: string[] };
+    assert.equal(replayPlan.status, "replay");
+    assert.equal(replayPlan.recommendedAction, "use-replay");
+    assert.equal(replayPlan.plannedToolCount, 3);
+    assert.deepEqual(replayPlan.plannedToolsPreview, ["target.resolve", "target.preview", "automation.verify"]);
+    const replayAudit = replaySummary.evidence.auditSummary as { state?: string; willWrite?: boolean; written?: boolean; reason?: string };
+    assert.equal(replayAudit.state, "replay-not-written");
+    assert.equal(replayAudit.willWrite, false);
+    assert.equal(replayAudit.written, false);
+    assert.equal(replayAudit.reason, "idempotency-replay");
+    const replayRecovery = replaySummary.evidence.recoverySummary as { action?: string; recoveryState?: string; nextRetryClass?: string };
+    assert.equal(replayRecovery.action, "use-replay");
+    assert.equal(replayRecovery.recoveryState, "use-replay");
+    assert.equal(replayRecovery.nextRetryClass, "none");
+
+    const changed = await runtime.runTool("automation.step", {
+      ...args,
+      reason: "unit mcp step replay changed",
+      resolve: {
+        kind: "point",
+        query: { x: 5, y: 5 },
+        guardBounds: { left: 0, top: 0, width: 20, height: 20 }
+      }
+    });
+    assert.equal(changed.ok, false);
+    const changedSummary = applyEvidenceLevel(changed, "summary");
+    assert.equal(changedSummary.data, undefined);
+    assert.equal(changedSummary.evidence.replay, false);
+    assert.equal(changedSummary.evidence.previousPlanId, first.data?.planId);
+    assert.equal(changedSummary.evidence.sourceAuditId, firstAuditId);
+    assert.equal(changedSummary.evidence.auditPath, undefined);
+    assert.equal(changedSummary.evidence.auditPathPresent, undefined);
+    const changedPlan = changedSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string };
+    assert.equal(changedPlan.status, "plan-blocked");
+    assert.equal(changedPlan.blockedReason, "idempotencyKey");
+    assert.equal(changedPlan.recommendedAction, "change-idempotency-key");
+    const changedRecovery = changedSummary.evidence.recoverySummary as { action?: string; recoveryState?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: null; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(changedRecovery.action, "change-idempotency-key");
+    assert.equal(changedRecovery.recoveryState, "idempotency-conflict");
+    assert.equal(changedRecovery.nextTool, "automation.step");
+    assert.equal(changedRecovery.nextInputPath, "idempotencyKey");
+    assert.equal(changedRecovery.nextInputValue, null);
+    assert.equal(changedRecovery.nextInputFeasible, false);
+    assert.equal(changedRecovery.nextRetryClass, "idempotency-refresh");
+    assert.equal(changedRecovery.failedStep, "plan");
+    const standard = applyEvidenceLevel(changed, "standard");
+    assert.equal(standard.evidence.previousPlanId, first.data?.planId);
+    assert.equal(standard.evidence.sourceAuditId, firstAuditId);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("mcp summary evidence level keeps workflow replay compact", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-mcp-workflow-replay-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const args = {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow replay",
+      idempotencyKey: "unit-mcp-workflow-replay",
+      steps: [
+        { tool: "health", arguments: {} },
+        { tool: "capabilities.list", arguments: {} }
+      ]
+    };
+    const first = await runtime.runTool("workflow.run", args);
+    assert.equal(first.ok, true);
+    const firstAuditId = (first.evidence.auditSummary as { auditId?: string }).auditId;
+    assert.equal(typeof firstAuditId, "string");
+    const replay = await runtime.runTool("workflow.run", args);
+    assert.equal(replay.ok, true);
+    const replaySummary = applyEvidenceLevel(replay, "summary");
+    assert.equal(replaySummary.data, undefined);
+    assert.equal(replaySummary.evidence.replay, true);
+    assert.equal(replaySummary.evidence.sourceAuditId, firstAuditId);
+    assert.equal(replaySummary.evidence.auditPath, undefined);
+    assert.equal(replaySummary.evidence.auditPathPresent, undefined);
+    assert.equal(replaySummary.evidence.stepResults, undefined);
+    const replayPlan = replaySummary.evidence.planSummary as { status?: string; recommendedAction?: string; plannedToolCount?: number; plannedToolsPreview?: string[] };
+    assert.equal(replayPlan.status, "replay");
+    assert.equal(replayPlan.recommendedAction, "use-replay");
+    assert.equal(replayPlan.plannedToolCount, 2);
+    assert.deepEqual(replayPlan.plannedToolsPreview, ["health", "capabilities.list"]);
+    const replayAudit = replaySummary.evidence.auditSummary as { state?: string; willWrite?: boolean; written?: boolean; reason?: string };
+    assert.equal(replayAudit.state, "replay-not-written");
+    assert.equal(replayAudit.willWrite, false);
+    assert.equal(replayAudit.written, false);
+    assert.equal(replayAudit.reason, "idempotency-replay");
+    const replayRecovery = replaySummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextRetryClass?: string };
+    assert.equal(replayRecovery.action, "use-replay");
+    assert.equal(replayRecovery.nextTool, "workflow.run");
+    assert.equal(replayRecovery.nextRetryClass, "none");
+
+    const changed = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit mcp workflow replay changed",
+      idempotencyKey: "unit-mcp-workflow-replay",
+      steps: [
+        { tool: "health", arguments: {} }
+      ]
+    });
+    assert.equal(changed.ok, false);
+    const changedSummary = applyEvidenceLevel(changed, "summary");
+    assert.equal(changedSummary.data, undefined);
+    assert.equal(changedSummary.evidence.replay, false);
+    assert.equal(changedSummary.evidence.sourceAuditId, firstAuditId);
+    assert.equal(changedSummary.evidence.auditPath, undefined);
+    const changedPlan = changedSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string };
+    assert.equal(changedPlan.status, "plan-blocked");
+    assert.equal(changedPlan.blockedReason, "idempotencyKey");
+    assert.equal(changedPlan.recommendedAction, "change-idempotency-key");
+    const changedRecovery = changedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(changedRecovery.action, "change-idempotency-key");
+    assert.equal(changedRecovery.nextTool, "workflow.run");
+    assert.equal(changedRecovery.nextInputPath, "idempotencyKey");
+    assert.equal(changedRecovery.nextInputFeasible, false);
+    assert.equal(changedRecovery.nextRetryClass, "idempotency-refresh");
+    assert.equal(changedRecovery.failedStep, "plan");
+    const standard = applyEvidenceLevel(changed, "standard");
+    assert.equal(standard.evidence.previousPlanId, first.data?.planId);
+    assert.equal(standard.evidence.sourceAuditId, firstAuditId);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
 });

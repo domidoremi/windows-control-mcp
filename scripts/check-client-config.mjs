@@ -70,7 +70,7 @@ console.log(JSON.stringify({
     command: nodeCommand,
     args: [serverPath],
     env: {
-      WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1",
+      WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
       WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
     }
   }

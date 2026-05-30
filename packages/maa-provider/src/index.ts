@@ -177,6 +177,7 @@ function safeWorkerEnv(env: RuntimeEnv): RuntimeEnv {
 
 function maaTarget(route: "maa-ocr" | "maa-template", query: JsonObject, mode: "mock" | "native"): JsonObject {
   const targetId = `maa:${route}:${randomUUID()}`;
+  const captureReliable = mode === "native";
   return {
     targetId,
     route,
@@ -187,7 +188,9 @@ function maaTarget(route: "maa-ocr" | "maa-template", query: JsonObject, mode: "
     stalenessMs: 0,
     query,
     windowHandleHash: query.windowHandleHash ?? null,
-    captureReliable: true,
+    captureMethod: mode === "native" ? route : "maa-mock-resolver",
+    captureReliable,
+    fallbackRequired: !captureReliable,
     actionEligible: false
   };
 }
@@ -195,6 +198,7 @@ function maaTarget(route: "maa-ocr" | "maa-template", query: JsonObject, mode: "
 function maaWin32Target(query: JsonObject, mode: "mock" | "native", window: JsonObject = {}): JsonObject {
   const targetId = `maa:maa-win32-region:${randomUUID()}`;
   const bounds = targetBounds(query);
+  const captureReliable = mode === "native";
   return {
     targetId,
     route: "maa-win32-region",
@@ -207,7 +211,9 @@ function maaWin32Target(query: JsonObject, mode: "mock" | "native", window: Json
     windowTitle: window.windowTitle ?? query.windowTitle ?? query.windowName ?? query.title ?? null,
     className: window.className ?? query.className ?? null,
     nativeDesktopHandle: window.nativeDesktopHandle ?? null,
-    captureReliable: true,
+    captureMethod: mode === "native" ? "maa-win32-background" : "maa-mock-background",
+    captureReliable,
+    fallbackRequired: !captureReliable,
     actionEligible: true
   };
 }
@@ -423,8 +429,8 @@ export async function maaCapture(target: JsonObject, outputPath: string, env: Ru
       provider: "maa",
       mode: "mock",
       captureMethod: "maa-mock-background",
-      captureReliable: true,
-      fallbackRequired: false,
+      captureReliable: false,
+      fallbackRequired: true,
       windowState: "visible",
       path: outputPath,
       targetId: target.targetId

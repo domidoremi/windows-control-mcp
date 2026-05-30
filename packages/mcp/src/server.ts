@@ -4,7 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { pathToFileURL } from "node:url";
 
-import { WindowsControlRuntime } from "@windows-control-mcp/core";
+import { applyEvidenceLevel, listMcpToolDefinitions, normalizeEvidenceLevel, WindowsControlRuntime } from "@windows-control-mcp/core";
 
 const runtime = new WindowsControlRuntime(process.env);
 
@@ -36,11 +36,14 @@ export function createServer(): Server {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: runtime.listTools().map(toMcpTool)
+    tools: listMcpToolDefinitions(process.env).map(toMcpTool)
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const result = await runtime.runTool(request.params.name, request.params.arguments ?? {});
+    const args = request.params.arguments ?? {};
+    const evidenceLevel = normalizeEvidenceLevel(args && typeof args === "object" ? (args as Record<string, unknown>).evidenceLevel : undefined);
+    const maxOutputTokens = args && typeof args === "object" ? (args as Record<string, unknown>).maxOutputTokens : undefined;
+    const result = applyEvidenceLevel(await runtime.runTool(request.params.name, args), evidenceLevel, maxOutputTokens as number | undefined);
     return {
       isError: !result.ok,
       content: [

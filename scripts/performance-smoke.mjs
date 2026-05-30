@@ -242,9 +242,13 @@ try {
     assert.equal(result.ok, true, JSON.stringify(result.error ?? result.evidence));
   }, 800);
 
-  const first = await runtime.runTool("screenshot.capture", {});
+  const activeForCapture = await runtime.runTool("window.active", {});
+  assert.equal(activeForCapture.ok, true);
+  const activeHandleHash = activeForCapture.data.active?.handleHash;
+  assert.equal(typeof activeHandleHash, "string");
+  const first = await runtime.runTool("screenshot.capture", { windowHandleHash: activeHandleHash });
   assert.equal(first.ok || first.error?.code === "provider_unavailable", true);
-  const second = await runtime.runTool("screenshot.capture", {});
+  const second = await runtime.runTool("screenshot.capture", { windowHandleHash: activeHandleHash });
   assert.equal(second.ok, false);
   assert.equal(second.error?.code, "budget_exceeded");
   console.log(JSON.stringify({

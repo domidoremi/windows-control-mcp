@@ -24,6 +24,7 @@ $result = [ordered]@{
   hasOldOpenClawPath = $false
   hasWindowsControlMcp = $false
   trustedFullAuto = $false
+  automationProfile = $null
   hostTransport = $null
 }
 
@@ -39,6 +40,7 @@ if ($result.configExists) {
     $result.hasWindowsControlMcp = $commandMatches -and $argsText.Contains($ServerPath)
     if ($null -ne $entry.env) {
       $result.trustedFullAuto = $entry.env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO -eq "1"
+      $result.automationProfile = if ($result.trustedFullAuto) { "dev-auto" } elseif ($null -ne $entry.env.WINDOWS_CONTROL_MCP_PROFILE) { $entry.env.WINDOWS_CONTROL_MCP_PROFILE } else { "manual" }
       $result.hostTransport = $entry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT
     }
   }

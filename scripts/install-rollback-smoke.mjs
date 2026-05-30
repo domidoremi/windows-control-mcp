@@ -44,13 +44,13 @@ try {
   const entry = config.mcpServers["windows-control-mcp"];
   assert.match(entry.command, /node(\.exe|\.cmd)?$/i);
   assert.ok(entry.args[0].endsWith("packages\\mcp\\dist\\src\\server.js"));
-  assert.equal(entry.env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO, "1");
+  assert.equal(entry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
   assert.equal(entry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe");
 
   const check = await runPowerShell(join(root, "scripts", "check-client-config.ps1"), ["-Strict", "-ConfigPath", configPath]);
   assert.equal(check.ok, true);
   assert.equal(check.hasWindowsControlMcp, true);
-  assert.equal(check.trustedFullAuto, true);
+  assert.equal(check.automationProfile, "desktop-auto");
   assert.equal(check.hostTransport, "named-pipe");
 
   const uninstall = await runPowerShell(join(root, "scripts", "uninstall-dev.ps1"), ["-Apply", "-ConfigPath", configPath]);

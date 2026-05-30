@@ -31,6 +31,8 @@ try {
   assert.equal(text.ok, true, JSON.stringify(text.error ?? text.evidence));
   assert.equal(text.data.route, "maa-ocr");
   assert.equal(text.data.actionEligible, true);
+  assert.equal(text.data.targetWindowEvidence.captureReliable, false);
+  assert.equal(text.data.maa.captureReliable, false);
   log("maa-ocr-resolve-ok", { targetId: text.data.targetId });
 
   const image = await runtime.runTool("target.resolve", {
@@ -44,6 +46,8 @@ try {
   assert.equal(image.ok, true, JSON.stringify(image.error ?? image.evidence));
   assert.equal(image.data.route, "maa-template");
   assert.equal(image.data.actionEligible, true);
+  assert.equal(image.data.targetWindowEvidence.captureReliable, false);
+  assert.equal(image.data.maa.captureReliable, false);
   log("maa-template-resolve-ok", { targetId: image.data.targetId });
 
   const click = await runtime.runTool("action.click", { targetId: text.data.targetId });

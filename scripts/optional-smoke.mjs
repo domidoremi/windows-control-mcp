@@ -17,51 +17,60 @@ for (const name of HIDDEN_TOOL_NAMES) {
 }
 log("hidden-capabilities-ok", { count: HIDDEN_TOOL_NAMES.length });
 
-const execRuntime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_EXEC: "1" });
-const execMissingAck = await execRuntime.runTool("exec.run", {
-  argv: [process.execPath, "-e", "console.log('nope')"]
-});
-assert.equal(execMissingAck.ok, false);
-assert.equal(execMissingAck.error?.code, "intrusive_ack_required");
-
-const execResult = await execRuntime.runTool("exec.run", {
-  argv: [process.execPath, "-e", "console.log('optional-smoke')"],
-  acknowledgeIntrusive: true,
-  reason: "optional smoke"
-});
-assert.equal(execResult.ok, true);
-assert.equal(execResult.evidence.argvOnly, true);
-assert.equal(execResult.data.execution.shell, false);
-assert.equal(execResult.data.execution.stdout.trim(), "optional-smoke");
-log("exec-run-ok", { stdout: execResult.data.execution.stdout.trim() });
-
-const fullAutoRuntime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1" });
-const fullAutoVisible = new Set(fullAutoRuntime.listTools().map((tool) => tool.name));
-for (const name of HIDDEN_TOOL_NAMES) {
-  assert.equal(fullAutoVisible.has(name), true, `${name} should be visible in full-auto`);
-}
-const fullAutoExec = await fullAutoRuntime.runTool("exec.run", {
-  argv: [process.execPath, "-e", "console.log('full-auto-smoke')"]
-});
-assert.equal(fullAutoExec.ok, true);
-assert.equal(fullAutoExec.evidence.trustedFullAuto, true);
-assert.equal(fullAutoExec.data.execution.stdout.trim(), "full-auto-smoke");
-const fullAutoWorkflow = await fullAutoRuntime.runTool("workflow.run", {
-  steps: [
-    { tool: "health", arguments: {} },
-    { tool: "capabilities.list", arguments: {} }
-  ]
-});
-assert.equal(fullAutoWorkflow.ok, true);
-assert.equal(fullAutoWorkflow.evidence.trustedFullAuto, true);
-log("trusted-full-auto-ok", {
-  visibleTools: fullAutoVisible.size,
-  stdout: fullAutoExec.data.execution.stdout.trim(),
-  stepsRun: fullAutoWorkflow.data.stepsRun
-});
-
 const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-optional-"));
 try {
+  const execRuntime = new WindowsControlRuntime({
+    WINDOWS_CONTROL_MCP_ENABLE_EXEC: "1",
+    WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+  });
+  const execMissingAck = await execRuntime.runTool("exec.run", {
+    argv: [process.execPath, "-e", "console.log('nope')"]
+  });
+  assert.equal(execMissingAck.ok, false);
+  assert.equal(execMissingAck.error?.code, "intrusive_ack_required");
+
+  const execResult = await execRuntime.runTool("exec.run", {
+    argv: [process.execPath, "-e", "console.log('optional-smoke')"],
+    acknowledgeIntrusive: true,
+    reason: "optional smoke"
+  });
+  assert.equal(execResult.ok, true);
+  assert.equal(execResult.evidence.argvOnly, true);
+  assert.equal(typeof execResult.evidence.auditPath, "string");
+  assert.equal(execResult.data.execution.shell, false);
+  assert.equal(execResult.data.execution.stdout.trim(), "optional-smoke");
+  log("exec-run-ok", { stdout: execResult.data.execution.stdout.trim() });
+
+  const fullAutoRuntime = new WindowsControlRuntime({
+    WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
+    WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+  });
+  const fullAutoVisible = new Set(fullAutoRuntime.listTools().map((tool) => tool.name));
+  for (const name of HIDDEN_TOOL_NAMES) {
+    assert.equal(fullAutoVisible.has(name), true, `${name} should be visible in full-auto`);
+  }
+  const fullAutoExec = await fullAutoRuntime.runTool("exec.run", {
+    argv: [process.execPath, "-e", "console.log('full-auto-smoke')"]
+  });
+  assert.equal(fullAutoExec.ok, true);
+  assert.equal(fullAutoExec.evidence.trustedFullAuto, true);
+  assert.equal(fullAutoExec.evidence.automationProfile, "dev-auto");
+  assert.equal(fullAutoExec.data.execution.stdout.trim(), "full-auto-smoke");
+  const fullAutoWorkflow = await fullAutoRuntime.runTool("workflow.run", {
+    steps: [
+      { tool: "health", arguments: {} },
+      { tool: "capabilities.list", arguments: {} }
+    ]
+  });
+  assert.equal(fullAutoWorkflow.ok, true);
+  assert.equal(fullAutoWorkflow.evidence.trustedFullAuto, true);
+  assert.equal(typeof fullAutoWorkflow.evidence.auditPath, "string");
+  log("trusted-full-auto-ok", {
+    visibleTools: fullAutoVisible.size,
+    stdout: fullAutoExec.data.execution.stdout.trim(),
+    stepsRun: fullAutoWorkflow.data.stepsRun
+  });
+
   const adminRuntime = new WindowsControlRuntime({
     WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST: "1",
     WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
@@ -77,22 +86,26 @@ try {
   assert.equal(request.status, "pending");
   assert.equal(request.brokerRequired, true);
   log("admin-request-ok", { id: request.id });
+
+  const workflowRuntime = new WindowsControlRuntime({
+    WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+    WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+  });
+  const workflowResult = await workflowRuntime.runTool("workflow.run", {
+    acknowledgeIntrusive: true,
+    reason: "optional smoke",
+    steps: [
+      { tool: "health", arguments: {} },
+      { tool: "capabilities.list", arguments: {} }
+    ]
+  });
+  assert.equal(workflowResult.ok, true);
+  assert.equal(workflowResult.data.stepsRun, 2);
+  assert.equal(workflowResult.evidence.serial, true);
+  assert.equal(typeof workflowResult.evidence.auditPath, "string");
+  log("workflow-run-ok", { stepsRun: workflowResult.data.stepsRun });
 } finally {
   await rm(runtimeDir, { recursive: true, force: true });
 }
-
-const workflowRuntime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1" });
-const workflowResult = await workflowRuntime.runTool("workflow.run", {
-  acknowledgeIntrusive: true,
-  reason: "optional smoke",
-  steps: [
-    { tool: "health", arguments: {} },
-    { tool: "capabilities.list", arguments: {} }
-  ]
-});
-assert.equal(workflowResult.ok, true);
-assert.equal(workflowResult.data.stepsRun, 2);
-assert.equal(workflowResult.evidence.serial, true);
-log("workflow-run-ok", { stepsRun: workflowResult.data.stepsRun });
 
 console.log(JSON.stringify({ step: "optional-smoke-ok" }));
