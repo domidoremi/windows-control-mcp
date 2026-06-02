@@ -32,6 +32,19 @@ test("mcp tool schemas expose evidenceLevel without changing default runtime cat
   }
 });
 
+test("mcp optional semantic action schemas expose host timeout controls", () => {
+  const tools = new Map(listMcpToolDefinitions({ WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto" }).map((tool) => [tool.name, tool]));
+  for (const name of ["action.setValue", "action.select"]) {
+    const tool = tools.get(name);
+    assert.equal(Boolean(tool), true);
+    const timeout = tool?.inputSchema.properties?.timeoutMs as { type?: string; minimum?: number; maximum?: number; default?: number };
+    assert.equal(timeout.type, "number");
+    assert.equal(timeout.minimum, 50);
+    assert.equal(timeout.maximum, 5000);
+    assert.equal(timeout.default, 800);
+  }
+});
+
 test("mcp tool schemas keep audit query explicit env-only across profiles", () => {
   const profileEnvs = [
     { WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto" },
@@ -866,17 +879,18 @@ test("mcp summary evidence level keeps workflow preflight gates compact", async 
     assert.equal(deniedSummary.evidence.auditPath, undefined);
     const deniedPlan = deniedSummary.evidence.planSummary as { status?: string; blockedReason?: string; recommendedAction?: string; plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[] };
     assert.equal(deniedPlan.status, "plan-blocked");
-    assert.equal(deniedPlan.blockedReason, "workflowAllowlist");
+    assert.equal(deniedPlan.blockedReason, "automationProfile");
     assert.equal(deniedPlan.recommendedAction, "refresh-plan");
     assert.equal(deniedPlan.plannedTools, undefined);
     assert.equal(deniedPlan.plannedToolCount, 1);
     assert.deepEqual(deniedPlan.plannedToolsPreview, ["pointer.click"]);
-    const deniedRecovery = deniedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
-    assert.equal(deniedRecovery.action, "refine-target");
+    const deniedRecovery = deniedSummary.evidence.recoverySummary as { action?: string; nextTool?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(deniedRecovery.action, "refresh-plan");
     assert.equal(deniedRecovery.nextTool, "workflow.run");
-    assert.equal(deniedRecovery.nextInputPath, "steps.0.tool");
+    assert.equal(deniedRecovery.nextInputPath, "automationProfile");
+    assert.equal(deniedRecovery.nextInputValue, "dev-auto");
     assert.equal(deniedRecovery.nextInputFeasible, false);
-    assert.equal(deniedRecovery.nextRetryClass, "input-refinement");
+    assert.equal(deniedRecovery.nextRetryClass, "plan-refresh");
     assert.equal(deniedRecovery.failedStep, "steps.0.tool");
 
     const profileBlocked = await runtime.runTool("workflow.run", {

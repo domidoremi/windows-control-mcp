@@ -6,7 +6,68 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 
-import { DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, WindowsControlRuntime, applyEvidenceLevel, listEnvGatedToolNames, resolveAutomationProfile } from "../src/index.js";
+import {
+  DEFAULT_TOOL_NAMES,
+  HIDDEN_TOOL_NAMES,
+  HostExecProbeError,
+  TOOL_BY_NAME,
+  WORKFLOW_ALLOWLIST,
+  WORKFLOW_MAX_STEPS,
+  WindowsControlRuntime,
+  auditRecordMatches,
+  auditRecordOutcome,
+  auditRecordPlanId,
+  auditRecordSummaryString,
+  applyWorkflowRecoveryPatches,
+  applyEvidenceLevel,
+  automationFailureRetryClass,
+  automationRecoveryState,
+  compactAuditRecord,
+  currentWorkflowRecoveryPatchEvidence,
+  createProviderHealthBaseStatuses,
+  createWindowsHostProviderStatus,
+  evaluateAutomationVerification,
+  isRecoveryPatchValue,
+  isSafeAuditId,
+  isWorkflowArgumentInputPath,
+  listEnvGatedToolNames,
+  parseWorkflowRecoveryPatches,
+  preflightAuditSummary,
+  preflightExecutionSummary,
+  preflightPlanSummary,
+  preflightRecoverySummary,
+  providerHealthRecoveryHint,
+  providerHealthTargets,
+  recoveryNextEvidenceLevel,
+  recoveryNextTool,
+  recoveryRetryClass,
+  requiredIntrusiveImpact,
+  retryDelayMsFromEvidence,
+  resolveAutomationProfile,
+  runHostExecProbe,
+  storedWorkflowRecoveryPatchEvidence,
+  summarizeProviderHealth,
+  summarizeVerificationEvaluation,
+  targetRefinementInputPaths,
+  windowsHostActionFailure,
+  windowsHostActionSuccessEvidence,
+  windowsHostErrorEvidence,
+  windowsHostStatusEvidence,
+  windowsHostStatusFromCode,
+  windowsHostStatusFromTransportError,
+  workflowInnerRecoveryHints,
+  workflowAuditSummary,
+  workflowExecutionSummary,
+  workflowInputPath,
+  workflowRecoveryInputPatch,
+  workflowRecoveryPatchProvenance,
+  workflowRecoveryPatchSummary,
+  workflowRecoverySummary,
+  workflowRecoveryState,
+  workflowStepEvidence,
+  withWindowsHostStatus
+} from "../src/index.js";
+import type { ProviderStatus, ToolResult } from "../src/index.js";
 
 function encodeWsFrame(text: string): Buffer {
   const payload = Buffer.from(text, "utf8");
@@ -102,6 +163,41 @@ async function withMockCdp<T>(
         })));
         return;
       }
+      const expression = message.params?.expression ?? "";
+      if (expression.includes('action: "setValue"')) {
+        socket.write(encodeWsFrame(JSON.stringify({
+          id: message.id,
+          result: {
+            result: {
+              value: {
+                ok: true,
+                action: "setValue",
+                valueLength: 5,
+                bounds: { left: 10, top: 20, width: 80, height: 24 }
+              }
+            }
+          }
+        })));
+        return;
+      }
+      if (expression.includes('action: "select"')) {
+        socket.write(encodeWsFrame(JSON.stringify({
+          id: message.id,
+          result: {
+            result: {
+              value: {
+                ok: true,
+                action: "select",
+                selectedIndex: 1,
+                optionCount: 3,
+                valueLength: 4,
+                bounds: { left: 10, top: 20, width: 80, height: 24 }
+              }
+            }
+          }
+        })));
+        return;
+      }
       socket.write(encodeWsFrame(JSON.stringify({
         id: message.id,
         result: {
@@ -135,6 +231,12 @@ test("default tools list is exact and ordered", () => {
   assert.deepEqual(runtime.listTools().map((tool) => tool.name), [...DEFAULT_TOOL_NAMES]);
   assert.equal(DEFAULT_TOOL_NAMES.length, 16);
   assert.equal(DEFAULT_TOOL_NAMES[7], "automation.step");
+  assert.equal(WORKFLOW_MAX_STEPS, 20);
+  assert.equal(WORKFLOW_ALLOWLIST.has("health"), true);
+  assert.equal(WORKFLOW_ALLOWLIST.has("window.restore"), true);
+  assert.equal(WORKFLOW_ALLOWLIST.has("pointer.click"), true);
+  assert.equal(WORKFLOW_ALLOWLIST.has("exec.run"), true);
+  assert.equal(WORKFLOW_ALLOWLIST.has("workflow.run"), false);
 });
 
 test("hidden tools are not visible by default", () => {
@@ -142,6 +244,19 @@ test("hidden tools are not visible by default", () => {
   const visible = new Set(runtime.listTools().map((tool) => tool.name));
   for (const name of HIDDEN_TOOL_NAMES) {
     assert.equal(visible.has(name), false, `${name} should be hidden`);
+  }
+});
+
+test("optional semantic action schemas expose host timeout controls", () => {
+  for (const name of ["action.setValue", "action.select"]) {
+    const tool = TOOL_BY_NAME.get(name);
+    assert.equal(Boolean(tool), true);
+    const properties = tool?.inputSchema.properties as Record<string, unknown>;
+    const timeout = properties.timeoutMs as { type?: string; minimum?: number; maximum?: number; default?: number };
+    assert.equal(timeout.type, "number");
+    assert.equal(timeout.minimum, 50);
+    assert.equal(timeout.maximum, 5000);
+    assert.equal(timeout.default, 800);
   }
 });
 
@@ -393,11 +508,12 @@ test("summary evidence level bounds provider warnings", () => {
   assert.equal(summary.data, undefined);
   assert.equal(summary.summary?.providerCount, 5);
   assert.equal(summary.summary?.providers, undefined);
-  const providers = summary.summary?.providersPreview as Array<{ warningCount?: number; warnings?: string[]; warningsPreview?: string[]; evidence?: unknown }>;
+  const providers = summary.summary?.providersPreview as Array<{ warningCount?: number; warnings?: string[]; warningsPreview?: string[]; windowsStatus?: string; evidence?: unknown }>;
   assert.equal(providers.length, 4);
   assert.equal(providers[0].warningCount, 5);
   assert.equal(providers[0].warnings, undefined);
   assert.deepEqual(providers[0].warningsPreview, ["a", "b", "c", "d"]);
+  assert.equal(providers[0].windowsStatus, undefined);
   assert.equal(providers[0].evidence, undefined);
 
   const standard = applyEvidenceLevel(baseResult, "standard");
@@ -412,7 +528,7 @@ test("summary evidence level exposes compact provider health issue counts", asyn
   const result = await runtime.runTool("provider.health", {});
   assert.equal(result.ok, true);
   assert.equal(Array.isArray(result.data?.providers), true);
-  const providers = result.data?.providers as Array<{ provider?: string; status?: string }>;
+  const providers = result.data?.providers as Array<{ provider?: string; status?: string; windowsStatus?: string }>;
   const issueProviders = providers.filter((provider) => provider.status !== "available").map((provider) => provider.provider);
   assert.deepEqual(result.data?.issueProviders, issueProviders);
   assert.equal(result.data?.providerIssueCount, issueProviders.length);
@@ -436,6 +552,12 @@ test("summary evidence level exposes compact provider health issue counts", asyn
   assert.deepEqual(summary.summary?.issueProvidersPreview, issueProviders.slice(0, 8));
   assert.equal(summary.summary?.providerActionHints, undefined);
   assert.equal(summary.summary?.providerActionHintCount, actionHints.length);
+  const providerPreview = summary.summary?.providersPreview as Array<{ provider?: string; windowsStatus?: string; evidence?: unknown }>;
+  const windowsHost = providers.find((provider) => provider.provider === "windows-host");
+  const windowsHostPreview = providerPreview.find((provider) => provider.provider === "windows-host");
+  assert.equal(typeof windowsHost?.windowsStatus, "string");
+  assert.equal(windowsHostPreview?.windowsStatus, windowsHost?.windowsStatus);
+  assert.equal(windowsHostPreview?.evidence, undefined);
   const actionHintPreview = summary.summary?.providerActionHintsPreview as Array<{ provider?: string; action?: string; inputPath?: string; feasible?: boolean; evidence?: unknown }>;
   assert.equal(actionHintPreview.length, Math.min(4, actionHints.length));
   assert.equal(actionHintPreview.every((hint) => typeof hint.provider === "string" && typeof hint.action === "string" && typeof hint.inputPath === "string"), true);
@@ -446,6 +568,837 @@ test("summary evidence level exposes compact provider health issue counts", asyn
   assert.deepEqual(standard.data?.issueProviders, issueProviders);
   assert.deepEqual(standard.data?.providerActionHints, actionHints);
   assert.equal((standard.data?.providers as unknown[]).length, providers.length);
+});
+
+test("provider diagnostics summarize provider.health data and warnings", () => {
+  const statuses: ProviderStatus[] = [
+    {
+      provider: "core",
+      status: "available",
+      latencyMs: 0,
+      warnings: [],
+      evidence: {}
+    },
+    {
+      provider: "windows-host",
+      status: "warning",
+      windowsStatus: "unavailable",
+      latencyMs: 0,
+      warnings: ["host build missing"],
+      evidence: {},
+      actionHint: {
+        provider: "windows-host",
+        action: "build-host-probe",
+        inputPath: "WINDOWS_CONTROL_MCP_HOST_TRANSPORT",
+        inputValue: "named-pipe",
+        feasible: false
+      }
+    },
+    {
+      provider: "dom",
+      status: "disabled",
+      latencyMs: 0,
+      warnings: ["dom endpoint missing"],
+      evidence: {},
+      actionHint: {
+        provider: "dom",
+        action: "configure-endpoint",
+        inputPath: "WINDOWS_CONTROL_MCP_CDP_ENDPOINT",
+        inputValue: false,
+        feasible: false
+      }
+    }
+  ];
+
+  const all = summarizeProviderHealth(statuses, []);
+  assert.deepEqual((all.data.providers as ProviderStatus[]).map((provider) => provider.provider), ["core", "windows-host", "dom"]);
+  assert.equal(all.data.requestedProviderCount, 0);
+  assert.equal(all.data.unknownRequestedProviderCount, 0);
+  assert.equal(all.data.providerAvailableCount, 1);
+  assert.equal(all.data.providerIssueCount, 2);
+  assert.equal(all.data.providerDisabledCount, 1);
+  assert.equal(all.data.providerUnavailableCount, 0);
+  assert.equal(all.data.providerWarningCount, 1);
+  assert.deepEqual(all.data.issueProviders, ["windows-host", "dom"]);
+  assert.deepEqual((all.data.providerActionHints as Array<{ provider?: string }>).map((hint) => hint.provider), ["windows-host", "dom"]);
+  assert.deepEqual(all.warnings, ["host build missing", "dom endpoint missing"]);
+
+  const filtered = summarizeProviderHealth(statuses, ["windows-host", "missing-provider"]);
+  assert.deepEqual((filtered.data.providers as ProviderStatus[]).map((provider) => provider.provider), ["windows-host"]);
+  assert.equal(filtered.data.requestedProviderCount, 2);
+  assert.equal(filtered.data.unknownRequestedProviderCount, 1);
+  assert.deepEqual(filtered.data.unknownRequestedProviders, ["missing-provider"]);
+  assert.equal(filtered.data.providerAvailableCount, 0);
+  assert.equal(filtered.data.providerIssueCount, 1);
+  assert.equal(filtered.data.providerWarningCount, 1);
+  assert.deepEqual(filtered.data.issueProviders, ["windows-host"]);
+  assert.deepEqual((filtered.data.providerActionHints as Array<{ provider?: string }>).map((hint) => hint.provider), ["windows-host"]);
+  assert.deepEqual(filtered.warnings, ["host build missing", "Unknown requested provider: missing-provider"]);
+});
+
+test("provider diagnostics create base provider statuses", () => {
+  const maaStatus: ProviderStatus = {
+    provider: "maa",
+    status: "disabled",
+    latencyMs: 0,
+    warnings: ["maa disabled"],
+    evidence: { configured: false }
+  };
+  const domStatus: ProviderStatus = {
+    provider: "dom",
+    status: "unavailable",
+    latencyMs: 0,
+    warnings: ["dom endpoint missing"],
+    evidence: { endpointConfigured: false }
+  };
+
+  const statuses = createProviderHealthBaseStatuses({
+    env: {
+      WINDOWS_CONTROL_MCP_AGENT_PORT: "43210",
+      WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "exec-probe"
+    },
+    hostBuilt: false,
+    hostSupported: false,
+    maaStatus,
+    domStatus,
+    pid: 1234,
+    platform: "linux"
+  });
+
+  assert.deepEqual(statuses.map((status) => status.provider), ["core", "powershell-probe", "agent", "windows-host", "maa", "dom"]);
+  assert.deepEqual(statuses[0].evidence, { pid: 1234, adapterOnly: true });
+  assert.equal(statuses[1].status, "unavailable");
+  assert.deepEqual(statuses[1].warnings, ["PowerShell Windows probes require win32 platform."]);
+  assert.deepEqual(statuses[1].evidence, { platform: "linux" });
+  assert.equal(statuses[2].status, "disabled");
+  assert.deepEqual(statuses[2].warnings, ["MCP adapter does not auto-start the agent."]);
+  assert.deepEqual(statuses[2].evidence, { port: 43210 });
+  assert.equal(statuses[3].provider, "windows-host");
+  assert.equal(statuses[3].status, "warning");
+  assert.equal(statuses[3].windowsStatus, "unsupported");
+  assert.deepEqual(statuses[3].evidence, {
+    transport: "exec-probe",
+    windowsStatus: "unsupported"
+  });
+  assert.equal(statuses[4], maaStatus);
+  assert.equal(statuses[5], domStatus);
+});
+
+test("provider diagnostics map failures to provider.health inputs", () => {
+  assert.deepEqual(providerHealthTargets("windows-host", "action.click", "uia"), ["windows-host"]);
+  assert.deepEqual(providerHealthTargets("action-router", "action.click", "point"), ["windows-host", "dom", "maa"]);
+  assert.deepEqual(providerHealthTargets("capture-router", "screenshot.capture", "window"), ["windows-host", "dom", "maa"]);
+  assert.deepEqual(providerHealthTargets("action-router", "target.resolve", "dom"), ["windows-host", "dom", "maa"]);
+  assert.deepEqual(providerHealthTargets("unknown-provider", "target.resolve", "dom"), ["dom"]);
+  assert.deepEqual(providerHealthTargets("unknown-provider", "target.resolve", "uia"), ["windows-host"]);
+  assert.deepEqual(providerHealthTargets("unknown-provider", "target.resolve", "image"), ["maa"]);
+  assert.deepEqual(providerHealthTargets("unknown-provider", "action.click", "point"), []);
+
+  assert.deepEqual(providerHealthRecoveryHint("windows-host", "action.click", "uia"), {
+    nextDiagnosticTool: "provider.health",
+    nextDiagnosticEvidenceLevel: "summary",
+    nextDiagnosticInputPath: "providers",
+    nextDiagnosticInputValue: "windows-host",
+    nextDiagnosticInputFeasible: true,
+    nextDiagnosticProviders: ["windows-host"]
+  });
+  assert.deepEqual(providerHealthRecoveryHint("action-router", "action.click", "point"), {
+    nextDiagnosticTool: "provider.health",
+    nextDiagnosticEvidenceLevel: "summary",
+    nextDiagnosticInputPath: "providers",
+    nextDiagnosticInputValue: null,
+    nextDiagnosticInputFeasible: true,
+    nextDiagnosticProviders: ["windows-host", "dom", "maa"]
+  });
+  assert.deepEqual(providerHealthRecoveryHint("unknown-provider", "action.click", "point"), {
+    nextDiagnosticTool: "provider.health",
+    nextDiagnosticEvidenceLevel: "summary",
+    nextDiagnosticInputPath: null,
+    nextDiagnosticInputValue: null,
+    nextDiagnosticInputFeasible: false,
+    nextDiagnosticProviders: []
+  });
+});
+
+test("runtime decision helpers preserve recovery and preflight contracts", () => {
+  assert.equal(recoveryNextTool("none"), null);
+  assert.equal(recoveryNextTool("refresh-plan"), "automation.step");
+  assert.equal(recoveryNextEvidenceLevel("inspect-step-results"), "standard");
+  assert.equal(recoveryNextEvidenceLevel("refresh-plan"), "summary");
+  assert.equal(recoveryRetryClass("adjust-budget"), "budget-adjustment");
+  assert.equal(recoveryRetryClass("wait-and-retry"), "wait");
+  assert.equal(recoveryRetryClass("change-idempotency-key"), "idempotency-refresh");
+  assert.equal(recoveryRetryClass("refine-verification"), "input-refinement");
+  assert.equal(automationFailureRetryClass("inspect-step-results", "provider_unavailable"), "provider-health");
+  assert.equal(automationFailureRetryClass("inspect-step-results", "validation_failed"), "inspect");
+  assert.equal(retryDelayMsFromEvidence({ minIntervalMs: 1000, elapsedMs: 250 }), 750);
+  assert.equal(retryDelayMsFromEvidence({ minIntervalMs: "1000", elapsedMs: 250 }), null);
+
+  assert.equal(automationRecoveryState("submit-plan", { nextInputFeasible: false }), "refine-tool-input");
+  assert.equal(automationRecoveryState("refresh-plan", { nextInputPath: "expectedPlanId", nextInputFeasible: true }), "refresh-plan-id");
+  assert.equal(automationRecoveryState("adjust-budget", { nextInputPath: "budget.maxScreenshots" }), "adjust-screenshot-budget");
+  assert.equal(automationRecoveryState("wait-and-retry", { retryBudgetHint: "screenshot.throttle" }), "wait-for-screenshot-throttle");
+  assert.equal(automationRecoveryState("refine-target", { reason: "stale_target" }), "refine-target-input");
+  assert.equal(automationRecoveryState("refine-target", { reason: "intrusive_fallback_required" }), "refine-action-target");
+  assert.equal(workflowRecoveryState("refine-target", { nextInputPath: "recoveryPatches" }), "invalid-recovery-patch");
+  assert.equal(workflowRecoveryState("refine-target", {}), "refine-workflow-input");
+
+  assert.deepEqual(targetRefinementInputPaths("window-region"), ["resolve.kind", "resolve.bounds", "resolve.query.windowTitle", "resolve.query.className", "action.type"]);
+  assert.deepEqual(targetRefinementInputPaths("point"), ["resolve.kind", "resolve.query.x", "resolve.query.y", "resolve.guardBounds", "action.type"]);
+  assert.deepEqual(summarizeVerificationEvaluation([
+    { name: "route", passed: true },
+    { name: "actionProvider", passed: false },
+    { name: "", passed: false },
+    { passed: false }
+  ]), {
+    checkCount: 4,
+    failedCount: 3,
+    failedCheckNames: ["actionProvider"]
+  });
+  assert.deepEqual(evaluateAutomationVerification({
+    expected: {},
+    resolvedTarget: { route: "uia", confidence: 0.92, stalenessMs: 10, actionEligible: true },
+    verification: {},
+    actionType: "preview",
+    actionResult: { type: "preview", provider: "uia", route: "uia", captureReliable: false }
+  }), {
+    status: "not-requested",
+    checks: [],
+    checkCount: 0,
+    failedCount: 0,
+    failedCheckNames: []
+  });
+  assert.deepEqual(evaluateAutomationVerification({
+    expected: {
+      route: "uia",
+      actionEligible: true,
+      minConfidence: 0.9,
+      maxStalenessMs: 25,
+      previewCaptureReliable: false,
+      actionType: "preview",
+      actionProvider: "uia"
+    },
+    resolvedTarget: { route: "uia", confidence: 0.92, stalenessMs: 10, actionEligible: true },
+    verification: {},
+    actionType: "preview",
+    actionResult: { type: "preview", provider: "uia", route: "uia", captureReliable: false }
+  }).status, "passed");
+  const failedVerification = evaluateAutomationVerification({
+    expected: {
+      route: "dom",
+      minConfidence: 0.9,
+      screenshotCaptureReliable: true,
+      pointerClicked: true,
+      valueLength: 5
+    },
+    resolvedTarget: { route: "uia", confidence: 0.75, stalenessMs: 10, actionEligible: true },
+    verification: { screenshot: { captureReliable: false } },
+    actionType: "setValue",
+    actionResult: { type: "setValue", provider: "uia", route: "uia", pointerClicked: false, valueLength: 4 }
+  });
+  assert.equal(failedVerification.status, "failed");
+  assert.equal(failedVerification.checkCount, 5);
+  assert.equal(failedVerification.failedCount, 5);
+  assert.deepEqual(failedVerification.failedCheckNames, ["route", "minConfidence", "screenshotCaptureReliable", "pointerClicked", "valueLength"]);
+
+  const focusTool = TOOL_BY_NAME.get("window.focus");
+  const pointerClickTool = TOOL_BY_NAME.get("pointer.click");
+  const pointerMoveTool = TOOL_BY_NAME.get("pointer.move");
+  const inputTypeTool = TOOL_BY_NAME.get("input.type");
+  const execTool = TOOL_BY_NAME.get("exec.run");
+  assert.ok(focusTool);
+  assert.ok(pointerClickTool);
+  assert.ok(pointerMoveTool);
+  assert.ok(inputTypeTool);
+  assert.ok(execTool);
+  assert.equal(requiredIntrusiveImpact(focusTool), "foregroundMayChange");
+  assert.equal(requiredIntrusiveImpact(pointerClickTool), "pointerClicked");
+  assert.equal(requiredIntrusiveImpact(pointerMoveTool), "pointerMoved");
+  assert.equal(requiredIntrusiveImpact(inputTypeTool), "keyboardInput");
+
+  assert.deepEqual(preflightPlanSummary(execTool, "capability", "enable-capability"), {
+    status: "plan-blocked",
+    readyToRun: false,
+    willExecute: false,
+    blockedReason: "capability",
+    recommendedAction: "enable-capability",
+    policyLevel: "exec",
+    plannedSteps: 0,
+    plannedTools: ["exec.run"]
+  });
+  assert.deepEqual(preflightAuditSummary("capability_disabled"), {
+    state: "skipped-plan-blocked",
+    required: false,
+    willWrite: false,
+    written: false,
+    reason: "capability_disabled"
+  });
+  assert.deepEqual(preflightRecoverySummary("refresh-plan", {
+    reason: "capability_disabled",
+    nextInputPath: "env.WINDOWS_CONTROL_MCP_ENABLE_EXEC",
+    nextInputValue: "1",
+    nextInputFeasible: false,
+    nextRetryClass: "plan-refresh",
+    profileGateProfiles: ["system-auto", "dev-auto"]
+  }), {
+    status: "recommended",
+    action: "refresh-plan",
+    recoveryState: "refresh-plan",
+    nextTool: "same-tool",
+    nextEvidenceLevel: "summary",
+    retryable: true,
+    reason: "capability_disabled",
+    nextPlanRequired: true,
+    nextRetryClass: "plan-refresh",
+    nextInputPath: "env.WINDOWS_CONTROL_MCP_ENABLE_EXEC",
+    nextInputValue: "1",
+    nextInputFeasible: false,
+    profileGateProfiles: ["system-auto", "dev-auto"]
+  });
+  assert.deepEqual(preflightExecutionSummary(execTool, "capability_disabled"), {
+    state: "blocked",
+    serial: true,
+    plannedSteps: 0,
+    stepsRun: 0,
+    stoppedAt: null,
+    failedStep: "exec.run",
+    errorCode: "capability_disabled"
+  });
+
+  assert.deepEqual(workflowAuditSummary("written", {
+    reason: "success",
+    outcome: "success",
+    willWrite: true,
+    written: true,
+    audit: { auditId: "audit_unit" }
+  }), {
+    state: "written",
+    required: true,
+    willWrite: true,
+    written: true,
+    reason: "success",
+    outcome: "success",
+    auditId: "audit_unit"
+  });
+  assert.deepEqual(workflowRecoverySummary("inspect-step-results", {
+    reason: "target_not_found",
+    failedStep: "observe.snapshot"
+  }), {
+    status: "recommended",
+    action: "inspect-step-results",
+    recoveryState: "inspect-step-results",
+    nextTool: "workflow.run",
+    nextEvidenceLevel: "standard",
+    retryable: true,
+    reason: "target_not_found",
+    nextPlanRequired: false,
+    nextRetryClass: "inspect",
+    failedStep: "observe.snapshot"
+  });
+  assert.deepEqual(workflowRecoverySummary("none", { retryable: false }), {
+    status: "not-needed",
+    action: "none",
+    recoveryState: "not-needed",
+    nextTool: null,
+    nextEvidenceLevel: "summary",
+    retryable: false,
+    reason: null,
+    nextPlanRequired: false,
+    nextRetryClass: "none"
+  });
+  assert.deepEqual(workflowExecutionSummary("stopped", 3, {
+    stepsRun: 2,
+    stoppedAt: 1,
+    failedStep: "automation.step",
+    failedTraceId: "trace-unit",
+    errorCode: "provider_unavailable",
+    lastStep: "automation.step"
+  }), {
+    state: "stopped",
+    serial: true,
+    plannedSteps: 3,
+    stepsRun: 2,
+    stoppedAt: 1,
+    lastStep: "automation.step",
+    failedStep: "automation.step",
+    failedTraceId: "trace-unit",
+    errorCode: "provider_unavailable"
+  });
+});
+
+test("workflow recovery patch helpers preserve patch and inner recovery contracts", () => {
+  assert.equal(workflowInputPath(2, "resolve.query.selector"), "steps.2.arguments.resolve.query.selector");
+  assert.equal(isWorkflowArgumentInputPath("resolve.query.selector"), true);
+  assert.equal(isWorkflowArgumentInputPath("env.WINDOWS_CONTROL_MCP_PROFILE"), false);
+  assert.equal(isWorkflowArgumentInputPath("external.agent"), false);
+  assert.equal(isWorkflowArgumentInputPath("automationProfile"), false);
+  assert.equal(isWorkflowArgumentInputPath("providers"), false);
+  assert.equal(isWorkflowArgumentInputPath("WINDOWS_CONTROL_MCP_PROFILE"), false);
+  assert.equal(isRecoveryPatchValue("alpha"), true);
+  assert.equal(isRecoveryPatchValue(3), true);
+  assert.equal(isRecoveryPatchValue(false), true);
+  assert.equal(isRecoveryPatchValue(null), true);
+  assert.equal(isRecoveryPatchValue({ value: "alpha" }), false);
+
+  assert.deepEqual(workflowRecoveryInputPatch(1, "resolve.query.selector", "#save", true), {
+    path: "steps.1.arguments.resolve.query.selector",
+    value: "#save",
+    sourceStepIndex: 1,
+    sourceInputPath: "resolve.query.selector"
+  });
+  assert.equal(workflowRecoveryInputPatch(1, "resolve.query.selector", "#save", false), null);
+  assert.equal(workflowRecoveryInputPatch(1, "env.WINDOWS_CONTROL_MCP_PROFILE", "dev-auto", true), null);
+
+  const parsed = parseWorkflowRecoveryPatches([
+    { path: "steps.1.arguments.resolve.query.selector", value: "#save" }
+  ], 3);
+  assert.equal(parsed.requestedCount, 1);
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.patches.length, 1);
+  assert.deepEqual(parsed.patches[0], {
+    path: "steps.1.arguments.resolve.query.selector",
+    stepIndex: 1,
+    inputPath: "resolve.query.selector",
+    segments: ["resolve", "query", "selector"],
+    value: "#save"
+  });
+  assert.deepEqual(parseWorkflowRecoveryPatches([
+    { path: "steps.0.arguments.__proto__.polluted", value: "blocked" }
+  ], 1).error, {
+    reason: "unsafeRecoveryPatchPath",
+    path: "steps.0.arguments.__proto__.polluted",
+    index: 0
+  });
+  assert.deepEqual(parseWorkflowRecoveryPatches([
+    { path: "steps.0.arguments.resolve.kind", value: "dom" },
+    { path: "steps.0.arguments.resolve.kind", value: "uia" }
+  ], 1).error, {
+    reason: "duplicateRecoveryPatchPath",
+    path: "steps.0.arguments.resolve.kind",
+    index: 1
+  });
+
+  const originalTargetStep = { tool: "automation.step", arguments: { resolve: { kind: "dom", query: { selector: "#old" } } } };
+  const originalSteps = [
+    { tool: "health", arguments: { keep: true } },
+    originalTargetStep
+  ];
+  const patched = applyWorkflowRecoveryPatches(originalSteps, parsed.patches) as Array<{ arguments?: { resolve?: { query?: { selector?: string } } } }>;
+  assert.equal(patched[1]?.arguments?.resolve?.query?.selector, "#save");
+  assert.equal(originalTargetStep.arguments.resolve.query.selector, "#old");
+
+  assert.deepEqual(workflowRecoveryPatchSummary(parsed.patches, parsed.requestedCount), {
+    recoveryPatchState: "complete",
+    recoveryPatchCount: 1,
+    recoveryPatchAppliedCount: 1,
+    recoveryPatchUnappliedCount: 0,
+    recoveryPatchRejectedCount: 0,
+    recoveryPatchComplete: true,
+    recoveryPatchPaths: ["steps.1.arguments.resolve.query.selector"]
+  });
+  assert.deepEqual(workflowRecoveryPatchSummary([], 1, {
+    reason: "invalidRecoveryPatchValue",
+    path: "steps.0.arguments.resolve.kind",
+    index: 0
+  }), {
+    recoveryPatchState: "rejected",
+    recoveryPatchCount: 1,
+    recoveryPatchAppliedCount: 0,
+    recoveryPatchUnappliedCount: 1,
+    recoveryPatchRejectedCount: 1,
+    recoveryPatchComplete: false,
+    recoveryPatchRejectedReason: "invalidRecoveryPatchValue",
+    recoveryPatchRejectedPath: "steps.0.arguments.resolve.kind",
+    recoveryPatchRejectedIndex: 0
+  });
+  assert.deepEqual(workflowRecoveryPatchProvenance({ recoveryPatchSourceAuditId: "audit_1" }, true), {
+    recoveryPatchSourceAuditId: "audit_1"
+  });
+  assert.deepEqual(workflowRecoveryPatchProvenance({ recoveryPatchSourceAuditId: "audit_1" }, false), {});
+
+  const storedEvidenceSource = {
+    recoveryPatchCount: 2,
+    recoveryPatchAppliedCount: 1,
+    recoveryPatchUnappliedCount: 1,
+    recoveryPatchComplete: false,
+    recoveryPatchRejectedCount: 1,
+    recoveryPatchRejectedIndex: 0,
+    recoveryPatchRejectedPath: "steps.0.arguments.resolve.kind",
+    recoveryPatchRejectedReason: "invalidRecoveryPatchValue",
+    recoveryPatchState: "partial",
+    recoveryPatchSourceAuditId: "audit_1",
+    recoveryPatchPaths: ["steps.0.arguments.resolve.kind", "steps.1.arguments.resolve.query.selector"],
+    rawStepResults: [{ traceId: "hidden" }]
+  };
+  assert.deepEqual(storedWorkflowRecoveryPatchEvidence(storedEvidenceSource), {
+    recoveryPatchCount: 2,
+    recoveryPatchAppliedCount: 1,
+    recoveryPatchUnappliedCount: 1,
+    recoveryPatchComplete: false,
+    recoveryPatchRejectedCount: 1,
+    recoveryPatchRejectedIndex: 0,
+    recoveryPatchRejectedPath: "steps.0.arguments.resolve.kind",
+    recoveryPatchRejectedReason: "invalidRecoveryPatchValue",
+    recoveryPatchState: "partial",
+    recoveryPatchSourceAuditId: "audit_1",
+    recoveryPatchPaths: ["steps.0.arguments.resolve.kind", "steps.1.arguments.resolve.query.selector"]
+  });
+  assert.deepEqual(currentWorkflowRecoveryPatchEvidence(storedEvidenceSource), {
+    currentRecoveryPatchCount: 2,
+    currentRecoveryPatchAppliedCount: 1,
+    currentRecoveryPatchUnappliedCount: 1,
+    currentRecoveryPatchComplete: false,
+    currentRecoveryPatchRejectedCount: 1,
+    currentRecoveryPatchRejectedIndex: 0,
+    currentRecoveryPatchRejectedPath: "steps.0.arguments.resolve.kind",
+    currentRecoveryPatchRejectedReason: "invalidRecoveryPatchValue",
+    currentRecoveryPatchState: "partial",
+    currentRecoveryPatchSourceAuditId: "audit_1",
+    currentRecoveryPatchPaths: ["steps.0.arguments.resolve.kind", "steps.1.arguments.resolve.query.selector"]
+  });
+
+  const innerResult: ToolResult = {
+    ok: false,
+    capability: "automation.step",
+    provider: "core",
+    durationMs: 1,
+    traceId: "trace-inner-recovery",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      recoverySummary: {
+        status: "recommended",
+        action: "refine-target",
+        recoveryState: "refine-target-input",
+        nextTool: "automation.step",
+        nextEvidenceLevel: "summary",
+        retryable: true,
+        reason: "target_not_found",
+        nextPlanRequired: true,
+        nextInputPath: "resolve.query.selector",
+        nextInputValue: "#save",
+        nextInputFeasible: true,
+        nextInputPaths: ["resolve.query.selector", "env.WINDOWS_CONTROL_MCP_PROFILE"],
+        nextDiagnosticProviders: ["dom", "windows-host", "maa", "extra", "ignored"],
+        failedStep: "target.resolve",
+        rawStepResults: [{ traceId: "not-copied" }]
+      }
+    },
+    error: {
+      code: "target_not_found",
+      message: "Target missing.",
+      capability: "automation.step",
+      provider: "core",
+      recoverable: true,
+      nextAction: "Refine target."
+    }
+  };
+  assert.deepEqual(workflowInnerRecoveryHints(innerResult, 2), {
+    innerRecoveryStatus: "recommended",
+    innerRecoveryAction: "refine-target",
+    innerRecoveryState: "refine-target-input",
+    innerRecoveryNextTool: "automation.step",
+    innerRecoveryNextEvidenceLevel: "summary",
+    innerRecoveryRetryable: true,
+    innerRecoveryReason: "target_not_found",
+    innerRecoveryNextPlanRequired: true,
+    innerRecoveryNextInputPath: "resolve.query.selector",
+    innerRecoveryNextInputValue: "#save",
+    innerRecoveryNextInputFeasible: true,
+    innerRecoveryFailedStep: "target.resolve",
+    innerRecoveryNextInputPaths: ["resolve.query.selector", "env.WINDOWS_CONTROL_MCP_PROFILE"],
+    innerRecoveryWorkflowInputPaths: ["steps.2.arguments.resolve.query.selector"],
+    innerRecoveryWorkflowInputFeasible: true,
+    innerRecoveryWorkflowInputPath: "steps.2.arguments.resolve.query.selector",
+    innerRecoveryWorkflowInputValue: "#save",
+    innerRecoveryWorkflowInputPatchReady: true,
+    innerRecoveryWorkflowInputPatches: [{
+      path: "steps.2.arguments.resolve.query.selector",
+      value: "#save",
+      sourceStepIndex: 2,
+      sourceInputPath: "resolve.query.selector"
+    }],
+    innerRecoveryNextDiagnosticProviders: ["dom", "windows-host", "maa", "extra"]
+  });
+});
+
+test("audit record helpers preserve query filtering and compact output contracts", () => {
+  const record = {
+    id: "audit_unit",
+    createdAt: "2026-06-02T00:00:00.000Z",
+    action: "workflow.run",
+    capability: "workflow.run",
+    profile: "system-auto",
+    reason: "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+    summary: {
+      planId: "plan_unit",
+      expectedPlanId: "plan_expected",
+      idempotencyKey: "idem_unit",
+      sourceAuditId: "audit_source",
+      recoveryPatchSourceAuditId: "audit_recovery",
+      planAccepted: true,
+      stepsRun: 2,
+      stoppedAt: 1,
+      errorCode: "validation_failed",
+      exitCode: 1,
+      timedOut: false,
+      stdoutBytes: 10,
+      stderrBytes: 5,
+      shell: false,
+      auditSummary: {
+        reason: "failure",
+        outcome: "failure"
+      },
+      rawStepResults: [{ traceId: "hidden" }]
+    }
+  };
+
+  assert.equal(isSafeAuditId("audit_abc-123_X"), true);
+  assert.equal(isSafeAuditId("audit_../bad"), false);
+  assert.equal(auditRecordOutcome(record), "failure");
+  assert.equal(auditRecordOutcome({ summary: { exitCode: 0 } }), "success");
+  assert.equal(auditRecordOutcome({ summary: { exitCode: 2 } }), "failure");
+  assert.equal(auditRecordOutcome({ summary: { errorCode: "provider_unavailable" } }), "failure");
+  assert.equal(auditRecordOutcome({ summary: {} }), "unknown");
+  assert.equal(auditRecordPlanId(record), "plan_unit");
+  assert.equal(auditRecordSummaryString(record, "idempotencyKey"), "idem_unit");
+
+  const baseFilters = {
+    auditId: "",
+    planId: "",
+    idempotencyKey: "",
+    sourceAuditId: "",
+    recoveryPatchSourceAuditId: "",
+    action: "",
+    outcome: "",
+    sinceMs: null
+  };
+  assert.equal(auditRecordMatches(record, baseFilters), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, auditId: "audit_unit" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, auditId: "audit_other" }), false);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, planId: "plan_unit" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, idempotencyKey: "idem_unit" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, sourceAuditId: "audit_source" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, recoveryPatchSourceAuditId: "audit_recovery" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, action: "workflow.run" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, outcome: "failure" }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, outcome: "success" }), false);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, sinceMs: Date.parse("2026-06-01T00:00:00.000Z") }), true);
+  assert.equal(auditRecordMatches(record, { ...baseFilters, sinceMs: Date.parse("2026-06-03T00:00:00.000Z") }), false);
+  assert.equal(auditRecordMatches({ ...record, createdAt: "not-a-date" }, { ...baseFilters, sinceMs: Date.parse("2026-06-01T00:00:00.000Z") }), false);
+
+  const compact = compactAuditRecord(record, false);
+  assert.deepEqual(compact, {
+    auditId: "audit_unit",
+    createdAt: "2026-06-02T00:00:00.000Z",
+    action: "workflow.run",
+    capability: "workflow.run",
+    profile: "system-auto",
+    outcome: "failure",
+    planId: "plan_unit",
+    expectedPlanId: "plan_expected",
+    idempotencyKey: "idem_unit",
+    sourceAuditId: "audit_source",
+    recoveryPatchSourceAuditId: "audit_recovery",
+    planAccepted: true,
+    stepsRun: 2,
+    stoppedAt: 1,
+    errorCode: "validation_failed",
+    exitCode: 1,
+    timedOut: false,
+    stdoutBytes: 10,
+    stderrBytes: 5,
+    shell: false,
+    auditReason: "failure",
+    reasonLength: 104,
+    reasonPreview: "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzab"
+  });
+  assert.equal("summary" in compact, false);
+  const compactWithSummary = compactAuditRecord(record, true);
+  assert.deepEqual(compactWithSummary.summary, record.summary);
+});
+
+test("host exec-probe unavailable payload exposes windows host status", async () => {
+  await assert.rejects(
+    runHostExecProbe("health", [], {
+      WINDOWS_CONTROL_MCP_HOST_DLL: join(tmpdir(), "windows-control-mcp-missing-host.dll")
+    }),
+    (error) => {
+      assert.equal(error instanceof HostExecProbeError, true);
+      const hostError = error as HostExecProbeError;
+      assert.equal(hostError.code, "provider_unavailable");
+      assert.equal(hostError.payload.windowsStatus, "unavailable");
+      assert.equal(hostError.payload.hostTransportFailure, true);
+      assert.equal(typeof hostError.payload.windowsStatusReason, "string");
+      return true;
+    }
+  );
+});
+
+test("windows host status helpers normalize diagnostics payloads", () => {
+  assert.equal(windowsHostStatusFromCode("permission_boundary"), "permission_denied");
+  assert.equal(windowsHostStatusFromCode("validation_failed"), "unsupported");
+  assert.equal(windowsHostStatusFromCode("target_not_found"), "available");
+  assert.equal(windowsHostStatusFromTransportError(new Error("Named pipe is not running.")), "host_unreachable");
+  assert.equal(windowsHostStatusFromTransportError(new Error("Timed out connecting to Windows host.")), "timeout");
+
+  assert.deepEqual(withWindowsHostStatus({ ok: false, code: "validation_failed" }), {
+    ok: false,
+    code: "validation_failed",
+    windowsStatus: "unsupported"
+  });
+  assert.deepEqual(windowsHostStatusEvidence({
+    windowsStatus: "permission_denied",
+    windowsStatusReason: "Windows rejected foreground activation."
+  }), {
+    windowsStatus: "permission_denied",
+    windowsStatusReason: "Windows rejected foreground activation."
+  });
+  assert.deepEqual(windowsHostErrorEvidence(new HostExecProbeError("provider_unavailable", "Host missing.", {
+    ok: false,
+    code: "provider_unavailable",
+    windowsStatus: "unavailable",
+    windowsStatusReason: "Host missing."
+  })), {
+    ok: false,
+    code: "provider_unavailable",
+    windowsStatus: "unavailable",
+    windowsStatusReason: "Host missing."
+  });
+
+  const providerStatus = createWindowsHostProviderStatus({
+    env: { WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "exec-probe" },
+    hostBuilt: false,
+    hostSupported: true
+  });
+  assert.equal(providerStatus.provider, "windows-host");
+  assert.equal(providerStatus.status, "warning");
+  assert.equal(providerStatus.windowsStatus, "unavailable");
+  assert.deepEqual(providerStatus.evidence, {
+    transport: "exec-probe",
+    windowsStatus: "unavailable"
+  });
+});
+
+test("windows host action result helpers preserve evidence contracts", () => {
+  assert.deepEqual(windowsHostActionSuccessEvidence({
+    mode: "named-pipe",
+    windowsStatus: "available",
+    windowsStatusReason: "unit host"
+  }, {
+    WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
+  }, {
+    windowHandleHash: "unit-window",
+    foregroundChanged: false,
+    pointerMoved: false,
+    keyboardInput: false
+  }), {
+    mode: "named-pipe",
+    windowHandleHash: "unit-window",
+    foregroundChanged: false,
+    pointerMoved: false,
+    keyboardInput: false,
+    trustedFullAuto: true,
+    automationProfile: "desktop-auto",
+    windowsStatus: "available",
+    windowsStatusReason: "unit host"
+  });
+
+  const tool = TOOL_BY_NAME.get("window.focus");
+  assert.ok(tool);
+  const result = windowsHostActionFailure(tool, 100, new HostExecProbeError("permission_boundary", "Windows rejected foreground activation.", {
+    ok: false,
+    code: "permission_boundary",
+    windowsStatus: "permission_denied",
+    windowsStatusReason: "Windows rejected foreground activation."
+  }), "Retry after user interaction.", {
+    windowHandleHash: "unit-window",
+    foregroundChanged: false,
+    pointerMoved: false,
+    keyboardInput: false
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.provider, "windows-host");
+  assert.equal(result.error?.code, "permission_boundary");
+  assert.equal(result.error?.nextAction, "Retry after user interaction.");
+  assert.equal(result.evidence.windowHandleHash, "unit-window");
+  assert.equal(result.evidence.foregroundChanged, false);
+  assert.equal(result.evidence.pointerMoved, false);
+  assert.equal(result.evidence.keyboardInput, false);
+  assert.equal(result.evidence.windowsStatus, "permission_denied");
+  assert.equal(result.evidence.windowsStatusReason, "Windows rejected foreground activation.");
+});
+
+test("workflow step evidence keeps compact action fields", () => {
+  const result: ToolResult = {
+    ok: false,
+    capability: "action.semantic.optional",
+    provider: "windows-host",
+    durationMs: 12,
+    traceId: "trace-workflow-step-evidence",
+    stalenessMs: null,
+    warnings: [],
+    evidence: {
+      targetId: "uia:unit",
+      route: "uia",
+      mode: "exec-probe",
+      pointerMoved: false,
+      pointerClicked: true,
+      foregroundChanged: false,
+      restoreRecommended: true,
+      restoreApplied: false,
+      boundsChanged: true,
+      keyboardInput: false,
+      valueLength: 5,
+      textLength: 8,
+      windowsStatus: "available",
+      windowsStatusReason: "unit",
+      captureReliable: false,
+      fallbackRequired: true,
+      artifactRef: "wcm-artifact://unit",
+      artifactPath: "G:/Project/windows-control-mcp/.tmp/unit-screenshot.png",
+      bytes: 123,
+      captureMethod: "desktop-copy-from-screen-target-visible",
+      windowState: "visible",
+      auditPath: "G:/Project/windows-control-mcp/.tmp/unit-audit.json",
+      rawHandleRedacted: true,
+      bulkyData: { ignored: true }
+    },
+    error: {
+      code: "provider_unavailable",
+      message: "provider unavailable",
+      capability: "action.semantic.optional",
+      provider: "windows-host",
+      recoverable: true,
+      nextAction: "Check provider.health."
+    }
+  };
+
+  assert.deepEqual(workflowStepEvidence(result), {
+    targetId: "uia:unit",
+    route: "uia",
+    mode: "exec-probe",
+    pointerMoved: false,
+    pointerClicked: true,
+    foregroundChanged: false,
+    restoreRecommended: true,
+    restoreApplied: false,
+    boundsChanged: true,
+    keyboardInput: false,
+    valueLength: 5,
+    textLength: 8,
+    windowsStatus: "available",
+    windowsStatusReason: "unit",
+    captureReliable: false,
+    fallbackRequired: true,
+    artifactRef: "wcm-artifact://unit",
+    artifactPath: "G:/Project/windows-control-mcp/.tmp/unit-screenshot.png",
+    bytes: 123,
+    captureMethod: "desktop-copy-from-screen-target-visible",
+    windowState: "visible",
+    errorCode: "provider_unavailable",
+    auditPathPresent: true
+  });
 });
 
 test("provider.health summary exposes unknown requested provider filters", async () => {
@@ -2048,6 +3001,68 @@ test("enabled intrusive tool requires a reason", async () => {
   assert.equal(executionSummary.errorCode, "intrusive_ack_required");
 });
 
+test("enabled desktop intrusive tool requires expected impact", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_WINDOW_FOREGROUND: "1" });
+  const result = await runtime.runTool("window.focus", {
+    windowHandleHash: "unit-window",
+    acknowledgeIntrusive: true,
+    reason: "unit test"
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, "intrusive_ack_required");
+  assert.equal(result.evidence.requiredImpact, "foregroundMayChange");
+  const planSummary = result.evidence.planSummary as { blockedReason?: string; recommendedAction?: string };
+  assert.equal(planSummary.blockedReason, "expectedImpact");
+  assert.equal(planSummary.recommendedAction, "submit-plan");
+  const recoverySummary = result.evidence.recoverySummary as { nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean };
+  assert.equal(recoverySummary.nextInputPath, "expectedImpact");
+  assert.equal(recoverySummary.nextInputValue, "foregroundMayChange");
+  assert.equal(recoverySummary.nextInputFeasible, true);
+});
+
+test("enabled pointer tool requires expected impact", async () => {
+  const moveRuntime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER: "1" });
+  const moveResult = await moveRuntime.runTool("pointer.move", {
+    x: 10,
+    y: 20,
+    acknowledgeIntrusive: true,
+    reason: "unit test"
+  });
+  assert.equal(moveResult.ok, false);
+  assert.equal(moveResult.error?.code, "intrusive_ack_required");
+  assert.equal(moveResult.evidence.requiredImpact, "pointerMoved");
+  const movePlanSummary = moveResult.evidence.planSummary as { blockedReason?: string };
+  assert.equal(movePlanSummary.blockedReason, "expectedImpact");
+
+  const clickRuntime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER: "1" });
+  const clickResult = await clickRuntime.runTool("pointer.click", {
+    x: 10,
+    y: 20,
+    acknowledgeIntrusive: true,
+    reason: "unit test"
+  });
+  assert.equal(clickResult.ok, false);
+  assert.equal(clickResult.error?.code, "intrusive_ack_required");
+  assert.equal(clickResult.evidence.requiredImpact, "pointerClicked");
+  const clickRecoverySummary = clickResult.evidence.recoverySummary as { nextInputValue?: string };
+  assert.equal(clickRecoverySummary.nextInputValue, "pointerClicked");
+});
+
+test("enabled keyboard tool requires expected impact", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD: "1" });
+  const result = await runtime.runTool("input.type", {
+    text: "alpha",
+    acknowledgeIntrusive: true,
+    reason: "unit test"
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, "intrusive_ack_required");
+  assert.equal(result.evidence.requiredImpact, "keyboardInput");
+  const recoverySummary = result.evidence.recoverySummary as { nextInputPath?: string; nextInputValue?: string };
+  assert.equal(recoverySummary.nextInputPath, "expectedImpact");
+  assert.equal(recoverySummary.nextInputValue, "keyboardInput");
+});
+
 test("exec.run uses argv-only execution when enabled and acknowledged", async () => {
   const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-exec-"));
   try {
@@ -2070,6 +3085,258 @@ test("exec.run uses argv-only execution when enabled and acknowledged", async ()
   } finally {
     await rm(runtimeDir, { recursive: true, force: true });
   }
+});
+
+test("input profile runs host pointer move and click without per-call acknowledgement", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_PROFILE: "input-auto" });
+  const runtimeHooks = runtime as unknown as {
+    pointerMove: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    pointerClick: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+  };
+  runtimeHooks.pointerMove = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "input.pointer",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-pointer-move",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      x: args.x,
+      y: args.y,
+      pointerMoved: true,
+      foregroundChanged: false,
+      keyboardInput: false,
+      trustedFullAuto: true,
+      automationProfile: "input-auto"
+    },
+    data: {
+      action: { action: "move", pointerMoved: true },
+      x: args.x,
+      y: args.y
+    }
+  });
+  runtimeHooks.pointerClick = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "input.pointer",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-pointer-click",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      x: args.x,
+      y: args.y,
+      pointerMoved: true,
+      pointerClicked: true,
+      foregroundChanged: false,
+      keyboardInput: false,
+      trustedFullAuto: true,
+      automationProfile: "input-auto"
+    },
+    data: {
+      action: { action: "click", pointerMoved: true, pointerClicked: true },
+      x: args.x,
+      y: args.y
+    }
+  });
+
+  const moved = await runtime.runTool("pointer.move", { x: 10, y: 20 });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.evidence.pointerMoved, true);
+  assert.equal(moved.evidence.foregroundChanged, false);
+  assert.equal(moved.evidence.keyboardInput, false);
+
+  const clicked = await runtime.runTool("pointer.click", { x: 10, y: 20 });
+  assert.equal(clicked.ok, true);
+  assert.equal(clicked.evidence.pointerMoved, true);
+  assert.equal(clicked.evidence.pointerClicked, true);
+  const summary = applyEvidenceLevel(clicked, "summary");
+  assert.equal(summary.evidence.pointerMoved, true);
+  assert.equal(summary.evidence.pointerClicked, true);
+});
+
+test("input profile runs host keyboard fallback without per-call acknowledgement", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_PROFILE: "input-auto" });
+  const runtimeHooks = runtime as unknown as {
+    inputType: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    inputKey: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+  };
+  runtimeHooks.inputType = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "input.keyboard",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-input-type",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      textLength: typeof args.text === "string" ? args.text.length : 0,
+      keyboardInput: true,
+      pointerMoved: false,
+      foregroundChanged: false,
+      trustedFullAuto: true,
+      automationProfile: "input-auto"
+    },
+    data: {
+      action: { action: "type", keyboardInput: true },
+      textLength: typeof args.text === "string" ? args.text.length : 0
+    }
+  });
+  runtimeHooks.inputKey = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "input.keyboard",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-input-key",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      key: args.key,
+      keyboardInput: true,
+      pointerMoved: false,
+      foregroundChanged: false,
+      trustedFullAuto: true,
+      automationProfile: "input-auto"
+    },
+    data: {
+      action: { action: "key", keyboardInput: true },
+      key: args.key
+    }
+  });
+
+  const typed = await runtime.runTool("input.type", { text: "alpha" });
+  assert.equal(typed.ok, true);
+  assert.equal(typed.evidence.keyboardInput, true);
+  assert.equal(typed.evidence.pointerMoved, false);
+  assert.equal(typed.evidence.foregroundChanged, false);
+  assert.equal(typed.evidence.textLength, 5);
+  const typedSummary = applyEvidenceLevel(typed, "summary");
+  assert.equal(typedSummary.evidence.keyboardInput, true);
+  assert.equal(typedSummary.evidence.textLength, 5);
+
+  const keyed = await runtime.runTool("input.key", { key: "Enter" });
+  assert.equal(keyed.ok, true);
+  assert.equal(keyed.evidence.keyboardInput, true);
+  assert.equal(keyed.evidence.key, "Enter");
+});
+
+test("desktop profile runs host window focus and restore without per-call acknowledgement", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto" });
+  const runtimeHooks = runtime as unknown as {
+    windowFocus: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    windowRestore: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+  };
+  runtimeHooks.windowFocus = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "window.foreground",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-window-focus",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      rawHandleRedacted: true,
+      windowHandleHash: args.windowHandleHash,
+      foregroundChanged: true,
+      pointerMoved: false,
+      keyboardInput: false,
+      trustedFullAuto: true,
+      automationProfile: "desktop-auto"
+    },
+    data: {
+      action: { action: "focus", foregroundChanged: true, pointerMoved: false },
+      windowHandleHash: args.windowHandleHash
+    }
+  });
+  runtimeHooks.windowRestore = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "window.restore",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-window-restore",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      rawHandleRedacted: true,
+      windowHandleHash: args.windowHandleHash,
+      restoreRecommended: true,
+      restoreApplied: true,
+      foregroundChanged: false,
+      boundsChanged: true,
+      pointerMoved: false,
+      keyboardInput: false,
+      trustedFullAuto: true,
+      automationProfile: "desktop-auto"
+    },
+    data: {
+      action: { action: "restore", restoreApplied: true, boundsChanged: true },
+      windowHandleHash: args.windowHandleHash
+    }
+  });
+
+  const focused = await runtime.runTool("window.focus", { windowHandleHash: "unit-window" });
+  assert.equal(focused.ok, true);
+  assert.equal(focused.evidence.foregroundChanged, true);
+  assert.equal(focused.evidence.pointerMoved, false);
+  assert.equal(focused.evidence.keyboardInput, false);
+  const focusSummary = applyEvidenceLevel(focused, "summary");
+  assert.equal(focusSummary.evidence.foregroundChanged, true);
+  assert.equal(focusSummary.evidence.keyboardInput, false);
+
+  const restored = await runtime.runTool("window.restore", { windowHandleHash: "unit-window" });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.evidence.restoreRecommended, true);
+  assert.equal(restored.evidence.restoreApplied, true);
+  assert.equal(restored.evidence.boundsChanged, true);
+  const restoreSummary = applyEvidenceLevel(restored, "summary");
+  assert.equal(restoreSummary.evidence.restoreRecommended, true);
+  assert.equal(restoreSummary.evidence.restoreApplied, true);
+  assert.equal(restoreSummary.evidence.boundsChanged, true);
+});
+
+test("window focus fallback summary preserves restore recommendation", () => {
+  const tool = TOOL_BY_NAME.get("window.focus");
+  assert.equal(Boolean(tool), true);
+  const result: ToolResult = {
+    ok: false,
+    capability: tool?.capability ?? "window.foreground",
+    provider: "windows-host",
+    durationMs: 1,
+    traceId: "trace-window-focus-restore-recommended",
+    stalenessMs: null,
+    warnings: [],
+    evidence: {
+      rawHandleRedacted: true,
+      windowHandleHash: "unit-window",
+      mode: "named-pipe",
+      windowsStatus: "permission_denied",
+      windowsStatusReason: "Windows rejected foreground activation for the requested window.",
+      restoreRecommended: true,
+      restoreApplied: false,
+      foregroundChanged: false,
+      pointerMoved: false,
+      keyboardInput: false
+    },
+    error: {
+      code: "intrusive_fallback_required" as const,
+      message: "window.focus requires window.restore before foreground activation for minimized windows.",
+      capability: tool?.capability ?? "window.foreground",
+      provider: "windows-host",
+      recoverable: true,
+      nextAction: "Run window.restore before retrying window.focus."
+    }
+  };
+
+  const summary = applyEvidenceLevel(result, "summary");
+  assert.equal(summary.evidence.windowsStatus, "permission_denied");
+  assert.equal(summary.evidence.windowsStatusReason, "Windows rejected foreground activation for the requested window.");
+  assert.equal(summary.evidence.restoreRecommended, true);
+  assert.equal(summary.evidence.restoreApplied, false);
+  assert.equal(summary.evidence.foregroundChanged, false);
+  assert.equal(summary.evidence.pointerMoved, false);
+  assert.equal(summary.evidence.keyboardInput, false);
+  assert.equal(summary.error?.code, "intrusive_fallback_required");
 });
 
 test("desktop-auto exposes desktop automation tools without system execution tools", () => {
@@ -2586,25 +3853,54 @@ test("workflow.run enforces allowlist and runs serial steps", async () => {
   const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-workflow-"));
   try {
     const runtime = new WindowsControlRuntime({
-      WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1",
+      WINDOWS_CONTROL_MCP_PROFILE: "system-auto",
       WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const runtimeHooks = runtime as unknown as {
+      windowRestore: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    };
+    runtimeHooks.windowRestore = (_tool, _startedAt, args) => ({
+      ok: true,
+      capability: "window.restore",
+      provider: "windows-host",
+      durationMs: 1,
+      traceId: "trace-workflow-window-restore",
+      stalenessMs: 0,
+      warnings: [],
+      evidence: {
+        rawHandleRedacted: true,
+        windowHandleHash: args.windowHandleHash,
+        restoreRecommended: true,
+        restoreApplied: true,
+        foregroundChanged: false,
+        boundsChanged: true,
+        pointerMoved: false,
+        keyboardInput: false,
+        trustedFullAuto: true,
+        automationProfile: "system-auto"
+      },
+      data: {
+        action: { action: "restore", restoreApplied: true, boundsChanged: true },
+        windowHandleHash: args.windowHandleHash
+      }
     });
     const ok = await runtime.runTool("workflow.run", {
       acknowledgeIntrusive: true,
       reason: "unit test",
       steps: [
         { tool: "health", arguments: {} },
+        { tool: "window.restore", arguments: { windowHandleHash: "unit-window", acknowledgeIntrusive: true, reason: "restore unit", expectedImpact: ["windowMayRestore"] } },
         { tool: "capabilities.list", arguments: {} }
       ]
     });
     assert.equal(ok.ok, true);
     assert.equal(typeof ok.evidence.auditPath, "string");
-    assert.equal(ok.data?.stepsRun, 2);
+    assert.equal(ok.data?.stepsRun, 3);
     const okPlan = ok.evidence.planSummary as { status?: string; readyToRun?: boolean; plannedSteps?: number; plannedTools?: string[] };
     assert.equal(okPlan.status, "ready");
     assert.equal(okPlan.readyToRun, true);
-    assert.equal(okPlan.plannedSteps, 2);
-    assert.deepEqual(okPlan.plannedTools, ["health", "capabilities.list"]);
+    assert.equal(okPlan.plannedSteps, 3);
+    assert.deepEqual(okPlan.plannedTools, ["health", "window.restore", "capabilities.list"]);
     const okAudit = ok.evidence.auditSummary as { state?: string; written?: boolean; reason?: string; outcome?: string; auditId?: string };
     assert.equal(okAudit.state, "written");
     assert.equal(okAudit.written, true);
@@ -2617,16 +3913,20 @@ test("workflow.run enforces allowlist and runs serial steps", async () => {
     assert.equal(okRecovery.retryable, false);
     const okExecution = ok.evidence.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number | null; lastStep?: string };
     assert.equal(okExecution.state, "completed");
-    assert.equal(okExecution.stepsRun, 2);
+    assert.equal(okExecution.stepsRun, 3);
     assert.equal(okExecution.stoppedAt, null);
     assert.equal(okExecution.lastStep, "capabilities.list");
+    const okSteps = ok.data?.stepResults as Array<{ tool?: string; ok?: boolean; evidence?: Record<string, unknown> }>;
+    assert.deepEqual(okSteps.map((step) => step.tool), ["health", "window.restore", "capabilities.list"]);
+    assert.equal(okSteps[1]?.ok, true);
+    assert.equal(okSteps[1]?.evidence?.restoreApplied, true);
     const okSummary = applyEvidenceLevel(ok, "summary");
     assert.equal(okSummary.data, undefined);
     assert.equal(okSummary.summary?.stepResults, undefined);
     const okSummaryPlan = okSummary.summary?.planSummary as { plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[] };
     assert.equal(okSummaryPlan.plannedTools, undefined);
-    assert.equal(okSummaryPlan.plannedToolCount, 2);
-    assert.deepEqual(okSummaryPlan.plannedToolsPreview, ["health", "capabilities.list"]);
+    assert.equal(okSummaryPlan.plannedToolCount, 3);
+    assert.deepEqual(okSummaryPlan.plannedToolsPreview, ["health", "window.restore", "capabilities.list"]);
     assert.equal(okSummary.evidence.auditPath, undefined);
     assert.equal(okSummary.evidence.auditPathPresent, true);
     const okSummaryAudit = okSummary.evidence.auditSummary as { state?: string; written?: boolean; reason?: string; outcome?: string; auditId?: string };
@@ -2644,7 +3944,7 @@ test("workflow.run enforces allowlist and runs serial steps", async () => {
     assert.equal(okSummaryRecovery.nextRetryClass, "none");
     const okSummaryExecution = okSummary.evidence.executionSummary as { state?: string; stepsRun?: number; stoppedAt?: number | null; lastStep?: string };
     assert.equal(okSummaryExecution.state, "completed");
-    assert.equal(okSummaryExecution.stepsRun, 2);
+    assert.equal(okSummaryExecution.stepsRun, 3);
     assert.equal(okSummaryExecution.stoppedAt, null);
     assert.equal(okSummaryExecution.lastStep, "capabilities.list");
 
@@ -2656,15 +3956,16 @@ test("workflow.run enforces allowlist and runs serial steps", async () => {
       ]
     });
     assert.equal(denied.ok, false);
-    assert.equal(denied.error?.code, "validation_failed");
+    assert.equal(denied.error?.code, "capability_disabled");
     assert.equal(denied.evidence.auditPath, undefined);
     assert.equal(denied.evidence.failedStepIndex, 0);
     assert.equal(denied.evidence.stepTool, "pointer.click");
+    assert.deepEqual(denied.evidence.requiredProfiles, ["input-auto", "dev-auto"]);
     const deniedPlan = denied.evidence.planSummary as { status?: string; readyToRun?: boolean; willExecute?: boolean; blockedReason?: string; recommendedAction?: string; plannedTools?: string[] };
     assert.equal(deniedPlan.status, "plan-blocked");
     assert.equal(deniedPlan.readyToRun, false);
     assert.equal(deniedPlan.willExecute, false);
-    assert.equal(deniedPlan.blockedReason, "workflowAllowlist");
+    assert.equal(deniedPlan.blockedReason, "automationProfile");
     assert.equal(deniedPlan.recommendedAction, "refresh-plan");
     assert.deepEqual(deniedPlan.plannedTools, ["pointer.click"]);
     const deniedAudit = denied.evidence.auditSummary as { state?: string; required?: boolean; willWrite?: boolean; written?: boolean; reason?: string };
@@ -2672,29 +3973,115 @@ test("workflow.run enforces allowlist and runs serial steps", async () => {
     assert.equal(deniedAudit.required, true);
     assert.equal(deniedAudit.willWrite, false);
     assert.equal(deniedAudit.written, false);
-    assert.equal(deniedAudit.reason, "workflowAllowlist");
-    const deniedRecovery = denied.evidence.recoverySummary as { action?: string; nextTool?: string; nextEvidenceLevel?: string; nextInputPath?: string; nextInputValue?: null; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
-    assert.equal(deniedRecovery.action, "refine-target");
+    assert.equal(deniedAudit.reason, "automationProfile");
+    const deniedRecovery = denied.evidence.recoverySummary as { action?: string; nextTool?: string; nextEvidenceLevel?: string; nextInputPath?: string; nextInputValue?: string; nextInputFeasible?: boolean; nextRetryClass?: string; failedStep?: string };
+    assert.equal(deniedRecovery.action, "refresh-plan");
     assert.equal(deniedRecovery.nextTool, "workflow.run");
     assert.equal(deniedRecovery.nextEvidenceLevel, "summary");
-    assert.equal(deniedRecovery.nextInputPath, "steps.0.tool");
-    assert.equal(deniedRecovery.nextInputValue, null);
+    assert.equal(deniedRecovery.nextInputPath, "automationProfile");
+    assert.equal(deniedRecovery.nextInputValue, "dev-auto");
     assert.equal(deniedRecovery.nextInputFeasible, false);
-    assert.equal(deniedRecovery.nextRetryClass, "input-refinement");
+    assert.equal(deniedRecovery.nextRetryClass, "plan-refresh");
     assert.equal(deniedRecovery.failedStep, "steps.0.tool");
     const deniedExecution = denied.evidence.executionSummary as { state?: string; stepsRun?: number; failedStep?: string; errorCode?: string };
     assert.equal(deniedExecution.state, "blocked");
     assert.equal(deniedExecution.stepsRun, 0);
     assert.equal(deniedExecution.failedStep, "steps.0.tool");
-    assert.equal(deniedExecution.errorCode, "validation_failed");
+    assert.equal(deniedExecution.errorCode, "capability_disabled");
     const deniedSummary = applyEvidenceLevel(denied, "summary");
     assert.equal(deniedSummary.evidence.failedStepIndex, 0);
     assert.equal(deniedSummary.evidence.stepTool, "pointer.click");
     const deniedSummaryPlan = deniedSummary.evidence.planSummary as { blockedReason?: string; plannedTools?: string[]; plannedToolCount?: number; plannedToolsPreview?: string[] };
-    assert.equal(deniedSummaryPlan.blockedReason, "workflowAllowlist");
+    assert.equal(deniedSummaryPlan.blockedReason, "automationProfile");
     assert.equal(deniedSummaryPlan.plannedTools, undefined);
     assert.equal(deniedSummaryPlan.plannedToolCount, 1);
     assert.deepEqual(deniedSummaryPlan.plannedToolsPreview, ["pointer.click"]);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("workflow.run preserves compact inner action evidence", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-workflow-action-evidence-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const runtimeHooks = runtime as unknown as {
+      pointerClick: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+      actionSetValue: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    };
+    runtimeHooks.pointerClick = (_tool, _startedAt, args) => ({
+      ok: true,
+      capability: "input.pointer",
+      provider: "windows-host",
+      durationMs: 1,
+      traceId: "trace-workflow-pointer-click",
+      stalenessMs: 0,
+      warnings: [],
+      evidence: {
+        x: args.x,
+        y: args.y,
+        pointerMoved: true,
+        pointerClicked: true,
+        foregroundChanged: false,
+        keyboardInput: false,
+        windowsStatus: "available",
+        windowsStatusReason: "unit pointer route"
+      },
+      data: {
+        action: { action: "click", pointerMoved: true, pointerClicked: true },
+        x: args.x,
+        y: args.y
+      }
+    });
+    runtimeHooks.actionSetValue = (_tool, _startedAt, args) => ({
+      ok: true,
+      capability: "action.semantic.optional",
+      provider: "dom",
+      durationMs: 1,
+      traceId: "trace-workflow-set-value",
+      stalenessMs: 0,
+      warnings: [],
+      evidence: {
+        targetId: args.targetId,
+        route: "dom",
+        valueLength: typeof args.value === "string" ? args.value.length : 0,
+        pointerMoved: false,
+        foregroundChanged: false
+      },
+      data: {
+        route: "dom",
+        targetId: args.targetId,
+        valueLength: typeof args.value === "string" ? args.value.length : 0,
+        action: { action: "setValue" }
+      }
+    });
+
+    const result = await runtime.runTool("workflow.run", {
+      acknowledgeIntrusive: true,
+      reason: "unit workflow compact action evidence",
+      steps: [
+        { tool: "pointer.click", arguments: { x: 10, y: 20, acknowledgeIntrusive: true, reason: "click unit", expectedImpact: ["pointerClicked"] } },
+        { tool: "action.setValue", arguments: { targetId: "dom:unit:workflow-value", value: "alpha" } }
+      ]
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.error ?? result.evidence));
+    const stepResults = result.data?.stepResults as Array<{ tool?: string; evidence?: Record<string, unknown> }>;
+    assert.deepEqual(stepResults.map((step) => step.tool), ["pointer.click", "action.setValue"]);
+    assert.equal(stepResults[0]?.evidence?.pointerMoved, true);
+    assert.equal(stepResults[0]?.evidence?.pointerClicked, true);
+    assert.equal(stepResults[0]?.evidence?.foregroundChanged, false);
+    assert.equal(stepResults[0]?.evidence?.keyboardInput, false);
+    assert.equal(stepResults[0]?.evidence?.windowsStatus, "available");
+    assert.equal(stepResults[0]?.evidence?.windowsStatusReason, "unit pointer route");
+    assert.equal(stepResults[1]?.evidence?.targetId, "dom:unit:workflow-value");
+    assert.equal(stepResults[1]?.evidence?.route, "dom");
+    assert.equal(stepResults[1]?.evidence?.valueLength, 5);
+    const written = JSON.parse(await readFile(result.evidence.auditPath as string, "utf8"));
+    assert.equal(written.summary.stepResults[0].evidence.pointerClicked, true);
+    assert.equal(written.summary.stepResults[1].evidence.valueLength, 5);
   } finally {
     await rm(runtimeDir, { recursive: true, force: true });
   }
@@ -4301,6 +5688,45 @@ test("DOM screenshot rejects stale page targets instead of falling back to anoth
   });
 });
 
+test("optional semantic DOM actions set values and selections without pointer fallback", async () => {
+  await withMockCdp(() => [
+    { id: "page-1", title: "Form Page", url: "https://example.test/form" }
+  ], async (endpoint) => {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER: "1",
+      WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS: "1",
+      WINDOWS_CONTROL_MCP_CDP_ENDPOINT: endpoint
+    });
+    const resolved = await runtime.runTool("target.resolve", {
+      kind: "dom",
+      query: { selector: "#save", pageId: "page-1" }
+    });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved.error ?? resolved.evidence));
+
+    const setValue = await runtime.runTool("action.setValue", {
+      targetId: resolved.data?.targetId,
+      value: "alpha"
+    });
+    assert.equal(setValue.ok, true, JSON.stringify(setValue.error ?? setValue.evidence));
+    assert.equal(setValue.provider, "dom");
+    assert.equal(setValue.data?.route, "dom");
+    assert.equal(setValue.data?.valueLength, 5);
+    assert.equal(setValue.evidence.pointerMoved, false);
+    assert.equal(setValue.evidence.foregroundChanged, false);
+
+    const select = await runtime.runTool("action.select", {
+      targetId: resolved.data?.targetId,
+      value: "beta"
+    });
+    assert.equal(select.ok, true, JSON.stringify(select.error ?? select.evidence));
+    assert.equal(select.provider, "dom");
+    assert.equal(select.data?.route, "dom");
+    assert.equal(select.data?.valueLength, 4);
+    assert.equal(select.evidence.pointerMoved, false);
+    assert.equal(select.evidence.foregroundChanged, false);
+  });
+});
+
 test("target.preview rejects includeScreenshot without returning an empty artifact reference", async () => {
   const runtime = new WindowsControlRuntime({});
   const result = await runtime.runTool("target.preview", {
@@ -5207,12 +6633,13 @@ test("automation.step verifies low-impact action side-effect evidence", async ()
     evidence: {
       targetId: "dom:unit:side-effect",
       pointerMoved: false,
+      pointerClicked: true,
       foregroundChanged: false
     },
     data: {
       route: "dom",
       targetId: "dom:unit:side-effect",
-      action: { ok: true, action: "click" }
+      action: { ok: true, action: "click", pointerClicked: true }
     }
   });
 
@@ -5228,17 +6655,238 @@ test("automation.step verifies low-impact action side-effect evidence", async ()
         actionType: "click",
         actionProvider: "dom",
         pointerMoved: false,
+        pointerClicked: true,
         foregroundChanged: false
       }
     }
   });
   assert.equal(result.ok, true);
-  const actionResult = result.data?.actionResult as { pointerMoved?: boolean; foregroundChanged?: boolean };
+  const actionResult = result.data?.actionResult as { pointerMoved?: boolean; pointerClicked?: boolean; foregroundChanged?: boolean };
   assert.equal(actionResult.pointerMoved, false);
+  assert.equal(actionResult.pointerClicked, true);
   assert.equal(actionResult.foregroundChanged, false);
   const checks = result.data?.verificationChecks as Array<{ name: string; passed: boolean }>;
-  assert.deepEqual(checks.map((check) => check.name), ["route", "actionType", "actionProvider", "pointerMoved", "foregroundChanged"]);
-  assert.deepEqual(checks.map((check) => check.passed), [true, true, true, true, true]);
+  assert.deepEqual(checks.map((check) => check.name), ["route", "actionType", "actionProvider", "pointerMoved", "pointerClicked", "foregroundChanged"]);
+  assert.deepEqual(checks.map((check) => check.passed), [true, true, true, true, true, true]);
+});
+
+test("automation.step runs optional semantic setValue with profile gate and compact summaries", async () => {
+  const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-step-set-value-"));
+  try {
+    const runtime = new WindowsControlRuntime({
+      WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    });
+    const runtimeHooks = runtime as unknown as {
+      targetResolve: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+      actionSetValue: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    };
+    runtimeHooks.targetResolve = () => ({
+      ok: true,
+      capability: "target.resolve",
+      provider: "resolver",
+      durationMs: 1,
+      traceId: "trace-resolve-set-value",
+      stalenessMs: 0,
+      warnings: [],
+      evidence: {},
+      data: {
+        targetId: "dom:unit:set-value",
+        route: "dom",
+        bounds: { left: 1, top: 2, width: 3, height: 4 },
+        confidence: 1,
+        stalenessMs: 0,
+        actionEligible: true
+      }
+    });
+    runtimeHooks.actionSetValue = (_tool, _startedAt, args) => ({
+      ok: true,
+      capability: "action.semantic.optional",
+      provider: "dom",
+      durationMs: 1,
+      traceId: "trace-action-set-value",
+      stalenessMs: 0,
+      warnings: [],
+      evidence: {
+        targetId: args.targetId,
+        valueLength: typeof args.value === "string" ? args.value.length : 0,
+        pointerMoved: false,
+        foregroundChanged: false
+      },
+      data: {
+        route: "dom",
+        targetId: args.targetId,
+        valueLength: typeof args.value === "string" ? args.value.length : 0,
+        action: {
+          ok: true,
+          action: "setValue",
+          bounds: { left: 1, top: 2, width: 3, height: 4 }
+        }
+      }
+    });
+
+    const result = await runtime.runTool("automation.step", {
+      reason: "unit semantic set value",
+      resolve: {
+        kind: "dom",
+        query: { selector: "#name" }
+      },
+      action: { type: "setValue", value: "alpha" },
+      verify: {
+        expected: {
+          route: "dom",
+          actionType: "setValue",
+          actionProvider: "dom",
+          pointerMoved: false,
+          foregroundChanged: false,
+          valueLength: 5
+        }
+      }
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.error ?? result.evidence));
+    assert.equal(result.evidence.auditRequired, true);
+    assert.equal(result.evidence.automationProfile, "desktop-auto");
+    const planSummary = result.evidence.planSummary as { actionType?: string; plannedTools?: string[] };
+    assert.equal(planSummary.actionType, "setValue");
+    assert.deepEqual(planSummary.plannedTools, ["target.resolve", "action.setValue", "automation.verify"]);
+    assert.deepEqual(result.data?.sideEffects, ["semanticSetValue"]);
+    const actionResult = result.data?.actionResult as { type?: string; provider?: string; valueLength?: number; pointerMoved?: boolean; foregroundChanged?: boolean };
+    assert.equal(actionResult.type, "setValue");
+    assert.equal(actionResult.provider, "dom");
+    assert.equal(actionResult.valueLength, 5);
+    assert.equal(actionResult.pointerMoved, false);
+    assert.equal(actionResult.foregroundChanged, false);
+    const checks = result.data?.verificationChecks as Array<{ name?: string; passed?: boolean }>;
+    assert.deepEqual(checks.map((check) => check.name), ["route", "actionType", "actionProvider", "pointerMoved", "foregroundChanged", "valueLength"]);
+    assert.deepEqual(checks.map((check) => check.passed), [true, true, true, true, true, true]);
+    const stepResults = result.data?.stepResults as Array<{ tool?: string; ok?: boolean }>;
+    assert.deepEqual(stepResults.map((step) => step.tool), ["target.resolve", "action.setValue", "automation.verify"]);
+    assert.deepEqual(stepResults.map((step) => step.ok), [true, true, true]);
+    const summary = applyEvidenceLevel(result, "summary");
+    assert.equal(summary.data, undefined);
+    const summaryPlan = summary.evidence.planSummary as { actionType?: string; plannedToolCount?: number; plannedToolsPreview?: string[]; sideEffectCount?: number; sideEffectsPreview?: string[] };
+    assert.equal(summaryPlan.actionType, "setValue");
+    assert.equal(summaryPlan.plannedToolCount, 3);
+    assert.deepEqual(summaryPlan.plannedToolsPreview, ["target.resolve", "action.setValue", "automation.verify"]);
+    assert.equal(summaryPlan.sideEffectCount, 1);
+    assert.deepEqual(summaryPlan.sideEffectsPreview, ["semanticSetValue"]);
+    const summaryAction = summary.summary?.actionSummary as { type?: string; provider?: string; valueLength?: number; pointerMoved?: boolean; foregroundChanged?: boolean; bounds?: { left?: number; top?: number; width?: number; height?: number } };
+    assert.equal(summaryAction.type, "setValue");
+    assert.equal(summaryAction.provider, "dom");
+    assert.equal(summaryAction.valueLength, 5);
+    assert.equal(summaryAction.pointerMoved, false);
+    assert.equal(summaryAction.foregroundChanged, false);
+    assert.deepEqual(summaryAction.bounds, { left: 1, top: 2, width: 3, height: 4 });
+    assert.equal(summary.evidence.auditPath, undefined);
+    assert.equal(summary.evidence.auditPathPresent, true);
+    const written = JSON.parse(await readFile(result.evidence.auditPath as string, "utf8"));
+    assert.equal(written.summary.actionType, "setValue");
+    assert.deepEqual(written.summary.sideEffects, ["semanticSetValue"]);
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("automation.step fails semantic valueLength verification with actionable recovery", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto" });
+  const runtimeHooks = runtime as unknown as {
+    targetResolve: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+    actionSetValue: (tool: unknown, startedAt: number, args: Record<string, unknown>) => unknown;
+  };
+  runtimeHooks.targetResolve = () => ({
+    ok: true,
+    capability: "target.resolve",
+    provider: "resolver",
+    durationMs: 1,
+    traceId: "trace-resolve-value-length-fail",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {},
+    data: {
+      targetId: "dom:unit:value-length-fail",
+      route: "dom",
+      bounds: { left: 1, top: 2, width: 3, height: 4 },
+      confidence: 1,
+      stalenessMs: 0,
+      actionEligible: true
+    }
+  });
+  runtimeHooks.actionSetValue = (_tool, _startedAt, args) => ({
+    ok: true,
+    capability: "action.semantic.optional",
+    provider: "dom",
+    durationMs: 1,
+    traceId: "trace-action-value-length-fail",
+    stalenessMs: 0,
+    warnings: [],
+    evidence: {
+      targetId: args.targetId,
+      valueLength: typeof args.value === "string" ? args.value.length : 0,
+      pointerMoved: false,
+      foregroundChanged: false
+    },
+    data: {
+      route: "dom",
+      targetId: args.targetId,
+      valueLength: typeof args.value === "string" ? args.value.length : 0,
+      action: { ok: true, action: "setValue" }
+    }
+  });
+
+  const result = await runtime.runTool("automation.step", {
+    resolve: {
+      kind: "dom",
+      query: { selector: "#name" }
+    },
+    action: { type: "setValue", value: "alpha" },
+    verify: {
+      expected: {
+        actionType: "setValue",
+        valueLength: 4
+      }
+    }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, "verification_failed");
+  const checks = result.evidence.verificationChecks as Array<{ name?: string; passed?: boolean; expected?: unknown; actual?: unknown }>;
+  assert.deepEqual(checks.map((check) => check.name), ["actionType", "valueLength"]);
+  assert.deepEqual(checks.map((check) => check.passed), [true, false]);
+  assert.equal(checks[1]?.expected, 4);
+  assert.equal(checks[1]?.actual, 5);
+  const recoverySummary = result.evidence.recoverySummary as { action?: string; nextInputPath?: string; nextRetryClass?: string };
+  assert.equal(recoverySummary.action, "refine-verification");
+  assert.equal(recoverySummary.nextInputPath, "verify.expected.valueLength");
+  assert.equal(recoverySummary.nextRetryClass, "input-refinement");
+});
+
+test("automation.step preserves optional semantic action gate", async () => {
+  const runtime = new WindowsControlRuntime({});
+  const result = await runtime.runTool("automation.step", {
+    resolve: {
+      kind: "point",
+      query: { x: 10, y: 20 },
+      guardBounds: { left: 0, top: 0, width: 50, height: 50 }
+    },
+    action: { type: "setValue", value: "alpha" }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error?.code, "capability_disabled");
+  assert.equal(result.evidence.enableEnv, "WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS");
+  assert.equal(result.evidence.profileGateable, true);
+  assert.deepEqual(result.evidence.profileGateProfiles, ["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
+  const planSummary = result.evidence.planSummary as { status?: string; blockedReason?: string; plannedTools?: string[] };
+  assert.equal(planSummary.status, "plan-blocked");
+  assert.equal(planSummary.blockedReason, "capability");
+  assert.deepEqual(planSummary.plannedTools, ["target.resolve", "action.setValue"]);
+  const recoverySummary = result.evidence.recoverySummary as { action?: string; nextInputPath?: string; profileGateProfiles?: string[] };
+  assert.equal(recoverySummary.action, "refresh-plan");
+  assert.equal(recoverySummary.nextInputPath, "env.WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS");
+  assert.deepEqual(recoverySummary.profileGateProfiles, ["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
+  const summary = applyEvidenceLevel(result, "summary");
+  const summaryRecovery = summary.evidence.recoverySummary as { profileGateProfiles?: string[]; profileGateProfileCount?: number; profileGateProfilesPreview?: string[] };
+  assert.equal(summaryRecovery.profileGateProfiles, undefined);
+  assert.equal(summaryRecovery.profileGateProfileCount, 4);
+  assert.deepEqual(summaryRecovery.profileGateProfilesPreview, ["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
 });
 
 test("automation.step preflights action eligibility before low-impact action execution", async () => {

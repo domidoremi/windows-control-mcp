@@ -26,12 +26,13 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 ## 能力边界
 
 - 默认 `tools/list` 必须只暴露有边界的读取、观测、`automation.step`、目标预览、低影响动作路由、截图、窗口读取和剪贴板读取工具。
-- `automation.step` 必须保持为唯一默认高层闭环工具。它解析一个目标，执行一个可选 preview/click/scroll 动作，执行可选 preview 或截图验证，并返回有边界的步骤摘要。
+- `automation.step` 必须保持为唯一默认高层闭环工具。它解析一个目标，执行一个可选 preview/click/scroll/setValue/select 动作，执行可选 preview 或截图验证，并返回有边界的步骤摘要。
 - `capabilities.list` 必须返回紧凑 `policyManifest`，包含当前自动化 profile、公开/可见/隐藏工具计数、响应控制和 plan identity 契约、需要审计的工具、显式 env-only 工具、profile gate 预览和当前 profile gate 状态，且不得扩大默认工具面。
 - 顶层 `policyManifest.hiddenToolScope` 必须为 `profile-gateable-hidden-tools`；`hiddenToolCount` 和 `hiddenToolsPreview` 不得包含显式 env-only 工具。
 - Profile gate manifest 必须设置 `profileGateToolScope=profile-gateable-hidden-tools`，并暴露被排除的显式 env-only 工具。`allHiddenTools` 只适用于 profile-gateable hidden tools。
 - 隐藏工具必须在对应能力门控或自动化 profile 启用前保持不可用。
-- 隐藏工具包括剪贴板写入、窗口前台/恢复回退、指针/键盘回退、argv-only 命令执行、管理员请求记录、Maa pipeline、DOM 查找、可选语义动作和串行工作流。紧凑审计查询保持为显式 env-gated surface，不得仅由自动化 profile 启用。
+- 隐藏工具包括剪贴板写入、Host-backed 窗口前台/恢复回退、Host-backed 指针回退、键盘回退、argv-only 命令执行、管理员请求记录、Maa pipeline、DOM 查找、可选语义动作和串行工作流。紧凑审计查询保持为显式 env-gated surface，不得仅由自动化 profile 启用。
+- Windows Host 状态证据必须使用 `windowsStatus` 值 `available`、`unsupported`、`unavailable`、`permission_denied`、`host_unreachable` 和 `timeout`。工具错误码 `permission_boundary` 保持为 Windows 权限拒绝的失败码。
 - 自动化 profile 包括 `desktop-auto`、`input-auto`、`system-auto` 和 `dev-auto`。
 - 旧的 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 和 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 映射为 `dev-auto`。
 - 自动化 profile 必须为免逐次确认的门控动作记录 `automationProfile` 和 `trustedFullAuto=true`。
@@ -77,7 +78,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `summary` 必须用 count 和 preview 字段摘要 `tools`、`defaultTools`、`visibleTools` 和 `hiddenTools` 等 catalog 数组；capability 数组必须返回 `capabilityCount` 和有边界的 `capabilityPreview`，不得返回完整 capability 记录。capability preview 字符串字段必须保留短值，并将长值转换为 `Length` 和 `Preview` 字段。
 - `summary` 必须将自由文本自动化 `goal` 暴露为 `goalLength` 和 `goalPreview`，不得返回完整 `goal` 值。
 - `summary.evidence` 必须将自由文本调用 `reason` 暴露为 `reasonLength` 和 `reasonPreview`，不得返回完整 `reason` 值。枚举型 `auditSummary.reason` 和 `recoverySummary.reason` 保持不变。
-- `summary.evidence` 的运行时标量字符串，包括 automation profile、policy、environment key、impact、capture method、window state、mode、route、direction、preflight state、verification status、failed trace id 和 provider 字段，必须保留短值，并将长值转换为 `Length` 和 `Preview` 字段。运行时副作用布尔值，包括 `pointerMoved` 和 `foregroundChanged`，必须被保留。
+- `summary.evidence` 的运行时标量字符串，包括 automation profile、policy、environment key、impact、capture method、window state、mode、route、direction、preflight state、verification status、failed trace id 和 provider 字段，必须保留短值，并将长值转换为 `Length` 和 `Preview` 字段。运行时副作用布尔值，包括 `pointerMoved`、`pointerClicked` 和 `foregroundChanged`，必须被保留。
 - 截图节流失败必须在 `summary.evidence` 中暴露 `minIntervalMs`、`elapsedMs` 和计算后的 `retryAfterMs`，使调用方无需检查完整 evidence 即可等待重试。
 - `summary.error` 必须保留 `code` 和 `recoverable`；`capability`、`provider`、`message` 与 `nextAction` 必须保留短值，并将长值转换为 `Length` 和 `Preview` 字段。`standard` 和 `debug` 保留完整错误文本。
 - `summary` 和 `summary.evidence` 中的嵌套 `planSummary`、`auditSummary`、`recoverySummary`、`executionSummary` 和 `policyClassification` 对象必须使用稳定标量字段 allowlist。未知字段、嵌套对象和未批准数组不得由 `summary` 返回。
@@ -116,13 +117,13 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - 完成运行时，`executionSummary` 必须包含 `lastStep`；停止运行时，必须包含 `failedStep`、`failedTraceId` 和 `errorCode`。它不得替代 `stepResults`；调用方必须把它作为紧凑的第一读取执行状态。
 - `stepSummary` 必须包含 `plannedCount`、`runCount`、`failedCount`、有边界的 `plannedTools`、有边界的 `runTools`、可选且有边界的 `lastTool`，以及带 `index`、有边界 `tool` 和有边界 `errorCode` 的失败步骤预览。
 - `targetSummary` 必须只包含稳定目标路由和 eligibility 字段：`targetId`、`route`、`confidence`、`stalenessMs`、`actionEligible`、可选可靠性字段和有边界的 `bounds`。
-- `actionSummary` 必须只包含动作结果字段：`type`、`provider`、`route`、`targetId`、可选 scroll 值、可靠性字段、pointer/foreground side-effect 标记和有边界的 `bounds`。
+- `actionSummary` 必须只包含动作结果字段：`type`、`provider`、`route`、`targetId`、可选 scroll 值、语义输入 `valueLength`、可靠性字段、`pointerMoved`、`pointerClicked`、`foregroundChanged` 等 pointer/foreground side-effect 标记和有边界的 `bounds`。
 - `automation.step` 必须在运行内部步骤前拒绝不匹配的 `expectedPlanId`。
 - `automation.step` 必须在解析目标前强制执行 `budget.maxSteps`。默认 `maxSteps` 为 4，允许范围为 1-4。
 - `automation.step` 必须在解析目标前强制执行 `budget.maxScreenshots`。默认 `maxScreenshots` 为 1，允许范围为 0-1。
 - `verify.expected` 必须计为一个计划内的内部 `automation.verify` 步骤，并像 target、action、preview 和 screenshot 步骤一样受 `budget.maxSteps` 阻断。
-- `automation.step` 必须根据已有 resolve、action、preview 和 screenshot 证据评估 `verify.expected`。支持的检查项为 `route`、`actionEligible`、`minConfidence`、`maxStalenessMs`、`previewCaptureReliable`、`screenshotCaptureReliable`、`actionType`、`actionProvider`、`pointerMoved` 和 `foregroundChanged`。任一 expected check 失败时，它必须在缓存 `idempotencyKey` 前返回 `verification_failed`。
-- 当解析出的目标带有 `actionEligible=false` 时，`automation.step` 必须在执行 click 或 scroll 前停止；它返回带有 `actionPreflight=actionEligibility` 的 `intrusive_fallback_required`。
+- `automation.step` 必须根据已有 resolve、action、preview 和 screenshot 证据评估 `verify.expected`。支持的检查项为 `route`、`actionEligible`、`minConfidence`、`maxStalenessMs`、`previewCaptureReliable`、`screenshotCaptureReliable`、`actionType`、`actionProvider`、`pointerMoved`、`pointerClicked`、`foregroundChanged` 和 `valueLength`。任一 expected check 失败时，它必须在缓存 `idempotencyKey` 前返回 `verification_failed`。
+- 当解析出的目标带有 `actionEligible=false` 时，`automation.step` 必须在执行 click、scroll、setValue 或 select 前停止；它返回带有 `actionPreflight=actionEligibility` 的 `intrusive_fallback_required`。
 - `policyClassification.level` 必须为 `observe-only`、`verification-capture` 或 `low-impact-action`。在 `summary` 中它必须包含 `actionType`、`auditRequired`、side-effect summary fields 和 `verificationRequired`；`standard` 和 `debug` 必须保留完整 `sideEffects`。
 - 工具输出必须返回结构化成功数据或结构化失败数据。
 - 截图输出必须包含 `captureReliable` 和 `fallbackRequired` 等可靠性字段。
@@ -155,16 +156,19 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `automation.step` 必须复用已有目标、动作、截图和 Provider 门控。它不得为低影响、侵入式、exec、admin、workflow、DOM、Maa 或截图控制增加绕行路径。
 - 自动化 profile 只能配置给可信本地客户端。
 - `desktop-auto` 允许桌面语义动作和窗口回退自动化。`input-auto` 额外允许指针和键盘回退。`system-auto` 允许 exec、管理员请求记录、workflow 和 Maa pipeline 工具。`dev-auto` 为本地开发暴露全部隐藏工具。
+- `window.focus` 和 `window.restore` 必须使用 Windows host transport。Windows 拒绝前台激活时，`window.focus` 返回 `permission_boundary`。最小化窗口的 focus 返回 `intrusive_fallback_required`，并带 `restoreRecommended=true` 和 `restoreApplied=false`。`window.restore` 返回 `restoreRecommended`、`restoreApplied`、`foregroundChanged` 和 `boundsChanged`。
+- `pointer.move` 和 `pointer.click` 必须使用 Windows host transport。它们保持为 intrusive input fallback。在自动化 profile 之外，`pointer.move` 必须要求 `pointerMoved` expected impact，`pointer.click` 必须要求 `pointerClicked` expected impact。两者都返回指针 side-effect evidence。
 - Exec、admin、workflow 和 Maa pipeline 调用必须在运行时目录写入审计记录。
+- `workflow.run` allowlist 包含桌面恢复动作 `window.focus` 和 `window.restore`；内部步骤仍必须执行自身 capability/profile gate 和 intrusive-impact preflight。
 - `workflow.run` 接受可选 `recoveryPatches`，最多 8 个 `{ path, value }` 条目。路径必须指向 `steps.<index>.arguments...`，值必须是 JSON 标量；`env.*`、`external.*`、`automationProfile` 和 provider filter 等不支持路径必须在执行任何步骤或写入审计记录前拒绝。存在 patch 时，必须在 `planSummary`、顶层 evidence 和返回 data 中暴露请求、已应用、未应用 patch 计数、`recoveryPatchState`、`recoveryPatchComplete`、拒绝 index 和有边界的 patch 路径。`recoveryPatchState` 值为 `complete`、`partial` 和 `rejected`；`partial` 表示至少一个 patch 已应用，但后续 patch 被拒绝，workflow 仍必须在执行步骤和写入审计前阻塞。Rejected 或 partial patch set 的 summary evidence 必须保留 `recoveryPatchRejectedIndex` 和 `recoverySummary.nextInputPath=recoveryPatches`，使调用方无需请求 standard evidence 即可重新生成 patch set。生成 patch 的 provenance 字段如 `sourceStepIndex`、`sourceInputPath` 和 `recoveryPatchSourceAuditId` 可将 patch 集合关联到产生它的失败审计和内部 recovery hint；适用时该 provenance 必须暴露在 evidence、data 和 audit summary 中，且不得参与 `planId`、replay 或 idempotency 绑定。
 - `workflow.run dryRun=true` 必须验证 allowlist 和 profile 边界，返回 `planId`、紧凑 `planSummary`、`auditSummary`、`recoverySummary` 和 `executionSummary`，设置 `auditSummary.state=skipped-dry-run`，设置 `recoverySummary.action=submit-plan`，且不得执行步骤或写入审计记录。Summary evidence 必须保留当前 `planId`、`stepSummary.plannedTools` 和 `recoverySummary.nextInputValue`，使调用方无需请求 standard evidence 即可提交已接受计划。
-- `workflow.run` allowlist 和 automation-profile preflight 失败必须在执行任何 workflow step 前返回紧凑 `planSummary`、`auditSummary`、`recoverySummary` 和 `executionSummary`。不允许的 workflow tool 必须设置 `blockedReason=workflowAllowlist`，并暴露 `recoverySummary.nextInputPath=steps.<index>.tool`；system-tool profile 不匹配必须设置 `blockedReason=automationProfile`，并暴露 `recoverySummary.nextInputPath=automationProfile`。
+- `workflow.run` allowlist 和 automation-profile preflight 失败必须在执行任何 workflow step 前返回紧凑 `planSummary`、`auditSummary`、`recoverySummary` 和 `executionSummary`。不允许的 workflow tool 必须设置 `blockedReason=workflowAllowlist`，并暴露 `recoverySummary.nextInputPath=steps.<index>.tool`；system-tool profile 不匹配必须设置 `blockedReason=automationProfile`，暴露 `recoverySummary.nextInputPath=automationProfile`，并要求 `system-auto` 或 `dev-auto`；physical-input profile 不匹配必须设置 `blockedReason=automationProfile`，暴露 `recoverySummary.nextInputPath=automationProfile`，暴露 required profiles `input-auto` 和 `dev-auto`，并返回 `recoverySummary.nextInputValue=dev-auto`。
 - Workflow plan-blocked summary evidence 必须在具体 step 导致阻塞时暴露 `failedStepIndex` 和有边界的 `stepTool`。
 - 当 `workflow.run` 的 `expectedPlanId` 不匹配时，必须在执行步骤前返回 `validation_failed`，设置 `auditSummary.state=skipped-plan-blocked`，设置 `recoverySummary.action=refresh-plan`，并通过 `recoverySummary.nextInputPath=expectedPlanId` 暴露当前 `planId`。Summary evidence 必须保留当前 `planId` 和 `recoverySummary.nextInputValue`，使调用方无需请求 standard evidence 即可重新提交。
 - `workflow.run` dry-run、`expectedPlanId` mismatch 和 idempotency changed-plan conflict evidence 必须包含紧凑 `planDiff`，并使用与 `automation.step` 相同的 response-control 排除、plan refresh、idempotency impact、planned tool 和 plan input field 语义。
 - 使用相同 `idempotencyKey` 且当前 `planId` 相同时，`workflow.run` 必须返回已保存的完成结果并设置 `replay=true`，设置 `auditSummary.state=replay-not-written`，且不得执行步骤或再次写入审计记录。Replay response 的 summary evidence 必须保留 `sourceAuditId`、`auditSummary.state` 和 `recoverySummary.action=use-replay`，使调用方无需请求 standard evidence 即可信任已保存结果。已完成 recovery-patch 执行的 replay 必须保留已保存的 patch 计数、`recoveryPatchState`、`recoveryPatchComplete`、有边界的 patch 路径和 `recoveryPatchSourceAuditId`，即使 replay 请求未再次提供 provenance。使用相同 `idempotencyKey` 但当前 `planId` 不同时，必须在执行步骤前返回 `validation_failed`，并设置 `recoverySummary.action=change-idempotency-key`；summary evidence 必须保留 `previousPlanId`、`sourceAuditId`、`auditSummary.state=skipped-plan-blocked` 和 `recoverySummary.nextInputPath=idempotencyKey`。当已保存记录或当前请求包含 recovery patch 时，冲突 evidence 必须暴露已保存的 `recoveryPatch*` 字段和当前请求的 `currentRecoveryPatch*` 字段，包括 `currentRecoveryPatchState`、`currentRecoveryPatchUnappliedCount` 和 `currentRecoveryPatchComplete`，并使用有边界的路径预览。
 - `workflow.run` 在串行执行开始后必须返回紧凑的 `planSummary`、`auditSummary`、`recoverySummary` 和 `executionSummary` evidence。已开始的 workflow 失败必须写入失败审计记录，设置 `recoverySummary.action=inspect-step-results`、`recoverySummary.nextTool=workflow.run`、`recoverySummary.nextEvidenceLevel=standard`，并在 `summary` 中暴露有边界的 `stepSummary`，不得返回完整 `stepResults`。当失败的内部步骤返回自己的 `recoverySummary` 时，workflow 失败 evidence 必须在外层 `recoverySummary` 内暴露有边界的 `innerRecovery*` hints，并包含 `innerRecoveryState`；内部工具参数 input hint 还必须使用 `steps.<index>.arguments...` 暴露 workflow 作用域 patch 路径，字段为 `innerRecoveryWorkflowInputPath` 或有边界的 `innerRecoveryWorkflowInputPathsPreview`。当存在 workflow 作用域 patch 路径时，`innerRecoveryWorkflowInputFeasible` 必须反映当前结果是否可以自动填充值；标量 inner value 必须暴露为 `innerRecoveryWorkflowInputValue`。当映射路径和标量值可自动填充时，standard/debug evidence 必须暴露 `innerRecoveryWorkflowInputPatchReady=true` 和 `innerRecoveryWorkflowInputPatches`，summary evidence 必须暴露 `innerRecoveryWorkflowInputPatchReady=true` 以及有边界的 `innerRecoveryWorkflowInputPatchesPreview`。生成的 patch 条目必须包含有边界的 provenance 字段 `sourceStepIndex` 和 `sourceInputPath`；`workflow.run` recovery patch 输入校验必须继续只执行 `path` 和 `value`。`env.*`、`external.*`、`automationProfile` 和 provider filter 等外部配置输入不得映射为 workflow argument patch 路径。
-- `automation.step` 在尝试 click、scroll 或截图验证时必须写入紧凑审计记录。preview-only 调用必须设置 `auditRequired=false`，且不得写入审计文件。
+- `automation.step` 在尝试 click、scroll、setValue、select、expected verification 或截图验证时必须写入紧凑审计记录。preview-only 调用必须设置 `auditRequired=false`，且不得写入审计文件。
 - `automation.step` 审计记录必须包含与返回给调用方一致的 `planId`、`planAccepted`、`policyClassification`、`auditSummary`、`recoverySummary`、`executionSummary`、动作预检状态、验证状态、验证计数和失败验证检查名。
 - named-pipe Host 访问必须限制在当前本地用户边界内。
 - 管理员提权必须表示为待处理请求记录；MCP 服务器不得自我提权。
@@ -193,6 +197,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.
 ```
 
 安装脚本会为当前机器写入客户端入口。它会解析目标机器的 Node 路径，指向已构建的 MCP 服务器，为本地客户端启用 `desktop-auto`，并选择 named-pipe Host 传输。使用 `-Profile input-auto`、`-Profile system-auto` 或 `-Profile dev-auto` 可安装更宽的自动化 profile。
+
+`check-client-config` 返回机器可读的 `configStatus`、`issues`、`nextActions`、`expectedEntry` 和 `observedEntry` 字段。当构建输出、客户端配置、command、server path、automation profile 或 host transport 不符合预期本地安装状态时，`-Strict` 必须以非零状态退出。`configStatus` 值包括 `configured`、`node-command-unresolved`、`server-missing`、`missing-config`、`parse-error`、`missing-entry` 和 `entry-invalid`。`node-command-unresolved` 记录 `node_command_unresolved` 并返回 `fix-node-path`。`server-missing` 记录 `server_missing` 并返回 `build-typescript`。`entry-invalid` 覆盖 `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid` 和 `host_transport_mismatch`。旧路径诊断暴露 `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount` 和 `activeFileOldOpenClawPathLocations`。
 
 不支持复制另一台机器的 `claude_desktop_config.json`。每台目标机器都必须单独运行本地安装。
 
@@ -239,10 +245,13 @@ corepack pnpm smoke:install-rollback
 corepack pnpm check:client-config
 ```
 
+`smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、node-command-unresolved 诊断、缺配置诊断、缺 entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断和 strict 模式非零失败行为。
+
 Provider 专项验收：
 
 ```powershell
 corepack pnpm smoke:host-exec-probe
+corepack pnpm smoke:desktop-diagnostics
 corepack pnpm smoke:uia-action
 corepack pnpm smoke:minimized-window
 corepack pnpm smoke:dom-provider

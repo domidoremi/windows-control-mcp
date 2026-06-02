@@ -216,7 +216,8 @@ export const TOOL_CATALOG: ToolDefinition[] = [
       action: {
         type: "object",
         properties: {
-          type: stringEnum(["preview", "click", "scroll"]),
+          type: stringEnum(["preview", "click", "scroll", "setValue", "select"]),
+          value: { type: "string" },
           direction: stringEnum(["up", "down", "left", "right"]),
           amount: { type: "number", minimum: 1, maximum: 20, default: 3 },
           timeoutMs: { type: "number", minimum: 50, maximum: 5000, default: 800 }
@@ -239,10 +240,12 @@ export const TOOL_CATALOG: ToolDefinition[] = [
               maxStalenessMs: { type: "number", minimum: 0 },
               previewCaptureReliable: { type: "boolean" },
               screenshotCaptureReliable: { type: "boolean" },
-              actionType: stringEnum(["preview", "click", "scroll"]),
+              actionType: stringEnum(["preview", "click", "scroll", "setValue", "select"]),
               actionProvider: { type: "string" },
               pointerMoved: { type: "boolean" },
-              foregroundChanged: { type: "boolean" }
+              pointerClicked: { type: "boolean" },
+              foregroundChanged: { type: "boolean" },
+              valueLength: { type: "number", minimum: 0 }
             },
             additionalProperties: false
           }
@@ -618,7 +621,8 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     enableEnv: "WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS",
     inputSchema: objectSchema({
       targetId: { type: "string" },
-      value: { type: "string" }
+      value: { type: "string" },
+      timeoutMs: { type: "number", minimum: 50, maximum: 5000, default: 800 }
     }, ["targetId", "value"])
   },
   {
@@ -632,7 +636,8 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     enableEnv: "WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS",
     inputSchema: objectSchema({
       targetId: { type: "string" },
-      value: { type: "string" }
+      value: { type: "string" },
+      timeoutMs: { type: "number", minimum: 50, maximum: 5000, default: 800 }
     }, ["targetId", "value"])
   }
 ];

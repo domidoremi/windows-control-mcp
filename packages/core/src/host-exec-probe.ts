@@ -7,6 +7,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import type { JsonObject, RuntimeEnv } from "./types.js";
+import {
+  asWindowsHostStatus,
+  windowsHostStatusFromCode,
+  windowsHostStatusFromTransportError,
+  windowsHostStatusReason,
+  withWindowsHostStatus
+} from "./windows-host-status.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -35,6 +42,27 @@ export class HostExecProbeError extends Error {
   }
 }
 
+function hostTransportError(error: unknown, fallbackCode = "provider_unavailable"): HostExecProbeError {
+  const code = error instanceof HostExecProbeError ? error.code : fallbackCode;
+  const payload = error instanceof HostExecProbeError
+    ? error.payload
+    : {};
+  return new HostExecProbeError(
+    code,
+    error instanceof Error ? error.message : String(error),
+    {
+      ...payload,
+      ok: false,
+      code,
+      hostTransportFailure: true,
+      windowsStatus: error instanceof HostExecProbeError
+        ? asWindowsHostStatus(payload.windowsStatus, windowsHostStatusFromCode(code))
+        : windowsHostStatusFromTransportError(error),
+      windowsStatusReason: payload.windowsStatusReason ?? windowsHostStatusReason(error)
+    }
+  );
+}
+
 function repositoryRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 }
@@ -49,14 +77,15 @@ export function isHostExecProbeAvailable(env: RuntimeEnv = process.env): boolean
 }
 
 function validateHostPayload(payload: JsonObject): JsonObject {
+  const payloadWithStatus = withWindowsHostStatus(payload);
   if (payload.ok === false) {
     throw new HostExecProbeError(
-      typeof payload.code === "string" ? payload.code : "provider_unavailable",
-      String(payload.message ?? payload.code ?? "Windows host exec-probe failed."),
-      payload
+      typeof payloadWithStatus.code === "string" ? payloadWithStatus.code : "provider_unavailable",
+      String(payloadWithStatus.message ?? payloadWithStatus.code ?? "Windows host exec-probe failed."),
+      payloadWithStatus
     );
   }
-  return payload;
+  return payloadWithStatus;
 }
 
 function parseHostPayload(stdout: string | Buffer): JsonObject {
@@ -199,7 +228,7 @@ function createPipeClient(socket: net.Socket, child: ChildProcess): NamedPipeHos
 async function createNamedPipeHostClient(env: RuntimeEnv): Promise<NamedPipeHostClient> {
   const dll = hostDllPath(env);
   if (!existsSync(dll)) {
-    throw new Error(`Windows host named-pipe server is not built: ${dll}`);
+    throw hostTransportError(new Error(`Windows host named-pipe server is not built: ${dll}`));
   }
 
   const pipeName = `windows-control-mcp-${process.pid}-${Date.now()}-${randomUUID()}`;
@@ -222,7 +251,7 @@ async function createNamedPipeHostClient(env: RuntimeEnv): Promise<NamedPipeHost
       child.kill();
     }
     const suffix = stderr.trim() ? ` ${stderr.trim()}` : "";
-    throw new Error(`${error instanceof Error ? error.message : String(error)}${suffix}`);
+    throw hostTransportError(new Error(`${error instanceof Error ? error.message : String(error)}${suffix}`));
   });
 
   const client = createPipeClient(socket, child);
@@ -259,14 +288,14 @@ async function runHostNamedPipe(command: string, args: JsonObject, env: RuntimeE
       throw error;
     }
     namedPipeClients.delete(key);
-    throw error;
+    throw hostTransportError(error);
   }
 }
 
 export async function runHostExecProbe(command: string, args: string[] = [], env: RuntimeEnv = process.env): Promise<JsonObject> {
   const dll = hostDllPath(env);
   if (!existsSync(dll)) {
-    throw new Error(`Windows host exec-probe is not built: ${dll}`);
+    throw hostTransportError(new Error(`Windows host exec-probe is not built: ${dll}`));
   }
 
   try {
@@ -281,7 +310,7 @@ export async function runHostExecProbe(command: string, args: string[] = [], env
     if (stdout) {
       return parseHostPayload(stdout);
     }
-    throw error;
+    throw hostTransportError(error);
   }
 }
 
@@ -292,6 +321,9 @@ async function runHostCommand(command: string, pipeArgs: JsonObject, execArgs: s
       return await runHostNamedPipe(command, pipeArgs, env);
     } catch (error) {
       if (error instanceof HostExecProbeError) {
+        if (error.payload.hostTransportFailure === true) {
+          return runHostExecProbe(command, execArgs, env);
+        }
         throw error;
       }
       return runHostExecProbe(command, execArgs, env);
@@ -319,6 +351,34 @@ export async function hostWindowList(limit: number, includeUntitled: boolean, en
 
 export async function hostWindowActive(env: RuntimeEnv = process.env): Promise<JsonObject> {
   return runHostCommand("window.active", {}, [], env);
+}
+
+export async function hostWindowFocus(windowHandleHash: string, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  return runHostCommand("window.focus", { windowHandleHash }, ["--window-handle-hash", windowHandleHash], env);
+}
+
+export async function hostWindowRestore(windowHandleHash: string, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  return runHostCommand("window.restore", { windowHandleHash }, ["--window-handle-hash", windowHandleHash], env);
+}
+
+export async function hostPointerMove(x: number, y: number, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  const safeX = Math.trunc(x);
+  const safeY = Math.trunc(y);
+  return runHostCommand("pointer.move", { x: safeX, y: safeY }, ["--x", String(safeX), "--y", String(safeY)], env);
+}
+
+export async function hostPointerClick(x: number, y: number, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  const safeX = Math.trunc(x);
+  const safeY = Math.trunc(y);
+  return runHostCommand("pointer.click", { x: safeX, y: safeY }, ["--x", String(safeX), "--y", String(safeY)], env);
+}
+
+export async function hostInputType(text: string, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  return runHostCommand("input.type", { text }, ["--text", text], env);
+}
+
+export async function hostInputKey(key: string, env: RuntimeEnv = process.env): Promise<JsonObject> {
+  return runHostCommand("input.key", { key }, ["--key", key], env);
 }
 
 export async function hostClipboardGet(maxChars: number, includeText: boolean, env: RuntimeEnv = process.env): Promise<JsonObject> {
@@ -389,5 +449,37 @@ export async function hostUiaScroll(
     direction,
     "--amount",
     String(Math.max(1, Math.min(amount, 20)))
+  ], env);
+}
+
+export async function hostUiaSetValue(
+  query: JsonObject,
+  value: string,
+  timeoutMs: number,
+  env: RuntimeEnv = process.env
+): Promise<JsonObject> {
+  return runHostCommand("uia.setValue", {
+    ...hostUiaPipeArgs(query, timeoutMs),
+    value
+  }, [
+    ...hostUiaArgs(query, timeoutMs),
+    "--value",
+    value
+  ], env);
+}
+
+export async function hostUiaSelect(
+  query: JsonObject,
+  value: string,
+  timeoutMs: number,
+  env: RuntimeEnv = process.env
+): Promise<JsonObject> {
+  return runHostCommand("uia.select", {
+    ...hostUiaPipeArgs(query, timeoutMs),
+    value
+  }, [
+    ...hostUiaArgs(query, timeoutMs),
+    "--value",
+    value
   ], env);
 }

@@ -95,9 +95,18 @@ export type CapabilityState = {
   risk: ToolRisk;
 };
 
+export type WindowsHostStatus =
+  | "available"
+  | "permission_denied"
+  | "host_unreachable"
+  | "timeout"
+  | "unsupported"
+  | "unavailable";
+
 export type ProviderStatus = {
   provider: string;
   status: "available" | "disabled" | "unavailable" | "warning";
+  windowsStatus?: WindowsHostStatus;
   latencyMs: number;
   warnings: string[];
   evidence: JsonObject;

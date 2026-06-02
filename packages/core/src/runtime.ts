@@ -1,11 +1,10 @@
 import os from "node:os";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   maaClick,
   maaCapture,
-  MaaProviderError,
   maaHealth,
   maaScroll,
   resolveMaaImage,
@@ -17,35 +16,118 @@ import {
 import {
   hostClipboardGet,
   HostExecProbeError,
+  hostInputKey,
+  hostInputType,
+  hostPointerClick,
+  hostPointerMove,
   hostScreenshotCapture,
   hostUiaFind,
   hostUiaInvoke,
+  hostUiaSelect,
+  hostUiaSetValue,
   hostUiaScroll,
   hostWindowActive,
+  hostWindowFocus,
   hostWindowList,
+  hostWindowRestore,
   isHostExecProbeAvailable,
   shutdownHostTransport
 } from "./host-exec-probe.js";
-import { domCapture, domClick, DomProviderError, domFind, domHealth, domScroll } from "./dom-provider.js";
+import { domCapture, domClick, domFind, domHealth, domScroll, domSelect, domSetValue } from "./dom-provider.js";
 import { activeWindow, isWindows, listWindows, readClipboard, writeClipboard } from "./windows-probe.js";
+import {
+  auditRecordMatches,
+  compactAuditRecord,
+  isSafeAuditId
+} from "./audit-record.js";
+import {
+  windowsHostStatusEvidence as hostStatusEvidence
+} from "./windows-host-status.js";
+import {
+  captureFailureProvider,
+  providerErrorCode,
+  providerErrorEvidence,
+  windowsHostProviderErrorEvidence as hostErrorEvidence
+} from "./provider-error.js";
+import {
+  attachProviderActionHints,
+  createProviderHealthBaseStatuses,
+  providerHealthRecoveryHint,
+  summarizeProviderHealth
+} from "./provider-diagnostics.js";
+import { windowsHostActionFailure, windowsHostActionSuccessEvidence } from "./windows-host-action-result.js";
+import { workflowStepEvidence } from "./workflow-step-evidence.js";
+import {
+  applyWorkflowRecoveryPatches,
+  currentWorkflowRecoveryPatchEvidence,
+  parseWorkflowRecoveryPatches,
+  storedWorkflowRecoveryPatchEvidence,
+  workflowInnerRecoveryHints,
+  workflowRecoveryPatchProvenance,
+  workflowRecoveryPatchSummary
+} from "./workflow-recovery-patch.js";
+import {
+  automationAuditSummary,
+  automationExecutionSummary,
+  automationFailureRetryClass,
+  automationPlanSummary,
+  automationRecoverySummary,
+  automationSkippedAuditSummary,
+  evaluateAutomationVerification,
+  preflightAuditSummary,
+  preflightExecutionSummary,
+  preflightPlanSummary,
+  preflightRecoverySummary,
+  requiredIntrusiveImpact,
+  retryDelayMsFromEvidence,
+  targetRefinementInputPaths,
+  workflowAuditSummary,
+  workflowExecutionSummary,
+  workflowRecoverySummary,
+  type AutomationRecoveryAction
+} from "./runtime-decisions.js";
+import {
+  RESPONSE_CONTROL_ARG_KEYS,
+  WORKFLOW_ALLOWLIST,
+  WORKFLOW_MAX_STEPS,
+  buildPolicyManifest,
+  fullAutoReason,
+  includesImpact,
+  isExplicitEnvOnlyToolName,
+  isIntrusive,
+  isProfileGateableToolName,
+  isToolProfileAcknowledgementWaived,
+  isWorkflowPhysicalInputToolName,
+  isWorkflowSystemToolName,
+  listProfileGateProfiles,
+  runtimeDir,
+  stripResponseControlArgs,
+  stripWorkflowStepResponseControlArgs
+} from "./runtime-policy.js";
+import {
+  AUTOMATION_STEP_REPLAY_PREFIX,
+  MAX_IDEMPOTENCY_KEYS,
+  WORKFLOW_RUN_REPLAY_PREFIX,
+  buildAutomationStepPlan,
+  buildWorkflowPlan,
+  planDiffEvidence,
+  planId,
+  type AutomationStepActionType,
+  type CompletedIdempotencyRecord
+} from "./runtime-plan.js";
 import { createAdminRequest, runArgvOnly, writeAuditRecord } from "./optional-actions.js";
 import { failure, nowMs, success } from "./result.js";
 import {
-  AUTOMATION_PROFILE_NAMES,
   DEFAULT_TOOL_NAMES,
   HIDDEN_TOOL_NAMES,
   TOOL_BY_NAME,
   isDomProviderEnabled,
   isMaaLowImpactActionEnabled,
-  isToolEnabledByProfile,
   listCapabilityStates,
-  listAutomationProfileToolNames,
-  listEnvGatedToolNames,
   listVisibleToolDefinitions,
   isToolEnabled,
   isTrustedFullAuto,
-  resolveAutomationProfile,
-  type AutomationProfile
+  resolveAutomationProfile
 } from "./tool-catalog.js";
 import type { JsonObject, ProviderStatus, RuntimeEnv, ToolDefinition, ToolResult } from "./types.js";
 
@@ -62,19 +144,6 @@ type Session = {
 const DEFAULT_TTL_MS = 300_000;
 const MAX_TTL_MS = 1_800_000;
 const SCREENSHOT_MIN_INTERVAL_MS = 1000;
-const WORKFLOW_MAX_STEPS = 20;
-const WORKFLOW_ALLOWLIST = new Set([
-  ...DEFAULT_TOOL_NAMES,
-  "clipboard.set",
-  "action.setValue",
-  "action.select",
-  "dom.find",
-  "exec.run",
-  "admin.request",
-  "audit.query",
-  "maa.run"
-]);
-
 const unknownTool: ToolDefinition = {
   name: "unknown",
   title: "Unknown",
@@ -104,974 +173,6 @@ function asString(value: unknown, fallback = ""): string {
 
 function asStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-const RESPONSE_CONTROL_ARG_KEYS = new Set(["evidenceLevel", "maxOutputTokens"]);
-const AUDIT_REQUIRED_TOOL_NAMES = ["exec.run", "admin.request", "workflow.run", "maa.run"] as const;
-const INTERNAL_QUERY_TOOL_NAMES = ["audit.query"] as const;
-const EXPLICIT_ENV_ONLY_TOOL_NAMES = ["audit.query"] as const;
-const DEFAULT_HOST_TRANSPORT = "named-pipe";
-const PHYSICAL_INPUT_TOOL_NAMES = new Set(["input.type", "input.key", "pointer.move", "pointer.click"]);
-const SYSTEM_EXECUTION_TOOL_NAMES = new Set(["exec.run", "admin.request"]);
-
-function stripResponseControlArgs(args: JsonObject): JsonObject {
-  const sanitized: JsonObject = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (!RESPONSE_CONTROL_ARG_KEYS.has(key)) {
-      sanitized[key] = value;
-    }
-  }
-  return sanitized;
-}
-
-function stripWorkflowStepResponseControlArgs(step: unknown): JsonObject {
-  const stepObject = asObject(step);
-  const argumentsObject = asObject(stepObject.arguments);
-  return {
-    ...stepObject,
-    arguments: stripResponseControlArgs(argumentsObject)
-  };
-}
-
-function resolveProfileSource(env: RuntimeEnv): string {
-  if (env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1") {
-    return "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO";
-  }
-  if (typeof env.WINDOWS_CONTROL_MCP_PROFILE === "string" && env.WINDOWS_CONTROL_MCP_PROFILE.length > 0) {
-    return "WINDOWS_CONTROL_MCP_PROFILE";
-  }
-  return "manual-default";
-}
-
-function usesLegacyProfileAlias(env: RuntimeEnv): boolean {
-  return env.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1"
-    || env.WINDOWS_CONTROL_MCP_PROFILE?.toLowerCase() === "full-auto";
-}
-
-function isExplicitEnvOnlyToolName(name: string): boolean {
-  return (EXPLICIT_ENV_ONLY_TOOL_NAMES as readonly string[]).includes(name);
-}
-
-function isProfileGateableToolName(name: string): boolean {
-  return AUTOMATION_PROFILE_NAMES.some((profile) => listAutomationProfileToolNames(profile).includes(name));
-}
-
-function listProfileGateProfiles(name: string): AutomationProfile[] {
-  return AUTOMATION_PROFILE_NAMES.filter((profile) => listAutomationProfileToolNames(profile).includes(name));
-}
-
-function profileGateManifest(profile: AutomationProfile): JsonObject {
-  const enabledHiddenTools = listAutomationProfileToolNames(profile);
-  return {
-    profile,
-    profileGateToolScope: "profile-gateable-hidden-tools",
-    toolCount: DEFAULT_TOOL_NAMES.length + enabledHiddenTools.length,
-    enabledHiddenToolCount: enabledHiddenTools.length,
-    enabledHiddenTools,
-    excludedExplicitEnvOnlyToolCount: EXPLICIT_ENV_ONLY_TOOL_NAMES.length,
-    excludedExplicitEnvOnlyTools: [...EXPLICIT_ENV_ONLY_TOOL_NAMES],
-    acknowledgementWaived: profile !== "manual",
-    physicalInputFallback: enabledHiddenTools.some((name) => PHYSICAL_INPUT_TOOL_NAMES.has(name)),
-    systemExecution: enabledHiddenTools.some((name) => SYSTEM_EXECUTION_TOOL_NAMES.has(name)),
-    workflowExecution: enabledHiddenTools.includes("workflow.run"),
-    maaPipeline: enabledHiddenTools.includes("maa.run"),
-    allProfileGateableHiddenTools: enabledHiddenTools.length === HIDDEN_TOOL_NAMES.length,
-    allHiddenTools: enabledHiddenTools.length === HIDDEN_TOOL_NAMES.length
-  };
-}
-
-function buildPolicyManifest(env: RuntimeEnv, visibleTools: string[], enabledOptionalTools: string[]): JsonObject {
-  const automationProfile = resolveAutomationProfile(env);
-  const auditRequiredVisibleTools = AUDIT_REQUIRED_TOOL_NAMES.filter((name) => visibleTools.includes(name));
-  const profileGates = AUTOMATION_PROFILE_NAMES.map((profile) => profileGateManifest(profile));
-  return {
-    automationProfile,
-    profileSource: resolveProfileSource(env),
-    legacyProfileAlias: usesLegacyProfileAlias(env),
-    trustedFullAuto: isTrustedFullAuto(env),
-    acknowledgementWaived: automationProfile !== "manual",
-    policyMode: automationProfile === "manual" ? "manual-gated" : "profile-automation",
-    publicSurface: "default-lightweight",
-    defaultEvidenceLevel: "summary",
-    outputBudgetHint: "maxOutputTokens",
-    responseControlArgs: [...RESPONSE_CONTROL_ARG_KEYS],
-    responseControlArgsExcludedFromPlanIdentity: true,
-    planIdentityExcludedArgs: [...RESPONSE_CONTROL_ARG_KEYS],
-    publicToolCount: DEFAULT_TOOL_NAMES.length,
-    hiddenToolScope: "profile-gateable-hidden-tools",
-    visibleToolCount: visibleTools.length,
-    hiddenToolCount: HIDDEN_TOOL_NAMES.length,
-    hiddenTools: [...HIDDEN_TOOL_NAMES],
-    enabledOptionalToolCount: enabledOptionalTools.length,
-    enabledOptionalTools,
-    defaultClosedLoopTools: ["automation.step"],
-    workflowTools: ["workflow.run"],
-    auditRequiredToolCount: AUDIT_REQUIRED_TOOL_NAMES.length,
-    auditRequiredTools: [...AUDIT_REQUIRED_TOOL_NAMES],
-    auditRequiredVisibleToolCount: auditRequiredVisibleTools.length,
-    auditRequiredVisibleTools,
-    internalQueryToolCount: INTERNAL_QUERY_TOOL_NAMES.length,
-    internalQueryTools: [...INTERNAL_QUERY_TOOL_NAMES],
-    explicitEnvOnlyToolCount: EXPLICIT_ENV_ONLY_TOOL_NAMES.length,
-    explicitEnvOnlyTools: [...EXPLICIT_ENV_ONLY_TOOL_NAMES],
-    envGatedToolCount: listEnvGatedToolNames().length,
-    envGatedTools: listEnvGatedToolNames(),
-    hostTransport: env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? DEFAULT_HOST_TRANSPORT,
-    agentAutoStart: false,
-    heavyProvidersStarted: false,
-    targetBindingRequired: true,
-    screenshotTargetRequired: true,
-    clipboardTextOptIn: true,
-    argvOnlyExec: true,
-    silentTargetFallbackAllowed: false,
-    currentProfileGate: profileGateManifest(automationProfile),
-    profileGateCount: profileGates.length,
-    profileGates
-  };
-}
-
-function isSafeAuditId(value: string): boolean {
-  return /^audit_[A-Za-z0-9_-]+$/.test(value);
-}
-
-function auditRecordOutcome(record: JsonObject): string {
-  const summary = asObject(record.summary);
-  const auditSummary = asObject(summary.auditSummary);
-  const outcome = asString(summary.outcome, asString(auditSummary.outcome));
-  if (outcome) {
-    return outcome;
-  }
-  if (typeof summary.exitCode === "number") {
-    return summary.exitCode === 0 ? "success" : "failure";
-  }
-  if (typeof summary.errorCode === "string" && summary.errorCode.length > 0) {
-    return "failure";
-  }
-  return "unknown";
-}
-
-function auditRecordPlanId(record: JsonObject): string {
-  return asString(asObject(record.summary).planId);
-}
-
-function auditRecordSummaryString(record: JsonObject, key: string): string {
-  return asString(asObject(record.summary)[key]);
-}
-
-function auditRecordMatches(record: JsonObject, filters: {
-  auditId: string;
-  planId: string;
-  idempotencyKey: string;
-  sourceAuditId: string;
-  recoveryPatchSourceAuditId: string;
-  action: string;
-  outcome: string;
-  sinceMs: number | null;
-}): boolean {
-  if (filters.auditId && asString(record.id) !== filters.auditId) {
-    return false;
-  }
-  if (filters.planId && auditRecordPlanId(record) !== filters.planId) {
-    return false;
-  }
-  if (filters.idempotencyKey && auditRecordSummaryString(record, "idempotencyKey") !== filters.idempotencyKey) {
-    return false;
-  }
-  if (filters.sourceAuditId && auditRecordSummaryString(record, "sourceAuditId") !== filters.sourceAuditId) {
-    return false;
-  }
-  if (filters.recoveryPatchSourceAuditId && auditRecordSummaryString(record, "recoveryPatchSourceAuditId") !== filters.recoveryPatchSourceAuditId) {
-    return false;
-  }
-  if (filters.action && asString(record.action) !== filters.action) {
-    return false;
-  }
-  if (filters.outcome && auditRecordOutcome(record) !== filters.outcome) {
-    return false;
-  }
-  if (filters.sinceMs !== null) {
-    const createdMs = Date.parse(asString(record.createdAt));
-    if (!Number.isFinite(createdMs) || createdMs < filters.sinceMs) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function compactAuditRecord(record: JsonObject, includeSummary: boolean): JsonObject {
-  const summary = asObject(record.summary);
-  const auditSummary = asObject(summary.auditSummary);
-  const reason = asString(record.reason);
-  const compact: JsonObject = {
-    auditId: asString(record.id),
-    createdAt: asString(record.createdAt),
-    action: asString(record.action),
-    capability: asString(record.capability),
-    profile: asString(record.profile),
-    outcome: auditRecordOutcome(record)
-  };
-  for (const key of ["planId", "expectedPlanId", "idempotencyKey", "sourceAuditId", "recoveryPatchSourceAuditId", "planAccepted", "stepsRun", "stoppedAt", "errorCode", "exitCode", "timedOut", "stdoutBytes", "stderrBytes", "shell"]) {
-    if (key in summary) {
-      compact[key] = summary[key];
-    }
-  }
-  if (typeof auditSummary.reason === "string") {
-    compact.auditReason = auditSummary.reason;
-  }
-  if (reason.length > 0) {
-    compact.reasonLength = reason.length;
-    compact.reasonPreview = reason.slice(0, 80);
-  }
-  if (includeSummary) {
-    compact.summary = summary;
-  }
-  return compact;
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableJson(item)).join(",")}]`;
-  }
-  if (value && typeof value === "object") {
-    const object = value as JsonObject;
-    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
-function planId(value: JsonObject): string {
-  return `plan_${createHash("sha256").update(stableJson(value)).digest("hex").slice(0, 24)}`;
-}
-
-function planDiffEvidence(options: {
-  status: "baseline" | "matched" | "changed";
-  toolName: string;
-  currentPlanId: string;
-  expectedPlanId: string | null;
-  idempotencyKey: string;
-  plannedTools: string[];
-  planInputFields: string[];
-  reason: "dryRun" | "expectedPlanId" | "idempotencyKey";
-  previousPlanId?: string | null;
-  sourceAuditId?: string | null;
-  nextInputPath?: "expectedPlanId" | "idempotencyKey";
-  nextInputValue?: string | null;
-  nextInputFeasible?: boolean;
-  expectedPlanRefreshRequired?: boolean;
-  idempotencyBindingAffected?: boolean;
-}): JsonObject {
-  const changed = options.status === "changed";
-  const expectedPlanId = options.expectedPlanId ?? null;
-  const previousPlanId = options.previousPlanId ?? (changed && expectedPlanId ? expectedPlanId : null);
-  const nextInputPath = options.nextInputPath ?? "expectedPlanId";
-  const nextInputValue = Object.prototype.hasOwnProperty.call(options, "nextInputValue")
-    ? options.nextInputValue ?? null
-    : options.currentPlanId;
-  return {
-    status: options.status,
-    tool: options.toolName,
-    comparison: options.reason === "idempotencyKey" ? "idempotencyKey" : expectedPlanId ? "expectedPlanId" : "none",
-    reason: options.reason,
-    changed,
-    currentPlanId: options.currentPlanId,
-    expectedPlanId,
-    ...(previousPlanId ? { previousPlanId } : {}),
-    ...(options.idempotencyKey.length > 0 ? { idempotencyKey: options.idempotencyKey } : {}),
-    ...(options.sourceAuditId ? { sourceAuditId: options.sourceAuditId } : {}),
-    expectedPlanKnown: Boolean(expectedPlanId),
-    fieldDiffAvailable: false,
-    expectedPlanRefreshRequired: options.expectedPlanRefreshRequired ?? changed,
-    submitPlanRequired: options.status === "baseline",
-    idempotencyBindingAffected: options.idempotencyBindingAffected ?? (changed && options.idempotencyKey.length > 0),
-    responseControlExcluded: true,
-    responseControlArgsExcluded: [...RESPONSE_CONTROL_ARG_KEYS],
-    planInputFields: options.planInputFields,
-    plannedTools: options.plannedTools,
-    nextInputPath,
-    nextInputValue,
-    nextInputFeasible: options.nextInputFeasible ?? true
-  };
-}
-
-const MAX_IDEMPOTENCY_KEYS = 100;
-const AUTOMATION_STEP_REPLAY_PREFIX = "automation.step:";
-const WORKFLOW_RUN_REPLAY_PREFIX = "workflow.run:";
-
-type CompletedIdempotencyRecord = {
-  planId: string;
-  data: JsonObject;
-  sourceAuditId?: string;
-};
-
-type WorkflowRecoveryPatch = {
-  path: string;
-  stepIndex: number;
-  inputPath: string;
-  segments: string[];
-  value: string | number | boolean | null;
-};
-
-type VerificationEvaluation = {
-  status: "not-requested" | "passed" | "failed";
-  checks: JsonObject[];
-  checkCount: number;
-  failedCount: number;
-  failedCheckNames: string[];
-};
-
-type AutomationRecoveryAction =
-  | "none"
-  | "adjust-budget"
-  | "wait-and-retry"
-  | "refresh-plan"
-  | "change-idempotency-key"
-  | "refine-target"
-  | "refine-verification"
-  | "inspect-step-results"
-  | "submit-plan"
-  | "use-replay";
-
-type AutomationRetryClass =
-  | "none"
-  | "budget-adjustment"
-  | "wait"
-  | "plan-refresh"
-  | "idempotency-refresh"
-  | "input-refinement"
-  | "provider-health"
-  | "inspect";
-
-function recoveryNextTool(action: AutomationRecoveryAction): string | null {
-  if (action === "none") {
-    return null;
-  }
-  return "automation.step";
-}
-
-function recoveryNextEvidenceLevel(action: AutomationRecoveryAction): "summary" | "standard" {
-  return action === "inspect-step-results" ? "standard" : "summary";
-}
-
-function recoveryRetryClass(action: AutomationRecoveryAction): AutomationRetryClass {
-  if (action === "adjust-budget") {
-    return "budget-adjustment";
-  }
-  if (action === "wait-and-retry") {
-    return "wait";
-  }
-  if (action === "refresh-plan" || action === "submit-plan") {
-    return "plan-refresh";
-  }
-  if (action === "change-idempotency-key") {
-    return "idempotency-refresh";
-  }
-  if (action === "refine-target" || action === "refine-verification") {
-    return "input-refinement";
-  }
-  if (action === "inspect-step-results") {
-    return "inspect";
-  }
-  return "none";
-}
-
-function automationFailureRetryClass(action: AutomationRecoveryAction, errorCode: string): AutomationRetryClass {
-  if (errorCode === "provider_unavailable") {
-    return "provider-health";
-  }
-  return recoveryRetryClass(action);
-}
-
-function retryDelayMsFromEvidence(evidence: JsonObject): number | null {
-  const minIntervalMs = asNumber(evidence.minIntervalMs, Number.NaN);
-  const elapsedMs = asNumber(evidence.elapsedMs, Number.NaN);
-  if (!Number.isFinite(minIntervalMs) || !Number.isFinite(elapsedMs)) {
-    return null;
-  }
-  return Math.max(0, Math.ceil(minIntervalMs - elapsedMs));
-}
-
-function automationRecoveryState(action: AutomationRecoveryAction, options: {
-  reason?: string | null;
-  nextInputPath?: string | null;
-  nextInputFeasible?: boolean;
-  nextRetryClass?: AutomationRetryClass;
-  retryBudgetHint?: string | null;
-}): string {
-  if (action === "none") {
-    return "not-needed";
-  }
-  if (action === "submit-plan") {
-    return options.nextInputFeasible === false ? "refine-tool-input" : "ready-to-submit";
-  }
-  if (action === "use-replay") {
-    return "use-replay";
-  }
-  if (action === "change-idempotency-key") {
-    return "idempotency-conflict";
-  }
-  if (action === "refresh-plan" && options.nextInputPath === "expectedPlanId" && options.nextInputFeasible === true) {
-    return "refresh-plan-id";
-  }
-  if (action === "adjust-budget") {
-    if (options.nextInputPath === "budget.maxSteps") {
-      return "adjust-step-budget";
-    }
-    if (options.nextInputPath === "budget.maxScreenshots") {
-      return "adjust-screenshot-budget";
-    }
-    return "adjust-budget";
-  }
-  if (action === "wait-and-retry" && options.retryBudgetHint === "screenshot.throttle") {
-    return "wait-for-screenshot-throttle";
-  }
-  if (options.nextRetryClass === "provider-health") {
-    return "provider-health";
-  }
-  if (action === "refine-target") {
-    if (options.reason === "intrusive_fallback_required") {
-      return "refine-action-target";
-    }
-    if (options.reason === "target_not_found" || options.reason === "stale_target") {
-      return "refine-target-input";
-    }
-    return "refine-target";
-  }
-  if (action === "refine-verification") {
-    return "refine-verification-input";
-  }
-  if (action === "inspect-step-results") {
-    return "inspect-step-results";
-  }
-  if (action === "refresh-plan") {
-    return "refresh-plan";
-  }
-  return action;
-}
-
-function workflowRecoveryState(action: AutomationRecoveryAction, options: {
-  failedStep?: string | null;
-  nextInputPath?: string | null;
-  nextInputFeasible?: boolean;
-}): string {
-  if (action === "none") {
-    return "not-needed";
-  }
-  if (action === "submit-plan") {
-    return "ready-to-submit";
-  }
-  if (action === "use-replay") {
-    return "use-replay";
-  }
-  if (action === "change-idempotency-key") {
-    return "idempotency-conflict";
-  }
-  if (action === "inspect-step-results") {
-    return "inspect-step-results";
-  }
-  if (action === "refresh-plan" && options.nextInputPath === "expectedPlanId" && options.nextInputFeasible === true) {
-    return "refresh-plan-id";
-  }
-  if (action === "refine-target" && options.nextInputPath === "recoveryPatches") {
-    return "invalid-recovery-patch";
-  }
-  if (action === "refine-target") {
-    return "refine-workflow-input";
-  }
-  if (action === "refresh-plan") {
-    return "refresh-plan";
-  }
-  return action;
-}
-
-function providerHealthTargets(provider: string, failedStep: string, resolveKind: string): string[] {
-  if (["core", "powershell-probe", "agent", "windows-host", "maa", "dom"].includes(provider)) {
-    return [provider];
-  }
-  if (provider === "action-router" || provider === "capture-router") {
-    return ["windows-host", "dom", "maa"];
-  }
-  if (failedStep === "target.resolve") {
-    if (resolveKind === "dom") {
-      return ["dom"];
-    }
-    if (resolveKind === "uia") {
-      return ["windows-host"];
-    }
-    if (resolveKind === "text" || resolveKind === "image" || resolveKind === "window-region") {
-      return ["maa"];
-    }
-  }
-  return [];
-}
-
-const workflowInnerRecoveryScalarFields: Array<[string, string]> = [
-  ["status", "innerRecoveryStatus"],
-  ["action", "innerRecoveryAction"],
-  ["recoveryState", "innerRecoveryState"],
-  ["nextTool", "innerRecoveryNextTool"],
-  ["nextEvidenceLevel", "innerRecoveryNextEvidenceLevel"],
-  ["retryable", "innerRecoveryRetryable"],
-  ["reason", "innerRecoveryReason"],
-  ["nextPlanRequired", "innerRecoveryNextPlanRequired"],
-  ["nextInputPath", "innerRecoveryNextInputPath"],
-  ["nextInputValue", "innerRecoveryNextInputValue"],
-  ["nextInputFeasible", "innerRecoveryNextInputFeasible"],
-  ["nextRetryClass", "innerRecoveryNextRetryClass"],
-  ["retryDelayMs", "innerRecoveryRetryDelayMs"],
-  ["retryBudgetHint", "innerRecoveryRetryBudgetHint"],
-  ["nextDiagnosticTool", "innerRecoveryNextDiagnosticTool"],
-  ["nextDiagnosticEvidenceLevel", "innerRecoveryNextDiagnosticEvidenceLevel"],
-  ["nextDiagnosticInputPath", "innerRecoveryNextDiagnosticInputPath"],
-  ["nextDiagnosticInputValue", "innerRecoveryNextDiagnosticInputValue"],
-  ["nextDiagnosticInputFeasible", "innerRecoveryNextDiagnosticInputFeasible"],
-  ["failedStep", "innerRecoveryFailedStep"]
-];
-
-function workflowInputPath(stepIndex: number, inputPath: string): string {
-  return `steps.${stepIndex}.arguments.${inputPath}`;
-}
-
-function isWorkflowArgumentInputPath(inputPath: string): boolean {
-  if (
-    inputPath.startsWith("env.")
-    || inputPath.startsWith("external.")
-    || inputPath === "automationProfile"
-    || inputPath === "providers"
-    || /^[A-Z0-9_]+$/.test(inputPath)
-  ) {
-    return false;
-  }
-  return inputPath.length > 0;
-}
-
-function isRecoveryPatchValue(value: unknown): value is string | number | boolean | null {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null;
-}
-
-function cloneJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => cloneJsonValue(item));
-  }
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as JsonObject).map(([key, item]) => [key, cloneJsonValue(item)]));
-  }
-  return value;
-}
-
-function workflowRecoveryInputPatch(stepIndex: number, inputPath: string, value: unknown, feasible: unknown): JsonObject | null {
-  if (feasible !== true || !isWorkflowArgumentInputPath(inputPath) || !isRecoveryPatchValue(value)) {
-    return null;
-  }
-  return {
-    path: workflowInputPath(stepIndex, inputPath),
-    value,
-    sourceStepIndex: stepIndex,
-    sourceInputPath: inputPath
-  };
-}
-
-function workflowRecoveryPatchError(reason: string, path: string | null, index: number | null): JsonObject {
-  return { reason, path, index };
-}
-
-function parseWorkflowRecoveryPatches(value: unknown, stepCount: number): { patches: WorkflowRecoveryPatch[]; requestedCount: number; error?: JsonObject } {
-  if (typeof value === "undefined") {
-    return { patches: [], requestedCount: 0 };
-  }
-  if (!Array.isArray(value)) {
-    return { patches: [], requestedCount: 1, error: workflowRecoveryPatchError("invalidRecoveryPatches", null, null) };
-  }
-  if (value.length > 8) {
-    return { patches: [], requestedCount: value.length, error: workflowRecoveryPatchError("tooManyRecoveryPatches", null, null) };
-  }
-  const patches: WorkflowRecoveryPatch[] = [];
-  const seenPaths = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const item = asObject(value[index]);
-    const path = asString(item.path);
-    if (path.length === 0) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("missingRecoveryPatchPath", null, index) };
-    }
-    if (!Object.prototype.hasOwnProperty.call(item, "value") || !isRecoveryPatchValue(item.value)) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("invalidRecoveryPatchValue", path, index) };
-    }
-    const match = /^steps\.(\d+)\.arguments\.(.+)$/.exec(path);
-    if (!match) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("unsupportedRecoveryPatchPath", path, index) };
-    }
-    const stepIndex = Number(match[1]);
-    if (!Number.isInteger(stepIndex) || stepIndex < 0 || stepIndex >= stepCount) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("recoveryPatchStepOutOfRange", path, index) };
-    }
-    const inputPath = match[2] ?? "";
-    if (!isWorkflowArgumentInputPath(inputPath)) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("unsupportedRecoveryPatchInputPath", path, index) };
-    }
-    const segments = inputPath.split(".");
-    if (segments.some((segment) => segment.length === 0 || segment === "__proto__" || segment === "prototype" || segment === "constructor")) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("unsafeRecoveryPatchPath", path, index) };
-    }
-    if (seenPaths.has(path)) {
-      return { patches, requestedCount: value.length, error: workflowRecoveryPatchError("duplicateRecoveryPatchPath", path, index) };
-    }
-    seenPaths.add(path);
-    patches.push({ path, stepIndex, inputPath, segments, value: item.value });
-  }
-  return { patches, requestedCount: value.length };
-}
-
-function applyWorkflowRecoveryPatches(steps: unknown[], patches: WorkflowRecoveryPatch[]): unknown[] {
-  if (patches.length === 0) {
-    return steps;
-  }
-  const patched = cloneJsonValue(steps) as unknown[];
-  for (const patch of patches) {
-    if (!patched[patch.stepIndex] || typeof patched[patch.stepIndex] !== "object" || Array.isArray(patched[patch.stepIndex])) {
-      patched[patch.stepIndex] = {};
-    }
-    const step = patched[patch.stepIndex] as JsonObject;
-    if (!step.arguments || typeof step.arguments !== "object" || Array.isArray(step.arguments)) {
-      step.arguments = {};
-    }
-    let target = step.arguments as JsonObject;
-    for (const segment of patch.segments.slice(0, -1)) {
-      if (!target[segment] || typeof target[segment] !== "object" || Array.isArray(target[segment])) {
-        target[segment] = {};
-      }
-      target = target[segment] as JsonObject;
-    }
-    target[patch.segments[patch.segments.length - 1] ?? ""] = patch.value;
-  }
-  return patched;
-}
-
-function workflowRecoveryPatchSummary(patches: WorkflowRecoveryPatch[], requestedCount: number, error?: JsonObject): JsonObject {
-  if (requestedCount === 0 && patches.length === 0 && !error) {
-    return {};
-  }
-  const recoveryPatchState = !error && patches.length === requestedCount
-    ? "complete"
-    : patches.length > 0
-      ? "partial"
-      : "rejected";
-  return {
-    recoveryPatchState,
-    recoveryPatchCount: requestedCount,
-    recoveryPatchAppliedCount: patches.length,
-    recoveryPatchUnappliedCount: Math.max(0, requestedCount - patches.length),
-    recoveryPatchRejectedCount: error ? 1 : 0,
-    recoveryPatchComplete: !error && requestedCount > 0 && patches.length === requestedCount,
-    ...(patches.length > 0 ? { recoveryPatchPaths: patches.map((patch) => patch.path) } : {}),
-    ...(error ? {
-      recoveryPatchRejectedReason: asString(error.reason),
-      recoveryPatchRejectedPath: asString(error.path),
-      recoveryPatchRejectedIndex: typeof error.index === "number" ? error.index : null
-    } : {})
-  };
-}
-
-function workflowRecoveryPatchProvenance(args: JsonObject, hasRecoveryPatches: boolean): JsonObject {
-  if (!hasRecoveryPatches) {
-    return {};
-  }
-  const sourceAuditId = asString(args.recoveryPatchSourceAuditId);
-  return sourceAuditId.length > 0 ? { recoveryPatchSourceAuditId: sourceAuditId } : {};
-}
-
-function storedWorkflowRecoveryPatchEvidence(data: JsonObject): JsonObject {
-  const patchPaths = asStringArray(data.recoveryPatchPaths).slice(0, 8);
-  const evidence: JsonObject = {};
-  for (const key of [
-    "recoveryPatchCount",
-    "recoveryPatchAppliedCount",
-    "recoveryPatchUnappliedCount",
-    "recoveryPatchComplete",
-    "recoveryPatchRejectedCount",
-    "recoveryPatchRejectedIndex"
-  ]) {
-    if (typeof data[key] === "number" || typeof data[key] === "boolean") {
-      evidence[key] = data[key];
-    }
-  }
-  for (const key of [
-    "recoveryPatchRejectedPath",
-    "recoveryPatchRejectedReason",
-    "recoveryPatchState",
-    "recoveryPatchSourceAuditId"
-  ]) {
-    if (typeof data[key] === "string") {
-      evidence[key] = data[key];
-    }
-  }
-  if (patchPaths.length > 0) {
-    evidence.recoveryPatchPaths = patchPaths;
-  }
-  return evidence;
-}
-
-function currentWorkflowRecoveryPatchEvidence(summary: JsonObject): JsonObject {
-  const evidence: JsonObject = {};
-  for (const [sourceKey, targetKey] of [
-    ["recoveryPatchCount", "currentRecoveryPatchCount"],
-    ["recoveryPatchAppliedCount", "currentRecoveryPatchAppliedCount"],
-    ["recoveryPatchUnappliedCount", "currentRecoveryPatchUnappliedCount"],
-    ["recoveryPatchComplete", "currentRecoveryPatchComplete"],
-    ["recoveryPatchRejectedCount", "currentRecoveryPatchRejectedCount"],
-    ["recoveryPatchRejectedIndex", "currentRecoveryPatchRejectedIndex"]
-  ]) {
-    if (typeof summary[sourceKey] === "number" || typeof summary[sourceKey] === "boolean") {
-      evidence[targetKey] = summary[sourceKey];
-    }
-  }
-  for (const [sourceKey, targetKey] of [
-    ["recoveryPatchRejectedPath", "currentRecoveryPatchRejectedPath"],
-    ["recoveryPatchRejectedReason", "currentRecoveryPatchRejectedReason"],
-    ["recoveryPatchState", "currentRecoveryPatchState"],
-    ["recoveryPatchSourceAuditId", "currentRecoveryPatchSourceAuditId"]
-  ]) {
-    if (typeof summary[sourceKey] === "string") {
-      evidence[targetKey] = summary[sourceKey];
-    }
-  }
-  const patchPaths = asStringArray(summary.recoveryPatchPaths).slice(0, 8);
-  if (patchPaths.length > 0) {
-    evidence.currentRecoveryPatchPaths = patchPaths;
-  }
-  return evidence;
-}
-
-function workflowInnerRecoveryHints(result: ToolResult, stepIndex: number): JsonObject {
-  const inner = asObject(result.evidence.recoverySummary);
-  if (Object.keys(inner).length === 0) {
-    return {};
-  }
-  const hints: JsonObject = {};
-  for (const [sourceKey, targetKey] of workflowInnerRecoveryScalarFields) {
-    if (!(sourceKey in inner)) {
-      continue;
-    }
-    const value = inner[sourceKey];
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null) {
-      hints[targetKey] = value;
-    }
-  }
-  const workflowInputPatches: JsonObject[] = [];
-  const nextInputPaths = asStringArray(inner.nextInputPaths).slice(0, 8);
-  if (nextInputPaths.length > 0) {
-    hints.innerRecoveryNextInputPaths = nextInputPaths;
-    const workflowInputPaths = nextInputPaths
-      .filter((inputPath) => isWorkflowArgumentInputPath(inputPath))
-      .map((inputPath) => workflowInputPath(stepIndex, inputPath));
-    if (workflowInputPaths.length > 0) {
-      hints.innerRecoveryWorkflowInputPaths = workflowInputPaths;
-      if (typeof inner.nextInputFeasible === "boolean") {
-        hints.innerRecoveryWorkflowInputFeasible = inner.nextInputFeasible;
-      }
-    }
-    if (nextInputPaths.length === 1) {
-      const workflowInputPatch = workflowRecoveryInputPatch(stepIndex, nextInputPaths[0] ?? "", inner.nextInputValue, inner.nextInputFeasible);
-      if (workflowInputPatch) {
-        workflowInputPatches.push(workflowInputPatch);
-      }
-    }
-  }
-  const nextInputPath = asString(inner.nextInputPath);
-  if (isWorkflowArgumentInputPath(nextInputPath)) {
-    hints.innerRecoveryWorkflowInputPath = workflowInputPath(stepIndex, nextInputPath);
-    if (typeof inner.nextInputFeasible === "boolean") {
-      hints.innerRecoveryWorkflowInputFeasible = inner.nextInputFeasible;
-    }
-    if (isRecoveryPatchValue(inner.nextInputValue)) {
-      hints.innerRecoveryWorkflowInputValue = inner.nextInputValue;
-    }
-    const workflowInputPatch = workflowRecoveryInputPatch(stepIndex, nextInputPath, inner.nextInputValue, inner.nextInputFeasible);
-    if (workflowInputPatch && !workflowInputPatches.some((patch) => patch.path === workflowInputPatch.path)) {
-      workflowInputPatches.push(workflowInputPatch);
-    }
-  }
-  if (workflowInputPatches.length > 0) {
-    hints.innerRecoveryWorkflowInputPatchReady = true;
-    hints.innerRecoveryWorkflowInputPatches = workflowInputPatches.slice(0, 8);
-  }
-  const nextDiagnosticProviders = asStringArray(inner.nextDiagnosticProviders).slice(0, 4);
-  if (nextDiagnosticProviders.length > 0) {
-    hints.innerRecoveryNextDiagnosticProviders = nextDiagnosticProviders;
-  }
-  return hints;
-}
-
-function targetRefinementInputPaths(resolveKind: string): string[] {
-  if (resolveKind === "dom") {
-    return ["resolve.kind", "resolve.query.selector", "resolve.query.text", "resolve.query.role", "action.type"];
-  }
-  if (resolveKind === "uia") {
-    return ["resolve.kind", "resolve.query.name", "resolve.query.automationId", "resolve.query.controlType", "resolve.query.className", "action.type"];
-  }
-  if (resolveKind === "text") {
-    return ["resolve.kind", "resolve.query.text", "resolve.query.windowHandleHash", "action.type"];
-  }
-  if (resolveKind === "image") {
-    return ["resolve.kind", "resolve.query.templateRef", "resolve.query.templatePath", "resolve.query.windowHandleHash", "action.type"];
-  }
-  if (resolveKind === "window-region") {
-    return ["resolve.kind", "resolve.bounds", "resolve.query.windowTitle", "resolve.query.className", "action.type"];
-  }
-  if (resolveKind === "point") {
-    return ["resolve.kind", "resolve.query.x", "resolve.query.y", "resolve.guardBounds", "action.type"];
-  }
-  return ["resolve.kind", "resolve.query", "action.type"];
-}
-
-function providerActionHint(status: ProviderStatus, env: RuntimeEnv): JsonObject | undefined {
-  if (status.status === "available") {
-    return undefined;
-  }
-  if (status.provider === "agent") {
-    return {
-      provider: status.provider,
-      action: "start-agent",
-      inputPath: "external.agent",
-      inputValue: Number(env.WINDOWS_CONTROL_MCP_AGENT_PORT ?? 43127),
-      feasible: false
-    };
-  }
-  if (status.provider === "dom") {
-    return {
-      provider: status.provider,
-      action: "configure-endpoint",
-      inputPath: "WINDOWS_CONTROL_MCP_CDP_ENDPOINT",
-      inputValue: Boolean(env.WINDOWS_CONTROL_MCP_CDP_ENDPOINT),
-      feasible: false
-    };
-  }
-  if (status.provider === "maa") {
-    return {
-      provider: status.provider,
-      action: "enable-provider-or-mock",
-      inputPath: "WINDOWS_CONTROL_MCP_MAA_MOCK",
-      inputValue: env.WINDOWS_CONTROL_MCP_MAA_MOCK === "1",
-      feasible: false
-    };
-  }
-  if (status.provider === "windows-host") {
-    return {
-      provider: status.provider,
-      action: "build-host-probe",
-      inputPath: "WINDOWS_CONTROL_MCP_HOST_TRANSPORT",
-      inputValue: asString(env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe"),
-      feasible: false
-    };
-  }
-  if (status.provider === "powershell-probe") {
-    return {
-      provider: status.provider,
-      action: "run-on-windows",
-      inputPath: "process.platform",
-      inputValue: process.platform,
-      feasible: false
-    };
-  }
-  return {
-    provider: status.provider,
-    action: "inspect-provider",
-    inputPath: "provider.health.providers",
-    inputValue: status.provider,
-    feasible: false
-  };
-}
-
-function summarizeVerificationEvaluation(checks: JsonObject[]): Pick<VerificationEvaluation, "checkCount" | "failedCount" | "failedCheckNames"> {
-  const failedChecks = checks.filter((check) => check.passed === false);
-  return {
-    checkCount: checks.length,
-    failedCount: failedChecks.length,
-    failedCheckNames: failedChecks
-      .map((check) => check.name)
-      .filter((name): name is string => typeof name === "string" && name.length > 0)
-      .slice(0, 8)
-  };
-}
-
-function includesImpact(args: JsonObject, impact: string): boolean {
-  return asStringArray(args.expectedImpact).includes(impact);
-}
-
-function isIntrusive(tool: ToolDefinition): boolean {
-  return tool.risk === "intrusive" || tool.risk === "exec" || tool.risk === "admin" || tool.risk === "workflow";
-}
-
-function preflightPlanSummary(tool: ToolDefinition, blockedReason: string, recommendedAction: string): JsonObject {
-  return {
-    status: "plan-blocked",
-    readyToRun: false,
-    willExecute: false,
-    blockedReason,
-    recommendedAction,
-    policyLevel: tool.risk,
-    plannedSteps: 0,
-    plannedTools: [tool.name]
-  };
-}
-
-function preflightAuditSummary(reason: string): JsonObject {
-  return {
-    state: "skipped-plan-blocked",
-    required: false,
-    willWrite: false,
-    written: false,
-    reason
-  };
-}
-
-function preflightRecoverySummary(action: AutomationRecoveryAction, options: {
-  reason: string;
-  nextInputPath?: string;
-  nextInputValue?: unknown;
-  nextInputFeasible?: boolean;
-  nextRetryClass?: AutomationRetryClass;
-  profileGateProfiles?: string[];
-}): JsonObject {
-  return {
-    status: "recommended",
-    action,
-    recoveryState: automationRecoveryState(action, {
-      reason: options.reason,
-      nextInputPath: options.nextInputPath ?? null,
-      nextInputFeasible: options.nextInputFeasible ?? false,
-      nextRetryClass: options.nextRetryClass
-    }),
-    nextTool: action === "none" ? null : "same-tool",
-    nextEvidenceLevel: "summary",
-    retryable: true,
-    reason: options.reason,
-    nextPlanRequired: true,
-    nextRetryClass: options.nextRetryClass ?? "input-refinement",
-    ...(options.nextInputPath ? { nextInputPath: options.nextInputPath } : {}),
-    ...(Object.prototype.hasOwnProperty.call(options, "nextInputValue") ? { nextInputValue: options.nextInputValue } : {}),
-    ...(typeof options.nextInputFeasible === "boolean" ? { nextInputFeasible: options.nextInputFeasible } : {}),
-    ...(Array.isArray(options.profileGateProfiles) ? { profileGateProfiles: options.profileGateProfiles } : {})
-  };
-}
-
-function preflightExecutionSummary(tool: ToolDefinition, errorCode: string): JsonObject {
-  return {
-    state: "blocked",
-    serial: true,
-    plannedSteps: 0,
-    stepsRun: 0,
-    stoppedAt: null,
-    failedStep: tool.name,
-    errorCode
-  };
-}
-
-function fullAutoReason(tool: ToolDefinition, env: RuntimeEnv): string {
-  return `${resolveAutomationProfile(env)} profile: ${tool.name}`;
-}
-
-function runtimeDir(env: RuntimeEnv): string {
-  return env.WINDOWS_CONTROL_MCP_RUNTIME_DIR
-    ?? join(env.LOCALAPPDATA ?? process.cwd(), "WindowsControlMcp");
 }
 
 export class WindowsControlRuntime {
@@ -1158,7 +259,7 @@ export class WindowsControlRuntime {
       });
     }
 
-    const profileWaivesAcknowledgement = isToolEnabledByProfile(tool, this.env);
+    const profileWaivesAcknowledgement = isToolProfileAcknowledgementWaived(tool, this.env);
 
     if (isIntrusive(tool) && !profileWaivesAcknowledgement && args.acknowledgeIntrusive !== true) {
       const planSummary = preflightPlanSummary(tool, "acknowledgeIntrusive", "submit-plan");
@@ -1206,6 +307,33 @@ export class WindowsControlRuntime {
       });
     }
 
+    if (tool.risk === "intrusive" && !profileWaivesAcknowledgement) {
+      const requiredImpact = requiredIntrusiveImpact(tool);
+      if (!includesImpact(args, requiredImpact)) {
+        const planSummary = preflightPlanSummary(tool, "expectedImpact", "submit-plan");
+        const auditSummary = preflightAuditSummary("expectedImpact");
+        const recoverySummary = preflightRecoverySummary("submit-plan", {
+          reason: "expectedImpact",
+          nextInputPath: "expectedImpact",
+          nextInputValue: requiredImpact,
+          nextInputFeasible: true,
+          nextRetryClass: "input-refinement"
+        });
+        const executionSummary = preflightExecutionSummary(tool, "intrusive_ack_required");
+        return failure(tool, startedAt, "intrusive_ack_required", `${tool.name} requires expectedImpact to include ${requiredImpact}.`, "Add the required expectedImpact after reviewing the visible side effect.", {
+          evidence: {
+            risk: tool.risk,
+            requiredImpact,
+            automationProfile: resolveAutomationProfile(this.env),
+            planSummary,
+            auditSummary,
+            recoverySummary,
+            executionSummary
+          }
+        });
+      }
+    }
+
     try {
       switch (name) {
         case "health":
@@ -1245,15 +373,21 @@ export class WindowsControlRuntime {
         case "dom.find":
           return this.domFindTool(tool, startedAt, args);
         case "action.setValue":
+          return this.actionSetValue(tool, startedAt, args);
         case "action.select":
-          return this.optionalNotImplemented(tool, startedAt, "Optional semantic actions require the UIA or DOM provider route.");
+          return this.actionSelect(tool, startedAt, args);
         case "window.focus":
+          return this.windowFocus(tool, startedAt, args);
         case "window.restore":
-        case "input.type":
-        case "input.key":
+          return this.windowRestore(tool, startedAt, args);
         case "pointer.move":
+          return this.pointerMove(tool, startedAt, args);
         case "pointer.click":
-          return this.intrusiveBlocked(tool, startedAt, args);
+          return this.pointerClick(tool, startedAt, args);
+        case "input.type":
+          return this.inputType(tool, startedAt, args);
+        case "input.key":
+          return this.inputKey(tool, startedAt, args);
         case "admin.request":
           return this.adminRequest(tool, startedAt, args);
         case "exec.run":
@@ -1326,76 +460,22 @@ export class WindowsControlRuntime {
 
   private async providerHealth(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
     const requested = new Set(asStringArray(args.providers));
-    const include = (name: string) => requested.size === 0 || requested.has(name);
     const domStatus = await this.domProviderStatus();
     const maaStatus = await this.maaProviderStatus();
-    const baseStatuses: ProviderStatus[] = [
-      {
-        provider: "core",
-        status: "available",
-        latencyMs: 0,
-        warnings: [],
-        evidence: { pid: process.pid, adapterOnly: true }
-      },
-      {
-        provider: "powershell-probe",
-        status: isWindows() ? "available" : "unavailable",
-        latencyMs: 0,
-        warnings: isWindows() ? [] : ["PowerShell Windows probes require win32 platform."],
-        evidence: { platform: process.platform }
-      },
-      {
-        provider: "agent",
-        status: "disabled",
-        latencyMs: 0,
-        warnings: ["MCP adapter does not auto-start the agent."],
-        evidence: { port: Number(this.env.WINDOWS_CONTROL_MCP_AGENT_PORT ?? 43127) }
-      },
-      {
-        provider: "windows-host",
-        status: isHostExecProbeAvailable(this.env) ? "available" : "warning",
-        latencyMs: 0,
-        warnings: isHostExecProbeAvailable(this.env)
-          ? ["Native .NET host exec-probe is available; named-pipe server mode is implemented and smoke-tested."]
-          : ["Native .NET host exec-probe is not built; using lightweight probes where possible."],
-        evidence: { transport: this.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? "named-pipe" }
-      },
+    const hostSupported = isWindows();
+    const baseStatuses = createProviderHealthBaseStatuses({
+      env: this.env,
+      hostBuilt: isHostExecProbeAvailable(this.env),
+      hostSupported,
       maaStatus,
       domStatus
-    ];
-    const statuses: ProviderStatus[] = baseStatuses.map((status) => {
-      const actionHint = providerActionHint(status, this.env);
-      return actionHint ? { ...status, actionHint } : status;
     });
-
-    const knownProviders = new Set(statuses.map((status) => status.provider));
+    const statuses = attachProviderActionHints(baseStatuses, this.env);
     const requestedProviders = [...requested];
-    const unknownRequestedProviders = requestedProviders.filter((provider) => !knownProviders.has(provider));
-    const providers = statuses.filter((status) => include(status.provider));
-    const issueProviders = providers
-      .filter((status) => status.status !== "available")
-      .map((status) => status.provider);
-    const providerActionHints = providers
-      .map((status) => status.actionHint)
-      .filter((hint): hint is JsonObject => Boolean(hint));
-    return success(tool, startedAt, {
-      providers,
-      requestedProviderCount: requestedProviders.length,
-      unknownRequestedProviderCount: unknownRequestedProviders.length,
-      unknownRequestedProviders,
-      providerAvailableCount: providers.filter((status) => status.status === "available").length,
-      providerIssueCount: issueProviders.length,
-      providerDisabledCount: providers.filter((status) => status.status === "disabled").length,
-      providerUnavailableCount: providers.filter((status) => status.status === "unavailable").length,
-      providerWarningCount: providers.filter((status) => status.status === "warning").length,
-      issueProviders,
-      providerActionHints
-    }, {
-      warnings: [
-        ...providers.flatMap((status) => status.warnings),
-        ...unknownRequestedProviders.map((provider) => `Unknown requested provider: ${provider}`)
-      ],
-      evidence: { requested: [...requested] }
+    const healthSummary = summarizeProviderHealth(statuses, requestedProviders);
+    return success(tool, startedAt, healthSummary.data, {
+      warnings: healthSummary.warnings,
+      evidence: { requested: requestedProviders }
     });
   }
 
@@ -1491,8 +571,10 @@ export class WindowsControlRuntime {
     const previewTool = TOOL_BY_NAME.get("target.preview");
     const clickTool = TOOL_BY_NAME.get("action.click");
     const scrollTool = TOOL_BY_NAME.get("action.scroll");
+    const setValueTool = TOOL_BY_NAME.get("action.setValue");
+    const selectTool = TOOL_BY_NAME.get("action.select");
     const screenshotTool = TOOL_BY_NAME.get("screenshot.capture");
-    if (!resolveTool || !previewTool || !clickTool || !scrollTool || !screenshotTool) {
+    if (!resolveTool || !previewTool || !clickTool || !scrollTool || !setValueTool || !selectTool || !screenshotTool) {
       return failure(tool, startedAt, "validation_failed", "automation.step requires the default target, action, and screenshot tools.", "Check the tool catalog registration.", {
         recoverable: false
       });
@@ -1510,188 +592,51 @@ export class WindowsControlRuntime {
     }
 
     const actionArgs = asObject(args.action);
-    const actionType = asString(actionArgs.type, "preview");
-    if (!["preview", "click", "scroll"].includes(actionType)) {
-      return failure(tool, startedAt, "validation_failed", `Unsupported automation.step action type: ${actionType}`, "Use preview, click, or scroll.");
+    const rawActionType = asString(actionArgs.type, "preview");
+    if (!["preview", "click", "scroll", "setValue", "select"].includes(rawActionType)) {
+      return failure(tool, startedAt, "validation_failed", `Unsupported automation.step action type: ${rawActionType}`, "Use preview, click, scroll, setValue, or select.");
     }
+    const actionType = rawActionType as AutomationStepActionType;
+    const actionTool = actionType === "preview"
+      ? previewTool
+      : actionType === "click"
+        ? clickTool
+        : actionType === "scroll"
+          ? scrollTool
+          : actionType === "setValue"
+            ? setValueTool
+            : selectTool;
 
     const verifyArgs = asObject(args.verify);
     const expectedVerification = asObject(verifyArgs.expected);
-    const expectedCheckNames = Object.keys(expectedVerification);
-    const hasExpectedVerification = Object.keys(expectedVerification).length > 0;
     const budgetArgs = asObject(args.budget);
-    const maxSteps = Math.max(1, Math.min(asNumber(budgetArgs.maxSteps, 4), 4));
-    const maxScreenshots = Math.max(0, Math.min(asNumber(budgetArgs.maxScreenshots, 1), 1));
-    const plannedSteps = 1
-      + 1
-      + (verifyArgs.preview === true && actionType !== "preview" ? 1 : 0)
-      + (verifyArgs.screenshot === true ? 1 : 0)
-      + (hasExpectedVerification ? 1 : 0);
-    const plannedScreenshots = verifyArgs.screenshot === true ? 1 : 0;
-    let plannedIndex = 0;
-    const plannedStepResults = [
-      { index: plannedIndex++, tool: "target.resolve", planned: true },
-      { index: plannedIndex++, tool: actionType === "preview" ? "target.preview" : actionType === "click" ? "action.click" : "action.scroll", planned: true },
-      ...(verifyArgs.preview === true && actionType !== "preview" ? [{ index: plannedIndex++, tool: "target.preview", planned: true }] : []),
-      ...(verifyArgs.screenshot === true ? [{ index: plannedIndex++, tool: "screenshot.capture", planned: true }] : []),
-      ...(hasExpectedVerification ? [{ index: plannedIndex++, tool: "automation.verify", planned: true }] : [])
-    ];
-    const budget = {
+    const {
       maxSteps,
       maxScreenshots,
       plannedSteps,
       plannedScreenshots,
-      screenshotAllowed: plannedScreenshots <= maxScreenshots,
-      screenshotRequested: plannedScreenshots > 0
-    };
-    const auditRequired = actionType !== "preview" || verifyArgs.screenshot === true || hasExpectedVerification;
-    const sideEffects = [
-      ...(actionType === "click" ? ["semanticClick"] : []),
-      ...(actionType === "scroll" ? ["semanticScroll"] : []),
-      ...(verifyArgs.screenshot === true ? ["screenshotCapture"] : [])
-    ];
-    const policyClassification = {
-      level: actionType !== "preview"
-        ? "low-impact-action"
-        : verifyArgs.screenshot === true
-          ? "verification-capture"
-          : "observe-only",
-      actionType,
+      plannedStepResults,
+      budget,
       auditRequired,
       sideEffects,
-      verificationRequired: verifyArgs.preview === true || verifyArgs.screenshot === true || hasExpectedVerification
-    };
-    const planSummary = {
-      serial: true,
+      policyClassification,
+      planSummary,
+      hasExpectedVerification
+    } = buildAutomationStepPlan({
       actionType,
-      policyLevel: policyClassification.level,
-      auditRequired,
-      verificationRequired: policyClassification.verificationRequired,
-      expectedVerificationRequired: hasExpectedVerification,
-      expectedCheckCount: expectedCheckNames.length,
-      expectedCheckNames,
-      screenshotRequested: plannedScreenshots > 0,
-      plannedSteps,
-      plannedScreenshots,
-      maxSteps,
-      maxScreenshots,
-      plannedTools: plannedStepResults.map((step) => step.tool),
-      sideEffects
-    };
-    const planDecision = (
-      status: string,
-      options: { readyToRun?: boolean; willExecute?: boolean; blockedReason?: string | null; recommendedAction?: string } = {}
-    ): JsonObject => ({
-      ...planSummary,
-      status,
-      readyToRun: options.readyToRun ?? status === "ready",
-      willExecute: options.willExecute ?? false,
-      blockedReason: options.blockedReason ?? null,
-      recommendedAction: options.recommendedAction ?? "inspect"
-    });
-    const auditDecision = (
-      state: string,
-      options: { required?: boolean; willWrite?: boolean; written?: boolean; reason?: string | null; outcome?: string; audit?: JsonObject } = {}
-    ): JsonObject => {
-      const auditId = asString(options.audit?.auditId);
-      return {
-        state,
-        required: options.required ?? auditRequired,
-        willWrite: options.willWrite ?? false,
-        written: options.written ?? false,
-        reason: options.reason ?? null,
-        ...(options.outcome ? { outcome: options.outcome } : {}),
-        ...(auditId ? { auditId } : {})
-      };
-    };
-    const skippedAuditDecision = (state: string, reason: string, required = auditRequired): JsonObject => auditDecision(required ? state : "not-required", {
-      required,
-      reason
-    });
-    const recoveryDecision = (
-      action: AutomationRecoveryAction,
-      options: {
-        status?: string;
-        retryable?: boolean;
-        reason?: string | null;
-        failedStep?: string | null;
-        failedCheckNames?: string[];
-        nextPlanRequired?: boolean;
-        nextInputPath?: string | null;
-        nextInputPaths?: string[];
-        nextInputValue?: string | number | boolean | null;
-        nextInputFeasible?: boolean;
-        nextRetryClass?: AutomationRetryClass;
-        retryDelayMs?: number | null;
-        retryBudgetHint?: string | null;
-        nextDiagnosticTool?: string | null;
-        nextDiagnosticEvidenceLevel?: "summary" | "standard";
-        nextDiagnosticInputPath?: string | null;
-        nextDiagnosticInputValue?: string | number | boolean | null;
-        nextDiagnosticInputFeasible?: boolean;
-        nextDiagnosticProviders?: string[];
-      } = {}
-    ): JsonObject => ({
-      status: options.status ?? (action === "none" ? "not-needed" : "recommended"),
-      action,
-      recoveryState: automationRecoveryState(action, {
-        reason: options.reason,
-        nextInputPath: options.nextInputPath ?? null,
-        nextInputFeasible: options.nextInputFeasible ?? false,
-        nextRetryClass: options.nextRetryClass ?? recoveryRetryClass(action),
-        retryBudgetHint: options.retryBudgetHint ?? null
-      }),
-      nextTool: recoveryNextTool(action),
-      nextEvidenceLevel: recoveryNextEvidenceLevel(action),
-      retryable: options.retryable ?? action !== "none",
-      reason: options.reason ?? null,
-      nextPlanRequired: options.nextPlanRequired ?? ["adjust-budget", "refresh-plan", "change-idempotency-key"].includes(action),
-      nextInputPath: options.nextInputPath ?? null,
-      nextInputValue: options.nextInputValue ?? null,
-      nextInputFeasible: options.nextInputFeasible ?? false,
-      nextRetryClass: options.nextRetryClass ?? recoveryRetryClass(action),
-      retryDelayMs: options.retryDelayMs ?? null,
-      retryBudgetHint: options.retryBudgetHint ?? null,
-      nextDiagnosticTool: options.nextDiagnosticTool ?? null,
-      nextDiagnosticEvidenceLevel: options.nextDiagnosticEvidenceLevel ?? "summary",
-      nextDiagnosticInputPath: options.nextDiagnosticInputPath ?? null,
-      nextDiagnosticInputValue: options.nextDiagnosticInputValue ?? null,
-      nextDiagnosticInputFeasible: options.nextDiagnosticInputFeasible ?? false,
-      ...(options.nextDiagnosticProviders && options.nextDiagnosticProviders.length > 0 ? { nextDiagnosticProviders: options.nextDiagnosticProviders.slice(0, 4) } : {}),
-      ...(options.nextInputPaths && options.nextInputPaths.length > 0 ? { nextInputPaths: options.nextInputPaths.slice(0, 8) } : {}),
-      ...(options.failedStep ? { failedStep: options.failedStep } : {}),
-      ...(options.failedCheckNames && options.failedCheckNames.length > 0 ? { failedCheckNames: options.failedCheckNames.slice(0, 8) } : {})
-    });
-    const executionDecision = (
-      state: string,
-      options: {
-        stepsRun?: number;
-        stoppedAt?: number | null;
-        failedStep?: string | null;
-        failedTraceId?: string | null;
-        errorCode?: string | null;
-        lastStep?: string | null;
-      } = {}
-    ): JsonObject => ({
-      state,
-      serial: true,
-      plannedSteps,
-      plannedScreenshots,
-      stepsRun: options.stepsRun ?? 0,
-      stoppedAt: options.stoppedAt ?? null,
-      ...(options.lastStep ? { lastStep: options.lastStep } : {}),
-      ...(options.failedStep ? { failedStep: options.failedStep } : {}),
-      ...(options.failedTraceId ? { failedTraceId: options.failedTraceId } : {}),
-      ...(options.errorCode ? { errorCode: options.errorCode } : {})
+      actionToolName: actionTool.name,
+      verifyArgs,
+      budgetArgs,
+      expectedVerification
     });
     if (plannedSteps > maxSteps) {
-      const blockedPlanSummary = planDecision("budget-blocked", {
+      const blockedPlanSummary = automationPlanSummary(planSummary, "budget-blocked", {
         readyToRun: false,
         blockedReason: "maxSteps",
         recommendedAction: "adjust-budget"
       });
-      const auditSummary = skippedAuditDecision("skipped-budget", "maxSteps");
-      const recoverySummary = recoveryDecision("adjust-budget", {
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-budget", "maxSteps");
+      const recoverySummary = automationRecoverySummary("adjust-budget", {
         reason: "maxSteps",
         failedStep: "budget",
         nextPlanRequired: true,
@@ -1701,7 +646,7 @@ export class WindowsControlRuntime {
         nextRetryClass: "budget-adjustment",
         retryBudgetHint: "budget.maxSteps"
       });
-      const executionSummary = executionDecision("blocked", {
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
         failedStep: "budget",
         errorCode: "budget_exceeded"
       });
@@ -1710,6 +655,7 @@ export class WindowsControlRuntime {
           automationProfile: resolveAutomationProfile(this.env),
           budget,
           plannedSteps,
+          plannedScreenshots,
           plannedStepResults,
           policyClassification,
           planSummary: blockedPlanSummary,
@@ -1720,13 +666,13 @@ export class WindowsControlRuntime {
       });
     }
     if (plannedScreenshots > maxScreenshots) {
-      const blockedPlanSummary = planDecision("budget-blocked", {
+      const blockedPlanSummary = automationPlanSummary(planSummary, "budget-blocked", {
         readyToRun: false,
         blockedReason: "maxScreenshots",
         recommendedAction: "adjust-budget"
       });
-      const auditSummary = skippedAuditDecision("skipped-budget", "maxScreenshots");
-      const recoverySummary = recoveryDecision("adjust-budget", {
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-budget", "maxScreenshots");
+      const recoverySummary = automationRecoverySummary("adjust-budget", {
         reason: "maxScreenshots",
         failedStep: "budget",
         nextPlanRequired: true,
@@ -1736,7 +682,7 @@ export class WindowsControlRuntime {
         nextRetryClass: "budget-adjustment",
         retryBudgetHint: "budget.maxScreenshots"
       });
-      const executionSummary = executionDecision("blocked", {
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
         failedStep: "budget",
         errorCode: "budget_exceeded"
       });
@@ -1755,10 +701,90 @@ export class WindowsControlRuntime {
         }
       });
     }
+    if (["setValue", "select"].includes(actionType) && typeof actionArgs.value !== "string") {
+      const blockedPlanSummary = automationPlanSummary(planSummary, "plan-blocked", {
+        readyToRun: false,
+        blockedReason: "action.value",
+        recommendedAction: "submit-plan"
+      });
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-plan-blocked", "action.value");
+      const recoverySummary = automationRecoverySummary("refine-target", {
+        reason: "action.value",
+        failedStep: "plan",
+        nextPlanRequired: true,
+        nextInputPath: "action.value",
+        nextInputValue: null,
+        nextInputFeasible: false,
+        nextRetryClass: "input-refinement"
+      });
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
+        failedStep: "plan",
+        errorCode: "validation_failed"
+      });
+      return failure(tool, startedAt, "validation_failed", `automation.step action ${actionType} requires action.value.`, "Provide action.value as a string.", {
+        evidence: {
+          automationProfile: resolveAutomationProfile(this.env),
+          budget,
+          plannedSteps,
+          plannedScreenshots,
+          plannedStepResults,
+          policyClassification,
+          planSummary: blockedPlanSummary,
+          auditSummary,
+          recoverySummary,
+          executionSummary
+        }
+      });
+    }
+    if (!actionTool.defaultVisible && !isToolEnabled(actionTool, this.env)) {
+      const explicitEnvOnly = isExplicitEnvOnlyToolName(actionTool.name);
+      const profileGateable = isProfileGateableToolName(actionTool.name);
+      const profileGateProfiles = listProfileGateProfiles(actionTool.name);
+      const blockedPlanSummary = automationPlanSummary(planSummary, "plan-blocked", {
+        readyToRun: false,
+        blockedReason: "capability",
+        recommendedAction: "enable-capability"
+      });
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-plan-blocked", "capability_disabled");
+      const recoverySummary = automationRecoverySummary("refresh-plan", {
+        reason: "capability_disabled",
+        failedStep: actionTool.name,
+        nextPlanRequired: true,
+        nextInputPath: actionTool.enableEnv ? `env.${actionTool.enableEnv}` : "automationProfile",
+        nextInputValue: actionTool.enableEnv ? "1" : resolveAutomationProfile(this.env),
+        nextInputFeasible: false,
+        nextRetryClass: "plan-refresh"
+      });
+      Object.assign(recoverySummary, { profileGateProfiles });
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
+        failedStep: actionTool.name,
+        errorCode: "capability_disabled"
+      });
+      return failure(tool, startedAt, "capability_disabled", `${actionTool.name} is hidden because ${actionTool.capability} is disabled.`, "Enable the optional semantic action gate only for a trusted profile, then retry.", {
+        evidence: {
+          automationProfile: resolveAutomationProfile(this.env),
+          enableEnv: actionTool.enableEnv,
+          defaultVisible: actionTool.defaultVisible,
+          explicitEnvOnly,
+          profileGateable,
+          profileGateProfiles,
+          budget,
+          plannedSteps,
+          plannedScreenshots,
+          plannedStepResults,
+          policyClassification,
+          planSummary: blockedPlanSummary,
+          auditSummary,
+          recoverySummary,
+          executionSummary
+        }
+      });
+    }
     const planInput = {
       resolve: resolveArgs,
       action: {
         type: actionType,
+        ...(["setValue", "select"].includes(actionType) ? { value: actionArgs.value } : {}),
         direction: asString(actionArgs.direction, "down"),
         amount: asNumber(actionArgs.amount, 3),
         timeoutMs: actionArgs.timeoutMs ?? null
@@ -1798,12 +824,12 @@ export class WindowsControlRuntime {
       ...options
     });
     const planAccepted = expectedPlanId.length === 0 || expectedPlanId === currentPlanId;
-    const readyPlanSummary = planDecision("ready", {
+    const readyPlanSummary = automationPlanSummary(planSummary, "ready", {
       readyToRun: true,
       willExecute: !dryRun,
       recommendedAction: dryRun ? "submit-plan" : "execute"
     });
-    const readyRecoverySummary = recoveryDecision(dryRun ? "submit-plan" : "none", {
+    const readyRecoverySummary = automationRecoverySummary(dryRun ? "submit-plan" : "none", {
       status: dryRun ? "recommended" : "not-needed",
         retryable: dryRun,
         reason: dryRun ? "dryRun" : null,
@@ -1815,13 +841,13 @@ export class WindowsControlRuntime {
     });
     if (!planAccepted) {
       const planDiff = automationPlanDiff("changed", "expectedPlanId");
-      const blockedPlanSummary = planDecision("plan-blocked", {
+      const blockedPlanSummary = automationPlanSummary(planSummary, "plan-blocked", {
         readyToRun: false,
         blockedReason: "expectedPlanId",
         recommendedAction: "refresh-plan"
       });
-      const auditSummary = skippedAuditDecision("skipped-plan-blocked", "expectedPlanId");
-      const recoverySummary = recoveryDecision("refresh-plan", {
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-plan-blocked", "expectedPlanId");
+      const recoverySummary = automationRecoverySummary("refresh-plan", {
         reason: "expectedPlanId",
         failedStep: "plan",
         nextPlanRequired: true,
@@ -1830,7 +856,7 @@ export class WindowsControlRuntime {
         nextInputFeasible: true,
         nextRetryClass: "plan-refresh"
       });
-      const executionSummary = executionDecision("blocked", {
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
         failedStep: "plan",
         errorCode: "validation_failed"
       });
@@ -1866,13 +892,13 @@ export class WindowsControlRuntime {
             expectedPlanRefreshRequired: false,
             idempotencyBindingAffected: true
           });
-          const blockedPlanSummary = planDecision("plan-blocked", {
+          const blockedPlanSummary = automationPlanSummary(planSummary, "plan-blocked", {
             readyToRun: false,
             blockedReason: "idempotencyKey",
             recommendedAction: "change-idempotency-key"
           });
-          const auditSummary = skippedAuditDecision("skipped-plan-blocked", "idempotencyKey", false);
-          const recoverySummary = recoveryDecision("change-idempotency-key", {
+          const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-plan-blocked", "idempotencyKey", false);
+          const recoverySummary = automationRecoverySummary("change-idempotency-key", {
             reason: "idempotencyKey",
             failedStep: "plan",
             nextPlanRequired: true,
@@ -1881,7 +907,7 @@ export class WindowsControlRuntime {
             nextInputFeasible: false,
             nextRetryClass: "idempotency-refresh"
           });
-          const executionSummary = executionDecision("blocked", {
+          const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "blocked", {
             failedStep: "plan",
             errorCode: "validation_failed"
           });
@@ -1909,23 +935,23 @@ export class WindowsControlRuntime {
             }
           });
         }
-        const replayPlanSummary = planDecision("replay", {
+        const replayPlanSummary = automationPlanSummary(planSummary, "replay", {
           readyToRun: true,
           willExecute: false,
           recommendedAction: "use-replay"
         });
-        const auditSummary = auditDecision("replay-not-written", {
+        const auditSummary = automationAuditSummary(auditRequired, "replay-not-written", {
           required: false,
           reason: "idempotency-replay"
         });
-        const recoverySummary = recoveryDecision("use-replay", {
+        const recoverySummary = automationRecoverySummary("use-replay", {
           status: "not-needed",
           retryable: false,
           reason: "idempotency-replay",
           nextPlanRequired: false,
           nextRetryClass: "none"
         });
-        const executionSummary = executionDecision("replay", {
+        const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "replay", {
           stepsRun: 0
         });
         return success(tool, startedAt, {
@@ -1958,8 +984,8 @@ export class WindowsControlRuntime {
     }
     if (dryRun) {
       const planDiff = automationPlanDiff(expectedPlanId.length > 0 ? "matched" : "baseline", "dryRun");
-      const auditSummary = skippedAuditDecision("skipped-dry-run", auditRequired ? "dryRun" : "not-required");
-      const executionSummary = executionDecision("dry-run");
+      const auditSummary = automationSkippedAuditSummary(auditRequired, "skipped-dry-run", auditRequired ? "dryRun" : "not-required");
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "dry-run");
       return success(tool, startedAt, {
         dryRun: true,
         planId: currentPlanId,
@@ -2050,7 +1076,7 @@ export class WindowsControlRuntime {
           auditRequired,
           recoverySummary: asObject(extra.recoverySummary),
           executionSummary: asObject(extra.executionSummary),
-          auditSummary: auditDecision("written", {
+          auditSummary: automationAuditSummary(auditRequired, "written", {
             willWrite: true,
             written: true,
             reason: outcome,
@@ -2095,12 +1121,16 @@ export class WindowsControlRuntime {
       const targetRefinementRecovery = errorCode === "target_not_found" || errorCode === "stale_target";
       const targetRecovery = errorCode === "intrusive_fallback_required" || targetRefinementRecovery;
       const verificationRecovery = errorCode === "verification_failed";
-      const diagnosticProviders = providerRecovery
-        ? providerHealthTargets(result.provider, failedStepTool, asString(resolveArgs.kind))
-        : [];
+      const providerDiagnosticHint = providerRecovery
+        ? providerHealthRecoveryHint(result.provider, failedStepTool, asString(resolveArgs.kind))
+        : {};
       const targetInputPaths = targetRefinementRecovery
         ? targetRefinementInputPaths(asString(resolveArgs.kind))
+        : ["setValue", "select"].includes(actionType)
+          ? [...targetRefinementInputPaths(asString(resolveArgs.kind)), "action.value"]
         : ["resolve.kind", "resolve.query", "action.type"];
+      const verificationInputPaths = failedCheckNames.map((name) => `verify.expected.${name}`);
+      const verificationInputPath = verificationInputPaths.length === 1 ? verificationInputPaths[0] : "verify.expected";
       const recoveryAction: AutomationRecoveryAction = verificationRecovery
         ? "refine-verification"
         : targetRecovery
@@ -2110,7 +1140,7 @@ export class WindowsControlRuntime {
             : "inspect-step-results";
       const recoverySummary = Object.keys(asObject(extra.recoverySummary)).length > 0
         ? asObject(extra.recoverySummary)
-        : recoveryDecision(
+        : automationRecoverySummary(
           recoveryAction,
           {
             reason: errorCode,
@@ -2118,12 +1148,12 @@ export class WindowsControlRuntime {
             failedCheckNames,
             nextPlanRequired: false,
             nextInputPath: verificationRecovery
-              ? "verify.expected"
+              ? verificationInputPath
               : targetRecovery
                 ? "resolve.query"
                 : null,
             nextInputPaths: verificationRecovery
-              ? failedCheckNames.map((name) => `verify.expected.${name}`)
+              ? verificationInputPaths
               : targetRecovery || providerRecovery
                 ? targetInputPaths
                 : waitRecovery
@@ -2134,15 +1164,10 @@ export class WindowsControlRuntime {
             nextRetryClass: automationFailureRetryClass(recoveryAction, errorCode),
             retryDelayMs,
             retryBudgetHint: waitRecovery ? "screenshot.throttle" : null,
-            nextDiagnosticTool: providerRecovery ? "provider.health" : null,
-            nextDiagnosticEvidenceLevel: "summary",
-            nextDiagnosticInputPath: providerRecovery && diagnosticProviders.length > 0 ? "providers" : null,
-            nextDiagnosticInputValue: providerRecovery && diagnosticProviders.length === 1 ? diagnosticProviders[0] : null,
-            nextDiagnosticInputFeasible: providerRecovery && diagnosticProviders.length > 0,
-            nextDiagnosticProviders: diagnosticProviders
+            ...providerDiagnosticHint
           }
         );
-      const executionSummary = executionDecision("stopped", {
+      const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "stopped", {
         stepsRun: stepResults.length,
         stoppedAt: index,
         failedStep: failedStepTool || null,
@@ -2167,14 +1192,14 @@ export class WindowsControlRuntime {
         executionSummary
       });
       const auditSummary = auditRequired
-        ? auditDecision("written", {
+        ? automationAuditSummary(auditRequired, "written", {
           willWrite: true,
           written: true,
           reason: "failure",
           outcome: "failure",
           audit
         })
-        : auditDecision("not-required", {
+        : automationAuditSummary(auditRequired, "not-required", {
           required: false,
           reason: "not-required",
           outcome: "failure"
@@ -2278,10 +1303,11 @@ export class WindowsControlRuntime {
         route: click.data?.route ?? null,
         targetId,
         pointerMoved: click.evidence.pointerMoved ?? null,
+        pointerClicked: click.evidence.pointerClicked ?? asObject(click.data?.action).pointerClicked ?? null,
         foregroundChanged: click.evidence.foregroundChanged ?? null
       };
       nextIndex += 1;
-    } else {
+    } else if (actionType === "scroll") {
       if (resolvedTarget.actionEligible === false) {
         const blocked = failure(scrollTool, nowMs(), "intrusive_fallback_required", "Resolved target is not eligible for low-impact scroll.", "Resolve a semantic UIA, DOM, or Maa target with actionEligible=true, or run preview-only verification.", {
           provider: "action-router",
@@ -2322,6 +1348,86 @@ export class WindowsControlRuntime {
         foregroundChanged: scroll.evidence.foregroundChanged ?? null
       };
       nextIndex += 1;
+    } else if (actionType === "setValue") {
+      if (resolvedTarget.actionEligible === false) {
+        const blocked = failure(setValueTool, nowMs(), "intrusive_fallback_required", "Resolved target is not eligible for low-impact setValue.", "Resolve a semantic UIA or DOM target with actionEligible=true, or run preview-only verification.", {
+          provider: "action-router",
+          evidence: {
+            targetId,
+            route: resolvedTarget.route,
+            actionEligible: false,
+            preflight: "actionEligibility"
+          }
+        });
+        appendStep(nextIndex, "action.setValue", blocked);
+        return stop(nextIndex, blocked, "automation.step stopped before setting a value because the resolved target is not action eligible.", {
+          targetId,
+          route: resolvedTarget.route,
+          resolvedTarget,
+          actionEligible: false,
+          actionPreflight: "actionEligibility"
+        });
+      }
+      const setValue = await this.actionSetValue(setValueTool, nowMs(), {
+        targetId,
+        value: actionArgs.value,
+        timeoutMs: actionArgs.timeoutMs
+      });
+      appendStep(nextIndex, "action.setValue", setValue);
+      if (!setValue.ok) {
+        return stop(nextIndex, setValue, "automation.step stopped while setting the target value.");
+      }
+      actionResult = {
+        type: "setValue",
+        provider: setValue.provider,
+        route: setValue.data?.route ?? null,
+        targetId,
+        valueLength: setValue.data?.valueLength ?? setValue.evidence.valueLength ?? null,
+        pointerMoved: setValue.evidence.pointerMoved ?? null,
+        foregroundChanged: setValue.evidence.foregroundChanged ?? null,
+        bounds: asObject(setValue.data?.action).bounds ?? null
+      };
+      nextIndex += 1;
+    } else {
+      if (resolvedTarget.actionEligible === false) {
+        const blocked = failure(selectTool, nowMs(), "intrusive_fallback_required", "Resolved target is not eligible for low-impact select.", "Resolve a semantic UIA or DOM target with actionEligible=true, or run preview-only verification.", {
+          provider: "action-router",
+          evidence: {
+            targetId,
+            route: resolvedTarget.route,
+            actionEligible: false,
+            preflight: "actionEligibility"
+          }
+        });
+        appendStep(nextIndex, "action.select", blocked);
+        return stop(nextIndex, blocked, "automation.step stopped before selecting a value because the resolved target is not action eligible.", {
+          targetId,
+          route: resolvedTarget.route,
+          resolvedTarget,
+          actionEligible: false,
+          actionPreflight: "actionEligibility"
+        });
+      }
+      const select = await this.actionSelect(selectTool, nowMs(), {
+        targetId,
+        value: actionArgs.value,
+        timeoutMs: actionArgs.timeoutMs
+      });
+      appendStep(nextIndex, "action.select", select);
+      if (!select.ok) {
+        return stop(nextIndex, select, "automation.step stopped while selecting the target value.");
+      }
+      actionResult = {
+        type: "select",
+        provider: select.provider,
+        route: select.data?.route ?? null,
+        targetId,
+        valueLength: select.data?.valueLength ?? select.evidence.valueLength ?? null,
+        pointerMoved: select.evidence.pointerMoved ?? null,
+        foregroundChanged: select.evidence.foregroundChanged ?? null,
+        bounds: asObject(select.data?.action).bounds ?? null
+      };
+      nextIndex += 1;
     }
 
     const verification: JsonObject = {};
@@ -2360,7 +1466,13 @@ export class WindowsControlRuntime {
       };
     }
 
-    const verificationEvaluation = this.evaluateAutomationVerification(expectedVerification, resolvedTarget, verification, actionType, actionResult);
+    const verificationEvaluation = evaluateAutomationVerification({
+      expected: expectedVerification,
+      resolvedTarget,
+      verification,
+      actionType,
+      actionResult
+    });
     verification.status = verificationEvaluation.status;
     verification.checks = verificationEvaluation.checks;
     verification.checkCount = verificationEvaluation.checkCount;
@@ -2427,14 +1539,14 @@ export class WindowsControlRuntime {
       });
     }
 
-    const recoverySummary = recoveryDecision("none", {
+    const recoverySummary = automationRecoverySummary("none", {
       status: "not-needed",
       retryable: false,
       nextPlanRequired: false,
       nextRetryClass: "none"
     });
     const lastStep = stepResults[stepResults.length - 1];
-    const executionSummary = executionDecision("completed", {
+    const executionSummary = automationExecutionSummary(plannedSteps, plannedScreenshots, "completed", {
       stepsRun: stepResults.length,
       lastStep: asString(lastStep?.tool)
     });
@@ -2451,14 +1563,14 @@ export class WindowsControlRuntime {
       executionSummary
     });
     const auditSummary = auditRequired
-      ? auditDecision("written", {
+      ? automationAuditSummary(auditRequired, "written", {
         willWrite: true,
         written: true,
         reason: "success",
         outcome: "success",
         audit
       })
-      : auditDecision("not-required", {
+      : automationAuditSummary(auditRequired, "not-required", {
         required: false,
         reason: "not-required",
         outcome: "success"
@@ -2605,12 +1717,10 @@ export class WindowsControlRuntime {
             }
           });
         } catch (error) {
-          const code = error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-            ? error.code
-            : "provider_unavailable";
+          const code = providerErrorCode(error, "provider_unavailable");
           return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Use a current window title/className, enable Maa mock for smoke, or fall back to a preview-only region target.", {
             provider: "maa",
-            evidence: error instanceof MaaProviderError ? { rawHandleRedacted: true, ...error.evidence } : { rawHandleRedacted: true }
+            evidence: { rawHandleRedacted: true, ...providerErrorEvidence(error) }
           });
         }
       }
@@ -2659,14 +1769,12 @@ export class WindowsControlRuntime {
           evidence: { query, endpointConfigured: true }
         });
       } catch (error) {
-        const code = error instanceof DomProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "target_not_found";
+        const code = providerErrorCode(error, "target_not_found");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check provider.health for DOM/CDP status, then refine selector/text/role or add pageId/pageUrl/pageTitle.", {
           provider: "dom",
           evidence: {
             query,
-            ...(error instanceof DomProviderError ? error.evidence : {})
+            ...providerErrorEvidence(error)
           }
         });
       }
@@ -2707,16 +1815,15 @@ export class WindowsControlRuntime {
             route: "uia",
             mode: host.mode ?? "exec-probe",
             latencyMs: host.latencyMs ?? null,
-            query
+            query,
+            ...hostStatusEvidence(host)
           }
         });
       } catch (error) {
-        const code = error instanceof HostExecProbeError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check provider.health for Windows Host status, then refine name/automationId/controlType/className.", {
           provider: "windows-host",
-          evidence: { query }
+          evidence: { query, ...hostErrorEvidence(error) }
         });
       }
     }
@@ -2750,12 +1857,10 @@ export class WindowsControlRuntime {
           }
         });
       } catch (error) {
-        const code = error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Install/enable Maa provider, configure a Maa controller, or use WINDOWS_CONTROL_MCP_MAA_MOCK=1 for smoke validation.", {
           provider: "maa",
-          evidence: error instanceof MaaProviderError ? { query, ...error.evidence } : { query }
+          evidence: { query, ...providerErrorEvidence(error) }
         });
       }
     }
@@ -2905,16 +2010,15 @@ export class WindowsControlRuntime {
             targetId,
             pattern: action.pattern ?? null,
             pointerMoved: false,
-            foregroundChanged: false
+            foregroundChanged: false,
+            ...hostStatusEvidence(action)
           }
         });
       } catch (error) {
-        const code = error instanceof HostExecProbeError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Re-resolve the UIA target and retry, or use an explicit fallback when only intrusive input remains.", {
           provider: "windows-host",
-          evidence: { targetId }
+          evidence: { targetId, ...hostErrorEvidence(error) }
         });
       }
     }
@@ -2943,12 +2047,10 @@ export class WindowsControlRuntime {
           evidence: { targetId, pointerMoved: false, foregroundChanged: false, mode: action.mode ?? "unknown" }
         });
       } catch (error) {
-        const code = error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check Maa provider health and re-resolve the target before retrying.", {
           provider: "maa",
-          evidence: error instanceof MaaProviderError ? { targetId, ...error.evidence } : { targetId }
+          evidence: { targetId, ...providerErrorEvidence(error) }
         });
       }
     }
@@ -3011,16 +2113,15 @@ export class WindowsControlRuntime {
             direction: args.direction,
             pattern: action.pattern ?? null,
             pointerMoved: false,
-            foregroundChanged: false
+            foregroundChanged: false,
+            ...hostStatusEvidence(action)
           }
         });
       } catch (error) {
-        const code = error instanceof HostExecProbeError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Re-resolve a UIA ScrollPattern target, or explicitly enable an intrusive wheel fallback in a trusted profile.", {
           provider: "windows-host",
-          evidence: { targetId, direction: args.direction }
+          evidence: { targetId, direction: args.direction, ...hostErrorEvidence(error) }
         });
       }
     }
@@ -3055,17 +2156,163 @@ export class WindowsControlRuntime {
           }
         });
       } catch (error) {
-        const code = error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+        const code = providerErrorCode(error, "provider_unavailable");
         return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check Maa provider health and re-resolve the target before retrying.", {
           provider: "maa",
-          evidence: error instanceof MaaProviderError ? { targetId, ...error.evidence } : { targetId, direction: args.direction }
+          evidence: { targetId, direction: args.direction, ...providerErrorEvidence(error) }
         });
       }
     }
     return failure(tool, startedAt, "intrusive_fallback_required", "No low-impact scroll provider is available for this target in the lightweight runtime.", "Use UIA ScrollPattern, DOM scroll, or explicitly enable intrusive wheel fallback in a trusted profile.", {
       evidence: { targetId, direction: args.direction, pointerMoved: false }
+    });
+  }
+
+  private async actionSetValue(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const targetId = asString(args.targetId);
+    const value = asString(args.value);
+    if (typeof args.value !== "string") {
+      return failure(tool, startedAt, "validation_failed", "action.setValue requires value.", "Provide value as a string.", {
+        evidence: { targetId }
+      });
+    }
+    if (targetId.startsWith("dom:")) {
+      const target = this.resolvedTargets.get(targetId);
+      if (!target) {
+        return failure(tool, startedAt, "stale_target", "DOM setValue target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.setValue.", {
+          provider: "dom",
+          evidence: { targetId }
+        });
+      }
+      try {
+        const action = await domSetValue(this.env, target, value);
+        return success(tool, startedAt, {
+          action,
+          route: "dom",
+          targetId,
+          valueLength: value.length
+        }, {
+          provider: "dom",
+          evidence: { targetId, valueLength: value.length, pointerMoved: false, foregroundChanged: false }
+        });
+      } catch (error) {
+        const code = providerErrorCode(error, "provider_unavailable");
+        return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check DOM provider health, re-resolve the target, or use a target with value/contenteditable support.", {
+          provider: "dom",
+          evidence: { targetId, valueLength: value.length, ...providerErrorEvidence(error) }
+        });
+      }
+    }
+    if (targetId.startsWith("uia:")) {
+      const target = this.resolvedTargets.get(targetId);
+      if (!target) {
+        return failure(tool, startedAt, "stale_target", "UIA setValue target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.setValue.", {
+          provider: "windows-host",
+          evidence: { targetId }
+        });
+      }
+      try {
+        const action = await hostUiaSetValue(asObject(target.query), value, asNumber(args.timeoutMs, 800), this.env);
+        return success(tool, startedAt, {
+          action,
+          route: "uia",
+          targetId,
+          valueLength: value.length
+        }, {
+          provider: "windows-host",
+          evidence: {
+            targetId,
+            valueLength: value.length,
+            pattern: action.pattern ?? null,
+            pointerMoved: false,
+            foregroundChanged: false,
+            ...hostStatusEvidence(action)
+          }
+        });
+      } catch (error) {
+        const code = providerErrorCode(error, "provider_unavailable");
+        return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.", {
+          provider: "windows-host",
+          evidence: { targetId, valueLength: value.length, ...hostErrorEvidence(error) }
+        });
+      }
+    }
+    return failure(tool, startedAt, "intrusive_fallback_required", "No low-impact setValue provider is available for this target.", "Resolve a UIA ValuePattern or DOM value target, or explicitly enable keyboard fallback in a trusted profile.", {
+      evidence: { targetId, valueLength: value.length, pointerMoved: false }
+    });
+  }
+
+  private async actionSelect(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const targetId = asString(args.targetId);
+    const value = asString(args.value);
+    if (typeof args.value !== "string") {
+      return failure(tool, startedAt, "validation_failed", "action.select requires value.", "Provide value as a string.", {
+        evidence: { targetId }
+      });
+    }
+    if (targetId.startsWith("dom:")) {
+      const target = this.resolvedTargets.get(targetId);
+      if (!target) {
+        return failure(tool, startedAt, "stale_target", "DOM select target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.select.", {
+          provider: "dom",
+          evidence: { targetId }
+        });
+      }
+      try {
+        const action = await domSelect(this.env, target, value);
+        return success(tool, startedAt, {
+          action,
+          route: "dom",
+          targetId,
+          valueLength: value.length
+        }, {
+          provider: "dom",
+          evidence: { targetId, valueLength: value.length, pointerMoved: false, foregroundChanged: false }
+        });
+      } catch (error) {
+        const code = providerErrorCode(error, "provider_unavailable");
+        return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Check DOM provider health, re-resolve the target, or use a select element with a matching option.", {
+          provider: "dom",
+          evidence: { targetId, valueLength: value.length, ...providerErrorEvidence(error) }
+        });
+      }
+    }
+    if (targetId.startsWith("uia:")) {
+      const target = this.resolvedTargets.get(targetId);
+      if (!target) {
+        return failure(tool, startedAt, "stale_target", "UIA select target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.select.", {
+          provider: "windows-host",
+          evidence: { targetId }
+        });
+      }
+      try {
+        const action = await hostUiaSelect(asObject(target.query), value, asNumber(args.timeoutMs, 800), this.env);
+        return success(tool, startedAt, {
+          action,
+          route: "uia",
+          targetId,
+          valueLength: value.length
+        }, {
+          provider: "windows-host",
+          evidence: {
+            targetId,
+            valueLength: value.length,
+            pattern: action.pattern ?? null,
+            pointerMoved: false,
+            foregroundChanged: false,
+            ...hostStatusEvidence(action)
+          }
+        });
+      } catch (error) {
+        const code = providerErrorCode(error, "provider_unavailable");
+        return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.", {
+          provider: "windows-host",
+          evidence: { targetId, valueLength: value.length, ...hostErrorEvidence(error) }
+        });
+      }
+    }
+    return failure(tool, startedAt, "intrusive_fallback_required", "No low-impact select provider is available for this target.", "Resolve a UIA SelectionItem target or DOM select target, or explicitly enable pointer fallback in a trusted profile.", {
+      evidence: { targetId, valueLength: value.length, pointerMoved: false }
     });
   }
 
@@ -3154,19 +2401,14 @@ export class WindowsControlRuntime {
           captureReliable,
           captureMethod,
           windowState: capture.windowState ?? "visible",
-          fallbackRequired
+          fallbackRequired,
+          ...hostStatusEvidence(capture)
         }
       });
     } catch (error) {
-      const code = error instanceof HostExecProbeError && this.isToolErrorCode(error.code)
-        ? error.code
-        : error instanceof DomProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-        : error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-          ? error.code
-          : "provider_unavailable";
+      const code = providerErrorCode(error, "provider_unavailable");
       return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Start the native host, DOM, or Maa provider for an alternate screenshot path.", {
-        provider: error instanceof MaaProviderError ? "maa" : targetId.startsWith("dom:") ? "dom" : "capture-router",
+        provider: captureFailureProvider(error, targetId),
         evidence: {
           artifactPath,
           targetId: targetId || null,
@@ -3175,8 +2417,7 @@ export class WindowsControlRuntime {
           captureMethod: "none",
           captureReliable: false,
           fallbackRequired: true,
-          ...(error instanceof DomProviderError ? error.evidence : {}),
-          ...(error instanceof MaaProviderError ? error.evidence : {})
+          ...providerErrorEvidence(error, hostErrorEvidence(error))
         }
       });
     }
@@ -3193,7 +2434,7 @@ export class WindowsControlRuntime {
         limitedTo: Math.max(1, Math.min(limit, 200))
       }, {
         provider: "windows-host",
-        evidence: { rawHandlesRedacted: true, boundsProvider: "windows-host", mode: host.mode ?? "exec-probe" }
+        evidence: { rawHandlesRedacted: true, boundsProvider: "windows-host", mode: host.mode ?? "exec-probe", ...hostStatusEvidence(host) }
       });
     } catch {
       // Keep default tools useful before the .NET host is built.
@@ -3205,7 +2446,7 @@ export class WindowsControlRuntime {
       limitedTo: Math.max(1, Math.min(limit, 200))
     }, {
       provider: "powershell-probe",
-      evidence: { rawHandlesRedacted: true, boundsProvider: "not-yet-started" }
+      evidence: { rawHandlesRedacted: true, boundsProvider: "not-yet-started", windowsStatus: "host_unreachable" }
     });
   }
 
@@ -3218,7 +2459,7 @@ export class WindowsControlRuntime {
         permissionBoundary: host.permissionBoundary ?? "unknown"
       }, {
         provider: "windows-host",
-        evidence: { rawHandleRedacted: true, mode: host.mode ?? "exec-probe" }
+        evidence: { rawHandleRedacted: true, mode: host.mode ?? "exec-probe", ...hostStatusEvidence(host) }
       });
     } catch {
       // Fall back to PowerShell if the host is absent or blocked.
@@ -3230,8 +2471,229 @@ export class WindowsControlRuntime {
       permissionBoundary: "unknown"
     }, {
       provider: "powershell-probe",
-      evidence: { rawHandleRedacted: true }
+      evidence: { rawHandleRedacted: true, windowsStatus: "host_unreachable" }
     });
+  }
+
+  private async windowFocus(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const windowHandleHash = asString(args.windowHandleHash);
+    if (!windowHandleHash) {
+      return failure(tool, startedAt, "validation_failed", "window.focus requires windowHandleHash.", "Pass a handle hash from window.list or window.active.", {
+        provider: "windows-host",
+        evidence: { rawHandleRedacted: true }
+      });
+    }
+
+    try {
+      const action = await hostWindowFocus(windowHandleHash, this.env);
+      return success(tool, startedAt, {
+        action,
+        windowHandleHash,
+        window: action.window ?? null
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          rawHandleRedacted: true,
+          windowHandleHash,
+          foregroundChanged: action.foregroundChanged === true,
+          pointerMoved: false,
+          keyboardInput: false,
+          alreadyForeground: action.alreadyForeground === true
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Use window.list to refresh the handle hash, or retry after user interaction if Windows denied foreground activation.", {
+        rawHandleRedacted: true,
+        windowHandleHash,
+        foregroundChanged: false,
+        pointerMoved: false,
+        keyboardInput: false
+      });
+    }
+  }
+
+  private async windowRestore(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const windowHandleHash = asString(args.windowHandleHash);
+    if (!windowHandleHash) {
+      return failure(tool, startedAt, "validation_failed", "window.restore requires windowHandleHash.", "Pass a handle hash from window.list or window.active.", {
+        provider: "windows-host",
+        evidence: { rawHandleRedacted: true }
+      });
+    }
+
+    try {
+      const action = await hostWindowRestore(windowHandleHash, this.env);
+      return success(tool, startedAt, {
+        action,
+        windowHandleHash,
+        window: action.after ?? null
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          rawHandleRedacted: true,
+          windowHandleHash,
+          restoreRecommended: action.restoreRecommended === true,
+          restoreApplied: action.restoreApplied === true,
+          foregroundChanged: action.foregroundChanged === true,
+          boundsChanged: action.boundsChanged === true,
+          pointerMoved: false,
+          keyboardInput: false
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Use window.list to refresh the handle hash, or retry after the target window becomes available.", {
+        rawHandleRedacted: true,
+        windowHandleHash,
+        restoreRecommended: false,
+        restoreApplied: false,
+        foregroundChanged: false,
+        boundsChanged: false,
+        pointerMoved: false,
+        keyboardInput: false
+      });
+    }
+  }
+
+  private async pointerMove(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const x = asNumber(args.x, Number.NaN);
+    const y = asNumber(args.y, Number.NaN);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return failure(tool, startedAt, "validation_failed", "pointer.move requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", {
+        provider: "windows-host",
+        evidence: { pointerMoved: false }
+      });
+    }
+
+    try {
+      const action = await hostPointerMove(x, y, this.env);
+      return success(tool, startedAt, {
+        action,
+        x: Math.trunc(x),
+        y: Math.trunc(y)
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          x: Math.trunc(x),
+          y: Math.trunc(y),
+          pointerMoved: action.pointerMoved === true,
+          foregroundChanged: false,
+          keyboardInput: false
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", {
+        x: Math.trunc(x),
+        y: Math.trunc(y),
+        pointerMoved: false,
+        foregroundChanged: false,
+        keyboardInput: false
+      });
+    }
+  }
+
+  private async pointerClick(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const x = asNumber(args.x, Number.NaN);
+    const y = asNumber(args.y, Number.NaN);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return failure(tool, startedAt, "validation_failed", "pointer.click requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", {
+        provider: "windows-host",
+        evidence: { pointerMoved: false }
+      });
+    }
+
+    try {
+      const action = await hostPointerClick(x, y, this.env);
+      return success(tool, startedAt, {
+        action,
+        x: Math.trunc(x),
+        y: Math.trunc(y)
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          x: Math.trunc(x),
+          y: Math.trunc(y),
+          pointerMoved: action.pointerMoved === true,
+          pointerClicked: action.pointerClicked === true,
+          foregroundChanged: action.foregroundChanged === true,
+          keyboardInput: false
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", {
+        x: Math.trunc(x),
+        y: Math.trunc(y),
+        pointerMoved: false,
+        pointerClicked: false,
+        foregroundChanged: false,
+        keyboardInput: false
+      });
+    }
+  }
+
+  private async inputType(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const text = asString(args.text);
+    if (typeof args.text !== "string" || text.length === 0) {
+      return failure(tool, startedAt, "validation_failed", "input.type requires non-empty text.", "Pass text to type into the active focused control.", {
+        provider: "windows-host",
+        evidence: { keyboardInput: false }
+      });
+    }
+
+    try {
+      const action = await hostInputType(text, this.env);
+      return success(tool, startedAt, {
+        action,
+        textLength: text.length
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          textLength: text.length,
+          keyboardInput: action.keyboardInput === true,
+          pointerMoved: false,
+          foregroundChanged: false
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Focus the target control through a trusted profile, then retry keyboard fallback.", {
+        textLength: text.length,
+        keyboardInput: false,
+        pointerMoved: false,
+        foregroundChanged: false
+      });
+    }
+  }
+
+  private async inputKey(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
+    const key = asString(args.key);
+    if (typeof args.key !== "string" || key.trim().length === 0) {
+      return failure(tool, startedAt, "validation_failed", "input.key requires key.", "Pass a supported key name such as Enter, Escape, Tab, Backspace, Delete, or ArrowDown.", {
+        provider: "windows-host",
+        evidence: { keyboardInput: false }
+      });
+    }
+
+    try {
+      const action = await hostInputKey(key, this.env);
+      return success(tool, startedAt, {
+        action,
+        key
+      }, {
+        provider: "windows-host",
+        evidence: windowsHostActionSuccessEvidence(action, this.env, {
+          key,
+          keyboardInput: action.keyboardInput === true,
+          pointerMoved: false,
+          foregroundChanged: false
+        })
+      });
+    } catch (error) {
+      return windowsHostActionFailure(tool, startedAt, error, "Focus the target control through a trusted profile, then retry keyboard fallback.", {
+        key,
+        keyboardInput: false,
+        pointerMoved: false,
+        foregroundChanged: false
+      });
+    }
   }
 
   private async clipboardGet(tool: ToolDefinition, startedAt: number, args: JsonObject): Promise<ToolResult> {
@@ -3243,7 +2705,7 @@ export class WindowsControlRuntime {
         clipboard: asObject(host.clipboard)
       }, {
         provider: "windows-host",
-        evidence: { textLogged: false, includeText, mode: host.mode ?? "exec-probe" }
+        evidence: { textLogged: false, includeText, mode: host.mode ?? "exec-probe", ...hostStatusEvidence(host) }
       });
     } catch {
       // Fall back to PowerShell because clipboard read is a default low-impact tool.
@@ -3253,7 +2715,7 @@ export class WindowsControlRuntime {
       clipboard
     }, {
       provider: "powershell-probe",
-      evidence: { textLogged: false, includeText }
+      evidence: { textLogged: false, includeText, windowsStatus: "host_unreachable" }
     });
   }
 
@@ -3283,15 +2745,13 @@ export class WindowsControlRuntime {
         }
       });
     } catch (error) {
-      const code = error instanceof DomProviderError && this.isToolErrorCode(error.code)
-        ? error.code
-        : "provider_unavailable";
+      const code = providerErrorCode(error, "provider_unavailable");
       return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT to a live CDP endpoint and refine selector/text/role/page constraints.", {
         provider: "dom",
         evidence: {
           endpointConfigured: Boolean(this.env.WINDOWS_CONTROL_MCP_CDP_ENDPOINT),
           automationProfile: resolveAutomationProfile(this.env),
-          ...(error instanceof DomProviderError ? error.evidence : {})
+          ...providerErrorEvidence(error)
         }
       });
     }
@@ -3382,76 +2842,16 @@ export class WindowsControlRuntime {
     const idempotencyKey = asString(args.idempotencyKey);
     const workflowReplayKey = idempotencyKey.length > 0 ? `${WORKFLOW_RUN_REPLAY_PREFIX}${idempotencyKey}` : "";
     const reason = asString(args.reason, isTrustedFullAuto(this.env) ? fullAutoReason(tool, this.env) : "");
-    const plannedTools = steps.map((step) => asString(asObject(step).tool));
-    const workflowPlanSummary = (status: string, options: { readyToRun?: boolean; willExecute?: boolean; blockedReason?: string | null; recommendedAction?: string } = {}): JsonObject => ({
-      serial: true,
-      status,
-      readyToRun: options.readyToRun ?? status === "ready",
-      willExecute: options.willExecute ?? false,
-      blockedReason: options.blockedReason ?? null,
-      recommendedAction: options.recommendedAction ?? "inspect",
-      plannedSteps: steps.length,
+    const workflowPlan = buildWorkflowPlan({
+      steps,
       maxSteps: WORKFLOW_MAX_STEPS,
-      plannedTools,
-      ...recoveryPatchSummary,
-      ...recoveryPatchProvenance
+      recoveryPatchSummary,
+      recoveryPatchProvenance
     });
-    const workflowAuditSummary = (state: string, options: { reason?: string | null; outcome?: string; audit?: JsonObject; written?: boolean; willWrite?: boolean } = {}): JsonObject => {
-      const auditId = asString(options.audit?.auditId);
-      return {
-        state,
-        required: true,
-        willWrite: options.willWrite ?? false,
-        written: options.written ?? false,
-        reason: options.reason ?? null,
-        ...(options.outcome ? { outcome: options.outcome } : {}),
-        ...(auditId ? { auditId } : {})
-      };
-    };
-    const workflowRecoverySummary = (action: AutomationRecoveryAction, options: {
-      reason?: string | null;
-      failedStep?: string | null;
-      nextEvidenceLevel?: "summary" | "standard";
-      retryable?: boolean;
-      nextPlanRequired?: boolean;
-      nextInputPath?: string | null;
-      nextInputValue?: unknown;
-      nextInputFeasible?: boolean;
-      nextRetryClass?: AutomationRetryClass;
-    } = {}): JsonObject => {
-      const nextInputPath = options.nextInputPath ?? null;
-      const nextInputFeasible = options.nextInputFeasible ?? false;
-      return {
-        status: action === "none" ? "not-needed" : "recommended",
-        action,
-        recoveryState: workflowRecoveryState(action, {
-          failedStep: options.failedStep,
-          nextInputPath,
-          nextInputFeasible
-        }),
-        nextTool: action === "none" ? null : "workflow.run",
-        nextEvidenceLevel: options.nextEvidenceLevel ?? (action === "inspect-step-results" ? "standard" : "summary"),
-        retryable: options.retryable ?? action !== "none",
-        reason: options.reason ?? null,
-        nextPlanRequired: options.nextPlanRequired ?? false,
-        nextRetryClass: options.nextRetryClass ?? recoveryRetryClass(action),
-        ...(options.nextInputPath ? { nextInputPath: options.nextInputPath } : {}),
-        ...(Object.prototype.hasOwnProperty.call(options, "nextInputValue") ? { nextInputValue: options.nextInputValue } : {}),
-        ...(typeof options.nextInputFeasible === "boolean" ? { nextInputFeasible: options.nextInputFeasible } : {}),
-        ...(options.failedStep ? { failedStep: options.failedStep } : {})
-      };
-    };
-    const workflowExecutionSummary = (state: string, options: { stepsRun?: number; stoppedAt?: number | null; failedStep?: string | null; failedTraceId?: string | null; errorCode?: string | null; lastStep?: string | null } = {}): JsonObject => ({
-      state,
-      serial: true,
-      plannedSteps: steps.length,
-      stepsRun: options.stepsRun ?? 0,
-      stoppedAt: options.stoppedAt ?? null,
-      ...(options.lastStep ? { lastStep: options.lastStep } : {}),
-      ...(options.failedStep ? { failedStep: options.failedStep } : {}),
-      ...(options.failedTraceId ? { failedTraceId: options.failedTraceId } : {}),
-      ...(options.errorCode ? { errorCode: options.errorCode } : {})
-    });
+    const plannedTools = workflowPlan.plannedTools;
+    const workflowPlanInput = workflowPlan.planInput;
+    const currentPlanId = workflowPlan.currentPlanId;
+    const workflowPlanSummary = workflowPlan.planSummary;
 
     if (parsedRecoveryPatches.error) {
       const planSummary = {
@@ -3479,7 +2879,7 @@ export class WindowsControlRuntime {
         nextInputFeasible: false,
         nextRetryClass: "input-refinement"
       });
-      const executionSummary = workflowExecutionSummary("blocked", {
+      const executionSummary = workflowExecutionSummary("blocked", steps.length, {
         failedStep: "recoveryPatches",
         errorCode: "validation_failed"
       });
@@ -3500,18 +2900,6 @@ export class WindowsControlRuntime {
       });
     }
 
-    const workflowPlanInput = {
-      steps: steps.map((step) => {
-        const stepObject = asObject(step);
-        return {
-          tool: asString(stepObject.tool),
-          arguments: stepObject.arguments ?? {}
-        };
-      }),
-      serial: true,
-      maxSteps: WORKFLOW_MAX_STEPS
-    };
-    const currentPlanId = planId(workflowPlanInput);
     const workflowPlanDiff = (
       status: "baseline" | "matched" | "changed",
       reason: "dryRun" | "expectedPlanId" | "idempotencyKey",
@@ -3531,7 +2919,7 @@ export class WindowsControlRuntime {
       expectedPlanId: expectedPlanId || null,
       idempotencyKey,
       plannedTools,
-      planInputFields: Object.keys(workflowPlanInput),
+      planInputFields: workflowPlan.planInputFields,
       reason,
       ...options
     });
@@ -3575,7 +2963,7 @@ export class WindowsControlRuntime {
           nextInputFeasible: false,
           nextRetryClass: "input-refinement"
         });
-        const executionSummary = workflowExecutionSummary("blocked", {
+        const executionSummary = workflowExecutionSummary("blocked", steps.length, {
           failedStep: `steps.${index}.tool`,
           errorCode: "validation_failed"
         });
@@ -3621,7 +3009,7 @@ export class WindowsControlRuntime {
           nextInputFeasible: false,
           nextRetryClass: "plan-refresh"
         });
-        const executionSummary = workflowExecutionSummary("blocked", {
+        const executionSummary = workflowExecutionSummary("blocked", steps.length, {
           failedStep: `steps.${index}.tool`,
           errorCode: "capability_disabled"
         });
@@ -3639,6 +3027,53 @@ export class WindowsControlRuntime {
             ...recoveryPatchProvenance,
             automationProfile: resolveAutomationProfile(this.env),
             requiredProfiles: ["system-auto", "dev-auto"],
+            planSummary,
+            auditSummary,
+            recoverySummary,
+            executionSummary
+          }
+        });
+      }
+      if (this.isWorkflowPhysicalInputTool(stepTool) && !["input-auto", "dev-auto"].includes(resolveAutomationProfile(this.env))) {
+        const planSummary = workflowPlanSummary("plan-blocked", {
+          readyToRun: false,
+          willExecute: false,
+          blockedReason: "automationProfile",
+          recommendedAction: "refresh-plan"
+        });
+        const auditSummary = workflowAuditSummary("skipped-plan-blocked", {
+          reason: "automationProfile",
+          willWrite: false,
+          written: false
+        });
+        const recoverySummary = workflowRecoverySummary("refresh-plan", {
+          reason: "automationProfile",
+          failedStep: `steps.${index}.tool`,
+          retryable: true,
+          nextPlanRequired: true,
+          nextInputPath: "automationProfile",
+          nextInputValue: "dev-auto",
+          nextInputFeasible: false,
+          nextRetryClass: "plan-refresh"
+        });
+        const executionSummary = workflowExecutionSummary("blocked", steps.length, {
+          failedStep: `steps.${index}.tool`,
+          errorCode: "capability_disabled"
+        });
+        return failure(tool, startedAt, "capability_disabled", `Workflow step ${index} requires input-auto or dev-auto: ${stepTool}`, "Use non-physical workflow steps, or enable dev-auto for workflows that require pointer or keyboard fallback.", {
+          evidence: {
+            stepTool,
+            failedStepIndex: index,
+            planId: currentPlanId,
+            expectedPlanId: expectedPlanId || null,
+            planAccepted,
+            serial: true,
+            maxSteps: WORKFLOW_MAX_STEPS,
+            plannedSteps: steps.length,
+            ...recoveryPatchSummary,
+            ...recoveryPatchProvenance,
+            automationProfile: resolveAutomationProfile(this.env),
+            requiredProfiles: ["input-auto", "dev-auto"],
             planSummary,
             auditSummary,
             recoverySummary,
@@ -3670,7 +3105,7 @@ export class WindowsControlRuntime {
         nextInputValue: currentPlanId,
         nextInputFeasible: true
       });
-      const executionSummary = workflowExecutionSummary("blocked", {
+      const executionSummary = workflowExecutionSummary("blocked", steps.length, {
         failedStep: "plan",
         errorCode: "validation_failed"
       });
@@ -3732,7 +3167,7 @@ export class WindowsControlRuntime {
             nextInputValue: null,
             nextInputFeasible: false
           });
-          const executionSummary = workflowExecutionSummary("blocked", {
+          const executionSummary = workflowExecutionSummary("blocked", steps.length, {
             failedStep: "plan",
             errorCode: "validation_failed"
           });
@@ -3776,7 +3211,7 @@ export class WindowsControlRuntime {
           retryable: false,
           nextPlanRequired: false
         });
-        const executionSummary = workflowExecutionSummary("replay");
+        const executionSummary = workflowExecutionSummary("replay", steps.length);
         return success(tool, startedAt, {
           ...replay.data,
           planSummary: replayPlanSummary,
@@ -3817,7 +3252,7 @@ export class WindowsControlRuntime {
         willWrite: false,
         written: false
       });
-      const executionSummary = workflowExecutionSummary("dry-run");
+      const executionSummary = workflowExecutionSummary("dry-run", steps.length);
       return success(tool, startedAt, {
         dryRun: true,
         planId: currentPlanId,
@@ -3868,7 +3303,8 @@ export class WindowsControlRuntime {
         ok: result.ok,
         durationMs: nowMs() - stepStarted,
         traceId: result.traceId,
-        errorCode: result.error?.code ?? null
+        errorCode: result.error?.code ?? null,
+        evidence: workflowStepEvidence(result)
       });
 
       if (!result.ok) {
@@ -3881,7 +3317,7 @@ export class WindowsControlRuntime {
           nextEvidenceLevel: "standard"
         });
         Object.assign(recoverySummary, innerRecoveryHints);
-        const executionSummary = workflowExecutionSummary("stopped", {
+        const executionSummary = workflowExecutionSummary("stopped", steps.length, {
           stepsRun: stepResults.length,
           stoppedAt: index,
           failedStep,
@@ -3949,7 +3385,7 @@ export class WindowsControlRuntime {
     const recoverySummary = workflowRecoverySummary("none", {
       retryable: false
     });
-    const executionSummary = workflowExecutionSummary("completed", {
+    const executionSummary = workflowExecutionSummary("completed", steps.length, {
       stepsRun: stepResults.length,
       lastStep: asString(stepResults[stepResults.length - 1]?.tool)
     });
@@ -4242,12 +3678,10 @@ export class WindowsControlRuntime {
         }
       });
     } catch (error) {
-      const code = error instanceof MaaProviderError && this.isToolErrorCode(error.code)
-        ? error.code
-        : "provider_unavailable";
+      const code = providerErrorCode(error, "provider_unavailable");
       return failure(tool, startedAt, code, error instanceof Error ? error.message : String(error), "Use a safe Maa pipeline, provide a target window handle for execution, or configure the Maa provider.", {
         provider: "maa",
-        evidence: error instanceof MaaProviderError ? error.evidence : {}
+        evidence: providerErrorEvidence(error)
       });
     }
   }
@@ -4259,13 +3693,7 @@ export class WindowsControlRuntime {
   }
 
   private intrusiveBlocked(tool: ToolDefinition, startedAt: number, args: JsonObject): ToolResult {
-    const requiredImpact = tool.name === "window.focus"
-      ? "foregroundMayChange"
-      : tool.name === "window.restore"
-        ? "windowMayRestore"
-        : tool.capability === "input.keyboard"
-          ? "keyboardInput"
-          : "pointerMoved";
+    const requiredImpact = requiredIntrusiveImpact(tool);
     if (!isTrustedFullAuto(this.env) && !includesImpact(args, requiredImpact)) {
       return failure(tool, startedAt, "intrusive_ack_required", `${tool.name} requires expectedImpact to include ${requiredImpact}.`, "Add the required expectedImpact after reviewing the visible side effect.", {
         evidence: { requiredImpact }
@@ -4277,7 +3705,11 @@ export class WindowsControlRuntime {
   }
 
   private isWorkflowSystemTool(name: string): boolean {
-    return name === "exec.run" || name === "admin.request" || name === "maa.run";
+    return isWorkflowSystemToolName(name);
+  }
+
+  private isWorkflowPhysicalInputTool(name: string): boolean {
+    return isWorkflowPhysicalInputToolName(name);
   }
 
   private getLiveSession(sessionId: string): Session | null {
@@ -4346,78 +3778,6 @@ export class WindowsControlRuntime {
     }
   }
 
-  private evaluateAutomationVerification(
-    expected: JsonObject,
-    resolvedTarget: JsonObject,
-    verification: JsonObject,
-    actionType: string,
-    actionResult: JsonObject | null
-  ): VerificationEvaluation {
-    const checks: JsonObject[] = [];
-    const addCheck = (name: string, expectedValue: unknown, actualValue: unknown): void => {
-      if (expectedValue === undefined) {
-        return;
-      }
-      checks.push({
-        name,
-        expected: expectedValue,
-        actual: actualValue ?? null,
-        passed: actualValue === expectedValue
-      });
-    };
-    const addMinimumCheck = (name: string, expectedValue: unknown, actualValue: unknown): void => {
-      if (expectedValue === undefined) {
-        return;
-      }
-      const minimum = asNumber(expectedValue, Number.NaN);
-      const actual = asNumber(actualValue, Number.NaN);
-      checks.push({
-        name,
-        expectedMinimum: expectedValue,
-        actual: Number.isFinite(actual) ? actual : null,
-        passed: Number.isFinite(minimum) && Number.isFinite(actual) && actual >= minimum
-      });
-    };
-    const addMaximumCheck = (name: string, expectedValue: unknown, actualValue: unknown): void => {
-      if (expectedValue === undefined) {
-        return;
-      }
-      const maximum = asNumber(expectedValue, Number.NaN);
-      const actual = asNumber(actualValue, Number.NaN);
-      checks.push({
-        name,
-        expectedMaximum: expectedValue,
-        actual: Number.isFinite(actual) ? actual : null,
-        passed: Number.isFinite(maximum) && Number.isFinite(actual) && actual <= maximum
-      });
-    };
-
-    addCheck("route", expected.route, actionResult?.route ?? resolvedTarget.route ?? null);
-    addCheck("actionEligible", expected.actionEligible, resolvedTarget.actionEligible);
-    addMinimumCheck("minConfidence", expected.minConfidence, resolvedTarget.confidence);
-    addMaximumCheck("maxStalenessMs", expected.maxStalenessMs, resolvedTarget.stalenessMs);
-
-    const preview = asObject(verification.preview);
-    const previewCaptureReliable = preview.captureReliable ?? (actionType === "preview" ? actionResult?.captureReliable : undefined);
-    addCheck("previewCaptureReliable", expected.previewCaptureReliable, previewCaptureReliable);
-
-    const screenshot = asObject(verification.screenshot);
-    addCheck("screenshotCaptureReliable", expected.screenshotCaptureReliable, screenshot.captureReliable);
-    addCheck("actionType", expected.actionType, actionResult?.type ?? actionType);
-    addCheck("actionProvider", expected.actionProvider, actionResult?.provider ?? null);
-    addCheck("pointerMoved", expected.pointerMoved, actionResult?.pointerMoved ?? null);
-    addCheck("foregroundChanged", expected.foregroundChanged, actionResult?.foregroundChanged ?? null);
-
-    if (checks.length === 0) {
-      return { status: "not-requested", checks, ...summarizeVerificationEvaluation(checks) };
-    }
-    return {
-      status: checks.every((check) => check.passed === true) ? "passed" : "failed",
-      checks,
-      ...summarizeVerificationEvaluation(checks)
-    };
-  }
-
   private normalizeUiaTarget(target: JsonObject, query: JsonObject): JsonObject {
     const runtimeIdHash = asString(target.runtimeIdHash);
     const targetId = asString(target.targetId, runtimeIdHash ? `uia:${runtimeIdHash}` : `uia:${randomUUID()}`);
@@ -4447,21 +3807,6 @@ export class WindowsControlRuntime {
 
   private hasUiaSelector(query: JsonObject): boolean {
     return ["name", "automationId", "controlType", "className"].some((field) => asString(query[field]).trim().length > 0);
-  }
-
-  private isToolErrorCode(code: string): code is NonNullable<ToolResult["error"]>["code"] {
-    return [
-      "capability_disabled",
-      "intrusive_ack_required",
-      "intrusive_fallback_required",
-      "permission_boundary",
-      "target_not_found",
-      "stale_target",
-      "provider_unavailable",
-      "budget_exceeded",
-      "verification_failed",
-      "validation_failed"
-    ].includes(code);
   }
 
   private async domProviderStatus(): Promise<ProviderStatus> {

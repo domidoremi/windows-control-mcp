@@ -17,6 +17,7 @@
     "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
     "smoke:host-named-pipe": "node scripts/host-named-pipe-smoke.mjs",
     "smoke:host-exec-probe": "node scripts/host-exec-probe-smoke.mjs",
+    "smoke:desktop-diagnostics": "node scripts/desktop-diagnostics-smoke.mjs",
     "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",
     "smoke:dom-provider": "node scripts/dom-provider-smoke.mjs",
     "smoke:maa-provider": "node scripts/maa-provider-smoke.mjs",

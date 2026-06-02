@@ -167,7 +167,12 @@ function summarizeAction(value: unknown): JsonObject | undefined {
     "captureReliable",
     "fallbackRequired",
     "pointerMoved",
-    "foregroundChanged"
+    "pointerClicked",
+    "foregroundChanged",
+    "restoreRecommended",
+    "restoreApplied",
+    "boundsChanged",
+    "valueLength"
   ]);
   addBoundedTextFields(summary, action, ["type", "provider", "route", "direction"], 80);
   addBoundedTextField(summary, action, "targetId");
@@ -195,7 +200,7 @@ function summarizeProvider(value: unknown): JsonObject {
   const provider = asObject(value);
   const warnings = stringItems(provider.warnings);
   const summary = pickScalars(provider, ["latencyMs"]);
-  addBoundedTextFields(summary, provider, ["provider", "status"], 80);
+  addBoundedTextFields(summary, provider, ["provider", "status", "windowsStatus"], 80);
   summary.warningCount = warnings.length;
   if (warnings.length > 0) {
     summary.warningsPreview = previewStringItems(warnings, 4);
@@ -431,6 +436,7 @@ const nestedSummaryScalarKeys = [
   "stepsRun",
   "stoppedAt",
   "verificationRequired",
+  "valueLength",
   "willExecute",
   "willWrite",
   "written",
@@ -895,7 +901,14 @@ function summarizeEvidence(evidence: JsonObject): JsonObject {
     "rawHandleRedacted",
     "rawHandlesRedacted",
     "pointerMoved",
+    "pointerClicked",
     "foregroundChanged",
+    "restoreRecommended",
+    "restoreApplied",
+    "boundsChanged",
+    "alreadyForeground",
+    "keyboardInput",
+    "textLength",
     "minIntervalMs",
     "elapsedMs",
     "auditDirPresent",
@@ -923,7 +936,9 @@ function summarizeEvidence(evidence: JsonObject): JsonObject {
     "verificationStatus",
     "failedTraceId",
     "provider",
-    "stepTool"
+    "stepTool",
+    "windowsStatus",
+    "windowsStatusReason"
   ], 80);
   addNamedStringListSummary(summary, evidence, "profileGateProfiles", "profileGateProfileCount", "profileGateProfilesPreview");
   addBoundedTextFields(summary, evidence, ["currentRecoveryPatchRejectedPath", "currentRecoveryPatchRejectedReason", "currentRecoveryPatchState", "currentRecoveryPatchSourceAuditId", "recoveryPatchRejectedPath", "recoveryPatchRejectedReason", "recoveryPatchState", "recoveryPatchSourceAuditId"], 80);

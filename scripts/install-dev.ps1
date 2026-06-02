@@ -2,6 +2,8 @@ param(
   [switch]$Apply,
   [ValidateSet("desktop-auto", "input-auto", "system-auto", "dev-auto")]
   [string]$Profile = "desktop-auto",
+  [ValidateSet("named-pipe", "exec-probe")]
+  [string]$HostTransport = "named-pipe",
   [string]$ConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json"
 )
 
@@ -20,7 +22,7 @@ $entry = [ordered]@{
   args = @($ServerPath)
   env = [ordered]@{
     WINDOWS_CONTROL_MCP_PROFILE = $Profile
-    WINDOWS_CONTROL_MCP_HOST_TRANSPORT = "named-pipe"
+    WINDOWS_CONTROL_MCP_HOST_TRANSPORT = $HostTransport
   }
 }
 
@@ -37,6 +39,7 @@ if (-not $Apply) {
     message = "No client config was modified. Re-run with -Apply to write Claude Desktop config."
     configPath = $ConfigPath
     profile = $Profile
+    hostTransport = $HostTransport
     template = $template
   } | ConvertTo-Json -Depth 10
   exit 0
@@ -66,5 +69,6 @@ $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ConfigPath -Encod
   configPath = $ConfigPath
   serverPath = $ServerPath
   profile = $Profile
+  hostTransport = $HostTransport
   backupDir = $BackupDir
 } | ConvertTo-Json -Depth 10

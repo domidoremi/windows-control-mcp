@@ -44,6 +44,12 @@ static object ExecuteCommand(string command, string[] args, string mode)
         "window.list" => WindowList(ParseInt(args, "--limit", 50), HasFlag(args, "--include-untitled"), mode),
         "window.active" => WindowActive(mode),
         "clipboard.get" => ClipboardGet(ParseInt(args, "--max-chars", 200000), HasFlag(args, "--include-text"), mode),
+        "window.focus" => WindowFocus(RequireValue(args, "--window-handle-hash"), mode),
+        "window.restore" => WindowRestore(RequireValue(args, "--window-handle-hash"), mode),
+        "pointer.move" => PointerMove(ParseInt(args, "--x", int.MinValue), ParseInt(args, "--y", int.MinValue), mode),
+        "pointer.click" => PointerClick(ParseInt(args, "--x", int.MinValue), ParseInt(args, "--y", int.MinValue), mode),
+        "input.type" => InputType(RequireValue(args, "--text"), mode),
+        "input.key" => InputKey(RequireValue(args, "--key"), mode),
         "screenshot.capture" => ScreenshotCapture(RequireValue(args, "--output"), OptionalValue(args, "--window-handle-hash"), mode),
         "uia.find" => UiaFind(
             OptionalValue(args, "--name"),
@@ -71,6 +77,26 @@ static object ExecuteCommand(string command, string[] args, string mode)
             OptionalValue(args, "--runtime-id-hash"),
             OptionalValue(args, "--direction") ?? "down",
             ParseInt(args, "--amount", 3),
+            ParseInt(args, "--timeout-ms", 800),
+            mode),
+        "uia.setValue" => UiaSetValue(
+            OptionalValue(args, "--name"),
+            OptionalValue(args, "--automation-id"),
+            OptionalValue(args, "--control-type"),
+            OptionalValue(args, "--class-name"),
+            OptionalValue(args, "--window-handle-hash"),
+            OptionalValue(args, "--runtime-id-hash"),
+            OptionalValue(args, "--value") ?? "",
+            ParseInt(args, "--timeout-ms", 800),
+            mode),
+        "uia.select" => UiaSelect(
+            OptionalValue(args, "--name"),
+            OptionalValue(args, "--automation-id"),
+            OptionalValue(args, "--control-type"),
+            OptionalValue(args, "--class-name"),
+            OptionalValue(args, "--window-handle-hash"),
+            OptionalValue(args, "--runtime-id-hash"),
+            OptionalValue(args, "--value") ?? "",
             ParseInt(args, "--timeout-ms", 800),
             mode),
         _ => new ErrorPayload(false, "validation_failed", $"Unknown command: {command}")
@@ -143,6 +169,26 @@ static object ExecuteNamedPipeCommand(string command, JsonElement root)
         "window.list" => WindowList(ReadInt(args, "limit", 50), ReadBool(args, "includeUntitled", false), "named-pipe"),
         "window.active" => WindowActive("named-pipe"),
         "clipboard.get" => ClipboardGet(ReadInt(args, "maxChars", 200000), ReadBool(args, "includeText", false), "named-pipe"),
+        "window.focus" => WindowFocus(
+            ReadString(args, "windowHandleHash") ?? throw new ArgumentException("args.windowHandleHash is required."),
+            "named-pipe"),
+        "window.restore" => WindowRestore(
+            ReadString(args, "windowHandleHash") ?? throw new ArgumentException("args.windowHandleHash is required."),
+            "named-pipe"),
+        "pointer.move" => PointerMove(
+            ReadInt(args, "x", int.MinValue),
+            ReadInt(args, "y", int.MinValue),
+            "named-pipe"),
+        "pointer.click" => PointerClick(
+            ReadInt(args, "x", int.MinValue),
+            ReadInt(args, "y", int.MinValue),
+            "named-pipe"),
+        "input.type" => InputType(
+            ReadString(args, "text") ?? throw new ArgumentException("args.text is required."),
+            "named-pipe"),
+        "input.key" => InputKey(
+            ReadString(args, "key") ?? throw new ArgumentException("args.key is required."),
+            "named-pipe"),
         "screenshot.capture" => ScreenshotCapture(
             ReadString(args, "output") ?? throw new ArgumentException("args.output is required."),
             ReadString(args, "windowHandleHash"),
@@ -173,6 +219,26 @@ static object ExecuteNamedPipeCommand(string command, JsonElement root)
             ReadString(args, "runtimeIdHash"),
             ReadString(args, "direction") ?? "down",
             ReadInt(args, "amount", 3),
+            ReadInt(args, "timeoutMs", 800),
+            "named-pipe"),
+        "uia.setValue" => UiaSetValue(
+            ReadString(args, "name"),
+            ReadString(args, "automationId"),
+            ReadString(args, "controlType"),
+            ReadString(args, "className"),
+            ReadString(args, "windowHandleHash"),
+            ReadString(args, "runtimeIdHash"),
+            ReadString(args, "value") ?? "",
+            ReadInt(args, "timeoutMs", 800),
+            "named-pipe"),
+        "uia.select" => UiaSelect(
+            ReadString(args, "name"),
+            ReadString(args, "automationId"),
+            ReadString(args, "controlType"),
+            ReadString(args, "className"),
+            ReadString(args, "windowHandleHash"),
+            ReadString(args, "runtimeIdHash"),
+            ReadString(args, "value") ?? "",
             ReadInt(args, "timeoutMs", 800),
             "named-pipe"),
         _ => new ErrorPayload(false, "validation_failed", $"Unknown command: {command}")
@@ -317,6 +383,239 @@ static object ClipboardGet(int maxChars, bool includeText, string mode)
         provider = "windows-host",
         mode,
         clipboard = payload
+    };
+}
+
+static object WindowFocus(string windowHandleHash, string mode)
+{
+    var handle = FindWindowHandleByHash(windowHandleHash);
+    if (handle == IntPtr.Zero)
+    {
+        return new ErrorPayload(false, "target_not_found", "windowHandleHash did not match a current top-level window.");
+    }
+
+    var beforeForeground = Native.GetForegroundWindow();
+    if (Native.IsIconic(handle))
+    {
+        return new
+        {
+            ok = false,
+            code = "intrusive_fallback_required",
+            message = "window.focus requires window.restore before foreground activation for minimized windows.",
+            provider = "windows-host",
+            mode,
+            action = "focus",
+            windowHandleHash,
+            restoreRecommended = true,
+            restoreApplied = false,
+            foregroundChanged = false,
+            pointerMoved = false,
+            keyboardInput = false,
+            before = WindowStateSnapshotForHandle(handle)
+        };
+    }
+
+    var allowed = Native.SetForegroundWindow(handle);
+    var afterForeground = Native.GetForegroundWindow();
+    var foregroundChanged = afterForeground == handle && beforeForeground != afterForeground;
+    var alreadyForeground = beforeForeground == handle && afterForeground == handle;
+    if (!allowed && afterForeground != handle)
+    {
+        return new ErrorPayload(false, "permission_boundary", "Windows rejected foreground activation for the requested window.");
+    }
+
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "focus",
+        windowHandleHash,
+        foregroundChanged,
+        alreadyForeground,
+        pointerMoved = false,
+        keyboardInput = false,
+        window = WindowInfoForHandle(handle)
+    };
+}
+
+static object WindowRestore(string windowHandleHash, string mode)
+{
+    var handle = FindWindowHandleByHash(windowHandleHash);
+    if (handle == IntPtr.Zero)
+    {
+        return new ErrorPayload(false, "target_not_found", "windowHandleHash did not match a current top-level window.");
+    }
+
+    var beforeForeground = Native.GetForegroundWindow();
+    Native.GetWindowRect(handle, out var beforeRect);
+    var wasMinimized = Native.IsIconic(handle);
+    var restoreRecommended = wasMinimized;
+    var restoreApplied = wasMinimized && Native.ShowWindow(handle, Native.SW_RESTORE);
+    Native.GetWindowRect(handle, out var afterRect);
+    var afterForeground = Native.GetForegroundWindow();
+
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "restore",
+        windowHandleHash,
+        restoreRecommended,
+        restoreApplied,
+        foregroundChanged = beforeForeground != afterForeground,
+        boundsChanged = !RectEquals(beforeRect, afterRect),
+        pointerMoved = false,
+        keyboardInput = false,
+        before = WindowStateSnapshot(beforeRect, wasMinimized),
+        after = WindowInfoForHandle(handle)
+    };
+}
+
+static object PointerMove(int x, int y, string mode)
+{
+    if (x == int.MinValue || y == int.MinValue)
+    {
+        return new ErrorPayload(false, "validation_failed", "pointer.move requires x and y.");
+    }
+
+    var before = Cursor.Position;
+    var moved = Native.SetCursorPos(x, y);
+    if (!moved)
+    {
+        return new ErrorPayload(false, "permission_boundary", "Windows rejected pointer movement.");
+    }
+
+    var after = Cursor.Position;
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "move",
+        x,
+        y,
+        from = new { x = before.X, y = before.Y },
+        position = new { x = after.X, y = after.Y },
+        pointerMoved = before.X != after.X || before.Y != after.Y,
+        foregroundChanged = false,
+        keyboardInput = false
+    };
+}
+
+static object PointerClick(int x, int y, string mode)
+{
+    var before = Cursor.Position;
+    var move = PointerMove(x, y, mode);
+    if (move is ErrorPayload)
+    {
+        return move;
+    }
+
+    Native.mouse_event(Native.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    Native.mouse_event(Native.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+    var position = Cursor.Position;
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "click",
+        x,
+        y,
+        from = new { x = before.X, y = before.Y },
+        position = new { x = position.X, y = position.Y },
+        pointerMoved = before.X != position.X || before.Y != position.Y,
+        pointerClicked = true,
+        foregroundChanged = false,
+        keyboardInput = false
+    };
+}
+
+static object InputType(string text, string mode)
+{
+    if (string.IsNullOrEmpty(text))
+    {
+        return new ErrorPayload(false, "validation_failed", "input.type requires non-empty text.");
+    }
+
+    SendKeys.SendWait(EscapeSendKeysText(text));
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "type",
+        textLength = text.Length,
+        keyboardInput = true,
+        pointerMoved = false,
+        foregroundChanged = false
+    };
+}
+
+static object InputKey(string key, string mode)
+{
+    var token = SendKeysToken(key);
+    if (token is null)
+    {
+        return new ErrorPayload(false, "validation_failed", "input.key received an unsupported key.");
+    }
+
+    SendKeys.SendWait(token);
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        action = "key",
+        key,
+        keyboardInput = true,
+        pointerMoved = false,
+        foregroundChanged = false
+    };
+}
+
+static string EscapeSendKeysText(string text)
+{
+    var normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+    var builder = new StringBuilder(normalized.Length * 2);
+    foreach (var ch in normalized)
+    {
+        builder.Append(ch switch
+        {
+            '\n' => "{ENTER}",
+            '+' or '^' or '%' or '~' or '(' or ')' or '[' or ']' => $"{{{ch}}}",
+            '{' => "{{}",
+            '}' => "{}}",
+            _ => ch.ToString()
+        });
+    }
+    return builder.ToString();
+}
+
+static string? SendKeysToken(string key)
+{
+    var normalized = key.Trim().ToLowerInvariant();
+    return normalized switch
+    {
+        "enter" or "return" => "{ENTER}",
+        "escape" or "esc" => "{ESC}",
+        "tab" => "{TAB}",
+        "backspace" or "bksp" => "{BACKSPACE}",
+        "delete" or "del" => "{DELETE}",
+        "insert" or "ins" => "{INSERT}",
+        "home" => "{HOME}",
+        "end" => "{END}",
+        "pageup" or "page-up" => "{PGUP}",
+        "pagedown" or "page-down" => "{PGDN}",
+        "arrowup" or "up" => "{UP}",
+        "arrowdown" or "down" => "{DOWN}",
+        "arrowleft" or "left" => "{LEFT}",
+        "arrowright" or "right" => "{RIGHT}",
+        "space" => " ",
+        _ when normalized.Length == 1 => EscapeSendKeysText(key),
+        _ => null
     };
 }
 
@@ -582,6 +881,167 @@ static object UiaScroll(
     };
 }
 
+static object UiaSetValue(
+    string? name,
+    string? automationId,
+    string? controlType,
+    string? className,
+    string? windowHandleHash,
+    string? runtimeIdHash,
+    string value,
+    int timeoutMs,
+    string mode)
+{
+    var find = UiaFind(name, automationId, controlType, className, windowHandleHash, timeoutMs, mode);
+    if (find is ErrorPayload)
+    {
+        return find;
+    }
+
+    var target = ExtractTarget(find);
+    var condition = BuildUiaCondition(name, automationId, controlType, className);
+    var element = FindFirstAcrossRoots(windowHandleHash, condition, runtimeIdHash);
+    if (element is null)
+    {
+        return new ErrorPayload(false, "stale_target", "UIA target disappeared before setValue.");
+    }
+
+    var currentRuntimeIdHash = RuntimeIdHash(element);
+    if (!string.IsNullOrWhiteSpace(runtimeIdHash) && !string.Equals(runtimeIdHash, currentRuntimeIdHash, StringComparison.OrdinalIgnoreCase))
+    {
+        return new ErrorPayload(false, "stale_target", "UIA target runtime id changed before setValue.");
+    }
+
+    if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out var valuePattern))
+    {
+        return new ErrorPayload(false, "intrusive_fallback_required", "UIA element does not expose ValuePattern.");
+    }
+
+    try
+    {
+        ((ValuePattern)valuePattern).SetValue(value);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return new ErrorPayload(false, "intrusive_fallback_required", ex.Message);
+    }
+
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        route = "uia",
+        action = "setValue",
+        pattern = "ValuePattern",
+        valueLength = value.Length,
+        pointerMoved = false,
+        foregroundChanged = false,
+        target
+    };
+}
+
+static object UiaSelect(
+    string? name,
+    string? automationId,
+    string? controlType,
+    string? className,
+    string? windowHandleHash,
+    string? runtimeIdHash,
+    string value,
+    int timeoutMs,
+    string mode)
+{
+    var find = UiaFind(name, automationId, controlType, className, windowHandleHash, timeoutMs, mode);
+    if (find is ErrorPayload)
+    {
+        return find;
+    }
+
+    var target = ExtractTarget(find);
+    var condition = BuildUiaCondition(name, automationId, controlType, className);
+    var element = FindFirstAcrossRoots(windowHandleHash, condition, runtimeIdHash);
+    if (element is null)
+    {
+        return new ErrorPayload(false, "stale_target", "UIA target disappeared before select.");
+    }
+
+    var currentRuntimeIdHash = RuntimeIdHash(element);
+    if (!string.IsNullOrWhiteSpace(runtimeIdHash) && !string.Equals(runtimeIdHash, currentRuntimeIdHash, StringComparison.OrdinalIgnoreCase))
+    {
+        return new ErrorPayload(false, "stale_target", "UIA target runtime id changed before select.");
+    }
+
+    var selectionTarget = ElementMatchesSelectionValue(element, value)
+        ? element
+        : FindSelectionItem(element, value);
+    if (selectionTarget is null)
+    {
+        return new ErrorPayload(false, "target_not_found", "UIA select value did not match an available selection item.");
+    }
+
+    if (!selectionTarget.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selectionItem))
+    {
+        return new ErrorPayload(false, "intrusive_fallback_required", "UIA selection target does not expose SelectionItemPattern.");
+    }
+
+    ((SelectionItemPattern)selectionItem).Select();
+
+    return new
+    {
+        ok = true,
+        provider = "windows-host",
+        mode,
+        route = "uia",
+        action = "select",
+        pattern = "SelectionItemPattern",
+        valueLength = value.Length,
+        pointerMoved = false,
+        foregroundChanged = false,
+        target
+    };
+}
+
+static AutomationElement? FindSelectionItem(AutomationElement root, string value)
+{
+    if (root.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expandCollapse))
+    {
+        var pattern = (ExpandCollapsePattern)expandCollapse;
+        if (pattern.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+        {
+            pattern.Expand();
+        }
+    }
+
+    var candidates = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+    foreach (AutomationElement candidate in candidates)
+    {
+        if (ElementMatchesSelectionValue(candidate, value))
+        {
+            return candidate;
+        }
+    }
+
+    return null;
+}
+
+static bool ElementMatchesSelectionValue(AutomationElement element, string value)
+{
+    if (string.IsNullOrWhiteSpace(value))
+    {
+        return false;
+    }
+
+    var name = SafeUia(() => element.Current.Name, "");
+    if (string.Equals(name, value, StringComparison.OrdinalIgnoreCase))
+    {
+        return true;
+    }
+
+    var automationId = SafeUia(() => element.Current.AutomationId, "");
+    return string.Equals(automationId, value, StringComparison.OrdinalIgnoreCase);
+}
+
 static IEnumerable<(AutomationElement Element, string RootScope, string TargetScope)> ResolveUiaRoots(string? windowHandleHash)
 {
     if (!string.IsNullOrWhiteSpace(windowHandleHash))
@@ -833,6 +1293,54 @@ static object WindowInfo(IntPtr handle, Process process, string title)
     };
 }
 
+static object WindowInfoForHandle(IntPtr handle)
+{
+    _ = Native.GetWindowThreadProcessId(handle, out var processId);
+    Process? process = null;
+    try
+    {
+        process = Process.GetProcessById((int)processId);
+    }
+    catch
+    {
+        // Window can disappear while building result evidence.
+    }
+
+    return process is null
+        ? WindowStateSnapshotForHandle(handle)
+        : WindowInfo(handle, process, Safe(() => process.MainWindowTitle, ""));
+}
+
+static object WindowStateSnapshotForHandle(IntPtr handle)
+{
+    Native.GetWindowRect(handle, out var rect);
+    return WindowStateSnapshot(rect, Native.IsIconic(handle));
+}
+
+static object WindowStateSnapshot(Native.Rect rect, bool minimized)
+{
+    return new
+    {
+        bounds = new
+        {
+            left = rect.Left,
+            top = rect.Top,
+            width = Math.Max(0, rect.Right - rect.Left),
+            height = Math.Max(0, rect.Bottom - rect.Top)
+        },
+        windowState = minimized ? "minimized" : "visible",
+        minimized
+    };
+}
+
+static bool RectEquals(Native.Rect left, Native.Rect right)
+{
+    return left.Left == right.Left
+        && left.Top == right.Top
+        && left.Right == right.Right
+        && left.Bottom == right.Bottom;
+}
+
 static long? LastInputAgeMs()
 {
     var info = new Native.LastInputInfo { CbSize = (uint)Marshal.SizeOf<Native.LastInputInfo>() };
@@ -935,7 +1443,16 @@ static string? ReadString(JsonElement args, string name)
             : null;
 }
 
-internal sealed record ErrorPayload(bool Ok, string Code, string Message);
+internal sealed record ErrorPayload(bool Ok, string Code, string Message)
+{
+    public string WindowsStatus => Code switch
+    {
+        "permission_boundary" => "permission_denied",
+        "provider_unavailable" => "unavailable",
+        "validation_failed" => "unsupported",
+        _ => "available"
+    };
+}
 
 internal static partial class Native
 {
@@ -950,6 +1467,18 @@ internal static partial class Native
 
     [DllImport("user32.dll")]
     internal static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    internal static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    internal static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    internal static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
 
     [DllImport("user32.dll")]
     internal static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
@@ -972,4 +1501,8 @@ internal static partial class Native
         public uint CbSize;
         public uint DwTime;
     }
+
+    internal const int SW_RESTORE = 9;
+    internal const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    internal const uint MOUSEEVENTF_LEFTUP = 0x0004;
 }

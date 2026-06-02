@@ -17,7 +17,12 @@ type CdpResponse = {
   error?: JsonObject;
 };
 
-type DomProviderErrorCode = "provider_unavailable" | "target_not_found" | "stale_target" | "validation_failed";
+type DomProviderErrorCode =
+  | "provider_unavailable"
+  | "target_not_found"
+  | "stale_target"
+  | "validation_failed"
+  | "intrusive_fallback_required";
 
 type PageConstraints = {
   pageId?: string;
@@ -392,6 +397,101 @@ export async function domScroll(env: RuntimeEnv, target: JsonObject, direction: 
   }
   return {
     ...value,
+    page: target.page ?? null
+  };
+}
+
+export async function domSetValue(env: RuntimeEnv, target: JsonObject, value: string): Promise<JsonObject> {
+  const page = await pageForTarget(env, target);
+  const response = await cdpCall(page.webSocketDebuggerUrl!, "Runtime.evaluate", {
+    expression: `(() => {
+      const node = ${domTargetLookupExpression(target)};
+      const value = ${JSON.stringify(value)};
+      if (!node) return { ok: false, reason: "target_not_found" };
+      if ("value" in node) {
+        node.value = value;
+      } else if (node.isContentEditable) {
+        node.textContent = value;
+      } else {
+        return { ok: false, reason: "intrusive_fallback_required" };
+      }
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+      const rect = node.getBoundingClientRect();
+      return {
+        ok: true,
+        action: "setValue",
+        valueLength: value.length,
+        bounds: { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+      };
+    })()`,
+    returnByValue: true,
+    awaitPromise: false
+  });
+  const result = response.result?.result as JsonObject | undefined;
+  const action = result?.value as JsonObject | undefined;
+  if (!action?.ok) {
+    const reason = String(action?.reason ?? "DOM setValue failed.");
+    if (reason === "target_not_found") {
+      throw new DomProviderError("stale_target", "DOM setValue target was not found on the current page.");
+    }
+    if (reason === "intrusive_fallback_required") {
+      throw new DomProviderError("intrusive_fallback_required", "DOM node does not expose a low-impact value route.");
+    }
+    throw new DomProviderError("provider_unavailable", reason);
+  }
+  return {
+    ...action,
+    page: target.page ?? null
+  };
+}
+
+export async function domSelect(env: RuntimeEnv, target: JsonObject, value: string): Promise<JsonObject> {
+  const page = await pageForTarget(env, target);
+  const response = await cdpCall(page.webSocketDebuggerUrl!, "Runtime.evaluate", {
+    expression: `(() => {
+      const node = ${domTargetLookupExpression(target)};
+      const value = ${JSON.stringify(value)};
+      if (!node) return { ok: false, reason: "target_not_found" };
+      if (!(node instanceof HTMLSelectElement)) {
+        return { ok: false, reason: "intrusive_fallback_required" };
+      }
+      const options = Array.from(node.options);
+      const option = options.find((item) => item.value === value || item.label === value || item.text === value);
+      if (!option) {
+        return { ok: false, reason: "target_not_found" };
+      }
+      node.value = option.value;
+      option.selected = true;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+      const rect = node.getBoundingClientRect();
+      return {
+        ok: true,
+        action: "select",
+        selectedIndex: node.selectedIndex,
+        optionCount: options.length,
+        valueLength: value.length,
+        bounds: { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+      };
+    })()`,
+    returnByValue: true,
+    awaitPromise: false
+  });
+  const result = response.result?.result as JsonObject | undefined;
+  const action = result?.value as JsonObject | undefined;
+  if (!action?.ok) {
+    const reason = String(action?.reason ?? "DOM select failed.");
+    if (reason === "target_not_found") {
+      throw new DomProviderError("target_not_found", "DOM select target or option was not found.");
+    }
+    if (reason === "intrusive_fallback_required") {
+      throw new DomProviderError("intrusive_fallback_required", "DOM node does not expose a low-impact select route.");
+    }
+    throw new DomProviderError("provider_unavailable", reason);
+  }
+  return {
+    ...action,
     page: target.page ?? null
   };
 }
