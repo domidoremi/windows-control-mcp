@@ -1,15 +1,60 @@
+# Dependencies
 node_modules/
+.pnpm-store/
+
+# Build output
 dist/
+lib/
+build/
+out/
 bin/
 obj/
 host/**/bin/
 host/**/obj/
-.turbo/
-.pnpm-store/
-*.log
-coverage/
-.tmp-*/
 WindowsControlMcp/
+*.tsbuildinfo
+
+# Test and coverage output
+coverage/
+.nyc_output/
+TestResults/
+playwright-report/
+test-results/
+junit*.xml
+
+# Runtime logs and temporary files
+*.log
+logs/
+.tmp-*/
+tmp/
+temp/
+*.tmp
+*.temp
+
+# Local environment and generated configuration
+.env
+.env.*
+!.env.example
+!.env.sample
+*.local
+
+# Package manager caches
+.turbo/
+.cache/
+.vite/
+
+# Editor and OS files
+.vscode/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local agent context and generated project notes
 AGENTS.md
 WINDOWS_CONTROL_MCP_*.md
 docs/
