@@ -1,7 +1,19 @@
 {
   "name": "@windows-control-mcp/core",
   "version": "0.1.0",
+  "private": false,
   "type": "module",
+  "engines": {
+    "node": ">=22 <25"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domidoremi/windows-control-mcp.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "dist/"
+  ],
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "exports": {

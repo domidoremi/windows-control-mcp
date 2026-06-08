@@ -88,6 +88,10 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `summary` 和 `summary.evidence` 必须将 side-effect lists 暴露为 `sideEffectCount` 和有边界的 `sideEffectsPreview`；完整 `sideEffects` 数组，包括嵌套的 `planSummary.sideEffects` 和 `policyClassification.sideEffects`，必须只保留在 `standard` 和 `debug`。
 - `summary.evidence` 必须摘要对象形运行时证据，不得返回原始 selector 或 provider payload。`query` 和 `providerEvidence` 必须返回 `{ type, keyCount, keysPreview }`；`requested` provider lists 必须返回 count 和有边界 preview 字段；`guardBounds` 和 `bounds` 只能返回 `left`、`top`、`width` 和 `height`。
 - `standard` 返回结构化 `data` 和完整 evidence。`debug` 保留完整运行时细节并附带摘要。
+- `tools/list` 必须为每个可见工具暴露 input schema、稳定 `outputSchema`、SDK annotations，以及 `windows-control-mcp/*` metadata：`capability`、`provider`、`risk`、`defaultVisible` 和可选 `enableEnv`。
+- MCP SDK annotations 必须将 read 和 observe 工具标记为 `readOnlyHint=true`、`destructiveHint=false` 和 `idempotentHint=true`；其他工具必须设置 `destructiveHint=true`。
+- `tools/call` 必须在 text content 和 `structuredContent` 中返回有边界的 JSON `ToolResult`。`structuredContent` 必须与解析后的 text payload 一致，使客户端通过任一 MCP 响应路径读取时都不会丢失 output-budget 或 evidence-level metadata。
+- `check:smoke-contract` 必须保留 `outputSchema`、annotations、`structuredContent` parity 和 `validation_failed` error-code evidence 的 stdio smoke 覆盖。
 - `automation.step` 接受 `resolve`、可选 `action`、可选 `verify`、可选 `budget`、可选 `dryRun`、可选 `expectedPlanId`、可选 `idempotencyKey`、可选 `goal` 和可选 `reason`。它返回 `planId`、`planAccepted`、`idempotencyKey`、`planSummary`、`planDiff`、`auditSummary`、`recoverySummary`、`executionSummary`、`resolvedTarget`、`actionResult`、`verification`、`verificationStatus`、`verificationChecks`、`stepResults`、`plannedStepResults`、`budget`、`plannedSteps`、`plannedScreenshots`、`auditRequired` 和 `policyClassification`。
 - 在同一 runtime 实例中使用相同 `idempotencyKey` 且当前 `planId` 相同时，`automation.step` 必须返回已保存的完成结果，并设置 `replay=true`。
 - 使用相同 `idempotencyKey` 但当前 `planId` 不同时，`automation.step` 必须在运行内部步骤前返回 `validation_failed`。
@@ -137,7 +141,10 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - Preflight `capability_disabled` 和 `intrusive_ack_required` 失败必须在任何工具执行开始前包含紧凑 `planSummary`、`auditSummary`、`recoverySummary` 和 `executionSummary` evidence。这些 summary 必须设置 `auditSummary.state=skipped-plan-blocked`、`executionSummary.state=blocked`，并暴露启用 capability、提交确认或提供 reason 所需的下一个输入路径。禁用的 hidden-tool evidence 必须暴露 `explicitEnvOnly`、`profileGateable` 和 `profileGateProfiles`，使调用方不会对 env-only 工具尝试 profile 提权。禁用 hidden-tool 的 `recoverySummary` 必须同样暴露 `profileGateProfiles`；summary evidence 必须返回 `profileGateProfileCount` 和 `profileGateProfilesPreview`，不得返回完整数组。
 - 低影响动作需要指针、键盘、前台切换或窗口恢复回退时，返回 `intrusive_fallback_required`。
 - Provider 边界拒绝时，返回 `permission_boundary`。
+- 可见 MCP tool 调用的 arguments 不符合已发布 `inputSchema` 时，必须在 runtime 执行前返回结构化 `validation_failed`，并用有边界 evidence 暴露 `inputPath`、`validationReason`、`expected` 和 `actual`。
+- 未知 MCP tool 调用返回结构化 `validation_failed`，其中 `error.capability=unknown`、`error.recoverable=false`，并通过 `nextAction` 引导调用方使用 `capabilities.list` 或 `tools/list`。
 - Provider 缺失、崩溃、超时、不支持或未配置时，返回 `provider_unavailable`。
+- 未捕获的 MCP adapter 或 runtime 异常返回结构化 `internal_error`，通过 `server.onerror` 报告异常，且不得表现为非结构化协议失败。
 - 最小化窗口或不可靠截图路径返回 `captureReliable=false` 和 `fallbackRequired=true`。
 - `automation.step` 必须在第一个失败的内部步骤停止，并在需要审计时记录 `stoppedAt`、`stepResults`、`failedTraceId`、存在时的 `actionPreflight` 和审计证据。
 - `automation.step` 停止失败必须包含 `state=stopped` 的紧凑 `executionSummary` evidence，并包含 `stepsRun`、`stoppedAt`、`failedStep`、`failedTraceId` 和 `errorCode`。
@@ -194,11 +201,15 @@ corepack pnpm build:ts
 corepack pnpm build:host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -Apply
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
+corepack pnpm check:codex-config
+corepack pnpm check:agent-session
 ```
 
-安装脚本会为当前机器写入客户端入口。它会解析目标机器的 Node 路径，指向已构建的 MCP 服务器，为本地客户端启用 `desktop-auto`，并选择 named-pipe Host 传输。使用 `-Profile input-auto`、`-Profile system-auto` 或 `-Profile dev-auto` 可安装更宽的自动化 profile。
+安装脚本会为当前机器写入 JSON `mcpServers` 客户端入口。它会解析目标机器的 Node 路径，验证已构建的 MCP server 文件是可读 stdio entry，在 dry-run 和 apply 输出中返回 `serverEntry` evidence，返回指向 `mcpServers` JSON 配置路径的 `clientTarget` evidence，默认目标是 Claude Desktop 配置路径，将自定义 `-ConfigPath` 标记为 `custom-mcpServers-json`，并设置 `sessionReloadRequired=true`，因为已经运行中的 AI/agent 会话必须重新加载客户端配置后才能看到该 server。它会为本地客户端启用 `desktop-auto`，并选择 named-pipe Host 传输。使用 `-Profile input-auto`、`-Profile system-auto` 或 `-Profile dev-auto` 可安装更宽的自动化 profile。`install-dev.ps1` 不得写入 Codex `config.toml`；Codex 使用 `[mcp_servers.windows-control-mcp]` TOML 配置。
 
-`check-client-config` 返回机器可读的 `configStatus`、`issues`、`nextActions`、`expectedEntry` 和 `observedEntry` 字段。当构建输出、客户端配置、command、server path、automation profile 或 host transport 不符合预期本地安装状态时，`-Strict` 必须以非零状态退出。`configStatus` 值包括 `configured`、`node-command-unresolved`、`server-missing`、`missing-config`、`parse-error`、`missing-entry` 和 `entry-invalid`。`node-command-unresolved` 记录 `node_command_unresolved` 并返回 `fix-node-path`。`server-missing` 记录 `server_missing` 并返回 `build-typescript`。`entry-invalid` 覆盖 `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid` 和 `host_transport_mismatch`。旧路径诊断暴露 `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount` 和 `activeFileOldOpenClawPathLocations`。
+`check-client-config` 返回机器可读的 `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry` 和 `observedEntry` 字段。`clientTarget` 返回 `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired` 和 `currentSessionInspected=false`；它诊断配置文件目标，不声明当前运行中的 AI/agent 会话已经加载该 server。默认目标是 Claude Desktop JSON。`--client codex` 指向 `$HOME\.codex\config.toml`，返回 `client=codex` 与 `configFormat=codex-toml`，并读取 `[mcp_servers.windows-control-mcp]` 及其 `.env` 表。`check:codex-config` 会在当前机器上运行 Codex TOML 诊断。当构建输出、MCP stdio server entry 形态、客户端配置、command、server path、automation profile 或 host transport 不符合预期本地安装状态时，`-Strict` 必须以非零状态退出。包含 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 或 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 的旧客户端入口会规范化为 observed `automationProfile=dev-auto` 和 `trustedFullAuto=true`。`configStatus` 值包括 `configured`、`node-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry` 和 `entry-invalid`。`node-command-unresolved` 记录 `node_command_unresolved` 并返回 `fix-node-path`。`server-missing` 记录 `server_missing` 并返回 `build-typescript`。`server-entry-invalid` 在构建后的 server 文件不是可读 stdio MCP entry 时记录 `server_entry_invalid` 并返回 `build-typescript`。`entry-invalid` 覆盖 `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid` 和 `host_transport_mismatch`。旧路径诊断暴露 `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount` 和 `activeFileOldOpenClawPathLocations`。
+
+`check:agent-session` 返回客户端配置诊断和当前机器 runtime process evidence。未提供客户端界面证据时，它报告 `currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、有边界的 `runtimeProcesses`、`launcherProcessCount`、有边界的 `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings` 和 `currentSessionToolListInspected=false`。Duplicate runtime process evidence 和未观测到 runtime evidence 默认作为 warnings 报告，不作为成功阻断。该脚本可以检查配置文件和系统进程，但不得声明当前运行中的 AI/agent 对话工具列表已经包含该 MCP server；客户端重启后必须从客户端界面验证活动工具命名空间。调用方提供 `--client-tool-list-json <path>` 时，脚本会检查调用方提供的工具列表证据，并通过 `client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved` 和 `client_surface_required_tools_missing` 报告必需入口工具是否存在。
 
 不支持复制另一台机器的 `claude_desktop_config.json`。每台目标机器都必须单独运行本地安装。
 
@@ -213,6 +224,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.
     "WINDOWS_CONTROL_MCP_HOST_TRANSPORT": "named-pipe"
   }
 }
+```
+
+Codex 客户端使用 TOML：
+
+```toml
+[mcp_servers.windows-control-mcp]
+type = "stdio"
+command = "C:\\Path\\To\\node.exe"
+args = ['C:\Path\To\windows-control-mcp\packages\mcp\dist\src\server.js']
+
+[mcp_servers.windows-control-mcp.env]
+WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
+WINDOWS_CONTROL_MCP_HOST_TRANSPORT = "named-pipe"
 ```
 
 ## 配置项
@@ -235,6 +259,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.
 基线验收：
 
 ```powershell
+corepack pnpm check:validation-matrix
+corepack pnpm check:validation-self-test
+corepack pnpm check:diff-whitespace
+corepack pnpm check:workspace
+corepack pnpm check:workspace-self-test
+corepack pnpm check:script-references
+corepack pnpm check:script-references-self-test
+corepack pnpm check:smoke-contract
+corepack pnpm check:smoke-contract-self-test
+corepack pnpm check:workflow-recovery-contract
+corepack pnpm check:workflow-recovery-contract-self-test
+corepack pnpm check:provider-host-contract
+corepack pnpm check:provider-host-contract-self-test
+corepack pnpm check:readme-commands
+corepack pnpm check:readme-commands-self-test
+corepack pnpm check:client-config-parity-self-test
+corepack pnpm check:install-diagnostics-contract
+corepack pnpm check:install-diagnostics-contract-self-test
+corepack pnpm check:agent-readiness
+corepack pnpm check:agent-readiness-self-test
+corepack pnpm check:lightweight
+corepack pnpm check:typescript-unit
+corepack pnpm check:core-smoke
+corepack pnpm check:host-provider
+corepack pnpm check:all
 corepack pnpm build:ts
 corepack pnpm build:host
 corepack pnpm test
@@ -243,9 +292,33 @@ corepack pnpm smoke:host-named-pipe
 corepack pnpm smoke:optional
 corepack pnpm smoke:install-rollback
 corepack pnpm check:client-config
+corepack pnpm check:codex-config
+corepack pnpm check:agent-session
+corepack pnpm check:agent-session-self-test
+corepack pnpm check:publication-self-test
 ```
 
-`smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、node-command-unresolved 诊断、缺配置诊断、缺 entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断和 strict 模式非零失败行为。
+`check:validation-matrix` 返回长期执行 tracks、summary counts、验证 phases、aggregate validation entrypoints、phase-reachable commands、package script 覆盖、package script classification、unclassified package scripts、phase script mapping、schema uniqueness diagnostics、resource-state read attempts 和矩阵 issues。它必须只引用已存在的 package scripts，必须验证 track ids 唯一、phase ids 唯一、phase scripts 唯一、且每个 phase 内 commands 唯一，必须验证每个 track acceptance command 都能通过某个 validation phase 到达，必须在报告 `readError` 前重试短暂的 resource self-state JSON 解析失败，必须在 medium/high `resource_state_missing` issues 中包含 `readAttempts`/`readError`，必须验证 phase entrypoint package scripts 会运行其声明的 matrix phase 和 resource allowance，必须验证 aggregate entrypoint package scripts 会运行其声明的 matrix mode 和 resource allowance，必须将 workspace filter 空匹配视为 phase 失败，并必须将轻量检查与 Host/Provider 发布验证分开。`check:validation-self-test` 必须验证矩阵 describe 与 summary contract、schema duplicate detection、资源门禁、run-all 资源门禁、run-all phase/run mode conflict detection、BOM-tolerant self-state 解析、invalid self-state retry evidence、invalid medium self-state issue evidence、missing package-script detection、unreachable acceptance-command detection、phase-script mismatch detection、aggregate-script mismatch detection、expected validation script-file detection 和 no-projects 失败规范化。`check:diff-whitespace` 必须运行 `git diff --check`，使 whitespace errors 和 conflict markers 在 lightweight phase 中失败。`check:workspace` 必须验证 pinned pnpm package manager、root type=module、root Node engine、root lockfile 边界、workspace selector、shared NodeNext tsconfig compiler options、workspace package version consistency、workspace package manifests，以及 package tsconfig extends/rootDir/outDir/include contracts；`check:workspace-self-test` 必须验证 package-manager、root type=module、Node engine、shared NodeNext tsconfig、package-version、lockfile、selector、package-build 和 package tsconfig 失败路径。`check:script-references` 必须验证 package scripts 引用的本地 `scripts/*.mjs`、PowerShell script files、PowerShell-command local script files、Host project files、filtered pnpm-exec local script files、pnpm -C/--dir cwd-selected local script files，以及被每个 `pnpm` 命令按 root、workspace 或 package scope 调用的 package scripts 存在，并忽略 generated dist outputs 和 test globs；`check:script-references-self-test` 必须验证 missing Node、filtered pnpm-exec Node、pnpm -C/--dir exec Node、PowerShell-command Node、chained Node、chained PowerShell、chained dotnet project、workspace package Node、PowerShell、dotnet project、package-script、root-scope package-script、pnpm -C package-script、outside-root 和 outside-pnpm-dir 失败路径。`check:smoke-contract` 必须验证 `scripts/smoke.mjs` 保留 default 与 dev/full-auto MCP stdio client 覆盖、ToolResult output schema 检查、metadata 检查、structuredContent parity、unknown-tool validation、argument validation、hidden-tool gating、full-auto exec 覆盖和 agent lifecycle 覆盖；`check:smoke-contract-self-test` 必须验证 complete-contract、missing-script、missing-stdio-marker 和 missing-structuredContent-marker 失败路径。`check:workflow-recovery-contract` 必须验证 `workflow.run` 保留 `expectedPlanId`、`idempotencyKey`、`recoveryPatches` 和 `innerRecoveryWorkflowInputPatches` contract markers，覆盖 plan identity、replay、audit provenance 和 recovery-patch handoff。`check:provider-host-contract` 必须验证 `provider.health`、`windows-host`、DOM、Maa、`captureReliable` 和 `fallbackRequired` contract markers 保留在 runtime、unit 覆盖、MCP summary 覆盖以及 provider/host smoke entrypoints 中。`check:readme-commands` 必须验证本地化 README 的 `corepack pnpm` 命令集合保持同步、包含 validation-matrix aggregate entrypoints、phase entrypoints、track acceptance commands、matrix summary contract，以及 matrix resource policy、internal workspace dependency、workflow recovery coverage、provider/host coverage 和 publication metadata contracts 的 required prose markers，且只引用 package scripts 或允许的 pnpm builtin；`check:readme-commands-self-test` 必须验证 unknown-command、本地化 mismatch、missing-required-command、missing required prose marker、missing matrix aggregate-entrypoint、missing matrix phase-entrypoint、missing matrix acceptance-command、missing matrix describe tracks、missing matrix describe summary、matrix describe summary mismatch 和 missing/mismatched matrix resource policy 失败路径。`check:client-config-parity-self-test` 必须验证 Node 和 PowerShell client-config checker 在 configured、legacy full-auto、invalid-entry、invalid-server-entry 和 missing-config fixtures 上的状态与 evidence shape 保持一致。`check:lightweight` 串行运行 lightweight phase，并必须在启动更重门禁前完成 `check:validation-matrix`、`check:validation-self-test`、`check:diff-whitespace`、`check:workspace-self-test`、`check:workspace`、`check:script-references-self-test`、`check:script-references`、`check:smoke-contract-self-test`、`check:smoke-contract`、`check:workflow-recovery-contract-self-test`、`check:workflow-recovery-contract`、`check:provider-host-contract-self-test`、`check:provider-host-contract`、`check:readme-commands-self-test`、`check:readme-commands`、`check:client-config-parity-self-test`、`check:publication-self-test`、`check:publication` 和 `check:client-config`。`check:all` 通过 `validation-matrix --run-all --allow-resource high` 串行运行全部验证 phase，且必须在 high host/provider phase 运行前具备 `risk=ok` 的资源预检证据。
+
+`check:smoke-contract` 还必须通过 MCP catalog unit coverage 验证 `internal_error` adapter failure coverage 和 `server.onerror` reporting。
+
+`check:agent-readiness` 必须验证 agent integration readiness markers，覆盖 agent decision stdio simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId`、`idempotencyKey`、危险工具默认隐藏、risk annotations、summary evidence、真实 stdio-client smoke coverage、discovery recovery、provider diagnostics、accepted plan retries 和 `idempotencyKey` evidence。`check:agent-readiness-self-test` 必须验证 complete-contract、missing-file、missing response-control、missing discovery-hint、missing MCP output-budget、missing unit-recovery、missing smoke plan-marker 和 missing agent-decision smoke-marker 失败路径。
+
+`check:validation-matrix --describe` 必须为每个 supporting/manual package script classification 暴露 reachable validation coverage 和 sufficient resource coverage。它还必须暴露 `expectedScriptFiles`、`packageCheckScriptFileReferences`，以及空的 `untrackedCheckScriptFileReferences`；未追踪的 check-script file references 必须以 `untracked_check_script_file` 失败。
+
+`check:script-references` 对 cwd-selected pnpm 语法必须同时覆盖 `pnpm -C/--dir/--dir=`，并将这些命令的本地文件引用和 package scope 调用按选定目录解析。
+
+`check:workspace` 还必须验证内部 `@windows-control-mcp/*` dependency targets，并要求内部 workspace dependency specs 使用 `workspace:*`，同时必须保留 root toolchain 与 workspace packages 的 validated dependency versions。
+
+`check:validation-matrix --describe` 必须暴露可运行的资源策略：默认 low-resource allowance、串行执行、medium self-state requirement、600 秒 self-state max age、high `risk=ok` requirement，以及 danger-risk 对 non-low phases 的阻断。当 self-state evidence 早于策略限制时，medium 和 high phases 必须在运行命令前返回 `resource_state_stale`。`check:readme-commands` 必须在该 describe resource policy 缺失或不匹配时失败。
+
+阶段入口为 `check:lightweight`、`check:typescript-unit`、`check:core-smoke` 和 `check:host-provider`；aggregate entrypoint 为 `check:all`。Medium 和 high resource phases 必须只在资源预检允许后运行。
+
+`smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、`clientTarget` metadata、`sessionReloadRequired` 诊断、`codex-toml` 目标诊断、runtime process 诊断、`sessionReadinessStatus` 诊断、`processPreviewLimit` 诊断、`runtimeProcessListTruncated` 诊断、`launcherProcessListTruncated` 诊断、`warningCount` 诊断、duplicate runtime process 诊断、`currentSessionToolListInspected=false` 边界证据、`--client-tool-list-json` client-surface 诊断、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、node-command-unresolved 诊断、缺配置诊断、missing-entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断、server-entry-invalid 诊断和 strict-mode non-zero 失败行为。`check:install-diagnostics-contract` 必须在 lightweight validation 中保留这些诊断 marker。
+
+`check:lightweight` 必须在 README command guard 前运行 `check:workflow-recovery-contract-self-test` 和 `check:workflow-recovery-contract`，并必须在发布边界检查前运行 `check:install-diagnostics-contract-self-test` 和 `check:install-diagnostics-contract`。
+
+`check:provider-host-contract` 必须在 high-resource Provider smoke 运行前保留 provider.health、windows-host status evidence、DOM/CDP Provider 覆盖、Maa Provider 覆盖、captureReliable/fallbackRequired 可靠性字段、最小化窗口策略和 host/provider smoke entrypoints 的低资源静态覆盖。
 
 Provider 专项验收：
 
@@ -263,11 +336,11 @@ corepack pnpm smoke:maa-native-win32
 发布验收：
 
 ```powershell
-git ls-files | Where-Object { $_ -match '(^docs/|\.md$)' }
-git check-ignore -v AGENTS.md WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md docs/evidence/RECOVERY_EVIDENCE.md
+corepack pnpm check:publication
+corepack pnpm check:publication-self-test
 ```
 
-发布验收必须只返回本地化 README 文件作为被跟踪的 Markdown 文档，并必须将内部文档标记为已忽略。
+`check:publication` 返回机器可读的 `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary` 和 `issues`。它必须只返回本地化 README 文件作为被跟踪的 Markdown 文档，并必须将 `.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json` 和 `docs/evidence/RECOVERY_EVIDENCE.md` 标记为已忽略且未被跟踪。Workspace root package 必须保持 `private=true`，声明已验证的 Node engine range，并声明 git repository metadata source；每个发现到的 `packages/*` workspace package 必须显式声明 `private`，且可发布 package 必须声明 type=module、匹配的 Node engine metadata、带 package directory 的 root git repository metadata、仅在 root license source 存在时声明 license metadata、仅包含 access、registry、tag 和 provenance controls 的可选 `publishConfig`、只暴露预期 CLI command 和 path 的 approved `bin` object，以及包含 `dist/`、排除 source、docs、local agent context entries、这些路径的 subpaths、root-outside paths 和 parent-traversal paths、覆盖每个已声明 `main`、`types`、`bin` 和 `exports` entrypoint 且 entrypoint 不得指向 source、docs、local agent context、absolute path 或 parent-traversal path、要求每个 dist JavaScript `main` 声明匹配的 types entrypoint、要求已声明 root exports 与 package `main` 和 `types` 一致，并将每个 `dist/*.js`、`dist/*.mjs`、`dist/*.cjs` 或 `dist/*.d.ts` entrypoint 映射到存在的 TypeScript source file 的 `files` allowlist。`check:publication-self-test` 必须在临时 git 仓库中验证 README-only allowlist 成功路径、意外 tracked docs 失败路径、内部路径未忽略失败路径、Codex 本地上下文未忽略失败路径、内部路径被跟踪失败路径、root package privacy 和 metadata 失败路径、package private flag 失败路径、package type=module failure、package Node engine 失败路径、package repository 失败路径、package publishConfig 失败路径、package license source 失败路径、package bin string form failure、package bin command-name failure、package bin path failure、unexpected package bin failure、missing required package bin failure、缺 package files allowlist 失败路径、forbidden package files entry/subpath/parent-traversal 失败路径、outside package files entry 失败路径、forbidden package entrypoint path 失败路径、uncovered package entrypoint 失败路径、missing dist entrypoint source failure 和 dynamically discovered package 失败路径。
 
 ## 贡献边界
 

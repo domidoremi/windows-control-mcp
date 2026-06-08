@@ -7,9 +7,13 @@
   "engines": {
     "node": ">=22 <25"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domidoremi/windows-control-mcp.git"
+  },
   "scripts": {
     "build": "corepack pnpm -r --workspace-concurrency=1 build",
-    "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter \"./packages/**\" build",
+    "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
     "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
     "test": "node --test packages/core/dist/test/*.test.js packages/agent/dist/test/*.test.js packages/mcp/dist/test/*.test.js",
     "test:unit": "node --test packages/core/dist/test/*.test.js packages/agent/dist/test/*.test.js packages/mcp/dist/test/*.test.js",
@@ -35,7 +39,37 @@
     "stop:agent": "node packages/agent/dist/src/cli.js stop",
     "install:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1",
     "uninstall:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-dev.ps1",
-    "check:client-config": "node scripts/check-client-config.mjs"
+    "check:client-config": "node scripts/check-client-config.mjs",
+    "check:codex-config": "node scripts/check-client-config.mjs --client codex",
+    "check:agent-session": "node scripts/agent-session-diagnostics.mjs",
+    "check:agent-session-self-test": "node scripts/agent-session-diagnostics-self-test.mjs",
+    "check:client-config-parity-self-test": "node scripts/check-client-config-parity-self-test.mjs",
+    "check:install-diagnostics-contract": "node scripts/install-diagnostics-contract-check.mjs",
+    "check:install-diagnostics-contract-self-test": "node scripts/install-diagnostics-contract-check-self-test.mjs",
+    "check:agent-readiness": "node scripts/agent-readiness-check.mjs",
+    "check:agent-readiness-self-test": "node scripts/agent-readiness-check-self-test.mjs",
+    "check:workflow-recovery-contract": "node scripts/workflow-recovery-contract-check.mjs",
+    "check:workflow-recovery-contract-self-test": "node scripts/workflow-recovery-contract-check-self-test.mjs",
+    "check:provider-host-contract": "node scripts/provider-host-contract-check.mjs",
+    "check:provider-host-contract-self-test": "node scripts/provider-host-contract-check-self-test.mjs",
+    "check:workspace": "node scripts/workspace-check.mjs",
+    "check:workspace-self-test": "node scripts/workspace-check-self-test.mjs",
+    "check:script-references": "node scripts/script-reference-check.mjs",
+    "check:script-references-self-test": "node scripts/script-reference-check-self-test.mjs",
+    "check:smoke-contract": "node scripts/smoke-contract-check.mjs",
+    "check:smoke-contract-self-test": "node scripts/smoke-contract-check-self-test.mjs",
+    "check:readme-commands": "node scripts/readme-command-check.mjs",
+    "check:readme-commands-self-test": "node scripts/readme-command-check-self-test.mjs",
+    "check:validation-matrix": "node scripts/validation-matrix.mjs",
+    "check:validation-self-test": "node scripts/validation-matrix-self-test.mjs",
+    "check:diff-whitespace": "git diff --check",
+    "check:lightweight": "node scripts/validation-matrix.mjs --phase lightweight --run",
+    "check:typescript-unit": "node scripts/validation-matrix.mjs --phase typescript-and-unit --run --allow-resource medium",
+    "check:core-smoke": "node scripts/validation-matrix.mjs --phase core-smoke --run --allow-resource medium",
+    "check:host-provider": "node scripts/validation-matrix.mjs --phase host-provider-smoke --run --allow-resource high",
+    "check:all": "node scripts/validation-matrix.mjs --run-all --allow-resource high",
+    "check:publication": "node scripts/publication-check.mjs",
+    "check:publication-self-test": "node scripts/publication-check-self-test.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",

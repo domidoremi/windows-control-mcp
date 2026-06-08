@@ -3,25 +3,14 @@ import { MaaProviderError } from "@windows-control-mcp/maa-provider";
 import { DomProviderError } from "./dom-provider.js";
 import { HostExecProbeError } from "./host-exec-probe.js";
 import { windowsHostErrorEvidence } from "./windows-host-status.js";
-import type { JsonObject, ToolResult } from "./types.js";
+import { TOOL_ERROR_CODES, type JsonObject, type ToolResult } from "./types.js";
 
 export type RuntimeToolErrorCode = NonNullable<ToolResult["error"]>["code"];
 
-const TOOL_ERROR_CODES = new Set<RuntimeToolErrorCode>([
-  "capability_disabled",
-  "intrusive_ack_required",
-  "intrusive_fallback_required",
-  "permission_boundary",
-  "target_not_found",
-  "stale_target",
-  "provider_unavailable",
-  "budget_exceeded",
-  "verification_failed",
-  "validation_failed"
-]);
+const TOOL_ERROR_CODE_SET = new Set<RuntimeToolErrorCode>(TOOL_ERROR_CODES);
 
 export function isToolErrorCode(code: unknown): code is RuntimeToolErrorCode {
-  return typeof code === "string" && TOOL_ERROR_CODES.has(code as RuntimeToolErrorCode);
+  return typeof code === "string" && TOOL_ERROR_CODE_SET.has(code as RuntimeToolErrorCode);
 }
 
 export function providerErrorCode(error: unknown, fallback: RuntimeToolErrorCode): RuntimeToolErrorCode {

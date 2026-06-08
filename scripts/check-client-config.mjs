@@ -4,14 +4,17 @@ import { basename, join, resolve } from "node:path";
 
 const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const argv = process.argv.slice(2);
+const requestedClient = readOption("--client") ?? readOption("-Client") ?? "auto";
+const explicitConfigPath = readOption("--config-path") ?? readOption("-ConfigPath");
+const defaultClaudeConfigPath = join(process.env.APPDATA ?? "", "Claude", "claude_desktop_config.json");
+const defaultCodexConfigPath = join(process.env.USERPROFILE ?? process.env.HOME ?? "", ".codex", "config.toml");
 const serverPath = readOption("--server-path")
   ?? readOption("-ServerPath")
   ?? join(root, "packages", "mcp", "dist", "src", "server.js");
 const oldOpenClawPath = ["G:", "dev", "workspaces", "openclaw"].join("\\");
 const strict = argv.includes("--strict") || argv.includes("-Strict");
-const configPath = readOption("--config-path")
-  ?? readOption("-ConfigPath")
-  ?? join(process.env.APPDATA ?? "", "Claude", "claude_desktop_config.json");
+const configPath = explicitConfigPath
+  ?? (requestedClient === "codex" ? defaultCodexConfigPath : defaultClaudeConfigPath);
 const expectedProfile = readOption("--expected-profile") ?? readOption("-ExpectedProfile");
 const expectedHostTransport = readOption("--expected-host-transport") ?? readOption("-ExpectedHostTransport");
 const nodeCommandResolution = resolveNodeCommand(readNodeCommandCandidates());
@@ -21,10 +24,12 @@ const nodeCommandLookupError = nodeCommandResolution.error;
 
 function readOption(name) {
   const index = argv.indexOf(name);
-  if (index === -1) {
-    return null;
+  if (index !== -1) {
+    return argv[index + 1] ?? null;
   }
-  return argv[index + 1] ?? null;
+  const prefix = `${name}=`;
+  const inline = argv.find((item) => item.startsWith(prefix));
+  return inline ? inline.slice(prefix.length) : null;
 }
 
 function readNodeCommandCandidates() {
@@ -65,6 +70,13 @@ function resolveNodeCommand(lookup) {
 
 const allowedProfiles = new Set(["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
 const allowedHostTransports = new Set(["named-pipe", "exec-probe"]);
+const serverEntryMarkers = [
+  { key: "stdioTransportImport", pattern: "@modelcontextprotocol/sdk/server/stdio.js" },
+  { key: "stdioTransport", pattern: "StdioServerTransport" },
+  { key: "serverConnect", pattern: "server.connect(transport)" },
+  { key: "directExecutionGuard", pattern: "pathToFileURL(process.argv[1])" },
+  { key: "mainCatch", pattern: "main().catch" }
+];
 const issues = [];
 const nextActions = [];
 
@@ -91,6 +103,9 @@ function psQuote(value) {
 }
 
 function installCommand() {
+  if (clientTarget.configFormat === "codex-toml") {
+    return `Update ${configPath} with [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session.`;
+  }
   return [
     "powershell",
     "-NoProfile",
@@ -110,6 +125,26 @@ function installCommand() {
 
 function normalizePath(value) {
   return String(value ?? "").replace(/\\/g, "/").toLowerCase();
+}
+
+function clientTargetForPath(path) {
+  const normalizedPath = normalizePath(path);
+  const defaultClaudeSelected = normalizedPath === normalizePath(defaultClaudeConfigPath);
+  const defaultCodexSelected = normalizedPath === normalizePath(defaultCodexConfigPath);
+  const codexSelected = requestedClient === "codex" || (requestedClient === "auto" && defaultCodexSelected);
+  const defaultConfigPathSelected = codexSelected ? defaultCodexSelected : defaultClaudeSelected;
+  return {
+    client: codexSelected
+      ? "codex"
+      : (defaultClaudeSelected ? "claude-desktop" : "custom-mcpServers-json"),
+    configFormat: codexSelected ? "codex-toml" : "mcpServers-json",
+    serverName: "windows-control-mcp",
+    defaultConfigPath: defaultConfigPathSelected,
+    defaultConfigPathKind: codexSelected ? "codex-config-toml" : "claude-desktop-config-json",
+    configPath: path,
+    sessionReloadRequired: true,
+    currentSessionInspected: false
+  };
 }
 
 function valueIncludesPath(value, expectedPath) {
@@ -134,6 +169,209 @@ function commandMatches(command) {
     || leaf === "node"
     || leaf === "node.exe"
     || leaf === "node.cmd";
+}
+
+function normalizeAutomationProfile(entryEnv) {
+  const rawProfile = typeof entryEnv.WINDOWS_CONTROL_MCP_PROFILE === "string"
+    ? entryEnv.WINDOWS_CONTROL_MCP_PROFILE.toLowerCase()
+    : "manual";
+  const legacyFullAuto = rawProfile === "full-auto";
+  const trustedFullAuto = entryEnv.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1" || legacyFullAuto;
+  return {
+    trustedFullAuto,
+    automationProfile: trustedFullAuto ? "dev-auto" : rawProfile
+  };
+}
+
+function stripTomlComment(line) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === quote && !(quote === "\"" && line[index - 1] === "\\")) {
+        quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === "\"") {
+      quote = char;
+      continue;
+    }
+    if (char === "#") {
+      return line.slice(0, index);
+    }
+  }
+  return line;
+}
+
+function parseTomlString(value) {
+  const text = String(value ?? "").trim();
+  if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith("\"") && text.endsWith("\""))) {
+    const body = text.slice(1, -1);
+    return text.startsWith("'")
+      ? body
+      : body.replace(/\\(["\\])/g, "$1");
+  }
+  return text;
+}
+
+function splitTomlList(value) {
+  const items = [];
+  let current = "";
+  let quote = null;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote) {
+      current += char;
+      if (char === quote && !(quote === "\"" && value[index - 1] === "\\")) {
+        quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === "\"") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === ",") {
+      if (current.trim()) {
+        items.push(current.trim());
+      }
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (quote) {
+    throw new Error("Unterminated TOML string in array value.");
+  }
+  if (current.trim()) {
+    items.push(current.trim());
+  }
+  return items;
+}
+
+function parseTomlValue(value) {
+  const text = stripTomlComment(value).trim();
+  if (text.startsWith("[") && text.endsWith("]")) {
+    return splitTomlList(text.slice(1, -1)).map((item) => parseTomlValue(item));
+  }
+  if (text === "true") {
+    return true;
+  }
+  if (text === "false") {
+    return false;
+  }
+  return parseTomlString(text);
+}
+
+function parseTomlPath(value) {
+  return splitTomlList(String(value ?? "").replace(/\./g, ","))
+    .map((part) => parseTomlString(part))
+    .filter(Boolean);
+}
+
+function parseTomlTablePath(value) {
+  const parts = [];
+  let current = "";
+  let quote = null;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote) {
+      current += char;
+      if (char === quote && !(quote === "\"" && value[index - 1] === "\\")) {
+        quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === "\"") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === ".") {
+      if (current.trim()) {
+        parts.push(parseTomlString(current.trim()));
+      }
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (quote) {
+    throw new Error("Unterminated TOML table path string.");
+  }
+  if (current.trim()) {
+    parts.push(parseTomlString(current.trim()));
+  }
+  return parts;
+}
+
+function parseCodexTomlConfig(text) {
+  const config = { mcpServers: {} };
+  let current = null;
+  for (const [lineIndex, rawLine] of text.replace(/^\uFEFF/, "").split(/\r?\n/).entries()) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) {
+      continue;
+    }
+    const tableMatch = /^\[([^\]]+)\]$/.exec(line);
+    if (tableMatch) {
+      const parts = parseTomlTablePath(tableMatch[1]);
+      current = null;
+      if (parts[0] === "mcp_servers" && parts[1]) {
+        const serverName = parts[1];
+        config.mcpServers[serverName] ??= {};
+        if (parts.length === 2) {
+          current = config.mcpServers[serverName];
+        } else if (parts.length === 3 && parts[2] === "env") {
+          config.mcpServers[serverName].env ??= {};
+          current = config.mcpServers[serverName].env;
+        }
+      }
+      continue;
+    }
+    if (!current) {
+      continue;
+    }
+    const assignmentMatch = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+    if (!assignmentMatch) {
+      throw new Error(`Unsupported TOML assignment at line ${lineIndex + 1}.`);
+    }
+    current[assignmentMatch[1]] = parseTomlValue(assignmentMatch[2]);
+  }
+  return config;
+}
+
+function inspectServerEntry(path) {
+  const status = {
+    path,
+    exists: false,
+    isFile: false,
+    sizeBytes: null,
+    valid: false,
+    missingMarkers: serverEntryMarkers.map((marker) => marker.key)
+  };
+  if (!existsSync(path)) {
+    return status;
+  }
+  status.exists = true;
+  const stat = statSync(path);
+  status.isFile = stat.isFile();
+  status.sizeBytes = status.isFile ? stat.size : null;
+  if (!status.isFile || stat.size <= 0) {
+    return status;
+  }
+  try {
+    const text = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+    status.missingMarkers = serverEntryMarkers
+      .filter((marker) => !text.includes(marker.pattern))
+      .map((marker) => marker.key);
+    status.valid = status.missingMarkers.length === 0;
+  } catch (error) {
+    status.readError = error instanceof Error ? error.message : String(error);
+  }
+  return status;
 }
 
 const filesToScan = [
@@ -182,9 +420,20 @@ for (const dir of ["packages", "scripts"]) {
   }
 }
 
-if (!existsSync(serverPath)) {
+const serverEntry = inspectServerEntry(serverPath);
+const clientTarget = clientTargetForPath(configPath);
+if (!serverEntry.exists) {
   addIssue("server_missing", "MCP server build output is missing.", { path: serverPath });
   addNextAction("build-typescript", "corepack pnpm build:ts", "server_missing");
+} else if (!serverEntry.valid) {
+  addIssue("server_entry_invalid", "MCP server build output is not a runnable stdio server entry.", {
+    path: serverPath,
+    isFile: serverEntry.isFile,
+    sizeBytes: serverEntry.sizeBytes,
+    missingMarkers: serverEntry.missingMarkers,
+    readError: serverEntry.readError ?? null
+  });
+  addNextAction("build-typescript", "corepack pnpm build:ts", "server_entry_invalid");
 }
 
 if (activeFileOffenders.length > 0) {
@@ -201,10 +450,16 @@ if (!configExists) {
 } else {
   try {
     const configText = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
-    config = JSON.parse(configText);
+    config = clientTarget.configFormat === "codex-toml"
+      ? parseCodexTomlConfig(configText)
+      : JSON.parse(configText);
   } catch (error) {
     configParseError = error instanceof Error ? error.message : String(error);
-    addIssue("config_parse_failed", "Client config JSON could not be parsed.", { path: configPath, error: configParseError });
+    addIssue("config_parse_failed", "Client config could not be parsed.", {
+      path: configPath,
+      configFormat: clientTarget.configFormat,
+      error: configParseError
+    });
   }
 }
 
@@ -216,7 +471,9 @@ let automationProfile = null;
 let hostTransport = null;
 
 if (config && !entry) {
-  addIssue("entry_missing", "Client config does not contain mcpServers.windows-control-mcp.", { path: "mcpServers.windows-control-mcp" });
+  addIssue("entry_missing", "Client config does not contain windows-control-mcp.", {
+    path: clientTarget.configFormat === "codex-toml" ? "mcp_servers.windows-control-mcp" : "mcpServers.windows-control-mcp"
+  });
   addNextAction("install-client-config", installCommand(), "entry_missing");
 }
 
@@ -229,12 +486,9 @@ if (entry) {
   const entryArgs = Array.isArray(entry.args) ? entry.args.map((item) => String(item)) : [];
   const argsMatch = entryArgs.some((arg) => normalizePath(arg) === normalizePath(serverPath));
   const entryEnv = entry.env && typeof entry.env === "object" ? entry.env : {};
-  trustedFullAuto = entryEnv.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO === "1";
-  automationProfile = trustedFullAuto
-    ? "dev-auto"
-    : typeof entryEnv.WINDOWS_CONTROL_MCP_PROFILE === "string"
-      ? entryEnv.WINDOWS_CONTROL_MCP_PROFILE
-      : "manual";
+  const normalizedProfile = normalizeAutomationProfile(entryEnv);
+  trustedFullAuto = normalizedProfile.trustedFullAuto;
+  automationProfile = normalizedProfile.automationProfile;
   hostTransport = typeof entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT === "string"
     ? entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT
     : null;
@@ -270,6 +524,7 @@ if (entry) {
 const invalidEntryCodes = ["old_client_source_path", "command_mismatch", "server_path_mismatch", "profile_invalid", "profile_mismatch", "host_transport_invalid", "host_transport_mismatch"];
 const hasInvalidEntry = issues.some((issue) => invalidEntryCodes.includes(issue.code));
 const hasServerMissing = issues.some((issue) => issue.code === "server_missing");
+const hasServerEntryInvalid = issues.some((issue) => issue.code === "server_entry_invalid");
 const hasNodeCommandUnresolved = issues.some((issue) => issue.code === "node_command_unresolved");
 
 const configStatus = !configExists
@@ -282,9 +537,11 @@ const configStatus = !configExists
         ? "entry-invalid"
         : hasServerMissing
           ? "server-missing"
-          : hasNodeCommandUnresolved
-            ? "node-command-unresolved"
-            : "configured";
+          : hasServerEntryInvalid
+            ? "server-entry-invalid"
+            : hasNodeCommandUnresolved
+              ? "node-command-unresolved"
+              : "configured";
 
 if (hasInvalidEntry) {
   addNextAction("reinstall-client-config", installCommand(), "entry-invalid");
@@ -309,6 +566,8 @@ const result = {
   command: nodeCommand,
   args: [serverPath],
   configPath,
+  clientTarget,
+  serverEntry,
   configExists,
   configStatus,
   hasOldOpenClawPath: activeFileOffenders.length > 0 || clientConfigHasOldOpenClawPath,

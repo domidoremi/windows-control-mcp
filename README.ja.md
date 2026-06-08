@@ -88,6 +88,10 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 - `summary` と `summary.evidence` は side-effect lists を `sideEffectCount` と境界付き `sideEffectsPreview` として公開しなければなりません。完全な `sideEffects` arrays は、ネストされた `planSummary.sideEffects` と `policyClassification.sideEffects` を含めて、`standard` と `debug` にのみ保持しなければなりません。
 - `summary.evidence` は object-shaped runtime evidence を raw selectors または provider payloads として返してはなりません。`query` と `providerEvidence` は `{ type, keyCount, keysPreview }` を返し、`requested` provider lists は count と境界付き preview fields を返し、`guardBounds` と `bounds` は `left`、`top`、`width`、`height` のみを返さなければなりません。
 - `standard` は構造化 `data` と完全な evidence を返します。`debug` は完全な実行時詳細を保持し、summary も追加します。
+- `tools/list` は各 visible tool に input schema、安定した `outputSchema`、SDK annotations、および `windows-control-mcp/*` metadata の `capability`、`provider`、`risk`、`defaultVisible`、任意の `enableEnv` を公開しなければなりません。
+- MCP SDK annotations は read と observe tools を `readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true` として mark しなければなりません。その他の tools は `destructiveHint=true` を設定しなければなりません。
+- `tools/call` は境界付き JSON `ToolResult` を text content と `structuredContent` の両方で返さなければなりません。`structuredContent` は parsed text payload と一致しなければならず、client がどちらの MCP response path を使用しても output-budget または evidence-level metadata を失ってはなりません。
+- `check:smoke-contract` は `outputSchema`、annotations、`structuredContent` parity、`validation_failed` error-code evidence の stdio smoke coverage を保持しなければなりません。
 - `automation.step` は `resolve`、任意の `action`、任意の `verify`、任意の `budget`、任意の `dryRun`、任意の `expectedPlanId`、任意の `idempotencyKey`、任意の `goal`、任意の `reason` を受け取ります。`planId`、`planAccepted`、`idempotencyKey`、`planSummary`、`planDiff`、`auditSummary`、`recoverySummary`、`executionSummary`、`resolvedTarget`、`actionResult`、`verification`、`verificationStatus`、`verificationChecks`、`stepResults`、`plannedStepResults`、`budget`、`plannedSteps`、`plannedScreenshots`、`auditRequired`、`policyClassification` を返します。
 - 同じ runtime インスタンスで同じ `idempotencyKey` が同じ現在の `planId` と再利用された場合、`automation.step` は保存済みの完了結果を返し、`replay=true` を設定しなければなりません。
 - 同じ `idempotencyKey` が異なる現在の `planId` と再利用された場合、`automation.step` は内部ステップを実行する前に `validation_failed` を返さなければなりません。
@@ -137,7 +141,10 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 - Preflight `capability_disabled` と `intrusive_ack_required` failures は、ツール実行が始まる前にコンパクトな `planSummary`、`auditSummary`、`recoverySummary`、`executionSummary` evidence を含めなければなりません。これらの summary は `auditSummary.state=skipped-plan-blocked`、`executionSummary.state=blocked` を設定し、capability 有効化、acknowledgement 送信、reason 提供に必要な次の input path を公開しなければなりません。無効な hidden-tool evidence は `explicitEnvOnly`、`profileGateable`、`profileGateProfiles` を公開し、呼び出し元が env-only tool に profile escalation を試みないようにしなければなりません。無効な hidden-tool の `recoverySummary` も同じ `profileGateProfiles` を公開しなければなりません。Summary evidence は `profileGateProfileCount` と `profileGateProfilesPreview` を返し、完全な配列を返してはなりません。
 - 低影響アクションがポインター、キーボード、前面化、復元フォールバックを必要とする場合、`intrusive_fallback_required` を返します。
 - Provider 境界で拒否された場合、`permission_boundary` を返します。
+- Visible MCP tool call の arguments が公開済み `inputSchema` と一致しない場合、runtime 実行前に構造化 `validation_failed` を返し、`inputPath`、`validationReason`、`expected`、`actual` を境界付き evidence として公開しなければなりません。
+- 未知の MCP tool 呼び出しは、`error.capability=unknown`、`error.recoverable=false` を含む構造化 `validation_failed` を返し、`nextAction` で `capabilities.list` または `tools/list` の使用を指示しなければなりません。
 - Provider が欠落、クラッシュ、タイムアウト、不対応、未設定の場合、`provider_unavailable` を返します。
+- 捕捉されなかった MCP adapter または runtime 例外は、構造化された `internal_error` を返し、`server.onerror` で例外を報告しなければなりません。非構造化 protocol failure として公開してはなりません。
 - 最小化ウィンドウまたは信頼できないスクリーンショット経路は、`captureReliable=false` と `fallbackRequired=true` を返します。
 - `automation.step` は最初に失敗した内部ステップで停止し、監査が必要な場合は `stoppedAt`、`stepResults`、`failedTraceId`、存在する場合の `actionPreflight`、監査証跡を記録しなければなりません。
 - `automation.step` の停止 failure は、`state=stopped` のコンパクトな `executionSummary` evidence を含み、`stepsRun`、`stoppedAt`、`failedStep`、`failedTraceId`、`errorCode` を含めなければなりません。
@@ -194,11 +201,15 @@ corepack pnpm build:ts
 corepack pnpm build:host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -Apply
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
+corepack pnpm check:codex-config
+corepack pnpm check:agent-session
 ```
 
-インストーラーは現在のマシン用のクライアントエントリを書き込みます。対象マシンの Node パスを解決し、ビルド済み MCP サーバーを指し、ローカルクライアント向けに `desktop-auto` を有効化し、named-pipe Host 伝送を選択します。より広い自動化 profile をインストールする場合は `-Profile input-auto`、`-Profile system-auto`、`-Profile dev-auto` を使用します。
+インストーラーは現在のマシン用の JSON `mcpServers` クライアントエントリを書き込みます。対象マシンの Node パスを解決し、ビルド済み MCP server file が readable stdio entry であることを検証し、dry-run と apply output に `serverEntry` evidence を返し、`mcpServers` JSON config path の `clientTarget` evidence を返し、既定では Claude Desktop config path を対象にし、custom `-ConfigPath` targets を `custom-mcpServers-json` として記録し、既に実行中の AI/agent session は client configuration を reload するまで server を利用できないため `sessionReloadRequired=true` を設定します。ローカルクライアント向けに `desktop-auto` を有効化し、named-pipe Host 伝送を選択します。より広い自動化 profile をインストールする場合は `-Profile input-auto`、`-Profile system-auto`、`-Profile dev-auto` を使用します。`install-dev.ps1` は Codex `config.toml` に書き込んではなりません。Codex は `[mcp_servers.windows-control-mcp]` TOML config を使用します。
 
-`check-client-config` は machine-readable な `configStatus`、`issues`、`nextActions`、`expectedEntry`、`observedEntry` fields を返します。Build output、client config、command、server path、automation profile、または host transport が期待される local installation state と一致しない場合、`-Strict` は non-zero で終了しなければなりません。`configStatus` values は `configured`、`node-command-unresolved`、`server-missing`、`missing-config`、`parse-error`、`missing-entry`、`entry-invalid` です。`node-command-unresolved` は `node_command_unresolved` を記録し、`fix-node-path` を返します。`server-missing` は `server_missing` を記録し、`build-typescript` を返します。`entry-invalid` は `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid`、`host_transport_mismatch` を対象にします。旧 path diagnostics は `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount`、`activeFileOldOpenClawPathLocations` を公開します。
+`check-client-config` は machine-readable な `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry`、`observedEntry` fields を返します。`clientTarget` は `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired`、`currentSessionInspected=false` を返します。これは config file target を診断し、現在実行中の AI/agent session が既に server を読み込んだとは主張しません。既定の対象は Claude Desktop JSON です。`--client codex` は `$HOME\.codex\config.toml` を対象にし、`client=codex` と `configFormat=codex-toml` を返し、`[mcp_servers.windows-control-mcp]` とその `.env` table を読み取ります。`check:codex-config` は現在のマシンで Codex TOML diagnostic を実行します。Build output、MCP stdio server entry shape、client config、command、server path、automation profile、または host transport が期待される local installation state と一致しない場合、`-Strict` は non-zero で終了しなければなりません。`WINDOWS_CONTROL_MCP_PROFILE=full-auto` または `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` を含む旧 client entry は、observed `automationProfile=dev-auto` と `trustedFullAuto=true` に正規化されます。`configStatus` values は `configured`、`node-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry`、`entry-invalid` です。`node-command-unresolved` は `node_command_unresolved` を記録し、`fix-node-path` を返します。`server-missing` は `server_missing` を記録し、`build-typescript` を返します。`server-entry-invalid` は built server file が readable stdio MCP entry ではない場合に `server_entry_invalid` を記録し、`build-typescript` を返します。`entry-invalid` は `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid`、`host_transport_mismatch` を対象にします。旧 path diagnostics は `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount`、`activeFileOldOpenClawPathLocations` を公開します。
+
+`check:agent-session` は client config diagnostic と現在のマシンの runtime process evidence を返します。Client-surface evidence が渡されない場合、`currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、bounded `runtimeProcesses`、`launcherProcessCount`、bounded `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings`、`currentSessionToolListInspected=false` を報告します。Duplicate runtime process evidence と missing runtime evidence は既定では success blocker ではなく warnings として報告されます。この script は config files と OS processes を検査できますが、現在実行中の AI/agent conversation の tool list が MCP server を既に含むとは主張してはなりません。Client restart 後、active tool namespace は client surface で検証しなければなりません。Caller が `--client-tool-list-json <path>` を指定すると、script は caller-supplied tool-list evidence を検査し、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、`client_surface_required_tools_missing` で必須 entry tool の有無を報告します。
 
 別マシンの `claude_desktop_config.json` をコピーすることはサポートされません。各対象マシンでローカルインストールを実行しなければなりません。
 
@@ -213,6 +224,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.
     "WINDOWS_CONTROL_MCP_HOST_TRANSPORT": "named-pipe"
   }
 }
+```
+
+Codex クライアントは TOML を使用します。
+
+```toml
+[mcp_servers.windows-control-mcp]
+type = "stdio"
+command = "C:\\Path\\To\\node.exe"
+args = ['C:\Path\To\windows-control-mcp\packages\mcp\dist\src\server.js']
+
+[mcp_servers.windows-control-mcp.env]
+WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
+WINDOWS_CONTROL_MCP_HOST_TRANSPORT = "named-pipe"
 ```
 
 ## 設定項目
@@ -235,6 +259,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.
 基線検証：
 
 ```powershell
+corepack pnpm check:validation-matrix
+corepack pnpm check:validation-self-test
+corepack pnpm check:diff-whitespace
+corepack pnpm check:workspace
+corepack pnpm check:workspace-self-test
+corepack pnpm check:script-references
+corepack pnpm check:script-references-self-test
+corepack pnpm check:smoke-contract
+corepack pnpm check:smoke-contract-self-test
+corepack pnpm check:workflow-recovery-contract
+corepack pnpm check:workflow-recovery-contract-self-test
+corepack pnpm check:provider-host-contract
+corepack pnpm check:provider-host-contract-self-test
+corepack pnpm check:readme-commands
+corepack pnpm check:readme-commands-self-test
+corepack pnpm check:client-config-parity-self-test
+corepack pnpm check:install-diagnostics-contract
+corepack pnpm check:install-diagnostics-contract-self-test
+corepack pnpm check:agent-readiness
+corepack pnpm check:agent-readiness-self-test
+corepack pnpm check:lightweight
+corepack pnpm check:typescript-unit
+corepack pnpm check:core-smoke
+corepack pnpm check:host-provider
+corepack pnpm check:all
 corepack pnpm build:ts
 corepack pnpm build:host
 corepack pnpm test
@@ -243,9 +292,33 @@ corepack pnpm smoke:host-named-pipe
 corepack pnpm smoke:optional
 corepack pnpm smoke:install-rollback
 corepack pnpm check:client-config
+corepack pnpm check:codex-config
+corepack pnpm check:agent-session
+corepack pnpm check:agent-session-self-test
+corepack pnpm check:publication-self-test
 ```
 
-`smoke:install-rollback` は install、rollback、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、configured-state diagnostics、node-command-unresolved diagnostics、missing-config diagnostics、missing-entry diagnostics、parse-error diagnostics、stale path diagnostics、invalid profile/transport diagnostics、expected profile/transport mismatch diagnostics、server-missing diagnostics、strict-mode non-zero failure behavior を検証しなければなりません。
+`check:validation-matrix` は long-term execution tracks、summary counts、validation phases、aggregate validation entrypoints、phase-reachable commands、package script coverage、phase script mapping、schema uniqueness diagnostics、resource-state read attempts、matrix issues を返します。存在する package scripts のみを参照し、track ids、phase ids、phase scripts が unique であり、各 phase 内の commands も unique であることを検証し、すべての track acceptance command が validation phase から到達可能であることを検証し、resource self-state JSON の一時的な parse failure は `readError` を返す前に retry し、medium/high `resource_state_missing` issues に `readAttempts`/`readError` を含め、phase entrypoint package scripts が宣言された matrix phase と resource allowance を実行すること、aggregate entrypoint package scripts が宣言された matrix mode と resource allowance を実行することを検証し、workspace filter が project に一致しない commands を phase failure として扱い、lightweight checks と Host/Provider release validation を分離しなければなりません。`check:validation-self-test` は matrix describe and summary contract、schema duplicate detection、resource gates、run-all resource gates、run-all phase/run mode conflict detection、BOM-tolerant self-state parsing、invalid self-state retry evidence、invalid medium self-state issue evidence、missing package-script detection、unreachable acceptance-command detection、phase-script mismatch detection、aggregate-script mismatch detection、expected validation script-file detection、no-projects failure normalization を検証しなければなりません。`check:diff-whitespace` は `git diff --check` を実行し、whitespace errors と conflict markers を lightweight phase failure にしなければなりません。`check:workspace` は pinned pnpm package manager、root type=module、root Node engine、root lockfile boundary、workspace selector、shared NodeNext tsconfig compiler options、workspace package version consistency、workspace package manifests、package tsconfig extends/rootDir/outDir/include contracts を検証しなければなりません。`check:workspace-self-test` は package-manager、root type=module、Node engine、shared NodeNext tsconfig、package-version、lockfile、selector、package-build、package tsconfig failure paths を検証しなければなりません。`check:script-references` は package scripts が参照する local `scripts/*.mjs`、PowerShell script files、PowerShell-command local script files、Host project files、filtered pnpm-exec local script files、pnpm -C/--dir cwd-selected local script files と、各 `pnpm` command が選択した root、workspace、package scope で呼び出された package scripts の存在を検証し、generated dist outputs と test globs は無視しなければなりません。`check:script-references-self-test` は missing Node、filtered pnpm-exec Node、pnpm -C/--dir exec Node、PowerShell-command Node、chained Node、chained PowerShell、chained dotnet project、workspace package Node、PowerShell、dotnet project、package-script、root-scope package-script、pnpm -C package-script、outside-root、outside-pnpm-dir failure paths を検証しなければなりません。`check:smoke-contract` は `scripts/smoke.mjs` が default と dev/full-auto MCP stdio client coverage、ToolResult output schema checks、metadata checks、structuredContent parity、unknown-tool validation、argument validation、hidden-tool gating、full-auto exec coverage、agent lifecycle coverage を保持することを検証しなければなりません。`check:smoke-contract-self-test` は complete-contract、missing-script、missing-stdio-marker、missing-structuredContent-marker failure paths を検証しなければなりません。`check:workflow-recovery-contract` は `workflow.run` の `expectedPlanId`、`idempotencyKey`、`recoveryPatches`、`innerRecoveryWorkflowInputPatches` contract markers を保持し、plan identity、replay、audit provenance、recovery-patch handoff を検証しなければなりません。`check:provider-host-contract` は `provider.health`、`windows-host`、DOM、Maa、`captureReliable`、`fallbackRequired` contract markers が runtime、unit coverage、MCP summary coverage、provider/host smoke entrypoints に残っていることを検証しなければなりません。`check:readme-commands` は localized README の `corepack pnpm` command sets が同期され、validation-matrix aggregate entrypoints、phase entrypoints、track acceptance commands、matrix summary contract、matrix resource policy、internal workspace dependency、workflow recovery coverage、provider/host coverage、publication metadata contracts の required prose markers を含み、package scripts または許可済み pnpm builtins のみを参照することを検証しなければなりません。`check:readme-commands-self-test` は unknown-command、localized-mismatch、missing-required-command、missing required prose marker、missing matrix aggregate-entrypoint、missing matrix phase-entrypoint、missing matrix acceptance-command、missing matrix describe tracks、missing matrix describe summary、matrix describe summary mismatch、missing/mismatched matrix resource policy failure paths を検証しなければなりません。`check:client-config-parity-self-test` は Node と PowerShell の client-config checker が configured、legacy full-auto、invalid-entry、invalid-server-entry、missing-config fixtures で status と evidence shape の parity を保つことを検証しなければなりません。`check:lightweight` は lightweight phase を serial に実行し、より重い gates を開始する前に `check:validation-matrix`、`check:validation-self-test`、`check:diff-whitespace`、`check:workspace-self-test`、`check:workspace`、`check:script-references-self-test`、`check:script-references`、`check:smoke-contract-self-test`、`check:smoke-contract`、`check:workflow-recovery-contract-self-test`、`check:workflow-recovery-contract`、`check:provider-host-contract-self-test`、`check:provider-host-contract`、`check:readme-commands-self-test`、`check:readme-commands`、`check:client-config-parity-self-test`、`check:publication-self-test`、`check:publication`、`check:client-config` を完了しなければなりません。`check:all` は `validation-matrix --run-all --allow-resource high` によりすべての validation phase を serial に実行し、high host/provider phase の前に `risk=ok` の resource preflight evidence を必要とします。
+
+`check:smoke-contract` は MCP catalog unit coverage により `internal_error` adapter failure coverage と `server.onerror` reporting も検証しなければなりません。
+
+`check:agent-readiness` は agent integration readiness markers を検証し、agent decision stdio simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId`、`idempotencyKey`、dangerous tools hidden by default、risk annotations、summary evidence、real stdio-client smoke coverage、discovery recovery、provider diagnostics、accepted plan retries、`idempotencyKey` evidence を保持しなければなりません。`check:agent-readiness-self-test` は complete-contract、missing-file、missing response-control、missing discovery-hint、missing MCP output-budget、missing unit-recovery、missing smoke plan-marker、missing agent-decision smoke-marker failure paths を検証しなければなりません。
+
+`check:validation-matrix --describe` は package script classification、unclassified package scripts、reachable validation coverage、sufficient resource coverage を返し、supporting/manual package scripts が matrix validation surface から外れないことを検証しなければなりません。さらに `expectedScriptFiles`、`packageCheckScriptFileReferences`、空の `untrackedCheckScriptFileReferences` を公開し、追跡されていない check-script file references は `untracked_check_script_file` として失敗しなければなりません。
+
+`check:script-references` は cwd-selected pnpm syntax として `pnpm -C/--dir/--dir=` をすべて扱い、local file references と package scope invocations を選択された directory から解決しなければなりません。
+
+`check:workspace` は internal `@windows-control-mcp/*` dependency targets も検証し、internal workspace dependency specs が `workspace:*` を使用することを要求し、root toolchain と workspace packages の validated dependency versions を保持しなければなりません。
+
+`check:validation-matrix --describe` は runnable resource policy を公開しなければなりません。これには default low-resource allowance、serial execution、medium self-state requirement、600-second self-state max age、high `risk=ok` requirement、danger-risk による non-low phases の blocking を含めます。Self-state evidence が policy limit より古い場合、medium と high phases は commands を実行する前に `resource_state_stale` を返さなければなりません。`check:readme-commands` は、その describe resource policy が missing または mismatched の場合に失敗しなければなりません。
+
+Phase entrypoints は `check:lightweight`、`check:typescript-unit`、`check:core-smoke`、`check:host-provider` です。Aggregate entrypoint は `check:all` です。Medium と high resource phases は、resource preflight が許可した後でのみ実行しなければなりません。
+
+`smoke:install-rollback` は install、rollback、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、configured-state diagnostics、`clientTarget` metadata、`sessionReloadRequired` diagnostics、`codex-toml` target diagnostics、runtime process diagnostics、`sessionReadinessStatus` diagnostics、`processPreviewLimit` diagnostics、`runtimeProcessListTruncated` diagnostics、`launcherProcessListTruncated` diagnostics、`warningCount` diagnostics、duplicate runtime process diagnostics、`currentSessionToolListInspected=false` boundary evidence、`--client-tool-list-json` client-surface diagnostics、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、node-command-unresolved diagnostics、missing-config diagnostics、missing-entry diagnostics、parse-error diagnostics、stale path diagnostics、invalid profile/transport diagnostics、expected profile/transport mismatch diagnostics、server-missing diagnostics、server-entry-invalid diagnostics、strict-mode non-zero failure behavior を検証しなければなりません。`check:install-diagnostics-contract` は lightweight validation でこれらの diagnostics markers を保持しなければなりません。
+
+`check:lightweight` は README command guard の前に `check:workflow-recovery-contract-self-test` と `check:workflow-recovery-contract` を実行し、publication boundary checks の前に `check:install-diagnostics-contract-self-test` と `check:install-diagnostics-contract` を実行しなければなりません。
+
+`check:provider-host-contract` は high-resource Provider smoke の前に、provider.health、windows-host status evidence、DOM/CDP Provider coverage、Maa Provider coverage、captureReliable/fallbackRequired reliability fields、minimized-window policy、host/provider smoke entrypoints の low-resource static coverage を保持しなければなりません。
 
 Provider 別検証：
 
@@ -263,11 +336,11 @@ corepack pnpm smoke:maa-native-win32
 公開検証：
 
 ```powershell
-git ls-files | Where-Object { $_ -match '(^docs/|\.md$)' }
-git check-ignore -v AGENTS.md WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md docs/evidence/RECOVERY_EVIDENCE.md
+corepack pnpm check:publication
+corepack pnpm check:publication-self-test
 ```
 
-公開検証は、追跡中の Markdown 文書として本地化 README ファイルのみを返し、内部文書が ignore 対象であることを示さなければなりません。
+`check:publication` は machine-readable な `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary`、`issues` を返します。追跡中の Markdown 文書として本地化 README ファイルのみを返し、`.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json`、`docs/evidence/RECOVERY_EVIDENCE.md` を ignore 対象かつ untracked として示さなければなりません。Workspace root package は `private=true` を維持し、検証済み Node engine range と git repository metadata source を宣言しなければなりません。検出されたすべての `packages/*` workspace package は `private` を明示し、publishable package は type=module、一致する Node engine metadata、package directory 付き root git repository metadata、root license source が存在する場合のみ license metadata、access、registry、tag、provenance controls に限定された任意の `publishConfig`、期待された CLI command と path のみを公開する approved `bin` object、および `dist/` を含み source、docs、local agent context entries、それらの subpaths、root-outside paths、parent-traversal paths を除外し、宣言されたすべての `main`、`types`、`bin`、`exports` entrypoint を含み、entrypoint が source、docs、local agent context、absolute path、parent-traversal path を指さず、各 dist JavaScript `main` が一致する types entrypoint を宣言すること、宣言された root exports が package `main` と `types` に一致すること、各 `dist/*.js`、`dist/*.mjs`、`dist/*.cjs`、`dist/*.d.ts` entrypoint を存在する TypeScript source file に mapping する `files` allowlist を宣言しなければなりません。`check:publication-self-test` は temporary git repositories で README-only allowlist success、unexpected tracked docs failure、unignored internal-path failure、unignored Codex context failure、tracked internal-path failure、root package privacy and metadata failures、package private flag failure、package type=module failure、package Node engine failure、package repository failure、package publishConfig failure、package license source failure、package bin string form failure、package bin command-name failure、package bin path failure、unexpected package bin failure、missing required package bin failure、missing package files allowlist failure、forbidden package files entry/subpath/parent-traversal failure、outside package files entry failure、forbidden package entrypoint path failure、uncovered package entrypoint failure、missing dist entrypoint source failure、dynamically discovered package failure を検証しなければなりません。
 
 ## コントリビューション境界
 

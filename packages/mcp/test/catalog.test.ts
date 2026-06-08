@@ -1,17 +1,79 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { applyEvidenceLevel, DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, listMcpToolDefinitions, WindowsControlRuntime } from "@windows-control-mcp/core";
-import { createServer } from "../src/server.js";
+import { applyEvidenceLevel, DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, listMcpToolDefinitions, TOOL_ERROR_CODES, WindowsControlRuntime } from "@windows-control-mcp/core";
+import { createServer, WINDOWS_CONTROL_MCP_SERVER_CAPABILITIES, WINDOWS_CONTROL_MCP_SERVER_INFO } from "../src/server.js";
+
+type HealthCallPayload = {
+  data?: { agentAutoStart?: boolean };
+  evidenceLevel?: string;
+  outputBudget?: {
+    requestedMaxTokens?: number;
+    status?: string;
+    recommendedEvidenceLevel?: string;
+    canReduceEvidenceLevel?: boolean;
+    minimumEvidenceLevelReached?: boolean;
+  };
+};
+
+const toolResultRequiredFields = [
+  "ok",
+  "capability",
+  "provider",
+  "durationMs",
+  "traceId",
+  "stalenessMs",
+  "warnings",
+  "outputBudget",
+  "evidence",
+  "evidenceLevel"
+] as const;
+
+const toolResultOptionalFields = [
+  "warningCount",
+  "summary",
+  "data",
+  "error"
+] as const;
+
+const outputBudgetFields = [
+  "evidenceLevel",
+  "payloadBytes",
+  "estimatedTokens",
+  "estimateMethod",
+  "dataIncluded",
+  "summaryBytes",
+  "evidenceBytes",
+  "dataBytes",
+  "errorBytes",
+  "warningBytes",
+  "warningCount",
+  "requestedMaxTokens",
+  "status",
+  "recommendedEvidenceLevel",
+  "canReduceEvidenceLevel",
+  "minimumEvidenceLevelReached"
+] as const;
 
 test("mcp runtime exposes only the default catalog by default", () => {
   const runtime = new WindowsControlRuntime({});
   assert.deepEqual(runtime.listTools().map((tool) => tool.name), [...DEFAULT_TOOL_NAMES]);
+});
+
+test("mcp server identity and capabilities stay explicit", async () => {
+  const packageJson = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string };
+  assert.equal(WINDOWS_CONTROL_MCP_SERVER_INFO.name, "windows-control-mcp");
+  assert.equal(WINDOWS_CONTROL_MCP_SERVER_INFO.version, packageJson.version);
+  assert.deepEqual(WINDOWS_CONTROL_MCP_SERVER_CAPABILITIES, {
+    tools: {
+      listChanged: false
+    }
+  });
 });
 
 test("mcp call path returns json tool result", async () => {
@@ -111,7 +173,7 @@ test("mcp output budget hint reports over-budget evidence without truncating", a
 });
 
 test("mcp server applies maxOutputTokens from tool arguments", async () => {
-  const server = createServer();
+  const server = createServer({});
   const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -123,6 +185,48 @@ test("mcp server applies maxOutputTokens from tool arguments", async () => {
     assert.deepEqual(tools.tools.map((tool) => tool.name), [...DEFAULT_TOOL_NAMES]);
     for (const tool of tools.tools) {
       assert.equal(tool.inputSchema.properties?.maxOutputTokens && typeof tool.inputSchema.properties.maxOutputTokens === "object", true);
+      const outputSchema = tool.outputSchema as { type?: string; properties?: Record<string, unknown>; required?: string[] } | undefined;
+      assert.equal(outputSchema?.type, "object");
+      const outputBudgetSchema = outputSchema?.properties?.outputBudget as { properties?: Record<string, unknown>; required?: string[] } | undefined;
+      const errorSchema = outputSchema?.properties?.error as { properties?: Record<string, { enum?: string[] } | unknown>; required?: string[] } | undefined;
+      for (const field of toolResultRequiredFields) {
+        assert.equal(outputSchema?.required?.includes(field), true, `tool result schema should require ${field}`);
+        assert.equal(outputSchema?.properties?.[field] && typeof outputSchema.properties[field] === "object", true, `tool result schema should define ${field}`);
+      }
+      for (const field of toolResultOptionalFields) {
+        assert.equal(outputSchema?.required?.includes(field), false, `tool result schema should not require ${field}`);
+        assert.equal(outputSchema?.properties?.[field] && typeof outputSchema.properties[field] === "object", true, `tool result schema should define ${field}`);
+      }
+      assert.equal(outputBudgetSchema && typeof outputBudgetSchema === "object", true);
+      for (const field of outputBudgetFields) {
+        assert.equal(outputBudgetSchema?.properties?.[field] && typeof outputBudgetSchema.properties[field] === "object", true, `outputBudget schema should define ${field}`);
+        if (field !== "requestedMaxTokens") {
+          assert.equal(outputBudgetSchema?.required?.includes(field), true, `outputBudget schema should require ${field}`);
+        }
+      }
+      assert.equal(errorSchema && typeof errorSchema === "object", true);
+      for (const field of ["code", "recoverable"]) {
+        assert.equal(errorSchema?.required?.includes(field), true, `error schema should require ${field}`);
+      }
+      for (const field of [
+        "code",
+        "message",
+        "messageLength",
+        "messagePreview",
+        "capability",
+        "capabilityLength",
+        "capabilityPreview",
+        "provider",
+        "providerLength",
+        "providerPreview",
+        "recoverable",
+        "nextAction",
+        "nextActionLength",
+        "nextActionPreview"
+      ]) {
+        assert.equal(errorSchema?.properties?.[field] && typeof errorSchema.properties[field] === "object", true, `error schema should define ${field}`);
+      }
+      assert.deepEqual((errorSchema?.properties?.code as { enum?: string[] } | undefined)?.enum, [...TOOL_ERROR_CODES]);
     }
 
     const result = await client.callTool({
@@ -133,21 +237,400 @@ test("mcp server applies maxOutputTokens from tool arguments", async () => {
     const content = Array.isArray(result.content) ? result.content : [];
     const firstContent = content[0] as { type?: string; text?: string } | undefined;
     assert.equal(firstContent?.type, "text");
-    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as { data?: { agentAutoStart?: boolean }; outputBudget?: { requestedMaxTokens?: number; status?: string; recommendedEvidenceLevel?: string; canReduceEvidenceLevel?: boolean; minimumEvidenceLevelReached?: boolean } };
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as HealthCallPayload;
+    const structuredPayload = result.structuredContent as HealthCallPayload | undefined;
+    assert.deepEqual(structuredPayload, payload);
     assert.equal(payload.data?.agentAutoStart, false);
     assert.equal(payload.outputBudget?.requestedMaxTokens, 1);
     assert.equal(payload.outputBudget?.status, "over-budget");
     assert.equal(payload.outputBudget?.recommendedEvidenceLevel, "standard");
     assert.equal(payload.outputBudget?.canReduceEvidenceLevel, true);
     assert.equal(payload.outputBudget?.minimumEvidenceLevelReached, false);
+    assert.equal(structuredPayload?.data?.agentAutoStart, false);
+    assert.equal(structuredPayload?.evidenceLevel, "debug");
+    assert.equal(structuredPayload?.outputBudget?.requestedMaxTokens, 1);
+    assert.equal(structuredPayload?.outputBudget?.status, "over-budget");
   } finally {
     await client.close();
     await server.close();
   }
 });
 
+test("mcp server annotations reflect tool risk for visible profile tools", async () => {
+  const server = createServer({ WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" });
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const tools = await client.listTools();
+    const byName = new Map(tools.tools.map((tool) => [tool.name, tool]));
+    const expectedTools = listMcpToolDefinitions({ WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" });
+    assert.equal(byName.size, expectedTools.length);
+    for (const expectedTool of expectedTools) {
+      const actualTool = byName.get(expectedTool.name);
+      const readOnly = expectedTool.risk === "read" || expectedTool.risk === "observe";
+      assert.equal(Boolean(actualTool), true, `${expectedTool.name} should be listed`);
+      assert.equal(actualTool?.annotations?.readOnlyHint, readOnly, `${expectedTool.name} readOnlyHint`);
+      assert.equal(actualTool?.annotations?.destructiveHint, !readOnly, `${expectedTool.name} destructiveHint`);
+      assert.equal(actualTool?.annotations?.idempotentHint, readOnly, `${expectedTool.name} idempotentHint`);
+      assert.equal(actualTool?.annotations?.openWorldHint, expectedTool.provider !== "core", `${expectedTool.name} openWorldHint`);
+      assert.equal(actualTool?._meta?.["windows-control-mcp/risk"], expectedTool.risk, `${expectedTool.name} risk metadata`);
+      assert.equal(actualTool?._meta?.["windows-control-mcp/capability"], expectedTool.capability, `${expectedTool.name} capability metadata`);
+      assert.equal(actualTool?._meta?.["windows-control-mcp/provider"], expectedTool.provider, `${expectedTool.name} provider metadata`);
+      assert.equal(actualTool?._meta?.["windows-control-mcp/defaultVisible"], expectedTool.defaultVisible, `${expectedTool.name} defaultVisible metadata`);
+      if (expectedTool.enableEnv) {
+        assert.equal(actualTool?._meta?.["windows-control-mcp/enableEnv"], expectedTool.enableEnv, `${expectedTool.name} enableEnv metadata`);
+      } else {
+        assert.equal("windows-control-mcp/enableEnv" in (actualTool?._meta ?? {}), false, `${expectedTool.name} enableEnv metadata`);
+      }
+    }
+    assert.equal(byName.get("health")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("health")?.annotations?.destructiveHint, false);
+    assert.equal(byName.get("health")?.annotations?.idempotentHint, true);
+    assert.equal(byName.get("health")?._meta?.["windows-control-mcp/risk"], "read");
+    assert.equal(byName.get("health")?._meta?.["windows-control-mcp/capability"], "core.health");
+    assert.equal(byName.get("pointer.click")?.annotations?.readOnlyHint, false);
+    assert.equal(byName.get("pointer.click")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("pointer.click")?._meta?.["windows-control-mcp/provider"], "host");
+    assert.equal(byName.get("pointer.click")?._meta?.["windows-control-mcp/enableEnv"], "WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER");
+    assert.equal(byName.get("exec.run")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("exec.run")?._meta?.["windows-control-mcp/risk"], "exec");
+    assert.equal(byName.get("workflow.run")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("clipboard.set")?.annotations?.readOnlyHint, false);
+    assert.equal(byName.get("clipboard.set")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("clipboard.set")?.annotations?.openWorldHint, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server tools/list uses the injected runtime catalog", async () => {
+  const runtime = new WindowsControlRuntime({ WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" });
+  const server = createServer({}, runtime);
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name);
+    for (const hiddenName of HIDDEN_TOOL_NAMES) {
+      assert.equal(names.includes(hiddenName), true, `${hiddenName} should come from injected runtime catalog`);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server converts unexpected runtime errors into structured tool failures", async () => {
+  class ThrowingRuntime extends WindowsControlRuntime {
+    override async runTool(_name: string, _rawArgs: unknown = {}): Promise<never> {
+      throw new Error("unit runtime failure");
+    }
+  }
+
+  const runtime = new ThrowingRuntime({});
+  const server = createServer({}, runtime);
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const errors: Error[] = [];
+  server.onerror = (error) => {
+    errors.push(error);
+  };
+
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const result = await client.callTool({
+      name: "health",
+      arguments: { evidenceLevel: "debug" }
+    });
+    assert.equal(result.isError, true);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+      error?: { code?: string; capability?: string; provider?: string };
+      evidence?: { requestedTool?: string; errorMessage?: string };
+    };
+    assert.deepEqual(result.structuredContent, payload);
+    assert.equal(payload.error?.code, "internal_error");
+    assert.equal(payload.error?.capability, "mcp.adapter");
+    assert.equal(payload.error?.provider, "mcp");
+    assert.equal(payload.evidence?.requestedTool, "health");
+    assert.equal(payload.evidence?.errorMessage, "unit runtime failure");
+    assert.equal(errors[0]?.message, "unit runtime failure");
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server returns unknown tools as structured validation failures", async () => {
+  const server = createServer({});
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const result = await client.callTool({
+      name: "missing.tool",
+      arguments: { evidenceLevel: "debug" }
+    });
+    assert.equal(result.isError, true);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    assert.equal(firstContent?.type, "text");
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+      error?: { code?: string; capability?: string; provider?: string; recoverable?: boolean; nextAction?: string };
+      evidence?: { name?: string };
+      evidenceLevel?: string;
+      outputBudget?: { status?: string };
+    };
+    assert.deepEqual(result.structuredContent, payload);
+    assert.equal(payload.error?.code, "validation_failed");
+    assert.equal(payload.error?.capability, "unknown");
+    assert.equal(payload.error?.provider, "core");
+    assert.equal(payload.error?.recoverable, false);
+    assert.equal(payload.error?.nextAction, "Use capabilities.list or tools/list to inspect supported tools.");
+    assert.equal(payload.evidence?.name, "missing.tool");
+    assert.equal(payload.evidenceLevel, "debug");
+    assert.equal(payload.outputBudget?.status, "not-requested");
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server validates visible tool arguments against input schema", async () => {
+  const server = createServer({});
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    const result = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        query: { text: "Save" },
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(result.isError, true);
+    const content = Array.isArray(result.content) ? result.content : [];
+    const firstContent = content[0] as { type?: string; text?: string } | undefined;
+    assert.equal(firstContent?.type, "text");
+    const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+      error?: { code?: string; capability?: string; recoverable?: boolean; nextAction?: string };
+      evidence?: {
+        requestedTool?: string;
+        inputPath?: string;
+        validationReason?: string;
+        expected?: unknown;
+        actual?: unknown;
+      };
+      evidenceLevel?: string;
+    };
+    assert.deepEqual(result.structuredContent, payload);
+    assert.equal(payload.error?.code, "validation_failed");
+    assert.equal(payload.error?.capability, "target.resolve");
+    assert.equal(payload.error?.recoverable, true);
+    assert.equal(payload.error?.nextAction, "Fix the reported input path and retry the tool call.");
+    assert.equal(payload.evidence?.requestedTool, "target.resolve");
+    assert.equal(payload.evidence?.inputPath, "$.kind");
+    assert.equal(payload.evidence?.validationReason, "required");
+    assert.equal(payload.evidence?.expected, "present");
+    assert.equal(payload.evidence?.actual, "missing");
+    assert.equal(payload.evidenceLevel, "debug");
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server validates schema edge cases before runtime execution", async () => {
+  const server = createServer({ WINDOWS_CONTROL_MCP_PROFILE: "dev-auto" });
+  const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport)
+    ]);
+
+    await assert.rejects(
+      () => client.callTool({
+        name: "health",
+        arguments: [] as unknown as Record<string, unknown>
+      }),
+      /expected record/
+    );
+
+    const cases = [
+      {
+        tool: "health",
+        args: { extra: true, evidenceLevel: "debug" },
+        capability: "core.health",
+        inputPath: "$.extra",
+        reason: "additionalProperties",
+        expected: "not allowed",
+        actual: "present"
+      },
+      {
+        tool: "action.scroll",
+        args: { targetId: "target:unit", direction: "diagonal", evidenceLevel: "debug" },
+        capability: "action.scroll",
+        inputPath: "$.direction",
+        reason: "enum",
+        expected: ["up", "down", "left", "right"],
+        actual: "string"
+      },
+      {
+        tool: "window.list",
+        args: { limit: 0, evidenceLevel: "debug" },
+        capability: "window.read",
+        inputPath: "$.limit",
+        reason: "minimum",
+        expected: 1,
+        actual: "0"
+      },
+      {
+        tool: "clipboard.get",
+        args: { maxChars: 200001, evidenceLevel: "debug" },
+        capability: "clipboard.read",
+        inputPath: "$.maxChars",
+        reason: "maximum",
+        expected: 200000,
+        actual: "200001"
+      },
+      {
+        tool: "provider.health",
+        args: { providers: [1], evidenceLevel: "debug" },
+        capability: "provider.health",
+        inputPath: "$.providers[0]",
+        reason: "type",
+        expected: "string",
+        actual: "number"
+      },
+      {
+        tool: "exec.run",
+        args: { argv: [], evidenceLevel: "debug" },
+        capability: "exec.run",
+        inputPath: "$.argv",
+        reason: "minItems",
+        expected: 1,
+        actual: "0"
+      },
+      {
+        tool: "workflow.run",
+        args: {
+          steps: Array.from({ length: 21 }, () => ({ tool: "health", arguments: {} })),
+          evidenceLevel: "debug"
+        },
+        capability: "workflow.run",
+        inputPath: "$.steps",
+        reason: "maxItems",
+        expected: 20,
+        actual: "21"
+      }
+    ] as const;
+
+    for (const item of cases) {
+      const result = await client.callTool({
+        name: item.tool,
+        arguments: item.args
+      });
+      assert.equal(result.isError, true, item.tool);
+      const content = Array.isArray(result.content) ? result.content : [];
+      const firstContent = content[0] as { type?: string; text?: string } | undefined;
+      const payload = JSON.parse(typeof firstContent?.text === "string" ? firstContent.text : "{}") as {
+        error?: { code?: string; capability?: string };
+        evidence?: {
+          requestedTool?: string;
+          inputPath?: string;
+          validationReason?: string;
+          expected?: unknown;
+          actual?: unknown;
+        };
+        evidenceLevel?: string;
+      };
+      assert.deepEqual(result.structuredContent, payload, item.tool);
+      assert.equal(payload.error?.code, "validation_failed", item.tool);
+      assert.equal(payload.error?.capability, item.capability, item.tool);
+      assert.equal(payload.evidence?.requestedTool, item.tool, item.tool);
+      assert.equal(payload.evidence?.inputPath, item.inputPath, item.tool);
+      assert.equal(payload.evidence?.validationReason, item.reason, item.tool);
+      assert.deepEqual(payload.evidence?.expected, item.expected, item.tool);
+      assert.equal(payload.evidence?.actual, item.actual, item.tool);
+      assert.equal(payload.evidenceLevel, "debug", item.tool);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("mcp server close disposes its runtime once", async () => {
+  class CountingRuntime extends WindowsControlRuntime {
+    disposeCount = 0;
+
+    override async dispose(): Promise<void> {
+      this.disposeCount += 1;
+      await super.dispose();
+    }
+  }
+
+  const runtime = new CountingRuntime({});
+  const server = createServer({}, runtime);
+  await server.close();
+  await server.close();
+  assert.equal(runtime.disposeCount, 1);
+});
+
+test("mcp server reports async runtime dispose errors from transport close", async () => {
+  class FailingRuntime extends WindowsControlRuntime {
+    disposeCount = 0;
+
+    override async dispose(): Promise<void> {
+      this.disposeCount += 1;
+      throw new Error("unit dispose failure");
+    }
+  }
+
+  const runtime = new FailingRuntime({});
+  const server = createServer({}, runtime);
+  const errors: Error[] = [];
+  server.onerror = (error) => {
+    errors.push(error);
+  };
+
+  server.onclose?.();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runtime.disposeCount, 1);
+  assert.equal(errors[0]?.message, "unit dispose failure");
+  await assert.rejects(() => server.close(), /unit dispose failure/);
+  assert.equal(runtime.disposeCount, 1);
+});
+
 test("mcp server returns compact policy manifest with plan identity contract", async () => {
-  const server = createServer();
+  const server = createServer({});
   const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -217,7 +700,7 @@ test("mcp server returns compact policy manifest with plan identity contract", a
 });
 
 test("mcp server keeps env-only audit query hidden while returning compact recovery evidence", async () => {
-  const server = createServer();
+  const server = createServer({});
   const client = new Client({ name: "unit-mcp-client", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {

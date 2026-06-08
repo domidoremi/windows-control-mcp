@@ -55,6 +55,7 @@ Thumbs.db
 Desktop.ini
 
 # Local agent context and generated project notes
+.codex/
 AGENTS.md
 WINDOWS_CONTROL_MCP_*.md
 docs/

@@ -4,17 +4,102 @@ param(
   [string]$Profile = "desktop-auto",
   [ValidateSet("named-pipe", "exec-probe")]
   [string]$HostTransport = "named-pipe",
-  [string]$ConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json"
+  [string]$ConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json",
+  [string]$ServerPath
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$ServerPath = Join-Path $ProjectRoot "packages\mcp\dist\src\server.js"
+$DefaultConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json"
+$DefaultCodexConfigPath = Join-Path $HOME ".codex\config.toml"
+if ([string]::IsNullOrWhiteSpace($ServerPath)) {
+  $ServerPath = Join-Path $ProjectRoot "packages\mcp\dist\src\server.js"
+} else {
+  $ServerPath = [System.IO.Path]::GetFullPath($ServerPath)
+}
 $BackupDir = Join-Path $ProjectRoot "docs\evidence\client-config-backups"
 $NodeCommand = (Get-Command node -ErrorAction Stop).Source
+$ServerEntryMarkers = @(
+  [ordered]@{ key = "stdioTransportImport"; pattern = "@modelcontextprotocol/sdk/server/stdio.js" },
+  [ordered]@{ key = "stdioTransport"; pattern = "StdioServerTransport" },
+  [ordered]@{ key = "serverConnect"; pattern = "server.connect(transport)" },
+  [ordered]@{ key = "directExecutionGuard"; pattern = "pathToFileURL(process.argv[1])" },
+  [ordered]@{ key = "mainCatch"; pattern = "main().catch" }
+)
 
-if (-not (Test-Path -LiteralPath $ServerPath)) {
+function Normalize-PathText {
+  param([object]$Value)
+  return ([string]$Value).Replace("\", "/").ToLowerInvariant()
+}
+
+function Get-ClientTarget {
+  param([string]$Path)
+
+  $defaultConfigPathSelected = (Normalize-PathText $Path) -eq (Normalize-PathText $DefaultConfigPath)
+  $codexConfigPathSelected = (Normalize-PathText $Path) -eq (Normalize-PathText $DefaultCodexConfigPath) -or [System.IO.Path]::GetExtension($Path).ToLowerInvariant() -eq ".toml"
+  return [ordered]@{
+    client = if ($codexConfigPathSelected) { "codex" } elseif ($defaultConfigPathSelected) { "claude-desktop" } else { "custom-mcpServers-json" }
+    configFormat = if ($codexConfigPathSelected) { "codex-toml" } else { "mcpServers-json" }
+    serverName = "windows-control-mcp"
+    defaultConfigPath = if ($codexConfigPathSelected) { (Normalize-PathText $Path) -eq (Normalize-PathText $DefaultCodexConfigPath) } else { $defaultConfigPathSelected }
+    defaultConfigPathKind = if ($codexConfigPathSelected) { "codex-config-toml" } else { "claude-desktop-config-json" }
+    configPath = $Path
+    sessionReloadRequired = $true
+    currentSessionInspected = $false
+  }
+}
+
+function Get-ServerEntryStatus {
+  param([string]$Path)
+
+  $status = [ordered]@{
+    path = $Path
+    exists = $false
+    isFile = $false
+    sizeBytes = $null
+    valid = $false
+    missingMarkers = @($ServerEntryMarkers | ForEach-Object { [string]$_.key })
+    readError = $null
+  }
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return $status
+  }
+  $item = Get-Item -LiteralPath $Path
+  $status.exists = $true
+  $status.isFile = -not $item.PSIsContainer
+  if ($status.isFile) {
+    $status.sizeBytes = [int64]$item.Length
+  }
+  if (-not $status.isFile -or $item.Length -le 0) {
+    return $status
+  }
+  try {
+    $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    $missingMarkers = [System.Collections.ArrayList]::new()
+    foreach ($marker in $ServerEntryMarkers) {
+      if (-not $text.Contains([string]$marker.pattern)) {
+        [void]$missingMarkers.Add([string]$marker.key)
+      }
+    }
+    $status.missingMarkers = @($missingMarkers)
+    $status.valid = $missingMarkers.Count -eq 0
+  } catch {
+    $status.readError = $_.Exception.Message
+  }
+  return $status
+}
+
+$ServerEntry = Get-ServerEntryStatus $ServerPath
+$ClientTarget = Get-ClientTarget $ConfigPath
+if ($ClientTarget.configFormat -ne "mcpServers-json") {
+  throw "install-dev.ps1 writes mcpServers JSON only. Codex uses TOML at $ConfigPath; update [mcp_servers.windows-control-mcp] manually and restart Codex or start a new Codex session."
+}
+if (-not $ServerEntry.exists) {
   throw "MCP server build output is missing. Run: corepack pnpm build:ts"
+}
+if (-not $ServerEntry.valid) {
+  $missingMarkers = if ($ServerEntry.missingMarkers.Count -gt 0) { $ServerEntry.missingMarkers -join ", " } else { "none" }
+  throw "MCP server build output is not a runnable stdio server entry. Missing markers: $missingMarkers. Run: corepack pnpm build:ts"
 }
 
 $entry = [ordered]@{
@@ -36,8 +121,11 @@ if (-not $Apply) {
   [ordered]@{
     ok = $true
     dryRun = $true
-    message = "No client config was modified. Re-run with -Apply to write Claude Desktop config."
+    message = "No client config was modified. Re-run with -Apply to write the mcpServers JSON client config."
     configPath = $ConfigPath
+    clientTarget = $ClientTarget
+    serverPath = $ServerPath
+    serverEntry = $ServerEntry
     profile = $Profile
     hostTransport = $HostTransport
     template = $template
@@ -67,7 +155,9 @@ $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ConfigPath -Encod
   ok = $true
   dryRun = $false
   configPath = $ConfigPath
+  clientTarget = $ClientTarget
   serverPath = $ServerPath
+  serverEntry = $ServerEntry
   profile = $Profile
   hostTransport = $HostTransport
   backupDir = $BackupDir

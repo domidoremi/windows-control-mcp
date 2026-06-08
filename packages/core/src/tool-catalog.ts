@@ -90,7 +90,7 @@ const maxOutputTokensSchema = {
   description: "Optional client output budget hint. Results are not truncated; outputBudget reports whether the selected evidenceLevel exceeded this estimate."
 };
 
-function withCommonProperties(schema: JsonSchema): JsonSchema {
+export function withMcpResponseControlProperties(schema: JsonSchema): JsonSchema {
   return {
     ...schema,
     properties: {
@@ -763,7 +763,7 @@ export function listVisibleToolDefinitions(env: RuntimeEnv = process.env): ToolD
 export function listMcpToolDefinitions(env: RuntimeEnv = process.env): ToolDefinition[] {
   return listVisibleToolDefinitions(env).map((tool) => ({
     ...tool,
-    inputSchema: withCommonProperties(tool.inputSchema)
+    inputSchema: withMcpResponseControlProperties(tool.inputSchema)
   }));
 }
 

@@ -1,5 +1,7 @@
 param(
-  [string]$ConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json",
+  [ValidateSet("auto", "claude-desktop", "custom-mcpServers-json", "codex")]
+  [string]$Client = "auto",
+  [string]$ConfigPath,
   [switch]$Strict,
   [string]$ExpectedProfile,
   [string]$ExpectedHostTransport,
@@ -14,6 +16,11 @@ if ([string]::IsNullOrWhiteSpace($ServerPath)) {
   $ServerPath = [System.IO.Path]::GetFullPath($ServerPath)
 }
 $OldPath = @("G:", "dev", "workspaces", "openclaw") -join "\"
+$DefaultClaudeConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json"
+$DefaultCodexConfigPath = Join-Path $HOME ".codex\config.toml"
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+  $ConfigPath = if ($Client -eq "codex") { $DefaultCodexConfigPath } else { $DefaultClaudeConfigPath }
+}
 $NodeCommandLookupError = $null
 $NodeCommandCandidates = @()
 try {
@@ -28,6 +35,13 @@ try {
 }
 $AllowedProfiles = @("desktop-auto", "input-auto", "system-auto", "dev-auto")
 $AllowedHostTransports = @("named-pipe", "exec-probe")
+$ServerEntryMarkers = @(
+  [ordered]@{ key = "stdioTransportImport"; pattern = "@modelcontextprotocol/sdk/server/stdio.js" },
+  [ordered]@{ key = "stdioTransport"; pattern = "StdioServerTransport" },
+  [ordered]@{ key = "serverConnect"; pattern = "server.connect(transport)" },
+  [ordered]@{ key = "directExecutionGuard"; pattern = "pathToFileURL(process.argv[1])" },
+  [ordered]@{ key = "mainCatch"; pattern = "main().catch" }
+)
 $Issues = [System.Collections.ArrayList]::new()
 $NextActions = [System.Collections.ArrayList]::new()
 $ActiveFileOldOpenClawPathLocations = [System.Collections.ArrayList]::new()
@@ -74,6 +88,11 @@ function Quote-PowerShellArgument {
 }
 
 function Get-InstallClientConfigCommand {
+  $clientTarget = Get-ClientTarget $ConfigPath
+  if ($clientTarget.configFormat -eq "codex-toml") {
+    return "Update $ConfigPath with [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session."
+  }
+
   $profile = if ([string]::IsNullOrWhiteSpace($ExpectedProfile)) { "desktop-auto" } else { $ExpectedProfile }
   $hostTransport = if ([string]::IsNullOrWhiteSpace($ExpectedHostTransport)) { "named-pipe" } else { $ExpectedHostTransport }
   return @(
@@ -96,6 +115,26 @@ function Get-InstallClientConfigCommand {
 function Normalize-PathText {
   param([object]$Value)
   return ([string]$Value).Replace("\", "/").ToLowerInvariant()
+}
+
+function Get-ClientTarget {
+  param([string]$Path)
+
+  $normalizedPath = Normalize-PathText $Path
+  $defaultClaudeSelected = $normalizedPath -eq (Normalize-PathText $DefaultClaudeConfigPath)
+  $defaultCodexSelected = $normalizedPath -eq (Normalize-PathText $DefaultCodexConfigPath)
+  $codexSelected = $Client -eq "codex" -or ($Client -eq "auto" -and $defaultCodexSelected)
+  $defaultConfigPathSelected = if ($codexSelected) { $defaultCodexSelected } else { $defaultClaudeSelected }
+  return [ordered]@{
+    client = if ($codexSelected) { "codex" } elseif ($defaultClaudeSelected) { "claude-desktop" } else { "custom-mcpServers-json" }
+    configFormat = if ($codexSelected) { "codex-toml" } else { "mcpServers-json" }
+    serverName = "windows-control-mcp"
+    defaultConfigPath = $defaultConfigPathSelected
+    defaultConfigPathKind = if ($codexSelected) { "codex-config-toml" } else { "claude-desktop-config-json" }
+    configPath = $Path
+    sessionReloadRequired = $true
+    currentSessionInspected = $false
+  }
 }
 
 function Test-ValueContainsPath {
@@ -146,6 +185,198 @@ function Test-NodeCommandMatch {
   }
   $leaf = (Split-Path -Leaf $text).ToLowerInvariant()
   return $leaf -in @("node", "node.exe", "node.cmd")
+}
+
+function Resolve-AutomationProfileFromEntryEnv {
+  param([object]$EntryEnv)
+
+  $rawProfile = "manual"
+  if ($null -ne $EntryEnv -and $null -ne $EntryEnv.WINDOWS_CONTROL_MCP_PROFILE) {
+    $rawProfile = ([string]$EntryEnv.WINDOWS_CONTROL_MCP_PROFILE).ToLowerInvariant()
+  }
+
+  $legacyFullAuto = $rawProfile -eq "full-auto"
+  $trustedFullAuto = ($null -ne $EntryEnv -and $EntryEnv.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO -eq "1") -or $legacyFullAuto
+  $automationProfile = if ($trustedFullAuto) { "dev-auto" } else { $rawProfile }
+
+  return [ordered]@{
+    trustedFullAuto = $trustedFullAuto
+    automationProfile = $automationProfile
+  }
+}
+
+function Remove-TomlComment {
+  param([string]$Line)
+
+  $quote = $null
+  for ($index = 0; $index -lt $Line.Length; $index++) {
+    $char = $Line[$index]
+    if ($null -ne $quote) {
+      if ($char -eq $quote -and -not ($quote -eq '"' -and $index -gt 0 -and $Line[$index - 1] -eq "\")) {
+        $quote = $null
+      }
+      continue
+    }
+    if ($char -eq "'" -or $char -eq '"') {
+      $quote = $char
+      continue
+    }
+    if ($char -eq "#") {
+      return $Line.Substring(0, $index)
+    }
+  }
+  return $Line
+}
+
+function ConvertFrom-TomlString {
+  param([string]$Value)
+
+  $text = $Value.Trim()
+  if (($text.StartsWith("'") -and $text.EndsWith("'")) -or ($text.StartsWith('"') -and $text.EndsWith('"'))) {
+    $body = $text.Substring(1, $text.Length - 2)
+    if ($text.StartsWith("'")) {
+      return $body
+    }
+    return $body.Replace('\"', '"')
+  }
+  return $text
+}
+
+function Split-TomlList {
+  param([string]$Value)
+
+  $items = [System.Collections.ArrayList]::new()
+  $current = [System.Text.StringBuilder]::new()
+  $quote = $null
+  for ($index = 0; $index -lt $Value.Length; $index++) {
+    $char = $Value[$index]
+    if ($null -ne $quote) {
+      [void]$current.Append($char)
+      if ($char -eq $quote -and -not ($quote -eq '"' -and $index -gt 0 -and $Value[$index - 1] -eq "\")) {
+        $quote = $null
+      }
+      continue
+    }
+    if ($char -eq "'" -or $char -eq '"') {
+      $quote = $char
+      [void]$current.Append($char)
+      continue
+    }
+    if ($char -eq ",") {
+      $item = $current.ToString().Trim()
+      if (-not [string]::IsNullOrWhiteSpace($item)) {
+        [void]$items.Add($item)
+      }
+      [void]$current.Clear()
+      continue
+    }
+    [void]$current.Append($char)
+  }
+  if ($null -ne $quote) {
+    throw "Unterminated TOML string in array value."
+  }
+  $last = $current.ToString().Trim()
+  if (-not [string]::IsNullOrWhiteSpace($last)) {
+    [void]$items.Add($last)
+  }
+  return @($items)
+}
+
+function ConvertFrom-TomlValue {
+  param([string]$Value)
+
+  $text = (Remove-TomlComment $Value).Trim()
+  if ($text.StartsWith("[") -and $text.EndsWith("]")) {
+    return @(Split-TomlList $text.Substring(1, $text.Length - 2) | ForEach-Object { ConvertFrom-TomlValue $_ })
+  }
+  if ($text -eq "true") {
+    return $true
+  }
+  if ($text -eq "false") {
+    return $false
+  }
+  return ConvertFrom-TomlString $text
+}
+
+function Get-CodexTomlWindowsControlEntry {
+  param([string]$Path)
+
+  $entry = [pscustomobject]@{ env = [pscustomobject]@{} }
+  $hasEntry = $false
+  $current = $null
+  $lineNo = 0
+  foreach ($rawLine in Get-Content -LiteralPath $Path) {
+    $lineNo++
+    $line = (Remove-TomlComment $rawLine).Trim()
+    if ([string]::IsNullOrWhiteSpace($line)) {
+      continue
+    }
+    if ($line -match '^\[(.+)\]$') {
+      $section = $Matches[1]
+      if ($section -match '^mcp_servers\.("windows-control-mcp"|windows-control-mcp)$') {
+        $current = $entry
+        $hasEntry = $true
+      } elseif ($section -match '^mcp_servers\.("windows-control-mcp"|windows-control-mcp)\.env$') {
+        $current = $entry.env
+        $hasEntry = $true
+      } else {
+        $current = $null
+      }
+      continue
+    }
+    if ($null -eq $current) {
+      continue
+    }
+    if ($line -notmatch '^([A-Za-z0-9_-]+)\s*=\s*(.+)$') {
+      throw "Unsupported TOML assignment at line $lineNo."
+    }
+    $key = $Matches[1]
+    $value = ConvertFrom-TomlValue $Matches[2]
+    $current | Add-Member -MemberType NoteProperty -Name $key -Value $value -Force
+  }
+  if ($hasEntry) {
+    return $entry
+  }
+  return $null
+}
+
+function Get-ServerEntryStatus {
+  param([string]$Path)
+
+  $status = [ordered]@{
+    path = $Path
+    exists = $false
+    isFile = $false
+    sizeBytes = $null
+    valid = $false
+    missingMarkers = @($ServerEntryMarkers | ForEach-Object { [string]$_.key })
+  }
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return $status
+  }
+  $item = Get-Item -LiteralPath $Path
+  $status.exists = $true
+  $status.isFile = -not $item.PSIsContainer
+  if ($status.isFile) {
+    $status.sizeBytes = [int64]$item.Length
+  }
+  if (-not $status.isFile -or $item.Length -le 0) {
+    return $status
+  }
+  try {
+    $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    $missingMarkers = [System.Collections.ArrayList]::new()
+    foreach ($marker in $ServerEntryMarkers) {
+      if (-not $text.Contains([string]$marker.pattern)) {
+        [void]$missingMarkers.Add([string]$marker.key)
+      }
+    }
+    $status.missingMarkers = @($missingMarkers)
+    $status.valid = $missingMarkers.Count -eq 0
+  } catch {
+    $status.readError = $_.Exception.Message
+  }
+  return $status
 }
 
 function Add-ActiveFileOldPathLocation {
@@ -215,12 +446,23 @@ if ($ActiveFileOldOpenClawPathLocations.Count -gt 0) {
   Add-Issue "old_source_path" "Active project files reference the old OpenClaw source path." @{ locations = @($ActiveFileOldOpenClawPathLocations) }
 }
 
-if (-not (Test-Path -LiteralPath $ServerPath)) {
+$ServerEntry = Get-ServerEntryStatus $ServerPath
+if (-not $ServerEntry.exists) {
   Add-Issue "server_missing" "MCP server build output is missing." @{ path = $ServerPath }
   Add-NextAction "build-typescript" "corepack pnpm build:ts" "server_missing"
+} elseif (-not $ServerEntry.valid) {
+  Add-Issue "server_entry_invalid" "MCP server build output is not a runnable stdio server entry." @{
+    path = $ServerPath
+    isFile = $ServerEntry.isFile
+    sizeBytes = $ServerEntry.sizeBytes
+    missingMarkers = @($ServerEntry.missingMarkers)
+    readError = $ServerEntry.readError
+  }
+  Add-NextAction "build-typescript" "corepack pnpm build:ts" "server_entry_invalid"
 }
 
 $ConfigExists = Test-Path -LiteralPath $ConfigPath
+$ClientTarget = Get-ClientTarget $ConfigPath
 $ClientConfigHasOldOpenClawPath = $false
 $ConfigParseError = $null
 $Config = $null
@@ -237,11 +479,24 @@ if (-not $ConfigExists) {
 } else {
   $text = Get-Content -LiteralPath $ConfigPath -Raw
   try {
-    $Config = $text | ConvertFrom-Json
+    if ($ClientTarget.configFormat -eq "codex-toml") {
+      $Entry = Get-CodexTomlWindowsControlEntry $ConfigPath
+    } else {
+      $Config = $text | ConvertFrom-Json
+    }
   } catch {
     $ConfigParseError = $_.Exception.Message
-    Add-Issue "config_parse_failed" "Client config JSON could not be parsed." @{ path = $ConfigPath; error = $ConfigParseError }
+    Add-Issue "config_parse_failed" "Client config could not be parsed." @{
+      path = $ConfigPath
+      configFormat = $ClientTarget.configFormat
+      error = $ConfigParseError
+    }
   }
+}
+
+if ($ClientTarget.configFormat -eq "codex-toml" -and $null -eq $ConfigParseError -and $null -eq $Entry) {
+  Add-Issue "entry_missing" "Client config does not contain mcp_servers.windows-control-mcp." @{ path = "mcp_servers.windows-control-mcp" }
+  Add-NextAction "install-client-config" (Get-InstallClientConfigCommand) "entry_missing"
 }
 
 if ($null -ne $Config) {
@@ -271,14 +526,9 @@ if ($null -ne $Entry) {
   }
 
   $entryEnv = $Entry.env
-  $TrustedFullAuto = $null -ne $entryEnv -and $entryEnv.WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO -eq "1"
-  if ($TrustedFullAuto) {
-    $AutomationProfile = "dev-auto"
-  } elseif ($null -ne $entryEnv -and $null -ne $entryEnv.WINDOWS_CONTROL_MCP_PROFILE) {
-    $AutomationProfile = [string]$entryEnv.WINDOWS_CONTROL_MCP_PROFILE
-  } else {
-    $AutomationProfile = "manual"
-  }
+  $normalizedProfile = Resolve-AutomationProfileFromEntryEnv $entryEnv
+  $TrustedFullAuto = [bool]$normalizedProfile.trustedFullAuto
+  $AutomationProfile = [string]$normalizedProfile.automationProfile
   $HostTransport = if ($null -ne $entryEnv -and $null -ne $entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT) { [string]$entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT } else { $null }
 
   $commandMatches = Test-NodeCommandMatch $Entry.command
@@ -326,6 +576,13 @@ foreach ($issue in $Issues) {
     break
   }
 }
+$hasServerEntryInvalid = $false
+foreach ($issue in $Issues) {
+  if ($issue.code -eq "server_entry_invalid") {
+    $hasServerEntryInvalid = $true
+    break
+  }
+}
 $hasNodeCommandUnresolved = $false
 foreach ($issue in $Issues) {
   if ($issue.code -eq "node_command_unresolved") {
@@ -344,6 +601,8 @@ $ConfigStatus = if (-not $ConfigExists) {
   "entry-invalid"
 } elseif ($hasServerMissing) {
   "server-missing"
+} elseif ($hasServerEntryInvalid) {
+  "server-entry-invalid"
 } elseif ($hasNodeCommandUnresolved) {
   "node-command-unresolved"
 } else {
@@ -373,6 +632,8 @@ $result = [ordered]@{
   command = $NodeCommand
   args = @($ServerPath)
   configPath = $ConfigPath
+  clientTarget = $ClientTarget
+  serverEntry = $ServerEntry
   configExists = $ConfigExists
   configStatus = $ConfigStatus
   hasOldOpenClawPath = $ActiveFileOldOpenClawPathLocations.Count -gt 0 -or $ClientConfigHasOldOpenClawPath

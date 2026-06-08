@@ -47,19 +47,21 @@ function waitForLine(child, expected, timeoutMs) {
   });
 }
 
-async function findWindow(runtime, title, timeoutMs) {
+async function findWindow(runtime, title, timeoutMs, expectedWindowState = null) {
   const started = Date.now();
+  let lastMatch = null;
   while (Date.now() - started < timeoutMs) {
     const result = await runtime.runTool("window.list", { limit: 200, includeUntitled: true });
     assert.equal(result.ok, true, JSON.stringify(result.error ?? result.evidence));
     const windows = Array.isArray(result.data.windows) ? result.data.windows : [];
     const match = windows.find((window) => window.title === title);
-    if (match) {
+    if (match && (!expectedWindowState || match.windowState === expectedWindowState)) {
       return match;
     }
+    lastMatch = match ?? lastMatch;
     await delay(150);
   }
-  throw new Error(`Timed out waiting for minimized smoke window: ${title}`);
+  throw new Error(`Timed out waiting for minimized smoke window: ${title}. Last match: ${JSON.stringify(lastMatch)}`);
 }
 
 const runId = `${process.pid}-${Date.now()}`;
@@ -126,7 +128,7 @@ try {
     WINDOWS_CONTROL_MCP_ENABLE_WINDOW_FOREGROUND: "1",
     WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE: "1"
   });
-  const window = await findWindow(runtime, title, 10000);
+  const window = await findWindow(runtime, title, 10000, "minimized");
   assert.equal(window.windowState, "minimized", JSON.stringify(window));
   assert.equal(typeof window.handleHash, "string");
   log("minimized-window-found", { handleHash: window.handleHash });

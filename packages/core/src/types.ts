@@ -31,17 +31,21 @@ export type ToolDefinition = {
   inputSchema: JsonSchema;
 };
 
-export type ToolErrorCode =
-  | "capability_disabled"
-  | "intrusive_ack_required"
-  | "intrusive_fallback_required"
-  | "permission_boundary"
-  | "target_not_found"
-  | "stale_target"
-  | "provider_unavailable"
-  | "budget_exceeded"
-  | "verification_failed"
-  | "validation_failed";
+export const TOOL_ERROR_CODES = [
+  "capability_disabled",
+  "intrusive_ack_required",
+  "intrusive_fallback_required",
+  "permission_boundary",
+  "target_not_found",
+  "stale_target",
+  "provider_unavailable",
+  "budget_exceeded",
+  "verification_failed",
+  "validation_failed",
+  "internal_error"
+] as const;
+
+export type ToolErrorCode = typeof TOOL_ERROR_CODES[number];
 
 export type ToolError = {
   code: ToolErrorCode;

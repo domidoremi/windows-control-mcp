@@ -704,15 +704,18 @@ static object UiaFind(
     string mode)
 {
     var started = Stopwatch.StartNew();
+    var timeoutLimitMs = Math.Clamp(timeoutMs, 50, 5000);
+    // RootElement descendant scans can block longer than the caller timeout; skip them for tight probes.
+    var includeDesktopRoot = timeoutLimitMs >= 250;
     var condition = BuildUiaCondition(name, automationId, controlType, className);
     AutomationElement? match = null;
     AutomationElement? root = null;
     var rootScope = "none";
     var targetScope = string.IsNullOrWhiteSpace(windowHandleHash) ? "foreground-or-root" : "window";
 
-    while (started.ElapsedMilliseconds <= Math.Clamp(timeoutMs, 50, 5000))
+    while (started.ElapsedMilliseconds <= timeoutLimitMs)
     {
-        foreach (var candidateRoot in ResolveUiaRoots(windowHandleHash))
+        foreach (var candidateRoot in ResolveUiaRoots(windowHandleHash, includeDesktopRoot))
         {
             root = candidateRoot.Element;
             rootScope = candidateRoot.RootScope;
@@ -729,7 +732,13 @@ static object UiaFind(
             break;
         }
 
-        Thread.Sleep(25);
+        var remainingMs = timeoutLimitMs - started.ElapsedMilliseconds;
+        if (remainingMs <= 0)
+        {
+            break;
+        }
+
+        Thread.Sleep((int)Math.Min(25, remainingMs));
     }
 
     if (match is null)
@@ -1042,7 +1051,7 @@ static bool ElementMatchesSelectionValue(AutomationElement element, string value
     return string.Equals(automationId, value, StringComparison.OrdinalIgnoreCase);
 }
 
-static IEnumerable<(AutomationElement Element, string RootScope, string TargetScope)> ResolveUiaRoots(string? windowHandleHash)
+static IEnumerable<(AutomationElement Element, string RootScope, string TargetScope)> ResolveUiaRoots(string? windowHandleHash, bool includeDesktopRoot = true)
 {
     if (!string.IsNullOrWhiteSpace(windowHandleHash))
     {
@@ -1062,7 +1071,10 @@ static IEnumerable<(AutomationElement Element, string RootScope, string TargetSc
         yield return (AutomationElement.FromHandle(foreground), "foreground", "foreground-or-root");
     }
 
-    yield return (AutomationElement.RootElement, "desktop-root", "foreground-or-root");
+    if (includeDesktopRoot)
+    {
+        yield return (AutomationElement.RootElement, "desktop-root", "foreground-or-root");
+    }
 }
 
 static AutomationElement? FindFirstAcrossRoots(string? windowHandleHash, Condition condition, string? runtimeIdHash = null)
@@ -1242,6 +1254,12 @@ static string RuntimeIdHash(AutomationElement element)
 
 static IntPtr FindWindowHandleByHash(string windowHandleHash)
 {
+    var foreground = Native.GetForegroundWindow();
+    if (foreground != IntPtr.Zero && string.Equals(HashHandle(foreground), windowHandleHash, StringComparison.OrdinalIgnoreCase))
+    {
+        return foreground;
+    }
+
     foreach (var process in Process.GetProcesses())
     {
         IntPtr handle;
