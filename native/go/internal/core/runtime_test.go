@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1134,18 +1135,11 @@ func TestObserveSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestWindowListMissingHostReturnsProviderUnavailable(t *testing.T) {
+func TestWindowListUsesGoWin32WithoutHostDll(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{
 		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
 	})
 	result := runtime.RunTool("window.list", map[string]any{"limit": 500, "includeUntitled": true})
-	if result["ok"] != false {
-		t.Fatalf("window.list ok = %v, want false", result["ok"])
-	}
-	errorObject := result["error"].(JSONObject)
-	if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
-		t.Fatalf("unexpected error object: %#v", errorObject)
-	}
 	evidence := result["evidence"].(JSONObject)
 	if evidence["limit"] != 200 {
 		t.Fatalf("limit evidence = %v, want 200", evidence["limit"])
@@ -1153,13 +1147,36 @@ func TestWindowListMissingHostReturnsProviderUnavailable(t *testing.T) {
 	if evidence["includeUntitled"] != true {
 		t.Fatalf("includeUntitled evidence = %v, want true", evidence["includeUntitled"])
 	}
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+	if goruntime.GOOS != "windows" {
+		if result["ok"] != false {
+			t.Fatalf("window.list ok = %v, want false on non-Windows", result["ok"])
+		}
+		errorObject := result["error"].(JSONObject)
+		if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+			t.Fatalf("unexpected error object: %#v", errorObject)
+		}
+		return
+	}
+	if result["ok"] != true {
+		t.Fatalf("window.list failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["limitedTo"] != 200 {
+		t.Fatalf("limitedTo = %v, want 200", data["limitedTo"])
+	}
+	if _, ok := data["windows"].([]any); !ok {
+		t.Fatalf("windows should be an array: %#v", data["windows"])
+	}
 }
 
-func TestWindowListUsesHostExecProbeWhenBuilt(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{})
-	if !fileExists(HostDLLPath(runtime.env)) {
-		t.Skip("Windows host exec-probe is not built")
+func TestWindowListUsesGoWin32Provider(t *testing.T) {
+	if goruntime.GOOS != "windows" {
+		t.Skip("Go native window provider requires Windows")
 	}
+	runtime := NewRuntime(RuntimeEnv{})
 	result := runtime.RunTool("window.list", map[string]any{"limit": 5})
 	if result["ok"] != true {
 		t.Fatalf("window.list failed: %#v", result)
@@ -1172,8 +1189,11 @@ func TestWindowListUsesHostExecProbeWhenBuilt(t *testing.T) {
 		t.Fatalf("windows should be an array: %#v", data["windows"])
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
 		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+	if evidence["boundsProvider"] != "go-win32" || evidence["nativeHostRoute"] != true {
+		t.Fatalf("unexpected native window evidence: %#v", evidence)
 	}
 }
 

@@ -251,15 +251,19 @@ async function defaultNativeSmoke() {
     assert.equal(windowsPayload.ok, true, "window.list ok");
     assert.equal(windowsPayload.data.limitedTo, 5, "window.list limitedTo");
     assert.equal(Array.isArray(windowsPayload.data.windows), true, "window.list windows");
-    assert.equal(windowsPayload.evidence.provider, "windows-host", "window.list evidence provider");
-    assert.equal(windowsPayload.evidence.hostTransport, "exec-probe", "window.list host transport");
+    assert.equal(windowsPayload.evidence.provider, "windows-go", "window.list evidence provider");
+    assert.equal(windowsPayload.evidence.hostTransport, "in-process", "window.list host transport");
+    assert.equal(windowsPayload.evidence.mode, "go-win32", "window.list mode");
+    assert.equal(windowsPayload.evidence.nativeHostRoute, true, "window.list native host route");
 
     const active = await client.callTool({ name: "window.active", arguments: { evidenceLevel: "debug" } });
     assert.equal(active.isError, false, "window.active isError");
     const activePayload = parsePayload(active, "window.active");
     assert.equal(activePayload.ok, true, "window.active ok");
-    assert.equal(activePayload.evidence.provider, "windows-host", "window.active evidence provider");
-    assert.equal(activePayload.evidence.hostTransport, "exec-probe", "window.active host transport");
+    assert.equal(activePayload.evidence.provider, "windows-go", "window.active evidence provider");
+    assert.equal(activePayload.evidence.hostTransport, "in-process", "window.active host transport");
+    assert.equal(activePayload.evidence.mode, "go-win32", "window.active mode");
+    assert.equal(activePayload.evidence.nativeHostRoute, true, "window.active native host route");
     const activeHandleHash = activePayload.data.active?.handleHash;
     assert.equal(typeof activeHandleHash, "string", "window.active handleHash");
 

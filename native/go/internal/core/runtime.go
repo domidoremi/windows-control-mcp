@@ -389,59 +389,72 @@ func (runtime *Runtime) liveSession(sessionID string) (ObservationSession, bool)
 }
 
 func (runtime *Runtime) windowActive(tool ToolDefinition, startedAt int64) JSONObject {
-	payload, err := RunHostCommand(runtime.env, "window.active")
+	payload, err := nativeWindowActive()
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
-			"provider":      "windows-host",
-			"hostDll":       HostDLLPath(runtime.env),
-			"windowsStatus": "unavailable",
-			"nativeRuntime": "go",
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows, or use the .NET Windows Host diagnostic route for host-backed probes.", JSONObject{
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"windowsStatus":   "unavailable",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, true)
 	}
-	return Success(tool, startedAt, payload, JSONObject{"provider": "windows-host", "hostTransport": "exec-probe", "nativeRuntime": "go"})
+	return Success(tool, startedAt, payload, JSONObject{
+		"provider":        "windows-go",
+		"mode":            stringValue(payload["mode"], "go-win32"),
+		"hostTransport":   "in-process",
+		"windowsStatus":   "available",
+		"nativeRuntime":   "go",
+		"nativeHostRoute": true,
+	})
 }
 
 func (runtime *Runtime) windowList(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	limit := clampInt(int(numberValue(args["limit"], 50)), 1, 200)
-	hostArgs := []string{"--limit", strconv.Itoa(limit)}
 	includeUntitled := args["includeUntitled"] == true
-	if includeUntitled {
-		hostArgs = append(hostArgs, "--include-untitled")
-	}
-	payload, err := RunHostCommand(runtime.env, "window.list", hostArgs...)
+	payload, err := nativeWindowList(limit, includeUntitled)
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
-			"provider":        "windows-host",
-			"hostDll":         HostDLLPath(runtime.env),
-			"hostTransport":   "exec-probe",
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows, or use the .NET Windows Host diagnostic route for host-backed probes.", JSONObject{
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
 			"nativeRuntime":   "go",
 			"windowsStatus":   "unavailable",
 			"limit":           limit,
 			"includeUntitled": includeUntitled,
+			"nativeHostRoute": true,
 		}, true)
 	}
-	windows, ok := payload["windows"].([]any)
-	if !ok {
-		windows = []any{}
+	windowsAny := []any{}
+	if windows, ok := payload["windows"].([]JSONObject); ok {
+		for _, window := range windows {
+			windowsAny = append(windowsAny, window)
+		}
+	} else if windows, ok := payload["windows"].([]any); ok {
+		windowsAny = windows
 	}
 	count := payload["count"]
 	if count == nil {
-		count = len(windows)
+		count = len(windowsAny)
 	}
-	mode := stringValue(payload["mode"], "exec-probe")
+	mode := stringValue(payload["mode"], "go-win32")
 	windowsStatus := stringValue(payload["windowsStatus"], "available")
 	return Success(tool, startedAt, JSONObject{
-		"windows":   windows,
+		"windows":   windowsAny,
 		"count":     count,
 		"limitedTo": limit,
 	}, JSONObject{
-		"provider":           "windows-host",
+		"provider":           "windows-go",
 		"rawHandlesRedacted": true,
-		"boundsProvider":     "windows-host",
+		"boundsProvider":     "go-win32",
 		"mode":               mode,
 		"windowsStatus":      windowsStatus,
-		"hostTransport":      "exec-probe",
+		"hostTransport":      "in-process",
 		"nativeRuntime":      "go",
+		"nativeHostRoute":    true,
+		"limit":              limit,
+		"includeUntitled":    includeUntitled,
 	})
 }
 

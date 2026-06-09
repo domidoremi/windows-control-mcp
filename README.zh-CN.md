@@ -24,15 +24,15 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `host/WindowsControl.Host` 实现 .NET Windows Host，用于 named-pipe 传输、窗口元数据、截图、剪贴板和 UIA 操作。
 - `scripts` 实现安装、回滚、客户端配置和 smoke 验证命令。
 - `scripts/windows-control-mcp-native.cmd` 是 Go 入口的稳定 Windows 客户端 launcher。它会先切换到 `native/go`，再运行 `go run ./cmd/windows-control-mcp-native`，因此 MCP 客户端不需要提供 working-directory 设置。
-- 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为，以及 Host-backed 窗口、剪贴板、截图和 UIA probe 行为。.NET Windows Host 在后续 Rust 或原生 Host 替换完成验证前继续作为 Provider 边界。
+- 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为、Go 原生窗口 probe，以及 Host-backed 剪贴板、截图和 UIA probe 行为。.NET Windows Host 在后续原生替换完成验证前继续作为未移植 Windows probe 的 Provider 边界。
 
 ### 原生重写状态
 
-- `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、可选 DOM/CDP provider health、可选 Maa mock provider health、`automation.step` dry-run、observe-only preview 执行、UIA low-impact action 执行、已配置 DOM target resolution/action/capture routes、Maa mock target resolution/action/capture routes、expected verification 和 screenshot verification，以及 `workflow.run` dry-run/执行计划。
+- `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Go 原生窗口读取 probe、Host-backed 剪贴板/截图/UIA probe、可选 DOM/CDP provider health、可选 Maa mock provider health、`automation.step` dry-run、observe-only preview 执行、UIA low-impact action 执行、已配置 DOM target resolution/action/capture routes、Maa mock target resolution/action/capture routes、expected verification 和 screenshot verification，以及 `workflow.run` dry-run/执行计划。
 - 原生 Go `automation.step` 执行接受 preview 计划、Host-backed screenshot verification、已移植的 UIA click、scroll、setValue 和 select action routes、已配置 DOM/CDP click、scroll、setValue、select 和 screenshot capture routes，以及 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时的 Maa mock click/scroll routes。尚未移植的 Provider routes，包括真实 Maa native binding/controller execution 或 intrusive fallbacks，必须继续返回显式原生边界失败。
 - 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
 - 隐藏的 intrusive Host 动作已通过现有 Windows Host 命令路由接入 Go，并继续由自动化 profile 或显式 env 加确认参数门控。直接 UIA `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 已通过 Windows Host `uia.invoke`、`uia.scroll`、`uia.setValue` 与 `uia.select` 接入 Go。DOM/CDP Provider 动作在已配置 `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` 和 `WINDOWS_CONTROL_MCP_CDP_ENDPOINT` 时接入 Go；Maa mock text/image/window-region resolution、mock click/scroll/capture 和 `maa.run` pipeline scan/dry-run/mock execution 在 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时接入 Go。真实 Maa native binding/controller execution 和其余可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
-- .NET Windows Host 继续作为截图、窗口、剪贴板和 UIA Provider 边界。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
+- .NET Windows Host 继续作为截图、剪贴板和 UIA Provider 边界。窗口元数据读取由 Go Win32 Provider 提供。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
 
 ## 能力边界
 
