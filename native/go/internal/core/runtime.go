@@ -523,6 +523,28 @@ func hostUiaArgs(query JSONObject, timeoutMs int) []string {
 	return args
 }
 
+func hostUiaActionArgs(target JSONObject, timeoutMs int) []string {
+	query := objectValue(target["query"])
+	uia := objectValue(target["uia"])
+	args := []string{"--timeout-ms", strconv.Itoa(clampInt(timeoutMs, 50, 5000))}
+	pushOptionalArg(&args, "--name", firstNonEmpty(query["name"], uia["name"], target["name"]))
+	pushOptionalArg(&args, "--automation-id", firstNonEmpty(query["automationId"], uia["automationId"], target["automationId"]))
+	pushOptionalArg(&args, "--control-type", firstNonEmpty(query["controlType"], uia["controlType"], target["controlType"]))
+	pushOptionalArg(&args, "--class-name", firstNonEmpty(query["className"], uia["className"], target["className"]))
+	pushOptionalArg(&args, "--window-handle-hash", firstNonEmpty(query["windowHandleHash"], uia["windowHandleHash"], target["windowHandleHash"]))
+	pushOptionalArg(&args, "--runtime-id-hash", firstNonEmpty(query["runtimeIdHash"], uia["runtimeIdHash"], target["runtimeIdHash"]))
+	return args
+}
+
+func firstNonEmpty(values ...any) string {
+	for _, value := range values {
+		if text := strings.TrimSpace(stringValue(value, "")); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
 func pushOptionalArg(args *[]string, flag string, value any) {
 	text := strings.TrimSpace(stringValue(value, ""))
 	if text != "" {
@@ -773,7 +795,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			}, false)
 		}
 		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
-		payload, err := RunHostCommand(runtime.env, "uia.find", hostUiaArgs(query, timeoutMs)...)
+		payload, err := hostCommandRunner(runtime.env, "uia.find", hostUiaArgs(query, timeoutMs)...)
 		if err != nil {
 			code := "provider_unavailable"
 			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
@@ -822,6 +844,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"revalidationToken":      TraceID(),
 			"actionEligible":         uiaClickEligible(target),
 			"targetWindowEvidence":   targetWindowEvidence,
+			"query":                  cloneObject(query),
 			"uia":                    target,
 			"windowHandleHash":       nullableString(scopedWindowHandleHash),
 			"runtimeIdHash":          nullableString(stringValue(target["runtimeIdHash"], "")),
@@ -910,6 +933,57 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 			"pointerMoved":  false,
 			"nativeRuntime": "go",
 		}, true)
+	}
+	if strings.HasPrefix(targetID, "uia:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "UIA click target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.click.", JSONObject{
+				"provider":      "windows-host",
+				"targetId":      targetID,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
+		payload, err := hostCommandRunner(runtime.env, "uia.invoke", hostUiaActionArgs(target, timeoutMs)...)
+		if err != nil {
+			code := "provider_unavailable"
+			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+				code = hostErr.Code
+			}
+			return Failure(tool, startedAt, code, err.Error(), "Re-resolve the UIA target and retry, or use an explicit fallback when only intrusive input remains.", JSONObject{
+				"provider":          "windows-host",
+				"targetId":          targetID,
+				"pointerMoved":      false,
+				"foregroundChanged": false,
+				"hostDll":           HostDLLPath(runtime.env),
+				"hostTransport":     "exec-probe",
+				"nativeRuntime":     "go",
+			}, true)
+		}
+		pattern := nullableString(stringValue(payload["pattern"], ""))
+		action := JSONObject{
+			"type":              "click",
+			"provider":          "windows-host",
+			"route":             "uia",
+			"targetId":          targetID,
+			"pattern":           pattern,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "uia",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "windows-host",
+			"targetId":          targetID,
+			"pattern":           pattern,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              stringValue(payload["mode"], "exec-probe"),
+			"hostTransport":     "exec-probe",
+			"nativeRuntime":     "go",
+		})
 	}
 	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact click provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{
 		"targetId":      targetID,

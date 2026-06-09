@@ -871,6 +871,62 @@ func TestTargetResolveUiaRequiresSelector(t *testing.T) {
 	}
 }
 
+func TestTargetResolveUiaStoresQueryForAction(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "uia.find" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "--automation-id saveButton") || !strings.Contains(joined, "--window-handle-hash unit-window") {
+			t.Fatalf("unexpected uia.find args: %#v", args)
+		}
+		return JSONObject{
+			"provider": "windows-host",
+			"mode":     "unit",
+			"route":    "uia",
+			"target": JSONObject{
+				"targetId":          "uia:unit-runtime",
+				"name":              "Save",
+				"automationId":      "saveButton",
+				"controlType":       "Button",
+				"className":         "Button",
+				"runtimeIdHash":     "unit-runtime",
+				"windowHandleHash":  "unit-window",
+				"targetScope":       "window",
+				"rootScope":         "window",
+				"bounds":            JSONObject{"left": 1, "top": 2, "width": 30, "height": 20},
+				"isEnabled":         true,
+				"isOffscreen":       false,
+				"supportedPatterns": []string{"Invoke"},
+			},
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind": "uia",
+		"query": map[string]any{
+			"automationId":       "saveButton",
+			"controlType":        "Button",
+			"windowHandleHash":   "unit-window",
+			"ignoredNonSelector": "ignored",
+		},
+	})
+	if result["ok"] != true {
+		t.Fatalf("target.resolve uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	query := data["query"].(JSONObject)
+	if query["automationId"] != "saveButton" || query["windowHandleHash"] != "unit-window" {
+		t.Fatalf("target query was not stored: %#v", data)
+	}
+	if data["actionEligible"] != true || data["windowHandleHash"] != "unit-window" {
+		t.Fatalf("unexpected uia target data: %#v", data)
+	}
+}
+
 func TestTargetResolveUiaUsesHostExecProbeWhenBuilt(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
 	if !fileExists(HostDLLPath(runtime.env)) {
@@ -962,6 +1018,57 @@ func TestTargetResolveUnsupportedKindStaysExplicitlyPartial(t *testing.T) {
 	evidence := result["evidence"].(JSONObject)
 	if evidence["nativeStatus"] != "partial-target-resolver" {
 		t.Fatalf("nativeStatus = %v, want partial-target-resolver", evidence["nativeStatus"])
+	}
+}
+
+func TestActionClickInvokesCachedUiaTarget(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "uia.invoke" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		joined := strings.Join(args, " ")
+		for _, expected := range []string{"--automation-id saveButton", "--control-type Button", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime"} {
+			if !strings.Contains(joined, expected) {
+				t.Fatalf("missing %s in uia.invoke args: %#v", expected, args)
+			}
+		}
+		return JSONObject{
+			"provider":          "windows-host",
+			"mode":              "unit",
+			"route":             "uia",
+			"action":            "invoke",
+			"pattern":           "InvokePattern",
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{})
+	runtime.targets["uia:unit-runtime"] = JSONObject{
+		"targetId":         "uia:unit-runtime",
+		"route":            "uia",
+		"query":            JSONObject{"automationId": "saveButton", "controlType": "Button", "windowHandleHash": "unit-window", "runtimeIdHash": "unit-runtime"},
+		"windowHandleHash": "unit-window",
+		"uia": JSONObject{
+			"automationId": "saveButton",
+			"controlType":  "Button",
+		},
+	}
+
+	result := runtime.RunTool("action.click", map[string]any{"targetId": "uia:unit-runtime"})
+	if result["ok"] != true {
+		t.Fatalf("action.click uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	action := data["action"].(JSONObject)
+	if data["route"] != "uia" || action["pattern"] != "InvokePattern" || action["pointerMoved"] != false {
+		t.Fatalf("unexpected action data: %#v", data)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["foregroundChanged"] != false || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected action evidence: %#v", evidence)
 	}
 }
 

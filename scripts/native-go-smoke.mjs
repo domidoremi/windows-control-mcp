@@ -342,6 +342,15 @@ async function defaultNativeSmoke() {
     assert.equal(clickPayload.error.code, "intrusive_fallback_required", "action.click point code");
     assert.equal(clickPayload.evidence.pointerMoved, false, "action.click point pointerMoved");
 
+    const staleUiaClick = await client.callTool({
+      name: "action.click",
+      arguments: { targetId: "uia:missing-native-go-smoke-target", evidenceLevel: "debug" }
+    });
+    assert.equal(staleUiaClick.isError, true, "action.click stale uia isError");
+    const staleUiaClickPayload = parsePayload(staleUiaClick, "action.click stale uia");
+    assert.equal(staleUiaClickPayload.error.code, "stale_target", "action.click stale uia code");
+    assert.equal(staleUiaClickPayload.evidence.provider, "windows-host", "action.click stale uia provider");
+
     const scroll = await client.callTool({
       name: "action.scroll",
       arguments: { targetId: targetPayload.data.targetId, direction: "down", evidenceLevel: "debug" }
@@ -352,7 +361,7 @@ async function defaultNativeSmoke() {
     assert.equal(scrollPayload.evidence.pointerMoved, false, "action.scroll point pointerMoved");
     assert.equal(scrollPayload.evidence.direction, "down", "action.scroll point direction");
 
-    return { defaultToolCount: names.length, observeStopped: observeStopPayload.data.stopped, windowCount: windowsPayload.data.windows.length, screenshotBytes: screenshotFile.size, uiaMissingCode: uiaMissingTargetPayload.error.code, clipboardType: clipboardPayload.data.clipboard.type, targetRoute: targetPayload.data.route, pointActionCode: clickPayload.error.code };
+    return { defaultToolCount: names.length, observeStopped: observeStopPayload.data.stopped, windowCount: windowsPayload.data.windows.length, screenshotBytes: screenshotFile.size, uiaMissingCode: uiaMissingTargetPayload.error.code, clipboardType: clipboardPayload.data.clipboard.type, targetRoute: targetPayload.data.route, pointActionCode: clickPayload.error.code, staleUiaClickCode: staleUiaClickPayload.error.code };
   });
 }
 
