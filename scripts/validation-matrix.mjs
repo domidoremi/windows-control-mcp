@@ -62,12 +62,13 @@ const tracks = [
   {
     id: "p3-provider-host-stability",
     objective: "Keep Windows Host, DOM, Maa, UIA, screenshot, and minimized-window behavior observable and recoverable.",
-    defaultBehavior: "Preserve provider.health diagnostics, Windows Host status evidence, DOM and Maa provider health, captureReliable/fallbackRequired reliability fields, bounded recovery hints, minimized-window policy, and host/provider smoke entrypoints before action fallback.",
+    defaultBehavior: "Preserve provider.health diagnostics, Windows Host status evidence, DOM and Maa provider health, native Go host-backed window/clipboard/screenshot/UIA probes, captureReliable/fallbackRequired reliability fields, bounded recovery hints, minimized-window policy, and host/provider smoke entrypoints before action fallback.",
     acceptance: [
       "check:provider-host-contract",
       "check:provider-host-contract-self-test",
       "smoke:host-exec-probe",
       "smoke:host-named-pipe",
+      "smoke:native-go",
       "smoke:desktop-diagnostics",
       "smoke:uia-action",
       "smoke:minimized-window",
@@ -122,6 +123,7 @@ const validationPhases = [
       "build:host",
       "smoke:host-named-pipe",
       "smoke:host-exec-probe",
+      "smoke:native-go",
       "smoke:desktop-diagnostics",
       "smoke:uia-action",
       "smoke:minimized-window",

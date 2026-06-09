@@ -1,0 +1,1388 @@
+package core
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDefaultToolListMatchesContract(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	tools := runtime.ListTools()
+	if len(tools) != len(DefaultToolNames) {
+		t.Fatalf("tool count = %d, want %d", len(tools), len(DefaultToolNames))
+	}
+	for index, tool := range tools {
+		if tool.Name != DefaultToolNames[index] {
+			t.Fatalf("tool[%d] = %s, want %s", index, tool.Name, DefaultToolNames[index])
+		}
+	}
+}
+
+func TestHealthDebugResultIncludesOutputBudget(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("health", map[string]any{})
+	result = ApplyEvidenceLevel(result, "debug", 1)
+	if result["ok"] != true {
+		t.Fatalf("health ok = %v", result["ok"])
+	}
+	if result["data"] == nil {
+		t.Fatalf("debug result must preserve data")
+	}
+	budget, ok := result["outputBudget"].(JSONObject)
+	if !ok {
+		t.Fatalf("missing outputBudget: %#v", result["outputBudget"])
+	}
+	if budget["status"] != "over-budget" {
+		t.Fatalf("budget status = %v, want over-budget", budget["status"])
+	}
+	if budget["recommendedEvidenceLevel"] != "standard" {
+		t.Fatalf("recommended evidence = %v, want standard", budget["recommendedEvidenceLevel"])
+	}
+}
+
+func TestHiddenToolReturnsCapabilityDisabled(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("exec.run", map[string]any{"argv": []string{"whoami"}})
+	if result["ok"] != false {
+		t.Fatalf("exec.run ok = %v, want false", result["ok"])
+	}
+	errorObject, ok := result["error"].(JSONObject)
+	if !ok {
+		t.Fatalf("missing error object: %#v", result["error"])
+	}
+	if errorObject["code"] != "capability_disabled" {
+		t.Fatalf("error code = %v, want capability_disabled", errorObject["code"])
+	}
+}
+
+func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":            "dev-auto",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        t.TempDir(),
+	})
+	argsByTool := map[string]map[string]any{
+		"health":             {},
+		"capabilities.list":  {},
+		"provider.health":    {},
+		"observe.start":      {},
+		"observe.snapshot":   {"sessionId": "missing-session"},
+		"observe.events":     {"sessionId": "missing-session"},
+		"observe.stop":       {"sessionId": "missing-session"},
+		"automation.step":    {"dryRun": true, "resolve": map[string]any{"kind": "point", "query": map[string]any{"x": 1, "y": 1}, "guardBounds": map[string]any{"left": 0, "top": 0, "width": 5, "height": 5}}, "action": map[string]any{"type": "preview"}, "budget": map[string]any{"maxSteps": 2, "maxScreenshots": 0}},
+		"target.resolve":     {"kind": "point", "query": map[string]any{"x": 1, "y": 1}, "guardBounds": map[string]any{"left": 0, "top": 0, "width": 5, "height": 5}},
+		"target.preview":     {"targetId": "missing-target"},
+		"action.click":       {"targetId": "point:1:1:unit"},
+		"action.scroll":      {"targetId": "point:1:1:unit", "direction": "down"},
+		"screenshot.capture": {"windowHandleHash": "missing-window"},
+		"window.list":        {},
+		"window.active":      {},
+		"clipboard.get":      {},
+		"clipboard.set":      {},
+		"window.focus":       {"windowHandleHash": "unit-window"},
+		"window.restore":     {"windowHandleHash": "unit-window"},
+		"input.type":         {"text": "unit"},
+		"input.key":          {"key": "Enter"},
+		"pointer.move":       {"x": 1, "y": 1},
+		"pointer.click":      {"x": 1, "y": 1},
+		"exec.run":           {},
+		"admin.request":      {},
+		"maa.run":            {"pipeline": map[string]any{}, "dryRun": true},
+		"workflow.run":       {"steps": []any{}, "dryRun": true},
+		"audit.query":        {},
+		"dom.find":           {"selector": "#unit"},
+		"action.setValue":    {"targetId": "dom:unit", "value": "alpha"},
+		"action.select":      {"targetId": "dom:unit", "value": "alpha"},
+	}
+
+	for _, name := range append(append([]string{}, DefaultToolNames...), HiddenToolNames...) {
+		args, ok := argsByTool[name]
+		if !ok {
+			t.Fatalf("missing coverage args for %s", name)
+		}
+		result := runtime.RunTool(name, args)
+		if evidence, ok := result["evidence"].(JSONObject); ok && evidence["nativeStatus"] == "not-ported" {
+			t.Fatalf("%s returned generic not-ported evidence: %#v", name, result)
+		}
+		if errorObject, ok := result["error"].(JSONObject); ok && strings.Contains(stringValue(errorObject["message"], ""), "No native Go handler registered") {
+			t.Fatalf("%s fell through to default handler: %#v", name, result)
+		}
+	}
+}
+
+func TestHiddenIntrusiveHandlersReturnExplicitNativeBoundary(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	for name, args := range map[string]map[string]any{
+		"window.focus":   {"windowHandleHash": "unit-window"},
+		"window.restore": {"windowHandleHash": "unit-window"},
+		"input.type":     {"text": "unit"},
+		"input.key":      {"key": "Enter"},
+		"pointer.move":   {"x": 2, "y": 3},
+		"pointer.click":  {"x": 2, "y": 3},
+	} {
+		result := runtime.RunTool(name, args)
+		if result["ok"] != false {
+			t.Fatalf("%s ok = %v, want false", name, result["ok"])
+		}
+		errorObject := result["error"].(JSONObject)
+		if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+			t.Fatalf("%s unexpected error: %#v", name, errorObject)
+		}
+		evidence := result["evidence"].(JSONObject)
+		if evidence["nativeStatus"] != "host-intrusive-action-not-ported" || evidence["provider"] != "windows-host" {
+			t.Fatalf("%s unexpected evidence: %#v", name, evidence)
+		}
+	}
+}
+
+func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	for name, args := range map[string]map[string]any{
+		"dom.find":        {"selector": "#unit"},
+		"action.setValue": {"targetId": "dom:unit", "value": "alpha"},
+		"action.select":   {"targetId": "uia:unit", "value": "alpha"},
+		"maa.run":         {"pipeline": map[string]any{}, "dryRun": true},
+	} {
+		result := runtime.RunTool(name, args)
+		if result["ok"] != false {
+			t.Fatalf("%s ok = %v, want false", name, result["ok"])
+		}
+		errorObject := result["error"].(JSONObject)
+		if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+			t.Fatalf("%s unexpected error: %#v", name, errorObject)
+		}
+		evidence := result["evidence"].(JSONObject)
+		if evidence["nativeStatus"] == nil || evidence["nativeStatus"] == "not-ported" {
+			t.Fatalf("%s missing explicit nativeStatus: %#v", name, evidence)
+		}
+	}
+}
+
+func TestAuditQueryStaysExplicitEnvOnly(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	for _, tool := range runtime.ListTools() {
+		if tool.Name == "audit.query" {
+			t.Fatalf("audit.query must not be enabled by automation profile")
+		}
+	}
+
+	result := NewRuntime(RuntimeEnv{}).RunTool("audit.query", map[string]any{})
+	if result["ok"] != false {
+		t.Fatalf("audit.query ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "capability_disabled" {
+		t.Fatalf("error code = %v, want capability_disabled", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["explicitEnvOnly"] != true || evidence["profileGateable"] != false {
+		t.Fatalf("unexpected audit.query gate evidence: %#v", evidence)
+	}
+	profiles := evidence["profileGateProfiles"].([]string)
+	if len(profiles) != 0 {
+		t.Fatalf("profileGateProfiles = %#v, want empty", profiles)
+	}
+
+	capabilities := NewRuntime(RuntimeEnv{}).RunTool("capabilities.list", map[string]any{"includeHidden": true})
+	manifest := capabilities["data"].(JSONObject)["policyManifest"].(JSONObject)
+	if manifest["explicitEnvOnlyToolCount"] != 1 || manifest["internalQueryToolCount"] != 1 {
+		t.Fatalf("unexpected policy manifest query counts: %#v", manifest)
+	}
+	if !stringSet(manifest["explicitEnvOnlyTools"].([]string))["audit.query"] {
+		t.Fatalf("explicit env tools missing audit.query: %#v", manifest["explicitEnvOnlyTools"])
+	}
+}
+
+func TestAuditQueryEmptyWhenEnabled(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        t.TempDir(),
+	})
+	if !toolNamePresent(runtime.ListTools(), "audit.query") {
+		t.Fatalf("audit.query should be visible when env enabled")
+	}
+
+	result := runtime.RunTool("audit.query", map[string]any{})
+	if result["ok"] != true {
+		t.Fatalf("audit.query failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["auditDirPresent"] != false || data["auditRecordCount"] != 0 {
+		t.Fatalf("unexpected empty audit query data: %#v", data)
+	}
+	if records := data["auditRecords"].([]JSONObject); len(records) != 0 {
+		t.Fatalf("audit records = %#v, want empty", records)
+	}
+}
+
+func TestAuditQueryReturnsCompactRecords(t *testing.T) {
+	runtimeDir := t.TempDir()
+	auditDir := filepath.Join(runtimeDir, "audit")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatalf("create audit dir: %v", err)
+	}
+	record := JSONObject{
+		"id":         "audit_unit",
+		"createdAt":  "2026-06-01T12:00:00.000Z",
+		"action":     "exec.run",
+		"capability": "exec.run",
+		"profile":    "system-auto",
+		"reason":     "system-auto profile: exec.run",
+		"summary": JSONObject{
+			"planId":                     "plan_unit",
+			"expectedPlanId":             "plan_expected",
+			"idempotencyKey":             "idem_unit",
+			"sourceAuditId":              "audit_source",
+			"recoveryPatchSourceAuditId": "audit_recovery",
+			"exitCode":                   0,
+			"shell":                      false,
+		},
+	}
+	encoded, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		t.Fatalf("encode audit record: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(auditDir, "audit_unit.json"), encoded, 0o644); err != nil {
+		t.Fatalf("write audit record: %v", err)
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	rejected := runtime.RunTool("audit.query", map[string]any{"includeSummary": true})
+	if rejected["ok"] != false || rejected["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("includeSummary without auditId should fail: %#v", rejected)
+	}
+
+	list := runtime.RunTool("audit.query", map[string]any{
+		"action":  "exec.run",
+		"outcome": "success",
+		"limit":   5,
+	})
+	if list["ok"] != true {
+		t.Fatalf("audit.query list failed: %#v", list)
+	}
+	data := list["data"].(JSONObject)
+	if data["auditDirPresent"] != true || data["auditRecordCount"] != 1 {
+		t.Fatalf("unexpected audit query data: %#v", data)
+	}
+	records := data["auditRecords"].([]JSONObject)
+	if records[0]["auditId"] != "audit_unit" || records[0]["action"] != "exec.run" || records[0]["outcome"] != "success" {
+		t.Fatalf("unexpected compact record: %#v", records[0])
+	}
+	if _, exists := records[0]["summary"]; exists {
+		t.Fatalf("summary should be omitted by default: %#v", records[0])
+	}
+	if records[0]["idempotencyKey"] != "idem_unit" || records[0]["reasonPreview"] != "system-auto profile: exec.run" {
+		t.Fatalf("missing compact summary fields: %#v", records[0])
+	}
+
+	withSummary := runtime.RunTool("audit.query", map[string]any{
+		"auditId":        "audit_unit",
+		"includeSummary": true,
+	})
+	if withSummary["ok"] != true {
+		t.Fatalf("audit.query with summary failed: %#v", withSummary)
+	}
+	summaryRecords := withSummary["data"].(JSONObject)["auditRecords"].([]JSONObject)
+	summary := summaryRecords[0]["summary"].(JSONObject)
+	if exitCode, ok := numericValue(summary["exitCode"]); !ok || exitCode != 0 {
+		t.Fatalf("summary exitCode = %#v", summary["exitCode"])
+	}
+
+	invalid := runtime.RunTool("audit.query", map[string]any{"sourceAuditId": "not-a-safe-id"})
+	if invalid["ok"] != false || invalid["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("invalid sourceAuditId should fail: %#v", invalid)
+	}
+}
+
+func TestAdminRequestWritesPendingRequestAndAuditRecord(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST": "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY":   "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":          runtimeDir,
+	})
+
+	missingReason := runtime.RunTool("admin.request", map[string]any{"action": "inspect service state"})
+	if missingReason["ok"] != false || missingReason["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("admin.request without reason should fail: %#v", missingReason)
+	}
+
+	result := runtime.RunTool("admin.request", map[string]any{
+		"action":               "inspect service state",
+		"reason":               "unit test",
+		"acknowledgeIntrusive": true,
+		"expectedImpact":       []any{"pending admin broker review"},
+	})
+	if result["ok"] != true {
+		t.Fatalf("admin.request failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	path := stringValue(data["path"], "")
+	if path == "" {
+		t.Fatalf("missing pending request path: %#v", data)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("pending request was not written: %v", err)
+	}
+	var written map[string]any
+	if err := json.Unmarshal(content, &written); err != nil {
+		t.Fatalf("pending request is invalid JSON: %v", err)
+	}
+	if written["status"] != "pending" || written["action"] != "inspect service state" || written["brokerRequired"] != true {
+		t.Fatalf("unexpected pending request: %#v", written)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["noElevationPerformed"] != true || evidence["brokerRequired"] != true {
+		t.Fatalf("unexpected admin evidence: %#v", evidence)
+	}
+	if stringValue(evidence["auditPath"], "") == "" || stringValue(evidence["auditId"], "") == "" {
+		t.Fatalf("missing audit evidence: %#v", evidence)
+	}
+
+	query := runtime.RunTool("audit.query", map[string]any{"action": "admin.request"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query after admin.request failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("auditRecordCount = %v, want 1: %#v", queryData["auditRecordCount"], queryData)
+	}
+	records := queryData["auditRecords"].([]JSONObject)
+	if records[0]["action"] != "admin.request" || records[0]["outcome"] != "unknown" {
+		t.Fatalf("unexpected audit record: %#v", records[0])
+	}
+	if records[0]["reasonPreview"] != "unit test" {
+		t.Fatalf("reasonPreview = %v, want unit test", records[0]["reasonPreview"])
+	}
+}
+
+func TestClipboardSetRequiresEnvAndDoesNotLogText(t *testing.T) {
+	blocked := NewRuntime(RuntimeEnv{}).RunTool("clipboard.set", map[string]any{"text": "secret text"})
+	if blocked["ok"] != false || blocked["error"].(JSONObject)["code"] != "capability_disabled" {
+		t.Fatalf("clipboard.set should be hidden by default: %#v", blocked)
+	}
+
+	originalWriter := clipboardWriter
+	t.Cleanup(func() { clipboardWriter = originalWriter })
+	var capturedText string
+	clipboardWriter = func(_ RuntimeEnv, text string) (JSONObject, error) {
+		capturedText = text
+		return JSONObject{"type": "text", "length": len(text)}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE": "1"})
+	result := runtime.RunTool("clipboard.set", map[string]any{"text": "secret text"})
+	if result["ok"] != true {
+		t.Fatalf("clipboard.set failed: %#v", result)
+	}
+	if capturedText != "secret text" {
+		t.Fatalf("writer text = %q", capturedText)
+	}
+	data := result["data"].(JSONObject)
+	clipboard := data["clipboard"].(JSONObject)
+	if clipboard["type"] != "text" || clipboard["length"] != len("secret text") {
+		t.Fatalf("unexpected clipboard payload: %#v", clipboard)
+	}
+	if _, exists := clipboard["text"]; exists {
+		t.Fatalf("clipboard.set must not echo clipboard text: %#v", clipboard)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["textLogged"] != false || evidence["wroteText"] != true || evidence["textLength"] != len("secret text") {
+		t.Fatalf("unexpected clipboard evidence: %#v", evidence)
+	}
+
+	invalid := runtime.RunTool("clipboard.set", map[string]any{})
+	if invalid["ok"] != false || invalid["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("missing text should fail validation: %#v", invalid)
+	}
+}
+
+func TestExecRunUsesArgvOnlyAndWritesAuditRecord(t *testing.T) {
+	runtimeDir := t.TempDir()
+	invalid := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_EXEC": "1"}).RunTool("exec.run", map[string]any{"argv": []any{}})
+	if invalid["ok"] != false || invalid["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("empty argv should fail validation: %#v", invalid)
+	}
+
+	originalRunner := argvRunner
+	t.Cleanup(func() { argvRunner = originalRunner })
+	argvRunner = func(input execInput) (JSONObject, error) {
+		argv := stringSlice(input.argv)
+		return JSONObject{
+			"argv":        argv,
+			"cwd":         nil,
+			"exitCode":    0,
+			"stdout":      "argv-only\n",
+			"stderr":      "",
+			"stdoutBytes": len("argv-only\n"),
+			"stderrBytes": 0,
+			"timedOut":    false,
+			"shell":       false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_EXEC":        "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	result := runtime.RunTool("exec.run", map[string]any{
+		"argv":   []any{"node", "-e", "console.log('argv-only')"},
+		"reason": "unit test",
+	})
+	if result["ok"] != true {
+		t.Fatalf("exec.run failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	execution := data["execution"].(JSONObject)
+	if execution["shell"] != false || execution["stdout"] != "argv-only\n" {
+		t.Fatalf("unexpected execution payload: %#v", execution)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["argvOnly"] != true || evidence["shell"] != false || stringValue(evidence["auditPath"], "") == "" {
+		t.Fatalf("unexpected exec evidence: %#v", evidence)
+	}
+
+	query := runtime.RunTool("audit.query", map[string]any{"action": "exec.run", "outcome": "success"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query after exec.run failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("auditRecordCount = %v, want 1: %#v", queryData["auditRecordCount"], queryData)
+	}
+	records := queryData["auditRecords"].([]JSONObject)
+	if records[0]["auditId"] != data["auditId"] || records[0]["exitCode"] != float64(0) || records[0]["shell"] != false {
+		t.Fatalf("unexpected exec audit record: %#v", records[0])
+	}
+}
+
+func TestObserveSessionLifecycle(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	start := runtime.RunTool("observe.start", map[string]any{
+		"ttlMs":                500,
+		"includeWindowSummary": false,
+		"hints":                map[string]any{"goal": "native observe test"},
+	})
+	if start["ok"] != true {
+		t.Fatalf("observe.start failed: %#v", start)
+	}
+	startData := start["data"].(JSONObject)
+	sessionID, ok := startData["sessionId"].(string)
+	if !ok || sessionID == "" {
+		t.Fatalf("missing sessionId: %#v", startData["sessionId"])
+	}
+	if startData["ttlMs"] != 1000 {
+		t.Fatalf("ttlMs = %v, want clamp to 1000", startData["ttlMs"])
+	}
+	budget := startData["budget"].(JSONObject)
+	if budget["screenshotsStarted"] != 0 || budget["fullUiaScansStarted"] != 0 || budget["ocrJobsStarted"] != 0 {
+		t.Fatalf("unexpected budget: %#v", budget)
+	}
+
+	snapshot := runtime.RunTool("observe.snapshot", map[string]any{"sessionId": sessionID})
+	if snapshot["ok"] != true {
+		t.Fatalf("observe.snapshot failed: %#v", snapshot)
+	}
+	snapshotData := snapshot["data"].(JSONObject)
+	if snapshotData["sessionId"] != sessionID {
+		t.Fatalf("snapshot sessionId = %v, want %s", snapshotData["sessionId"], sessionID)
+	}
+	if _, ok := snapshotData["knownWindows"].([]JSONObject); !ok {
+		t.Fatalf("knownWindows should be an array: %#v", snapshotData["knownWindows"])
+	}
+
+	events := runtime.RunTool("observe.events", map[string]any{"sessionId": sessionID, "cursor": 0, "limit": 500})
+	if events["ok"] != true {
+		t.Fatalf("observe.events failed: %#v", events)
+	}
+	eventsData := events["data"].(JSONObject)
+	if eventsData["nextCursor"] != 0 || eventsData["bounded"] != true {
+		t.Fatalf("unexpected events data: %#v", eventsData)
+	}
+
+	stop := runtime.RunTool("observe.stop", map[string]any{"sessionId": sessionID})
+	if stop["ok"] != true {
+		t.Fatalf("observe.stop failed: %#v", stop)
+	}
+	stopData := stop["data"].(JSONObject)
+	if stopData["stopped"] != true {
+		t.Fatalf("stopped = %v, want true", stopData["stopped"])
+	}
+	missing := runtime.RunTool("observe.snapshot", map[string]any{"sessionId": sessionID})
+	if missing["ok"] != false {
+		t.Fatalf("snapshot after stop ok = %v, want false", missing["ok"])
+	}
+	errorObject := missing["error"].(JSONObject)
+	if errorObject["code"] != "target_not_found" {
+		t.Fatalf("error code = %v, want target_not_found", errorObject["code"])
+	}
+}
+
+func TestWindowListMissingHostReturnsProviderUnavailable(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
+	})
+	result := runtime.RunTool("window.list", map[string]any{"limit": 500, "includeUntitled": true})
+	if result["ok"] != false {
+		t.Fatalf("window.list ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+		t.Fatalf("unexpected error object: %#v", errorObject)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["limit"] != 200 {
+		t.Fatalf("limit evidence = %v, want 200", evidence["limit"])
+	}
+	if evidence["includeUntitled"] != true {
+		t.Fatalf("includeUntitled evidence = %v, want true", evidence["includeUntitled"])
+	}
+}
+
+func TestWindowListUsesHostExecProbeWhenBuilt(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	if !fileExists(HostDLLPath(runtime.env)) {
+		t.Skip("Windows host exec-probe is not built")
+	}
+	result := runtime.RunTool("window.list", map[string]any{"limit": 5})
+	if result["ok"] != true {
+		t.Fatalf("window.list failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["limitedTo"] != 5 {
+		t.Fatalf("limitedTo = %v, want 5", data["limitedTo"])
+	}
+	if _, ok := data["windows"].([]any); !ok {
+		t.Fatalf("windows should be an array: %#v", data["windows"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+}
+
+func TestClipboardGetMissingHostReturnsProviderUnavailable(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
+	})
+	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 500000, "includeText": true})
+	if result["ok"] != false {
+		t.Fatalf("clipboard.get ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+		t.Fatalf("unexpected error object: %#v", errorObject)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["maxChars"] != 200000 {
+		t.Fatalf("maxChars evidence = %v, want 200000", evidence["maxChars"])
+	}
+	if evidence["includeText"] != true || evidence["textLogged"] != false {
+		t.Fatalf("unexpected clipboard evidence: %#v", evidence)
+	}
+}
+
+func TestClipboardGetUsesHostMetadataByDefault(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	if !fileExists(HostDLLPath(runtime.env)) {
+		t.Skip("Windows host exec-probe is not built")
+	}
+	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 128})
+	if result["ok"] != true {
+		t.Fatalf("clipboard.get failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	clipboard := data["clipboard"].(JSONObject)
+	if clipboard["type"] != "text" {
+		t.Fatalf("clipboard type = %v, want text", clipboard["type"])
+	}
+	if _, exists := clipboard["text"]; exists {
+		t.Fatalf("clipboard text must be omitted by default: %#v", clipboard)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["textLogged"] != false || evidence["includeText"] != false {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+}
+
+func TestScreenshotCaptureRequiresTargetOrWindowHash(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("screenshot.capture", map[string]any{})
+	if result["ok"] != false {
+		t.Fatalf("screenshot.capture ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" || errorObject["recoverable"] != false {
+		t.Fatalf("unexpected error object: %#v", errorObject)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["captureReliable"] != false || evidence["fallbackRequired"] != true || evidence["targetRequired"] != true {
+		t.Fatalf("unexpected screenshot evidence: %#v", evidence)
+	}
+}
+
+func TestScreenshotCaptureUsesHostExecProbeWhenBuilt(t *testing.T) {
+	env := RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()}
+	runtime := NewRuntime(env)
+	if !fileExists(HostDLLPath(runtime.env)) {
+		t.Skip("Windows host exec-probe is not built")
+	}
+	active := runtime.RunTool("window.active", map[string]any{})
+	if active["ok"] != true {
+		t.Fatalf("window.active failed: %#v", active)
+	}
+	activeData := active["data"].(JSONObject)
+	activeWindow, ok := asObject(activeData["active"])
+	if !ok {
+		t.Skip("No active window is available for screenshot capture")
+	}
+	handleHash := stringValue(activeWindow["handleHash"], "")
+	if handleHash == "" {
+		t.Skip("Active window does not expose handleHash")
+	}
+
+	result := runtime.RunTool("screenshot.capture", map[string]any{"windowHandleHash": handleHash})
+	if result["ok"] != true {
+		t.Fatalf("screenshot.capture failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["artifactRef"] == "" || data["artifactPath"] == "" {
+		t.Fatalf("missing artifact data: %#v", data)
+	}
+	artifactPath := data["artifactPath"].(string)
+	info, err := os.Stat(artifactPath)
+	if err != nil {
+		t.Fatalf("artifact was not written: %v", err)
+	}
+	if info.Size() <= 0 {
+		t.Fatalf("artifact size = %d, want > 0", info.Size())
+	}
+	if data["captureReliable"] != false || data["fallbackRequired"] != true {
+		t.Fatalf("unexpected capture reliability: %#v", data)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+}
+
+func TestTargetResolvePointAndPreview(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind":        "point",
+		"query":       map[string]any{"x": 4, "y": 5},
+		"guardBounds": map[string]any{"left": 0, "top": 0, "width": 10, "height": 10},
+	})
+	if result["ok"] != true {
+		t.Fatalf("target.resolve point failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["route"] != "guarded-point" || data["actionEligible"] != false {
+		t.Fatalf("unexpected point target data: %#v", data)
+	}
+	targetID, ok := data["targetId"].(string)
+	if !ok || targetID == "" {
+		t.Fatalf("missing targetId: %#v", data["targetId"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "point-guard" {
+		t.Fatalf("provider = %v, want point-guard", evidence["provider"])
+	}
+
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": targetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview failed: %#v", preview)
+	}
+	previewData := preview["data"].(JSONObject)
+	if previewData["targetId"] != targetID {
+		t.Fatalf("preview targetId = %v, want %s", previewData["targetId"], targetID)
+	}
+	providerEvidence := previewData["providerEvidence"].(JSONObject)
+	if providerEvidence["previewOnly"] != true || providerEvidence["captureReliable"] != false {
+		t.Fatalf("unexpected provider evidence: %#v", providerEvidence)
+	}
+}
+
+func TestTargetResolvePointOutsideGuardFails(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind":        "point",
+		"query":       map[string]any{"x": 14, "y": 5},
+		"guardBounds": map[string]any{"left": 0, "top": 0, "width": 10, "height": 10},
+	})
+	if result["ok"] != false {
+		t.Fatalf("target.resolve ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+}
+
+func TestTargetResolveWindowRegionAndPreview(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind":   "window-region",
+		"bounds": map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+	})
+	if result["ok"] != true {
+		t.Fatalf("target.resolve window-region failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["route"] != "window-region" || data["actionEligible"] != false {
+		t.Fatalf("unexpected region target data: %#v", data)
+	}
+	targetID := data["targetId"].(string)
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": targetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview region failed: %#v", preview)
+	}
+	evidence := preview["evidence"].(JSONObject)
+	if evidence["provider"] != "region-guard" {
+		t.Fatalf("provider = %v, want region-guard", evidence["provider"])
+	}
+}
+
+func TestTargetResolveUiaRequiresSelector(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{"kind": "uia", "query": map[string]any{"windowHandleHash": "unit-window"}})
+	if result["ok"] != false {
+		t.Fatalf("target.resolve uia ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" {
+		t.Fatalf("provider = %v, want windows-host", evidence["provider"])
+	}
+}
+
+func TestTargetResolveUiaUsesHostExecProbeWhenBuilt(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	if !fileExists(HostDLLPath(runtime.env)) {
+		t.Skip("Windows host exec-probe is not built")
+	}
+	active := runtime.RunTool("window.active", map[string]any{})
+	if active["ok"] != true {
+		t.Fatalf("window.active failed: %#v", active)
+	}
+	activeData := active["data"].(JSONObject)
+	activeWindow, ok := asObject(activeData["active"])
+	if !ok {
+		t.Skip("No active window is available for UIA resolve")
+	}
+	handleHash := stringValue(activeWindow["handleHash"], "")
+	title := stringValue(activeWindow["title"], "")
+	if handleHash == "" || title == "" {
+		t.Skip("Active window does not expose handleHash and title")
+	}
+
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind":      "uia",
+		"query":     map[string]any{"name": title, "controlType": "Window", "windowHandleHash": handleHash},
+		"timeoutMs": 500,
+	})
+	if result["ok"] != true {
+		errorObject := result["error"].(JSONObject)
+		if errorObject["code"] == "target_not_found" {
+			t.Skipf("Active window is not a stable UIA target for this selector: %#v", result)
+		}
+	}
+	if result["ok"] != true {
+		t.Fatalf("target.resolve uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["route"] != "uia" {
+		t.Fatalf("route = %v, want uia", data["route"])
+	}
+	targetID := data["targetId"].(string)
+	targetEvidence := data["targetWindowEvidence"].(JSONObject)
+	if targetEvidence["provider"] != "windows-host" || targetEvidence["captureReliable"] != true || targetEvidence["targetScope"] != "window" {
+		t.Fatalf("unexpected target evidence: %#v", targetEvidence)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": targetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview uia failed: %#v", preview)
+	}
+	previewData := preview["data"].(JSONObject)
+	previewEvidence := previewData["providerEvidence"].(JSONObject)
+	if previewEvidence["provider"] != "windows-host" || previewEvidence["captureReliable"] != true || previewEvidence["previewOnly"] != true {
+		t.Fatalf("unexpected preview evidence: %#v", previewEvidence)
+	}
+}
+
+func TestTargetResolveUiaPreservesHostTargetNotFound(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	if !fileExists(HostDLLPath(runtime.env)) {
+		t.Skip("Windows host exec-probe is not built")
+	}
+	result := runtime.RunTool("target.resolve", map[string]any{
+		"kind":      "uia",
+		"query":     map[string]any{"name": "windows-control-mcp-missing-uia-target"},
+		"timeoutMs": 50,
+	})
+	if result["ok"] != false {
+		t.Fatalf("target.resolve missing uia ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "target_not_found" || errorObject["recoverable"] != true {
+		t.Fatalf("unexpected error object: %#v", errorObject)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+}
+
+func TestTargetResolveUnsupportedKindStaysExplicitlyPartial(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("target.resolve", map[string]any{"kind": "dom", "query": map[string]any{}})
+	if result["ok"] != false {
+		t.Fatalf("target.resolve dom ok = %v, want false", result["ok"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["nativeStatus"] != "partial-target-resolver" {
+		t.Fatalf("nativeStatus = %v, want partial-target-resolver", evidence["nativeStatus"])
+	}
+}
+
+func TestActionClickAndScrollRequireIntrusiveFallbackForPointTarget(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	resolved := runtime.RunTool("target.resolve", map[string]any{
+		"kind":        "point",
+		"query":       map[string]any{"x": 4, "y": 5},
+		"guardBounds": map[string]any{"left": 0, "top": 0, "width": 10, "height": 10},
+	})
+	if resolved["ok"] != true {
+		t.Fatalf("target.resolve point failed: %#v", resolved)
+	}
+	targetID := resolved["data"].(JSONObject)["targetId"].(string)
+
+	click := runtime.RunTool("action.click", map[string]any{"targetId": targetID})
+	if click["ok"] != false {
+		t.Fatalf("action.click ok = %v, want false", click["ok"])
+	}
+	clickError := click["error"].(JSONObject)
+	if clickError["code"] != "intrusive_fallback_required" || clickError["recoverable"] != true {
+		t.Fatalf("unexpected click error: %#v", clickError)
+	}
+	clickEvidence := click["evidence"].(JSONObject)
+	if clickEvidence["pointerMoved"] != false {
+		t.Fatalf("click pointerMoved = %v, want false", clickEvidence["pointerMoved"])
+	}
+
+	scroll := runtime.RunTool("action.scroll", map[string]any{"targetId": targetID, "direction": "down"})
+	if scroll["ok"] != false {
+		t.Fatalf("action.scroll ok = %v, want false", scroll["ok"])
+	}
+	scrollError := scroll["error"].(JSONObject)
+	if scrollError["code"] != "intrusive_fallback_required" || scrollError["recoverable"] != true {
+		t.Fatalf("unexpected scroll error: %#v", scrollError)
+	}
+	scrollEvidence := scroll["evidence"].(JSONObject)
+	if scrollEvidence["pointerMoved"] != false || scrollEvidence["direction"] != "down" {
+		t.Fatalf("unexpected scroll evidence: %#v", scrollEvidence)
+	}
+}
+
+func TestAutomationStepDryRunPlansWithoutExecuting(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	args := map[string]any{
+		"dryRun": true,
+		"resolve": map[string]any{
+			"kind":        "point",
+			"query":       map[string]any{"x": 4, "y": 5},
+			"guardBounds": map[string]any{"left": 0, "top": 0, "width": 10, "height": 10},
+		},
+		"action": map[string]any{"type": "click"},
+		"verify": map[string]any{"preview": true},
+		"budget": map[string]any{"maxSteps": 3, "maxScreenshots": 0},
+	}
+	result := runtime.RunTool("automation.step", args)
+	if result["ok"] != true {
+		t.Fatalf("automation.step dryRun failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["dryRun"] != true {
+		t.Fatalf("dryRun = %v, want true", data["dryRun"])
+	}
+	if data["planAccepted"] != true {
+		t.Fatalf("planAccepted = %v, want true", data["planAccepted"])
+	}
+	if data["stepsRun"] != nil {
+		t.Fatalf("automation.step should not expose workflow stepsRun: %#v", data["stepsRun"])
+	}
+	if data["plannedSteps"] != 3 {
+		t.Fatalf("plannedSteps = %v, want 3", data["plannedSteps"])
+	}
+	recovery := data["recoverySummary"].(JSONObject)
+	if recovery["action"] != "submit-plan" {
+		t.Fatalf("recovery action = %v, want submit-plan", recovery["action"])
+	}
+	if recovery["nextInputPath"] != "expectedPlanId" {
+		t.Fatalf("nextInputPath = %v, want expectedPlanId", recovery["nextInputPath"])
+	}
+	if recovery["nextInputValue"] != data["planId"] {
+		t.Fatalf("nextInputValue = %v, want planId %v", recovery["nextInputValue"], data["planId"])
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "dry-run" || execution["stepsRun"] != 0 {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+
+	repeated := runtime.RunTool("automation.step", args)
+	repeatedData := repeated["data"].(JSONObject)
+	if repeatedData["planId"] != data["planId"] {
+		t.Fatalf("planId should be stable: %v != %v", repeatedData["planId"], data["planId"])
+	}
+}
+
+func TestWorkflowRunDryRunPlansWhenEnabled(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
+	args := map[string]any{
+		"dryRun": true,
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{"includeHidden": true}},
+		},
+	}
+	result := runtime.RunTool("workflow.run", args)
+	if result["ok"] != true {
+		t.Fatalf("workflow.run dryRun failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["dryRun"] != true {
+		t.Fatalf("dryRun = %v, want true", data["dryRun"])
+	}
+	if data["planAccepted"] != true {
+		t.Fatalf("planAccepted = %v, want true", data["planAccepted"])
+	}
+	summary := data["stepSummary"].(JSONObject)
+	if summary["plannedCount"] != 2 || summary["runCount"] != 0 {
+		t.Fatalf("unexpected step summary: %#v", summary)
+	}
+	recovery := data["recoverySummary"].(JSONObject)
+	if recovery["action"] != "submit-plan" || recovery["nextInputValue"] != data["planId"] {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "dry-run" || execution["stepsRun"] != 0 {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+}
+
+func TestWorkflowRunExecutesSafeSerialStepsAndWritesAudit(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW":    "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	args := map[string]any{
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{}},
+		},
+		"reason": "unit test workflow",
+	}
+	result := runtime.RunTool("workflow.run", args)
+	if result["ok"] != true {
+		t.Fatalf("workflow.run execution failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["dryRun"] != false || data["stepsRun"] != 2 {
+		t.Fatalf("unexpected workflow data: %#v", data)
+	}
+	stepSummary := data["stepSummary"].(JSONObject)
+	if stepSummary["runCount"] != 2 || stepSummary["failedCount"] != 0 {
+		t.Fatalf("unexpected step summary: %#v", stepSummary)
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "completed" || execution["stepsRun"] != 2 {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if stringValue(evidence["auditPath"], "") == "" || stringValue(evidence["auditId"], "") == "" {
+		t.Fatalf("missing workflow audit evidence: %#v", evidence)
+	}
+
+	query := runtime.RunTool("audit.query", map[string]any{"action": "workflow.run", "outcome": "success"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query workflow failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("auditRecordCount = %v, want 1: %#v", queryData["auditRecordCount"], queryData)
+	}
+	records := queryData["auditRecords"].([]JSONObject)
+	if records[0]["auditId"] != evidence["auditId"] || records[0]["stepsRun"] != float64(2) {
+		t.Fatalf("unexpected workflow audit record: %#v", records[0])
+	}
+}
+
+func TestWorkflowRunReplaysCompletedIdempotencyKey(t *testing.T) {
+	runtimeDir := t.TempDir()
+	originalRunner := argvRunner
+	t.Cleanup(func() { argvRunner = originalRunner })
+	runCount := 0
+	argvRunner = func(input execInput) (JSONObject, error) {
+		runCount++
+		return JSONObject{
+			"argv":        stringSlice(input.argv),
+			"cwd":         nil,
+			"exitCode":    0,
+			"stdout":      "workflow replay\n",
+			"stderr":      "",
+			"stdoutBytes": len("workflow replay\n"),
+			"stderrBytes": 0,
+			"timedOut":    false,
+			"shell":       false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW":    "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_EXEC":        "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_PROFILE":            "dev-auto",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	args := map[string]any{
+		"idempotencyKey": "idem-workflow-unit",
+		"steps": []any{
+			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-replay"}, "reason": "unit workflow step"}},
+		},
+		"reason": "unit workflow replay",
+	}
+	first := runtime.RunTool("workflow.run", args)
+	if first["ok"] != true {
+		t.Fatalf("initial workflow.run failed: %#v", first)
+	}
+	if runCount != 1 {
+		t.Fatalf("runCount after first execution = %d, want 1", runCount)
+	}
+	firstData := first["data"].(JSONObject)
+	firstEvidence := first["evidence"].(JSONObject)
+	firstAuditID := stringValue(firstEvidence["auditId"], "")
+	if firstAuditID == "" {
+		t.Fatalf("missing first workflow audit: %#v", firstEvidence)
+	}
+
+	replay := runtime.RunTool("workflow.run", args)
+	if replay["ok"] != true {
+		t.Fatalf("workflow.run replay failed: %#v", replay)
+	}
+	if runCount != 1 {
+		t.Fatalf("replay re-executed workflow steps, runCount = %d", runCount)
+	}
+	replayData := replay["data"].(JSONObject)
+	replayEvidence := replay["evidence"].(JSONObject)
+	if replayData["replay"] != true || replayEvidence["replay"] != true {
+		t.Fatalf("missing replay markers: data=%#v evidence=%#v", replayData, replayEvidence)
+	}
+	if replayData["sourceAuditId"] != firstAuditID || replayEvidence["sourceAuditId"] != firstAuditID {
+		t.Fatalf("sourceAuditId mismatch: data=%#v evidence=%#v first=%s", replayData, replayEvidence, firstAuditID)
+	}
+	if replayData["planId"] != firstData["planId"] || replayData["stepsRun"] != firstData["stepsRun"] {
+		t.Fatalf("replay changed stored data: first=%#v replay=%#v", firstData, replayData)
+	}
+	recovery := replayData["recoverySummary"].(JSONObject)
+	if recovery["action"] != "use-replay" || recovery["retryable"] != false {
+		t.Fatalf("unexpected replay recovery summary: %#v", recovery)
+	}
+
+	query := runtime.RunTool("audit.query", map[string]any{"action": "workflow.run", "outcome": "success"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query workflow replay failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("replay should not write a second workflow audit record: %#v", queryData)
+	}
+}
+
+func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.T) {
+	runtimeDir := t.TempDir()
+	originalRunner := argvRunner
+	t.Cleanup(func() { argvRunner = originalRunner })
+	var capturedCwd string
+	argvRunner = func(input execInput) (JSONObject, error) {
+		capturedCwd = stringValue(input.cwd, "")
+		argv := stringSlice(input.argv)
+		return JSONObject{
+			"argv":        argv,
+			"cwd":         nullableString(capturedCwd),
+			"exitCode":    0,
+			"stdout":      strings.Join(argv, " ") + "\n",
+			"stderr":      "",
+			"stdoutBytes": len(strings.Join(argv, " ") + "\n"),
+			"stderrBytes": 0,
+			"timedOut":    false,
+			"shell":       false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW":    "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_EXEC":        "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_PROFILE":            "dev-auto",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	baseArgs := map[string]any{
+		"dryRun": true,
+		"steps": []any{
+			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
+		},
+	}
+	base := runtime.RunTool("workflow.run", baseArgs)
+	if base["ok"] != true {
+		t.Fatalf("base workflow dry-run failed: %#v", base)
+	}
+	baseData := base["data"].(JSONObject)
+	patchedArgs := map[string]any{
+		"dryRun": true,
+		"steps": []any{
+			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
+		},
+		"recoveryPatches": []any{
+			map[string]any{"path": "steps.0.arguments.cwd", "value": "after"},
+		},
+		"recoveryPatchSourceAuditId": "audit_source",
+	}
+	patched := runtime.RunTool("workflow.run", patchedArgs)
+	if patched["ok"] != true {
+		t.Fatalf("patched workflow dry-run failed: %#v", patched)
+	}
+	patchedData := patched["data"].(JSONObject)
+	if patchedData["planId"] == baseData["planId"] {
+		t.Fatalf("recovery patch should affect plan identity: base=%v patched=%v", baseData["planId"], patchedData["planId"])
+	}
+	if patchedData["recoveryPatchState"] != "complete" || patchedData["recoveryPatchComplete"] != true || patchedData["recoveryPatchSourceAuditId"] != "audit_source" {
+		t.Fatalf("unexpected recovery patch data: %#v", patchedData)
+	}
+	paths := patchedData["recoveryPatchPaths"].([]string)
+	if len(paths) != 1 || paths[0] != "steps.0.arguments.cwd" {
+		t.Fatalf("unexpected recovery patch paths: %#v", paths)
+	}
+	planSummary := patchedData["planSummary"].(JSONObject)
+	if planSummary["recoveryPatchComplete"] != true {
+		t.Fatalf("planSummary missing patch evidence: %#v", planSummary)
+	}
+
+	executedArgs := map[string]any{
+		"dryRun": false,
+		"steps": []any{
+			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
+		},
+		"recoveryPatches": []any{
+			map[string]any{"path": "steps.0.arguments.cwd", "value": "after"},
+		},
+		"recoveryPatchSourceAuditId": "audit_source",
+		"expectedPlanId":             patchedData["planId"],
+	}
+	executed := runtime.RunTool("workflow.run", executedArgs)
+	if executed["ok"] != true {
+		t.Fatalf("patched workflow execution failed: %#v", executed)
+	}
+	if capturedCwd != "after" {
+		t.Fatalf("recovery patch was not applied to execution cwd: %q", capturedCwd)
+	}
+	query := runtime.RunTool("audit.query", map[string]any{"action": "workflow.run", "recoveryPatchSourceAuditId": "audit_source"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query patched workflow failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("patched workflow audit missing recovery source: %#v", queryData)
+	}
+}
+
+func TestWorkflowRunRejectsInvalidRecoveryPatches(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
+	result := runtime.RunTool("workflow.run", map[string]any{
+		"dryRun": true,
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+		"recoveryPatches": []any{
+			map[string]any{"path": "steps.0.arguments.env.SECRET", "value": "blocked"},
+		},
+	})
+	if result["ok"] != false {
+		t.Fatalf("invalid recovery patch should fail: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["recoveryPatchState"] != "rejected" || evidence["recoveryPatchRejectedReason"] != "unsupportedRecoveryPatchInputPath" {
+		t.Fatalf("unexpected recovery patch evidence: %#v", evidence)
+	}
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["nextInputPath"] != "recoveryPatches" || recovery["failedStep"] != "recoveryPatches" {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+}
+
+func TestWorkflowRunLiftsInnerRecoveryHintsFromFailedStep(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":     runtimeDir,
+	})
+	result := runtime.RunTool("workflow.run", map[string]any{
+		"steps": []any{
+			map[string]any{
+				"tool": "automation.step",
+				"arguments": map[string]any{
+					"dryRun":         false,
+					"expectedPlanId": "stale-plan",
+					"resolve":        map[string]any{"kind": "point", "query": map[string]any{"x": 5, "y": 5}, "guardBounds": map[string]any{"left": 0, "top": 0, "width": 20, "height": 20}},
+				},
+			},
+		},
+		"reason": "unit inner recovery",
+	})
+	if result["ok"] != false {
+		t.Fatalf("workflow.run should fail on inner automation.step: %#v", result)
+	}
+	evidence := result["evidence"].(JSONObject)
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["action"] != "inspect-step-results" || recovery["innerRecoveryAction"] != "refresh-plan" {
+		t.Fatalf("unexpected lifted recovery summary: %#v", recovery)
+	}
+	if recovery["innerRecoveryWorkflowInputPatchReady"] != true {
+		t.Fatalf("expected workflow input patch hint: %#v", recovery)
+	}
+	patches := recovery["innerRecoveryWorkflowInputPatches"].([]JSONObject)
+	if len(patches) != 1 {
+		t.Fatalf("innerRecoveryWorkflowInputPatches = %#v, want one", patches)
+	}
+	patch := patches[0]
+	if patch["path"] != "steps.0.arguments.expectedPlanId" || patch["value"] == nil || patch["sourceInputPath"] != "expectedPlanId" {
+		t.Fatalf("unexpected workflow input patch: %#v", patch)
+	}
+}
+
+func TestWorkflowRunRejectsIdempotencyKeyBoundToDifferentPlan(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":     runtimeDir,
+	})
+	firstArgs := map[string]any{
+		"idempotencyKey": "idem-conflict-unit",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+	}
+	first := runtime.RunTool("workflow.run", firstArgs)
+	if first["ok"] != true {
+		t.Fatalf("initial workflow.run failed: %#v", first)
+	}
+	changed := runtime.RunTool("workflow.run", map[string]any{
+		"idempotencyKey": "idem-conflict-unit",
+		"steps": []any{
+			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{}},
+		},
+	})
+	if changed["ok"] != false {
+		t.Fatalf("changed workflow should fail idempotency binding: %#v", changed)
+	}
+	errorObject := changed["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+	evidence := changed["evidence"].(JSONObject)
+	if evidence["replay"] != false || evidence["previousPlanId"] == evidence["planId"] {
+		t.Fatalf("unexpected idempotency conflict evidence: %#v", evidence)
+	}
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["action"] != "change-idempotency-key" || recovery["nextInputPath"] != "idempotencyKey" {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+	diff := evidence["planDiff"].(JSONObject)
+	if diff["comparison"] != "idempotencyKey" || diff["idempotencyBindingAffected"] != true {
+		t.Fatalf("unexpected plan diff: %#v", diff)
+	}
+}
+
+func TestWorkflowRunStopsOnFailedStepAndWritesFailureAudit(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW":    "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
+	})
+	result := runtime.RunTool("workflow.run", map[string]any{
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+			map[string]any{"tool": "observe.snapshot", "arguments": map[string]any{"sessionId": "missing-session"}},
+		},
+		"reason": "unit test workflow failure",
+	})
+	if result["ok"] != false {
+		t.Fatalf("workflow.run failure should stop: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "target_not_found" {
+		t.Fatalf("error code = %v, want target_not_found", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["stepsRun"] != 2 || evidence["stoppedAt"] != 1 {
+		t.Fatalf("unexpected failure evidence: %#v", evidence)
+	}
+	if stringValue(evidence["auditPath"], "") == "" || stringValue(evidence["auditId"], "") == "" {
+		t.Fatalf("missing workflow failure audit evidence: %#v", evidence)
+	}
+
+	query := runtime.RunTool("audit.query", map[string]any{"action": "workflow.run", "outcome": "failure"})
+	if query["ok"] != true {
+		t.Fatalf("audit.query workflow failure failed: %#v", query)
+	}
+	queryData := query["data"].(JSONObject)
+	if queryData["auditRecordCount"] != 1 {
+		t.Fatalf("auditRecordCount = %v, want 1: %#v", queryData["auditRecordCount"], queryData)
+	}
+}
+
+func TestWorkflowRunStaysHiddenByDefault(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("workflow.run", map[string]any{
+		"dryRun": true,
+		"steps":  []any{map[string]any{"tool": "health", "arguments": map[string]any{}}},
+	})
+	if result["ok"] != false {
+		t.Fatalf("workflow.run ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "capability_disabled" {
+		t.Fatalf("error code = %v, want capability_disabled", errorObject["code"])
+	}
+}
+
+func toolNamePresent(tools []ToolDefinition, name string) bool {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
+}

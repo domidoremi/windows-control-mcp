@@ -1,0 +1,2011 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var unknownTool = ToolDefinition{Name: "unknown", Title: "Unknown", Description: "Unknown tool", Capability: "unknown", Provider: "core", Risk: RiskRead, DefaultVisible: false, InputSchema: objectSchema(nil, nil)}
+
+const screenshotMinIntervalMS int64 = 1000
+const maxIdempotencyKeys = 100
+const workflowRunReplayPrefix = "workflow.run:"
+
+type Runtime struct {
+	env                       RuntimeEnv
+	targets                   map[string]JSONObject
+	sessions                  map[string]ObservationSession
+	completedIdempotencyKeys  map[string]completedIdempotencyRecord
+	completedIdempotencyOrder []string
+	lastScreenshotAt          int64
+}
+
+type completedIdempotencyRecord struct {
+	planID        string
+	data          JSONObject
+	sourceAuditID string
+}
+
+type ObservationSession struct {
+	ID            string
+	CreatedAt     int64
+	ExpiresAt     int64
+	Cursor        int
+	Events        []JSONObject
+	Hints         JSONObject
+	WindowSummary []JSONObject
+}
+
+type HostCommandError struct {
+	Code    string
+	Message string
+	Payload JSONObject
+}
+
+func (err *HostCommandError) Error() string {
+	if err == nil {
+		return ""
+	}
+	return err.Message
+}
+
+func NewRuntime(env RuntimeEnv) *Runtime {
+	if env == nil {
+		env = RuntimeEnvFromOS()
+	}
+	return &Runtime{env: env, targets: map[string]JSONObject{}, sessions: map[string]ObservationSession{}, completedIdempotencyKeys: map[string]completedIdempotencyRecord{}}
+}
+
+func RuntimeEnvFromOS() RuntimeEnv {
+	env := RuntimeEnv{}
+	for _, item := range os.Environ() {
+		key, value, ok := strings.Cut(item, "=")
+		if ok {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+func (runtime *Runtime) ListTools() []ToolDefinition {
+	return ListVisibleToolDefinitions(runtime.env)
+}
+
+func (runtime *Runtime) RunTool(name string, rawArgs any) JSONObject {
+	startedAt := NowMS()
+	tool, ok := ToolByName[name]
+	args := stripResponseControlArgs(rawArgs)
+	if !ok {
+		return Failure(unknownTool, startedAt, "validation_failed", "Unknown tool: "+name, "Use capabilities.list or tools/list to inspect supported tools.", JSONObject{"name": name}, false)
+	}
+	if !IsToolEnabled(tool, runtime.env) {
+		profileGateProfiles := ListProfileGateProfiles(tool.Name)
+		recoverySummary := JSONObject{
+			"action":                  "refresh-plan",
+			"nextTool":                "same-tool",
+			"nextEvidenceLevel":       "summary",
+			"nextInputPath":           "env." + tool.EnableEnv,
+			"nextInputValue":          "1",
+			"nextInputFeasible":       false,
+			"nextRetryClass":          "plan-refresh",
+			"profileGateProfiles":     profileGateProfiles,
+			"profileGateProfileCount": len(profileGateProfiles),
+		}
+		return Failure(tool, startedAt, "capability_disabled", tool.Name+" is hidden because "+tool.Capability+" is disabled.", "Set "+tool.EnableEnv+"=1 only for a trusted profile, then retry.", JSONObject{
+			"enableEnv":           tool.EnableEnv,
+			"defaultVisible":      tool.DefaultVisible,
+			"automationProfile":   ResolveAutomationProfile(runtime.env),
+			"explicitEnvOnly":     IsExplicitEnvOnlyToolName(tool.Name),
+			"profileGateable":     len(profileGateProfiles) > 0,
+			"profileGateProfiles": profileGateProfiles,
+			"recoverySummary":     recoverySummary,
+			"executionSummary":    JSONObject{"state": "blocked", "stepsRun": 0, "failedStep": tool.Name, "errorCode": "capability_disabled"},
+		}, true)
+	}
+
+	switch name {
+	case "health":
+		return runtime.health(tool, startedAt)
+	case "capabilities.list":
+		return runtime.capabilities(tool, startedAt, args)
+	case "provider.health":
+		return runtime.providerHealth(tool, startedAt, args)
+	case "observe.start":
+		return runtime.observeStart(tool, startedAt, args)
+	case "observe.snapshot":
+		return runtime.observeSnapshot(tool, startedAt, args)
+	case "observe.events":
+		return runtime.observeEvents(tool, startedAt, args)
+	case "observe.stop":
+		return runtime.observeStop(tool, startedAt, args)
+	case "automation.step":
+		return runtime.automationStep(tool, startedAt, args)
+	case "workflow.run":
+		return runtime.workflowRun(tool, startedAt, args)
+	case "audit.query":
+		return runtime.auditQuery(tool, startedAt, args)
+	case "admin.request":
+		return runtime.adminRequest(tool, startedAt, args)
+	case "exec.run":
+		return runtime.execRun(tool, startedAt, args)
+	case "target.resolve":
+		return runtime.targetResolve(tool, startedAt, args)
+	case "target.preview":
+		return runtime.targetPreview(tool, startedAt, args)
+	case "action.click":
+		return runtime.actionClick(tool, startedAt, args)
+	case "action.scroll":
+		return runtime.actionScroll(tool, startedAt, args)
+	case "screenshot.capture":
+		return runtime.screenshotCapture(tool, startedAt, args)
+	case "window.list":
+		return runtime.windowList(tool, startedAt, args)
+	case "window.active":
+		return runtime.windowActive(tool, startedAt)
+	case "clipboard.get":
+		return runtime.clipboardGet(tool, startedAt, args)
+	case "clipboard.set":
+		return runtime.clipboardSet(tool, startedAt, args)
+	case "window.focus":
+		return runtime.windowFocus(tool, startedAt, args)
+	case "window.restore":
+		return runtime.windowRestore(tool, startedAt, args)
+	case "input.type":
+		return runtime.inputType(tool, startedAt, args)
+	case "input.key":
+		return runtime.inputKey(tool, startedAt, args)
+	case "pointer.move":
+		return runtime.pointerMove(tool, startedAt, args)
+	case "pointer.click":
+		return runtime.pointerClick(tool, startedAt, args)
+	case "maa.run":
+		return runtime.maaRun(tool, startedAt, args)
+	case "dom.find":
+		return runtime.domFind(tool, startedAt, args)
+	case "action.setValue":
+		return runtime.actionSetValue(tool, startedAt, args)
+	case "action.select":
+		return runtime.actionSelect(tool, startedAt, args)
+	default:
+		return Failure(tool, startedAt, "validation_failed", "No native Go handler registered for "+name+".", "Continue the native migration or call the existing TypeScript MCP server for this tool.", JSONObject{"name": name, "nativeStatus": "not-ported"}, false)
+	}
+}
+
+func (runtime *Runtime) health(tool ToolDefinition, startedAt int64) JSONObject {
+	visible := []string{}
+	for _, item := range runtime.ListTools() {
+		visible = append(visible, item.Name)
+	}
+	return Success(tool, startedAt, JSONObject{
+		"name":                  "windows-control-mcp",
+		"version":               "0.1.0",
+		"nativeRuntime":         "go",
+		"pid":                   os.Getpid(),
+		"platform":              runtimeGOOS(),
+		"arch":                  runtimeGOARCH(),
+		"go":                    runtimeVersion(),
+		"defaultTools":          DefaultToolNames,
+		"visibleTools":          visible,
+		"hiddenTools":           HiddenToolNames,
+		"trustedFullAuto":       IsTrustedFullAuto(runtime.env),
+		"automationProfile":     ResolveAutomationProfile(runtime.env),
+		"agentAutoStart":        false,
+		"heavyProvidersStarted": false,
+	}, JSONObject{
+		"cwd":               mustGetwd(),
+		"automationProfile": ResolveAutomationProfile(runtime.env),
+		"nativeRuntime":     "go",
+		"policy":            "Native Go adapter does not auto-start the agent or native providers.",
+	})
+}
+
+func (runtime *Runtime) capabilities(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	includeHidden, _ := args["includeHidden"].(bool)
+	visibleTools := []string{}
+	enabledOptionalTools := []string{}
+	for _, item := range runtime.ListTools() {
+		visibleTools = append(visibleTools, item.Name)
+		if !item.DefaultVisible {
+			enabledOptionalTools = append(enabledOptionalTools, item.Name)
+		}
+	}
+	tools := visibleTools
+	if includeHidden {
+		tools = append(append([]string{}, DefaultToolNames...), HiddenToolNames...)
+		tools = appendUnique(tools, visibleTools...)
+	}
+	return Success(tool, startedAt, JSONObject{
+		"tools":          tools,
+		"defaultTools":   DefaultToolNames,
+		"hiddenTools":    hiddenToolsForResponse(includeHidden),
+		"capabilities":   ListCapabilityStates(runtime.env),
+		"policyManifest": runtime.policyManifest(visibleTools, enabledOptionalTools),
+	}, JSONObject{
+		"trustedFullAuto":       IsTrustedFullAuto(runtime.env),
+		"automationProfile":     ResolveAutomationProfile(runtime.env),
+		"enabledOptionalTools":  enabledOptionalTools,
+		"nativeRuntime":         "go",
+		"heavyProvidersStarted": false,
+	})
+}
+
+func (runtime *Runtime) providerHealth(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	requested := stringSlice(args["providers"])
+	statuses := []JSONObject{
+		{"provider": "core", "status": "available", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"nativeRuntime": "go"}},
+		{"provider": "windows-host", "status": hostStatus(runtime.env), "latencyMs": 0, "warnings": hostWarnings(runtime.env), "evidence": JSONObject{"hostDll": HostDLLPath(runtime.env), "hostBuilt": fileExists(HostDLLPath(runtime.env)), "hostTransport": runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")}},
+		{"provider": "agent", "status": "disabled", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"agentAutoStart": false}},
+		{"provider": "dom", "status": providerStatusFromEnv(runtime.env, "WINDOWS_CONTROL_MCP_CDP_ENDPOINT"), "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != ""}},
+		{"provider": "maa", "status": providerStatusFromEnv(runtime.env, "WINDOWS_CONTROL_MCP_MAA_MOCK"), "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"mockConfigured": runtime.env["WINDOWS_CONTROL_MCP_MAA_MOCK"] == "1"}},
+	}
+	if len(requested) > 0 {
+		allow := stringSet(requested)
+		filtered := []JSONObject{}
+		for _, status := range statuses {
+			if provider, ok := status["provider"].(string); ok && allow[provider] {
+				filtered = append(filtered, status)
+			}
+		}
+		statuses = filtered
+	}
+	issueProviders := []string{}
+	for _, status := range statuses {
+		if status["status"] != "available" {
+			if provider, ok := status["provider"].(string); ok {
+				issueProviders = append(issueProviders, provider)
+			}
+		}
+	}
+	return Success(tool, startedAt, JSONObject{
+		"providers":              statuses,
+		"providerAvailableCount": countProviderStatus(statuses, "available"),
+		"providerIssueCount":     len(issueProviders),
+		"issueProviders":         issueProviders,
+		"requestedProviderCount": len(requested),
+	}, JSONObject{"requested": requested, "nativeRuntime": "go"})
+}
+
+func (runtime *Runtime) observeStart(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	ttlMs := clampInt(int(numberValue(args["ttlMs"], 300000)), 1000, 1800000)
+	includeWindowSummary := args["includeWindowSummary"] != false
+	hints, _ := asObject(args["hints"])
+	now := NowMS()
+	sessionID := "obs_" + TraceID()
+	windowSummary := []JSONObject{}
+	session := ObservationSession{
+		ID:            sessionID,
+		CreatedAt:     now,
+		ExpiresAt:     now + int64(ttlMs),
+		Cursor:        0,
+		Events:        []JSONObject{},
+		Hints:         hints,
+		WindowSummary: windowSummary,
+	}
+	if !includeWindowSummary {
+		session.WindowSummary = []JSONObject{}
+	}
+	runtime.sessions[sessionID] = session
+	return Success(tool, startedAt, JSONObject{
+		"sessionId":            sessionID,
+		"ttlMs":                ttlMs,
+		"expiresAt":            time.UnixMilli(session.ExpiresAt).UTC().Format(time.RFC3339Nano),
+		"providerState":        "lightweight",
+		"initialWindowSummary": session.WindowSummary,
+		"budget": JSONObject{
+			"screenshotsStarted":  0,
+			"fullUiaScansStarted": 0,
+			"ocrJobsStarted":      0,
+		},
+	}, JSONObject{
+		"policy":               "No screenshot, OCR, or full UIA scan was started.",
+		"includeWindowSummary": includeWindowSummary,
+		"nativeRuntime":        "go",
+	})
+}
+
+func (runtime *Runtime) observeSnapshot(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	session, ok := runtime.liveSession(stringValue(args["sessionId"], ""))
+	if !ok {
+		return Failure(tool, startedAt, "target_not_found", "Observation session was not found or expired.", "Call observe.start to create a fresh session.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	return Success(tool, startedAt, JSONObject{
+		"sessionId":    session.ID,
+		"createdAt":    time.UnixMilli(session.CreatedAt).UTC().Format(time.RFC3339Nano),
+		"expiresAt":    time.UnixMilli(session.ExpiresAt).UTC().Format(time.RFC3339Nano),
+		"knownWindows": session.WindowSummary,
+		"eventCursor":  session.Cursor,
+		"budgetUsage": JSONObject{
+			"eventsBuffered":      len(session.Events),
+			"screenshotsStarted":  0,
+			"fullUiaScansStarted": 0,
+			"ocrJobsStarted":      0,
+		},
+	}, JSONObject{
+		"cacheOnly":     true,
+		"stalenessMs":   NowMS() - session.CreatedAt,
+		"nativeRuntime": "go",
+	})
+}
+
+func (runtime *Runtime) observeEvents(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	session, ok := runtime.liveSession(stringValue(args["sessionId"], ""))
+	if !ok {
+		return Failure(tool, startedAt, "target_not_found", "Observation session was not found or expired.", "Call observe.start to create a fresh session.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	cursor := clampInt(int(numberValue(args["cursor"], 0)), 0, len(session.Events))
+	limit := clampInt(int(numberValue(args["limit"], 25)), 1, 100)
+	end := cursor + limit
+	if end > len(session.Events) {
+		end = len(session.Events)
+	}
+	events := session.Events[cursor:end]
+	return Success(tool, startedAt, JSONObject{
+		"sessionId":  session.ID,
+		"cursor":     cursor,
+		"nextCursor": cursor + len(events),
+		"events":     events,
+		"bounded":    true,
+	}, JSONObject{
+		"bufferSize":    len(session.Events),
+		"nativeRuntime": "go",
+	})
+}
+
+func (runtime *Runtime) observeStop(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	sessionID := stringValue(args["sessionId"], "")
+	_, existed := runtime.sessions[sessionID]
+	delete(runtime.sessions, sessionID)
+	return Success(tool, startedAt, JSONObject{
+		"sessionId": sessionID,
+		"stopped":   existed,
+	}, JSONObject{
+		"releasedBuffers": existed,
+		"nativeRuntime":   "go",
+	})
+}
+
+func (runtime *Runtime) liveSession(sessionID string) (ObservationSession, bool) {
+	session, ok := runtime.sessions[sessionID]
+	if !ok {
+		return ObservationSession{}, false
+	}
+	if NowMS() >= session.ExpiresAt {
+		delete(runtime.sessions, sessionID)
+		return ObservationSession{}, false
+	}
+	return session, true
+}
+
+func (runtime *Runtime) windowActive(tool ToolDefinition, startedAt int64) JSONObject {
+	payload, err := RunHostCommand(runtime.env, "window.active")
+	if err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
+			"provider":      "windows-host",
+			"hostDll":       HostDLLPath(runtime.env),
+			"windowsStatus": "unavailable",
+			"nativeRuntime": "go",
+		}, true)
+	}
+	return Success(tool, startedAt, payload, JSONObject{"provider": "windows-host", "hostTransport": "exec-probe", "nativeRuntime": "go"})
+}
+
+func (runtime *Runtime) windowList(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	limit := clampInt(int(numberValue(args["limit"], 50)), 1, 200)
+	hostArgs := []string{"--limit", strconv.Itoa(limit)}
+	includeUntitled := args["includeUntitled"] == true
+	if includeUntitled {
+		hostArgs = append(hostArgs, "--include-untitled")
+	}
+	payload, err := RunHostCommand(runtime.env, "window.list", hostArgs...)
+	if err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
+			"provider":        "windows-host",
+			"hostDll":         HostDLLPath(runtime.env),
+			"hostTransport":   "exec-probe",
+			"nativeRuntime":   "go",
+			"windowsStatus":   "unavailable",
+			"limit":           limit,
+			"includeUntitled": includeUntitled,
+		}, true)
+	}
+	windows, ok := payload["windows"].([]any)
+	if !ok {
+		windows = []any{}
+	}
+	count := payload["count"]
+	if count == nil {
+		count = len(windows)
+	}
+	mode := stringValue(payload["mode"], "exec-probe")
+	windowsStatus := stringValue(payload["windowsStatus"], "available")
+	return Success(tool, startedAt, JSONObject{
+		"windows":   windows,
+		"count":     count,
+		"limitedTo": limit,
+	}, JSONObject{
+		"provider":           "windows-host",
+		"rawHandlesRedacted": true,
+		"boundsProvider":     "windows-host",
+		"mode":               mode,
+		"windowsStatus":      windowsStatus,
+		"hostTransport":      "exec-probe",
+		"nativeRuntime":      "go",
+	})
+}
+
+func (runtime *Runtime) clipboardGet(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	maxChars := clampInt(int(numberValue(args["maxChars"], 200000)), 0, 200000)
+	includeText := args["includeText"] == true
+	hostArgs := []string{"--max-chars", strconv.Itoa(maxChars)}
+	if includeText {
+		hostArgs = append(hostArgs, "--include-text")
+	}
+	payload, err := RunHostCommand(runtime.env, "clipboard.get", hostArgs...)
+	if err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
+			"provider":      "windows-host",
+			"hostDll":       HostDLLPath(runtime.env),
+			"hostTransport": "exec-probe",
+			"nativeRuntime": "go",
+			"windowsStatus": "unavailable",
+			"includeText":   includeText,
+			"textLogged":    false,
+			"maxChars":      maxChars,
+		}, true)
+	}
+	clipboard, ok := asObject(payload["clipboard"])
+	if !ok {
+		clipboard = JSONObject{}
+	}
+	return Success(tool, startedAt, JSONObject{
+		"clipboard": clipboard,
+	}, JSONObject{
+		"provider":      "windows-host",
+		"textLogged":    false,
+		"includeText":   includeText,
+		"mode":          stringValue(payload["mode"], "exec-probe"),
+		"windowsStatus": stringValue(payload["windowsStatus"], "available"),
+		"hostTransport": "exec-probe",
+		"nativeRuntime": "go",
+	})
+}
+
+func (runtime *Runtime) clipboardSet(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	text, ok := args["text"].(string)
+	if !ok {
+		return Failure(tool, startedAt, "validation_failed", "clipboard.set requires text.", "Pass text as a string.", JSONObject{
+			"provider":      "powershell-probe",
+			"textLogged":    false,
+			"wroteText":     false,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	clipboard, err := writeClipboardText(runtime.env, text)
+	if err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", "clipboard.set could not write clipboard text.", "Check PowerShell clipboard access and retry from an interactive Windows session.", JSONObject{
+			"provider":      "powershell-probe",
+			"textLogged":    false,
+			"wroteText":     false,
+			"textLength":    len(text),
+			"nativeRuntime": "go",
+			"error":         err.Error(),
+		}, true)
+	}
+	return Success(tool, startedAt, JSONObject{"clipboard": clipboard}, JSONObject{
+		"provider":      "powershell-probe",
+		"textLogged":    false,
+		"wroteText":     true,
+		"textLength":    len(text),
+		"nativeRuntime": "go",
+	})
+}
+
+func hostUiaArgs(query JSONObject, timeoutMs int) []string {
+	args := []string{"--timeout-ms", strconv.Itoa(clampInt(timeoutMs, 50, 5000))}
+	pushOptionalArg(&args, "--name", query["name"])
+	pushOptionalArg(&args, "--automation-id", query["automationId"])
+	pushOptionalArg(&args, "--control-type", query["controlType"])
+	pushOptionalArg(&args, "--class-name", query["className"])
+	pushOptionalArg(&args, "--window-handle-hash", query["windowHandleHash"])
+	pushOptionalArg(&args, "--runtime-id-hash", query["runtimeIdHash"])
+	return args
+}
+
+func pushOptionalArg(args *[]string, flag string, value any) {
+	text := strings.TrimSpace(stringValue(value, ""))
+	if text != "" {
+		*args = append(*args, flag, text)
+	}
+}
+
+func hasUiaSelector(query JSONObject) bool {
+	for _, key := range []string{"name", "automationId", "controlType", "className"} {
+		if strings.TrimSpace(stringValue(query[key], "")) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func uiaClickEligible(target JSONObject) bool {
+	if target["isEnabled"] == false || target["isOffscreen"] == true {
+		return false
+	}
+	patterns := stringSet(stringSlice(target["supportedPatterns"]))
+	return patterns["Invoke"] || patterns["SelectionItem"]
+}
+
+func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	rememberedTarget, hasRememberedTarget := runtime.targets[targetID]
+	windowHandleHash := stringValue(args["windowHandleHash"], "")
+	if windowHandleHash == "" && hasRememberedTarget {
+		windowHandleHash = stringValue(rememberedTarget["windowHandleHash"], "")
+	}
+	if targetID == "" && windowHandleHash == "" {
+		return Failure(tool, startedAt, "validation_failed", "screenshot.capture requires targetId or windowHandleHash.", "Resolve a target or pass a current windowHandleHash before requesting capture.", JSONObject{
+			"provider":         "capture-router",
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"captureMethod":    "none",
+			"targetRequired":   true,
+			"nativeRuntime":    "go",
+		}, false)
+	}
+	if targetID != "" && windowHandleHash == "" {
+		return Failure(tool, startedAt, "validation_failed", "Native Go screenshot.capture requires a target with windowHandleHash or an explicit windowHandleHash.", "Pass a windowHandleHash from window.list/window.active, or keep using the TypeScript runtime for semantic target capture.", JSONObject{
+			"provider":         "capture-router",
+			"targetId":         targetID,
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"captureMethod":    "none",
+			"nativeStatus":     "host-window-only",
+			"nativeRuntime":    "go",
+		}, false)
+	}
+
+	now := NowMS()
+	elapsed := now - runtime.lastScreenshotAt
+	if runtime.lastScreenshotAt > 0 && elapsed < screenshotMinIntervalMS {
+		return Failure(tool, startedAt, "budget_exceeded", "Screenshot capture is throttled to at least 1000 ms between captures.", "Wait before retrying, or reuse the previous artifact.", JSONObject{
+			"minIntervalMs":   screenshotMinIntervalMS,
+			"elapsedMs":       elapsed,
+			"nativeRuntime":   "go",
+			"captureMethod":   "none",
+			"windowState":     "unknown",
+			"captureReliable": false,
+		}, true)
+	}
+
+	artifactID := "screenshot_" + TraceID()
+	artifactDir := filepath.Join(runtimeDir(runtime.env), "artifacts")
+	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Check WINDOWS_CONTROL_MCP_RUNTIME_DIR permissions.", JSONObject{
+			"provider":         "capture-router",
+			"artifactDir":      artifactDir,
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"nativeRuntime":    "go",
+		}, true)
+	}
+	artifactPath := filepath.Join(artifactDir, artifactID+".png")
+
+	payload, err := RunHostCommand(runtime.env, "screenshot.capture", "--output", artifactPath, "--window-handle-hash", windowHandleHash)
+	if err != nil {
+		code := "provider_unavailable"
+		nextAction := "Start or build the Windows host, then retry with a current windowHandleHash."
+		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+			code = hostErr.Code
+			if code == "target_not_found" || code == "validation_failed" {
+				nextAction = "Refresh window.list/window.active and retry with a current windowHandleHash."
+			}
+		}
+		return Failure(tool, startedAt, code, err.Error(), nextAction, JSONObject{
+			"provider":         "windows-host",
+			"artifactPath":     artifactPath,
+			"targetId":         nullableString(targetID),
+			"windowHandleHash": nullableString(windowHandleHash),
+			"windowState":      "unknown",
+			"captureMethod":    "none",
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"hostDll":          HostDLLPath(runtime.env),
+			"hostTransport":    "exec-probe",
+			"nativeRuntime":    "go",
+		}, true)
+	}
+
+	runtime.lastScreenshotAt = now
+	fileInfo, statErr := os.Stat(artifactPath)
+	bytes := numberValue(payload["bytes"], 0)
+	if statErr == nil {
+		bytes = float64(fileInfo.Size())
+	}
+	provider := stringValue(payload["provider"], "windows-host")
+	mode := stringValue(payload["mode"], "exec-probe")
+	captureMethod := stringValue(payload["captureMethod"], "desktop-copy-from-screen-target-visible")
+	captureReliable := payload["captureReliable"] == true
+	fallbackRequired := payload["fallbackRequired"] == true || !captureReliable
+	windowState := stringValue(payload["windowState"], "visible")
+	hostWindowHash := stringValue(payload["windowHandleHash"], windowHandleHash)
+	data := JSONObject{
+		"artifactRef":      "wcm-artifact://" + artifactID,
+		"artifactPath":     artifactPath,
+		"bytes":            bytes,
+		"windowState":      windowState,
+		"captureMethod":    captureMethod,
+		"captureReliable":  captureReliable,
+		"stalenessMs":      0,
+		"fallbackRequired": fallbackRequired,
+		"providerEvidence": JSONObject{
+			"provider":         provider,
+			"mode":             mode,
+			"bounds":           JSONObject{"left": payload["left"], "top": payload["top"], "width": payload["width"], "height": payload["height"]},
+			"windowHandleHash": nullableString(hostWindowHash),
+			"targetId":         nullableString(targetID),
+			"fallbackRequired": fallbackRequired,
+		},
+	}
+	return Success(tool, startedAt, data, JSONObject{
+		"provider":         provider,
+		"artifactRef":      "wcm-artifact://" + artifactID,
+		"artifactPath":     artifactPath,
+		"captureReliable":  captureReliable,
+		"captureMethod":    captureMethod,
+		"windowState":      windowState,
+		"fallbackRequired": fallbackRequired,
+		"mode":             mode,
+		"windowsStatus":    stringValue(payload["windowsStatus"], "available"),
+		"hostTransport":    "exec-probe",
+		"nativeRuntime":    "go",
+		"windowHandleHash": nullableString(hostWindowHash),
+	})
+}
+
+func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	kind := stringValue(args["kind"], "")
+	query, _ := asObject(args["query"])
+	switch kind {
+	case "point":
+		x := numberValue(query["x"], nan())
+		y := numberValue(query["y"], nan())
+		guard, _ := asObject(args["guardBounds"])
+		left := numberValue(guard["left"], nan())
+		top := numberValue(guard["top"], nan())
+		width := numberValue(guard["width"], nan())
+		height := numberValue(guard["height"], nan())
+		if !allFinite(x, y, left, top, width, height) {
+			return Failure(tool, startedAt, "validation_failed", "Point targets require query.x/query.y and guardBounds.", "Provide explicit point coordinates and a guardBounds rectangle.", JSONObject{
+				"provider":      "point-guard",
+				"nativeRuntime": "go",
+			}, false)
+		}
+		if x < left || y < top || x > left+width || y > top+height {
+			return Failure(tool, startedAt, "validation_failed", "Point target is outside guardBounds.", "Choose a point inside the guarded target bounds.", JSONObject{
+				"provider":      "point-guard",
+				"guardBounds":   guard,
+				"nativeRuntime": "go",
+			}, false)
+		}
+		targetID := "point:" + strconv.Itoa(int(round(x))) + ":" + strconv.Itoa(int(round(y))) + ":" + TraceID()
+		data := JSONObject{
+			"targetId":          targetID,
+			"route":             "guarded-point",
+			"bounds":            JSONObject{"left": x, "top": y, "width": 1, "height": 1},
+			"confidence":        1,
+			"stalenessMs":       0,
+			"revalidationToken": TraceID(),
+			"actionEligible":    false,
+			"targetWindowEvidence": JSONObject{
+				"captureReliable": false,
+				"reason":          "Coordinate targets require intrusive pointer capability for action.",
+			},
+		}
+		runtime.targets[targetID] = data
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":      "point-guard",
+			"guardBounds":   guard,
+			"nativeRuntime": "go",
+		})
+	case "window-region":
+		bounds, _ := asObject(args["bounds"])
+		left := numberValue(bounds["left"], nan())
+		top := numberValue(bounds["top"], nan())
+		width := numberValue(bounds["width"], nan())
+		height := numberValue(bounds["height"], nan())
+		if !allFinite(left, top, width, height) {
+			return Failure(tool, startedAt, "validation_failed", "window-region targets require bounds.", "Provide left, top, width, and height.", JSONObject{
+				"provider":      "region-guard",
+				"nativeRuntime": "go",
+			}, false)
+		}
+		targetID := "region:" + TraceID()
+		data := JSONObject{
+			"targetId":          targetID,
+			"route":             "window-region",
+			"bounds":            bounds,
+			"confidence":        1,
+			"stalenessMs":       0,
+			"revalidationToken": TraceID(),
+			"actionEligible":    false,
+			"targetWindowEvidence": JSONObject{
+				"captureReliable": false,
+				"reason":          "Region targets are preview-only unless a semantic provider revalidates them.",
+			},
+		}
+		runtime.targets[targetID] = data
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":      "region-guard",
+			"bounds":        bounds,
+			"nativeRuntime": "go",
+		})
+	case "uia":
+		if !hasUiaSelector(query) {
+			return Failure(tool, startedAt, "validation_failed", "UIA targets require name, automationId, controlType, or className.", "Provide a bounded UIA selector; use windowHandleHash only to scope an otherwise specific query.", JSONObject{
+				"provider":      "windows-host",
+				"query":         query,
+				"nativeRuntime": "go",
+			}, false)
+		}
+		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
+		payload, err := RunHostCommand(runtime.env, "uia.find", hostUiaArgs(query, timeoutMs)...)
+		if err != nil {
+			code := "provider_unavailable"
+			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+				code = hostErr.Code
+			}
+			return Failure(tool, startedAt, code, err.Error(), "Check provider.health for Windows Host status, then refine name/automationId/controlType/className.", JSONObject{
+				"provider":      "windows-host",
+				"query":         query,
+				"hostDll":       HostDLLPath(runtime.env),
+				"hostTransport": "exec-probe",
+				"nativeRuntime": "go",
+			}, true)
+		}
+		target, ok := asObject(payload["target"])
+		if !ok {
+			return Failure(tool, startedAt, "provider_unavailable", "Windows host returned an invalid UIA target payload.", "Check provider.health and rerun target.resolve.", JSONObject{
+				"provider":      "windows-host",
+				"query":         query,
+				"hostTransport": "exec-probe",
+				"nativeRuntime": "go",
+			}, true)
+		}
+		targetID := stringValue(target["targetId"], "")
+		if targetID == "" {
+			targetID = "uia:" + TraceID()
+			target["targetId"] = targetID
+		}
+		scopedWindowHandleHash := stringValue(target["windowHandleHash"], "")
+		if scopedWindowHandleHash == "" {
+			scopedWindowHandleHash = stringValue(query["windowHandleHash"], "")
+		}
+		captureReliable := scopedWindowHandleHash != ""
+		targetWindowEvidence := JSONObject{
+			"captureReliable":  captureReliable,
+			"provider":         "windows-host",
+			"windowHandleHash": nullableString(scopedWindowHandleHash),
+			"targetScope":      stringValue(target["targetScope"], map[bool]string{true: "window", false: "foreground-or-root"}[captureReliable]),
+			"rootScope":        nullableString(stringValue(target["rootScope"], "")),
+		}
+		data := JSONObject{
+			"targetId":               targetID,
+			"route":                  "uia",
+			"bounds":                 target["bounds"],
+			"confidence":             0.9,
+			"stalenessMs":            0,
+			"revalidationToken":      TraceID(),
+			"actionEligible":         uiaClickEligible(target),
+			"targetWindowEvidence":   targetWindowEvidence,
+			"uia":                    target,
+			"windowHandleHash":       nullableString(scopedWindowHandleHash),
+			"runtimeIdHash":          nullableString(stringValue(target["runtimeIdHash"], "")),
+			"supportedPatternsCount": len(stringSlice(target["supportedPatterns"])),
+		}
+		runtime.targets[targetID] = data
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":      "windows-host",
+			"route":         "uia",
+			"mode":          stringValue(payload["mode"], "exec-probe"),
+			"latencyMs":     payload["latencyMs"],
+			"query":         query,
+			"hostTransport": "exec-probe",
+			"nativeRuntime": "go",
+		})
+	default:
+		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, or uia in the native Go migration path, or keep using the existing TypeScript MCP server for remaining semantic providers.", JSONObject{
+			"kind":          kind,
+			"nativeStatus":  "partial-target-resolver",
+			"nativeRuntime": "go",
+		}, false)
+	}
+}
+
+func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	if args["includeScreenshot"] == true {
+		return Failure(tool, startedAt, "validation_failed", "target.preview includeScreenshot is unsupported.", "Use screenshot.capture with targetId or windowHandleHash for screenshot evidence.", JSONObject{
+			"targetId":      targetID,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	if targetID == "" {
+		return Failure(tool, startedAt, "target_not_found", "Target preview requires a current resolved target id.", "Call target.resolve immediately before target.preview.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	target, ok := runtime.targets[targetID]
+	if !ok {
+		if strings.HasPrefix(targetID, "point:") {
+			parts := strings.Split(targetID, ":")
+			if len(parts) >= 3 {
+				x := numberValueString(parts[1], 0)
+				y := numberValueString(parts[2], 0)
+				return Success(tool, startedAt, JSONObject{
+					"targetId":              targetID,
+					"bounds":                JSONObject{"left": x, "top": y, "width": 1, "height": 1},
+					"screenshotArtifactRef": nil,
+					"providerEvidence":      JSONObject{"captureReliable": false, "captureMethod": "none", "previewOnly": true},
+				}, JSONObject{"provider": "point-guard", "includeScreenshot": false, "nativeRuntime": "go"})
+			}
+		}
+		return Failure(tool, startedAt, "target_not_found", "Target preview requires a current resolved target id.", "Call target.resolve immediately before target.preview.", JSONObject{
+			"targetId":      targetID,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	provider := "region-guard"
+	if strings.HasPrefix(targetID, "point:") {
+		provider = "point-guard"
+	} else if strings.HasPrefix(targetID, "uia:") {
+		provider = "windows-host"
+	}
+	providerEvidence, ok := asObject(target["targetWindowEvidence"])
+	if !ok {
+		providerEvidence = JSONObject{"captureReliable": false, "captureMethod": "none", "previewOnly": true}
+	} else {
+		providerEvidence = cloneObject(providerEvidence)
+	}
+	providerEvidence["previewOnly"] = true
+	return Success(tool, startedAt, JSONObject{
+		"targetId":              targetID,
+		"bounds":                target["bounds"],
+		"screenshotArtifactRef": nil,
+		"providerEvidence":      providerEvidence,
+	}, JSONObject{"provider": provider, "includeScreenshot": false, "nativeRuntime": "go"})
+}
+
+func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	if targetID == "" {
+		return Failure(tool, startedAt, "validation_failed", "action.click requires targetId.", "Resolve a target first, then pass targetId.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
+		return Failure(tool, startedAt, "intrusive_fallback_required", "This target can only be clicked through an intrusive pointer fallback.", "Use a UIA/DOM semantic target, or explicitly enable pointer fallback in a trusted profile.", JSONObject{
+			"provider":      "action-router",
+			"targetId":      targetID,
+			"pointerMoved":  false,
+			"nativeRuntime": "go",
+		}, true)
+	}
+	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact click provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or keep using the existing TypeScript MCP server for semantic providers.", JSONObject{
+		"targetId":      targetID,
+		"nativeStatus":  "partial-action-router",
+		"nativeRuntime": "go",
+	}, true)
+}
+
+func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	if targetID == "" {
+		return Failure(tool, startedAt, "validation_failed", "action.scroll requires targetId.", "Resolve a target first, then pass targetId and direction.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	direction := stringValue(args["direction"], "down")
+	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
+		return Failure(tool, startedAt, "intrusive_fallback_required", "No low-impact scroll provider is available for this target in the lightweight runtime.", "Use UIA ScrollPattern, DOM scroll, or explicitly enable intrusive wheel fallback in a trusted profile.", JSONObject{
+			"provider":      "action-router",
+			"targetId":      targetID,
+			"direction":     direction,
+			"pointerMoved":  false,
+			"nativeRuntime": "go",
+		}, true)
+	}
+	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact scroll provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or keep using the existing TypeScript MCP server for semantic providers.", JSONObject{
+		"targetId":      targetID,
+		"direction":     direction,
+		"nativeStatus":  "partial-action-router",
+		"nativeRuntime": "go",
+	}, true)
+}
+
+func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	value, hasValue := args["value"].(string)
+	if !hasValue {
+		return Failure(tool, startedAt, "validation_failed", "action.setValue requires value.", "Provide value as a string.", JSONObject{
+			"provider":      "action-router",
+			"targetId":      nullableString(targetID),
+			"nativeRuntime": "go",
+		}, false)
+	}
+	if targetID == "" {
+		return Failure(tool, startedAt, "validation_failed", "action.setValue requires targetId.", "Resolve a target first, then pass targetId and value.", JSONObject{
+			"provider":      "action-router",
+			"valueLength":   len(value),
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "setValue")
+}
+
+func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	targetID := stringValue(args["targetId"], "")
+	value, hasValue := args["value"].(string)
+	if !hasValue {
+		return Failure(tool, startedAt, "validation_failed", "action.select requires value.", "Provide value as a string.", JSONObject{
+			"provider":      "action-router",
+			"targetId":      nullableString(targetID),
+			"nativeRuntime": "go",
+		}, false)
+	}
+	if targetID == "" {
+		return Failure(tool, startedAt, "validation_failed", "action.select requires targetId.", "Resolve a target first, then pass targetId and value.", JSONObject{
+			"provider":      "action-router",
+			"valueLength":   len(value),
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "select")
+}
+
+func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt int64, targetID string, value string, actionName string) JSONObject {
+	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
+		return Failure(tool, startedAt, "intrusive_fallback_required", "No low-impact "+actionName+" provider is available for this target.", "Resolve a UIA or DOM semantic target, or explicitly enable intrusive input fallback in a trusted profile.", JSONObject{
+			"provider":          "action-router",
+			"targetId":          targetID,
+			"valueLength":       len(value),
+			"pointerMoved":      false,
+			"keyboardInput":     false,
+			"foregroundChanged": false,
+			"nativeStatus":      "partial-action-router",
+			"nativeRuntime":     "go",
+		}, true)
+	}
+	provider := "action-router"
+	if strings.HasPrefix(targetID, "dom:") {
+		provider = "dom"
+	} else if strings.HasPrefix(targetID, "uia:") {
+		provider = "windows-host"
+	}
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+tool.Name+" does not yet include the "+provider+" provider action.", "Keep using the existing TypeScript MCP server for this semantic action until the provider is ported.", JSONObject{
+		"provider":          provider,
+		"targetId":          targetID,
+		"valueLength":       len(value),
+		"pointerMoved":      false,
+		"keyboardInput":     false,
+		"foregroundChanged": false,
+		"nativeStatus":      "provider-action-not-ported",
+		"nativeRuntime":     "go",
+	}, true)
+}
+
+func (runtime *Runtime) domFind(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	selector := stringValue(args["selector"], "")
+	text := stringValue(args["text"], "")
+	role := stringValue(args["role"], "")
+	if selector == "" && text == "" && role == "" {
+		return Failure(tool, startedAt, "validation_failed", "dom.find requires selector, text, or role.", "Pass at least one DOM query field and an optional page constraint.", JSONObject{
+			"provider":      "dom",
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go dom.find does not yet include the CDP DOM provider.", "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT and keep using the existing TypeScript MCP server until the DOM provider is ported to Go.", JSONObject{
+		"provider":           "dom",
+		"selector":           nullableString(selector),
+		"text":               nullableString(text),
+		"role":               nullableString(role),
+		"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+		"automationProfile":  ResolveAutomationProfile(runtime.env),
+		"nativeStatus":       "provider-not-ported",
+		"nativeRuntime":      "go",
+	}, true)
+}
+
+func (runtime *Runtime) windowFocus(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	windowHandleHash := stringValue(args["windowHandleHash"], "")
+	if windowHandleHash == "" {
+		return Failure(tool, startedAt, "validation_failed", "window.focus requires windowHandleHash.", "Pass a handle hash from window.list or window.active.", JSONObject{
+			"provider":          "windows-host",
+			"rawHandleRedacted": true,
+			"nativeRuntime":     "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "window.focus", JSONObject{
+		"windowHandleHash":  windowHandleHash,
+		"rawHandleRedacted": true,
+		"foregroundChanged": false,
+		"pointerMoved":      false,
+		"keyboardInput":     false,
+	})
+}
+
+func (runtime *Runtime) windowRestore(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	windowHandleHash := stringValue(args["windowHandleHash"], "")
+	if windowHandleHash == "" {
+		return Failure(tool, startedAt, "validation_failed", "window.restore requires windowHandleHash.", "Pass a handle hash from window.list or window.active.", JSONObject{
+			"provider":          "windows-host",
+			"rawHandleRedacted": true,
+			"nativeRuntime":     "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "window.restore", JSONObject{
+		"windowHandleHash":   windowHandleHash,
+		"rawHandleRedacted":  true,
+		"restoreRecommended": false,
+		"restoreApplied":     false,
+		"foregroundChanged":  false,
+		"boundsChanged":      false,
+		"pointerMoved":       false,
+		"keyboardInput":      false,
+	})
+}
+
+func (runtime *Runtime) pointerMove(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	x := numberValue(args["x"], nan())
+	y := numberValue(args["y"], nan())
+	if !allFinite(x, y) {
+		return Failure(tool, startedAt, "validation_failed", "pointer.move requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", JSONObject{
+			"provider":      "windows-host",
+			"pointerMoved":  false,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "pointer.move", JSONObject{
+		"x":                 int(math.Trunc(x)),
+		"y":                 int(math.Trunc(y)),
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"keyboardInput":     false,
+	})
+}
+
+func (runtime *Runtime) pointerClick(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	x := numberValue(args["x"], nan())
+	y := numberValue(args["y"], nan())
+	if !allFinite(x, y) {
+		return Failure(tool, startedAt, "validation_failed", "pointer.click requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", JSONObject{
+			"provider":       "windows-host",
+			"pointerMoved":   false,
+			"pointerClicked": false,
+			"nativeRuntime":  "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "pointer.click", JSONObject{
+		"x":                 int(math.Trunc(x)),
+		"y":                 int(math.Trunc(y)),
+		"pointerMoved":      false,
+		"pointerClicked":    false,
+		"foregroundChanged": false,
+		"keyboardInput":     false,
+	})
+}
+
+func (runtime *Runtime) inputType(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	text, ok := args["text"].(string)
+	if !ok || text == "" {
+		return Failure(tool, startedAt, "validation_failed", "input.type requires non-empty text.", "Pass text to type into the active focused control.", JSONObject{
+			"provider":      "windows-host",
+			"keyboardInput": false,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "input.type", JSONObject{
+		"textLength":        len(text),
+		"keyboardInput":     false,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+	})
+}
+
+func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	key := strings.TrimSpace(stringValue(args["key"], ""))
+	if key == "" {
+		return Failure(tool, startedAt, "validation_failed", "input.key requires key.", "Pass a supported key name such as Enter, Escape, Tab, Backspace, Delete, or ArrowDown.", JSONObject{
+			"provider":      "windows-host",
+			"keyboardInput": false,
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "input.key", JSONObject{
+		"key":               key,
+		"keyboardInput":     false,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+	})
+}
+
+func (runtime *Runtime) intrusiveHostActionNotPorted(tool ToolDefinition, startedAt int64, actionName string, evidence JSONObject) JSONObject {
+	if evidence == nil {
+		evidence = JSONObject{}
+	}
+	evidence["provider"] = "windows-host"
+	evidence["hostTransport"] = "exec-probe"
+	evidence["hostDll"] = HostDLLPath(runtime.env)
+	evidence["nativeStatus"] = "host-intrusive-action-not-ported"
+	evidence["nativeRuntime"] = "go"
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+actionName+" does not execute intrusive Windows host actions yet.", "Keep using the existing TypeScript MCP server for this host action until the native host action path is ported and explicitly validated.", evidence, true)
+}
+
+func (runtime *Runtime) maaRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	if _, ok := asObject(args["pipeline"]); !ok {
+		return Failure(tool, startedAt, "validation_failed", "maa.run requires pipeline.", "Pass a Maa pipeline object before requesting dry-run or execution.", JSONObject{
+			"provider":      "maa",
+			"nativeRuntime": "go",
+		}, false)
+	}
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go maa.run does not yet include the Maa provider pipeline.", "Keep using the existing TypeScript MCP server for Maa pipeline execution until the provider is ported to Go.", JSONObject{
+		"provider":          "maa",
+		"dryRun":            args["dryRun"] == true,
+		"execute":           args["execute"] == true,
+		"automationProfile": ResolveAutomationProfile(runtime.env),
+		"nativeStatus":      "provider-not-ported",
+		"nativeRuntime":     "go",
+	}, true)
+}
+
+func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	plan, planErr := buildAutomationPlan(args)
+	if planErr != nil {
+		return Failure(tool, startedAt, "validation_failed", stringValue(planErr["message"], "automation.step plan validation failed."), stringValue(planErr["nextAction"], "Fix the automation.step arguments."), JSONObject{"automationProfile": ResolveAutomationProfile(runtime.env)}, true)
+	}
+	if plan.plannedSteps > plan.maxSteps {
+		return runtime.automationStepBudgetFailure(tool, startedAt, plan, "maxSteps", "budget.maxSteps", plan.plannedSteps)
+	}
+	if plan.plannedScreenshots > plan.maxScreenshots {
+		return runtime.automationStepBudgetFailure(tool, startedAt, plan, "maxScreenshots", "budget.maxScreenshots", plan.plannedScreenshots)
+	}
+	actionTool := ToolByName[plan.actionToolName]
+	if !actionTool.DefaultVisible && !IsToolEnabled(actionTool, runtime.env) {
+		planSummary := automationPlanSummary(plan.basePlanSummary, "plan-blocked", false, false, "capability", "enable-capability")
+		auditSummary := automationAuditSummary(plan.auditRequired, "skipped-plan-blocked", "capability_disabled")
+		recoverySummary := automationRecoverySummary("refresh-plan", "capability_disabled", true, "env."+actionTool.EnableEnv, "1", false, "plan-refresh")
+		recoverySummary["profileGateProfiles"] = ListProfileGateProfiles(actionTool.Name)
+		executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", actionTool.Name, "capability_disabled")
+		return Failure(tool, startedAt, "capability_disabled", actionTool.Name+" is hidden because "+actionTool.Capability+" is disabled.", "Enable the optional semantic action gate only for a trusted profile, then retry.", JSONObject{
+			"automationProfile":    ResolveAutomationProfile(runtime.env),
+			"enableEnv":            actionTool.EnableEnv,
+			"defaultVisible":       actionTool.DefaultVisible,
+			"profileGateable":      len(ListProfileGateProfiles(actionTool.Name)) > 0,
+			"profileGateProfiles":  ListProfileGateProfiles(actionTool.Name),
+			"budget":               plan.budget,
+			"plannedSteps":         plan.plannedSteps,
+			"plannedScreenshots":   plan.plannedScreenshots,
+			"plannedStepResults":   plan.plannedStepResults,
+			"policyClassification": plan.policyClassification,
+			"planSummary":          planSummary,
+			"auditSummary":         auditSummary,
+			"recoverySummary":      recoverySummary,
+			"executionSummary":     executionSummary,
+		}, true)
+	}
+
+	dryRun := args["dryRun"] == true
+	expectedPlanID := stringValue(args["expectedPlanId"], "")
+	idempotencyKey := stringValue(args["idempotencyKey"], "")
+	planAccepted := expectedPlanID == "" || expectedPlanID == plan.currentPlanID
+	plannedTools := plannedToolNames(plan.plannedStepResults)
+	if !planAccepted {
+		planSummary := automationPlanSummary(plan.basePlanSummary, "plan-blocked", false, false, "expectedPlanId", "refresh-plan")
+		auditSummary := automationAuditSummary(plan.auditRequired, "skipped-plan-blocked", "expectedPlanId")
+		recoverySummary := automationRecoverySummary("refresh-plan", "expectedPlanId", true, "expectedPlanId", plan.currentPlanID, true, "plan-refresh")
+		executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", "plan", "validation_failed")
+		diff := planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plannedTools, plan.planInputFields, "expectedPlanId", "expectedPlanId", plan.currentPlanID, true)
+		return Failure(tool, startedAt, "validation_failed", "automation.step expectedPlanId does not match the current plan.", "Run dryRun again or pass the matching planId for the current arguments.", JSONObject{
+			"automationProfile":    ResolveAutomationProfile(runtime.env),
+			"planId":               plan.currentPlanID,
+			"expectedPlanId":       expectedPlanID,
+			"planAccepted":         false,
+			"budget":               plan.budget,
+			"plannedSteps":         plan.plannedSteps,
+			"plannedScreenshots":   plan.plannedScreenshots,
+			"plannedStepResults":   plan.plannedStepResults,
+			"policyClassification": plan.policyClassification,
+			"planDiff":             diff,
+			"planSummary":          planSummary,
+			"auditSummary":         auditSummary,
+			"recoverySummary":      recoverySummary,
+			"executionSummary":     executionSummary,
+		}, true)
+	}
+
+	planSummary := automationPlanSummary(plan.basePlanSummary, "ready", true, !dryRun, nil, map[bool]string{true: "submit-plan", false: "execute"}[dryRun])
+	recoverySummary := automationRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
+	if !dryRun {
+		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is not ported yet.", "Use dryRun=true for native planning, or keep using the existing TypeScript MCP server for execution.", JSONObject{
+			"automationProfile":    ResolveAutomationProfile(runtime.env),
+			"nativeStatus":         "dry-run-only",
+			"planId":               plan.currentPlanID,
+			"expectedPlanId":       nullableString(expectedPlanID),
+			"planAccepted":         true,
+			"budget":               plan.budget,
+			"plannedSteps":         plan.plannedSteps,
+			"plannedScreenshots":   plan.plannedScreenshots,
+			"plannedStepResults":   plan.plannedStepResults,
+			"policyClassification": plan.policyClassification,
+			"planSummary":          planSummary,
+			"recoverySummary":      recoverySummary,
+			"executionSummary":     automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", "native-execution", "validation_failed"),
+		}, false)
+	}
+
+	auditReason := "not-required"
+	if plan.auditRequired {
+		auditReason = "dryRun"
+	}
+	auditSummary := automationAuditSummary(plan.auditRequired, "skipped-dry-run", auditReason)
+	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "dry-run", nil, nil)
+	diffStatus := "baseline"
+	if expectedPlanID != "" {
+		diffStatus = "matched"
+	}
+	diff := planDiff(diffStatus, tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plannedTools, plan.planInputFields, "dryRun", "expectedPlanId", plan.currentPlanID, true)
+	stepSummary := JSONObject{"plannedCount": plan.plannedSteps, "runCount": 0, "failedCount": 0, "plannedTools": plannedTools, "runTools": []string{}}
+	data := JSONObject{
+		"dryRun":               true,
+		"planId":               plan.currentPlanID,
+		"expectedPlanId":       nullableString(expectedPlanID),
+		"planAccepted":         true,
+		"idempotencyKey":       nullableString(idempotencyKey),
+		"goal":                 stringValue(args["goal"], ""),
+		"actionResult":         nil,
+		"verification":         JSONObject{},
+		"verificationStatus":   map[bool]string{true: "not-run", false: "not-requested"}[plan.hasExpectedVerification],
+		"verificationChecks":   []JSONObject{},
+		"planSummary":          planSummary,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+		"policyClassification": plan.policyClassification,
+		"sideEffects":          plan.sideEffects,
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"plannedStepResults":   plan.plannedStepResults,
+		"planDiff":             diff,
+		"stepResults":          []JSONObject{},
+		"stepSummary":          stepSummary,
+		"auditRequired":        plan.auditRequired,
+	}
+	evidence := cloneObject(data)
+	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
+	evidence["serial"] = true
+	evidence["route"] = nil
+	return Success(tool, startedAt, data, evidence)
+}
+
+func (runtime *Runtime) automationStepBudgetFailure(tool ToolDefinition, startedAt int64, plan automationPlan, reason string, inputPath string, inputValue int) JSONObject {
+	planSummary := automationPlanSummary(plan.basePlanSummary, "budget-blocked", false, false, reason, "adjust-budget")
+	auditSummary := automationAuditSummary(plan.auditRequired, "skipped-budget", reason)
+	recoverySummary := automationRecoverySummary("adjust-budget", reason, true, inputPath, inputValue, true, "budget-adjustment")
+	recoverySummary["retryBudgetHint"] = inputPath
+	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", "budget", "budget_exceeded")
+	return Failure(tool, startedAt, "budget_exceeded", "automation.step planned work exceeds "+inputPath+".", "Increase the budget or remove preview/screenshot verification.", JSONObject{
+		"automationProfile":    ResolveAutomationProfile(runtime.env),
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"plannedStepResults":   plan.plannedStepResults,
+		"policyClassification": plan.policyClassification,
+		"planSummary":          planSummary,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+	}, true)
+}
+
+func (runtime *Runtime) workflowRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	plan, planErr := buildWorkflowPlan(args)
+	if planErr != nil {
+		return Failure(tool, startedAt, "validation_failed", stringValue(planErr["message"], "workflow.run plan validation failed."), stringValue(planErr["nextAction"], "Fix the workflow.run arguments."), JSONObject{"automationProfile": ResolveAutomationProfile(runtime.env)}, true)
+	}
+	dryRun := args["dryRun"] == true
+	expectedPlanID := stringValue(args["expectedPlanId"], "")
+	idempotencyKey := stringValue(args["idempotencyKey"], "")
+	profile := ResolveAutomationProfile(runtime.env)
+
+	if plan.recoveryPatchError != nil {
+		planSummary := workflowPlanSummary(plan, "plan-blocked", false, false, "recoveryPatches", "refine-target")
+		auditSummary := workflowAuditSummary("skipped-plan-blocked", "recoveryPatches")
+		recoverySummary := workflowRecoverySummary("refine-target", stringValue(plan.recoveryPatchError["reason"], "recoveryPatches"), true, "recoveryPatches", nil, false, "input-refinement")
+		recoverySummary["failedStep"] = "recoveryPatches"
+		executionSummary := workflowExecutionSummary("blocked", len(plan.steps), "recoveryPatches", "validation_failed")
+		evidence := JSONObject{
+			"automationProfile": ResolveAutomationProfile(runtime.env),
+			"planAccepted":      false,
+			"serial":            true,
+			"maxSteps":          workflowMaxSteps,
+			"plannedSteps":      len(plan.steps),
+			"planSummary":       planSummary,
+			"auditSummary":      auditSummary,
+			"recoverySummary":   recoverySummary,
+			"executionSummary":  executionSummary,
+		}
+		addObjectFields(evidence, plan.recoveryPatchSummary)
+		addObjectFields(evidence, plan.recoveryPatchProvenance)
+		return Failure(tool, startedAt, "validation_failed", "workflow.run recoveryPatches contains an unsupported patch.", "Use patches returned by innerRecoveryWorkflowInputPatches.", evidence, true)
+	}
+
+	for index, step := range plan.steps {
+		stepTool := stringValue(step["tool"], "")
+		if !workflowAllowlist[stepTool] || stepTool == "workflow.run" {
+			return runtime.workflowPlanBlocked(tool, startedAt, plan, "validation_failed", "Workflow step uses a disallowed tool: "+stepTool, "Use only the internal Windows Control MCP workflow allowlist.", "workflowAllowlist", "refine-target", "steps."+strconv.Itoa(index)+".tool", nil, false, index, stepTool)
+		}
+		if isWorkflowSystemTool(stepTool) && profile != "system-auto" && profile != "dev-auto" {
+			return runtime.workflowPlanBlocked(tool, startedAt, plan, "capability_disabled", "Workflow step requires system-auto or dev-auto: "+stepTool, "Use desktop workflow steps only, or enable a system automation profile for exec/admin/Maa pipeline steps.", "automationProfile", "refresh-plan", "automationProfile", "system-auto", false, index, stepTool)
+		}
+		if isWorkflowPhysicalInputTool(stepTool) && profile != "input-auto" && profile != "dev-auto" {
+			return runtime.workflowPlanBlocked(tool, startedAt, plan, "capability_disabled", "Workflow step requires input-auto or dev-auto: "+stepTool, "Use non-physical workflow steps, or enable dev-auto for workflows that require pointer or keyboard fallback.", "automationProfile", "refresh-plan", "automationProfile", "dev-auto", false, index, stepTool)
+		}
+	}
+
+	planAccepted := expectedPlanID == "" || expectedPlanID == plan.currentPlanID
+	if !planAccepted {
+		planSummary := workflowPlanSummary(plan, "plan-blocked", false, false, "expectedPlanId", "refresh-plan")
+		auditSummary := workflowAuditSummary("skipped-plan-blocked", "expectedPlanId")
+		recoverySummary := workflowRecoverySummary("refresh-plan", "expectedPlanId", true, "expectedPlanId", plan.currentPlanID, true, "plan-refresh")
+		executionSummary := workflowExecutionSummary("blocked", len(plan.steps), "plan", "validation_failed")
+		diff := planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plan.plannedTools, plan.planInputFields, "expectedPlanId", "expectedPlanId", plan.currentPlanID, true)
+		evidence := JSONObject{
+			"automationProfile": ResolveAutomationProfile(runtime.env),
+			"dryRun":            false,
+			"replay":            false,
+			"planId":            plan.currentPlanID,
+			"expectedPlanId":    expectedPlanID,
+			"idempotencyKey":    nullableString(idempotencyKey),
+			"planAccepted":      false,
+			"serial":            true,
+			"maxSteps":          workflowMaxSteps,
+			"plannedSteps":      len(plan.steps),
+			"planDiff":          diff,
+			"planSummary":       planSummary,
+			"auditSummary":      auditSummary,
+			"recoverySummary":   recoverySummary,
+			"executionSummary":  executionSummary,
+		}
+		addObjectFields(evidence, plan.recoveryPatchSummary)
+		addObjectFields(evidence, plan.recoveryPatchProvenance)
+		return Failure(tool, startedAt, "validation_failed", "workflow.run expectedPlanId does not match the current plan.", "Run dryRun again or pass the matching planId for the current workflow steps.", evidence, true)
+	}
+
+	planSummary := workflowPlanSummary(plan, "ready", true, !dryRun, nil, map[bool]string{true: "submit-plan", false: "execute"}[dryRun])
+	recoverySummary := workflowRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
+	if !dryRun && idempotencyKey != "" {
+		replayKey := workflowRunReplayPrefix + idempotencyKey
+		if replay, ok := runtime.completedIdempotencyKeys[replayKey]; ok {
+			if replay.planID != plan.currentPlanID {
+				blockedPlanSummary := workflowPlanSummary(plan, "plan-blocked", false, false, "idempotencyKey", "change-idempotency-key")
+				auditSummary := workflowAuditSummary("skipped-plan-blocked", "idempotencyKey")
+				recoverySummary := workflowRecoverySummary("change-idempotency-key", "idempotencyKey", true, "idempotencyKey", nil, false, "idempotency-refresh")
+				executionSummary := workflowExecutionSummary("blocked", len(plan.steps), "plan", "validation_failed")
+				diff := planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plan.plannedTools, plan.planInputFields, "idempotencyKey", "idempotencyKey", nil, false)
+				evidence := JSONObject{
+					"automationProfile": ResolveAutomationProfile(runtime.env),
+					"dryRun":            false,
+					"replay":            false,
+					"idempotencyKey":    idempotencyKey,
+					"planId":            plan.currentPlanID,
+					"previousPlanId":    replay.planID,
+					"expectedPlanId":    nullableString(expectedPlanID),
+					"planAccepted":      true,
+					"serial":            true,
+					"maxSteps":          workflowMaxSteps,
+					"plannedSteps":      len(plan.steps),
+					"planDiff":          diff,
+					"planSummary":       blockedPlanSummary,
+					"auditSummary":      auditSummary,
+					"recoverySummary":   recoverySummary,
+					"executionSummary":  executionSummary,
+				}
+				addObjectFields(evidence, plan.recoveryPatchSummary)
+				addObjectFields(evidence, plan.recoveryPatchProvenance)
+				if replay.sourceAuditID != "" {
+					evidence["sourceAuditId"] = replay.sourceAuditID
+				}
+				return Failure(tool, startedAt, "validation_failed", "workflow.run idempotencyKey is already bound to a different plan.", "Reuse the key only with the same planId, or provide a new idempotencyKey for the changed workflow steps.", evidence, true)
+			}
+			replayPlanSummary := workflowPlanSummary(plan, "replay", true, false, nil, "use-replay")
+			auditSummary := workflowAuditSummary("replay-not-written", "idempotency-replay")
+			replayRecoverySummary := workflowRecoverySummary("use-replay", "idempotency-replay", false, nil, nil, false, "none")
+			replayRecoverySummary["retryable"] = false
+			executionSummary := workflowExecutionSummary("replay", len(plan.steps), nil, nil)
+			data := cloneObject(replay.data)
+			data["planSummary"] = replayPlanSummary
+			data["auditSummary"] = auditSummary
+			data["recoverySummary"] = replayRecoverySummary
+			data["executionSummary"] = executionSummary
+			data["replay"] = true
+			data["idempotencyKey"] = idempotencyKey
+			addObjectFields(data, plan.recoveryPatchSummary)
+			addObjectFields(data, plan.recoveryPatchProvenance)
+			if replay.sourceAuditID != "" {
+				data["sourceAuditId"] = replay.sourceAuditID
+			}
+			evidence := JSONObject{
+				"automationProfile": ResolveAutomationProfile(runtime.env),
+				"trustedFullAuto":   IsTrustedFullAuto(runtime.env),
+				"replay":            true,
+				"idempotencyKey":    idempotencyKey,
+				"planId":            plan.currentPlanID,
+				"expectedPlanId":    nullableString(expectedPlanID),
+				"planAccepted":      true,
+				"serial":            true,
+				"maxSteps":          workflowMaxSteps,
+				"plannedSteps":      len(plan.steps),
+				"planSummary":       replayPlanSummary,
+				"auditSummary":      auditSummary,
+				"recoverySummary":   replayRecoverySummary,
+				"executionSummary":  executionSummary,
+			}
+			addObjectFields(evidence, plan.recoveryPatchSummary)
+			addObjectFields(evidence, plan.recoveryPatchProvenance)
+			if replay.sourceAuditID != "" {
+				evidence["sourceAuditId"] = replay.sourceAuditID
+			}
+			return Success(tool, startedAt, data, evidence)
+		}
+	}
+	if dryRun {
+		auditSummary := workflowAuditSummary("skipped-dry-run", "dryRun")
+		executionSummary := workflowExecutionSummary("dry-run", len(plan.steps), nil, nil)
+		diffStatus := "baseline"
+		if expectedPlanID != "" {
+			diffStatus = "matched"
+		}
+		diff := planDiff(diffStatus, tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plan.plannedTools, plan.planInputFields, "dryRun", "expectedPlanId", plan.currentPlanID, true)
+		stepSummary := JSONObject{"plannedCount": len(plan.steps), "runCount": 0, "failedCount": 0, "plannedTools": plan.plannedTools, "runTools": []string{}}
+		data := JSONObject{
+			"dryRun":           true,
+			"planId":           plan.currentPlanID,
+			"expectedPlanId":   nullableString(expectedPlanID),
+			"idempotencyKey":   nullableString(idempotencyKey),
+			"planAccepted":     true,
+			"stepsRun":         0,
+			"stepResults":      []JSONObject{},
+			"stepSummary":      stepSummary,
+			"planSummary":      planSummary,
+			"auditSummary":     auditSummary,
+			"recoverySummary":  recoverySummary,
+			"executionSummary": executionSummary,
+			"planDiff":         diff,
+		}
+		addObjectFields(data, plan.recoveryPatchSummary)
+		addObjectFields(data, plan.recoveryPatchProvenance)
+		evidence := cloneObject(data)
+		evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
+		evidence["trustedFullAuto"] = IsTrustedFullAuto(runtime.env)
+		evidence["serial"] = true
+		evidence["maxSteps"] = workflowMaxSteps
+		evidence["plannedSteps"] = len(plan.steps)
+		return Success(tool, startedAt, data, evidence)
+	}
+
+	return runtime.workflowExecute(tool, startedAt, args, plan, planSummary, expectedPlanID, idempotencyKey)
+}
+
+func (runtime *Runtime) workflowExecute(tool ToolDefinition, startedAt int64, args JSONObject, plan workflowPlan, planSummary JSONObject, expectedPlanID string, idempotencyKey string) JSONObject {
+	reason := stringValue(args["reason"], "")
+	if reason == "" && IsTrustedFullAuto(runtime.env) {
+		reason = fullAutoReason(tool, runtime.env)
+	}
+	stepResults := []JSONObject{}
+	runTools := []string{}
+	for index, step := range plan.steps {
+		stepTool := stringValue(step["tool"], "")
+		stepArgs := objectValue(step["arguments"])
+		stepStartedAt := NowMS()
+		result := runtime.RunTool(stepTool, stepArgs)
+		runTools = append(runTools, stepTool)
+		stepResult := JSONObject{
+			"index":      index,
+			"tool":       stepTool,
+			"ok":         result["ok"] == true,
+			"durationMs": NowMS() - stepStartedAt,
+			"traceId":    stringValue(result["traceId"], ""),
+			"errorCode":  nil,
+			"evidence":   workflowStepEvidence(result),
+		}
+		if errorObject, ok := asObject(result["error"]); ok {
+			stepResult["errorCode"] = errorObject["code"]
+		}
+		stepResults = append(stepResults, stepResult)
+		if result["ok"] != true {
+			errorCode := stringValue(stepResult["errorCode"], "validation_failed")
+			auditSummary := workflowAuditSummary("written", "failure")
+			auditSummary["outcome"] = "failure"
+			auditSummary["willWrite"] = true
+			auditSummary["written"] = true
+			recoverySummary := workflowRecoverySummary("inspect-step-results", errorCode, false, nil, nil, false, "inspect-step-results")
+			addObjectFields(recoverySummary, workflowInnerRecoveryHints(result, index))
+			executionSummary := workflowExecutionSummary("stopped", len(plan.steps), stepTool, errorCode)
+			executionSummary["stepsRun"] = len(stepResults)
+			executionSummary["stoppedAt"] = index
+			stepSummary := JSONObject{"plannedCount": len(plan.steps), "runCount": len(stepResults), "failedCount": 1, "plannedTools": plan.plannedTools, "runTools": runTools}
+			audit := runtime.workflowWriteAudit(tool, plan, reason, expectedPlanID, idempotencyKey, "failure", auditSummary, recoverySummary, executionSummary, stepResults)
+			if auditID := stringValue(audit["auditId"], ""); auditID != "" {
+				auditSummary["auditId"] = auditID
+			}
+			evidence := JSONObject{
+				"reason":            reason,
+				"planId":            plan.currentPlanID,
+				"expectedPlanId":    nullableString(expectedPlanID),
+				"idempotencyKey":    nullableString(idempotencyKey),
+				"planAccepted":      true,
+				"serial":            true,
+				"maxSteps":          workflowMaxSteps,
+				"plannedSteps":      len(plan.steps),
+				"stepsRun":          len(stepResults),
+				"stoppedAt":         index,
+				"failedTraceId":     stringValue(stepResult["traceId"], ""),
+				"stepResults":       stepResults,
+				"stepSummary":       stepSummary,
+				"planSummary":       planSummary,
+				"auditSummary":      auditSummary,
+				"recoverySummary":   recoverySummary,
+				"executionSummary":  executionSummary,
+				"automationProfile": ResolveAutomationProfile(runtime.env),
+				"trustedFullAuto":   IsTrustedFullAuto(runtime.env),
+			}
+			for key, value := range audit {
+				evidence[key] = value
+			}
+			addObjectFields(evidence, plan.recoveryPatchSummary)
+			addObjectFields(evidence, plan.recoveryPatchProvenance)
+			return Failure(tool, startedAt, errorCode, "Workflow stopped at step "+strconv.Itoa(index)+": "+stepTool, "Inspect stepResults and fix the failing step before retrying.", evidence, true)
+		}
+	}
+
+	recoverySummary := workflowRecoverySummary("none", nil, false, nil, nil, false, "none")
+	executionSummary := workflowExecutionSummary("completed", len(plan.steps), nil, nil)
+	executionSummary["stepsRun"] = len(stepResults)
+	if len(stepResults) > 0 {
+		executionSummary["lastStep"] = stepResults[len(stepResults)-1]["tool"]
+	}
+	auditSummary := workflowAuditSummary("written", "success")
+	auditSummary["outcome"] = "success"
+	auditSummary["willWrite"] = true
+	auditSummary["written"] = true
+	stepSummary := JSONObject{"plannedCount": len(plan.steps), "runCount": len(stepResults), "failedCount": 0, "plannedTools": plan.plannedTools, "runTools": runTools}
+	audit := runtime.workflowWriteAudit(tool, plan, reason, expectedPlanID, idempotencyKey, "success", auditSummary, recoverySummary, executionSummary, stepResults)
+	if auditID := stringValue(audit["auditId"], ""); auditID != "" {
+		auditSummary["auditId"] = auditID
+	}
+	data := JSONObject{
+		"dryRun":           false,
+		"planId":           plan.currentPlanID,
+		"expectedPlanId":   nullableString(expectedPlanID),
+		"idempotencyKey":   nullableString(idempotencyKey),
+		"planAccepted":     true,
+		"stepsRun":         len(stepResults),
+		"stepResults":      stepResults,
+		"stepSummary":      stepSummary,
+		"planSummary":      planSummary,
+		"auditSummary":     auditSummary,
+		"recoverySummary":  recoverySummary,
+		"executionSummary": executionSummary,
+	}
+	addObjectFields(data, plan.recoveryPatchSummary)
+	addObjectFields(data, plan.recoveryPatchProvenance)
+	evidence := cloneObject(data)
+	evidence["serial"] = true
+	evidence["maxSteps"] = workflowMaxSteps
+	evidence["reason"] = reason
+	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
+	evidence["trustedFullAuto"] = IsTrustedFullAuto(runtime.env)
+	for key, value := range audit {
+		evidence[key] = value
+	}
+	if idempotencyKey != "" {
+		runtime.rememberCompletedIdempotencyRecord(workflowRunReplayPrefix+idempotencyKey, completedIdempotencyRecord{
+			planID:        plan.currentPlanID,
+			data:          data,
+			sourceAuditID: stringValue(audit["auditId"], ""),
+		})
+	}
+	return Success(tool, startedAt, data, evidence)
+}
+
+func (runtime *Runtime) rememberCompletedIdempotencyRecord(replayKey string, record completedIdempotencyRecord) {
+	if runtime.completedIdempotencyKeys == nil {
+		runtime.completedIdempotencyKeys = map[string]completedIdempotencyRecord{}
+	}
+	if _, exists := runtime.completedIdempotencyKeys[replayKey]; !exists {
+		runtime.completedIdempotencyOrder = append(runtime.completedIdempotencyOrder, replayKey)
+	}
+	runtime.completedIdempotencyKeys[replayKey] = record
+	replayPrefix := ""
+	if index := strings.Index(replayKey, ":"); index >= 0 {
+		replayPrefix = replayKey[:index+1]
+	}
+	namespaceCount := 0
+	for key := range runtime.completedIdempotencyKeys {
+		if replayPrefix == "" || strings.HasPrefix(key, replayPrefix) {
+			namespaceCount++
+		}
+	}
+	for namespaceCount > maxIdempotencyKeys {
+		oldestIndex := -1
+		oldestKey := ""
+		for index, key := range runtime.completedIdempotencyOrder {
+			if replayPrefix == "" || strings.HasPrefix(key, replayPrefix) {
+				oldestIndex = index
+				oldestKey = key
+				break
+			}
+		}
+		if oldestIndex < 0 {
+			break
+		}
+		delete(runtime.completedIdempotencyKeys, oldestKey)
+		runtime.completedIdempotencyOrder = append(runtime.completedIdempotencyOrder[:oldestIndex], runtime.completedIdempotencyOrder[oldestIndex+1:]...)
+		namespaceCount--
+	}
+}
+
+func (runtime *Runtime) workflowWriteAudit(tool ToolDefinition, plan workflowPlan, reason string, expectedPlanID string, idempotencyKey string, outcome string, auditSummary JSONObject, recoverySummary JSONObject, executionSummary JSONObject, stepResults []JSONObject) JSONObject {
+	summary := JSONObject{
+		"outcome":          outcome,
+		"planId":           plan.currentPlanID,
+		"expectedPlanId":   nullableString(expectedPlanID),
+		"idempotencyKey":   nullableString(idempotencyKey),
+		"planAccepted":     true,
+		"planSummary":      workflowPlanSummary(plan, "ready", true, true, nil, "execute"),
+		"auditSummary":     auditSummary,
+		"recoverySummary":  recoverySummary,
+		"executionSummary": executionSummary,
+		"stepsRun":         len(stepResults),
+		"stepResults":      stepResults,
+	}
+	addObjectFields(summary, plan.recoveryPatchSummary)
+	addObjectFields(summary, plan.recoveryPatchProvenance)
+	audit, err := writeAuditRecord(runtime.env, JSONObject{
+		"action":     tool.Name,
+		"capability": tool.Capability,
+		"profile":    ResolveAutomationProfile(runtime.env),
+		"reason":     reason,
+		"summary":    summary,
+	})
+	if err != nil {
+		return JSONObject{"auditError": err.Error()}
+	}
+	return audit
+}
+
+func workflowStepEvidence(result JSONObject) JSONObject {
+	evidence := JSONObject{
+		"ok":         result["ok"] == true,
+		"capability": stringValue(result["capability"], ""),
+		"provider":   stringValue(result["provider"], ""),
+	}
+	if errorObject, ok := asObject(result["error"]); ok {
+		evidence["errorCode"] = errorObject["code"]
+	}
+	if outputBudget, ok := asObject(result["outputBudget"]); ok {
+		evidence["outputBudget"] = outputBudget
+	}
+	return evidence
+}
+
+func (runtime *Runtime) workflowPlanBlocked(tool ToolDefinition, startedAt int64, plan workflowPlan, code string, message string, nextAction string, blockedReason string, recoveryAction string, nextInputPath string, nextInputValue any, nextInputFeasible bool, failedStepIndex int, stepTool string) JSONObject {
+	planSummary := workflowPlanSummary(plan, "plan-blocked", false, false, blockedReason, "refresh-plan")
+	auditSummary := workflowAuditSummary("skipped-plan-blocked", blockedReason)
+	recoverySummary := workflowRecoverySummary(recoveryAction, blockedReason, true, nextInputPath, nextInputValue, nextInputFeasible, "plan-refresh")
+	if recoveryAction == "refine-target" {
+		recoverySummary["nextRetryClass"] = "input-refinement"
+	}
+	executionSummary := workflowExecutionSummary("blocked", len(plan.steps), nextInputPath, code)
+	evidence := JSONObject{
+		"automationProfile": ResolveAutomationProfile(runtime.env),
+		"planId":            plan.currentPlanID,
+		"expectedPlanId":    nil,
+		"planAccepted":      true,
+		"serial":            true,
+		"maxSteps":          workflowMaxSteps,
+		"plannedSteps":      len(plan.steps),
+		"failedStepIndex":   failedStepIndex,
+		"stepTool":          stepTool,
+		"planSummary":       planSummary,
+		"auditSummary":      auditSummary,
+		"recoverySummary":   recoverySummary,
+		"executionSummary":  executionSummary,
+	}
+	addObjectFields(evidence, plan.recoveryPatchSummary)
+	addObjectFields(evidence, plan.recoveryPatchProvenance)
+	return Failure(tool, startedAt, code, message, nextAction, evidence, true)
+}
+
+func (runtime *Runtime) policyManifest(visibleTools []string, enabledOptionalTools []string) JSONObject {
+	profile := ResolveAutomationProfile(runtime.env)
+	return JSONObject{
+		"automationProfile":     profile,
+		"profileSource":         profileSource(runtime.env),
+		"legacyProfileAlias":    runtime.env["WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO"] == "1" || lower(runtime.env["WINDOWS_CONTROL_MCP_PROFILE"]) == "full-auto",
+		"trustedFullAuto":       IsTrustedFullAuto(runtime.env),
+		"acknowledgementWaived": profile != "manual",
+		"policyMode":            map[bool]string{true: "manual-gated", false: "profile-automation"}[profile == "manual"],
+		"publicSurface":         "default-lightweight",
+		"defaultEvidenceLevel":  "summary",
+		"outputBudgetHint":      "maxOutputTokens",
+		"responseControlArgs":   []string{"evidenceLevel", "maxOutputTokens"},
+		"responseControlArgsExcludedFromPlanIdentity": true,
+		"planIdentityExcludedArgs":                    []string{"evidenceLevel", "maxOutputTokens"},
+		"publicToolCount":                             len(DefaultToolNames),
+		"hiddenToolScope":                             "profile-gateable-hidden-tools",
+		"visibleToolCount":                            len(visibleTools),
+		"hiddenToolCount":                             len(HiddenToolNames),
+		"hiddenTools":                                 HiddenToolNames,
+		"enabledOptionalToolCount":                    len(enabledOptionalTools),
+		"enabledOptionalTools":                        enabledOptionalTools,
+		"defaultClosedLoopTools":                      []string{"automation.step"},
+		"workflowTools":                               []string{"workflow.run"},
+		"auditRequiredToolCount":                      len(AuditRequiredToolNames),
+		"auditRequiredTools":                          AuditRequiredToolNames,
+		"auditRequiredVisibleToolCount":               countVisibleTools(visibleTools, AuditRequiredToolNames),
+		"auditRequiredVisibleTools":                   intersectTools(visibleTools, AuditRequiredToolNames),
+		"internalQueryToolCount":                      len(InternalQueryToolNames),
+		"internalQueryTools":                          InternalQueryToolNames,
+		"explicitEnvOnlyToolCount":                    len(ExplicitEnvOnlyToolNames),
+		"explicitEnvOnlyTools":                        ExplicitEnvOnlyToolNames,
+		"envGatedToolCount":                           len(ListEnvGatedToolNames()),
+		"envGatedTools":                               ListEnvGatedToolNames(),
+		"hostTransport":                               runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+		"agentAutoStart":                              false,
+		"heavyProvidersStarted":                       false,
+		"targetBindingRequired":                       true,
+		"screenshotTargetRequired":                    true,
+		"clipboardTextOptIn":                          true,
+		"argvOnlyExec":                                true,
+		"silentTargetFallbackAllowed":                 false,
+		"nativeRuntime":                               "go",
+		"currentProfileGate":                          ProfileGateManifest(profile),
+		"profileGateCount":                            len(AutomationProfileNames),
+		"profileGates":                                ListProfileGateManifests(),
+	}
+}
+
+func countVisibleTools(visibleTools []string, names []string) int {
+	return len(intersectTools(visibleTools, names))
+}
+
+func intersectTools(visibleTools []string, names []string) []string {
+	visible := stringSet(visibleTools)
+	result := []string{}
+	for _, name := range names {
+		if visible[name] {
+			result = append(result, name)
+		}
+	}
+	return result
+}
+
+func (runtime *Runtime) envOrDefault(key string, fallback string) string {
+	if value := runtime.env[key]; value != "" {
+		return value
+	}
+	return fallback
+}
+
+func stripResponseControlArgs(value any) JSONObject {
+	args, _ := asObject(value)
+	next := JSONObject{}
+	for key, item := range args {
+		if key != "evidenceLevel" && key != "maxOutputTokens" {
+			next[key] = item
+		}
+	}
+	return next
+}
+
+func ListProfileGateProfiles(name string) []string {
+	profiles := []string{}
+	for _, profile := range AutomationProfileNames {
+		if stringSet(ListAutomationProfileToolNames(profile))[name] {
+			profiles = append(profiles, profile)
+		}
+	}
+	return profiles
+}
+
+func hiddenToolsForResponse(includeHidden bool) []string {
+	if includeHidden {
+		return HiddenToolNames
+	}
+	return []string{}
+}
+
+func appendUnique(base []string, values ...string) []string {
+	seen := stringSet(base)
+	for _, value := range values {
+		if !seen[value] {
+			base = append(base, value)
+			seen[value] = true
+		}
+	}
+	return base
+}
+
+func HostDLLPath(env RuntimeEnv) string {
+	if value := env["WINDOWS_CONTROL_MCP_HOST_DLL"]; value != "" {
+		return value
+	}
+	root := repositoryRoot()
+	return filepath.Join(root, "host", "WindowsControl.Host", "bin", "Release", "net10.0-windows", "WindowsControl.Host.dll")
+}
+
+func RunHostCommand(env RuntimeEnv, command string, args ...string) (JSONObject, error) {
+	dll := HostDLLPath(env)
+	if !fileExists(dll) {
+		return nil, errors.New("Windows host exec-probe is not built: " + dll)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmdArgs := append([]string{dll, command}, args...)
+	cmd := exec.CommandContext(ctx, "dotnet", cmdArgs...)
+	output, err := cmd.Output()
+	if err != nil {
+		if len(output) == 0 {
+			return nil, err
+		}
+	}
+	var payload JSONObject
+	if err := json.Unmarshal(output, &payload); err != nil {
+		return nil, err
+	}
+	if ok, _ := payload["ok"].(bool); !ok {
+		code, _ := payload["code"].(string)
+		message, _ := payload["message"].(string)
+		if code == "" {
+			code = "provider_unavailable"
+		}
+		if message == "" {
+			message = code
+		}
+		return nil, &HostCommandError{Code: code, Message: message, Payload: payload}
+	}
+	return payload, nil
+}
+
+func clampInt(value int, min int, max int) int {
+	if value < min {
+		return min
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
+
+func nan() float64 {
+	return math.NaN()
+}
+
+func allFinite(values ...float64) bool {
+	for _, value := range values {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func round(value float64) float64 {
+	return math.Round(value)
+}
+
+func numberValueString(value string, fallback float64) float64 {
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return fallback
+	}
+	return parsed
+}
+
+func repositoryRoot() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	dir := wd
+	for {
+		if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "host", "WindowsControl.Host", "WindowsControl.Host.csproj")) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return wd
+		}
+		dir = parent
+	}
+}
+
+func runtimeDir(env RuntimeEnv) string {
+	if value := env["WINDOWS_CONTROL_MCP_RUNTIME_DIR"]; value != "" {
+		return value
+	}
+	if value := env["LOCALAPPDATA"]; value != "" {
+		return filepath.Join(value, "WindowsControlMcp")
+	}
+	return filepath.Join(os.TempDir(), "WindowsControlMcp")
+}
+
+func hostStatus(env RuntimeEnv) string {
+	if fileExists(HostDLLPath(env)) {
+		return "available"
+	}
+	return "unavailable"
+}
+
+func hostWarnings(env RuntimeEnv) []string {
+	if fileExists(HostDLLPath(env)) {
+		return []string{}
+	}
+	return []string{"Windows host is not built."}
+}
+
+func providerStatusFromEnv(env RuntimeEnv, key string) string {
+	if env[key] != "" {
+		return "available"
+	}
+	return "disabled"
+}
+
+func countProviderStatus(statuses []JSONObject, status string) int {
+	count := 0
+	for _, item := range statuses {
+		if item["status"] == status {
+			count++
+		}
+	}
+	return count
+}
+
+func profileSource(env RuntimeEnv) string {
+	if env["WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO"] == "1" {
+		return "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO"
+	}
+	if env["WINDOWS_CONTROL_MCP_PROFILE"] != "" {
+		return "WINDOWS_CONTROL_MCP_PROFILE"
+	}
+	return "manual-default"
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func mustGetwd() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return wd
+}
+
+func runtimeGOOS() string {
+	return runtime.GOOS
+}
+
+func runtimeGOARCH() string {
+	return runtime.GOARCH
+}
+
+func runtimeVersion() string {
+	return runtime.Version()
+}

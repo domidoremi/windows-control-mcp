@@ -22,6 +22,16 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `packages/maa-provider` 实现可选 Maa Provider 边界、mock/native 健康检查、目标解析、低影响动作路由和 pipeline 扫描。
 - `host/WindowsControl.Host` 实现 .NET Windows Host，用于 named-pipe 传输、窗口元数据、截图、剪贴板和 UIA 操作。
 - `scripts` 实现安装、回滚、客户端配置和 smoke 验证命令。
+- `native/go` 是隔离的原生 control-plane 重写轨道。它必须在迁移 stdio 初始化、`tools/list`、`tools/call`、工具目录发布、策略门控、结果整形、Provider 诊断和 Host 传输访问时保持现有 MCP 契约。
+- `native/go` smoke 覆盖必须先证明 Host-backed 窗口、剪贴板、截图和 UIA probe 行为，Go 入口才可以声明 Provider parity。
+- 原生 Go 入口在替换 `packages/mcp` 前，必须通过本机 MCP SDK smoke 证明默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata 和隐藏工具失败行为。.NET Windows Host 在后续 Rust 或原生 Host 替换完成验证前继续作为 Provider 边界。
+
+### 原生重写状态
+
+- `native/go` 是已验证的 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、`automation.step` dry-run，以及 `workflow.run` dry-run/执行计划。
+- 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
+- 隐藏的 intrusive Host 动作、DOM Provider 动作、Maa pipeline 动作和可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
+- .NET Windows Host 继续作为截图、窗口、剪贴板和 UIA Provider 边界。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
 
 ## 能力边界
 
@@ -324,6 +334,7 @@ Provider 专项验收：
 
 ```powershell
 corepack pnpm smoke:host-exec-probe
+corepack pnpm smoke:native-go
 corepack pnpm smoke:desktop-diagnostics
 corepack pnpm smoke:uia-action
 corepack pnpm smoke:minimized-window

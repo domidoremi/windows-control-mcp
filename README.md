@@ -22,6 +22,16 @@ The project scope is local automation on trusted Windows desktops. It must not b
 - `packages/maa-provider` implements the optional Maa provider boundary, mock/native health checks, target resolution, low-impact action routing, and pipeline scan.
 - `host/WindowsControl.Host` implements the .NET Windows host for named-pipe transport, window metadata, screenshots, clipboard, and UIA operations.
 - `scripts` implements installation, rollback, client configuration, and smoke validation commands.
+- `native/go` is the isolated native control-plane rewrite track. It must preserve the existing MCP contract while porting stdio initialization, `tools/list`, `tools/call`, tool catalog publication, policy gating, result shaping, provider diagnostics, and host transport access into Go.
+- `native/go` smoke coverage must prove host-backed window, clipboard, screenshot, and UIA probe behavior before the Go entrypoint can claim provider parity.
+- The native Go entrypoint must not replace `packages/mcp` until local MCP SDK smoke coverage proves default tool ordering, metadata, annotations, `structuredContent` parity, response-budget metadata, and hidden-tool failure behavior. The .NET Windows Host remains the provider boundary until a later Rust or native-host replacement is verified.
+
+### Native Rewrite Status
+
+- `native/go` is the validated Go control-plane path for MCP stdio initialization, tool catalog publication, response shaping, policy gating, `provider.health`, host-backed read probes, `automation.step` dry-run, and `workflow.run` dry-run/execution planning.
+- Current local acceptance evidence is `go test ./...`, `corepack pnpm smoke:native-go`, and `corepack pnpm check:all`.
+- Hidden intrusive host actions, DOM provider actions, Maa pipeline actions, and optional semantic actions must return explicit native boundary failures from Go until their providers are ported and validated. Generic `not-ported` catalog fallthrough is not an accepted state.
+- The .NET Windows Host remains the screenshot/window/clipboard/UIA provider boundary. Rust or another native-host replacement is a future migration slice and must not be treated as complete without separate host-provider validation.
 
 ## Capability Boundary
 
@@ -318,6 +328,7 @@ Provider-specific validation:
 
 ```powershell
 corepack pnpm smoke:host-exec-probe
+corepack pnpm smoke:native-go
 corepack pnpm smoke:desktop-diagnostics
 corepack pnpm smoke:uia-action
 corepack pnpm smoke:minimized-window

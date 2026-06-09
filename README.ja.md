@@ -22,6 +22,16 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 - `packages/maa-provider` は任意 Maa Provider 境界、mock/native ヘルスチェック、ターゲット解決、低影響アクションルーティング、pipeline スキャンを実装します。
 - `host/WindowsControl.Host` は named-pipe 伝送、ウィンドウメタデータ、スクリーンショット、クリップボード、UIA 操作用の .NET Windows Host を実装します。
 - `scripts` はインストール、ロールバック、クライアント設定、smoke 検証コマンドを実装します。
+- `native/go` は分離された native control-plane rewrite track です。stdio initialization、`tools/list`、`tools/call`、tool catalog publication、policy gating、result shaping、Provider diagnostics、Host transport access を Go へ移行するとき、既存の MCP contract を維持しなければなりません。
+- `native/go` smoke coverage は、Go entrypoint が Provider parity を主張する前に、Host-backed window、clipboard、screenshot、UIA probe behavior を証明しなければなりません。
+- Native Go entrypoint は、default tool ordering、metadata、annotations、`structuredContent` parity、response-budget metadata、hidden-tool failure behavior をローカル MCP SDK smoke で証明するまで `packages/mcp` を置き換えてはなりません。.NET Windows Host は、後続の Rust または native-host replacement が検証されるまで Provider boundary のままです。
+
+### Native Rewrite Status
+
+- `native/go` は、MCP stdio initialization、tool catalog publication、result shaping、policy gating、`provider.health`、Host-backed read probes、`automation.step` dry-run、`workflow.run` dry-run/execution planning の検証済み Go control-plane path です。
+- 現在のローカル acceptance evidence は `go test ./...`、`corepack pnpm smoke:native-go`、`corepack pnpm check:all` です。
+- Hidden intrusive host actions、DOM provider actions、Maa pipeline actions、optional semantic actions は、Provider が port され検証されるまで、Go から明示的な native boundary failure を返さなければなりません。Generic `not-ported` catalog fallthrough は許容されません。
+- .NET Windows Host は screenshot、window、clipboard、UIA Provider boundary のままです。Rust または別の native-host replacement は後続 migration slice であり、個別の Host/Provider validation なしに完了扱いしてはなりません。
 
 ## 能力境界
 
@@ -324,6 +334,7 @@ Provider 別検証：
 
 ```powershell
 corepack pnpm smoke:host-exec-probe
+corepack pnpm smoke:native-go
 corepack pnpm smoke:desktop-diagnostics
 corepack pnpm smoke:uia-action
 corepack pnpm smoke:minimized-window
