@@ -461,37 +461,37 @@ func (runtime *Runtime) windowList(tool ToolDefinition, startedAt int64, args JS
 func (runtime *Runtime) clipboardGet(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	maxChars := clampInt(int(numberValue(args["maxChars"], 200000)), 0, 200000)
 	includeText := args["includeText"] == true
-	hostArgs := []string{"--max-chars", strconv.Itoa(maxChars)}
-	if includeText {
-		hostArgs = append(hostArgs, "--include-text")
-	}
-	payload, err := RunHostCommand(runtime.env, "clipboard.get", hostArgs...)
+	payload, err := nativeClipboardGet(maxChars, includeText)
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Build the Windows host or set WINDOWS_CONTROL_MCP_HOST_DLL, then retry provider.health.", JSONObject{
-			"provider":      "windows-host",
-			"hostDll":       HostDLLPath(runtime.env),
-			"hostTransport": "exec-probe",
-			"nativeRuntime": "go",
-			"windowsStatus": "unavailable",
-			"includeText":   includeText,
-			"textLogged":    false,
-			"maxChars":      maxChars,
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run from an interactive Windows session with clipboard access, then retry clipboard.get.", JSONObject{
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
+			"windowsStatus":   "unavailable",
+			"includeText":     includeText,
+			"textLogged":      false,
+			"maxChars":        maxChars,
 		}, true)
 	}
 	clipboard, ok := asObject(payload["clipboard"])
 	if !ok {
 		clipboard = JSONObject{}
 	}
+	mode := stringValue(payload["mode"], "go-win32")
 	return Success(tool, startedAt, JSONObject{
 		"clipboard": clipboard,
 	}, JSONObject{
-		"provider":      "windows-host",
-		"textLogged":    false,
-		"includeText":   includeText,
-		"mode":          stringValue(payload["mode"], "exec-probe"),
-		"windowsStatus": stringValue(payload["windowsStatus"], "available"),
-		"hostTransport": "exec-probe",
-		"nativeRuntime": "go",
+		"provider":        "windows-go",
+		"textLogged":      false,
+		"includeText":     includeText,
+		"maxChars":        maxChars,
+		"mode":            mode,
+		"windowsStatus":   stringValue(payload["windowsStatus"], "available"),
+		"hostTransport":   "in-process",
+		"nativeRuntime":   "go",
+		"nativeHostRoute": true,
 	})
 }
 

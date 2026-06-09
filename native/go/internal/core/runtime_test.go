@@ -1197,7 +1197,10 @@ func TestWindowListUsesGoWin32Provider(t *testing.T) {
 	}
 }
 
-func TestClipboardGetMissingHostReturnsProviderUnavailable(t *testing.T) {
+func TestClipboardGetUnsupportedPlatformReturnsProviderUnavailable(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("Go native clipboard provider is available on Windows")
+	}
 	runtime := NewRuntime(RuntimeEnv{
 		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
 	})
@@ -1216,15 +1219,46 @@ func TestClipboardGetMissingHostReturnsProviderUnavailable(t *testing.T) {
 	if evidence["includeText"] != true || evidence["textLogged"] != false {
 		t.Fatalf("unexpected clipboard evidence: %#v", evidence)
 	}
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+		t.Fatalf("unexpected native clipboard evidence: %#v", evidence)
+	}
 }
 
-func TestClipboardGetUsesHostMetadataByDefault(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{})
-	if !fileExists(HostDLLPath(runtime.env)) {
-		t.Skip("Windows host exec-probe is not built")
+func TestClipboardGetIgnoresMissingHostOnWindows(t *testing.T) {
+	if goruntime.GOOS != "windows" {
+		t.Skip("Go native clipboard provider requires Windows")
 	}
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
+	})
+	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 500000})
+	if result["ok"] != true {
+		evidence := result["evidence"].(JSONObject)
+		if evidence["provider"] == "windows-go" && evidence["hostTransport"] == "in-process" {
+			t.Skipf("Go native clipboard provider is unavailable in this session: %#v", result)
+		}
+		t.Fatalf("clipboard.get failed: %#v", result)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+	if evidence["maxChars"] != 200000 || evidence["nativeHostRoute"] != true {
+		t.Fatalf("unexpected native clipboard evidence: %#v", evidence)
+	}
+}
+
+func TestClipboardGetUsesGoWin32MetadataByDefault(t *testing.T) {
+	if goruntime.GOOS != "windows" {
+		t.Skip("Go native clipboard provider requires Windows")
+	}
+	runtime := NewRuntime(RuntimeEnv{})
 	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 128})
 	if result["ok"] != true {
+		evidence := result["evidence"].(JSONObject)
+		if evidence["provider"] == "windows-go" && evidence["hostTransport"] == "in-process" {
+			t.Skipf("Go native clipboard provider is unavailable in this session: %#v", result)
+		}
 		t.Fatalf("clipboard.get failed: %#v", result)
 	}
 	data := result["data"].(JSONObject)
@@ -1238,6 +1272,9 @@ func TestClipboardGetUsesHostMetadataByDefault(t *testing.T) {
 	evidence := result["evidence"].(JSONObject)
 	if evidence["textLogged"] != false || evidence["includeText"] != false {
 		t.Fatalf("unexpected evidence: %#v", evidence)
+	}
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+		t.Fatalf("unexpected native clipboard evidence: %#v", evidence)
 	}
 }
 

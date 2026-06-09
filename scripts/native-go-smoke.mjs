@@ -147,7 +147,9 @@ async function defaultNativeSmoke() {
     }
 
     assert.equal(toolsByName.get("health")?._meta?.["windows-control-mcp/provider"], "core", "health provider metadata");
-    assert.equal(toolsByName.get("window.list")?._meta?.["windows-control-mcp/provider"], "host", "window.list provider metadata");
+    assert.equal(toolsByName.get("window.list")?._meta?.["windows-control-mcp/provider"], "windows-go", "window.list provider metadata");
+    assert.equal(toolsByName.get("window.active")?._meta?.["windows-control-mcp/provider"], "windows-go", "window.active provider metadata");
+    assert.equal(toolsByName.get("clipboard.get")?._meta?.["windows-control-mcp/provider"], "windows-go", "clipboard.get provider metadata");
     assert.equal(toolsByName.has("workflow.run"), false, "workflow.run hidden by default");
     assert.equal(toolsByName.has("audit.query"), false, "audit.query hidden by default");
 
@@ -243,7 +245,7 @@ async function defaultNativeSmoke() {
     const providerPayload = parsePayload(providerHealth, "provider.health");
     const windowsHost = providerPayload.data.providers.find((item) => item.provider === "windows-host");
     assert.equal(Boolean(windowsHost), true, "provider.health includes windows-host");
-    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed read smoke");
+    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed screenshot/UIA smoke");
 
     const windows = await client.callTool({ name: "window.list", arguments: { limit: 5, evidenceLevel: "debug" } });
     assert.equal(windows.isError, false, "window.list isError");
@@ -307,6 +309,9 @@ async function defaultNativeSmoke() {
     assert.equal(clipboardPayload.ok, true, "clipboard.get ok");
     assert.equal(clipboardPayload.data.clipboard.type, "text", "clipboard.get type");
     assert.equal(Object.hasOwn(clipboardPayload.data.clipboard, "text"), false, "clipboard.get omits text by default");
+    assert.equal(clipboardPayload.evidence.provider, "windows-go", "clipboard.get evidence provider");
+    assert.equal(clipboardPayload.evidence.hostTransport, "in-process", "clipboard.get host transport");
+    assert.equal(clipboardPayload.evidence.mode, "go-win32", "clipboard.get mode");
     assert.equal(clipboardPayload.evidence.textLogged, false, "clipboard.get textLogged");
     assert.equal(clipboardPayload.evidence.includeText, false, "clipboard.get includeText");
 
