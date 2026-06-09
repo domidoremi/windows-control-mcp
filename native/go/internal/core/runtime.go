@@ -176,7 +176,7 @@ func (runtime *Runtime) RunTool(name string, rawArgs any) JSONObject {
 	case "action.select":
 		return runtime.actionSelect(tool, startedAt, args)
 	default:
-		return Failure(tool, startedAt, "validation_failed", "No native Go handler registered for "+name+".", "Continue the native migration or call the existing TypeScript MCP server for this tool.", JSONObject{"name": name, "nativeStatus": "not-ported"}, false)
+		return Failure(tool, startedAt, "validation_failed", "No native Go handler registered for "+name+".", "Port and validate a native Go handler before enabling this tool.", JSONObject{"name": name, "nativeStatus": "not-ported"}, false)
 	}
 }
 
@@ -562,7 +562,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		}, false)
 	}
 	if targetID != "" && windowHandleHash == "" {
-		return Failure(tool, startedAt, "validation_failed", "Native Go screenshot.capture requires a target with windowHandleHash or an explicit windowHandleHash.", "Pass a windowHandleHash from window.list/window.active, or keep using the TypeScript runtime for semantic target capture.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Native Go screenshot.capture requires a target with windowHandleHash or an explicit windowHandleHash.", "Pass a windowHandleHash from window.list/window.active. Semantic target capture requires a native Go capture-route port before it can run.", JSONObject{
 			"provider":         "capture-router",
 			"targetId":         targetID,
 			"captureReliable":  false,
@@ -822,7 +822,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"nativeRuntime": "go",
 		})
 	default:
-		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, or uia in the native Go migration path, or keep using the existing TypeScript MCP server for remaining semantic providers.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, or uia in the native Go path. Remaining semantic providers require native provider ports before execution.", JSONObject{
 			"kind":          kind,
 			"nativeStatus":  "partial-target-resolver",
 			"nativeRuntime": "go",
@@ -895,7 +895,7 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 			"nativeRuntime": "go",
 		}, true)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact click provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or keep using the existing TypeScript MCP server for semantic providers.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact click provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{
 		"targetId":      targetID,
 		"nativeStatus":  "partial-action-router",
 		"nativeRuntime": "go",
@@ -917,7 +917,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 			"nativeRuntime": "go",
 		}, true)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact scroll provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or keep using the existing TypeScript MCP server for semantic providers.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact scroll provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{
 		"targetId":      targetID,
 		"direction":     direction,
 		"nativeStatus":  "partial-action-router",
@@ -984,7 +984,7 @@ func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt i
 	} else if strings.HasPrefix(targetID, "uia:") {
 		provider = "windows-host"
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+tool.Name+" does not yet include the "+provider+" provider action.", "Keep using the existing TypeScript MCP server for this semantic action until the provider is ported.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+tool.Name+" does not yet include the "+provider+" provider action.", "Port and validate the native Go "+provider+" provider action before executing this semantic action.", JSONObject{
 		"provider":          provider,
 		"targetId":          targetID,
 		"valueLength":       len(value),
@@ -1006,7 +1006,7 @@ func (runtime *Runtime) domFind(tool ToolDefinition, startedAt int64, args JSONO
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go dom.find does not yet include the CDP DOM provider.", "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT and keep using the existing TypeScript MCP server until the DOM provider is ported to Go.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go dom.find does not yet include the CDP DOM provider.", "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT after the DOM provider is ported and validated in Go.", JSONObject{
 		"provider":           "dom",
 		"selector":           nullableString(selector),
 		"text":               nullableString(text),
@@ -1140,7 +1140,7 @@ func (runtime *Runtime) intrusiveHostActionNotPorted(tool ToolDefinition, starte
 	evidence["hostDll"] = HostDLLPath(runtime.env)
 	evidence["nativeStatus"] = "host-intrusive-action-not-ported"
 	evidence["nativeRuntime"] = "go"
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+actionName+" does not execute intrusive Windows host actions yet.", "Keep using the existing TypeScript MCP server for this host action until the native host action path is ported and explicitly validated.", evidence, true)
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+actionName+" does not execute intrusive Windows host actions yet.", "Port and explicitly validate the native host action path before enabling this action.", evidence, true)
 }
 
 func (runtime *Runtime) maaRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1150,7 +1150,7 @@ func (runtime *Runtime) maaRun(tool ToolDefinition, startedAt int64, args JSONOb
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go maa.run does not yet include the Maa provider pipeline.", "Keep using the existing TypeScript MCP server for Maa pipeline execution until the provider is ported to Go.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "Native Go maa.run does not yet include the Maa provider pipeline.", "Port and validate the Maa provider pipeline in Go before enabling execution.", JSONObject{
 		"provider":          "maa",
 		"dryRun":            args["dryRun"] == true,
 		"execute":           args["execute"] == true,
@@ -1228,9 +1228,12 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 	planSummary := automationPlanSummary(plan.basePlanSummary, "ready", true, !dryRun, nil, map[bool]string{true: "submit-plan", false: "execute"}[dryRun])
 	recoverySummary := automationRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
 	if !dryRun {
-		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is not ported yet.", "Use dryRun=true for native planning, or keep using the existing TypeScript MCP server for execution.", JSONObject{
+		if plan.actionType == "preview" && plan.plannedScreenshots == 0 && !plan.hasExpectedVerification && len(plan.sideEffects) == 0 {
+			return runtime.automationStepExecutePreview(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, recoverySummary, plannedTools)
+		}
+		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for observe-only preview actions.", "Use dryRun=true for planning, or restrict execution to action.type=preview without screenshot or expected verification.", JSONObject{
 			"automationProfile":    ResolveAutomationProfile(runtime.env),
-			"nativeStatus":         "dry-run-only",
+			"nativeStatus":         "preview-only-executor",
 			"planId":               plan.currentPlanID,
 			"expectedPlanId":       nullableString(expectedPlanID),
 			"planAccepted":         true,
@@ -1288,6 +1291,163 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 	evidence["serial"] = true
 	evidence["route"] = nil
 	return Success(tool, startedAt, data, evidence)
+}
+
+func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, recoverySummary JSONObject, plannedTools []string) JSONObject {
+	resolveTool := ToolByName["target.resolve"]
+	previewTool := ToolByName["target.preview"]
+	resolveArgs := cloneObject(objectValue(args["resolve"]))
+	resolveResult := runtime.targetResolve(resolveTool, NowMS(), resolveArgs)
+	stepResults := []JSONObject{
+		automationStepResult(0, "target.resolve", resolveResult),
+	}
+	if resolveResult["ok"] != true {
+		executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "failed", "target.resolve", errorCode(resolveResult))
+		executionSummary["stepsRun"] = 1
+		return Failure(tool, startedAt, errorCode(resolveResult), errorMessage(resolveResult, "automation.step target.resolve failed."), errorNextAction(resolveResult, "Refine automation.step resolve input and retry."), JSONObject{
+			"automationProfile":    ResolveAutomationProfile(runtime.env),
+			"nativeStatus":         "observe-only-preview-executor",
+			"planId":               plan.currentPlanID,
+			"expectedPlanId":       nullableString(expectedPlanID),
+			"planAccepted":         true,
+			"idempotencyKey":       nullableString(idempotencyKey),
+			"budget":               plan.budget,
+			"plannedSteps":         plan.plannedSteps,
+			"plannedScreenshots":   plan.plannedScreenshots,
+			"plannedStepResults":   plan.plannedStepResults,
+			"stepResults":          stepResults,
+			"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+			"policyClassification": plan.policyClassification,
+			"planSummary":          planSummary,
+			"recoverySummary":      automationRecoverySummary("refine-target", "target.resolve", true, "resolve", nil, true, "input-refinement"),
+			"executionSummary":     executionSummary,
+		}, true)
+	}
+	resolveData, _ := asObject(resolveResult["data"])
+	targetID := stringValue(resolveData["targetId"], "")
+	previewResult := runtime.targetPreview(previewTool, NowMS(), JSONObject{"targetId": targetID, "includeScreenshot": false})
+	stepResults = append(stepResults, automationStepResult(1, "target.preview", previewResult))
+	if previewResult["ok"] != true {
+		executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "failed", "target.preview", errorCode(previewResult))
+		executionSummary["stepsRun"] = 2
+		return Failure(tool, startedAt, errorCode(previewResult), errorMessage(previewResult, "automation.step target.preview failed."), errorNextAction(previewResult, "Resolve a fresh target and retry preview."), JSONObject{
+			"automationProfile":    ResolveAutomationProfile(runtime.env),
+			"nativeStatus":         "observe-only-preview-executor",
+			"planId":               plan.currentPlanID,
+			"expectedPlanId":       nullableString(expectedPlanID),
+			"planAccepted":         true,
+			"idempotencyKey":       nullableString(idempotencyKey),
+			"budget":               plan.budget,
+			"plannedSteps":         plan.plannedSteps,
+			"plannedScreenshots":   plan.plannedScreenshots,
+			"plannedStepResults":   plan.plannedStepResults,
+			"stepResults":          stepResults,
+			"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+			"policyClassification": plan.policyClassification,
+			"planSummary":          planSummary,
+			"recoverySummary":      automationRecoverySummary("inspect-step-results", "target.preview", false, nil, nil, false, "provider-health"),
+			"executionSummary":     executionSummary,
+		}, true)
+	}
+	previewData, _ := asObject(previewResult["data"])
+	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "completed", nil, nil)
+	executionSummary["stepsRun"] = len(stepResults)
+	diffStatus := "matched"
+	if expectedPlanID == "" {
+		diffStatus = "baseline"
+	}
+	diff := planDiff(diffStatus, tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plannedTools, plan.planInputFields, "execute", "expectedPlanId", plan.currentPlanID, expectedPlanID == "")
+	stepSummary := automationStepSummary(plan.plannedSteps, plannedTools, stepResults)
+	auditSummary := automationAuditSummary(false, "skipped-not-required", "not-required")
+	data := JSONObject{
+		"dryRun":               false,
+		"planId":               plan.currentPlanID,
+		"expectedPlanId":       nullableString(expectedPlanID),
+		"planAccepted":         true,
+		"idempotencyKey":       nullableString(idempotencyKey),
+		"goal":                 stringValue(args["goal"], ""),
+		"actionResult":         previewData,
+		"verification":         JSONObject{},
+		"verificationStatus":   "not-requested",
+		"verificationChecks":   []JSONObject{},
+		"planSummary":          planSummary,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+		"policyClassification": plan.policyClassification,
+		"sideEffects":          plan.sideEffects,
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"plannedStepResults":   plan.plannedStepResults,
+		"planDiff":             diff,
+		"stepResults":          stepResults,
+		"stepSummary":          stepSummary,
+		"auditRequired":        false,
+		"stepsRun":             len(stepResults),
+		"targetId":             targetID,
+	}
+	evidence := cloneObject(data)
+	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
+	evidence["serial"] = true
+	evidence["nativeStatus"] = "observe-only-preview-executor"
+	evidence["route"] = stringValue(previewData["targetId"], targetID)
+	return Success(tool, startedAt, data, evidence)
+}
+
+func automationStepResult(index int, toolName string, result JSONObject) JSONObject {
+	stepResult := JSONObject{
+		"index":      index,
+		"tool":       toolName,
+		"ok":         result["ok"] == true,
+		"durationMs": result["durationMs"],
+		"traceId":    stringValue(result["traceId"], ""),
+		"errorCode":  nil,
+		"evidence":   workflowStepEvidence(result),
+	}
+	if errorObject, ok := asObject(result["error"]); ok {
+		stepResult["errorCode"] = errorObject["code"]
+	}
+	return stepResult
+}
+
+func automationStepSummary(plannedCount int, plannedTools []string, stepResults []JSONObject) JSONObject {
+	runTools := make([]string, 0, len(stepResults))
+	failedCount := 0
+	for _, stepResult := range stepResults {
+		runTools = append(runTools, stringValue(stepResult["tool"], ""))
+		if stepResult["ok"] != true {
+			failedCount++
+		}
+	}
+	return JSONObject{
+		"plannedCount": plannedCount,
+		"runCount":     len(stepResults),
+		"failedCount":  failedCount,
+		"plannedTools": plannedTools,
+		"runTools":     runTools,
+	}
+}
+
+func errorCode(result JSONObject) string {
+	if errorObject, ok := asObject(result["error"]); ok {
+		return stringValue(errorObject["code"], "validation_failed")
+	}
+	return "validation_failed"
+}
+
+func errorMessage(result JSONObject, fallback string) string {
+	if errorObject, ok := asObject(result["error"]); ok {
+		return stringValue(errorObject["message"], fallback)
+	}
+	return fallback
+}
+
+func errorNextAction(result JSONObject, fallback string) string {
+	if errorObject, ok := asObject(result["error"]); ok {
+		return stringValue(errorObject["nextAction"], fallback)
+	}
+	return fallback
 }
 
 func (runtime *Runtime) automationStepBudgetFailure(tool ToolDefinition, startedAt int64, plan automationPlan, reason string, inputPath string, inputValue int) JSONObject {

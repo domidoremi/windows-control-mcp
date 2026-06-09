@@ -34,7 +34,7 @@ const completeSmokeText = [
   "console.log('currentSessionToolListNamespaceObserved');",
   "assert.equal(check.configStatus, \"configured\");",
   "assert.notEqual(result.code, 0);",
-  "console.log('\"node-command-unresolved\"');",
+  "console.log('\"go-command-unresolved\"');",
   "console.log('\"missing-config\"');",
   "console.log('\"missing-entry\"');",
   "console.log('\"parse-error\"');",
@@ -44,7 +44,8 @@ const completeSmokeText = [
   "console.log('\"profile_mismatch\"');",
   "console.log('\"host_transport_mismatch\"');",
   "console.log('\"server-missing\"');",
-  "console.log('\"server-entry-invalid\"');"
+  "console.log('\"server-entry-invalid\"');",
+  "console.log('\"restore-native-launcher\"');"
 ].join("\n");
 
 function writeText(path, text) {
@@ -112,7 +113,7 @@ try {
   record("complete install diagnostics contract passes", () => {
     const result = runInstallDiagnosticsCheck(setupRepo("valid"));
     expect(result.status === 0, "expected complete install diagnostics contract status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.requiredMarkerCount === 34, "expected thirty-four required install diagnostics markers", result.json);
+    expect(result.json.requiredMarkerCount === 35, "expected thirty-five required install diagnostics markers", result.json);
   });
 
   record("missing install rollback smoke script fails", () => {

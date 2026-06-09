@@ -104,13 +104,13 @@ function comparablePayload(payload) {
 async function writeServerEntry(path, valid = true) {
   const text = valid
     ? [
-      "import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';",
-      "const transport = new StdioServerTransport();",
-      "server.connect(transport);",
-      "pathToFileURL(process.argv[1]);",
-      "main().catch(() => process.exit(1));"
+      "@echo off",
+      "set \"NATIVE_GO_DIR=%~dp0..\\native\\go\"",
+      "if not exist \"%NATIVE_GO_DIR%\\cmd\\windows-control-mcp-native\\main.go\" exit /b 1",
+      "cd /d \"%NATIVE_GO_DIR%\" || exit /b 1",
+      "go run ./cmd/windows-control-mcp-native %*"
     ].join("\n")
-    : "console.log('not an mcp stdio entry');\n";
+    : "echo not an mcp stdio entry\n";
   await writeFile(path, text, "utf8");
 }
 
@@ -205,12 +205,12 @@ function assertPair(pair, expectedStatus) {
 
 try {
   record("configured client parity", async () => {
-    const serverPath = join(tempDir, "server-valid.js");
+    const serverPath = join(tempDir, "server-valid.cmd");
     const configPath = join(tempDir, "configured.json");
     await writeServerEntry(serverPath, true);
     await writeConfig(configPath, {
-      command: "node",
-      args: [serverPath],
+      command: serverPath,
+      args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -220,12 +220,12 @@ try {
   });
 
   record("custom client target metadata parity", async () => {
-    const serverPath = join(tempDir, "server-default-target.js");
+    const serverPath = join(tempDir, "server-default-target.cmd");
     const configPath = join(tempDir, "custom-client-target.json");
     await writeServerEntry(serverPath, true);
     await writeConfig(configPath, {
-      command: "node",
-      args: [serverPath],
+      command: serverPath,
+      args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -245,12 +245,12 @@ try {
   });
 
   record("codex toml client target parity", async () => {
-    const serverPath = join(tempDir, "server-codex.js");
+    const serverPath = join(tempDir, "server-codex.cmd");
     const configPath = join(tempDir, "codex-config.toml");
     await writeServerEntry(serverPath, true);
     await writeCodexConfig(configPath, {
-      command: "node",
-      args: [serverPath],
+      command: serverPath,
+      args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -275,12 +275,12 @@ try {
   });
 
   record("legacy full-auto profile parity", async () => {
-    const serverPath = join(tempDir, "server-legacy.js");
+    const serverPath = join(tempDir, "server-legacy.cmd");
     const configPath = join(tempDir, "legacy.json");
     await writeServerEntry(serverPath, true);
     await writeConfig(configPath, {
-      command: "node",
-      args: [serverPath],
+      command: serverPath,
+      args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "full-auto",
         WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1",
@@ -296,12 +296,12 @@ try {
   });
 
   record("invalid entry parity", async () => {
-    const serverPath = join(tempDir, "server-invalid-entry.js");
+    const serverPath = join(tempDir, "server-invalid-entry.cmd");
     const configPath = join(tempDir, "invalid-entry.json");
     await writeServerEntry(serverPath, true);
     await writeConfig(configPath, {
-      command: "not-node",
-      args: [join(tempDir, "other-server.js")],
+      command: "not-native-launcher",
+      args: [join(tempDir, "other-server.cmd")],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "manual",
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "bad-transport"
@@ -311,12 +311,12 @@ try {
   });
 
   record("server entry invalid parity", async () => {
-    const serverPath = join(tempDir, "server-invalid.js");
+    const serverPath = join(tempDir, "server-invalid.cmd");
     const configPath = join(tempDir, "server-entry-invalid.json");
     await writeServerEntry(serverPath, false);
     await writeConfig(configPath, {
-      command: "node",
-      args: [serverPath],
+      command: serverPath,
+      args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -330,7 +330,7 @@ try {
   });
 
   record("missing config parity", async () => {
-    const serverPath = join(tempDir, "server-missing-config.js");
+    const serverPath = join(tempDir, "server-missing-config.cmd");
     const configPath = join(tempDir, "missing-config.json");
     await writeServerEntry(serverPath, true);
     assertPair(await runPair({ configPath, serverPath }), "missing-config");

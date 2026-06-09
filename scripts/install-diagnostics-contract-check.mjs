@@ -118,9 +118,9 @@ const requiredMarkers = [
     requirement: "agent session diagnostics must report whether client-surface evidence included the windows-control-mcp namespace"
   },
   {
-    id: "node-command-unresolved",
-    text: '"node-command-unresolved"',
-    requirement: "install rollback smoke must validate node-command-unresolved diagnostics"
+    id: "go-command-unresolved",
+    text: '"go-command-unresolved"',
+    requirement: "install rollback smoke must validate go-command-unresolved diagnostics"
   },
   {
     id: "missing-config",
@@ -171,6 +171,11 @@ const requiredMarkers = [
     id: "server-entry-invalid",
     text: '"server-entry-invalid"',
     requirement: "install rollback smoke must validate server-entry-invalid diagnostics"
+  },
+  {
+    id: "restore-native-launcher",
+    text: '"restore-native-launcher"',
+    requirement: "install rollback smoke must direct native launcher repair instead of TypeScript rebuild"
   },
   {
     id: "strict-nonzero",

@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
-const serverPath = join(root, "packages", "mcp", "dist", "src", "server.js");
+const serverPath = join(root, "scripts", "windows-control-mcp-native.cmd");
 const oldOpenClawPath = ["G:", "dev", "workspaces", "openclaw"].join("\\");
 const powerShellExe = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
@@ -190,8 +190,8 @@ try {
 
   const config = await readJson(configPath);
   const entry = config.mcpServers["windows-control-mcp"];
-  assert.match(entry.command, /node(\.exe|\.cmd)?$/i);
-  assert.ok(entry.args[0].endsWith("packages\\mcp\\dist\\src\\server.js"));
+  assert.equal(entry.command, serverPath);
+  assert.deepEqual(entry.args, []);
   assert.equal(entry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
   assert.equal(entry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe");
 
@@ -248,8 +248,8 @@ try {
 
   const codexTomlConfigPath = join(dir, "codex_config.toml");
   await writeFile(codexTomlConfigPath, codexTomlConfig({
-    command: "node",
-    args: [serverPath],
+    command: serverPath,
+    args: [],
     env: {
       WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
       WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -279,20 +279,20 @@ try {
     {
       ProcessId: 2101,
       ParentProcessId: 2001,
-      ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-      CommandLine: `node ${serverPath}`
+      ExecutablePath: "C:\\Program Files\\Go\\bin\\go.exe",
+      CommandLine: "go run ./cmd/windows-control-mcp-native"
     },
     {
       ProcessId: 2102,
       ParentProcessId: 2002,
-      ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-      CommandLine: `node ${serverPath}`
+      ExecutablePath: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe",
+      CommandLine: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe"
     },
     {
       ProcessId: 2001,
       ParentProcessId: 1001,
       ExecutablePath: "C:\\Windows\\System32\\cmd.exe",
-      CommandLine: `cmd.exe /d /c node ${serverPath}`
+      CommandLine: `cmd.exe /d /c ${serverPath}`
     }
   ]), "utf8");
   const agentSession = (await runNode(join(root, "scripts", "agent-session-diagnostics.mjs"), [
@@ -364,8 +364,8 @@ try {
   await writeFile(legacyFullAutoConfigPath, JSON.stringify({
     mcpServers: {
       "windows-control-mcp": {
-        command: "node",
-        args: [serverPath],
+        command: serverPath,
+        args: [],
         env: {
           WINDOWS_CONTROL_MCP_PROFILE: "full-auto",
           WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -391,8 +391,8 @@ try {
   await writeFile(trustedFullAutoConfigPath, JSON.stringify({
     mcpServers: {
       "windows-control-mcp": {
-        command: "node",
-        args: [serverPath],
+        command: serverPath,
+        args: [],
         env: {
           WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1",
           WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -417,9 +417,9 @@ try {
   assertFailedConfigPair(await runClientConfigChecks(configPath, {
     env: { PATH: dir }
   }), {
-    configStatus: "node-command-unresolved",
-    issueCodes: ["node_command_unresolved"],
-    nextActions: ["fix-node-path"]
+    configStatus: "go-command-unresolved",
+    issueCodes: ["go_command_unresolved"],
+    nextActions: ["fix-go-path"]
   });
 
   assertFailedConfigPair(await runClientConfigChecks(configPath, {
@@ -479,8 +479,8 @@ try {
   await writeFile(invalidPolicyConfigPath, JSON.stringify({
     mcpServers: {
       "windows-control-mcp": {
-        command: "node",
-        args: [serverPath],
+        command: serverPath,
+        args: [],
         env: {
           WINDOWS_CONTROL_MCP_PROFILE: "manual",
           WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "stdio"
@@ -495,20 +495,20 @@ try {
   });
 
   assertFailedConfigPair(await runClientConfigChecks(configPath, {
-    serverPath: join(dir, "missing-server.js")
+    serverPath: join(dir, "missing-server.cmd")
   }), {
     configStatus: "entry-invalid",
-    issueCodes: ["server_missing", "server_path_mismatch"],
-    nextActions: ["build-typescript", "reinstall-client-config"]
+    issueCodes: ["server_missing", "command_mismatch"],
+    nextActions: ["restore-native-launcher", "reinstall-client-config"]
   });
 
-  const missingServerPath = join(dir, "missing-built-server.js");
+  const missingServerPath = join(dir, "missing-built-server.cmd");
   const missingServerConfigPath = join(dir, "missing_server_claude_desktop_config.json");
   await writeFile(missingServerConfigPath, JSON.stringify({
     mcpServers: {
       "windows-control-mcp": {
-        command: "node",
-        args: [missingServerPath],
+        command: missingServerPath,
+        args: [],
         env: {
           WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
           WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -521,12 +521,12 @@ try {
   }), {
     configStatus: "server-missing",
     issueCodes: ["server_missing"],
-    nextActions: ["build-typescript"]
+    nextActions: ["restore-native-launcher"]
   });
 
-  const invalidServerPath = join(dir, "invalid-built-server.js");
+  const invalidServerPath = join(dir, "invalid-built-server.cmd");
   const invalidServerConfigPath = join(dir, "invalid_server_claude_desktop_config.json");
-  await writeFile(invalidServerPath, "console.log('not an MCP stdio server entry');\n", "utf8");
+  await writeFile(invalidServerPath, "echo not an MCP stdio server entry\n", "utf8");
   const invalidInstallConfigPath = join(dir, "invalid_install_claude_desktop_config.json");
   const invalidInstall = await runPowerShellFailure(join(root, "scripts", "install-dev.ps1"), [
     "-Apply",
@@ -542,8 +542,8 @@ try {
   await writeFile(invalidServerConfigPath, JSON.stringify({
     mcpServers: {
       "windows-control-mcp": {
-        command: "node",
-        args: [invalidServerPath],
+        command: invalidServerPath,
+        args: [],
         env: {
           WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
           WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
@@ -557,12 +557,12 @@ try {
   assertFailedConfigPair(invalidServerChecks, {
     configStatus: "server-entry-invalid",
     issueCodes: ["server_entry_invalid"],
-    nextActions: ["build-typescript"]
+    nextActions: ["restore-native-launcher"]
   });
   for (const result of [invalidServerChecks.powerShell, invalidServerChecks.node]) {
     assert.equal(result.payload.serverEntry.exists, true);
     assert.equal(result.payload.serverEntry.valid, false);
-    assert.equal(result.payload.serverEntry.missingMarkers.includes("stdioTransportImport"), true);
+    assert.equal(result.payload.serverEntry.missingMarkers.includes("nativeGoDirectory"), true);
   }
 
   const uninstall = (await runPowerShell(join(root, "scripts", "uninstall-dev.ps1"), ["-Apply", "-ConfigPath", configPath])).payload;

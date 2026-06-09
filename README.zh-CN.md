@@ -16,19 +16,20 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 
 ## 架构
 
-- `packages/mcp` 实现 stdio MCP 适配器。
+- `native/go` 实现默认本地 stdio MCP control-plane 入口。
+- `packages/mcp` 保留为 TypeScript legacy 适配器及 contract/publication surface。
 - `packages/core` 实现工具目录、能力门控、结果模型、Provider 路由、观测会话、目标缓存、`automation.step` 和工作流运行时。
 - `packages/agent` 实现显式的 localhost HTTP agent 生命周期。
 - `packages/maa-provider` 实现可选 Maa Provider 边界、mock/native 健康检查、目标解析、低影响动作路由和 pipeline 扫描。
 - `host/WindowsControl.Host` 实现 .NET Windows Host，用于 named-pipe 传输、窗口元数据、截图、剪贴板和 UIA 操作。
 - `scripts` 实现安装、回滚、客户端配置和 smoke 验证命令。
-- `native/go` 是隔离的原生 control-plane 重写轨道。它必须在迁移 stdio 初始化、`tools/list`、`tools/call`、工具目录发布、策略门控、结果整形、Provider 诊断和 Host 传输访问时保持现有 MCP 契约。
-- `native/go` smoke 覆盖必须先证明 Host-backed 窗口、剪贴板、截图和 UIA probe 行为，Go 入口才可以声明 Provider parity。
-- 原生 Go 入口在替换 `packages/mcp` 前，必须通过本机 MCP SDK smoke 证明默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata 和隐藏工具失败行为。.NET Windows Host 在后续 Rust 或原生 Host 替换完成验证前继续作为 Provider 边界。
+- `scripts/windows-control-mcp-native.cmd` 是 Go 入口的稳定 Windows 客户端 launcher。它会先切换到 `native/go`，再运行 `go run ./cmd/windows-control-mcp-native`，因此 MCP 客户端不需要提供 working-directory 设置。
+- 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为，以及 Host-backed 窗口、剪贴板、截图和 UIA probe 行为。.NET Windows Host 在后续 Rust 或原生 Host 替换完成验证前继续作为 Provider 边界。
 
 ### 原生重写状态
 
-- `native/go` 是已验证的 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、`automation.step` dry-run，以及 `workflow.run` dry-run/执行计划。
+- `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、`automation.step` dry-run 和 observe-only preview 执行，以及 `workflow.run` dry-run/执行计划。
+- 原生 Go `automation.step` 执行当前只接受无截图、无 expected verification、无 side effect 的 observe-only preview 计划。其他动作类型在对应 Provider route 完成移植和验证前，必须返回显式原生边界失败。
 - 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
 - 隐藏的 intrusive Host 动作、DOM Provider 动作、Maa pipeline 动作和可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
 - .NET Windows Host 继续作为截图、窗口、剪贴板和 UIA Provider 边界。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
@@ -215,9 +216,9 @@ corepack pnpm check:codex-config
 corepack pnpm check:agent-session
 ```
 
-安装脚本会为当前机器写入 JSON `mcpServers` 客户端入口。它会解析目标机器的 Node 路径，验证已构建的 MCP server 文件是可读 stdio entry，在 dry-run 和 apply 输出中返回 `serverEntry` evidence，返回指向 `mcpServers` JSON 配置路径的 `clientTarget` evidence，默认目标是 Claude Desktop 配置路径，将自定义 `-ConfigPath` 标记为 `custom-mcpServers-json`，并设置 `sessionReloadRequired=true`，因为已经运行中的 AI/agent 会话必须重新加载客户端配置后才能看到该 server。它会为本地客户端启用 `desktop-auto`，并选择 named-pipe Host 传输。使用 `-Profile input-auto`、`-Profile system-auto` 或 `-Profile dev-auto` 可安装更宽的自动化 profile。`install-dev.ps1` 不得写入 Codex `config.toml`；Codex 使用 `[mcp_servers.windows-control-mcp]` TOML 配置。
+安装脚本会为当前机器写入 JSON `mcpServers` 客户端入口。它会解析目标机器的 Go 命令，验证 `scripts/windows-control-mcp-native.cmd` 是原生 Go stdio launcher，在 dry-run 和 apply 输出中返回 `serverEntry` evidence，返回指向 `mcpServers` JSON 配置路径的 `clientTarget` evidence，默认目标是 Claude Desktop 配置路径，将自定义 `-ConfigPath` 标记为 `custom-mcpServers-json`，并设置 `sessionReloadRequired=true`，因为已经运行中的 AI/agent 会话必须重新加载客户端配置后才能看到该 server。它会为本地客户端启用 `desktop-auto`，并选择 named-pipe Host 传输。使用 `-Profile input-auto`、`-Profile system-auto` 或 `-Profile dev-auto` 可安装更宽的自动化 profile。`install-dev.ps1` 不得写入 Codex `config.toml`；Codex 使用 `[mcp_servers.windows-control-mcp]` TOML 配置。
 
-`check-client-config` 返回机器可读的 `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry` 和 `observedEntry` 字段。`clientTarget` 返回 `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired` 和 `currentSessionInspected=false`；它诊断配置文件目标，不声明当前运行中的 AI/agent 会话已经加载该 server。默认目标是 Claude Desktop JSON。`--client codex` 指向 `$HOME\.codex\config.toml`，返回 `client=codex` 与 `configFormat=codex-toml`，并读取 `[mcp_servers.windows-control-mcp]` 及其 `.env` 表。`check:codex-config` 会在当前机器上运行 Codex TOML 诊断。当构建输出、MCP stdio server entry 形态、客户端配置、command、server path、automation profile 或 host transport 不符合预期本地安装状态时，`-Strict` 必须以非零状态退出。包含 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 或 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 的旧客户端入口会规范化为 observed `automationProfile=dev-auto` 和 `trustedFullAuto=true`。`configStatus` 值包括 `configured`、`node-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry` 和 `entry-invalid`。`node-command-unresolved` 记录 `node_command_unresolved` 并返回 `fix-node-path`。`server-missing` 记录 `server_missing` 并返回 `build-typescript`。`server-entry-invalid` 在构建后的 server 文件不是可读 stdio MCP entry 时记录 `server_entry_invalid` 并返回 `build-typescript`。`entry-invalid` 覆盖 `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid` 和 `host_transport_mismatch`。旧路径诊断暴露 `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount` 和 `activeFileOldOpenClawPathLocations`。
+`check-client-config` 返回机器可读的 `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry` 和 `observedEntry` 字段。`clientTarget` 返回 `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired` 和 `currentSessionInspected=false`；它诊断配置文件目标，不声明当前运行中的 AI/agent 会话已经加载该 server。默认目标是 Claude Desktop JSON。`--client codex` 指向 `$HOME\.codex\config.toml`，返回 `client=codex` 与 `configFormat=codex-toml`，并读取 `[mcp_servers.windows-control-mcp]` 及其 `.env` 表。`check:codex-config` 会在当前机器上运行 Codex TOML 诊断。当 Go 命令、原生 Go launcher entry 形态、客户端配置、command、server path、automation profile 或 host transport 不符合预期本地安装状态时，`-Strict` 必须以非零状态退出。包含 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 或 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 的旧客户端入口会规范化为 observed `automationProfile=dev-auto` 和 `trustedFullAuto=true`。`configStatus` 值包括 `configured`、`go-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry` 和 `entry-invalid`。`go-command-unresolved` 记录 `go_command_unresolved` 并返回 `fix-go-path`。`server-missing` 记录 `server_missing` 并返回 `restore-native-launcher`。`server-entry-invalid` 在原生 Go launcher 缺少必需 launcher markers 时记录 `server_entry_invalid` 并返回 `restore-native-launcher`。`entry-invalid` 覆盖 `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid` 和 `host_transport_mismatch`。旧路径诊断暴露 `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount` 和 `activeFileOldOpenClawPathLocations`。
 
 `check:agent-session` 返回客户端配置诊断和当前机器 runtime process evidence。未提供客户端界面证据时，它报告 `currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、有边界的 `runtimeProcesses`、`launcherProcessCount`、有边界的 `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings` 和 `currentSessionToolListInspected=false`。Duplicate runtime process evidence 和未观测到 runtime evidence 默认作为 warnings 报告，不作为成功阻断。该脚本可以检查配置文件和系统进程，但不得声明当前运行中的 AI/agent 对话工具列表已经包含该 MCP server；客户端重启后必须从客户端界面验证活动工具命名空间。调用方提供 `--client-tool-list-json <path>` 时，脚本会检查调用方提供的工具列表证据，并通过 `client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved` 和 `client_surface_required_tools_missing` 报告必需入口工具是否存在。
 
@@ -227,8 +228,8 @@ corepack pnpm check:agent-session
 
 ```json
 {
-  "command": "C:\\Path\\To\\node.exe",
-  "args": ["C:\\Path\\To\\windows-control-mcp\\packages\\mcp\\dist\\src\\server.js"],
+  "command": "C:\\Path\\To\\windows-control-mcp\\scripts\\windows-control-mcp-native.cmd",
+  "args": [],
   "env": {
     "WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto",
     "WINDOWS_CONTROL_MCP_HOST_TRANSPORT": "named-pipe"
@@ -241,8 +242,8 @@ Codex 客户端使用 TOML：
 ```toml
 [mcp_servers.windows-control-mcp]
 type = "stdio"
-command = "C:\\Path\\To\\node.exe"
-args = ['C:\Path\To\windows-control-mcp\packages\mcp\dist\src\server.js']
+command = "C:\\Path\\To\\windows-control-mcp\\scripts\\windows-control-mcp-native.cmd"
+args = []
 
 [mcp_servers.windows-control-mcp.env]
 WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
@@ -324,7 +325,7 @@ corepack pnpm check:publication-self-test
 
 阶段入口为 `check:lightweight`、`check:typescript-unit`、`check:core-smoke` 和 `check:host-provider`；aggregate entrypoint 为 `check:all`。Medium 和 high resource phases 必须只在资源预检允许后运行。
 
-`smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、`clientTarget` metadata、`sessionReloadRequired` 诊断、`codex-toml` 目标诊断、runtime process 诊断、`sessionReadinessStatus` 诊断、`processPreviewLimit` 诊断、`runtimeProcessListTruncated` 诊断、`launcherProcessListTruncated` 诊断、`warningCount` 诊断、duplicate runtime process 诊断、`currentSessionToolListInspected=false` 边界证据、`--client-tool-list-json` client-surface 诊断、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、node-command-unresolved 诊断、缺配置诊断、missing-entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断、server-entry-invalid 诊断和 strict-mode non-zero 失败行为。`check:install-diagnostics-contract` 必须在 lightweight validation 中保留这些诊断 marker。
+`smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、`clientTarget` metadata、`sessionReloadRequired` 诊断、`codex-toml` 目标诊断、runtime process 诊断、`sessionReadinessStatus` 诊断、`processPreviewLimit` 诊断、`runtimeProcessListTruncated` 诊断、`launcherProcessListTruncated` 诊断、`warningCount` 诊断、duplicate runtime process 诊断、`currentSessionToolListInspected=false` 边界证据、`--client-tool-list-json` client-surface 诊断、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved 诊断、restore-native-launcher 诊断、缺配置诊断、missing-entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断、server-entry-invalid 诊断和 strict-mode non-zero 失败行为。`check:install-diagnostics-contract` 必须在 lightweight validation 中保留这些诊断 marker。
 
 `check:lightweight` 必须在 README command guard 前运行 `check:workflow-recovery-contract-self-test` 和 `check:workflow-recovery-contract`，并必须在发布边界检查前运行 `check:install-diagnostics-contract-self-test` 和 `check:install-diagnostics-contract`。
 

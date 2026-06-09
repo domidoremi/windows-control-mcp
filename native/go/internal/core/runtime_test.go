@@ -952,6 +952,88 @@ func TestAutomationStepDryRunPlansWithoutExecuting(t *testing.T) {
 	}
 }
 
+func TestAutomationStepExecutesObserveOnlyPreview(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	args := map[string]any{
+		"dryRun": true,
+		"resolve": map[string]any{
+			"kind":   "window-region",
+			"bounds": map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"budget": map[string]any{"maxSteps": 2, "maxScreenshots": 0},
+	}
+	dryRun := runtime.RunTool("automation.step", args)
+	if dryRun["ok"] != true {
+		t.Fatalf("automation.step preview dryRun failed: %#v", dryRun)
+	}
+	dryRunData := dryRun["data"].(JSONObject)
+	planID := dryRunData["planId"].(string)
+
+	executeArgs := map[string]any{
+		"dryRun":         false,
+		"expectedPlanId": planID,
+		"resolve": map[string]any{
+			"kind":   "window-region",
+			"bounds": map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"budget": map[string]any{"maxSteps": 2, "maxScreenshots": 0},
+	}
+	result := runtime.RunTool("automation.step", executeArgs)
+	if result["ok"] != true {
+		t.Fatalf("automation.step preview execution failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["dryRun"] != false || data["planAccepted"] != true {
+		t.Fatalf("unexpected execution data: %#v", data)
+	}
+	if data["stepsRun"] != 2 {
+		t.Fatalf("stepsRun = %v, want 2", data["stepsRun"])
+	}
+	if data["auditRequired"] != false {
+		t.Fatalf("auditRequired = %v, want false", data["auditRequired"])
+	}
+	actionResult := data["actionResult"].(JSONObject)
+	if stringValue(actionResult["targetId"], "") == "" {
+		t.Fatalf("actionResult targetId missing: %#v", actionResult)
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "completed" || execution["stepsRun"] != 2 {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+	stepSummary := data["stepSummary"].(JSONObject)
+	if stepSummary["runCount"] != 2 || stepSummary["failedCount"] != 0 {
+		t.Fatalf("unexpected step summary: %#v", stepSummary)
+	}
+	stepResults := data["stepResults"].([]JSONObject)
+	if len(stepResults) != 2 || stepResults[0]["ok"] != true || stepResults[1]["ok"] != true {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+}
+
+func TestAutomationStepBlocksNonPreviewExecutionInGo(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	args := map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind":        "point",
+			"query":       map[string]any{"x": 4, "y": 5},
+			"guardBounds": map[string]any{"left": 0, "top": 0, "width": 10, "height": 10},
+		},
+		"action": map[string]any{"type": "click"},
+		"budget": map[string]any{"maxSteps": 2, "maxScreenshots": 0},
+	}
+	result := runtime.RunTool("automation.step", args)
+	if result["ok"] != false {
+		t.Fatalf("automation.step click execution ok = %v, want false", result["ok"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["nativeStatus"] != "preview-only-executor" {
+		t.Fatalf("nativeStatus = %v, want preview-only-executor; result=%#v", evidence["nativeStatus"], result)
+	}
+}
+
 func TestWorkflowRunDryRunPlansWhenEnabled(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
 	args := map[string]any{

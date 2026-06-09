@@ -509,6 +509,46 @@ async function workflowNativeSmoke() {
     assert.equal(automationPayload.summary.recoverySummary.nextInputValue, automationPayload.summary.planId, "automation.step next input value");
     assert.equal(automationPayload.summary.executionSummary.stepsRun, 0, "automation.step execution stepsRun");
 
+    const automationPreviewPlan = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: true,
+        resolve: { kind: "window-region", bounds: { left: 1, top: 2, width: 30, height: 40 } },
+        action: { type: "preview" },
+        budget: { maxSteps: 2, maxScreenshots: 0 },
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationPreviewPlan.isError, false, "automation.step preview dryRun isError");
+    const automationPreviewPlanPayload = parsePayload(automationPreviewPlan, "automation.step preview dryRun");
+    assert.equal(automationPreviewPlanPayload.ok, true, "automation.step preview dryRun ok");
+    assert.equal(automationPreviewPlanPayload.summary.dryRun, true, "automation.step preview dryRun flag");
+    assert.equal(automationPreviewPlanPayload.summary.recoverySummary.nextInputValue, automationPreviewPlanPayload.summary.planId, "automation.step preview next input value");
+
+    const automationPreview = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: false,
+        expectedPlanId: automationPreviewPlanPayload.summary.planId,
+        resolve: { kind: "window-region", bounds: { left: 1, top: 2, width: 30, height: 40 } },
+        action: { type: "preview" },
+        budget: { maxSteps: 2, maxScreenshots: 0 },
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationPreview.isError, false, "automation.step preview execute isError");
+    const automationPreviewPayload = parsePayload(automationPreview, "automation.step preview execute");
+    assert.equal(automationPreviewPayload.ok, true, "automation.step preview execute ok");
+    assert.equal(Object.hasOwn(automationPreviewPayload, "data"), false, "automation.step preview summary omits data");
+    assert.equal(automationPreviewPayload.summary.dryRun, false, "automation.step preview execute dryRun flag");
+    assert.equal(automationPreviewPayload.summary.stepsRun, 2, "automation.step preview execute stepsRun");
+    assert.equal(automationPreviewPayload.summary.executionSummary.state, "completed", "automation.step preview execute state");
+    assert.equal(automationPreviewPayload.summary.executionSummary.stepsRun, 2, "automation.step preview execution summary stepsRun");
+    assert.equal(automationPreviewPayload.summary.stepSummary.runCount, 2, "automation.step preview run count");
+    assert.equal(automationPreviewPayload.summary.stepSummary.failedCount, 0, "automation.step preview failed count");
+    assert.equal(automationPreviewPayload.summary.auditRequired, false, "automation.step preview audit required");
+    assert.equal(typeof automationPreviewPayload.summary.targetId, "string", "automation.step preview target id");
+
     const workflowPlan = await client.callTool({
       name: "workflow.run",
       arguments: {
@@ -553,7 +593,7 @@ async function workflowNativeSmoke() {
     assert.equal(executedWorkflowPayload.summary.executionSummary.state, "completed", "workflow.run execute state");
     assert.equal(typeof executedWorkflowPayload.evidence.auditId, "string", "workflow.run execute audit id");
 
-    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
+    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, automationPreviewPlanId: automationPreviewPlanPayload.summary.planId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
   });
 }
 

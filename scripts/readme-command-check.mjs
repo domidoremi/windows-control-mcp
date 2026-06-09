@@ -54,7 +54,7 @@ const requiredReadmeProseRequirements = [
   },
   {
     id: "install-diagnostics-contract",
-    markers: ["smoke:install-rollback", "clientTarget", "sessionReloadRequired", "codex-toml", "runtime process", "sessionReadinessStatus", "processPreviewLimit", "runtimeProcessListTruncated", "launcherProcessListTruncated", "warningCount", "duplicate runtime process", "currentSessionToolListInspected=false", "--client-tool-list-json", "client-surface-required-tools-observed", "currentSessionToolListRequiredTools", "currentSessionToolListMissingTools", "currentSessionToolListNamespaceObserved", "node-command-unresolved", "missing-entry", "server-entry-invalid", "strict-mode non-zero"]
+    markers: ["smoke:install-rollback", "clientTarget", "sessionReloadRequired", "codex-toml", "runtime process", "sessionReadinessStatus", "processPreviewLimit", "runtimeProcessListTruncated", "launcherProcessListTruncated", "warningCount", "duplicate runtime process", "currentSessionToolListInspected=false", "--client-tool-list-json", "client-surface-required-tools-observed", "currentSessionToolListRequiredTools", "currentSessionToolListMissingTools", "currentSessionToolListNamespaceObserved", "go-command-unresolved", "restore-native-launcher", "missing-entry", "server-entry-invalid", "strict-mode non-zero"]
   },
   {
     id: "agent-integration-readiness-contract",

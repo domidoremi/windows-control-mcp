@@ -8,19 +8,20 @@ const requestedClient = readOption("--client") ?? readOption("-Client") ?? "auto
 const explicitConfigPath = readOption("--config-path") ?? readOption("-ConfigPath");
 const defaultClaudeConfigPath = join(process.env.APPDATA ?? "", "Claude", "claude_desktop_config.json");
 const defaultCodexConfigPath = join(process.env.USERPROFILE ?? process.env.HOME ?? "", ".codex", "config.toml");
+const defaultNativeLauncherPath = join(root, "scripts", "windows-control-mcp-native.cmd");
 const serverPath = readOption("--server-path")
   ?? readOption("-ServerPath")
-  ?? join(root, "packages", "mcp", "dist", "src", "server.js");
+  ?? defaultNativeLauncherPath;
 const oldOpenClawPath = ["G:", "dev", "workspaces", "openclaw"].join("\\");
 const strict = argv.includes("--strict") || argv.includes("-Strict");
 const configPath = explicitConfigPath
   ?? (requestedClient === "codex" ? defaultCodexConfigPath : defaultClaudeConfigPath);
 const expectedProfile = readOption("--expected-profile") ?? readOption("-ExpectedProfile");
 const expectedHostTransport = readOption("--expected-host-transport") ?? readOption("-ExpectedHostTransport");
-const nodeCommandResolution = resolveNodeCommand(readNodeCommandCandidates());
-const nodeCommandCandidates = nodeCommandResolution.candidates;
-const nodeCommand = nodeCommandResolution.command;
-const nodeCommandLookupError = nodeCommandResolution.error;
+const goCommandResolution = resolveGoCommand(readGoCommandCandidates());
+const goCommandCandidates = goCommandResolution.candidates;
+const goCommand = goCommandResolution.command;
+const goCommandLookupError = goCommandResolution.error;
 
 function readOption(name) {
   const index = argv.indexOf(name);
@@ -32,10 +33,10 @@ function readOption(name) {
   return inline ? inline.slice(prefix.length) : null;
 }
 
-function readNodeCommandCandidates() {
+function readGoCommandCandidates() {
   try {
     return {
-      candidates: execFileSync(process.platform === "win32" ? "where.exe" : "which", ["node"], { encoding: "utf8" })
+      candidates: execFileSync(process.platform === "win32" ? "where.exe" : "which", ["go"], { encoding: "utf8" })
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean),
@@ -49,21 +50,21 @@ function readNodeCommandCandidates() {
   }
 }
 
-function resolveNodeCommand(lookup) {
+function resolveGoCommand(lookup) {
   const candidates = lookup.candidates;
   if (process.platform === "win32") {
     return {
       candidates,
-      command: candidates.find((candidate) => basename(candidate).toLowerCase() === "node.cmd")
-      ?? candidates.find((candidate) => basename(candidate).toLowerCase() === "node")
+      command: candidates.find((candidate) => basename(candidate).toLowerCase() === "go.exe")
+      ?? candidates.find((candidate) => basename(candidate).toLowerCase() === "go")
       ?? candidates.find(Boolean)
-      ?? process.execPath,
+      ?? "go",
       error: lookup.error
     };
   }
   return {
     candidates,
-    command: candidates.find(Boolean) ?? process.execPath,
+    command: candidates.find(Boolean) ?? "go",
     error: lookup.error
   };
 }
@@ -71,21 +72,19 @@ function resolveNodeCommand(lookup) {
 const allowedProfiles = new Set(["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
 const allowedHostTransports = new Set(["named-pipe", "exec-probe"]);
 const serverEntryMarkers = [
-  { key: "stdioTransportImport", pattern: "@modelcontextprotocol/sdk/server/stdio.js" },
-  { key: "stdioTransport", pattern: "StdioServerTransport" },
-  { key: "serverConnect", pattern: "server.connect(transport)" },
-  { key: "directExecutionGuard", pattern: "pathToFileURL(process.argv[1])" },
-  { key: "mainCatch", pattern: "main().catch" }
+  { key: "nativeGoDirectory", pattern: "..\\native\\go" },
+  { key: "nativeGoEntrypoint", pattern: "cmd\\windows-control-mcp-native\\main.go" },
+  { key: "goRunEntrypoint", pattern: "go run ./cmd/windows-control-mcp-native" }
 ];
 const issues = [];
 const nextActions = [];
 
-if (nodeCommandLookupError) {
-  addIssue("node_command_unresolved", "Node command could not be resolved from PATH.", {
-    fallback: nodeCommand,
-    error: nodeCommandLookupError
+if (goCommandLookupError) {
+  addIssue("go_command_unresolved", "Go command could not be resolved from PATH.", {
+    fallback: goCommand,
+    error: goCommandLookupError
   });
-  addNextAction("fix-node-path", "corepack enable; node --version", "node_command_unresolved");
+  addNextAction("fix-go-path", "go version", "go_command_unresolved");
 }
 
 function addIssue(code, message, details = {}) {
@@ -162,13 +161,7 @@ function valueIncludesPath(value, expectedPath) {
 }
 
 function commandMatches(command) {
-  const text = String(command ?? "");
-  const leaf = basename(text).toLowerCase();
-  return text === "node"
-    || text === nodeCommand
-    || leaf === "node"
-    || leaf === "node.exe"
-    || leaf === "node.cmd";
+  return normalizePath(command) === normalizePath(serverPath);
 }
 
 function normalizeAutomationProfile(entryEnv) {
@@ -346,11 +339,15 @@ function parseCodexTomlConfig(text) {
 function inspectServerEntry(path) {
   const status = {
     path,
+    runtime: "native-go-launcher",
     exists: false,
     isFile: false,
     sizeBytes: null,
     valid: false,
-    missingMarkers: serverEntryMarkers.map((marker) => marker.key)
+    missingMarkers: serverEntryMarkers.map((marker) => marker.key),
+    goCommand,
+    goCommandCandidates,
+    goCommandResolvedFromPath: !goCommandLookupError
   };
   if (!existsSync(path)) {
     return status;
@@ -423,17 +420,17 @@ for (const dir of ["packages", "scripts"]) {
 const serverEntry = inspectServerEntry(serverPath);
 const clientTarget = clientTargetForPath(configPath);
 if (!serverEntry.exists) {
-  addIssue("server_missing", "MCP server build output is missing.", { path: serverPath });
-  addNextAction("build-typescript", "corepack pnpm build:ts", "server_missing");
+  addIssue("server_missing", "Native Go MCP launcher is missing.", { path: serverPath });
+  addNextAction("restore-native-launcher", "git restore -- scripts/windows-control-mcp-native.cmd", "server_missing");
 } else if (!serverEntry.valid) {
-  addIssue("server_entry_invalid", "MCP server build output is not a runnable stdio server entry.", {
+  addIssue("server_entry_invalid", "Native Go MCP launcher is not a runnable stdio server entry.", {
     path: serverPath,
     isFile: serverEntry.isFile,
     sizeBytes: serverEntry.sizeBytes,
     missingMarkers: serverEntry.missingMarkers,
     readError: serverEntry.readError ?? null
   });
-  addNextAction("build-typescript", "corepack pnpm build:ts", "server_entry_invalid");
+  addNextAction("restore-native-launcher", "git restore -- scripts/windows-control-mcp-native.cmd", "server_entry_invalid");
 }
 
 if (activeFileOffenders.length > 0) {
@@ -484,7 +481,7 @@ if (entry) {
     addNextAction("reinstall-client-config", installCommand(), "old_client_source_path");
   }
   const entryArgs = Array.isArray(entry.args) ? entry.args.map((item) => String(item)) : [];
-  const argsMatch = entryArgs.some((arg) => normalizePath(arg) === normalizePath(serverPath));
+  const argsMatch = entryArgs.length === 0;
   const entryEnv = entry.env && typeof entry.env === "object" ? entry.env : {};
   const normalizedProfile = normalizeAutomationProfile(entryEnv);
   trustedFullAuto = normalizedProfile.trustedFullAuto;
@@ -502,10 +499,10 @@ if (entry) {
   };
 
   if (!commandMatches(entry.command)) {
-    addIssue("command_mismatch", "Client command does not resolve to node.", { expected: nodeCommand, actual: entry.command ?? null });
+    addIssue("command_mismatch", "Client command does not point to the native Go launcher.", { expected: serverPath, actual: entry.command ?? null });
   }
   if (!argsMatch) {
-    addIssue("server_path_mismatch", "Client args do not point to this machine's built MCP server.", { expected: serverPath, actual: entryArgs });
+    addIssue("server_path_mismatch", "Client args must be empty when command points to the native Go launcher.", { expected: [], actual: entryArgs });
   }
   if (!allowedProfiles.has(automationProfile)) {
     addIssue("profile_invalid", "Client automation profile is missing or invalid.", { actual: automationProfile });
@@ -525,7 +522,7 @@ const invalidEntryCodes = ["old_client_source_path", "command_mismatch", "server
 const hasInvalidEntry = issues.some((issue) => invalidEntryCodes.includes(issue.code));
 const hasServerMissing = issues.some((issue) => issue.code === "server_missing");
 const hasServerEntryInvalid = issues.some((issue) => issue.code === "server_entry_invalid");
-const hasNodeCommandUnresolved = issues.some((issue) => issue.code === "node_command_unresolved");
+const hasGoCommandUnresolved = issues.some((issue) => issue.code === "go_command_unresolved");
 
 const configStatus = !configExists
   ? "missing-config"
@@ -539,8 +536,8 @@ const configStatus = !configExists
           ? "server-missing"
           : hasServerEntryInvalid
             ? "server-entry-invalid"
-            : hasNodeCommandUnresolved
-              ? "node-command-unresolved"
+            : hasGoCommandUnresolved
+              ? "go-command-unresolved"
               : "configured";
 
 if (hasInvalidEntry) {
@@ -548,10 +545,12 @@ if (hasInvalidEntry) {
 }
 
 const expectedEntry = {
-  command: nodeCommand,
-  nodeCommandCandidates,
-  nodeCommandResolvedFromPath: !nodeCommandLookupError,
-  args: [serverPath],
+  runtime: "native-go",
+  command: serverPath,
+  goCommand,
+  goCommandCandidates,
+  goCommandResolvedFromPath: !goCommandLookupError,
+  args: [],
   env: {
     WINDOWS_CONTROL_MCP_PROFILE: expectedProfile ?? "desktop-auto",
     WINDOWS_CONTROL_MCP_HOST_TRANSPORT: expectedHostTransport ?? "named-pipe"
@@ -563,8 +562,11 @@ const result = {
   strict,
   projectRoot: root,
   serverPath,
-  command: nodeCommand,
-  args: [serverPath],
+  entryPath: serverPath,
+  runtime: "native-go",
+  command: serverPath,
+  args: [],
+  goCommand,
   configPath,
   clientTarget,
   serverEntry,

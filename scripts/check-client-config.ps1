@@ -10,8 +10,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = [string](Resolve-Path (Join-Path $PSScriptRoot ".."))
+$DefaultNativeLauncherPath = Join-Path $ProjectRoot "scripts\windows-control-mcp-native.cmd"
 if ([string]::IsNullOrWhiteSpace($ServerPath)) {
-  $ServerPath = Join-Path $ProjectRoot "packages\mcp\dist\src\server.js"
+  $ServerPath = $DefaultNativeLauncherPath
 } else {
   $ServerPath = [System.IO.Path]::GetFullPath($ServerPath)
 }
@@ -21,26 +22,24 @@ $DefaultCodexConfigPath = Join-Path $HOME ".codex\config.toml"
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
   $ConfigPath = if ($Client -eq "codex") { $DefaultCodexConfigPath } else { $DefaultClaudeConfigPath }
 }
-$NodeCommandLookupError = $null
-$NodeCommandCandidates = @()
+$GoCommandLookupError = $null
+$GoCommandCandidates = @()
 try {
-  $NodeCommandCandidates = @(Get-Command node -All -ErrorAction Stop | ForEach-Object { [string]$_.Source } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-  $NodeCommand = if ($NodeCommandCandidates.Count -gt 0) { $NodeCommandCandidates[0] } else { "node" }
-  if ($NodeCommandCandidates.Count -eq 0) {
-    $NodeCommandLookupError = "Node command did not return executable candidates."
+  $GoCommandCandidates = @(Get-Command go -All -ErrorAction Stop | ForEach-Object { [string]$_.Source } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  $GoCommand = if ($GoCommandCandidates.Count -gt 0) { $GoCommandCandidates[0] } else { "go" }
+  if ($GoCommandCandidates.Count -eq 0) {
+    $GoCommandLookupError = "Go command did not return executable candidates."
   }
 } catch {
-  $NodeCommand = "node"
-  $NodeCommandLookupError = $_.Exception.Message
+  $GoCommand = "go"
+  $GoCommandLookupError = $_.Exception.Message
 }
 $AllowedProfiles = @("desktop-auto", "input-auto", "system-auto", "dev-auto")
 $AllowedHostTransports = @("named-pipe", "exec-probe")
 $ServerEntryMarkers = @(
-  [ordered]@{ key = "stdioTransportImport"; pattern = "@modelcontextprotocol/sdk/server/stdio.js" },
-  [ordered]@{ key = "stdioTransport"; pattern = "StdioServerTransport" },
-  [ordered]@{ key = "serverConnect"; pattern = "server.connect(transport)" },
-  [ordered]@{ key = "directExecutionGuard"; pattern = "pathToFileURL(process.argv[1])" },
-  [ordered]@{ key = "mainCatch"; pattern = "main().catch" }
+  [ordered]@{ key = "nativeGoDirectory"; pattern = "..\native\go" },
+  [ordered]@{ key = "nativeGoEntrypoint"; pattern = "cmd\windows-control-mcp-native\main.go" },
+  [ordered]@{ key = "goRunEntrypoint"; pattern = "go run ./cmd/windows-control-mcp-native" }
 )
 $Issues = [System.Collections.ArrayList]::new()
 $NextActions = [System.Collections.ArrayList]::new()
@@ -176,15 +175,10 @@ function Test-ValueContainsPath {
   return $false
 }
 
-function Test-NodeCommandMatch {
+function Test-NativeLauncherCommandMatch {
   param([object]$Command)
 
-  $text = [string]$Command
-  if ($text -eq "node" -or $text -eq $NodeCommand) {
-    return $true
-  }
-  $leaf = (Split-Path -Leaf $text).ToLowerInvariant()
-  return $leaf -in @("node", "node.exe", "node.cmd")
+  return (Normalize-PathText $Command) -eq (Normalize-PathText $ServerPath)
 }
 
 function Resolve-AutomationProfileFromEntryEnv {
@@ -279,7 +273,10 @@ function Split-TomlList {
   if (-not [string]::IsNullOrWhiteSpace($last)) {
     [void]$items.Add($last)
   }
-  return @($items)
+  if ($items.Count -eq 0) {
+    return @()
+  }
+  return @($items.ToArray())
 }
 
 function ConvertFrom-TomlValue {
@@ -287,7 +284,11 @@ function ConvertFrom-TomlValue {
 
   $text = (Remove-TomlComment $Value).Trim()
   if ($text.StartsWith("[") -and $text.EndsWith("]")) {
-    return @(Split-TomlList $text.Substring(1, $text.Length - 2) | ForEach-Object { ConvertFrom-TomlValue $_ })
+    $body = $text.Substring(1, $text.Length - 2)
+    if ([string]::IsNullOrWhiteSpace($body)) {
+      return @()
+    }
+    return @(Split-TomlList $body | ForEach-Object { ConvertFrom-TomlValue $_ })
   }
   if ($text -eq "true") {
     return $true
@@ -345,11 +346,15 @@ function Get-ServerEntryStatus {
 
   $status = [ordered]@{
     path = $Path
+    runtime = "native-go-launcher"
     exists = $false
     isFile = $false
     sizeBytes = $null
     valid = $false
     missingMarkers = @($ServerEntryMarkers | ForEach-Object { [string]$_.key })
+    goCommand = $GoCommand
+    goCommandCandidates = @($GoCommandCandidates)
+    goCommandResolvedFromPath = [string]::IsNullOrWhiteSpace($GoCommandLookupError)
   }
   if (-not (Test-Path -LiteralPath $Path)) {
     return $status
@@ -410,9 +415,9 @@ function Test-ActiveFileForOldPath {
   }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($NodeCommandLookupError)) {
-  Add-Issue "node_command_unresolved" "Node command could not be resolved from PATH." @{ fallback = $NodeCommand; error = $NodeCommandLookupError }
-  Add-NextAction "fix-node-path" "corepack enable; node --version" "node_command_unresolved"
+if (-not [string]::IsNullOrWhiteSpace($GoCommandLookupError)) {
+  Add-Issue "go_command_unresolved" "Go command could not be resolved from PATH." @{ fallback = $GoCommand; error = $GoCommandLookupError }
+  Add-NextAction "fix-go-path" "go version" "go_command_unresolved"
 }
 
 foreach ($file in @("package.json", "pnpm-workspace.yaml", "tsconfig.base.json")) {
@@ -448,17 +453,17 @@ if ($ActiveFileOldOpenClawPathLocations.Count -gt 0) {
 
 $ServerEntry = Get-ServerEntryStatus $ServerPath
 if (-not $ServerEntry.exists) {
-  Add-Issue "server_missing" "MCP server build output is missing." @{ path = $ServerPath }
-  Add-NextAction "build-typescript" "corepack pnpm build:ts" "server_missing"
+  Add-Issue "server_missing" "Native Go MCP launcher is missing." @{ path = $ServerPath }
+  Add-NextAction "restore-native-launcher" "git restore -- scripts/windows-control-mcp-native.cmd" "server_missing"
 } elseif (-not $ServerEntry.valid) {
-  Add-Issue "server_entry_invalid" "MCP server build output is not a runnable stdio server entry." @{
+  Add-Issue "server_entry_invalid" "Native Go MCP launcher is not a runnable stdio server entry." @{
     path = $ServerPath
     isFile = $ServerEntry.isFile
     sizeBytes = $ServerEntry.sizeBytes
     missingMarkers = @($ServerEntry.missingMarkers)
     readError = $ServerEntry.readError
   }
-  Add-NextAction "build-typescript" "corepack pnpm build:ts" "server_entry_invalid"
+  Add-NextAction "restore-native-launcher" "git restore -- scripts/windows-control-mcp-native.cmd" "server_entry_invalid"
 }
 
 $ConfigExists = Test-Path -LiteralPath $ConfigPath
@@ -515,15 +520,11 @@ if ($null -ne $Entry) {
     Add-Issue "old_client_source_path" "Client config references the old OpenClaw source path." @{ path = $ConfigPath }
     Add-NextAction "reinstall-client-config" (Get-InstallClientConfigCommand) "old_client_source_path"
   }
-  [string[]]$EntryArgs = @($Entry.args | ForEach-Object { [string]$_ })
-  $expectedPath = Normalize-PathText $ServerPath
-  $argsMatch = $false
-  foreach ($arg in $EntryArgs) {
-    if ((Normalize-PathText $arg) -eq $expectedPath) {
-      $argsMatch = $true
-      break
-    }
+  [string[]]$EntryArgs = @()
+  if ($null -ne $Entry.args) {
+    $EntryArgs = @($Entry.args | ForEach-Object { [string]$_ })
   }
+  $argsMatch = $EntryArgs.Count -eq 0
 
   $entryEnv = $Entry.env
   $normalizedProfile = Resolve-AutomationProfileFromEntryEnv $entryEnv
@@ -531,7 +532,7 @@ if ($null -ne $Entry) {
   $AutomationProfile = [string]$normalizedProfile.automationProfile
   $HostTransport = if ($null -ne $entryEnv -and $null -ne $entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT) { [string]$entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT } else { $null }
 
-  $commandMatches = Test-NodeCommandMatch $Entry.command
+  $commandMatches = Test-NativeLauncherCommandMatch $Entry.command
   $HasWindowsControlMcp = $commandMatches -and $argsMatch
   $ObservedEntry = [ordered]@{
     command = if ($null -ne $Entry.command) { [string]$Entry.command } else { $null }
@@ -542,10 +543,10 @@ if ($null -ne $Entry) {
   }
 
   if (-not $commandMatches) {
-    Add-Issue "command_mismatch" "Client command does not resolve to node." @{ expected = $NodeCommand; actual = $Entry.command }
+    Add-Issue "command_mismatch" "Client command does not point to the native Go launcher." @{ expected = $ServerPath; actual = $Entry.command }
   }
   if (-not $argsMatch) {
-    Add-Issue "server_path_mismatch" "Client args do not point to this machine's built MCP server." @{ expected = $ServerPath; actual = $EntryArgs }
+    Add-Issue "server_path_mismatch" "Client args must be empty when command points to the native Go launcher." @{ expected = @(); actual = $EntryArgs }
   }
   if ($AutomationProfile -notin $AllowedProfiles) {
     Add-Issue "profile_invalid" "Client automation profile is missing or invalid." @{ actual = $AutomationProfile }
@@ -583,10 +584,10 @@ foreach ($issue in $Issues) {
     break
   }
 }
-$hasNodeCommandUnresolved = $false
+$hasGoCommandUnresolved = $false
 foreach ($issue in $Issues) {
-  if ($issue.code -eq "node_command_unresolved") {
-    $hasNodeCommandUnresolved = $true
+  if ($issue.code -eq "go_command_unresolved") {
+    $hasGoCommandUnresolved = $true
     break
   }
 }
@@ -603,8 +604,8 @@ $ConfigStatus = if (-not $ConfigExists) {
   "server-missing"
 } elseif ($hasServerEntryInvalid) {
   "server-entry-invalid"
-} elseif ($hasNodeCommandUnresolved) {
-  "node-command-unresolved"
+} elseif ($hasGoCommandUnresolved) {
+  "go-command-unresolved"
 } else {
   "configured"
 }
@@ -614,10 +615,12 @@ if ($hasInvalidEntry) {
 }
 
 $ExpectedEntry = [ordered]@{
-  command = $NodeCommand
-  nodeCommandCandidates = @($NodeCommandCandidates)
-  nodeCommandResolvedFromPath = [string]::IsNullOrWhiteSpace($NodeCommandLookupError)
-  args = @($ServerPath)
+  runtime = "native-go"
+  command = $ServerPath
+  goCommand = $GoCommand
+  goCommandCandidates = @($GoCommandCandidates)
+  goCommandResolvedFromPath = [string]::IsNullOrWhiteSpace($GoCommandLookupError)
+  args = @()
   env = [ordered]@{
     WINDOWS_CONTROL_MCP_PROFILE = if ([string]::IsNullOrWhiteSpace($ExpectedProfile)) { "desktop-auto" } else { $ExpectedProfile }
     WINDOWS_CONTROL_MCP_HOST_TRANSPORT = if ([string]::IsNullOrWhiteSpace($ExpectedHostTransport)) { "named-pipe" } else { $ExpectedHostTransport }
@@ -629,8 +632,11 @@ $result = [ordered]@{
   strict = [bool]$Strict
   projectRoot = $ProjectRoot
   serverPath = $ServerPath
-  command = $NodeCommand
-  args = @($ServerPath)
+  entryPath = $ServerPath
+  runtime = "native-go"
+  command = $ServerPath
+  args = @()
+  goCommand = $GoCommand
   configPath = $ConfigPath
   clientTarget = $ClientTarget
   serverEntry = $ServerEntry

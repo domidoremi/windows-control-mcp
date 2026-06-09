@@ -27,11 +27,11 @@ async function writeText(path, text) {
 
 async function writeServerEntry(path) {
   await writeText(path, [
-    "import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';",
-    "const transport = new StdioServerTransport();",
-    "server.connect(transport);",
-    "pathToFileURL(process.argv[1]);",
-    "main().catch(() => process.exit(1));"
+    "@echo off",
+    "set \"NATIVE_GO_DIR=%~dp0..\\native\\go\"",
+    "if not exist \"%NATIVE_GO_DIR%\\cmd\\windows-control-mcp-native\\main.go\" exit /b 1",
+    "cd /d \"%NATIVE_GO_DIR%\" || exit /b 1",
+    "go run ./cmd/windows-control-mcp-native %*"
   ].join("\n"));
 }
 
@@ -43,8 +43,8 @@ async function writeCodexConfig(path, serverPath) {
   await writeText(path, [
     "[mcp_servers.windows-control-mcp]",
     "type = 'stdio'",
-    "command = 'node'",
-    `args = [${tomlString(serverPath)}]`,
+    `command = ${tomlString(serverPath)}`,
+    "args = []",
     "",
     "[mcp_servers.windows-control-mcp.env]",
     "WINDOWS_CONTROL_MCP_PROFILE = 'dev-auto'",
@@ -98,7 +98,7 @@ async function runRecordedTests() {
 
 try {
   record("configured Codex session diagnostics reports running process evidence", async () => {
-    const serverPath = join(tempDir, "server-valid.js");
+    const serverPath = join(tempDir, "server-valid.cmd");
     const configPath = join(tempDir, "codex-config.toml");
     const processListPath = join(tempDir, "processes-running.json");
     await writeServerEntry(serverPath);
@@ -107,8 +107,8 @@ try {
       {
         ProcessId: 1234,
         ParentProcessId: 1000,
-        ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-        CommandLine: `node ${serverPath}`
+        ExecutablePath: "C:\\Program Files\\Go\\bin\\go.exe",
+        CommandLine: "go run ./cmd/windows-control-mcp-native"
       }
     ]));
 
@@ -140,7 +140,7 @@ try {
   });
 
   record("client surface tool-list evidence verifies required entry tools", async () => {
-    const serverPath = join(tempDir, "server-client-surface.js");
+    const serverPath = join(tempDir, "server-client-surface.cmd");
     const configPath = join(tempDir, "codex-config-client-surface.toml");
     const processListPath = join(tempDir, "processes-client-surface.json");
     const clientToolListPath = join(tempDir, "client-tools-complete.json");
@@ -150,8 +150,8 @@ try {
       {
         ProcessId: 1234,
         ParentProcessId: 1000,
-        ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-        CommandLine: `node ${serverPath}`
+        ExecutablePath: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe",
+        CommandLine: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe"
       }
     ]));
     await writeText(clientToolListPath, JSON.stringify({
@@ -185,7 +185,7 @@ try {
   });
 
   record("client surface tool-list evidence fails when required entry tools are missing", async () => {
-    const serverPath = join(tempDir, "server-client-surface-missing.js");
+    const serverPath = join(tempDir, "server-client-surface-missing.cmd");
     const configPath = join(tempDir, "codex-config-client-surface-missing.toml");
     const processListPath = join(tempDir, "processes-client-surface-missing.json");
     const clientToolListPath = join(tempDir, "client-tools-missing.json");
@@ -195,8 +195,8 @@ try {
       {
         ProcessId: 1234,
         ParentProcessId: 1000,
-        ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-        CommandLine: `node ${serverPath}`
+        ExecutablePath: "C:\\Program Files\\Go\\bin\\go.exe",
+        CommandLine: "go run ./cmd/windows-control-mcp-native"
       }
     ]));
     await writeText(clientToolListPath, JSON.stringify(["health"]));
@@ -223,7 +223,7 @@ try {
   });
 
   record("multiple runtime processes are warnings without failing diagnostics", async () => {
-    const serverPath = join(tempDir, "server-multiple-running.js");
+    const serverPath = join(tempDir, "server-multiple-running.cmd");
     const configPath = join(tempDir, "codex-config-multiple-running.toml");
     const processListPath = join(tempDir, "processes-multiple-running.json");
     await writeServerEntry(serverPath);
@@ -232,20 +232,20 @@ try {
       {
         ProcessId: 1234,
         ParentProcessId: 1000,
-        ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-        CommandLine: `node ${serverPath}`
+        ExecutablePath: "C:\\Program Files\\Go\\bin\\go.exe",
+        CommandLine: "go run ./cmd/windows-control-mcp-native"
       },
       {
         ProcessId: 5678,
         ParentProcessId: 2000,
-        ExecutablePath: "C:\\Program Files\\nodejs\\node.exe",
-        CommandLine: `node ${serverPath}`
+        ExecutablePath: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe",
+        CommandLine: "C:\\Users\\barna\\AppData\\Local\\Temp\\go-build\\windows-control-mcp-native.exe"
       },
       {
         ProcessId: 1000,
         ParentProcessId: 42,
         ExecutablePath: "C:\\Windows\\System32\\cmd.exe",
-        CommandLine: `cmd.exe /d /c node ${serverPath}`
+        CommandLine: `cmd.exe /d /c ${serverPath}`
       }
     ]));
 
@@ -276,7 +276,7 @@ try {
   });
 
   record("require-running fails when process is not observed", async () => {
-    const serverPath = join(tempDir, "server-not-running.js");
+    const serverPath = join(tempDir, "server-not-running.cmd");
     const configPath = join(tempDir, "codex-config-not-running.toml");
     const processListPath = join(tempDir, "processes-empty.json");
     await writeServerEntry(serverPath);
@@ -302,7 +302,7 @@ try {
   });
 
   record("client config failure is surfaced in session diagnostics", async () => {
-    const serverPath = join(tempDir, "server-config-failed.js");
+    const serverPath = join(tempDir, "server-config-failed.cmd");
     const configPath = join(tempDir, "missing-config.toml");
     const processListPath = join(tempDir, "processes-config-failed.json");
     await writeServerEntry(serverPath);

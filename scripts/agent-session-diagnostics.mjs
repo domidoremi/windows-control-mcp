@@ -6,8 +6,9 @@ const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-
 const argv = process.argv.slice(2);
 const client = readOption("--client") ?? "codex";
 const configPath = readOption("--config-path");
+const defaultNativeLauncherPath = join(root, "scripts", "windows-control-mcp-native.cmd");
 const serverPath = readOption("--server-path")
-  ?? join(root, "packages", "mcp", "dist", "src", "server.js");
+  ?? defaultNativeLauncherPath;
 const checkerOutputPath = readOption("--checker-output-json");
 const processListPath = readOption("--process-list-json");
 const clientToolListPath = readOption("--client-tool-list-json");
@@ -290,18 +291,26 @@ function commandLineLeaf(item) {
   return firstToken ? basename(firstToken).toLowerCase() : "";
 }
 
-function isNodeRuntimeProcess(item) {
+function isNativeGoRuntimeProcess(item) {
   const executable = executableLeaf(item);
   const command = commandLineLeaf(item);
-  return ["node", "node.exe", "node.cmd"].includes(executable)
-    || ["node", "node.exe", "node.cmd"].includes(command);
+  const commandLine = normalizePath(item.commandLine);
+  return ["go", "go.exe", "windows-control-mcp-native", "windows-control-mcp-native.exe"].includes(executable)
+    || ["go", "go.exe", "windows-control-mcp-native", "windows-control-mcp-native.exe"].includes(command)
+    || commandLine.includes("go run ./cmd/windows-control-mcp-native")
+    || commandLine.includes("windows-control-mcp-native.exe");
 }
 
 function findServerPathProcesses(processes) {
   const normalizedServerPath = normalizePath(serverPath);
   return processes
     .map(normalizeProcess)
-    .filter((item) => normalizePath(item.commandLine).includes(normalizedServerPath));
+    .filter((item) => {
+      const commandLine = normalizePath(item.commandLine);
+      return commandLine.includes(normalizedServerPath)
+        || commandLine.includes("go run ./cmd/windows-control-mcp-native")
+        || commandLine.includes("windows-control-mcp-native.exe");
+    });
 }
 
 function processSummary(item) {
@@ -310,7 +319,7 @@ function processSummary(item) {
     parentPid: item.parentPid,
     executable: item.executablePath ? basename(item.executablePath) : null,
     commandLinePreview: preview(item.commandLine),
-    commandLineContainsServerPath: true
+    commandLineContainsServerPath: normalizePath(item.commandLine).includes(normalizePath(serverPath))
   };
 }
 
@@ -319,7 +328,7 @@ function summarizeProcesses(processes) {
     .slice(0, processPreviewLimit)
     .map((item) => ({
       ...processSummary(item),
-      nodeRuntimeProcess: isNodeRuntimeProcess(item)
+      nativeGoRuntimeProcess: isNativeGoRuntimeProcess(item)
     }));
 }
 
@@ -372,8 +381,8 @@ if (!processList.inspected) {
   });
 }
 const serverPathProcesses = findServerPathProcesses(processList.processes);
-const runtimeProcesses = serverPathProcesses.filter(isNodeRuntimeProcess);
-const launcherProcesses = serverPathProcesses.filter((item) => !isNodeRuntimeProcess(item));
+const runtimeProcesses = serverPathProcesses.filter(isNativeGoRuntimeProcess);
+const launcherProcesses = serverPathProcesses.filter((item) => !isNativeGoRuntimeProcess(item));
 const clientToolList = inspectClientToolList();
 const runtimeProcessStatus = processList.inspected
   ? (runtimeProcesses.length > 1 ? "multiple-running" : (runtimeProcesses.length > 0 ? "running" : "not-running"))

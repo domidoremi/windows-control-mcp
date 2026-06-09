@@ -12,19 +12,18 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $DefaultConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json"
 $DefaultCodexConfigPath = Join-Path $HOME ".codex\config.toml"
+$DefaultNativeLauncherPath = Join-Path $ProjectRoot "scripts\windows-control-mcp-native.cmd"
 if ([string]::IsNullOrWhiteSpace($ServerPath)) {
-  $ServerPath = Join-Path $ProjectRoot "packages\mcp\dist\src\server.js"
+  $ServerPath = $DefaultNativeLauncherPath
 } else {
   $ServerPath = [System.IO.Path]::GetFullPath($ServerPath)
 }
 $BackupDir = Join-Path $ProjectRoot "docs\evidence\client-config-backups"
-$NodeCommand = (Get-Command node -ErrorAction Stop).Source
+$GoCommand = (Get-Command go -ErrorAction Stop).Source
 $ServerEntryMarkers = @(
-  [ordered]@{ key = "stdioTransportImport"; pattern = "@modelcontextprotocol/sdk/server/stdio.js" },
-  [ordered]@{ key = "stdioTransport"; pattern = "StdioServerTransport" },
-  [ordered]@{ key = "serverConnect"; pattern = "server.connect(transport)" },
-  [ordered]@{ key = "directExecutionGuard"; pattern = "pathToFileURL(process.argv[1])" },
-  [ordered]@{ key = "mainCatch"; pattern = "main().catch" }
+  [ordered]@{ key = "nativeGoDirectory"; pattern = "..\native\go" },
+  [ordered]@{ key = "nativeGoEntrypoint"; pattern = "cmd\windows-control-mcp-native\main.go" },
+  [ordered]@{ key = "goRunEntrypoint"; pattern = "go run ./cmd/windows-control-mcp-native" }
 )
 
 function Normalize-PathText {
@@ -54,12 +53,15 @@ function Get-ServerEntryStatus {
 
   $status = [ordered]@{
     path = $Path
+    runtime = "native-go-launcher"
     exists = $false
     isFile = $false
     sizeBytes = $null
     valid = $false
     missingMarkers = @($ServerEntryMarkers | ForEach-Object { [string]$_.key })
     readError = $null
+    goCommand = $GoCommand
+    goCommandResolvedFromPath = $true
   }
   if (-not (Test-Path -LiteralPath $Path)) {
     return $status
@@ -92,19 +94,19 @@ function Get-ServerEntryStatus {
 $ServerEntry = Get-ServerEntryStatus $ServerPath
 $ClientTarget = Get-ClientTarget $ConfigPath
 if ($ClientTarget.configFormat -ne "mcpServers-json") {
-  throw "install-dev.ps1 writes mcpServers JSON only. Codex uses TOML at $ConfigPath; update [mcp_servers.windows-control-mcp] manually and restart Codex or start a new Codex session."
+  throw "install-dev.ps1 writes mcpServers JSON only. Codex uses TOML at $ConfigPath; update [mcp_servers.windows-control-mcp] to command=$ServerPath and args=[] manually, then restart Codex or start a new Codex session."
 }
 if (-not $ServerEntry.exists) {
-  throw "MCP server build output is missing. Run: corepack pnpm build:ts"
+  throw "Native Go MCP launcher is missing. Restore: scripts\windows-control-mcp-native.cmd"
 }
 if (-not $ServerEntry.valid) {
   $missingMarkers = if ($ServerEntry.missingMarkers.Count -gt 0) { $ServerEntry.missingMarkers -join ", " } else { "none" }
-  throw "MCP server build output is not a runnable stdio server entry. Missing markers: $missingMarkers. Run: corepack pnpm build:ts"
+  throw "Native Go MCP launcher is not a runnable stdio server entry. Missing markers: $missingMarkers. Restore: scripts\windows-control-mcp-native.cmd"
 }
 
 $entry = [ordered]@{
-  command = $NodeCommand
-  args = @($ServerPath)
+  command = $ServerPath
+  args = @()
   env = [ordered]@{
     WINDOWS_CONTROL_MCP_PROFILE = $Profile
     WINDOWS_CONTROL_MCP_HOST_TRANSPORT = $HostTransport
@@ -125,7 +127,12 @@ if (-not $Apply) {
     configPath = $ConfigPath
     clientTarget = $ClientTarget
     serverPath = $ServerPath
+    entryPath = $ServerPath
     serverEntry = $ServerEntry
+    runtime = "native-go"
+    command = $ServerPath
+    args = @()
+    goCommand = $GoCommand
     profile = $Profile
     hostTransport = $HostTransport
     template = $template
@@ -157,7 +164,12 @@ $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ConfigPath -Encod
   configPath = $ConfigPath
   clientTarget = $ClientTarget
   serverPath = $ServerPath
+  entryPath = $ServerPath
   serverEntry = $ServerEntry
+  runtime = "native-go"
+  command = $ServerPath
+  args = @()
+  goCommand = $GoCommand
   profile = $Profile
   hostTransport = $HostTransport
   backupDir = $BackupDir
