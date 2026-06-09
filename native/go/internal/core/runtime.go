@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ var hostCommandRunner = RunHostCommand
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
+const automationStepReplayPrefix = "automation.step:"
 const workflowRunReplayPrefix = "workflow.run:"
 
 type Runtime struct {
@@ -1397,11 +1399,80 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 
 	planSummary := automationPlanSummary(plan.basePlanSummary, "ready", true, !dryRun, nil, map[bool]string{true: "submit-plan", false: "execute"}[dryRun])
 	recoverySummary := automationRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
+	if !dryRun && idempotencyKey != "" {
+		replayKey := automationStepReplayPrefix + idempotencyKey
+		if replay, ok := runtime.completedIdempotencyKeys[replayKey]; ok {
+			if replay.planID != plan.currentPlanID {
+				blockedPlanSummary := automationPlanSummary(plan.basePlanSummary, "plan-blocked", false, false, "idempotencyKey", "change-idempotency-key")
+				auditSummary := automationAuditSummary(plan.auditRequired, "skipped-plan-blocked", "idempotencyKey")
+				replayRecoverySummary := automationRecoverySummary("change-idempotency-key", "idempotencyKey", true, "idempotencyKey", nil, false, "idempotency-refresh")
+				executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", "plan", "validation_failed")
+				diff := planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plannedTools, plan.planInputFields, "idempotencyKey", "idempotencyKey", nil, false)
+				evidence := JSONObject{
+					"automationProfile":    ResolveAutomationProfile(runtime.env),
+					"replay":               false,
+					"idempotencyKey":       idempotencyKey,
+					"planId":               plan.currentPlanID,
+					"previousPlanId":       replay.planID,
+					"expectedPlanId":       nullableString(expectedPlanID),
+					"planAccepted":         true,
+					"budget":               plan.budget,
+					"plannedSteps":         plan.plannedSteps,
+					"plannedScreenshots":   plan.plannedScreenshots,
+					"plannedStepResults":   plan.plannedStepResults,
+					"policyClassification": plan.policyClassification,
+					"planDiff":             diff,
+					"planSummary":          blockedPlanSummary,
+					"auditSummary":         auditSummary,
+					"recoverySummary":      replayRecoverySummary,
+					"executionSummary":     executionSummary,
+				}
+				if replay.sourceAuditID != "" {
+					evidence["sourceAuditId"] = replay.sourceAuditID
+				}
+				return Failure(tool, startedAt, "validation_failed", "automation.step idempotencyKey is already bound to a different plan.", "Reuse the key only with the same planId, or provide a new idempotencyKey for the changed arguments.", evidence, true)
+			}
+			replayPlanSummary := automationPlanSummary(plan.basePlanSummary, "replay", true, false, nil, "use-replay")
+			auditSummary := automationAuditSummary(false, "replay-not-written", "idempotency-replay")
+			replayRecoverySummary := automationRecoverySummary("use-replay", "idempotency-replay", false, nil, nil, false, "none")
+			replayRecoverySummary["retryable"] = false
+			executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "replay", nil, nil)
+			data := cloneObject(replay.data)
+			data["planSummary"] = replayPlanSummary
+			data["auditSummary"] = auditSummary
+			data["recoverySummary"] = replayRecoverySummary
+			data["executionSummary"] = executionSummary
+			data["replay"] = true
+			data["idempotencyKey"] = idempotencyKey
+			if replay.sourceAuditID != "" {
+				data["sourceAuditId"] = replay.sourceAuditID
+			}
+			evidence := JSONObject{
+				"automationProfile":  ResolveAutomationProfile(runtime.env),
+				"replay":             true,
+				"idempotencyKey":     idempotencyKey,
+				"planId":             plan.currentPlanID,
+				"expectedPlanId":     nullableString(expectedPlanID),
+				"planAccepted":       true,
+				"serial":             true,
+				"planSummary":        replayPlanSummary,
+				"auditSummary":       auditSummary,
+				"recoverySummary":    replayRecoverySummary,
+				"executionSummary":   executionSummary,
+				"nativeStatus":       "observe-only-preview-executor",
+				"verificationStatus": data["verificationStatus"],
+			}
+			if replay.sourceAuditID != "" {
+				evidence["sourceAuditId"] = replay.sourceAuditID
+			}
+			return Success(tool, startedAt, data, evidence)
+		}
+	}
 	if !dryRun {
-		if plan.actionType == "preview" && plan.plannedScreenshots == 0 && !plan.hasExpectedVerification && len(plan.sideEffects) == 0 {
+		if plan.actionType == "preview" && plan.plannedScreenshots == 0 && len(plan.sideEffects) == 0 {
 			return runtime.automationStepExecutePreview(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, recoverySummary, plannedTools)
 		}
-		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for observe-only preview actions.", "Use dryRun=true for planning, or restrict execution to action.type=preview without screenshot or expected verification.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for observe-only preview actions.", "Use dryRun=true for planning, or restrict execution to action.type=preview without screenshot or side-effect actions.", JSONObject{
 			"automationProfile":    ResolveAutomationProfile(runtime.env),
 			"nativeStatus":         "preview-only-executor",
 			"planId":               plan.currentPlanID,
@@ -1520,49 +1591,366 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 		}, true)
 	}
 	previewData, _ := asObject(previewResult["data"])
+	providerEvidence := objectValue(previewData["providerEvidence"])
+	resolvedTarget := automationResolvedTarget(resolveData)
+	actionResult := cloneObject(previewData)
+	actionResult["type"] = "preview"
+	actionResult["provider"] = stringValue(previewResult["provider"], "")
+	actionResult["route"] = stringValue(resolvedTarget["route"], "")
+	actionResult["targetId"] = targetID
+	actionResult["captureReliable"] = nullable(providerEvidence["captureReliable"])
+	verification := JSONObject{}
+	verificationEvaluation := evaluateAutomationVerification(objectValue(objectValue(args["verify"])["expected"]), resolvedTarget, verification, plan.actionType, actionResult)
+	verification["status"] = verificationEvaluation["status"]
+	verification["checks"] = verificationEvaluation["checks"]
+	verification["checkCount"] = verificationEvaluation["checkCount"]
+	verification["failedCount"] = verificationEvaluation["failedCount"]
+	verification["failedCheckNames"] = verificationEvaluation["failedCheckNames"]
+	if plan.hasExpectedVerification {
+		verifyEvidence := JSONObject{
+			"targetId":                     targetID,
+			"route":                        resolvedTarget["route"],
+			"verificationStatus":           verificationEvaluation["status"],
+			"verificationCheckCount":       verificationEvaluation["checkCount"],
+			"verificationFailedCount":      verificationEvaluation["failedCount"],
+			"verificationFailedCheckNames": verificationEvaluation["failedCheckNames"],
+			"verificationChecks":           verificationEvaluation["checks"],
+			"nativeRuntime":                "go",
+		}
+		var verifyResult JSONObject
+		if verificationEvaluation["status"] == "failed" {
+			verifyResult = Failure(tool, NowMS(), "verification_failed", "automation.step verification expectations were not met.", "Inspect verificationChecks, refine verify.expected, or resolve a target that satisfies the expected state.", verifyEvidence, true)
+		} else {
+			verifyResult = Success(tool, NowMS(), JSONObject{
+				"targetId":                     targetID,
+				"route":                        resolvedTarget["route"],
+				"verificationStatus":           verificationEvaluation["status"],
+				"verificationCheckCount":       verificationEvaluation["checkCount"],
+				"verificationFailedCount":      verificationEvaluation["failedCount"],
+				"verificationFailedCheckNames": verificationEvaluation["failedCheckNames"],
+				"verificationChecks":           verificationEvaluation["checks"],
+			}, verifyEvidence)
+		}
+		stepResults = append(stepResults, automationStepResult(len(stepResults), "automation.verify", verifyResult))
+	}
 	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "completed", nil, nil)
 	executionSummary["stepsRun"] = len(stepResults)
+	if len(stepResults) > 0 {
+		executionSummary["lastStep"] = stepResults[len(stepResults)-1]["tool"]
+	}
 	diffStatus := "matched"
 	if expectedPlanID == "" {
 		diffStatus = "baseline"
 	}
 	diff := planDiff(diffStatus, tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plannedTools, plan.planInputFields, "execute", "expectedPlanId", plan.currentPlanID, expectedPlanID == "")
 	stepSummary := automationStepSummary(plan.plannedSteps, plannedTools, stepResults)
-	auditSummary := automationAuditSummary(false, "skipped-not-required", "not-required")
+	recoverySummary = automationRecoverySummary("none", nil, false, nil, nil, false, "none")
+	if verificationEvaluation["status"] == "failed" {
+		executionSummary = automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "stopped", "automation.verify", "verification_failed")
+		executionSummary["stepsRun"] = len(stepResults)
+		executionSummary["stoppedAt"] = len(stepResults) - 1
+		executionSummary["lastStep"] = "automation.verify"
+		recoverySummary = automationRecoverySummary("refine-verification", "verification_failed", false, "verify.expected", nil, false, "input-refinement")
+		recoverySummary["failedStep"] = "automation.verify"
+		recoverySummary["failedCheckNames"] = verificationEvaluation["failedCheckNames"]
+		recoverySummary["nextInputPaths"] = verificationInputPaths(verificationEvaluation["failedCheckNames"])
+		auditSummary := automationAuditSummary(plan.auditRequired, "written", "failure")
+		audit := runtime.automationStepWriteAudit(tool, plan, args, expectedPlanID, idempotencyKey, "failure", auditSummary, recoverySummary, executionSummary, stepResults, JSONObject{
+			"targetId":                          targetID,
+			"route":                             resolvedTarget["route"],
+			"resolvedTarget":                    resolvedTarget,
+			"actionResult":                      actionResult,
+			"verification":                      verification,
+			"verificationStatus":                verificationEvaluation["status"],
+			"verificationCheckCount":            verificationEvaluation["checkCount"],
+			"verificationFailedCount":           verificationEvaluation["failedCount"],
+			"verificationFailedCheckNames":      verificationEvaluation["failedCheckNames"],
+			"verificationChecks":                verificationEvaluation["checks"],
+			"verificationFailedCheckInputPaths": recoverySummary["nextInputPaths"],
+		})
+		auditSummary = automationFinalAuditSummary(auditSummary, "failure", audit)
+		evidence := JSONObject{
+			"automationProfile":            ResolveAutomationProfile(runtime.env),
+			"nativeStatus":                 "observe-only-preview-executor",
+			"planId":                       plan.currentPlanID,
+			"expectedPlanId":               nullableString(expectedPlanID),
+			"planAccepted":                 true,
+			"idempotencyKey":               nullableString(idempotencyKey),
+			"budget":                       plan.budget,
+			"plannedSteps":                 plan.plannedSteps,
+			"plannedScreenshots":           plan.plannedScreenshots,
+			"plannedStepResults":           plan.plannedStepResults,
+			"stepResults":                  stepResults,
+			"stepSummary":                  automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+			"policyClassification":         plan.policyClassification,
+			"planSummary":                  planSummary,
+			"auditSummary":                 auditSummary,
+			"recoverySummary":              recoverySummary,
+			"executionSummary":             executionSummary,
+			"resolvedTarget":               resolvedTarget,
+			"actionResult":                 actionResult,
+			"verification":                 verification,
+			"verificationStatus":           verificationEvaluation["status"],
+			"verificationCheckCount":       verificationEvaluation["checkCount"],
+			"verificationFailedCount":      verificationEvaluation["failedCount"],
+			"verificationFailedCheckNames": verificationEvaluation["failedCheckNames"],
+			"verificationChecks":           verificationEvaluation["checks"],
+			"auditRequired":                plan.auditRequired,
+			"targetId":                     targetID,
+			"route":                        resolvedTarget["route"],
+		}
+		addObjectFields(evidence, audit)
+		return Failure(tool, startedAt, "verification_failed", "automation.step verification expectations were not met.", "Inspect verificationChecks, refine verify.expected, or resolve a target that satisfies the expected state.", evidence, true)
+	}
+	auditSummary := automationAuditSummary(plan.auditRequired, map[bool]string{true: "written", false: "skipped-not-required"}[plan.auditRequired], map[bool]string{true: "success", false: "not-required"}[plan.auditRequired])
+	audit := runtime.automationStepWriteAudit(tool, plan, args, expectedPlanID, idempotencyKey, "success", auditSummary, recoverySummary, executionSummary, stepResults, JSONObject{
+		"targetId":                     targetID,
+		"route":                        resolvedTarget["route"],
+		"resolvedTarget":               resolvedTarget,
+		"actionResult":                 actionResult,
+		"verification":                 verification,
+		"verificationStatus":           verificationEvaluation["status"],
+		"verificationCheckCount":       verificationEvaluation["checkCount"],
+		"verificationFailedCount":      verificationEvaluation["failedCount"],
+		"verificationFailedCheckNames": verificationEvaluation["failedCheckNames"],
+		"verificationChecks":           verificationEvaluation["checks"],
+	})
+	auditSummary = automationFinalAuditSummary(auditSummary, "success", audit)
 	data := JSONObject{
-		"dryRun":               false,
-		"planId":               plan.currentPlanID,
-		"expectedPlanId":       nullableString(expectedPlanID),
-		"planAccepted":         true,
-		"idempotencyKey":       nullableString(idempotencyKey),
-		"goal":                 stringValue(args["goal"], ""),
-		"actionResult":         previewData,
-		"verification":         JSONObject{},
-		"verificationStatus":   "not-requested",
-		"verificationChecks":   []JSONObject{},
-		"planSummary":          planSummary,
-		"auditSummary":         auditSummary,
-		"recoverySummary":      recoverySummary,
-		"executionSummary":     executionSummary,
-		"policyClassification": plan.policyClassification,
-		"sideEffects":          plan.sideEffects,
-		"budget":               plan.budget,
-		"plannedSteps":         plan.plannedSteps,
-		"plannedScreenshots":   plan.plannedScreenshots,
-		"plannedStepResults":   plan.plannedStepResults,
-		"planDiff":             diff,
-		"stepResults":          stepResults,
-		"stepSummary":          stepSummary,
-		"auditRequired":        false,
-		"stepsRun":             len(stepResults),
-		"targetId":             targetID,
+		"dryRun":                       false,
+		"planId":                       plan.currentPlanID,
+		"expectedPlanId":               nullableString(expectedPlanID),
+		"planAccepted":                 true,
+		"idempotencyKey":               nullableString(idempotencyKey),
+		"goal":                         stringValue(args["goal"], ""),
+		"resolvedTarget":               resolvedTarget,
+		"actionResult":                 actionResult,
+		"verification":                 verification,
+		"verificationStatus":           verificationEvaluation["status"],
+		"verificationChecks":           verificationEvaluation["checks"],
+		"verificationCheckCount":       verificationEvaluation["checkCount"],
+		"verificationFailedCount":      verificationEvaluation["failedCount"],
+		"verificationFailedCheckNames": verificationEvaluation["failedCheckNames"],
+		"planSummary":                  planSummary,
+		"auditSummary":                 auditSummary,
+		"recoverySummary":              recoverySummary,
+		"executionSummary":             executionSummary,
+		"policyClassification":         plan.policyClassification,
+		"sideEffects":                  plan.sideEffects,
+		"budget":                       plan.budget,
+		"plannedSteps":                 plan.plannedSteps,
+		"plannedScreenshots":           plan.plannedScreenshots,
+		"plannedStepResults":           plan.plannedStepResults,
+		"planDiff":                     diff,
+		"stepResults":                  stepResults,
+		"stepSummary":                  stepSummary,
+		"auditRequired":                plan.auditRequired,
+		"stepsRun":                     len(stepResults),
+		"targetId":                     targetID,
+	}
+	addObjectFields(data, audit)
+	if idempotencyKey != "" {
+		runtime.rememberCompletedIdempotencyRecord(automationStepReplayPrefix+idempotencyKey, completedIdempotencyRecord{
+			planID:        plan.currentPlanID,
+			data:          data,
+			sourceAuditID: stringValue(audit["auditId"], ""),
+		})
 	}
 	evidence := cloneObject(data)
 	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
 	evidence["serial"] = true
 	evidence["nativeStatus"] = "observe-only-preview-executor"
-	evidence["route"] = stringValue(previewData["targetId"], targetID)
+	evidence["route"] = stringValue(resolvedTarget["route"], "")
 	return Success(tool, startedAt, data, evidence)
+}
+
+func automationResolvedTarget(resolveData JSONObject) JSONObject {
+	return JSONObject{
+		"targetId":       stringValue(resolveData["targetId"], ""),
+		"route":          nullable(resolveData["route"]),
+		"bounds":         nullable(resolveData["bounds"]),
+		"confidence":     nullable(resolveData["confidence"]),
+		"stalenessMs":    nullable(resolveData["stalenessMs"]),
+		"actionEligible": nullable(resolveData["actionEligible"]),
+	}
+}
+
+func evaluateAutomationVerification(expected JSONObject, resolvedTarget JSONObject, verification JSONObject, actionType string, actionResult JSONObject) JSONObject {
+	checks := []JSONObject{}
+	addCheck := func(name string, actualValue any) {
+		expectedValue, hasExpected := expected[name]
+		if !hasExpected {
+			return
+		}
+		checks = append(checks, JSONObject{
+			"name":     name,
+			"expected": expectedValue,
+			"actual":   nullable(actualValue),
+			"passed":   jsonScalarEqual(expectedValue, actualValue),
+		})
+	}
+	addMinimumCheck := func(name string, actualValue any) {
+		expectedValue, hasExpected := expected[name]
+		if !hasExpected {
+			return
+		}
+		minimum := numberValue(expectedValue, nan())
+		actual := numberValue(actualValue, nan())
+		var actualOutput any
+		if allFinite(actual) {
+			actualOutput = actual
+		}
+		checks = append(checks, JSONObject{
+			"name":            name,
+			"expectedMinimum": expectedValue,
+			"actual":          actualOutput,
+			"passed":          allFinite(minimum, actual) && actual >= minimum,
+		})
+	}
+	addMaximumCheck := func(name string, actualValue any) {
+		expectedValue, hasExpected := expected[name]
+		if !hasExpected {
+			return
+		}
+		maximum := numberValue(expectedValue, nan())
+		actual := numberValue(actualValue, nan())
+		var actualOutput any
+		if allFinite(actual) {
+			actualOutput = actual
+		}
+		checks = append(checks, JSONObject{
+			"name":            name,
+			"expectedMaximum": expectedValue,
+			"actual":          actualOutput,
+			"passed":          allFinite(maximum, actual) && actual <= maximum,
+		})
+	}
+
+	route := actionResult["route"]
+	if route == nil {
+		route = resolvedTarget["route"]
+	}
+	addCheck("route", route)
+	addCheck("actionEligible", resolvedTarget["actionEligible"])
+	addMinimumCheck("minConfidence", resolvedTarget["confidence"])
+	addMaximumCheck("maxStalenessMs", resolvedTarget["stalenessMs"])
+
+	preview := objectValue(verification["preview"])
+	previewCaptureReliable := preview["captureReliable"]
+	if previewCaptureReliable == nil && actionType == "preview" {
+		previewCaptureReliable = actionResult["captureReliable"]
+	}
+	addCheck("previewCaptureReliable", previewCaptureReliable)
+
+	screenshot := objectValue(verification["screenshot"])
+	addCheck("screenshotCaptureReliable", screenshot["captureReliable"])
+	actualActionType := actionResult["type"]
+	if actualActionType == nil {
+		actualActionType = actionType
+	}
+	addCheck("actionType", actualActionType)
+	addCheck("actionProvider", actionResult["provider"])
+	addCheck("pointerMoved", actionResult["pointerMoved"])
+	addCheck("pointerClicked", actionResult["pointerClicked"])
+	addCheck("foregroundChanged", actionResult["foregroundChanged"])
+	addCheck("valueLength", actionResult["valueLength"])
+
+	failedCount := 0
+	failedNames := []string{}
+	for _, check := range checks {
+		if check["passed"] == false {
+			failedCount++
+			if name := stringValue(check["name"], ""); name != "" && len(failedNames) < 8 {
+				failedNames = append(failedNames, name)
+			}
+		}
+	}
+	status := "not-requested"
+	if len(checks) > 0 {
+		status = "passed"
+	}
+	if len(failedNames) > 0 {
+		status = "failed"
+	}
+	return JSONObject{
+		"status":           status,
+		"checks":           checks,
+		"checkCount":       len(checks),
+		"failedCount":      failedCount,
+		"failedCheckNames": failedNames,
+	}
+}
+
+func jsonScalarEqual(expected any, actual any) bool {
+	if expectedNumber, ok := numericValue(expected); ok {
+		if actualNumber, actualOK := numericValue(actual); actualOK {
+			return expectedNumber == actualNumber
+		}
+	}
+	return reflect.DeepEqual(expected, actual)
+}
+
+func verificationInputPaths(rawFailedNames any) []string {
+	failedNames := stringSlice(rawFailedNames)
+	paths := make([]string, 0, len(failedNames))
+	for _, name := range failedNames {
+		paths = append(paths, "verify.expected."+name)
+	}
+	return paths
+}
+
+func automationFinalAuditSummary(summary JSONObject, outcome string, audit JSONObject) JSONObject {
+	next := cloneObject(summary)
+	if stringValue(next["reason"], "") != "not-required" {
+		next["willWrite"] = true
+		next["written"] = audit["auditId"] != nil
+	}
+	next["outcome"] = outcome
+	if audit["auditId"] != nil {
+		next["audit"] = audit
+	}
+	if audit["auditError"] != nil {
+		next["auditError"] = audit["auditError"]
+	}
+	return next
+}
+
+func (runtime *Runtime) automationStepWriteAudit(tool ToolDefinition, plan automationPlan, args JSONObject, expectedPlanID string, idempotencyKey string, outcome string, auditSummary JSONObject, recoverySummary JSONObject, executionSummary JSONObject, stepResults []JSONObject, extra JSONObject) JSONObject {
+	if !plan.auditRequired {
+		return JSONObject{}
+	}
+	summary := JSONObject{
+		"outcome":              outcome,
+		"goal":                 stringValue(args["goal"], ""),
+		"planId":               plan.currentPlanID,
+		"expectedPlanId":       nullableString(expectedPlanID),
+		"planAccepted":         true,
+		"idempotencyKey":       nullableString(idempotencyKey),
+		"planSummary":          automationPlanSummary(plan.basePlanSummary, "ready", true, true, nil, "execute"),
+		"policyClassification": plan.policyClassification,
+		"sideEffects":          plan.sideEffects,
+		"auditRequired":        plan.auditRequired,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"stepsRun":             len(stepResults),
+		"stepResults":          stepResults,
+	}
+	addObjectFields(summary, extra)
+	audit, err := writeAuditRecord(runtime.env, JSONObject{
+		"action":     tool.Name,
+		"capability": tool.Capability,
+		"profile":    ResolveAutomationProfile(runtime.env),
+		"reason":     stringValue(args["reason"], stringValue(args["goal"], "automation.step")),
+		"summary":    summary,
+	})
+	if err != nil {
+		return JSONObject{"auditError": err.Error()}
+	}
+	return audit
 }
 
 func automationStepResult(index int, toolName string, result JSONObject) JSONObject {

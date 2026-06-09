@@ -1116,6 +1116,149 @@ func TestAutomationStepExecutesObserveOnlyPreview(t *testing.T) {
 	}
 }
 
+func TestAutomationStepExecutesPreviewExpectedVerification(t *testing.T) {
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": runtimeDir})
+	args := map[string]any{
+		"dryRun": true,
+		"resolve": map[string]any{
+			"kind":   "window-region",
+			"bounds": map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"verify": map[string]any{"expected": map[string]any{
+			"route":                  "window-region",
+			"actionType":             "preview",
+			"actionProvider":         "resolver",
+			"previewCaptureReliable": false,
+			"actionEligible":         false,
+			"minConfidence":          1,
+			"maxStalenessMs":         0,
+		}},
+		"budget":         map[string]any{"maxSteps": 3, "maxScreenshots": 0},
+		"idempotencyKey": "preview-verify-unit",
+	}
+	dryRun := runtime.RunTool("automation.step", args)
+	if dryRun["ok"] != true {
+		t.Fatalf("automation.step expected verification dryRun failed: %#v", dryRun)
+	}
+	planID := dryRun["data"].(JSONObject)["planId"].(string)
+	executeArgs := cloneObject(objectValue(args))
+	executeArgs["dryRun"] = false
+	executeArgs["expectedPlanId"] = planID
+
+	result := runtime.RunTool("automation.step", executeArgs)
+	if result["ok"] != true {
+		t.Fatalf("automation.step expected verification execution failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["verificationStatus"] != "passed" || data["verificationCheckCount"] != 7 || data["verificationFailedCount"] != 0 {
+		t.Fatalf("unexpected verification fields: %#v", data)
+	}
+	if data["auditRequired"] != true || stringValue(data["auditId"], "") == "" {
+		t.Fatalf("expected verification should write audit: %#v", data)
+	}
+	stepResults := data["stepResults"].([]JSONObject)
+	if len(stepResults) != 3 || stepResults[2]["tool"] != "automation.verify" || stepResults[2]["ok"] != true {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "completed" || execution["stepsRun"] != 3 || execution["lastStep"] != "automation.verify" {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+
+	replay := runtime.RunTool("automation.step", executeArgs)
+	if replay["ok"] != true {
+		t.Fatalf("automation.step replay failed: %#v", replay)
+	}
+	replayData := replay["data"].(JSONObject)
+	replayExecution := replayData["executionSummary"].(JSONObject)
+	replayRecovery := replayData["recoverySummary"].(JSONObject)
+	if replayData["replay"] != true || replayExecution["state"] != "replay" || replayRecovery["recoveryState"] != "use-replay" {
+		t.Fatalf("unexpected replay data: %#v", replayData)
+	}
+}
+
+func TestAutomationStepPreviewVerificationFailureDoesNotBindIdempotencyKey(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	failedArgs := map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind":   "window-region",
+			"bounds": map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"verify": map[string]any{"expected": map[string]any{
+			"route":                  "uia",
+			"minConfidence":          2,
+			"previewCaptureReliable": true,
+		}},
+		"budget":         map[string]any{"maxSteps": 3, "maxScreenshots": 0},
+		"idempotencyKey": "preview-verify-failure-unit",
+	}
+	failed := runtime.RunTool("automation.step", failedArgs)
+	if failed["ok"] != false {
+		t.Fatalf("automation.step verification should fail: %#v", failed)
+	}
+	errorObject := failed["error"].(JSONObject)
+	if errorObject["code"] != "verification_failed" {
+		t.Fatalf("error code = %v, want verification_failed", errorObject["code"])
+	}
+	evidence := failed["evidence"].(JSONObject)
+	if evidence["verificationStatus"] != "failed" || evidence["verificationFailedCount"] != 3 {
+		t.Fatalf("unexpected failure evidence: %#v", evidence)
+	}
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["action"] != "refine-verification" || recovery["recoveryState"] != "refine-verification" || recovery["nextInputPath"] != "verify.expected" {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+
+	fixedArgs := cloneObject(objectValue(failedArgs))
+	fixedArgs["verify"] = map[string]any{"expected": map[string]any{
+		"route":                  "window-region",
+		"minConfidence":          1,
+		"previewCaptureReliable": false,
+	}}
+	fixed := runtime.RunTool("automation.step", fixedArgs)
+	if fixed["ok"] != true {
+		t.Fatalf("fixed verification should not hit idempotency conflict after failed run: %#v", fixed)
+	}
+}
+
+func TestAutomationVerificationFailureCountIncludesCappedNames(t *testing.T) {
+	evaluation := evaluateAutomationVerification(JSONObject{
+		"route":                     "uia",
+		"actionEligible":            true,
+		"minConfidence":             2,
+		"maxStalenessMs":            0,
+		"previewCaptureReliable":    true,
+		"screenshotCaptureReliable": true,
+		"actionType":                "click",
+		"actionProvider":            "windows-host",
+		"pointerMoved":              true,
+		"pointerClicked":            true,
+		"foregroundChanged":         true,
+		"valueLength":               8,
+	}, JSONObject{
+		"route":          "window-region",
+		"actionEligible": false,
+		"confidence":     1,
+		"stalenessMs":    5,
+	}, JSONObject{}, "preview", JSONObject{
+		"type":            "preview",
+		"provider":        "resolver",
+		"captureReliable": false,
+	})
+
+	if evaluation["checkCount"] != 12 || evaluation["failedCount"] != 12 {
+		t.Fatalf("unexpected verification counts: %#v", evaluation)
+	}
+	failedNames := evaluation["failedCheckNames"].([]string)
+	if len(failedNames) != 8 || failedNames[0] != "route" || failedNames[7] != "actionProvider" {
+		t.Fatalf("unexpected capped failed names: %#v", failedNames)
+	}
+}
+
 func TestAutomationStepBlocksNonPreviewExecutionInGo(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
 	args := map[string]any{

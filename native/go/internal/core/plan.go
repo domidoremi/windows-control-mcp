@@ -521,11 +521,17 @@ func automationRecoveryState(action string, nextInputPath any, retryClass string
 	if action == "refresh-plan" {
 		return "refresh-plan"
 	}
+	if action == "use-replay" {
+		return "use-replay"
+	}
 	if action == "adjust-budget" {
 		if nextInputPath == "budget.maxScreenshots" {
 			return "adjust-screenshot-budget"
 		}
 		return "adjust-step-budget"
+	}
+	if action == "refine-verification" {
+		return "refine-verification"
 	}
 	if action == "refine-target" {
 		return "refine-tool-input"

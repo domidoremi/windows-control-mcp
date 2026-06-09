@@ -564,6 +564,47 @@ async function workflowNativeSmoke() {
     assert.equal(automationPreviewPayload.summary.auditRequired, false, "automation.step preview audit required");
     assert.equal(typeof automationPreviewPayload.summary.targetId, "string", "automation.step preview target id");
 
+    const automationVerifyPlan = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: true,
+        resolve: { kind: "window-region", bounds: { left: 3, top: 4, width: 20, height: 25 } },
+        action: { type: "preview" },
+        verify: { expected: { route: "window-region", actionType: "preview", actionProvider: "resolver", previewCaptureReliable: false } },
+        budget: { maxSteps: 3, maxScreenshots: 0 },
+        idempotencyKey: "native-go-smoke-preview-verify",
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationVerifyPlan.isError, false, "automation.step verify dryRun isError");
+    const automationVerifyPlanPayload = parsePayload(automationVerifyPlan, "automation.step verify dryRun");
+    assert.equal(automationVerifyPlanPayload.ok, true, "automation.step verify dryRun ok");
+    assert.equal(automationVerifyPlanPayload.summary.verificationStatus, "not-run", "automation.step verify dryRun verification status");
+    assert.equal(automationVerifyPlanPayload.summary.auditRequired, true, "automation.step verify dryRun audit required");
+
+    const automationVerify = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: false,
+        expectedPlanId: automationVerifyPlanPayload.summary.planId,
+        resolve: { kind: "window-region", bounds: { left: 3, top: 4, width: 20, height: 25 } },
+        action: { type: "preview" },
+        verify: { expected: { route: "window-region", actionType: "preview", actionProvider: "resolver", previewCaptureReliable: false } },
+        budget: { maxSteps: 3, maxScreenshots: 0 },
+        idempotencyKey: "native-go-smoke-preview-verify",
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationVerify.isError, false, "automation.step verify execute isError");
+    const automationVerifyPayload = parsePayload(automationVerify, "automation.step verify execute");
+    assert.equal(automationVerifyPayload.ok, true, "automation.step verify execute ok");
+    assert.equal(automationVerifyPayload.summary.verificationStatus, "passed", "automation.step verify status");
+    assert.equal(automationVerifyPayload.summary.verificationCheckCount, 4, "automation.step verify check count");
+    assert.equal(automationVerifyPayload.summary.stepsRun, 3, "automation.step verify stepsRun");
+    assert.equal(automationVerifyPayload.summary.stepSummary.runCount, 3, "automation.step verify run count");
+    assert.equal(automationVerifyPayload.summary.auditRequired, true, "automation.step verify audit required");
+    assert.equal(typeof automationVerifyPayload.evidence.auditId, "string", "automation.step verify audit id");
+
     const workflowPlan = await client.callTool({
       name: "workflow.run",
       arguments: {
@@ -608,7 +649,7 @@ async function workflowNativeSmoke() {
     assert.equal(executedWorkflowPayload.summary.executionSummary.state, "completed", "workflow.run execute state");
     assert.equal(typeof executedWorkflowPayload.evidence.auditId, "string", "workflow.run execute audit id");
 
-    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, automationPreviewPlanId: automationPreviewPlanPayload.summary.planId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
+    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, automationPreviewPlanId: automationPreviewPlanPayload.summary.planId, automationVerifyPlanId: automationVerifyPlanPayload.summary.planId, automationVerifyAuditId: automationVerifyPayload.evidence.auditId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
   });
 }
 
