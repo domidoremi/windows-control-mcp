@@ -530,6 +530,9 @@ func automationRecoveryState(action string, nextInputPath any, retryClass string
 		}
 		return "adjust-step-budget"
 	}
+	if action == "wait-and-retry" {
+		return "wait-for-screenshot-throttle"
+	}
 	if action == "refine-verification" {
 		return "refine-verification"
 	}

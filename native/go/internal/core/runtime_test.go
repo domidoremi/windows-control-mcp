@@ -1179,6 +1179,131 @@ func TestAutomationStepExecutesPreviewExpectedVerification(t *testing.T) {
 	}
 }
 
+func TestAutomationStepExecutesPreviewScreenshotVerification(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "screenshot.capture" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		var outputPath string
+		var windowHandleHash string
+		for index := 0; index < len(args)-1; index++ {
+			if args[index] == "--output" {
+				outputPath = args[index+1]
+			}
+			if args[index] == "--window-handle-hash" {
+				windowHandleHash = args[index+1]
+			}
+		}
+		if outputPath == "" || windowHandleHash != "unit-window-hash" {
+			t.Fatalf("unexpected screenshot args: %#v", args)
+		}
+		if err := os.WriteFile(outputPath, []byte("unit-png"), 0o644); err != nil {
+			t.Fatalf("write screenshot artifact: %v", err)
+		}
+		return JSONObject{
+			"provider":         "windows-host",
+			"mode":             "unit",
+			"captureMethod":    "unit-capture",
+			"captureReliable":  true,
+			"fallbackRequired": false,
+			"windowState":      "visible",
+			"windowHandleHash": windowHandleHash,
+			"left":             1,
+			"top":              2,
+			"width":            30,
+			"height":           40,
+		}, nil
+	}
+
+	runtimeDir := t.TempDir()
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": runtimeDir})
+	result := runtime.RunTool("automation.step", map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind":             "window-region",
+			"windowHandleHash": "unit-window-hash",
+			"bounds":           map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"verify": map[string]any{
+			"screenshot": true,
+			"expected": map[string]any{
+				"screenshotCaptureReliable": true,
+				"actionType":                "preview",
+			},
+		},
+		"budget": map[string]any{"maxSteps": 4, "maxScreenshots": 1},
+		"reason": "unit screenshot verification",
+	})
+	if result["ok"] != true {
+		t.Fatalf("automation.step screenshot verification failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	if data["verificationStatus"] != "passed" || data["verificationCheckCount"] != 2 || data["verificationFailedCount"] != 0 {
+		t.Fatalf("unexpected verification fields: %#v", data)
+	}
+	if data["auditRequired"] != true || stringValue(data["auditId"], "") == "" {
+		t.Fatalf("expected screenshot verification audit: %#v", data)
+	}
+	verification := data["verification"].(JSONObject)
+	screenshot := verification["screenshot"].(JSONObject)
+	if screenshot["captureReliable"] != true || stringValue(screenshot["artifactRef"], "") == "" {
+		t.Fatalf("unexpected screenshot verification payload: %#v", screenshot)
+	}
+	stepResults := data["stepResults"].([]JSONObject)
+	if len(stepResults) != 4 || stepResults[2]["tool"] != "screenshot.capture" || stepResults[3]["tool"] != "automation.verify" {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+	execution := data["executionSummary"].(JSONObject)
+	if execution["state"] != "completed" || execution["stepsRun"] != 4 || execution["lastStep"] != "automation.verify" {
+		t.Fatalf("unexpected execution summary: %#v", execution)
+	}
+}
+
+func TestAutomationStepScreenshotThrottleRecovery(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()})
+	runtime.lastScreenshotAt = NowMS() - 250
+
+	result := runtime.RunTool("automation.step", map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind":             "window-region",
+			"windowHandleHash": "unit-window-hash",
+			"bounds":           map[string]any{"left": 1, "top": 2, "width": 30, "height": 40},
+		},
+		"action": map[string]any{"type": "preview"},
+		"verify": map[string]any{
+			"screenshot": true,
+		},
+		"budget": map[string]any{"maxSteps": 3, "maxScreenshots": 1},
+		"reason": "unit screenshot throttle",
+	})
+	if result["ok"] != false {
+		t.Fatalf("automation.step screenshot throttle should fail: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "budget_exceeded" {
+		t.Fatalf("error code = %v, want budget_exceeded", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["action"] != "wait-and-retry" || recovery["recoveryState"] != "wait-for-screenshot-throttle" || recovery["nextRetryClass"] != "wait" {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+	if retryDelay, ok := recovery["retryDelayMs"].(int64); !ok || retryDelay <= 0 || retryDelay > screenshotMinIntervalMS {
+		t.Fatalf("unexpected retry delay: %#v", recovery["retryDelayMs"])
+	}
+	if recovery["retryBudgetHint"] != "screenshot.throttle" {
+		t.Fatalf("unexpected retry budget hint: %#v", recovery)
+	}
+	stepResults := evidence["stepResults"].([]JSONObject)
+	if len(stepResults) != 3 || stepResults[2]["tool"] != "screenshot.capture" || stepResults[2]["ok"] != false {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+}
+
 func TestAutomationStepPreviewVerificationFailureDoesNotBindIdempotencyKey(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
 	failedArgs := map[string]any{

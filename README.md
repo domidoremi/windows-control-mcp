@@ -28,8 +28,8 @@ The project scope is local automation on trusted Windows desktops. It must not b
 
 ### Native Rewrite Status
 
-- `native/go` is the default local Go control-plane path for MCP stdio initialization, tool catalog publication, response shaping, policy gating, `provider.health`, host-backed read probes, `automation.step` dry-run, observe-only preview execution, expected preview verification, and `workflow.run` dry-run/execution planning.
-- Native Go `automation.step` execution currently accepts only observe-only preview plans without screenshots or side-effect actions; expected preview verification is supported. Other action types must return an explicit native boundary failure until their provider routes are ported and validated.
+- `native/go` is the default local Go control-plane path for MCP stdio initialization, tool catalog publication, response shaping, policy gating, `provider.health`, host-backed read probes, `automation.step` dry-run, observe-only preview execution, expected preview verification, screenshot verification, and `workflow.run` dry-run/execution planning.
+- Native Go `automation.step` execution currently accepts preview plans with expected verification and Host-backed screenshot verification, but still excludes side-effect actions. Other action types must return an explicit native boundary failure until their provider routes are ported and validated.
 - Current local acceptance evidence is `go test ./...`, `corepack pnpm smoke:native-go`, and `corepack pnpm check:all`.
 - Hidden intrusive host actions are ported through the existing Windows Host command route in Go and remain gated by automation profile or explicit env plus acknowledgement evidence. DOM provider actions, Maa pipeline actions, and optional semantic actions must return explicit native boundary failures from Go until their providers are ported and validated. Generic `not-ported` catalog fallthrough is not an accepted state.
 - The .NET Windows Host remains the screenshot/window/clipboard/UIA provider boundary. Rust or another native-host replacement is a future migration slice and must not be treated as complete without separate host-provider validation.

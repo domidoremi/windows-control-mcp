@@ -530,6 +530,13 @@ func pushOptionalArg(args *[]string, flag string, value any) {
 	}
 }
 
+func targetWindowHandleHash(args JSONObject, query JSONObject) string {
+	if handleHash := stringValue(args["windowHandleHash"], ""); handleHash != "" {
+		return handleHash
+	}
+	return stringValue(query["windowHandleHash"], "")
+}
+
 func hasUiaSelector(query JSONObject) bool {
 	for _, key := range []string{"name", "automationId", "controlType", "className"} {
 		if strings.TrimSpace(stringValue(query[key], "")) != "" {
@@ -602,7 +609,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 	}
 	artifactPath := filepath.Join(artifactDir, artifactID+".png")
 
-	payload, err := RunHostCommand(runtime.env, "screenshot.capture", "--output", artifactPath, "--window-handle-hash", windowHandleHash)
+	payload, err := hostCommandRunner(runtime.env, "screenshot.capture", "--output", artifactPath, "--window-handle-hash", windowHandleHash)
 	if err != nil {
 		code := "provider_unavailable"
 		nextAction := "Start or build the Windows host, then retry with a current windowHandleHash."
@@ -682,6 +689,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		x := numberValue(query["x"], nan())
 		y := numberValue(query["y"], nan())
 		guard, _ := asObject(args["guardBounds"])
+		windowHandleHash := targetWindowHandleHash(args, query)
 		left := numberValue(guard["left"], nan())
 		top := numberValue(guard["top"], nan())
 		width := numberValue(guard["width"], nan())
@@ -708,9 +716,11 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"stalenessMs":       0,
 			"revalidationToken": TraceID(),
 			"actionEligible":    false,
+			"windowHandleHash":  nullableString(windowHandleHash),
 			"targetWindowEvidence": JSONObject{
-				"captureReliable": false,
-				"reason":          "Coordinate targets require intrusive pointer capability for action.",
+				"captureReliable":  false,
+				"windowHandleHash": nullableString(windowHandleHash),
+				"reason":           "Coordinate targets require intrusive pointer capability for action.",
 			},
 		}
 		runtime.targets[targetID] = data
@@ -721,6 +731,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		})
 	case "window-region":
 		bounds, _ := asObject(args["bounds"])
+		windowHandleHash := targetWindowHandleHash(args, query)
 		left := numberValue(bounds["left"], nan())
 		top := numberValue(bounds["top"], nan())
 		width := numberValue(bounds["width"], nan())
@@ -740,9 +751,11 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"stalenessMs":       0,
 			"revalidationToken": TraceID(),
 			"actionEligible":    false,
+			"windowHandleHash":  nullableString(windowHandleHash),
 			"targetWindowEvidence": JSONObject{
-				"captureReliable": false,
-				"reason":          "Region targets are preview-only unless a semantic provider revalidates them.",
+				"captureReliable":  false,
+				"windowHandleHash": nullableString(windowHandleHash),
+				"reason":           "Region targets are preview-only unless a semantic provider revalidates them.",
 			},
 		}
 		runtime.targets[targetID] = data
@@ -1469,10 +1482,10 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 		}
 	}
 	if !dryRun {
-		if plan.actionType == "preview" && plan.plannedScreenshots == 0 && len(plan.sideEffects) == 0 {
+		if plan.actionType == "preview" && automationStepPreviewExecutionSupported(plan) {
 			return runtime.automationStepExecutePreview(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, recoverySummary, plannedTools)
 		}
-		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for observe-only preview actions.", "Use dryRun=true for planning, or restrict execution to action.type=preview without screenshot or side-effect actions.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for preview actions and screenshot verification.", "Use dryRun=true for planning, or restrict execution to action.type=preview without side-effect actions beyond screenshot verification.", JSONObject{
 			"automationProfile":    ResolveAutomationProfile(runtime.env),
 			"nativeStatus":         "preview-only-executor",
 			"planId":               plan.currentPlanID,
@@ -1534,9 +1547,24 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 	return Success(tool, startedAt, data, evidence)
 }
 
+func automationStepPreviewExecutionSupported(plan automationPlan) bool {
+	if plan.plannedScreenshots > 1 {
+		return false
+	}
+	for _, sideEffect := range plan.sideEffects {
+		if sideEffect != "screenshotCapture" {
+			return false
+		}
+	}
+	return true
+}
+
 func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, recoverySummary JSONObject, plannedTools []string) JSONObject {
 	resolveTool := ToolByName["target.resolve"]
 	previewTool := ToolByName["target.preview"]
+	screenshotTool := ToolByName["screenshot.capture"]
+	verifyArgs := objectValue(args["verify"])
+	expectedVerification := objectValue(verifyArgs["expected"])
 	resolveArgs := cloneObject(objectValue(args["resolve"]))
 	resolveResult := runtime.targetResolve(resolveTool, NowMS(), resolveArgs)
 	stepResults := []JSONObject{
@@ -1600,7 +1628,32 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 	actionResult["targetId"] = targetID
 	actionResult["captureReliable"] = nullable(providerEvidence["captureReliable"])
 	verification := JSONObject{}
-	verificationEvaluation := evaluateAutomationVerification(objectValue(objectValue(args["verify"])["expected"]), resolvedTarget, verification, plan.actionType, actionResult)
+	if verifyArgs["screenshot"] == true {
+		screenshotArgs := JSONObject{
+			"targetId":        targetID,
+			"includePixels":   verifyArgs["includeScreenshotPixels"] == true,
+			"reason":          stringValue(args["reason"], stringValue(args["goal"], "automation.step")),
+			"evidenceLevel":   "debug",
+			"maxOutputTokens": args["maxOutputTokens"],
+		}
+		if windowHandleHash := stringValue(resolveData["windowHandleHash"], ""); windowHandleHash != "" {
+			screenshotArgs["windowHandleHash"] = windowHandleHash
+		}
+		screenshotResult := runtime.screenshotCapture(screenshotTool, NowMS(), screenshotArgs)
+		stepResults = append(stepResults, automationStepResult(len(stepResults), "screenshot.capture", screenshotResult))
+		if screenshotResult["ok"] != true {
+			return runtime.automationStepScreenshotFailure(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, plannedTools, stepResults, resolvedTarget, actionResult, verification, screenshotResult)
+		}
+		screenshotData, _ := asObject(screenshotResult["data"])
+		verification["screenshot"] = JSONObject{
+			"provider":         stringValue(screenshotResult["provider"], ""),
+			"artifactRef":      nullable(screenshotData["artifactRef"]),
+			"bytes":            nullable(screenshotData["bytes"]),
+			"captureReliable":  nullable(screenshotData["captureReliable"]),
+			"fallbackRequired": nullable(screenshotData["fallbackRequired"]),
+		}
+	}
+	verificationEvaluation := evaluateAutomationVerification(expectedVerification, resolvedTarget, verification, plan.actionType, actionResult)
 	verification["status"] = verificationEvaluation["status"]
 	verification["checks"] = verificationEvaluation["checks"]
 	verification["checkCount"] = verificationEvaluation["checkCount"]
@@ -1759,9 +1812,92 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 	evidence := cloneObject(data)
 	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
 	evidence["serial"] = true
-	evidence["nativeStatus"] = "observe-only-preview-executor"
+	evidence["nativeStatus"] = automationStepPreviewNativeStatus(plan)
 	evidence["route"] = stringValue(resolvedTarget["route"], "")
 	return Success(tool, startedAt, data, evidence)
+}
+
+func (runtime *Runtime) automationStepScreenshotFailure(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, plannedTools []string, stepResults []JSONObject, resolvedTarget JSONObject, actionResult JSONObject, verification JSONObject, screenshotResult JSONObject) JSONObject {
+	code := errorCode(screenshotResult)
+	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "stopped", "screenshot.capture", code)
+	executionSummary["stepsRun"] = len(stepResults)
+	executionSummary["stoppedAt"] = len(stepResults) - 1
+	executionSummary["lastStep"] = "screenshot.capture"
+
+	recoverySummary := automationRecoverySummary("inspect-step-results", code, false, nil, nil, false, map[bool]string{true: "provider-health", false: "inspect"}[code == "provider_unavailable"])
+	recoverySummary["failedStep"] = "screenshot.capture"
+	recoverySummary["nextInputPaths"] = []string{}
+	recoverySummary["retryDelayMs"] = nil
+	recoverySummary["retryBudgetHint"] = nil
+	if retryDelay, ok := retryDelayMsFromEvidence(objectValue(screenshotResult["evidence"])); code == "budget_exceeded" && ok {
+		recoverySummary = automationRecoverySummary("wait-and-retry", code, false, nil, nil, false, "wait")
+		recoverySummary["failedStep"] = "screenshot.capture"
+		recoverySummary["nextInputPaths"] = []string{"budget.maxScreenshots"}
+		recoverySummary["retryDelayMs"] = retryDelay
+		recoverySummary["retryBudgetHint"] = "screenshot.throttle"
+	}
+
+	auditSummary := automationAuditSummary(plan.auditRequired, map[bool]string{true: "written", false: "not-required"}[plan.auditRequired], map[bool]string{true: "failure", false: "not-required"}[plan.auditRequired])
+	audit := runtime.automationStepWriteAudit(tool, plan, args, expectedPlanID, idempotencyKey, "failure", auditSummary, recoverySummary, executionSummary, stepResults, JSONObject{
+		"targetId":       resolvedTarget["targetId"],
+		"route":          resolvedTarget["route"],
+		"resolvedTarget": resolvedTarget,
+		"actionResult":   actionResult,
+		"verification":   verification,
+		"stoppedAt":      len(stepResults) - 1,
+		"errorCode":      code,
+	})
+	auditSummary = automationFinalAuditSummary(auditSummary, "failure", audit)
+
+	evidence := JSONObject{
+		"automationProfile":    ResolveAutomationProfile(runtime.env),
+		"nativeStatus":         automationStepPreviewNativeStatus(plan),
+		"planId":               plan.currentPlanID,
+		"expectedPlanId":       nullableString(expectedPlanID),
+		"planAccepted":         true,
+		"idempotencyKey":       nullableString(idempotencyKey),
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"plannedStepResults":   plan.plannedStepResults,
+		"stepResults":          stepResults,
+		"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+		"policyClassification": plan.policyClassification,
+		"planSummary":          planSummary,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+		"resolvedTarget":       resolvedTarget,
+		"actionResult":         actionResult,
+		"verification":         verification,
+		"auditRequired":        plan.auditRequired,
+		"targetId":             resolvedTarget["targetId"],
+		"route":                resolvedTarget["route"],
+		"stoppedAt":            len(stepResults) - 1,
+		"errorCode":            code,
+	}
+	addObjectFields(evidence, audit)
+	return Failure(tool, startedAt, code, "automation.step stopped during screenshot verification.", "Inspect stepResults, refine the target or provider configuration, then retry.", evidence, true)
+}
+
+func automationStepPreviewNativeStatus(plan automationPlan) string {
+	if plan.plannedScreenshots > 0 {
+		return "preview-screenshot-verification-executor"
+	}
+	return "observe-only-preview-executor"
+}
+
+func retryDelayMsFromEvidence(evidence JSONObject) (int64, bool) {
+	minIntervalMs := numberValue(evidence["minIntervalMs"], nan())
+	elapsedMs := numberValue(evidence["elapsedMs"], nan())
+	if !allFinite(minIntervalMs, elapsedMs) {
+		return 0, false
+	}
+	delay := math.Ceil(minIntervalMs - elapsedMs)
+	if delay < 0 {
+		delay = 0
+	}
+	return int64(delay), true
 }
 
 func automationResolvedTarget(resolveData JSONObject) JSONObject {

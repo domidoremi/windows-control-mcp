@@ -605,6 +605,53 @@ async function workflowNativeSmoke() {
     assert.equal(automationVerifyPayload.summary.auditRequired, true, "automation.step verify audit required");
     assert.equal(typeof automationVerifyPayload.evidence.auditId, "string", "automation.step verify audit id");
 
+    const automationScreenshotActive = await client.callTool({ name: "window.active", arguments: { evidenceLevel: "debug" } });
+    assert.equal(automationScreenshotActive.isError, false, "automation.step screenshot window.active isError");
+    const automationScreenshotActivePayload = parsePayload(automationScreenshotActive, "automation.step screenshot window.active");
+    const automationScreenshotHandleHash = automationScreenshotActivePayload.data.active?.handleHash;
+    assert.equal(typeof automationScreenshotHandleHash, "string", "automation.step screenshot active handle");
+
+    const automationScreenshotPlan = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: true,
+        resolve: { kind: "window-region", windowHandleHash: automationScreenshotHandleHash, bounds: { left: 4, top: 5, width: 24, height: 28 } },
+        action: { type: "preview" },
+        verify: { screenshot: true, expected: { actionType: "preview", screenshotCaptureReliable: false } },
+        budget: { maxSteps: 4, maxScreenshots: 1 },
+        idempotencyKey: "native-go-smoke-preview-screenshot",
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationScreenshotPlan.isError, false, "automation.step screenshot dryRun isError");
+    const automationScreenshotPlanPayload = parsePayload(automationScreenshotPlan, "automation.step screenshot dryRun");
+    assert.equal(automationScreenshotPlanPayload.ok, true, "automation.step screenshot dryRun ok");
+    assert.equal(automationScreenshotPlanPayload.summary.auditRequired, true, "automation.step screenshot dryRun audit required");
+    assert.equal(automationScreenshotPlanPayload.summary.plannedScreenshots, 1, "automation.step screenshot dryRun planned screenshots");
+
+    const automationScreenshot = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: false,
+        expectedPlanId: automationScreenshotPlanPayload.summary.planId,
+        resolve: { kind: "window-region", windowHandleHash: automationScreenshotHandleHash, bounds: { left: 4, top: 5, width: 24, height: 28 } },
+        action: { type: "preview" },
+        verify: { screenshot: true, expected: { actionType: "preview", screenshotCaptureReliable: false } },
+        budget: { maxSteps: 4, maxScreenshots: 1 },
+        idempotencyKey: "native-go-smoke-preview-screenshot",
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationScreenshot.isError, false, "automation.step screenshot execute isError");
+    const automationScreenshotPayload = parsePayload(automationScreenshot, "automation.step screenshot execute");
+    assert.equal(automationScreenshotPayload.ok, true, "automation.step screenshot execute ok");
+    assert.equal(automationScreenshotPayload.summary.verificationStatus, "passed", "automation.step screenshot verification status");
+    assert.equal(automationScreenshotPayload.summary.verificationCheckCount, 2, "automation.step screenshot verification check count");
+    assert.equal(automationScreenshotPayload.summary.stepsRun, 4, "automation.step screenshot stepsRun");
+    assert.equal(automationScreenshotPayload.summary.stepSummary.runCount, 4, "automation.step screenshot run count");
+    assert.equal(automationScreenshotPayload.summary.auditRequired, true, "automation.step screenshot audit required");
+    assert.equal(typeof automationScreenshotPayload.evidence.auditId, "string", "automation.step screenshot audit id");
+
     const workflowPlan = await client.callTool({
       name: "workflow.run",
       arguments: {
@@ -649,7 +696,7 @@ async function workflowNativeSmoke() {
     assert.equal(executedWorkflowPayload.summary.executionSummary.state, "completed", "workflow.run execute state");
     assert.equal(typeof executedWorkflowPayload.evidence.auditId, "string", "workflow.run execute audit id");
 
-    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, automationPreviewPlanId: automationPreviewPlanPayload.summary.planId, automationVerifyPlanId: automationVerifyPlanPayload.summary.planId, automationVerifyAuditId: automationVerifyPayload.evidence.auditId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
+    return { workflowToolCount: names.length, automationPlanId: automationPayload.summary.planId, automationPreviewPlanId: automationPreviewPlanPayload.summary.planId, automationVerifyPlanId: automationVerifyPlanPayload.summary.planId, automationVerifyAuditId: automationVerifyPayload.evidence.auditId, automationScreenshotPlanId: automationScreenshotPlanPayload.summary.planId, automationScreenshotAuditId: automationScreenshotPayload.evidence.auditId, workflowPlanId: workflowPayload.summary.planId, workflowAuditId: executedWorkflowPayload.evidence.auditId };
   });
 }
 
