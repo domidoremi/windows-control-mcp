@@ -247,7 +247,7 @@ func (runtime *Runtime) providerHealth(tool ToolDefinition, startedAt int64, arg
 		{"provider": "core", "status": "available", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"nativeRuntime": "go"}},
 		{"provider": "windows-host", "status": hostStatus(runtime.env), "latencyMs": 0, "warnings": hostWarnings(runtime.env), "evidence": JSONObject{"hostDll": HostDLLPath(runtime.env), "hostBuilt": fileExists(HostDLLPath(runtime.env)), "hostTransport": runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")}},
 		{"provider": "agent", "status": "disabled", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"agentAutoStart": false}},
-		{"provider": "dom", "status": providerStatusFromEnv(runtime.env, "WINDOWS_CONTROL_MCP_CDP_ENDPOINT"), "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != ""}},
+		runtime.domProviderStatus(),
 		{"provider": "maa", "status": providerStatusFromEnv(runtime.env, "WINDOWS_CONTROL_MCP_MAA_MOCK"), "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"mockConfigured": runtime.env["WINDOWS_CONTROL_MCP_MAA_MOCK"] == "1"}},
 	}
 	if len(requested) > 0 {
@@ -605,7 +605,18 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			"nativeRuntime":    "go",
 		}, false)
 	}
-	if targetID != "" && windowHandleHash == "" {
+	isDomTarget := strings.HasPrefix(targetID, "dom:")
+	if isDomTarget && !hasRememberedTarget {
+		return Failure(tool, startedAt, "stale_target", "DOM screenshot target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before screenshot.capture.", JSONObject{
+			"provider":         "dom",
+			"targetId":         targetID,
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"captureMethod":    "none",
+			"nativeRuntime":    "go",
+		}, true)
+	}
+	if targetID != "" && windowHandleHash == "" && !isDomTarget {
 		return Failure(tool, startedAt, "validation_failed", "Native Go screenshot.capture requires a target with windowHandleHash or an explicit windowHandleHash.", "Pass a windowHandleHash from window.list/window.active. Semantic target capture requires a native Go capture-route port before it can run.", JSONObject{
 			"provider":         "capture-router",
 			"targetId":         targetID,
@@ -642,6 +653,61 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		}, true)
 	}
 	artifactPath := filepath.Join(artifactDir, artifactID+".png")
+
+	if isDomTarget {
+		payload, err := domCapture(runtime.env, rememberedTarget, artifactPath)
+		if err != nil {
+			evidence := JSONObject{
+				"provider":         "dom",
+				"artifactPath":     artifactPath,
+				"targetId":         targetID,
+				"windowState":      "unknown",
+				"captureMethod":    "none",
+				"captureReliable":  false,
+				"fallbackRequired": true,
+				"nativeRuntime":    "go",
+			}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Start the DOM/CDP provider, re-resolve the target, or refine page constraints.", evidence, true)
+		}
+		runtime.lastScreenshotAt = now
+		fileInfo, statErr := os.Stat(artifactPath)
+		bytes := numberValue(payload["bytes"], 0)
+		if statErr == nil {
+			bytes = float64(fileInfo.Size())
+		}
+		data := JSONObject{
+			"artifactRef":      "wcm-artifact://" + artifactID,
+			"artifactPath":     artifactPath,
+			"bytes":            bytes,
+			"windowState":      stringValue(payload["windowState"], "content-captured"),
+			"captureMethod":    stringValue(payload["captureMethod"], "cdp-page-capture"),
+			"captureReliable":  payload["captureReliable"] == true,
+			"stalenessMs":      0,
+			"fallbackRequired": payload["fallbackRequired"] == true,
+			"providerEvidence": JSONObject{
+				"provider":         "dom",
+				"mode":             stringValue(payload["mode"], "cdp"),
+				"bounds":           JSONObject{"left": payload["left"], "top": payload["top"], "width": payload["width"], "height": payload["height"]},
+				"windowHandleHash": nil,
+				"targetId":         targetID,
+				"fallbackRequired": payload["fallbackRequired"] == true,
+				"page":             nullable(payload["page"]),
+			},
+		}
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":         "dom",
+			"artifactRef":      "wcm-artifact://" + artifactID,
+			"artifactPath":     artifactPath,
+			"captureReliable":  payload["captureReliable"] == true,
+			"captureMethod":    stringValue(payload["captureMethod"], "cdp-page-capture"),
+			"windowState":      stringValue(payload["windowState"], "content-captured"),
+			"fallbackRequired": payload["fallbackRequired"] == true,
+			"mode":             stringValue(payload["mode"], "cdp"),
+			"nativeRuntime":    "go",
+			"targetId":         targetID,
+		})
+	}
 
 	payload, err := hostCommandRunner(runtime.env, "screenshot.capture", "--output", artifactPath, "--window-handle-hash", windowHandleHash)
 	if err != nil {
@@ -718,6 +784,9 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	kind := stringValue(args["kind"], "")
 	query, _ := asObject(args["query"])
+	if query == nil {
+		query = JSONObject{}
+	}
 	switch kind {
 	case "point":
 		x := numberValue(query["x"], nan())
@@ -798,6 +867,47 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"bounds":        bounds,
 			"nativeRuntime": "go",
 		})
+	case "dom":
+		domTool := ToolByName["dom.find"]
+		if !IsToolEnabled(domTool, runtime.env) {
+			return Failure(tool, startedAt, "provider_unavailable", "DOM provider is disabled.", "Set WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1 and WINDOWS_CONTROL_MCP_CDP_ENDPOINT for a trusted profile.", JSONObject{
+				"provider":           "dom",
+				"query":              query,
+				"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+				"automationProfile":  ResolveAutomationProfile(runtime.env),
+				"nativeRuntime":      "go",
+			}, true)
+		}
+		target, err := domFindTarget(runtime.env, query)
+		if err != nil {
+			evidence := JSONObject{
+				"provider":           "dom",
+				"query":              query,
+				"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+				"automationProfile":  ResolveAutomationProfile(runtime.env),
+				"nativeRuntime":      "go",
+			}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "target_not_found"), err.Error(), "Check provider.health for DOM/CDP status, then refine selector/text/role or add pageId/pageUrl/pageTitle.", evidence, true)
+		}
+		targetID := stringValue(target["targetId"], "")
+		data := cloneObject(target)
+		data["targetId"] = targetID
+		data["route"] = "dom"
+		data["bounds"] = nullable(target["bounds"])
+		data["confidence"] = 0.95
+		data["stalenessMs"] = 0
+		data["revalidationToken"] = TraceID()
+		data["actionEligible"] = true
+		data["targetWindowEvidence"] = JSONObject{"captureReliable": true, "provider": "dom", "page": nullable(target["page"])}
+		data["dom"] = cloneObject(target)
+		runtime.targets[targetID] = data
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":           "dom",
+			"query":              query,
+			"endpointConfigured": true,
+			"nativeRuntime":      "go",
+		})
 	case "uia":
 		if !hasUiaSelector(query) {
 			return Failure(tool, startedAt, "validation_failed", "UIA targets require name, automationId, controlType, or className.", "Provide a bounded UIA selector; use windowHandleHash only to scope an otherwise specific query.", JSONObject{
@@ -873,7 +983,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"nativeRuntime": "go",
 		})
 	default:
-		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, or uia in the native Go path. Remaining semantic providers require native provider ports before execution.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, dom, or uia in the native Go path. Remaining semantic providers require native provider ports before execution.", JSONObject{
 			"kind":          kind,
 			"nativeStatus":  "partial-target-resolver",
 			"nativeRuntime": "go",
@@ -894,6 +1004,13 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 	}
 	target, ok := runtime.targets[targetID]
 	if !ok {
+		if strings.HasPrefix(targetID, "dom:") {
+			return Failure(tool, startedAt, "stale_target", "DOM target preview requires a current resolved target id.", "Call target.resolve kind=dom immediately before target.preview.", JSONObject{
+				"provider":      "dom",
+				"targetId":      targetID,
+				"nativeRuntime": "go",
+			}, true)
+		}
 		if strings.HasPrefix(targetID, "point:") {
 			parts := strings.Split(targetID, ":")
 			if len(parts) >= 3 {
@@ -917,6 +1034,8 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 		provider = "point-guard"
 	} else if strings.HasPrefix(targetID, "uia:") {
 		provider = "windows-host"
+	} else if strings.HasPrefix(targetID, "dom:") {
+		provider = "dom"
 	}
 	providerEvidence, ok := asObject(target["targetWindowEvidence"])
 	if !ok {
@@ -945,6 +1064,34 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 			"pointerMoved":  false,
 			"nativeRuntime": "go",
 		}, true)
+	}
+	if strings.HasPrefix(targetID, "dom:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "DOM click target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.click.", JSONObject{
+				"provider":      "dom",
+				"targetId":      targetID,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		action, err := domClick(runtime.env, target)
+		if err != nil {
+			evidence := JSONObject{"provider": "dom", "targetId": targetID, "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Check DOM provider health and re-resolve the target before retrying.", evidence, true)
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "dom",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "dom",
+			"targetId":          targetID,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              "cdp",
+			"nativeRuntime":     "go",
+		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
 		target, ok := runtime.targets[targetID]
@@ -1019,6 +1166,39 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 			"pointerMoved":  false,
 			"nativeRuntime": "go",
 		}, true)
+	}
+	if strings.HasPrefix(targetID, "dom:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "DOM scroll target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.scroll.", JSONObject{
+				"provider":      "dom",
+				"targetId":      targetID,
+				"direction":     direction,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		action, err := domScroll(runtime.env, target, direction, amount)
+		if err != nil {
+			evidence := JSONObject{"provider": "dom", "targetId": targetID, "direction": direction, "amount": amount, "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Check DOM provider health and re-resolve the target before retrying.", evidence, true)
+		}
+		actualDirection := stringValue(action["direction"], direction)
+		actualAmount := int(numberValue(action["amount"], float64(amount)))
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "dom",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "dom",
+			"targetId":          targetID,
+			"direction":         actualDirection,
+			"amount":            actualAmount,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              "cdp",
+			"nativeRuntime":     "go",
+		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
 		target, ok := runtime.targets[targetID]
@@ -1106,6 +1286,37 @@ func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, arg
 			"nativeRuntime": "go",
 		}, false)
 	}
+	if strings.HasPrefix(targetID, "dom:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "DOM setValue target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.setValue.", JSONObject{
+				"provider":      "dom",
+				"targetId":      targetID,
+				"valueLength":   len(value),
+				"nativeRuntime": "go",
+			}, true)
+		}
+		action, err := domSetValue(runtime.env, target, value)
+		if err != nil {
+			evidence := JSONObject{"provider": "dom", "targetId": targetID, "valueLength": len(value), "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Check DOM provider health, re-resolve the target, or use a target with value/contenteditable support.", evidence, true)
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":      action,
+			"route":       "dom",
+			"targetId":    targetID,
+			"valueLength": len(value),
+		}, JSONObject{
+			"provider":          "dom",
+			"targetId":          targetID,
+			"valueLength":       len(value),
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              "cdp",
+			"nativeRuntime":     "go",
+		})
+	}
 	if strings.HasPrefix(targetID, "uia:") {
 		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "setValue", "uia.setValue", "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.")
 	}
@@ -1128,6 +1339,37 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 			"valueLength":   len(value),
 			"nativeRuntime": "go",
 		}, false)
+	}
+	if strings.HasPrefix(targetID, "dom:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "DOM select target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.select.", JSONObject{
+				"provider":      "dom",
+				"targetId":      targetID,
+				"valueLength":   len(value),
+				"nativeRuntime": "go",
+			}, true)
+		}
+		action, err := domSelect(runtime.env, target, value)
+		if err != nil {
+			evidence := JSONObject{"provider": "dom", "targetId": targetID, "valueLength": len(value), "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, domErrorEvidence(err))
+			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Check DOM provider health, re-resolve the target, or use a select element with a matching option.", evidence, true)
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":      action,
+			"route":       "dom",
+			"targetId":    targetID,
+			"valueLength": len(value),
+		}, JSONObject{
+			"provider":          "dom",
+			"targetId":          targetID,
+			"valueLength":       len(value),
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              "cdp",
+			"nativeRuntime":     "go",
+		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
 		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "select", "uia.select", "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.")
@@ -1233,16 +1475,74 @@ func (runtime *Runtime) domFind(tool ToolDefinition, startedAt int64, args JSONO
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go dom.find does not yet include the CDP DOM provider.", "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT after the DOM provider is ported and validated in Go.", JSONObject{
-		"provider":           "dom",
-		"selector":           nullableString(selector),
-		"text":               nullableString(text),
-		"role":               nullableString(role),
-		"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
-		"automationProfile":  ResolveAutomationProfile(runtime.env),
-		"nativeStatus":       "provider-not-ported",
-		"nativeRuntime":      "go",
-	}, true)
+	target, err := domFindTarget(runtime.env, args)
+	if err != nil {
+		evidence := JSONObject{
+			"provider":           "dom",
+			"selector":           nullableString(selector),
+			"text":               nullableString(text),
+			"role":               nullableString(role),
+			"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+			"automationProfile":  ResolveAutomationProfile(runtime.env),
+			"nativeRuntime":      "go",
+		}
+		addObjectFields(evidence, domErrorEvidence(err))
+		return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Set WINDOWS_CONTROL_MCP_CDP_ENDPOINT to a live CDP endpoint and refine selector/text/role/page constraints.", evidence, true)
+	}
+	targetID := stringValue(target["targetId"], "")
+	target["actionEligible"] = true
+	target["targetWindowEvidence"] = JSONObject{"captureReliable": true, "provider": "dom", "page": nullable(target["page"])}
+	runtime.targets[targetID] = target
+	return Success(tool, startedAt, JSONObject{
+		"target": target,
+	}, JSONObject{
+		"provider":      "dom",
+		"selector":      nullableString(selector),
+		"text":          nullableString(text),
+		"role":          nullableString(role),
+		"nativeRuntime": "go",
+	})
+}
+
+func (runtime *Runtime) domProviderStatus() JSONObject {
+	if !IsToolEnabled(ToolByName["dom.find"], runtime.env) {
+		return JSONObject{
+			"provider":  "dom",
+			"status":    "disabled",
+			"latencyMs": 0,
+			"warnings":  []string{"DOM provider is disabled by default."},
+			"evidence": JSONObject{
+				"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+				"automationProfile":  ResolveAutomationProfile(runtime.env),
+				"nativeRuntime":      "go",
+			},
+		}
+	}
+	started := NowMS()
+	health, err := domHealth(runtime.env)
+	if err != nil {
+		evidence := JSONObject{
+			"endpointConfigured": runtime.env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+			"automationProfile":  ResolveAutomationProfile(runtime.env),
+			"nativeRuntime":      "go",
+		}
+		addObjectFields(evidence, domErrorEvidence(err))
+		return JSONObject{
+			"provider":  "dom",
+			"status":    "unavailable",
+			"latencyMs": NowMS() - started,
+			"warnings":  []string{err.Error()},
+			"evidence":  evidence,
+		}
+	}
+	health["nativeRuntime"] = "go"
+	return JSONObject{
+		"provider":  "dom",
+		"status":    "available",
+		"latencyMs": NowMS() - started,
+		"warnings":  []string{},
+		"evidence":  health,
+	}
 }
 
 func (runtime *Runtime) windowFocus(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {

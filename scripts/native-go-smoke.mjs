@@ -474,10 +474,10 @@ async function hiddenBoundarySmoke() {
     assert.equal(names.includes("audit.query"), false, "audit.query remains explicit env-only in dev-auto");
 
     const cases = [
-      { name: "dom.find", arguments: { selector: "#unit" }, nativeStatus: "provider-not-ported" },
-      { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
-      { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
-      { name: "maa.run", arguments: { pipeline: {}, dryRun: true }, nativeStatus: "provider-not-ported" }
+      { name: "dom.find", arguments: { selector: "#unit" }, errorCode: "provider_unavailable", provider: "dom", endpointConfigured: false },
+      { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 },
+      { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 },
+      { name: "maa.run", arguments: { pipeline: {}, dryRun: true }, errorCode: "provider_unavailable", provider: "maa", nativeStatus: "provider-not-ported" }
     ];
 
     for (const item of cases) {
@@ -486,8 +486,21 @@ async function hiddenBoundarySmoke() {
       const payload = parsePayload(result, `${item.name} boundary`);
       assert.equal(payload.ok, false, `${item.name} boundary ok`);
       assert.notEqual(payload.error.message.includes("No native Go handler registered"), true, `${item.name} must not use generic not-ported handler`);
-      assert.equal(payload.evidence.nativeStatus, item.nativeStatus, `${item.name} nativeStatus`);
+      assert.equal(payload.error.code, item.errorCode, `${item.name} error code`);
+      assert.equal(payload.evidence.provider, item.provider, `${item.name} provider`);
       assert.equal(payload.evidence.nativeRuntime, "go", `${item.name} native runtime`);
+      if (Object.hasOwn(item, "endpointConfigured")) {
+        assert.equal(payload.evidence.endpointConfigured, item.endpointConfigured, `${item.name} endpoint configured`);
+      }
+      if (Object.hasOwn(item, "valueLength")) {
+        assert.equal(payload.evidence.valueLength, item.valueLength, `${item.name} valueLength`);
+      }
+      if (item.nativeStatus) {
+        assert.equal(payload.evidence.nativeStatus, item.nativeStatus, `${item.name} nativeStatus`);
+      } else {
+        assert.notEqual(payload.evidence.nativeStatus, "provider-not-ported", `${item.name} old provider nativeStatus`);
+      }
+      assert.notEqual(payload.evidence.nativeStatus, "provider-action-not-ported", `${item.name} old provider-action nativeStatus`);
       assert.notEqual(payload.evidence.nativeStatus, "not-ported", `${item.name} generic nativeStatus`);
     }
 

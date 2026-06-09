@@ -1,10 +1,17 @@
 package core
 
 import (
+	"bufio"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -245,9 +252,8 @@ func TestEnvEnabledIntrusiveHostActionRunsAfterAcknowledgement(t *testing.T) {
 func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
 	for name, args := range map[string]map[string]any{
-		"dom.find":        {"selector": "#unit"},
-		"action.setValue": {"targetId": "dom:unit", "value": "alpha"},
-		"action.select":   {"targetId": "dom:unit", "value": "alpha"},
+		"action.setValue": {"targetId": "maa:unit", "value": "alpha"},
+		"action.select":   {"targetId": "maa:unit", "value": "alpha"},
 		"maa.run":         {"pipeline": map[string]any{}, "dryRun": true},
 	} {
 		result := runtime.RunTool(name, args)
@@ -263,6 +269,342 @@ func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T
 			t.Fatalf("%s missing explicit nativeStatus: %#v", name, evidence)
 		}
 	}
+}
+
+func TestDomProviderRequiresConfiguredEndpoint(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	result := runtime.RunTool("dom.find", map[string]any{"selector": "#unit"})
+	if result["ok"] != false {
+		t.Fatalf("dom.find ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
+		t.Fatalf("unexpected dom.find error: %#v", errorObject)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "dom" || evidence["endpointConfigured"] != false || evidence["nativeRuntime"] != "go" {
+		t.Fatalf("unexpected dom.find evidence: %#v", evidence)
+	}
+}
+
+func TestDomProviderRunsAgainstMockCdp(t *testing.T) {
+	server := newMockCdpServer(t)
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":      "dev-auto",
+		"WINDOWS_CONTROL_MCP_CDP_ENDPOINT": server.endpoint(),
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":  t.TempDir(),
+	})
+
+	health := runtime.RunTool("provider.health", map[string]any{"providers": []string{"dom"}})
+	if health["ok"] != true {
+		t.Fatalf("provider.health dom failed: %#v", health)
+	}
+	providers := health["data"].(JSONObject)["providers"].([]JSONObject)
+	if len(providers) != 1 || providers[0]["status"] != "available" {
+		t.Fatalf("unexpected dom provider status: %#v", providers)
+	}
+	healthEvidence := providers[0]["evidence"].(JSONObject)
+	if healthEvidence["browser"] != "MockChrome/1.0" || healthEvidence["pageCount"] != 1 {
+		t.Fatalf("unexpected dom provider evidence: %#v", healthEvidence)
+	}
+
+	found := runtime.RunTool("dom.find", map[string]any{"selector": "#save", "text": "Save"})
+	if found["ok"] != true {
+		t.Fatalf("dom.find failed: %#v", found)
+	}
+	foundTarget := found["data"].(JSONObject)["target"].(JSONObject)
+	if foundTarget["route"] != "dom" || foundTarget["actionEligible"] != true {
+		t.Fatalf("unexpected dom.find target: %#v", foundTarget)
+	}
+
+	resolved := runtime.RunTool("target.resolve", map[string]any{"kind": "dom", "query": map[string]any{"selector": "#save", "text": "Save"}})
+	if resolved["ok"] != true {
+		t.Fatalf("target.resolve dom failed: %#v", resolved)
+	}
+	resolvedData := resolved["data"].(JSONObject)
+	targetID := resolvedData["targetId"].(string)
+	if resolvedData["route"] != "dom" || resolvedData["actionEligible"] != true {
+		t.Fatalf("unexpected target.resolve dom data: %#v", resolvedData)
+	}
+	targetEvidence := resolvedData["targetWindowEvidence"].(JSONObject)
+	if targetEvidence["provider"] != "dom" || targetEvidence["captureReliable"] != true {
+		t.Fatalf("unexpected target window evidence: %#v", targetEvidence)
+	}
+
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": targetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview dom failed: %#v", preview)
+	}
+	previewEvidence := preview["data"].(JSONObject)["providerEvidence"].(JSONObject)
+	if previewEvidence["provider"] != "dom" || previewEvidence["previewOnly"] != true {
+		t.Fatalf("unexpected target.preview dom evidence: %#v", previewEvidence)
+	}
+
+	clicked := runtime.RunTool("action.click", map[string]any{"targetId": targetID})
+	if clicked["ok"] != true {
+		t.Fatalf("action.click dom failed: %#v", clicked)
+	}
+	if clicked["data"].(JSONObject)["route"] != "dom" || clicked["evidence"].(JSONObject)["pointerMoved"] != false {
+		t.Fatalf("unexpected action.click dom result: %#v", clicked)
+	}
+
+	scrolled := runtime.RunTool("action.scroll", map[string]any{"targetId": targetID, "direction": "down", "amount": 2})
+	if scrolled["ok"] != true {
+		t.Fatalf("action.scroll dom failed: %#v", scrolled)
+	}
+	if scrolled["data"].(JSONObject)["route"] != "dom" || scrolled["evidence"].(JSONObject)["pointerMoved"] != false {
+		t.Fatalf("unexpected action.scroll dom result: %#v", scrolled)
+	}
+
+	setValue := runtime.RunTool("action.setValue", map[string]any{"targetId": targetID, "value": "alpha"})
+	if setValue["ok"] != true {
+		t.Fatalf("action.setValue dom failed: %#v", setValue)
+	}
+	setValueAction := setValue["data"].(JSONObject)["action"].(JSONObject)
+	if setValueAction["action"] != "setValue" || setValueAction["valueLength"] != float64(5) {
+		t.Fatalf("unexpected action.setValue dom action: %#v", setValueAction)
+	}
+	if _, exists := setValueAction["value"]; exists {
+		t.Fatalf("action.setValue must not expose raw value: %#v", setValueAction)
+	}
+
+	selected := runtime.RunTool("action.select", map[string]any{"targetId": targetID, "value": "alpha"})
+	if selected["ok"] != true {
+		t.Fatalf("action.select dom failed: %#v", selected)
+	}
+	selectedAction := selected["data"].(JSONObject)["action"].(JSONObject)
+	if selectedAction["action"] != "select" || selectedAction["valueLength"] != float64(5) {
+		t.Fatalf("unexpected action.select dom action: %#v", selectedAction)
+	}
+	if _, exists := selectedAction["value"]; exists {
+		t.Fatalf("action.select must not expose raw value: %#v", selectedAction)
+	}
+
+	captured := runtime.RunTool("screenshot.capture", map[string]any{"targetId": targetID})
+	if captured["ok"] != true {
+		t.Fatalf("screenshot.capture dom failed: %#v", captured)
+	}
+	captureData := captured["data"].(JSONObject)
+	if captureData["captureMethod"] != "cdp-page-capture" || captureData["captureReliable"] != true || captureData["fallbackRequired"] != false {
+		t.Fatalf("unexpected dom capture data: %#v", captureData)
+	}
+	capturePath := captureData["artifactPath"].(string)
+	captureInfo, err := os.Stat(capturePath)
+	if err != nil || captureInfo.Size() == 0 {
+		t.Fatalf("dom capture artifact was not written: path=%s size=%d err=%v", capturePath, captureInfoSize(captureInfo), err)
+	}
+
+	server.setPages([]domCdpPage{
+		{ID: "page-1", Type: "page", Title: "Mock Page", URL: "https://example.test/"},
+		{ID: "page-2", Type: "page", Title: "Other Page", URL: "https://example.test/other"},
+	})
+	ambiguous := runtime.RunTool("dom.find", map[string]any{"selector": "#save", "text": "Save"})
+	if ambiguous["ok"] != false {
+		t.Fatalf("ambiguous dom.find should fail: %#v", ambiguous)
+	}
+	if ambiguous["error"].(JSONObject)["code"] != "validation_failed" || ambiguous["evidence"].(JSONObject)["pageCount"] != 2 {
+		t.Fatalf("unexpected ambiguous dom.find result: %#v", ambiguous)
+	}
+
+	constrained := runtime.RunTool("dom.find", map[string]any{"selector": "#save", "text": "Save", "pageId": "page-1"})
+	if constrained["ok"] != true {
+		t.Fatalf("page-constrained dom.find failed: %#v", constrained)
+	}
+	constrainedTarget := constrained["data"].(JSONObject)["target"].(JSONObject)
+	constrainedID := constrainedTarget["targetId"].(string)
+	if constrainedTarget["page"].(JSONObject)["id"] != "page-1" {
+		t.Fatalf("unexpected constrained dom target: %#v", constrainedTarget)
+	}
+
+	server.setPages([]domCdpPage{
+		{ID: "page-2", Type: "page", Title: "Other Page", URL: "https://example.test/other"},
+	})
+	runtime.lastScreenshotAt = 0
+	staleCapture := runtime.RunTool("screenshot.capture", map[string]any{"targetId": constrainedID})
+	if staleCapture["ok"] != false || staleCapture["error"].(JSONObject)["code"] != "stale_target" {
+		t.Fatalf("stale dom capture should fail with stale_target: %#v", staleCapture)
+	}
+	if staleCapture["evidence"].(JSONObject)["captureReliable"] != false {
+		t.Fatalf("stale dom capture must not claim reliability: %#v", staleCapture)
+	}
+}
+
+type mockCdpServer struct {
+	t      *testing.T
+	server *httptest.Server
+	mu     sync.Mutex
+	pages  []domCdpPage
+}
+
+func newMockCdpServer(t *testing.T) *mockCdpServer {
+	mock := &mockCdpServer{
+		t: t,
+		pages: []domCdpPage{{
+			ID:    "page-1",
+			Type:  "page",
+			Title: "Mock Page",
+			URL:   "https://example.test/",
+		}},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", mock.handleVersion)
+	mux.HandleFunc("/json/list", mock.handleList)
+	mux.HandleFunc("/devtools/page/", mock.handleWebSocket)
+	mock.server = httptest.NewServer(mux)
+	t.Cleanup(mock.server.Close)
+	return mock
+}
+
+func (mock *mockCdpServer) endpoint() string {
+	return mock.server.URL
+}
+
+func (mock *mockCdpServer) setPages(pages []domCdpPage) {
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	mock.pages = append([]domCdpPage{}, pages...)
+}
+
+func (mock *mockCdpServer) pagesWithSockets() []domCdpPage {
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	pages := make([]domCdpPage, 0, len(mock.pages))
+	for _, page := range mock.pages {
+		next := page
+		if next.Type == "" {
+			next.Type = "page"
+		}
+		if next.WebSocketDebuggerURL == "" && next.ID != "" {
+			next.WebSocketDebuggerURL = strings.Replace(mock.server.URL, "http://", "ws://", 1) + "/devtools/page/" + next.ID
+		}
+		pages = append(pages, next)
+	}
+	return pages
+}
+
+func (mock *mockCdpServer) handleVersion(response http.ResponseWriter, _ *http.Request) {
+	response.Header().Set("content-type", "application/json")
+	_ = json.NewEncoder(response).Encode(JSONObject{"Browser": "MockChrome/1.0", "Protocol-Version": "1.3"})
+}
+
+func (mock *mockCdpServer) handleList(response http.ResponseWriter, _ *http.Request) {
+	response.Header().Set("content-type", "application/json")
+	_ = json.NewEncoder(response).Encode(mock.pagesWithSockets())
+}
+
+func (mock *mockCdpServer) handleWebSocket(response http.ResponseWriter, request *http.Request) {
+	hijacker, ok := response.(http.Hijacker)
+	if !ok {
+		http.Error(response, "websocket hijack unavailable", http.StatusInternalServerError)
+		return
+	}
+	conn, readWriter, err := hijacker.Hijack()
+	if err != nil {
+		mock.t.Errorf("hijack websocket: %v", err)
+		return
+	}
+	mock.handleWebSocketConn(conn, readWriter.Reader, request.Header.Get("Sec-WebSocket-Key"))
+}
+
+func (mock *mockCdpServer) handleWebSocketConn(conn net.Conn, reader *bufio.Reader, key string) {
+	defer conn.Close()
+	accept := websocketAccept(key)
+	_, _ = conn.Write([]byte(strings.Join([]string{
+		"HTTP/1.1 101 Switching Protocols",
+		"Upgrade: websocket",
+		"Connection: Upgrade",
+		"Sec-WebSocket-Accept: " + accept,
+		"",
+		"",
+	}, "\r\n")))
+	payload, opcode, err := readWebSocketFrame(reader)
+	if err != nil {
+		mock.t.Errorf("read websocket frame: %v", err)
+		return
+	}
+	if opcode == 8 {
+		_, _ = conn.Write([]byte{0x88, 0x00})
+		return
+	}
+	message := JSONObject{}
+	if err := json.Unmarshal(payload, &message); err != nil {
+		mock.t.Errorf("decode websocket payload: %v", err)
+		return
+	}
+	response := mock.cdpResponse(message)
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		mock.t.Errorf("encode websocket response: %v", err)
+		return
+	}
+	_, _ = conn.Write(unmaskedWebSocketTextFrame(encoded))
+}
+
+func (mock *mockCdpServer) cdpResponse(message JSONObject) JSONObject {
+	method := stringValue(message["method"], "")
+	id := message["id"]
+	if method == "Page.captureScreenshot" {
+		return JSONObject{
+			"id": id,
+			"result": JSONObject{
+				"data": base64.StdEncoding.EncodeToString([]byte("mock-png")),
+			},
+		}
+	}
+	if method != "Runtime.evaluate" {
+		return JSONObject{"id": id, "error": JSONObject{"message": "unsupported mock method: " + method}}
+	}
+	params := objectValue(message["params"])
+	expression := stringValue(params["expression"], "")
+	value := JSONObject{
+		"found":   true,
+		"tagName": "BUTTON",
+		"id":      "save",
+		"role":    "button",
+		"name":    "Save",
+		"bounds":  JSONObject{"left": float64(10), "top": float64(20), "width": float64(80), "height": float64(24)},
+		"href":    nil,
+	}
+	switch {
+	case strings.Contains(expression, `action: "click"`):
+		value = JSONObject{"ok": true, "action": "click", "bounds": JSONObject{"left": float64(10), "top": float64(20), "width": float64(80), "height": float64(24)}}
+	case strings.Contains(expression, `action: "scroll"`):
+		value = JSONObject{"ok": true, "action": "scroll", "direction": "down", "amount": float64(2), "bounds": JSONObject{"left": float64(10), "top": float64(20), "width": float64(80), "height": float64(24)}}
+	case strings.Contains(expression, `action: "setValue"`):
+		value = JSONObject{"ok": true, "action": "setValue", "valueLength": float64(5), "bounds": JSONObject{"left": float64(10), "top": float64(20), "width": float64(80), "height": float64(24)}}
+	case strings.Contains(expression, `action: "select"`):
+		value = JSONObject{"ok": true, "action": "select", "selectedIndex": float64(1), "optionCount": float64(2), "valueLength": float64(5), "bounds": JSONObject{"left": float64(10), "top": float64(20), "width": float64(80), "height": float64(24)}}
+	}
+	return JSONObject{
+		"id": id,
+		"result": JSONObject{
+			"result": JSONObject{
+				"value": value,
+			},
+		},
+	}
+}
+
+func unmaskedWebSocketTextFrame(payload []byte) []byte {
+	frame := []byte{0x81}
+	length := len(payload)
+	if length < 126 {
+		frame = append(frame, byte(length))
+	} else if length <= 0xffff {
+		frame = append(frame, 126, 0, 0)
+		binary.BigEndian.PutUint16(frame[len(frame)-2:], uint16(length))
+	} else {
+		frame = append(frame, 127, 0, 0, 0, 0, 0, 0, 0, 0)
+		binary.BigEndian.PutUint64(frame[len(frame)-8:], uint64(length))
+	}
+	return append(frame, payload...)
+}
+
+func captureInfoSize(info os.FileInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	return info.Size()
 }
 
 func TestAuditQueryStaysExplicitEnvOnly(t *testing.T) {
@@ -1009,11 +1351,11 @@ func TestTargetResolveUiaPreservesHostTargetNotFound(t *testing.T) {
 	}
 }
 
-func TestTargetResolveUnsupportedKindStaysExplicitlyPartial(t *testing.T) {
+func TestTargetResolveUnportedSemanticKindStaysExplicitlyPartial(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
-	result := runtime.RunTool("target.resolve", map[string]any{"kind": "dom", "query": map[string]any{}})
+	result := runtime.RunTool("target.resolve", map[string]any{"kind": "image", "query": map[string]any{}})
 	if result["ok"] != false {
-		t.Fatalf("target.resolve dom ok = %v, want false", result["ok"])
+		t.Fatalf("target.resolve image ok = %v, want false", result["ok"])
 	}
 	evidence := result["evidence"].(JSONObject)
 	if evidence["nativeStatus"] != "partial-target-resolver" {
