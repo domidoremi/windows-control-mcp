@@ -248,7 +248,7 @@ func (runtime *Runtime) providerHealth(tool ToolDefinition, startedAt int64, arg
 		{"provider": "windows-host", "status": hostStatus(runtime.env), "latencyMs": 0, "warnings": hostWarnings(runtime.env), "evidence": JSONObject{"hostDll": HostDLLPath(runtime.env), "hostBuilt": fileExists(HostDLLPath(runtime.env)), "hostTransport": runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")}},
 		{"provider": "agent", "status": "disabled", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"agentAutoStart": false}},
 		runtime.domProviderStatus(),
-		{"provider": "maa", "status": providerStatusFromEnv(runtime.env, "WINDOWS_CONTROL_MCP_MAA_MOCK"), "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"mockConfigured": runtime.env["WINDOWS_CONTROL_MCP_MAA_MOCK"] == "1"}},
+		maaHealth(runtime.env),
 	}
 	if len(requested) > 0 {
 		allow := stringSet(requested)
@@ -606,6 +606,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		}, false)
 	}
 	isDomTarget := strings.HasPrefix(targetID, "dom:")
+	isMaaTarget := strings.HasPrefix(targetID, "maa:")
 	if isDomTarget && !hasRememberedTarget {
 		return Failure(tool, startedAt, "stale_target", "DOM screenshot target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before screenshot.capture.", JSONObject{
 			"provider":         "dom",
@@ -616,7 +617,17 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			"nativeRuntime":    "go",
 		}, true)
 	}
-	if targetID != "" && windowHandleHash == "" && !isDomTarget {
+	if isMaaTarget && !hasRememberedTarget {
+		return Failure(tool, startedAt, "stale_target", "Maa screenshot target was not found in the runtime cache.", "Call target.resolve with a Maa-routed target immediately before screenshot.capture.", JSONObject{
+			"provider":         "maa",
+			"targetId":         targetID,
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"captureMethod":    "none",
+			"nativeRuntime":    "go",
+		}, true)
+	}
+	if targetID != "" && windowHandleHash == "" && !isDomTarget && !isMaaTarget {
 		return Failure(tool, startedAt, "validation_failed", "Native Go screenshot.capture requires a target with windowHandleHash or an explicit windowHandleHash.", "Pass a windowHandleHash from window.list/window.active. Semantic target capture requires a native Go capture-route port before it can run.", JSONObject{
 			"provider":         "capture-router",
 			"targetId":         targetID,
@@ -704,6 +715,60 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			"windowState":      stringValue(payload["windowState"], "content-captured"),
 			"fallbackRequired": payload["fallbackRequired"] == true,
 			"mode":             stringValue(payload["mode"], "cdp"),
+			"nativeRuntime":    "go",
+			"targetId":         targetID,
+		})
+	}
+
+	if isMaaTarget {
+		payload, err := maaCapture(rememberedTarget, artifactPath, runtime.env)
+		if err != nil {
+			evidence := JSONObject{
+				"provider":         "maa",
+				"artifactPath":     artifactPath,
+				"targetId":         targetID,
+				"windowState":      "unknown",
+				"captureMethod":    "none",
+				"captureReliable":  false,
+				"fallbackRequired": true,
+				"nativeRuntime":    "go",
+			}
+			addObjectFields(evidence, maaErrorEvidence(err))
+			return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Check Maa provider health, enable WINDOWS_CONTROL_MCP_MAA_MOCK=1 for smoke, or configure a native Maa controller after the Go binding is ported.", evidence, true)
+		}
+		runtime.lastScreenshotAt = now
+		fileInfo, statErr := os.Stat(artifactPath)
+		bytes := numberValue(payload["bytes"], 0)
+		if statErr == nil {
+			bytes = float64(fileInfo.Size())
+		}
+		data := JSONObject{
+			"artifactRef":      "wcm-artifact://" + artifactID,
+			"artifactPath":     artifactPath,
+			"bytes":            bytes,
+			"windowState":      stringValue(payload["windowState"], "visible"),
+			"captureMethod":    stringValue(payload["captureMethod"], "maa-mock-background"),
+			"captureReliable":  payload["captureReliable"] == true,
+			"stalenessMs":      0,
+			"fallbackRequired": payload["fallbackRequired"] == true || payload["captureReliable"] != true,
+			"providerEvidence": JSONObject{
+				"provider":         "maa",
+				"mode":             stringValue(payload["mode"], "mock"),
+				"bounds":           rememberedTarget["bounds"],
+				"windowHandleHash": nullableString(windowHandleHash),
+				"targetId":         targetID,
+				"fallbackRequired": payload["fallbackRequired"] == true || payload["captureReliable"] != true,
+			},
+		}
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":         "maa",
+			"artifactRef":      "wcm-artifact://" + artifactID,
+			"artifactPath":     artifactPath,
+			"captureReliable":  payload["captureReliable"] == true,
+			"captureMethod":    stringValue(payload["captureMethod"], "maa-mock-background"),
+			"windowState":      stringValue(payload["windowState"], "visible"),
+			"fallbackRequired": payload["fallbackRequired"] == true || payload["captureReliable"] != true,
+			"mode":             stringValue(payload["mode"], "mock"),
 			"nativeRuntime":    "go",
 			"targetId":         targetID,
 		})
@@ -845,6 +910,54 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 				"nativeRuntime": "go",
 			}, false)
 		}
+		if isMaaWindowRegionResolve(args, query) {
+			maaQuery := cloneObject(query)
+			maaQuery["bounds"] = bounds
+			target, err := maaResolveWindowRegion(maaQuery, runtime.env)
+			if err != nil {
+				evidence := JSONObject{
+					"provider":          "maa",
+					"rawHandleRedacted": true,
+					"query":             maaQuery,
+					"nativeRuntime":     "go",
+				}
+				addObjectFields(evidence, maaErrorEvidence(err))
+				return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Use a current window title/className, enable Maa mock for smoke, or fall back to a preview-only region target.", evidence, true)
+			}
+			targetID := stringValue(target["targetId"], "")
+			data := JSONObject{
+				"targetId":          targetID,
+				"route":             target["route"],
+				"bounds":            target["bounds"],
+				"confidence":        numberValue(target["confidence"], 1),
+				"stalenessMs":       numberValue(target["stalenessMs"], 0),
+				"revalidationToken": TraceID(),
+				"actionEligible":    maaLowImpactActionEnabled(runtime.env),
+				"captureMethod":     target["captureMethod"],
+				"captureReliable":   target["captureReliable"] == true,
+				"fallbackRequired":  target["fallbackRequired"] == true,
+				"targetWindowEvidence": JSONObject{
+					"captureReliable": target["captureReliable"] == true,
+					"provider":        "maa",
+					"windowTitle":     nullable(target["windowTitle"]),
+					"className":       nullable(target["className"]),
+				},
+				"maa": JSONObject{
+					"route":       target["route"],
+					"mode":        target["mode"],
+					"windowTitle": nullable(target["windowTitle"]),
+					"className":   nullable(target["className"]),
+				},
+			}
+			runtime.targets[targetID] = data
+			return Success(tool, startedAt, data, JSONObject{
+				"provider":          "maa",
+				"route":             target["route"],
+				"mode":              stringValue(target["mode"], "unknown"),
+				"rawHandleRedacted": true,
+				"nativeRuntime":     "go",
+			})
+		}
 		targetID := "region:" + TraceID()
 		data := JSONObject{
 			"targetId":          targetID,
@@ -982,8 +1095,52 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"hostTransport": "exec-probe",
 			"nativeRuntime": "go",
 		})
+	case "text", "image":
+		var target JSONObject
+		var err error
+		if kind == "text" {
+			target, err = maaResolveText(query, runtime.env)
+		} else {
+			target, err = maaResolveImage(query, runtime.env)
+		}
+		if err != nil {
+			evidence := JSONObject{
+				"provider":      "maa",
+				"query":         query,
+				"nativeRuntime": "go",
+			}
+			addObjectFields(evidence, maaErrorEvidence(err))
+			return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Install/enable Maa provider, configure a Maa controller, or use WINDOWS_CONTROL_MCP_MAA_MOCK=1 for smoke validation.", evidence, true)
+		}
+		targetID := stringValue(target["targetId"], "")
+		data := JSONObject{
+			"targetId":          targetID,
+			"route":             target["route"],
+			"bounds":            target["bounds"],
+			"confidence":        numberValue(target["confidence"], 0.8),
+			"stalenessMs":       numberValue(target["stalenessMs"], 0),
+			"revalidationToken": TraceID(),
+			"actionEligible":    maaLowImpactActionEnabled(runtime.env),
+			"captureMethod":     target["captureMethod"],
+			"captureReliable":   target["captureReliable"] == true,
+			"fallbackRequired":  target["fallbackRequired"] == true,
+			"targetWindowEvidence": JSONObject{
+				"captureReliable":  target["captureReliable"] == true,
+				"provider":         "maa",
+				"windowHandleHash": nullableString(firstNonEmpty(target["windowHandleHash"], query["windowHandleHash"])),
+			},
+			"maa": target,
+		}
+		runtime.targets[targetID] = data
+		return Success(tool, startedAt, data, JSONObject{
+			"provider":      "maa",
+			"route":         target["route"],
+			"mode":          stringValue(target["mode"], "unknown"),
+			"query":         query,
+			"nativeRuntime": "go",
+		})
 	default:
-		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, dom, or uia in the native Go path. Remaining semantic providers require native provider ports before execution.", JSONObject{
+		return Failure(tool, startedAt, "validation_failed", "Unsupported native Go target kind: "+kind+".", "Use kind point, window-region, dom, uia, text, or image in the native Go path. Remaining semantic providers require native provider ports before execution.", JSONObject{
 			"kind":          kind,
 			"nativeStatus":  "partial-target-resolver",
 			"nativeRuntime": "go",
@@ -1024,10 +1181,33 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 				}, JSONObject{"provider": "point-guard", "includeScreenshot": false, "nativeRuntime": "go"})
 			}
 		}
+		if strings.HasPrefix(targetID, "maa:") {
+			return Failure(tool, startedAt, "stale_target", "Maa target preview requires a current resolved target id.", "Call target.resolve with a Maa-routed target immediately before target.preview.", JSONObject{
+				"provider":      "maa",
+				"targetId":      targetID,
+				"nativeRuntime": "go",
+			}, true)
+		}
 		return Failure(tool, startedAt, "target_not_found", "Target preview requires a current resolved target id.", "Call target.resolve immediately before target.preview.", JSONObject{
 			"targetId":      targetID,
 			"nativeRuntime": "go",
 		}, false)
+	}
+	if strings.HasPrefix(targetID, "maa:") {
+		maa := objectValue(target["maa"])
+		providerEvidence := JSONObject{
+			"captureReliable":   target["captureReliable"] == true,
+			"captureMethod":     stringValue(target["route"], "maa"),
+			"previewOnly":       true,
+			"mode":              stringValue(maa["mode"], "unknown"),
+			"rawHandleRedacted": true,
+		}
+		return Success(tool, startedAt, JSONObject{
+			"targetId":              targetID,
+			"bounds":                target["bounds"],
+			"screenshotArtifactRef": nil,
+			"providerEvidence":      providerEvidence,
+		}, JSONObject{"provider": "maa", "includeScreenshot": false, "rawHandleRedacted": true, "nativeRuntime": "go"})
 	}
 	provider := "region-guard"
 	if strings.HasPrefix(targetID, "point:") {
@@ -1056,6 +1236,43 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 	targetID := stringValue(args["targetId"], "")
 	if targetID == "" {
 		return Failure(tool, startedAt, "validation_failed", "action.click requires targetId.", "Resolve a target first, then pass targetId.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+	if strings.HasPrefix(targetID, "maa:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "Maa click target was not found in the runtime cache.", "Call target.resolve kind=text or kind=image immediately before action.click.", JSONObject{
+				"provider":      "maa",
+				"targetId":      targetID,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		if !maaLowImpactActionEnabled(runtime.env) {
+			return Failure(tool, startedAt, "capability_disabled", "Maa low-impact action route is disabled.", "Set WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION=1 only for a trusted profile, then retry.", JSONObject{
+				"provider":          "maa",
+				"targetId":          targetID,
+				"enableEnv":         "WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION",
+				"automationProfile": ResolveAutomationProfile(runtime.env),
+				"nativeRuntime":     "go",
+			}, true)
+		}
+		action, err := maaClick(target, runtime.env)
+		if err != nil {
+			evidence := JSONObject{"provider": "maa", "targetId": targetID, "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, maaErrorEvidence(err))
+			return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Check Maa provider health and re-resolve the target before retrying.", evidence, true)
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "maa",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "maa",
+			"targetId":          targetID,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              stringValue(action["mode"], "unknown"),
+			"nativeRuntime":     "go",
+		})
 	}
 	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
 		return Failure(tool, startedAt, "intrusive_fallback_required", "This target can only be clicked through an intrusive pointer fallback.", "Use a UIA/DOM semantic target, or explicitly enable pointer fallback in a trusted profile.", JSONObject{
@@ -1158,6 +1375,47 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 	}
 	direction := stringValue(args["direction"], "down")
 	amount := boundedInt(args["amount"], 3, 1, 20)
+	if strings.HasPrefix(targetID, "maa:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "Maa scroll target was not found in the runtime cache.", "Call target.resolve kind=text or kind=image immediately before action.scroll.", JSONObject{
+				"provider":      "maa",
+				"targetId":      targetID,
+				"direction":     direction,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		if !maaLowImpactActionEnabled(runtime.env) {
+			return Failure(tool, startedAt, "capability_disabled", "Maa low-impact action route is disabled.", "Set WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION=1 only for a trusted profile, then retry.", JSONObject{
+				"provider":          "maa",
+				"targetId":          targetID,
+				"direction":         direction,
+				"enableEnv":         "WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION",
+				"automationProfile": ResolveAutomationProfile(runtime.env),
+				"nativeRuntime":     "go",
+			}, true)
+		}
+		action, err := maaScroll(target, direction, amount, runtime.env)
+		if err != nil {
+			evidence := JSONObject{"provider": "maa", "targetId": targetID, "direction": direction, "amount": amount, "pointerMoved": false, "foregroundChanged": false, "nativeRuntime": "go"}
+			addObjectFields(evidence, maaErrorEvidence(err))
+			return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Check Maa provider health and re-resolve the target before retrying.", evidence, true)
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "maa",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "maa",
+			"targetId":          targetID,
+			"direction":         direction,
+			"amount":            amount,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              stringValue(action["mode"], "unknown"),
+			"nativeRuntime":     "go",
+		})
+	}
 	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
 		return Failure(tool, startedAt, "intrusive_fallback_required", "No low-impact scroll provider is available for this target in the lightweight runtime.", "Use UIA ScrollPattern, DOM scroll, or explicitly enable intrusive wheel fallback in a trusted profile.", JSONObject{
 			"provider":      "action-router",
@@ -1840,20 +2098,65 @@ func requiredIntrusiveImpact(tool ToolDefinition) string {
 }
 
 func (runtime *Runtime) maaRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
-	if _, ok := asObject(args["pipeline"]); !ok {
-		return Failure(tool, startedAt, "validation_failed", "maa.run requires pipeline.", "Pass a Maa pipeline object before requesting dry-run or execution.", JSONObject{
-			"provider":      "maa",
-			"nativeRuntime": "go",
-		}, false)
+	if !IsTrustedFullAuto(runtime.env) && !maaRunHasRequiredImpact(args) {
+		return Failure(tool, startedAt, "intrusive_ack_required", "maa.run requires expectedImpact to include maaPipelineTask or appAutomation.", "Add the required expectedImpact after reviewing the automation scope.", JSONObject{
+			"provider":          "maa",
+			"requiredImpact":    []string{"maaPipelineTask", "appAutomation"},
+			"automationProfile": ResolveAutomationProfile(runtime.env),
+			"nativeRuntime":     "go",
+		}, true)
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go maa.run does not yet include the Maa provider pipeline.", "Port and validate the Maa provider pipeline in Go before enabling execution.", JSONObject{
+	pipeline, err := maaRunPipeline(args, runtime.env)
+	if err != nil {
+		evidence := JSONObject{
+			"provider":          "maa",
+			"automationProfile": ResolveAutomationProfile(runtime.env),
+			"trustedFullAuto":   IsTrustedFullAuto(runtime.env),
+			"nativeRuntime":     "go",
+		}
+		addObjectFields(evidence, maaErrorEvidence(err))
+		return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Use a safe Maa pipeline, provide a target window handle for execution, or configure the Maa provider.", evidence, true)
+	}
+	reason := stringValue(args["reason"], "")
+	if reason == "" && IsTrustedFullAuto(runtime.env) {
+		reason = fullAutoReason(tool, runtime.env)
+	}
+	audit, err := writeAuditRecord(runtime.env, JSONObject{
+		"action":     tool.Name,
+		"capability": tool.Capability,
+		"profile":    ResolveAutomationProfile(runtime.env),
+		"reason":     reason,
+		"summary": JSONObject{
+			"dryRun":         pipeline["dryRun"],
+			"execute":        pipeline["execute"],
+			"actionCount":    pipeline["actionCount"],
+			"blockedActions": pipeline["blockedActions"],
+			"mode":           stringValue(pipeline["mode"], "unknown"),
+		},
+	})
+	if err != nil {
+		return Failure(tool, startedAt, "provider_unavailable", "maa.run could not write the audit record.", "Check WINDOWS_CONTROL_MCP_RUNTIME_DIR permissions.", JSONObject{
+			"provider":          "maa",
+			"automationProfile": ResolveAutomationProfile(runtime.env),
+			"nativeRuntime":     "go",
+			"auditError":        err.Error(),
+		}, true)
+	}
+	return Success(tool, startedAt, JSONObject{
+		"pipeline": pipeline,
+	}, JSONObject{
 		"provider":          "maa",
-		"dryRun":            args["dryRun"] == true,
-		"execute":           args["execute"] == true,
+		"auditId":           audit["auditId"],
+		"auditPath":         audit["auditPath"],
+		"dryRun":            pipeline["dryRun"],
+		"execute":           pipeline["execute"],
+		"actionCount":       pipeline["actionCount"],
+		"blockedActions":    pipeline["blockedActions"],
+		"mode":              stringValue(pipeline["mode"], "unknown"),
 		"automationProfile": ResolveAutomationProfile(runtime.env),
-		"nativeStatus":      "provider-not-ported",
+		"trustedFullAuto":   IsTrustedFullAuto(runtime.env),
 		"nativeRuntime":     "go",
-	}, true)
+	})
 }
 
 func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {

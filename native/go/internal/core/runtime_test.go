@@ -254,7 +254,6 @@ func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T
 	for name, args := range map[string]map[string]any{
 		"action.setValue": {"targetId": "maa:unit", "value": "alpha"},
 		"action.select":   {"targetId": "maa:unit", "value": "alpha"},
-		"maa.run":         {"pipeline": map[string]any{}, "dryRun": true},
 	} {
 		result := runtime.RunTool(name, args)
 		if result["ok"] != false {
@@ -426,6 +425,169 @@ func TestDomProviderRunsAgainstMockCdp(t *testing.T) {
 	}
 	if staleCapture["evidence"].(JSONObject)["captureReliable"] != false {
 		t.Fatalf("stale dom capture must not claim reliability: %#v", staleCapture)
+	}
+}
+
+func TestMaaProviderMockRoutesRunInNativeGo(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":                      "dev-auto",
+		"WINDOWS_CONTROL_MCP_MAA_MOCK":                     "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION": "1",
+		"WINDOWS_CONTROL_MCP_ENABLE_MAA_PIPELINE":          "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":                  t.TempDir(),
+	})
+
+	health := runtime.RunTool("provider.health", map[string]any{"providers": []string{"maa"}})
+	if health["ok"] != true {
+		t.Fatalf("provider.health maa failed: %#v", health)
+	}
+	providers := health["data"].(JSONObject)["providers"].([]JSONObject)
+	if len(providers) != 1 || providers[0]["status"] != "available" {
+		t.Fatalf("unexpected maa provider status: %#v", providers)
+	}
+	if evidence := providers[0]["evidence"].(JSONObject); evidence["mode"] != "mock" || evidence["nativeLoaded"] != false {
+		t.Fatalf("unexpected maa health evidence: %#v", evidence)
+	}
+
+	text := runtime.RunTool("target.resolve", map[string]any{
+		"kind": "text",
+		"query": map[string]any{
+			"text":             "Start",
+			"bounds":           map[string]any{"left": 10, "top": 20, "width": 140, "height": 48},
+			"windowHandleHash": "mock-window",
+		},
+	})
+	if text["ok"] != true {
+		t.Fatalf("target.resolve text failed: %#v", text)
+	}
+	textData := text["data"].(JSONObject)
+	textTargetID := textData["targetId"].(string)
+	if textData["route"] != "maa-ocr" || textData["actionEligible"] != true || textData["captureReliable"] != false {
+		t.Fatalf("unexpected maa text target: %#v", textData)
+	}
+	if maa := textData["maa"].(JSONObject); maa["captureReliable"] != false || maa["fallbackRequired"] != true {
+		t.Fatalf("unexpected maa text payload: %#v", maa)
+	}
+
+	image := runtime.RunTool("target.resolve", map[string]any{
+		"kind": "image",
+		"query": map[string]any{
+			"templateRef":      "mock-template",
+			"bounds":           map[string]any{"left": 30, "top": 40, "width": 160, "height": 60},
+			"windowHandleHash": "mock-window",
+		},
+	})
+	if image["ok"] != true {
+		t.Fatalf("target.resolve image failed: %#v", image)
+	}
+	imageData := image["data"].(JSONObject)
+	imageTargetID := imageData["targetId"].(string)
+	if imageData["route"] != "maa-template" || imageData["actionEligible"] != true {
+		t.Fatalf("unexpected maa image target: %#v", imageData)
+	}
+
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": textTargetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview maa failed: %#v", preview)
+	}
+	previewEvidence := preview["data"].(JSONObject)["providerEvidence"].(JSONObject)
+	if previewEvidence["captureReliable"] != false || previewEvidence["mode"] != "mock" || previewEvidence["rawHandleRedacted"] != true {
+		t.Fatalf("unexpected maa preview evidence: %#v", previewEvidence)
+	}
+
+	click := runtime.RunTool("action.click", map[string]any{"targetId": textTargetID})
+	if click["ok"] != true {
+		t.Fatalf("action.click maa failed: %#v", click)
+	}
+	if click["data"].(JSONObject)["route"] != "maa" || click["evidence"].(JSONObject)["pointerMoved"] != false || click["evidence"].(JSONObject)["foregroundChanged"] != false {
+		t.Fatalf("unexpected maa click result: %#v", click)
+	}
+
+	scroll := runtime.RunTool("action.scroll", map[string]any{"targetId": imageTargetID, "direction": "down", "amount": 2})
+	if scroll["ok"] != true {
+		t.Fatalf("action.scroll maa failed: %#v", scroll)
+	}
+	if scroll["data"].(JSONObject)["route"] != "maa" || scroll["evidence"].(JSONObject)["pointerMoved"] != false || scroll["evidence"].(JSONObject)["foregroundChanged"] != false {
+		t.Fatalf("unexpected maa scroll result: %#v", scroll)
+	}
+
+	captured := runtime.RunTool("screenshot.capture", map[string]any{"targetId": textTargetID})
+	if captured["ok"] != true {
+		t.Fatalf("screenshot.capture maa failed: %#v", captured)
+	}
+	captureData := captured["data"].(JSONObject)
+	if captureData["captureMethod"] != "maa-mock-background" || captureData["captureReliable"] != false || captureData["fallbackRequired"] != true {
+		t.Fatalf("unexpected maa capture data: %#v", captureData)
+	}
+	captureInfo, err := os.Stat(captureData["artifactPath"].(string))
+	if err != nil || captureInfo.Size() == 0 {
+		t.Fatalf("maa capture artifact was not written: size=%d err=%v", captureInfoSize(captureInfo), err)
+	}
+
+	pipelineArgs := map[string]any{
+		"pipeline": map[string]any{"tasks": []any{
+			map[string]any{"action": "Click", "target": "Start"},
+			map[string]any{"action": "Wait", "ms": 100},
+		}},
+		"expectedImpact": []any{"maaPipelineTask"},
+		"reason":         "maa provider unit smoke",
+	}
+	dryRun := runtime.RunTool("maa.run", pipelineArgs)
+	if dryRun["ok"] != true {
+		t.Fatalf("maa.run dry-run failed: %#v", dryRun)
+	}
+	dryRunPipeline := dryRun["data"].(JSONObject)["pipeline"].(JSONObject)
+	if dryRunPipeline["dryRun"] != true || dryRunPipeline["execute"] != false || dryRunPipeline["actionCount"] != 2 {
+		t.Fatalf("unexpected maa dry-run pipeline: %#v", dryRunPipeline)
+	}
+	if auditID := stringValue(dryRun["evidence"].(JSONObject)["auditId"], ""); auditID == "" {
+		t.Fatalf("maa.run dry-run did not write audit: %#v", dryRun["evidence"])
+	}
+
+	execute := runtime.RunTool("maa.run", map[string]any{
+		"pipeline":         pipelineArgs["pipeline"],
+		"execute":          true,
+		"windowHandleHash": "mock-window",
+		"expectedImpact":   []any{"maaPipelineTask"},
+		"reason":           "maa provider unit execute",
+	})
+	if execute["ok"] != true {
+		t.Fatalf("maa.run mock execute failed: %#v", execute)
+	}
+	executePipeline := execute["data"].(JSONObject)["pipeline"].(JSONObject)
+	if executePipeline["execute"] != true || executePipeline["execution"] != "mock-executed" {
+		t.Fatalf("unexpected maa mock execute pipeline: %#v", executePipeline)
+	}
+
+	blocked := runtime.RunTool("maa.run", map[string]any{
+		"pipeline":       map[string]any{"tasks": []any{map[string]any{"action": "Command", "command": "whoami"}}},
+		"expectedImpact": []any{"maaPipelineTask"},
+		"reason":         "maa provider unit risk",
+	})
+	if blocked["ok"] != false || blocked["error"].(JSONObject)["code"] != "validation_failed" {
+		t.Fatalf("maa.run high-risk pipeline should fail: %#v", blocked)
+	}
+	blockedActions := blocked["evidence"].(JSONObject)["blockedActions"].([]JSONObject)
+	if len(blockedActions) != 1 || blockedActions[0]["action"] != "Command" {
+		t.Fatalf("unexpected maa blocked actions: %#v", blockedActions)
+	}
+}
+
+func TestMaaRunRequiresImpactOutsideTrustedProfile(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_MAA_PIPELINE": "1",
+		"WINDOWS_CONTROL_MCP_MAA_MOCK":            "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":         t.TempDir(),
+	})
+	result := runtime.RunTool("maa.run", map[string]any{
+		"pipeline": map[string]any{"tasks": []any{map[string]any{"action": "Click", "target": "Start"}}},
+		"reason":   "manual maa pipeline without impact",
+	})
+	if result["ok"] != false {
+		t.Fatalf("maa.run without impact should fail: %#v", result)
+	}
+	if result["error"].(JSONObject)["code"] != "intrusive_ack_required" {
+		t.Fatalf("unexpected maa.run error: %#v", result)
 	}
 }
 
@@ -1353,9 +1515,9 @@ func TestTargetResolveUiaPreservesHostTargetNotFound(t *testing.T) {
 
 func TestTargetResolveUnportedSemanticKindStaysExplicitlyPartial(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
-	result := runtime.RunTool("target.resolve", map[string]any{"kind": "image", "query": map[string]any{}})
+	result := runtime.RunTool("target.resolve", map[string]any{"kind": "accessibility", "query": map[string]any{}})
 	if result["ok"] != false {
-		t.Fatalf("target.resolve image ok = %v, want false", result["ok"])
+		t.Fatalf("target.resolve accessibility ok = %v, want false", result["ok"])
 	}
 	evidence := result["evidence"].(JSONObject)
 	if evidence["nativeStatus"] != "partial-target-resolver" {

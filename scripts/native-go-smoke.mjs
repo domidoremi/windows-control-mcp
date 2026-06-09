@@ -453,7 +453,9 @@ async function auditNativeSmoke() {
 
 async function hiddenBoundarySmoke() {
   const devAutoResult = await withClient("windows-control-mcp-native-hidden-boundary-smoke", nativeEnv({
-    WINDOWS_CONTROL_MCP_PROFILE: "dev-auto"
+    WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
+    WINDOWS_CONTROL_MCP_MAA_MOCK: "1",
+    WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION: "1"
   }), async (client) => {
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name);
@@ -476,8 +478,7 @@ async function hiddenBoundarySmoke() {
     const cases = [
       { name: "dom.find", arguments: { selector: "#unit" }, errorCode: "provider_unavailable", provider: "dom", endpointConfigured: false },
       { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 },
-      { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 },
-      { name: "maa.run", arguments: { pipeline: {}, dryRun: true }, errorCode: "provider_unavailable", provider: "maa", nativeStatus: "provider-not-ported" }
+      { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 }
     ];
 
     for (const item of cases) {
@@ -504,6 +505,126 @@ async function hiddenBoundarySmoke() {
       assert.notEqual(payload.evidence.nativeStatus, "not-ported", `${item.name} generic nativeStatus`);
     }
 
+    const maaHealth = await client.callTool({
+      name: "provider.health",
+      arguments: { providers: ["maa"], evidenceLevel: "debug" }
+    });
+    assert.equal(maaHealth.isError, false, "provider.health maa isError");
+    const maaHealthPayload = parsePayload(maaHealth, "provider.health maa");
+    const maaProvider = maaHealthPayload.data.providers.find((item) => item.provider === "maa");
+    assert.equal(maaProvider.status, "available", "provider.health maa status");
+    assert.equal(maaProvider.evidence.mode, "mock", "provider.health maa mode");
+
+    const maaText = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        kind: "text",
+        query: {
+          text: "Start",
+          bounds: { left: 10, top: 20, width: 140, height: 48 },
+          windowHandleHash: "mock-window"
+        },
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(maaText.isError, false, "target.resolve maa text isError");
+    const maaTextPayload = parsePayload(maaText, "target.resolve maa text");
+    assert.equal(maaTextPayload.data.route, "maa-ocr", "target.resolve maa text route");
+    assert.equal(maaTextPayload.data.actionEligible, true, "target.resolve maa text actionEligible");
+    assert.equal(maaTextPayload.data.maa.captureReliable, false, "target.resolve maa text captureReliable");
+
+    const maaImage = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        kind: "image",
+        query: {
+          templateRef: "mock-template",
+          bounds: { left: 30, top: 40, width: 160, height: 60 },
+          windowHandleHash: "mock-window"
+        },
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(maaImage.isError, false, "target.resolve maa image isError");
+    const maaImagePayload = parsePayload(maaImage, "target.resolve maa image");
+    assert.equal(maaImagePayload.data.route, "maa-template", "target.resolve maa image route");
+    assert.equal(maaImagePayload.data.actionEligible, true, "target.resolve maa image actionEligible");
+
+    const maaPreview = await client.callTool({
+      name: "target.preview",
+      arguments: { targetId: maaTextPayload.data.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(maaPreview.isError, false, "target.preview maa isError");
+    const maaPreviewPayload = parsePayload(maaPreview, "target.preview maa");
+    assert.equal(maaPreviewPayload.data.providerEvidence.captureReliable, false, "target.preview maa captureReliable");
+    assert.equal(maaPreviewPayload.data.providerEvidence.mode, "mock", "target.preview maa mode");
+
+    const maaClick = await client.callTool({
+      name: "action.click",
+      arguments: { targetId: maaTextPayload.data.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(maaClick.isError, false, "action.click maa isError");
+    const maaClickPayload = parsePayload(maaClick, "action.click maa");
+    assert.equal(maaClickPayload.data.route, "maa", "action.click maa route");
+    assert.equal(maaClickPayload.evidence.pointerMoved, false, "action.click maa pointerMoved");
+    assert.equal(maaClickPayload.evidence.foregroundChanged, false, "action.click maa foregroundChanged");
+
+    const maaScroll = await client.callTool({
+      name: "action.scroll",
+      arguments: { targetId: maaImagePayload.data.targetId, direction: "down", amount: 2, evidenceLevel: "debug" }
+    });
+    assert.equal(maaScroll.isError, false, "action.scroll maa isError");
+    const maaScrollPayload = parsePayload(maaScroll, "action.scroll maa");
+    assert.equal(maaScrollPayload.data.route, "maa", "action.scroll maa route");
+    assert.equal(maaScrollPayload.evidence.pointerMoved, false, "action.scroll maa pointerMoved");
+    assert.equal(maaScrollPayload.evidence.foregroundChanged, false, "action.scroll maa foregroundChanged");
+
+    const maaScreenshot = await client.callTool({
+      name: "screenshot.capture",
+      arguments: { targetId: maaTextPayload.data.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(maaScreenshot.isError, false, "screenshot.capture maa isError");
+    const maaScreenshotPayload = parsePayload(maaScreenshot, "screenshot.capture maa");
+    assert.equal(maaScreenshotPayload.data.captureMethod, "maa-mock-background", "screenshot.capture maa method");
+    assert.equal(maaScreenshotPayload.data.captureReliable, false, "screenshot.capture maa captureReliable");
+    assert.equal(maaScreenshotPayload.data.fallbackRequired, true, "screenshot.capture maa fallbackRequired");
+    const maaScreenshotFile = await stat(maaScreenshotPayload.data.artifactPath);
+    assert.ok(maaScreenshotFile.size > 0, "screenshot.capture maa artifact bytes");
+
+    const maaDryRun = await client.callTool({
+      name: "maa.run",
+      arguments: {
+        pipeline: {
+          tasks: [
+            { action: "Click", target: "Start" },
+            { action: "Wait", ms: 100 }
+          ]
+        },
+        expectedImpact: ["maaPipelineTask"],
+        reason: "native go smoke",
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(maaDryRun.isError, false, "maa.run dry-run isError");
+    const maaDryRunPayload = parsePayload(maaDryRun, "maa.run dry-run");
+    assert.equal(maaDryRunPayload.data.pipeline.dryRun, true, "maa.run dry-run flag");
+    assert.equal(maaDryRunPayload.evidence.actionCount, 2, "maa.run actionCount");
+    assert.equal(Array.isArray(maaDryRunPayload.evidence.blockedActions), true, "maa.run blockedActions array");
+
+    const maaBlocked = await client.callTool({
+      name: "maa.run",
+      arguments: {
+        pipeline: { tasks: [{ action: "Command", command: "whoami" }] },
+        expectedImpact: ["maaPipelineTask"],
+        reason: "native go smoke",
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(maaBlocked.isError, true, "maa.run blocked isError");
+    const maaBlockedPayload = parsePayload(maaBlocked, "maa.run blocked");
+    assert.equal(maaBlockedPayload.error.code, "validation_failed", "maa.run blocked code");
+    assert.equal(maaBlockedPayload.evidence.blockedActions.length, 1, "maa.run blocked actions");
+
     const staleUiaSetValue = await client.callTool({
       name: "action.setValue",
       arguments: { targetId: "uia:missing-native-go-smoke-target", value: "alpha", evidenceLevel: "debug" }
@@ -524,7 +645,7 @@ async function hiddenBoundarySmoke() {
     assert.equal(staleUiaSelectPayload.evidence.provider, "windows-host", "action.select stale uia provider");
     assert.equal(staleUiaSelectPayload.evidence.valueLength, 5, "action.select stale uia valueLength");
 
-    return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length, staleUiaSetValueCode: staleUiaSetValuePayload.error.code, staleUiaSelectCode: staleUiaSelectPayload.error.code };
+    return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length, maaTargetRoute: maaTextPayload.data.route, maaScreenshotBytes: maaScreenshotFile.size, maaPipelineActionCount: maaDryRunPayload.evidence.actionCount, staleUiaSetValueCode: staleUiaSetValuePayload.error.code, staleUiaSelectCode: staleUiaSelectPayload.error.code };
   });
 
   const intrusiveGateResult = await withClient("windows-control-mcp-native-intrusive-gate-smoke", nativeEnv({
@@ -772,8 +893,8 @@ async function workflowNativeSmoke() {
 
 try {
   const defaultResult = await defaultNativeSmoke();
-  const hiddenBoundaryResult = await hiddenBoundarySmoke();
   const auditResult = await auditNativeSmoke();
+  const hiddenBoundaryResult = await hiddenBoundarySmoke();
   const workflowResult = await workflowNativeSmoke();
 
   console.log(JSON.stringify({ step: "native-go-smoke-ok", runtimeDir, ...defaultResult, ...hiddenBoundaryResult, ...auditResult, ...workflowResult }));
