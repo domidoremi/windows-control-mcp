@@ -31,7 +31,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、`automation.step` dry-run、observe-only preview 执行、expected preview verification 和 screenshot verification，以及 `workflow.run` dry-run/执行计划。
 - 原生 Go `automation.step` 执行当前接受带 expected verification 和 Host-backed screenshot verification 的 preview 计划，但仍排除 side-effect action。其他动作类型在对应 Provider route 完成移植和验证前，必须返回显式原生边界失败。
 - 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
-- 隐藏的 intrusive Host 动作已通过现有 Windows Host 命令路由接入 Go，并继续由自动化 profile 或显式 env 加确认参数门控。直接 UIA `action.click` 和 `action.scroll` 已通过 Windows Host `uia.invoke` 与 `uia.scroll` 接入 Go。DOM Provider 动作、Maa pipeline 动作和其余可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
+- 隐藏的 intrusive Host 动作已通过现有 Windows Host 命令路由接入 Go，并继续由自动化 profile 或显式 env 加确认参数门控。直接 UIA `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 已通过 Windows Host `uia.invoke`、`uia.scroll`、`uia.setValue` 与 `uia.select` 接入 Go。DOM Provider 动作、Maa pipeline 动作和其余可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
 - .NET Windows Host 继续作为截图、窗口、剪贴板和 UIA Provider 边界。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
 
 ## 能力边界

@@ -247,7 +247,7 @@ func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T
 	for name, args := range map[string]map[string]any{
 		"dom.find":        {"selector": "#unit"},
 		"action.setValue": {"targetId": "dom:unit", "value": "alpha"},
-		"action.select":   {"targetId": "uia:unit", "value": "alpha"},
+		"action.select":   {"targetId": "dom:unit", "value": "alpha"},
 		"maa.run":         {"pipeline": map[string]any{}, "dryRun": true},
 	} {
 		result := runtime.RunTool(name, args)
@@ -1122,6 +1122,108 @@ func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
 	evidence := result["evidence"].(JSONObject)
 	if evidence["provider"] != "windows-host" || evidence["direction"] != "left" || evidence["amount"] != 20 || evidence["hostTransport"] != "exec-probe" {
 		t.Fatalf("unexpected action evidence: %#v", evidence)
+	}
+}
+
+func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "uia.setValue" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		joined := strings.Join(args, " ")
+		for _, expected := range []string{"--automation-id inputBox", "--control-type Edit", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--value alpha"} {
+			if !strings.Contains(joined, expected) {
+				t.Fatalf("missing %s in uia.setValue args: %#v", expected, args)
+			}
+		}
+		return JSONObject{
+			"provider":          "windows-host",
+			"mode":              "unit",
+			"route":             "uia",
+			"action":            "setValue",
+			"pattern":           "ValuePattern",
+			"valueLength":       5,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	runtime.targets["uia:unit-runtime"] = JSONObject{
+		"targetId": "uia:unit-runtime",
+		"route":    "uia",
+		"query":    JSONObject{"automationId": "inputBox", "controlType": "Edit", "windowHandleHash": "unit-window", "runtimeIdHash": "unit-runtime"},
+		"uia":      JSONObject{"automationId": "inputBox", "controlType": "Edit"},
+	}
+
+	result := runtime.RunTool("action.setValue", map[string]any{"targetId": "uia:unit-runtime", "value": "alpha"})
+	if result["ok"] != true {
+		t.Fatalf("action.setValue uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	action := data["action"].(JSONObject)
+	if data["route"] != "uia" || data["valueLength"] != 5 || action["pattern"] != "ValuePattern" || action["valueLength"] != 5 {
+		t.Fatalf("unexpected action data: %#v", data)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["valueLength"] != 5 || evidence["pattern"] != "ValuePattern" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected action evidence: %#v", evidence)
+	}
+	if _, ok := evidence["value"]; ok {
+		t.Fatalf("evidence must not include raw value: %#v", evidence)
+	}
+}
+
+func TestActionSelectInvokesCachedUiaTarget(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "uia.select" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		joined := strings.Join(args, " ")
+		for _, expected := range []string{"--automation-id optionList", "--control-type List", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--value beta"} {
+			if !strings.Contains(joined, expected) {
+				t.Fatalf("missing %s in uia.select args: %#v", expected, args)
+			}
+		}
+		return JSONObject{
+			"provider":          "windows-host",
+			"mode":              "unit",
+			"route":             "uia",
+			"action":            "select",
+			"pattern":           "SelectionItemPattern",
+			"valueLength":       4,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	runtime.targets["uia:unit-runtime"] = JSONObject{
+		"targetId": "uia:unit-runtime",
+		"route":    "uia",
+		"query":    JSONObject{"automationId": "optionList", "controlType": "List", "windowHandleHash": "unit-window", "runtimeIdHash": "unit-runtime"},
+		"uia":      JSONObject{"automationId": "optionList", "controlType": "List"},
+	}
+
+	result := runtime.RunTool("action.select", map[string]any{"targetId": "uia:unit-runtime", "value": "beta"})
+	if result["ok"] != true {
+		t.Fatalf("action.select uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	action := data["action"].(JSONObject)
+	if data["route"] != "uia" || data["valueLength"] != 4 || action["pattern"] != "SelectionItemPattern" || action["valueLength"] != 4 {
+		t.Fatalf("unexpected action data: %#v", data)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["valueLength"] != 4 || evidence["pattern"] != "SelectionItemPattern" || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected action evidence: %#v", evidence)
+	}
+	if _, ok := evidence["value"]; ok {
+		t.Fatalf("evidence must not include raw value: %#v", evidence)
 	}
 }
 

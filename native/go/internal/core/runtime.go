@@ -551,6 +551,12 @@ func hostUiaScrollArgs(target JSONObject, direction string, amount int, timeoutM
 	return args
 }
 
+func hostUiaValueArgs(target JSONObject, value string, timeoutMs int) []string {
+	args := hostUiaActionArgs(target, timeoutMs)
+	args = append(args, "--value", value)
+	return args
+}
+
 func pushOptionalArg(args *[]string, flag string, value any) {
 	text := strings.TrimSpace(stringValue(value, ""))
 	if text != "" {
@@ -1100,6 +1106,9 @@ func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, arg
 			"nativeRuntime": "go",
 		}, false)
 	}
+	if strings.HasPrefix(targetID, "uia:") {
+		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "setValue", "uia.setValue", "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.")
+	}
 	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "setValue")
 }
 
@@ -1120,7 +1129,67 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 			"nativeRuntime": "go",
 		}, false)
 	}
+	if strings.HasPrefix(targetID, "uia:") {
+		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "select", "uia.select", "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.")
+	}
 	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "select")
+}
+
+func (runtime *Runtime) uiaValueAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string, actionName string, hostCommand string, errorNextAction string) JSONObject {
+	target, ok := runtime.targets[targetID]
+	if !ok {
+		return Failure(tool, startedAt, "stale_target", "UIA "+actionName+" target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action."+actionName+".", JSONObject{
+			"provider":      "windows-host",
+			"targetId":      targetID,
+			"valueLength":   len(value),
+			"nativeRuntime": "go",
+		}, true)
+	}
+	timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
+	payload, err := hostCommandRunner(runtime.env, hostCommand, hostUiaValueArgs(target, value, timeoutMs)...)
+	if err != nil {
+		code := "provider_unavailable"
+		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+			code = hostErr.Code
+		}
+		return Failure(tool, startedAt, code, err.Error(), errorNextAction, JSONObject{
+			"provider":          "windows-host",
+			"targetId":          targetID,
+			"valueLength":       len(value),
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"hostDll":           HostDLLPath(runtime.env),
+			"hostTransport":     "exec-probe",
+			"nativeRuntime":     "go",
+		}, true)
+	}
+	pattern := nullableString(stringValue(payload["pattern"], ""))
+	action := JSONObject{
+		"type":              actionName,
+		"provider":          "windows-host",
+		"route":             "uia",
+		"targetId":          targetID,
+		"valueLength":       len(value),
+		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+	}
+	return Success(tool, startedAt, JSONObject{
+		"action":      action,
+		"route":       "uia",
+		"targetId":    targetID,
+		"valueLength": len(value),
+	}, JSONObject{
+		"provider":          "windows-host",
+		"targetId":          targetID,
+		"valueLength":       len(value),
+		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"mode":              stringValue(payload["mode"], "exec-probe"),
+		"hostTransport":     "exec-probe",
+		"nativeRuntime":     "go",
+	})
 }
 
 func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt int64, targetID string, value string, actionName string) JSONObject {

@@ -476,7 +476,7 @@ async function hiddenBoundarySmoke() {
     const cases = [
       { name: "dom.find", arguments: { selector: "#unit" }, nativeStatus: "provider-not-ported" },
       { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
-      { name: "action.select", arguments: { targetId: "uia:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
+      { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
       { name: "maa.run", arguments: { pipeline: {}, dryRun: true }, nativeStatus: "provider-not-ported" }
     ];
 
@@ -491,7 +491,27 @@ async function hiddenBoundarySmoke() {
       assert.notEqual(payload.evidence.nativeStatus, "not-ported", `${item.name} generic nativeStatus`);
     }
 
-    return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length };
+    const staleUiaSetValue = await client.callTool({
+      name: "action.setValue",
+      arguments: { targetId: "uia:missing-native-go-smoke-target", value: "alpha", evidenceLevel: "debug" }
+    });
+    assert.equal(staleUiaSetValue.isError, true, "action.setValue stale uia isError");
+    const staleUiaSetValuePayload = parsePayload(staleUiaSetValue, "action.setValue stale uia");
+    assert.equal(staleUiaSetValuePayload.error.code, "stale_target", "action.setValue stale uia code");
+    assert.equal(staleUiaSetValuePayload.evidence.provider, "windows-host", "action.setValue stale uia provider");
+    assert.equal(staleUiaSetValuePayload.evidence.valueLength, 5, "action.setValue stale uia valueLength");
+
+    const staleUiaSelect = await client.callTool({
+      name: "action.select",
+      arguments: { targetId: "uia:missing-native-go-smoke-target", value: "alpha", evidenceLevel: "debug" }
+    });
+    assert.equal(staleUiaSelect.isError, true, "action.select stale uia isError");
+    const staleUiaSelectPayload = parsePayload(staleUiaSelect, "action.select stale uia");
+    assert.equal(staleUiaSelectPayload.error.code, "stale_target", "action.select stale uia code");
+    assert.equal(staleUiaSelectPayload.evidence.provider, "windows-host", "action.select stale uia provider");
+    assert.equal(staleUiaSelectPayload.evidence.valueLength, 5, "action.select stale uia valueLength");
+
+    return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length, staleUiaSetValueCode: staleUiaSetValuePayload.error.code, staleUiaSelectCode: staleUiaSelectPayload.error.code };
   });
 
   const intrusiveGateResult = await withClient("windows-control-mcp-native-intrusive-gate-smoke", nativeEnv({
