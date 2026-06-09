@@ -469,6 +469,7 @@ async function hiddenBoundarySmoke() {
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name);
     for (const name of [
+      "clipboard.set",
       "window.focus",
       "window.restore",
       "input.type",
@@ -485,6 +486,7 @@ async function hiddenBoundarySmoke() {
     assert.equal(names.includes("audit.query"), false, "audit.query remains explicit env-only in dev-auto");
 
     const cases = [
+      { name: "clipboard.set", arguments: {}, errorCode: "validation_failed", provider: "windows-go" },
       { name: "dom.find", arguments: { selector: "#unit" }, errorCode: "provider_unavailable", provider: "dom", endpointConfigured: false },
       { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 },
       { name: "action.select", arguments: { targetId: "dom:unit", value: "alpha" }, errorCode: "stale_target", provider: "dom", valueLength: 5 }

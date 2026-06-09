@@ -983,7 +983,7 @@ func TestClipboardSetRequiresEnvAndDoesNotLogText(t *testing.T) {
 	var capturedText string
 	clipboardWriter = func(_ RuntimeEnv, text string) (JSONObject, error) {
 		capturedText = text
-		return JSONObject{"type": "text", "length": len(text)}, nil
+		return JSONObject{"type": "text", "length": clipboardTextLength(text)}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE": "1"})
@@ -996,20 +996,33 @@ func TestClipboardSetRequiresEnvAndDoesNotLogText(t *testing.T) {
 	}
 	data := result["data"].(JSONObject)
 	clipboard := data["clipboard"].(JSONObject)
-	if clipboard["type"] != "text" || clipboard["length"] != len("secret text") {
+	if clipboard["type"] != "text" || clipboard["length"] != clipboardTextLength("secret text") {
 		t.Fatalf("unexpected clipboard payload: %#v", clipboard)
 	}
 	if _, exists := clipboard["text"]; exists {
 		t.Fatalf("clipboard.set must not echo clipboard text: %#v", clipboard)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["textLogged"] != false || evidence["wroteText"] != true || evidence["textLength"] != len("secret text") {
+	if evidence["textLogged"] != false || evidence["wroteText"] != true || evidence["textLength"] != clipboardTextLength("secret text") {
+		t.Fatalf("unexpected clipboard evidence: %#v", evidence)
+	}
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
 		t.Fatalf("unexpected clipboard evidence: %#v", evidence)
 	}
 
 	invalid := runtime.RunTool("clipboard.set", map[string]any{})
 	if invalid["ok"] != false || invalid["error"].(JSONObject)["code"] != "validation_failed" {
 		t.Fatalf("missing text should fail validation: %#v", invalid)
+	}
+	invalidEvidence := invalid["evidence"].(JSONObject)
+	if invalidEvidence["provider"] != "windows-go" || invalidEvidence["wroteText"] != false {
+		t.Fatalf("unexpected invalid clipboard evidence: %#v", invalidEvidence)
+	}
+}
+
+func TestClipboardTextLengthUsesUTF16CodeUnits(t *testing.T) {
+	if clipboardTextLength("a\U0001F680") != 3 {
+		t.Fatalf("clipboardTextLength should count UTF-16 code units")
 	}
 }
 

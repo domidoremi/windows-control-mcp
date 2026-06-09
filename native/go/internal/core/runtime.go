@@ -499,29 +499,39 @@ func (runtime *Runtime) clipboardSet(tool ToolDefinition, startedAt int64, args 
 	text, ok := args["text"].(string)
 	if !ok {
 		return Failure(tool, startedAt, "validation_failed", "clipboard.set requires text.", "Pass text as a string.", JSONObject{
-			"provider":      "powershell-probe",
-			"textLogged":    false,
-			"wroteText":     false,
-			"nativeRuntime": "go",
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"textLogged":      false,
+			"wroteText":       false,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, false)
 	}
+	textLength := clipboardTextLength(text)
 	clipboard, err := writeClipboardText(runtime.env, text)
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", "clipboard.set could not write clipboard text.", "Check PowerShell clipboard access and retry from an interactive Windows session.", JSONObject{
-			"provider":      "powershell-probe",
-			"textLogged":    false,
-			"wroteText":     false,
-			"textLength":    len(text),
-			"nativeRuntime": "go",
-			"error":         err.Error(),
+		return Failure(tool, startedAt, "provider_unavailable", "clipboard.set could not write clipboard text.", "Run from an interactive Windows session with clipboard access, then retry clipboard.set.", JSONObject{
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"textLogged":      false,
+			"wroteText":       false,
+			"textLength":      textLength,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
+			"error":           err.Error(),
 		}, true)
 	}
 	return Success(tool, startedAt, JSONObject{"clipboard": clipboard}, JSONObject{
-		"provider":      "powershell-probe",
-		"textLogged":    false,
-		"wroteText":     true,
-		"textLength":    len(text),
-		"nativeRuntime": "go",
+		"provider":        "windows-go",
+		"mode":            "go-win32",
+		"hostTransport":   "in-process",
+		"textLogged":      false,
+		"wroteText":       true,
+		"textLength":      textLength,
+		"nativeRuntime":   "go",
+		"nativeHostRoute": true,
 	})
 }
 

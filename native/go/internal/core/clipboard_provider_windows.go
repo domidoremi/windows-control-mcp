@@ -11,14 +11,19 @@ import (
 )
 
 const clipboardFormatUnicodeText = 13
+const clipboardGlobalMoveable = 0x0002
 
 var (
 	clipboardUser32                = syscall.NewLazyDLL("user32.dll")
 	clipboardKernel32              = syscall.NewLazyDLL("kernel32.dll")
 	procOpenClipboard              = clipboardUser32.NewProc("OpenClipboard")
 	procCloseClipboard             = clipboardUser32.NewProc("CloseClipboard")
+	procEmptyClipboard             = clipboardUser32.NewProc("EmptyClipboard")
 	procIsClipboardFormatAvailable = clipboardUser32.NewProc("IsClipboardFormatAvailable")
 	procGetClipboardData           = clipboardUser32.NewProc("GetClipboardData")
+	procSetClipboardData           = clipboardUser32.NewProc("SetClipboardData")
+	procGlobalAlloc                = clipboardKernel32.NewProc("GlobalAlloc")
+	procGlobalFree                 = clipboardKernel32.NewProc("GlobalFree")
 	procGlobalLock                 = clipboardKernel32.NewProc("GlobalLock")
 	procGlobalUnlock               = clipboardKernel32.NewProc("GlobalUnlock")
 	procGlobalSize                 = clipboardKernel32.NewProc("GlobalSize")
@@ -58,6 +63,46 @@ func nativeClipboardGet(maxChars int, includeText bool) (JSONObject, error) {
 		clipboard["text"] = string(utf16.Decode(nativeClipboardTruncateUnits(units, safeMax)))
 	}
 	return nativeClipboardPayload(clipboard), nil
+}
+
+func nativeClipboardSet(_ RuntimeEnv, text string) (JSONObject, error) {
+	units := utf16.Encode([]rune(text))
+	if len(units) > (int(^uint(0)>>1)/2)-1 {
+		return nil, fmt.Errorf("clipboard text is too large")
+	}
+	if err := nativeOpenClipboardWithRetry(); err != nil {
+		return nil, err
+	}
+	defer procCloseClipboard.Call()
+
+	ok, _, callErr := procEmptyClipboard.Call()
+	if ok == 0 {
+		return nil, nativeClipboardCallError("EmptyClipboard", callErr)
+	}
+
+	byteSize := uintptr((len(units) + 1) * 2)
+	handle, _, callErr := procGlobalAlloc.Call(clipboardGlobalMoveable, byteSize)
+	if handle == 0 {
+		return nil, nativeClipboardCallError("GlobalAlloc(clipboard)", callErr)
+	}
+
+	data, _, callErr := procGlobalLock.Call(handle)
+	if data == 0 {
+		procGlobalFree.Call(handle)
+		return nil, nativeClipboardCallError("GlobalLock(clipboard)", callErr)
+	}
+	destination := unsafe.Slice((*uint16)(unsafe.Pointer(data)), len(units)+1)
+	copy(destination, units)
+	destination[len(units)] = 0
+	procGlobalUnlock.Call(handle)
+
+	set, _, callErr := procSetClipboardData.Call(clipboardFormatUnicodeText, handle)
+	if set == 0 {
+		procGlobalFree.Call(handle)
+		return nil, nativeClipboardCallError("SetClipboardData(CF_UNICODETEXT)", callErr)
+	}
+
+	return JSONObject{"type": "text", "length": len(units)}, nil
 }
 
 func nativeOpenClipboardWithRetry() error {
