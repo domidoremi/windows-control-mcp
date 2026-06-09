@@ -351,6 +351,15 @@ async function defaultNativeSmoke() {
     assert.equal(staleUiaClickPayload.error.code, "stale_target", "action.click stale uia code");
     assert.equal(staleUiaClickPayload.evidence.provider, "windows-host", "action.click stale uia provider");
 
+    const staleUiaScroll = await client.callTool({
+      name: "action.scroll",
+      arguments: { targetId: "uia:missing-native-go-smoke-target", direction: "down", evidenceLevel: "debug" }
+    });
+    assert.equal(staleUiaScroll.isError, true, "action.scroll stale uia isError");
+    const staleUiaScrollPayload = parsePayload(staleUiaScroll, "action.scroll stale uia");
+    assert.equal(staleUiaScrollPayload.error.code, "stale_target", "action.scroll stale uia code");
+    assert.equal(staleUiaScrollPayload.evidence.provider, "windows-host", "action.scroll stale uia provider");
+
     const scroll = await client.callTool({
       name: "action.scroll",
       arguments: { targetId: targetPayload.data.targetId, direction: "down", evidenceLevel: "debug" }
@@ -361,7 +370,7 @@ async function defaultNativeSmoke() {
     assert.equal(scrollPayload.evidence.pointerMoved, false, "action.scroll point pointerMoved");
     assert.equal(scrollPayload.evidence.direction, "down", "action.scroll point direction");
 
-    return { defaultToolCount: names.length, observeStopped: observeStopPayload.data.stopped, windowCount: windowsPayload.data.windows.length, screenshotBytes: screenshotFile.size, uiaMissingCode: uiaMissingTargetPayload.error.code, clipboardType: clipboardPayload.data.clipboard.type, targetRoute: targetPayload.data.route, pointActionCode: clickPayload.error.code, staleUiaClickCode: staleUiaClickPayload.error.code };
+    return { defaultToolCount: names.length, observeStopped: observeStopPayload.data.stopped, windowCount: windowsPayload.data.windows.length, screenshotBytes: screenshotFile.size, uiaMissingCode: uiaMissingTargetPayload.error.code, clipboardType: clipboardPayload.data.clipboard.type, targetRoute: targetPayload.data.route, pointActionCode: clickPayload.error.code, staleUiaClickCode: staleUiaClickPayload.error.code, staleUiaScrollCode: staleUiaScrollPayload.error.code };
   });
 }
 

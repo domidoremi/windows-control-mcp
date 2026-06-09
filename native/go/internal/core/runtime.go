@@ -545,6 +545,12 @@ func firstNonEmpty(values ...any) string {
 	return ""
 }
 
+func hostUiaScrollArgs(target JSONObject, direction string, amount int, timeoutMs int) []string {
+	args := hostUiaActionArgs(target, timeoutMs)
+	args = append(args, "--direction", direction, "--amount", strconv.Itoa(clampInt(amount, 1, 20)))
+	return args
+}
+
 func pushOptionalArg(args *[]string, flag string, value any) {
 	text := strings.TrimSpace(stringValue(value, ""))
 	if text != "" {
@@ -998,6 +1004,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		return Failure(tool, startedAt, "validation_failed", "action.scroll requires targetId.", "Resolve a target first, then pass targetId and direction.", JSONObject{"nativeRuntime": "go"}, false)
 	}
 	direction := stringValue(args["direction"], "down")
+	amount := boundedInt(args["amount"], 3, 1, 20)
 	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
 		return Failure(tool, startedAt, "intrusive_fallback_required", "No low-impact scroll provider is available for this target in the lightweight runtime.", "Use UIA ScrollPattern, DOM scroll, or explicitly enable intrusive wheel fallback in a trusted profile.", JSONObject{
 			"provider":      "action-router",
@@ -1007,9 +1014,70 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 			"nativeRuntime": "go",
 		}, true)
 	}
+	if strings.HasPrefix(targetID, "uia:") {
+		target, ok := runtime.targets[targetID]
+		if !ok {
+			return Failure(tool, startedAt, "stale_target", "UIA scroll target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.scroll.", JSONObject{
+				"provider":      "windows-host",
+				"targetId":      targetID,
+				"direction":     direction,
+				"nativeRuntime": "go",
+			}, true)
+		}
+		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
+		payload, err := hostCommandRunner(runtime.env, "uia.scroll", hostUiaScrollArgs(target, direction, amount, timeoutMs)...)
+		if err != nil {
+			code := "provider_unavailable"
+			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+				code = hostErr.Code
+			}
+			return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA ScrollPattern target, or explicitly enable an intrusive wheel fallback in a trusted profile.", JSONObject{
+				"provider":          "windows-host",
+				"targetId":          targetID,
+				"direction":         direction,
+				"amount":            amount,
+				"pointerMoved":      false,
+				"foregroundChanged": false,
+				"hostDll":           HostDLLPath(runtime.env),
+				"hostTransport":     "exec-probe",
+				"nativeRuntime":     "go",
+			}, true)
+		}
+		pattern := nullableString(stringValue(payload["pattern"], ""))
+		actualDirection := stringValue(payload["direction"], direction)
+		actualAmount := int(numberValue(payload["amount"], float64(amount)))
+		action := JSONObject{
+			"type":              "scroll",
+			"provider":          "windows-host",
+			"route":             "uia",
+			"targetId":          targetID,
+			"direction":         actualDirection,
+			"amount":            actualAmount,
+			"pattern":           pattern,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}
+		return Success(tool, startedAt, JSONObject{
+			"action":   action,
+			"route":    "uia",
+			"targetId": targetID,
+		}, JSONObject{
+			"provider":          "windows-host",
+			"targetId":          targetID,
+			"direction":         actualDirection,
+			"amount":            actualAmount,
+			"pattern":           pattern,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              stringValue(payload["mode"], "exec-probe"),
+			"hostTransport":     "exec-probe",
+			"nativeRuntime":     "go",
+		})
+	}
 	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact scroll provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{
 		"targetId":      targetID,
 		"direction":     direction,
+		"amount":        amount,
 		"nativeStatus":  "partial-action-router",
 		"nativeRuntime": "go",
 	}, true)

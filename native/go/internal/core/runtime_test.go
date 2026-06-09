@@ -1072,6 +1072,59 @@ func TestActionClickInvokesCachedUiaTarget(t *testing.T) {
 	}
 }
 
+func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		if command != "uia.scroll" {
+			t.Fatalf("unexpected host command: %s", command)
+		}
+		joined := strings.Join(args, " ")
+		for _, expected := range []string{"--automation-id listBox", "--control-type List", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--direction left", "--amount 20"} {
+			if !strings.Contains(joined, expected) {
+				t.Fatalf("missing %s in uia.scroll args: %#v", expected, args)
+			}
+		}
+		return JSONObject{
+			"provider":          "windows-host",
+			"mode":              "unit",
+			"route":             "uia",
+			"action":            "scroll",
+			"pattern":           "ScrollPattern",
+			"direction":         "left",
+			"amount":            20,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{})
+	runtime.targets["uia:unit-runtime"] = JSONObject{
+		"targetId":         "uia:unit-runtime",
+		"route":            "uia",
+		"query":            JSONObject{"automationId": "listBox", "controlType": "List", "windowHandleHash": "unit-window", "runtimeIdHash": "unit-runtime"},
+		"windowHandleHash": "unit-window",
+		"uia": JSONObject{
+			"automationId": "listBox",
+			"controlType":  "List",
+		},
+	}
+
+	result := runtime.RunTool("action.scroll", map[string]any{"targetId": "uia:unit-runtime", "direction": "left", "amount": 99})
+	if result["ok"] != true {
+		t.Fatalf("action.scroll uia failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	action := data["action"].(JSONObject)
+	if data["route"] != "uia" || action["pattern"] != "ScrollPattern" || action["amount"] != 20 || action["pointerMoved"] != false {
+		t.Fatalf("unexpected action data: %#v", data)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["provider"] != "windows-host" || evidence["direction"] != "left" || evidence["amount"] != 20 || evidence["hostTransport"] != "exec-probe" {
+		t.Fatalf("unexpected action evidence: %#v", evidence)
+	}
+}
+
 func TestActionClickAndScrollRequireIntrusiveFallbackForPointTarget(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
 	resolved := runtime.RunTool("target.resolve", map[string]any{
