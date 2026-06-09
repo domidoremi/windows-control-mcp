@@ -562,6 +562,25 @@ async function workflowNativeSmoke() {
     assert.equal(automationPayload.summary.recoverySummary.nextInputValue, automationPayload.summary.planId, "automation.step next input value");
     assert.equal(automationPayload.summary.executionSummary.stepsRun, 0, "automation.step execution stepsRun");
 
+    const automationClickBlocked = await client.callTool({
+      name: "automation.step",
+      arguments: {
+        dryRun: false,
+        resolve: { kind: "point", query: { x: 10, y: 12 }, guardBounds: { left: 0, top: 0, width: 30, height: 30 } },
+        action: { type: "click" },
+        budget: { maxSteps: 2, maxScreenshots: 0 },
+        evidenceLevel: "debug",
+        reason: "native go smoke"
+      }
+    });
+    assert.equal(automationClickBlocked.isError, true, "automation.step click preflight isError");
+    const automationClickBlockedPayload = parsePayload(automationClickBlocked, "automation.step click preflight");
+    assert.equal(automationClickBlockedPayload.ok, false, "automation.step click preflight ok");
+    assert.equal(automationClickBlockedPayload.error.code, "intrusive_fallback_required", "automation.step click preflight code");
+    assert.equal(automationClickBlockedPayload.evidence.nativeStatus, "semantic-action-executor", "automation.step click preflight nativeStatus");
+    assert.equal(automationClickBlockedPayload.evidence.actionPreflight, "actionEligibility", "automation.step click preflight state");
+    assert.equal(automationClickBlockedPayload.evidence.stepSummary.runCount, 2, "automation.step click preflight run count");
+
     const automationPreviewPlan = await client.callTool({
       name: "automation.step",
       arguments: {

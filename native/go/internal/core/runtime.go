@@ -1683,7 +1683,7 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 				"auditSummary":       auditSummary,
 				"recoverySummary":    replayRecoverySummary,
 				"executionSummary":   executionSummary,
-				"nativeStatus":       "observe-only-preview-executor",
+				"nativeStatus":       automationStepNativeStatus(plan),
 				"verificationStatus": data["verificationStatus"],
 			}
 			if replay.sourceAuditID != "" {
@@ -1693,24 +1693,7 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 		}
 	}
 	if !dryRun {
-		if plan.actionType == "preview" && automationStepPreviewExecutionSupported(plan) {
-			return runtime.automationStepExecutePreview(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, recoverySummary, plannedTools)
-		}
-		return Failure(tool, startedAt, "validation_failed", "Native Go automation.step execution is only ported for preview actions and screenshot verification.", "Use dryRun=true for planning, or restrict execution to action.type=preview without side-effect actions beyond screenshot verification.", JSONObject{
-			"automationProfile":    ResolveAutomationProfile(runtime.env),
-			"nativeStatus":         "preview-only-executor",
-			"planId":               plan.currentPlanID,
-			"expectedPlanId":       nullableString(expectedPlanID),
-			"planAccepted":         true,
-			"budget":               plan.budget,
-			"plannedSteps":         plan.plannedSteps,
-			"plannedScreenshots":   plan.plannedScreenshots,
-			"plannedStepResults":   plan.plannedStepResults,
-			"policyClassification": plan.policyClassification,
-			"planSummary":          planSummary,
-			"recoverySummary":      recoverySummary,
-			"executionSummary":     automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "blocked", "native-execution", "validation_failed"),
-		}, false)
+		return runtime.automationStepExecute(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, recoverySummary, plannedTools)
 	}
 
 	auditReason := "not-required"
@@ -1758,25 +1741,15 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 	return Success(tool, startedAt, data, evidence)
 }
 
-func automationStepPreviewExecutionSupported(plan automationPlan) bool {
-	if plan.plannedScreenshots > 1 {
-		return false
-	}
-	for _, sideEffect := range plan.sideEffects {
-		if sideEffect != "screenshotCapture" {
-			return false
-		}
-	}
-	return true
-}
-
-func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, recoverySummary JSONObject, plannedTools []string) JSONObject {
+func (runtime *Runtime) automationStepExecute(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, recoverySummary JSONObject, plannedTools []string) JSONObject {
 	resolveTool := ToolByName["target.resolve"]
 	previewTool := ToolByName["target.preview"]
 	screenshotTool := ToolByName["screenshot.capture"]
+	actionTool := ToolByName[plan.actionToolName]
 	verifyArgs := objectValue(args["verify"])
 	expectedVerification := objectValue(verifyArgs["expected"])
 	resolveArgs := cloneObject(objectValue(args["resolve"]))
+	actionArgs := objectValue(args["action"])
 	resolveResult := runtime.targetResolve(resolveTool, NowMS(), resolveArgs)
 	stepResults := []JSONObject{
 		automationStepResult(0, "target.resolve", resolveResult),
@@ -1786,7 +1759,7 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 		executionSummary["stepsRun"] = 1
 		return Failure(tool, startedAt, errorCode(resolveResult), errorMessage(resolveResult, "automation.step target.resolve failed."), errorNextAction(resolveResult, "Refine automation.step resolve input and retry."), JSONObject{
 			"automationProfile":    ResolveAutomationProfile(runtime.env),
-			"nativeStatus":         "observe-only-preview-executor",
+			"nativeStatus":         automationStepNativeStatus(plan),
 			"planId":               plan.currentPlanID,
 			"expectedPlanId":       nullableString(expectedPlanID),
 			"planAccepted":         true,
@@ -1805,40 +1778,106 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 	}
 	resolveData, _ := asObject(resolveResult["data"])
 	targetID := stringValue(resolveData["targetId"], "")
-	previewResult := runtime.targetPreview(previewTool, NowMS(), JSONObject{"targetId": targetID, "includeScreenshot": false})
-	stepResults = append(stepResults, automationStepResult(1, "target.preview", previewResult))
-	if previewResult["ok"] != true {
-		executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "failed", "target.preview", errorCode(previewResult))
-		executionSummary["stepsRun"] = 2
-		return Failure(tool, startedAt, errorCode(previewResult), errorMessage(previewResult, "automation.step target.preview failed."), errorNextAction(previewResult, "Resolve a fresh target and retry preview."), JSONObject{
-			"automationProfile":    ResolveAutomationProfile(runtime.env),
-			"nativeStatus":         "observe-only-preview-executor",
-			"planId":               plan.currentPlanID,
-			"expectedPlanId":       nullableString(expectedPlanID),
-			"planAccepted":         true,
-			"idempotencyKey":       nullableString(idempotencyKey),
-			"budget":               plan.budget,
-			"plannedSteps":         plan.plannedSteps,
-			"plannedScreenshots":   plan.plannedScreenshots,
-			"plannedStepResults":   plan.plannedStepResults,
-			"stepResults":          stepResults,
-			"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
-			"policyClassification": plan.policyClassification,
-			"planSummary":          planSummary,
-			"recoverySummary":      automationRecoverySummary("inspect-step-results", "target.preview", false, nil, nil, false, "provider-health"),
-			"executionSummary":     executionSummary,
-		}, true)
-	}
-	previewData, _ := asObject(previewResult["data"])
-	providerEvidence := objectValue(previewData["providerEvidence"])
 	resolvedTarget := automationResolvedTarget(resolveData)
-	actionResult := cloneObject(previewData)
-	actionResult["type"] = "preview"
-	actionResult["provider"] = stringValue(previewResult["provider"], "")
-	actionResult["route"] = stringValue(resolvedTarget["route"], "")
-	actionResult["targetId"] = targetID
-	actionResult["captureReliable"] = nullable(providerEvidence["captureReliable"])
 	verification := JSONObject{}
+	actionResult := JSONObject{}
+	nextIndex := len(stepResults)
+	if plan.actionType == "preview" {
+		previewResult := runtime.targetPreview(previewTool, NowMS(), JSONObject{"targetId": targetID, "includeScreenshot": false})
+		stepResults = append(stepResults, automationStepResult(nextIndex, "target.preview", previewResult))
+		if previewResult["ok"] != true {
+			executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "failed", "target.preview", errorCode(previewResult))
+			executionSummary["stepsRun"] = len(stepResults)
+			return Failure(tool, startedAt, errorCode(previewResult), errorMessage(previewResult, "automation.step target.preview failed."), errorNextAction(previewResult, "Resolve a fresh target and retry preview."), JSONObject{
+				"automationProfile":    ResolveAutomationProfile(runtime.env),
+				"nativeStatus":         automationStepNativeStatus(plan),
+				"planId":               plan.currentPlanID,
+				"expectedPlanId":       nullableString(expectedPlanID),
+				"planAccepted":         true,
+				"idempotencyKey":       nullableString(idempotencyKey),
+				"budget":               plan.budget,
+				"plannedSteps":         plan.plannedSteps,
+				"plannedScreenshots":   plan.plannedScreenshots,
+				"plannedStepResults":   plan.plannedStepResults,
+				"stepResults":          stepResults,
+				"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+				"policyClassification": plan.policyClassification,
+				"planSummary":          planSummary,
+				"recoverySummary":      automationRecoverySummary("inspect-step-results", "target.preview", false, nil, nil, false, "provider-health"),
+				"executionSummary":     executionSummary,
+			}, true)
+		}
+		previewData, _ := asObject(previewResult["data"])
+		providerEvidence := objectValue(previewData["providerEvidence"])
+		actionResult = cloneObject(previewData)
+		actionResult["type"] = "preview"
+		actionResult["provider"] = stringValue(previewResult["provider"], "")
+		actionResult["route"] = stringValue(resolvedTarget["route"], "")
+		actionResult["targetId"] = targetID
+		actionResult["captureReliable"] = nullable(providerEvidence["captureReliable"])
+	} else {
+		if resolvedTarget["actionEligible"] == false {
+			blockedResult := Failure(actionTool, NowMS(), "intrusive_fallback_required", automationStepIneligibleActionMessage(plan.actionType), automationStepIneligibleActionNextAction(plan.actionType), JSONObject{
+				"provider":       "action-router",
+				"targetId":       targetID,
+				"route":          resolvedTarget["route"],
+				"actionEligible": false,
+				"preflight":      "actionEligibility",
+				"nativeRuntime":  "go",
+			}, true)
+			stepResults = append(stepResults, automationStepResult(nextIndex, plan.actionToolName, blockedResult))
+			return runtime.automationStepStopFailure(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, plannedTools, stepResults, blockedResult, automationStepIneligibleStopMessage(plan.actionType), JSONObject{
+				"targetId":        targetID,
+				"route":           resolvedTarget["route"],
+				"resolvedTarget":  resolvedTarget,
+				"actionEligible":  false,
+				"actionPreflight": "actionEligibility",
+				"verification":    verification,
+			})
+		}
+		actionCallArgs := JSONObject{"targetId": targetID}
+		if actionArgs["timeoutMs"] != nil {
+			actionCallArgs["timeoutMs"] = actionArgs["timeoutMs"]
+		}
+		if plan.actionType == "scroll" {
+			actionCallArgs["direction"] = stringValue(actionArgs["direction"], "down")
+			actionCallArgs["amount"] = numberValue(actionArgs["amount"], 3)
+		}
+		if plan.actionType == "setValue" || plan.actionType == "select" {
+			actionCallArgs["value"] = actionArgs["value"]
+		}
+		actionExecutionResult := runtime.automationStepRunAction(actionTool, NowMS(), plan.actionType, actionCallArgs)
+		stepResults = append(stepResults, automationStepResult(nextIndex, plan.actionToolName, actionExecutionResult))
+		if actionExecutionResult["ok"] != true {
+			return runtime.automationStepStopFailure(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, plannedTools, stepResults, actionExecutionResult, automationStepActionFailureMessage(plan.actionType), JSONObject{
+				"targetId":       targetID,
+				"route":          resolvedTarget["route"],
+				"resolvedTarget": resolvedTarget,
+				"verification":   verification,
+			})
+		}
+		actionResult = automationStepActionResult(plan.actionType, actionExecutionResult, actionArgs, targetID)
+	}
+	if verifyArgs["preview"] == true && plan.actionType != "preview" {
+		previewResult := runtime.targetPreview(previewTool, NowMS(), JSONObject{"targetId": targetID, "includeScreenshot": false})
+		stepResults = append(stepResults, automationStepResult(len(stepResults), "target.preview", previewResult))
+		if previewResult["ok"] != true {
+			return runtime.automationStepStopFailure(tool, startedAt, args, plan, expectedPlanID, idempotencyKey, planSummary, plannedTools, stepResults, previewResult, "automation.step stopped during preview verification.", JSONObject{
+				"targetId":       targetID,
+				"route":          resolvedTarget["route"],
+				"resolvedTarget": resolvedTarget,
+				"actionResult":   actionResult,
+				"verification":   verification,
+			})
+		}
+		previewData := objectValue(previewResult["data"])
+		providerEvidence := objectValue(previewData["providerEvidence"])
+		verification["preview"] = JSONObject{
+			"provider":        stringValue(previewResult["provider"], ""),
+			"bounds":          nullable(previewData["bounds"]),
+			"captureReliable": nullable(providerEvidence["captureReliable"]),
+		}
+	}
 	if verifyArgs["screenshot"] == true {
 		screenshotArgs := JSONObject{
 			"targetId":        targetID,
@@ -1935,7 +1974,7 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 		auditSummary = automationFinalAuditSummary(auditSummary, "failure", audit)
 		evidence := JSONObject{
 			"automationProfile":            ResolveAutomationProfile(runtime.env),
-			"nativeStatus":                 "observe-only-preview-executor",
+			"nativeStatus":                 automationStepNativeStatus(plan),
 			"planId":                       plan.currentPlanID,
 			"expectedPlanId":               nullableString(expectedPlanID),
 			"planAccepted":                 true,
@@ -2023,9 +2062,209 @@ func (runtime *Runtime) automationStepExecutePreview(tool ToolDefinition, starte
 	evidence := cloneObject(data)
 	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
 	evidence["serial"] = true
-	evidence["nativeStatus"] = automationStepPreviewNativeStatus(plan)
+	evidence["nativeStatus"] = automationStepNativeStatus(plan)
 	evidence["route"] = stringValue(resolvedTarget["route"], "")
 	return Success(tool, startedAt, data, evidence)
+}
+
+func (runtime *Runtime) automationStepRunAction(tool ToolDefinition, startedAt int64, actionType string, args JSONObject) JSONObject {
+	switch actionType {
+	case "click":
+		return runtime.actionClick(tool, startedAt, args)
+	case "scroll":
+		return runtime.actionScroll(tool, startedAt, args)
+	case "setValue":
+		return runtime.actionSetValue(tool, startedAt, args)
+	case "select":
+		return runtime.actionSelect(tool, startedAt, args)
+	default:
+		return Failure(tool, startedAt, "validation_failed", "Unsupported automation.step action type: "+actionType+".", "Use preview, click, scroll, setValue, or select.", JSONObject{"nativeRuntime": "go"}, false)
+	}
+}
+
+func automationStepActionResult(actionType string, result JSONObject, actionArgs JSONObject, targetID string) JSONObject {
+	data := objectValue(result["data"])
+	evidence := objectValue(result["evidence"])
+	action := objectValue(data["action"])
+	route := data["route"]
+	if route == nil {
+		route = action["route"]
+	}
+	output := JSONObject{
+		"type":              actionType,
+		"provider":          stringValue(result["provider"], ""),
+		"route":             nullable(route),
+		"targetId":          targetID,
+		"pointerMoved":      nullable(evidence["pointerMoved"]),
+		"foregroundChanged": nullable(evidence["foregroundChanged"]),
+	}
+	if actionType == "click" {
+		pointerClicked := evidence["pointerClicked"]
+		if pointerClicked == nil {
+			pointerClicked = action["pointerClicked"]
+		}
+		output["pointerClicked"] = nullable(pointerClicked)
+	}
+	if actionType == "scroll" {
+		output["direction"] = stringValue(evidence["direction"], stringValue(actionArgs["direction"], "down"))
+		output["amount"] = numberValue(evidence["amount"], numberValue(actionArgs["amount"], 3))
+	}
+	if actionType == "setValue" || actionType == "select" {
+		valueLength := data["valueLength"]
+		if valueLength == nil {
+			valueLength = evidence["valueLength"]
+		}
+		output["valueLength"] = nullable(valueLength)
+		output["bounds"] = nullable(action["bounds"])
+	}
+	return output
+}
+
+func (runtime *Runtime) automationStepStopFailure(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, plannedTools []string, stepResults []JSONObject, result JSONObject, message string, extra JSONObject) JSONObject {
+	code := errorCode(result)
+	stoppedAt := len(stepResults) - 1
+	failedStep := ""
+	if stoppedAt >= 0 {
+		failedStep = stringValue(stepResults[stoppedAt]["tool"], "")
+	}
+	executionSummary := automationExecutionSummary(plan.plannedSteps, plan.plannedScreenshots, "stopped", failedStep, code)
+	executionSummary["stepsRun"] = len(stepResults)
+	executionSummary["stoppedAt"] = stoppedAt
+	executionSummary["lastStep"] = failedStep
+	executionSummary["failedTraceId"] = result["traceId"]
+
+	recoveryAction := "inspect-step-results"
+	nextRetryClass := "inspect"
+	nextInputPath := any(nil)
+	nextInputValue := any(nil)
+	nextPlanRequired := false
+	nextInputFeasible := false
+	nextInputPaths := []string{}
+	switch code {
+	case "intrusive_fallback_required":
+		recoveryAction = "refine-target"
+		nextRetryClass = "input-refinement"
+		nextInputPath = "resolve.query"
+		nextInputPaths = []string{"resolve.kind", "resolve.query", "action.type"}
+		if plan.actionType == "setValue" || plan.actionType == "select" {
+			nextInputPaths = append(nextInputPaths, "action.value")
+		}
+	case "target_not_found", "stale_target":
+		recoveryAction = "refine-target"
+		nextRetryClass = "input-refinement"
+		nextPlanRequired = true
+		nextInputPath = "resolve"
+		nextInputFeasible = true
+		nextInputPaths = []string{"resolve.kind", "resolve.query"}
+	case "provider_unavailable":
+		nextRetryClass = "provider-health"
+	case "budget_exceeded":
+		if retryDelay, ok := retryDelayMsFromEvidence(objectValue(result["evidence"])); ok {
+			recoveryAction = "wait-and-retry"
+			nextRetryClass = "wait"
+			nextInputPath = "budget.maxScreenshots"
+			nextInputPaths = []string{"budget.maxScreenshots"}
+			nextInputValue = retryDelay
+		}
+	}
+	recoverySummary := automationRecoverySummary(recoveryAction, code, nextPlanRequired, nextInputPath, nextInputValue, nextInputFeasible, nextRetryClass)
+	recoverySummary["failedStep"] = nullableString(failedStep)
+	recoverySummary["nextInputPaths"] = nextInputPaths
+	if nextRetryClass == "wait" {
+		recoverySummary["retryDelayMs"] = nextInputValue
+		recoverySummary["retryBudgetHint"] = "screenshot.throttle"
+	}
+
+	auditSummary := automationAuditSummary(plan.auditRequired, map[bool]string{true: "written", false: "not-required"}[plan.auditRequired], map[bool]string{true: "failure", false: "not-required"}[plan.auditRequired])
+	audit := runtime.automationStepWriteAudit(tool, plan, args, expectedPlanID, idempotencyKey, "failure", auditSummary, recoverySummary, executionSummary, stepResults, JSONObject{
+		"targetId":        extra["targetId"],
+		"route":           extra["route"],
+		"resolvedTarget":  extra["resolvedTarget"],
+		"actionResult":    extra["actionResult"],
+		"actionEligible":  extra["actionEligible"],
+		"actionPreflight": extra["actionPreflight"],
+		"verification":    extra["verification"],
+		"stoppedAt":       stoppedAt,
+		"errorCode":       code,
+	})
+	auditSummary = automationFinalAuditSummary(auditSummary, "failure", audit)
+	evidence := JSONObject{
+		"automationProfile":    ResolveAutomationProfile(runtime.env),
+		"nativeStatus":         automationStepNativeStatus(plan),
+		"planId":               plan.currentPlanID,
+		"expectedPlanId":       nullableString(expectedPlanID),
+		"planAccepted":         true,
+		"idempotencyKey":       nullableString(idempotencyKey),
+		"budget":               plan.budget,
+		"plannedSteps":         plan.plannedSteps,
+		"plannedScreenshots":   plan.plannedScreenshots,
+		"plannedStepResults":   plan.plannedStepResults,
+		"stepResults":          stepResults,
+		"stepSummary":          automationStepSummary(plan.plannedSteps, plannedTools, stepResults),
+		"policyClassification": plan.policyClassification,
+		"planSummary":          planSummary,
+		"auditSummary":         auditSummary,
+		"recoverySummary":      recoverySummary,
+		"executionSummary":     executionSummary,
+		"auditRequired":        plan.auditRequired,
+		"stoppedAt":            stoppedAt,
+		"errorCode":            code,
+	}
+	addObjectFields(evidence, extra)
+	addObjectFields(evidence, audit)
+	return Failure(tool, startedAt, code, message, "Inspect stepResults, refine the target or provider configuration, then retry.", evidence, true)
+}
+
+func automationStepIneligibleActionMessage(actionType string) string {
+	switch actionType {
+	case "click":
+		return "Resolved target is not eligible for low-impact click."
+	case "scroll":
+		return "Resolved target is not eligible for low-impact scroll."
+	case "setValue":
+		return "Resolved target is not eligible for low-impact setValue."
+	case "select":
+		return "Resolved target is not eligible for low-impact select."
+	default:
+		return "Resolved target is not eligible for the requested low-impact action."
+	}
+}
+
+func automationStepIneligibleActionNextAction(actionType string) string {
+	if actionType == "setValue" || actionType == "select" {
+		return "Resolve a semantic UIA or DOM target with actionEligible=true, or run preview-only verification."
+	}
+	return "Resolve a semantic UIA, DOM, or Maa target with actionEligible=true, or run preview-only verification."
+}
+
+func automationStepIneligibleStopMessage(actionType string) string {
+	switch actionType {
+	case "click":
+		return "automation.step stopped before clicking because the resolved target is not action eligible."
+	case "scroll":
+		return "automation.step stopped before scrolling because the resolved target is not action eligible."
+	case "setValue":
+		return "automation.step stopped before setting a value because the resolved target is not action eligible."
+	case "select":
+		return "automation.step stopped before selecting a value because the resolved target is not action eligible."
+	default:
+		return "automation.step stopped before action execution because the resolved target is not action eligible."
+	}
+}
+
+func automationStepActionFailureMessage(actionType string) string {
+	switch actionType {
+	case "click":
+		return "automation.step stopped while clicking the target."
+	case "scroll":
+		return "automation.step stopped while scrolling the target."
+	case "setValue":
+		return "automation.step stopped while setting the target value."
+	case "select":
+		return "automation.step stopped while selecting the target value."
+	default:
+		return "automation.step stopped while executing the target action."
+	}
 }
 
 func (runtime *Runtime) automationStepScreenshotFailure(tool ToolDefinition, startedAt int64, args JSONObject, plan automationPlan, expectedPlanID string, idempotencyKey string, planSummary JSONObject, plannedTools []string, stepResults []JSONObject, resolvedTarget JSONObject, actionResult JSONObject, verification JSONObject, screenshotResult JSONObject) JSONObject {
@@ -2062,7 +2301,7 @@ func (runtime *Runtime) automationStepScreenshotFailure(tool ToolDefinition, sta
 
 	evidence := JSONObject{
 		"automationProfile":    ResolveAutomationProfile(runtime.env),
-		"nativeStatus":         automationStepPreviewNativeStatus(plan),
+		"nativeStatus":         automationStepNativeStatus(plan),
 		"planId":               plan.currentPlanID,
 		"expectedPlanId":       nullableString(expectedPlanID),
 		"planAccepted":         true,
@@ -2091,7 +2330,13 @@ func (runtime *Runtime) automationStepScreenshotFailure(tool ToolDefinition, sta
 	return Failure(tool, startedAt, code, "automation.step stopped during screenshot verification.", "Inspect stepResults, refine the target or provider configuration, then retry.", evidence, true)
 }
 
-func automationStepPreviewNativeStatus(plan automationPlan) string {
+func automationStepNativeStatus(plan automationPlan) string {
+	if plan.actionType != "preview" {
+		if plan.plannedScreenshots > 0 {
+			return "semantic-action-screenshot-verification-executor"
+		}
+		return "semantic-action-executor"
+	}
 	if plan.plannedScreenshots > 0 {
 		return "preview-screenshot-verification-executor"
 	}

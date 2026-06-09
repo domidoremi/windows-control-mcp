@@ -1646,8 +1646,8 @@ func TestAutomationVerificationFailureCountIncludesCappedNames(t *testing.T) {
 	}
 }
 
-func TestAutomationStepBlocksNonPreviewExecutionInGo(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{})
+func TestAutomationStepBlocksIneligibleActionBeforeExecution(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()})
 	args := map[string]any{
 		"dryRun": false,
 		"resolve": map[string]any{
@@ -1662,9 +1662,214 @@ func TestAutomationStepBlocksNonPreviewExecutionInGo(t *testing.T) {
 	if result["ok"] != false {
 		t.Fatalf("automation.step click execution ok = %v, want false", result["ok"])
 	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "intrusive_fallback_required" {
+		t.Fatalf("error code = %v, want intrusive_fallback_required", errorObject["code"])
+	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["nativeStatus"] != "preview-only-executor" {
-		t.Fatalf("nativeStatus = %v, want preview-only-executor; result=%#v", evidence["nativeStatus"], result)
+	if evidence["nativeStatus"] != "semantic-action-executor" || evidence["actionPreflight"] != "actionEligibility" || evidence["actionEligible"] != false {
+		t.Fatalf("unexpected action preflight evidence: %#v", evidence)
+	}
+	stepResults := evidence["stepResults"].([]JSONObject)
+	if len(stepResults) != 2 || stepResults[1]["tool"] != "action.click" || stepResults[1]["ok"] != false {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["action"] != "refine-target" || recovery["failedStep"] != "action.click" {
+		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	}
+}
+
+func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	calls := []string{}
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		calls = append(calls, command)
+		joined := strings.Join(args, " ")
+		switch command {
+		case "uia.find":
+			if !strings.Contains(joined, "--automation-id saveButton") || !strings.Contains(joined, "--window-handle-hash unit-window") {
+				t.Fatalf("unexpected uia.find args: %#v", args)
+			}
+			return JSONObject{
+				"provider": "windows-host",
+				"mode":     "unit",
+				"target": JSONObject{
+					"targetId":          "uia:unit-runtime",
+					"name":              "Save",
+					"automationId":      "saveButton",
+					"controlType":       "Button",
+					"className":         "Button",
+					"runtimeIdHash":     "unit-runtime",
+					"windowHandleHash":  "unit-window",
+					"targetScope":       "window",
+					"bounds":            JSONObject{"left": 1, "top": 2, "width": 30, "height": 20},
+					"isEnabled":         true,
+					"isOffscreen":       false,
+					"supportedPatterns": []string{"Invoke"},
+				},
+			}, nil
+		case "uia.invoke":
+			for _, expected := range []string{"--automation-id saveButton", "--control-type Button", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime"} {
+				if !strings.Contains(joined, expected) {
+					t.Fatalf("missing %s in uia.invoke args: %#v", expected, args)
+				}
+			}
+			return JSONObject{
+				"provider":          "windows-host",
+				"mode":              "unit",
+				"pattern":           "InvokePattern",
+				"pointerMoved":      false,
+				"foregroundChanged": false,
+			}, nil
+		default:
+			t.Fatalf("unexpected host command: %s", command)
+			return nil, nil
+		}
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()})
+	args := map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind": "uia",
+			"query": map[string]any{
+				"automationId":     "saveButton",
+				"controlType":      "Button",
+				"windowHandleHash": "unit-window",
+			},
+		},
+		"action": map[string]any{"type": "click", "timeoutMs": 900},
+		"verify": map[string]any{
+			"preview": true,
+			"expected": map[string]any{
+				"route":                  "uia",
+				"actionEligible":         true,
+				"actionType":             "click",
+				"actionProvider":         "action-router",
+				"pointerMoved":           false,
+				"foregroundChanged":      false,
+				"previewCaptureReliable": true,
+			},
+		},
+		"budget":         map[string]any{"maxSteps": 4, "maxScreenshots": 0},
+		"idempotencyKey": "uia-click-action-unit",
+	}
+	result := runtime.RunTool("automation.step", args)
+	if result["ok"] != true {
+		t.Fatalf("automation.step uia click failed: %#v", result)
+	}
+	if strings.Join(calls, ",") != "uia.find,uia.invoke" {
+		t.Fatalf("host calls = %#v, want uia.find,uia.invoke", calls)
+	}
+	data := result["data"].(JSONObject)
+	if data["stepsRun"] != 4 || data["verificationStatus"] != "passed" || data["auditRequired"] != true || stringValue(data["auditId"], "") == "" {
+		t.Fatalf("unexpected execution data: %#v", data)
+	}
+	actionResult := data["actionResult"].(JSONObject)
+	if actionResult["type"] != "click" || actionResult["provider"] != "action-router" || actionResult["route"] != "uia" || actionResult["pointerMoved"] != false {
+		t.Fatalf("unexpected action result: %#v", actionResult)
+	}
+	stepResults := data["stepResults"].([]JSONObject)
+	if len(stepResults) != 4 || stepResults[1]["tool"] != "action.click" || stepResults[2]["tool"] != "target.preview" || stepResults[3]["tool"] != "automation.verify" {
+		t.Fatalf("unexpected step results: %#v", stepResults)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["nativeStatus"] != "semantic-action-executor" {
+		t.Fatalf("nativeStatus = %v, want semantic-action-executor", evidence["nativeStatus"])
+	}
+
+	replay := runtime.RunTool("automation.step", args)
+	if replay["ok"] != true {
+		t.Fatalf("automation.step action replay failed: %#v", replay)
+	}
+	replayData := replay["data"].(JSONObject)
+	if replayData["replay"] != true {
+		t.Fatalf("expected replay data: %#v", replayData)
+	}
+}
+
+func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		joined := strings.Join(args, " ")
+		switch command {
+		case "uia.find":
+			return JSONObject{
+				"provider": "windows-host",
+				"mode":     "unit",
+				"target": JSONObject{
+					"targetId":          "uia:input-runtime",
+					"name":              "Input",
+					"automationId":      "inputBox",
+					"controlType":       "Edit",
+					"runtimeIdHash":     "input-runtime",
+					"windowHandleHash":  "unit-window",
+					"bounds":            JSONObject{"left": 1, "top": 2, "width": 90, "height": 20},
+					"isEnabled":         true,
+					"isOffscreen":       false,
+					"supportedPatterns": []string{"Invoke", "Value"},
+				},
+			}, nil
+		case "uia.setValue":
+			if !strings.Contains(joined, "--automation-id inputBox") || !strings.Contains(joined, "--value alpha") {
+				t.Fatalf("unexpected uia.setValue args: %#v", args)
+			}
+			return JSONObject{
+				"provider":          "windows-host",
+				"mode":              "unit",
+				"pattern":           "ValuePattern",
+				"valueLength":       5,
+				"pointerMoved":      false,
+				"foregroundChanged": false,
+			}, nil
+		default:
+			t.Fatalf("unexpected host command: %s", command)
+			return nil, nil
+		}
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":     "dev-auto",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir(),
+	})
+	result := runtime.RunTool("automation.step", map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind": "uia",
+			"query": map[string]any{
+				"automationId":     "inputBox",
+				"controlType":      "Edit",
+				"windowHandleHash": "unit-window",
+			},
+		},
+		"action": map[string]any{"type": "setValue", "value": "alpha"},
+		"verify": map[string]any{"expected": map[string]any{
+			"route":             "uia",
+			"actionType":        "setValue",
+			"actionProvider":    "action-router",
+			"valueLength":       5,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}},
+		"budget": map[string]any{"maxSteps": 3, "maxScreenshots": 0},
+	})
+	if result["ok"] != true {
+		t.Fatalf("automation.step uia setValue failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	actionResult := data["actionResult"].(JSONObject)
+	if actionResult["valueLength"] != 5 || actionResult["provider"] != "action-router" {
+		t.Fatalf("unexpected action result: %#v", actionResult)
+	}
+	if _, ok := actionResult["value"]; ok {
+		t.Fatalf("actionResult must not include raw value: %#v", actionResult)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if _, ok := evidence["value"]; ok {
+		t.Fatalf("evidence must not include raw value: %#v", evidence)
 	}
 }
 
