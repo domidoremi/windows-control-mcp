@@ -15,6 +15,7 @@ import (
 )
 
 var unknownTool = ToolDefinition{Name: "unknown", Title: "Unknown", Description: "Unknown tool", Capability: "unknown", Provider: "core", Risk: RiskRead, DefaultVisible: false, InputSchema: objectSchema(nil, nil)}
+var hostCommandRunner = RunHostCommand
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1027,13 +1028,25 @@ func (runtime *Runtime) windowFocus(tool ToolDefinition, startedAt int64, args J
 			"nativeRuntime":     "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "window.focus", JSONObject{
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	payload, err := hostCommandRunner(runtime.env, "window.focus", "--window-handle-hash", windowHandleHash)
+	defaultEvidence := JSONObject{
 		"windowHandleHash":  windowHandleHash,
 		"rawHandleRedacted": true,
 		"foregroundChanged": false,
 		"pointerMoved":      false,
 		"keyboardInput":     false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Use window.list to refresh the handle hash, or retry after user interaction if Windows denied foreground activation.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action":           payload,
+		"windowHandleHash": windowHandleHash,
+		"window":           nullable(payload["window"]),
+	}, payload, defaultEvidence)
 }
 
 func (runtime *Runtime) windowRestore(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1045,7 +1058,11 @@ func (runtime *Runtime) windowRestore(tool ToolDefinition, startedAt int64, args
 			"nativeRuntime":     "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "window.restore", JSONObject{
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	payload, err := hostCommandRunner(runtime.env, "window.restore", "--window-handle-hash", windowHandleHash)
+	defaultEvidence := JSONObject{
 		"windowHandleHash":   windowHandleHash,
 		"rawHandleRedacted":  true,
 		"restoreRecommended": false,
@@ -1054,7 +1071,15 @@ func (runtime *Runtime) windowRestore(tool ToolDefinition, startedAt int64, args
 		"boundsChanged":      false,
 		"pointerMoved":       false,
 		"keyboardInput":      false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Use window.list to refresh the handle hash, or retry after the target window becomes available.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action":           payload,
+		"windowHandleHash": windowHandleHash,
+		"window":           nullable(payload["after"]),
+	}, payload, defaultEvidence)
 }
 
 func (runtime *Runtime) pointerMove(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1067,13 +1092,27 @@ func (runtime *Runtime) pointerMove(tool ToolDefinition, startedAt int64, args J
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "pointer.move", JSONObject{
-		"x":                 int(math.Trunc(x)),
-		"y":                 int(math.Trunc(y)),
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	safeX := int(math.Trunc(x))
+	safeY := int(math.Trunc(y))
+	payload, err := hostCommandRunner(runtime.env, "pointer.move", "--x", strconv.Itoa(safeX), "--y", strconv.Itoa(safeY))
+	defaultEvidence := JSONObject{
+		"x":                 safeX,
+		"y":                 safeY,
 		"pointerMoved":      false,
 		"foregroundChanged": false,
 		"keyboardInput":     false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action": payload,
+		"x":      safeX,
+		"y":      safeY,
+	}, payload, defaultEvidence)
 }
 
 func (runtime *Runtime) pointerClick(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1087,14 +1126,28 @@ func (runtime *Runtime) pointerClick(tool ToolDefinition, startedAt int64, args 
 			"nativeRuntime":  "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "pointer.click", JSONObject{
-		"x":                 int(math.Trunc(x)),
-		"y":                 int(math.Trunc(y)),
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	safeX := int(math.Trunc(x))
+	safeY := int(math.Trunc(y))
+	payload, err := hostCommandRunner(runtime.env, "pointer.click", "--x", strconv.Itoa(safeX), "--y", strconv.Itoa(safeY))
+	defaultEvidence := JSONObject{
+		"x":                 safeX,
+		"y":                 safeY,
 		"pointerMoved":      false,
 		"pointerClicked":    false,
 		"foregroundChanged": false,
 		"keyboardInput":     false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action": payload,
+		"x":      safeX,
+		"y":      safeY,
+	}, payload, defaultEvidence)
 }
 
 func (runtime *Runtime) inputType(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1106,12 +1159,23 @@ func (runtime *Runtime) inputType(tool ToolDefinition, startedAt int64, args JSO
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "input.type", JSONObject{
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	payload, err := hostCommandRunner(runtime.env, "input.type", "--text", text)
+	defaultEvidence := JSONObject{
 		"textLength":        len(text),
 		"keyboardInput":     false,
 		"pointerMoved":      false,
 		"foregroundChanged": false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action":     payload,
+		"textLength": len(text),
+	}, payload, defaultEvidence)
 }
 
 func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1123,24 +1187,130 @@ func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSON
 			"nativeRuntime": "go",
 		}, false)
 	}
-	return runtime.intrusiveHostActionNotPorted(tool, startedAt, "input.key", JSONObject{
+	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
+	payload, err := hostCommandRunner(runtime.env, "input.key", "--key", key)
+	defaultEvidence := JSONObject{
 		"key":               key,
 		"keyboardInput":     false,
 		"pointerMoved":      false,
 		"foregroundChanged": false,
-	})
+	}
+	if err != nil {
+		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
+	}
+	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+		"action": payload,
+		"key":    key,
+	}, payload, defaultEvidence)
 }
 
-func (runtime *Runtime) intrusiveHostActionNotPorted(tool ToolDefinition, startedAt int64, actionName string, evidence JSONObject) JSONObject {
+func (runtime *Runtime) intrusiveHostActionPreflight(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	if IsToolEnabledByProfile(tool, runtime.env) {
+		return nil
+	}
+	if args["acknowledgeIntrusive"] != true {
+		return runtime.intrusiveHostActionPreflightFailure(tool, startedAt, "acknowledgeIntrusive", "acknowledgeIntrusive", true, true, nil, tool.Name+" requires acknowledgeIntrusive=true.", "Provide acknowledgeIntrusive=true, reason, and expectedImpact after reviewing the risk.")
+	}
+	if strings.TrimSpace(stringValue(args["reason"], "")) == "" {
+		return runtime.intrusiveHostActionPreflightFailure(tool, startedAt, "reason", "reason", nil, false, nil, tool.Name+" requires a reason.", "Provide a concise reason for the intrusive operation.")
+	}
+	requiredImpact := requiredIntrusiveImpact(tool)
+	if !stringSet(stringSlice(args["expectedImpact"]))[requiredImpact] {
+		return runtime.intrusiveHostActionPreflightFailure(tool, startedAt, "expectedImpact", "expectedImpact", requiredImpact, true, requiredImpact, tool.Name+" requires expectedImpact to include "+requiredImpact+".", "Add the required expectedImpact after reviewing the visible side effect.")
+	}
+	return nil
+}
+
+func (runtime *Runtime) intrusiveHostActionPreflightFailure(tool ToolDefinition, startedAt int64, reason string, nextInputPath string, nextInputValue any, nextInputFeasible bool, requiredImpact any, message string, nextAction string) JSONObject {
+	planSummary := JSONObject{"status": "plan-blocked", "readyToRun": false, "willExecute": false, "blockedReason": reason, "recommendedAction": "submit-plan"}
+	auditSummary := JSONObject{"state": "skipped-plan-blocked", "required": false, "willWrite": false, "written": false, "reason": reason}
+	recoverySummary := JSONObject{
+		"status":            "recommended",
+		"action":            "submit-plan",
+		"recoveryState":     "ready-to-submit",
+		"nextTool":          "same-tool",
+		"nextEvidenceLevel": "summary",
+		"retryable":         true,
+		"reason":            reason,
+		"nextPlanRequired":  false,
+		"nextInputPath":     nextInputPath,
+		"nextInputValue":    nextInputValue,
+		"nextInputFeasible": nextInputFeasible,
+		"nextRetryClass":    "input-refinement",
+	}
+	executionSummary := JSONObject{"state": "blocked", "serial": true, "plannedSteps": 1, "stepsRun": 0, "stoppedAt": nil, "failedStep": tool.Name, "errorCode": "intrusive_ack_required"}
+	evidence := JSONObject{
+		"risk":               tool.Risk,
+		"automationProfile":  ResolveAutomationProfile(runtime.env),
+		"trustedFullAuto":    IsTrustedFullAuto(runtime.env),
+		"planSummary":        planSummary,
+		"auditSummary":       auditSummary,
+		"recoverySummary":    recoverySummary,
+		"executionSummary":   executionSummary,
+		"provider":           "windows-host",
+		"nativeStatus":       "host-intrusive-action-gated",
+		"nativeRuntime":      "go",
+		"acknowledgementVia": "tool-arguments",
+	}
+	if requiredImpact != nil {
+		evidence["requiredImpact"] = requiredImpact
+	}
+	return Failure(tool, startedAt, "intrusive_ack_required", message, nextAction, evidence, true)
+}
+
+func (runtime *Runtime) intrusiveHostActionSuccess(tool ToolDefinition, startedAt int64, data JSONObject, action JSONObject, evidence JSONObject) JSONObject {
+	return Success(tool, startedAt, data, runtime.intrusiveHostActionEvidence(action, evidence))
+}
+
+func (runtime *Runtime) intrusiveHostActionFailure(tool ToolDefinition, startedAt int64, err error, nextAction string, evidence JSONObject) JSONObject {
+	code := "provider_unavailable"
+	message := err.Error()
+	action := JSONObject{}
+	if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+		code = hostErr.Code
+		message = hostErr.Message
+		action = hostErr.Payload
+	}
+	return Failure(tool, startedAt, code, message, nextAction, runtime.intrusiveHostActionEvidence(action, evidence), true)
+}
+
+func (runtime *Runtime) intrusiveHostActionEvidence(action JSONObject, evidence JSONObject) JSONObject {
 	if evidence == nil {
 		evidence = JSONObject{}
+	} else {
+		evidence = cloneObject(evidence)
 	}
 	evidence["provider"] = "windows-host"
-	evidence["hostTransport"] = "exec-probe"
+	evidence["hostTransport"] = stringValue(action["mode"], "exec-probe")
 	evidence["hostDll"] = HostDLLPath(runtime.env)
-	evidence["nativeStatus"] = "host-intrusive-action-not-ported"
+	evidence["trustedFullAuto"] = IsTrustedFullAuto(runtime.env)
+	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
+	evidence["nativeStatus"] = "host-intrusive-action"
 	evidence["nativeRuntime"] = "go"
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+actionName+" does not execute intrusive Windows host actions yet.", "Port and explicitly validate the native host action path before enabling this action.", evidence, true)
+	for _, key := range []string{"mode", "action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "textLength", "key", "code", "message"} {
+		if value, ok := action[key]; ok {
+			evidence[key] = value
+		}
+	}
+	return evidence
+}
+
+func requiredIntrusiveImpact(tool ToolDefinition) string {
+	if tool.Name == "window.focus" {
+		return "foregroundMayChange"
+	}
+	if tool.Name == "window.restore" {
+		return "windowMayRestore"
+	}
+	if tool.Name == "pointer.click" {
+		return "pointerClicked"
+	}
+	if tool.Capability == "input.keyboard" {
+		return "keyboardInput"
+	}
+	return "pointerMoved"
 }
 
 func (runtime *Runtime) maaRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {

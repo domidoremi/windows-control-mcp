@@ -31,7 +31,7 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 - `native/go` は、MCP stdio initialization、tool catalog publication、result shaping、policy gating、`provider.health`、Host-backed read probes、`automation.step` dry-run と observe-only preview execution、`workflow.run` dry-run/execution planning の既定ローカル Go control-plane path です。
 - Native Go `automation.step` execution は現在、screenshots、expected verification、side effects を含まない observe-only preview plans のみを受け付けます。その他の action types は、対応する Provider route が port され検証されるまで明示的な native boundary failure を返さなければなりません。
 - 現在のローカル acceptance evidence は `go test ./...`、`corepack pnpm smoke:native-go`、`corepack pnpm check:all` です。
-- Hidden intrusive host actions、DOM provider actions、Maa pipeline actions、optional semantic actions は、Provider が port され検証されるまで、Go から明示的な native boundary failure を返さなければなりません。Generic `not-ported` catalog fallthrough は許容されません。
+- Hidden intrusive host actions は既存の Windows Host command route 経由で Go に port 済みであり、automation profile または explicit env と acknowledgement evidence による gate を維持します。DOM provider actions、Maa pipeline actions、optional semantic actions は、Provider が port され検証されるまで、Go から明示的な native boundary failure を返さなければなりません。Generic `not-ported` catalog fallthrough は許容されません。
 - .NET Windows Host は screenshot、window、clipboard、UIA Provider boundary のままです。Rust または別の native-host replacement は後続 migration slice であり、個別の Host/Provider validation なしに完了扱いしてはなりません。
 
 ## 能力境界

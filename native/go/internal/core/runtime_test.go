@@ -59,6 +59,12 @@ func TestHiddenToolReturnsCapabilityDisabled(t *testing.T) {
 }
 
 func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
+	}
+
 	runtime := NewRuntime(RuntimeEnv{
 		"WINDOWS_CONTROL_MCP_PROFILE":            "dev-auto",
 		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
@@ -113,28 +119,126 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 }
 
-func TestHiddenIntrusiveHandlersReturnExplicitNativeBoundary(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
-	for name, args := range map[string]map[string]any{
-		"window.focus":   {"windowHandleHash": "unit-window"},
-		"window.restore": {"windowHandleHash": "unit-window"},
-		"input.type":     {"text": "unit"},
-		"input.key":      {"key": "Enter"},
-		"pointer.move":   {"x": 2, "y": 3},
-		"pointer.click":  {"x": 2, "y": 3},
-	} {
-		result := runtime.RunTool(name, args)
-		if result["ok"] != false {
-			t.Fatalf("%s ok = %v, want false", name, result["ok"])
+func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	type hostCall struct {
+		command string
+		args    []string
+	}
+	calls := []hostCall{}
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		calls = append(calls, hostCall{command: command, args: append([]string{}, args...)})
+		payload := JSONObject{
+			"ok":                true,
+			"provider":          "windows-host",
+			"mode":              "unit",
+			"action":            command,
+			"foregroundChanged": false,
+			"pointerMoved":      false,
+			"keyboardInput":     false,
 		}
-		errorObject := result["error"].(JSONObject)
-		if errorObject["code"] != "provider_unavailable" || errorObject["recoverable"] != true {
-			t.Fatalf("%s unexpected error: %#v", name, errorObject)
+		switch command {
+		case "window.focus":
+			payload["windowHandleHash"] = "unit-window"
+			payload["alreadyForeground"] = true
+			payload["window"] = JSONObject{"windowHandleHash": "unit-window"}
+		case "window.restore":
+			payload["windowHandleHash"] = "unit-window"
+			payload["restoreRecommended"] = false
+			payload["restoreApplied"] = false
+			payload["boundsChanged"] = false
+			payload["after"] = JSONObject{"windowHandleHash": "unit-window"}
+		case "pointer.move":
+			payload["x"] = 2
+			payload["y"] = 3
+			payload["pointerMoved"] = true
+		case "pointer.click":
+			payload["x"] = 2
+			payload["y"] = 3
+			payload["pointerMoved"] = true
+			payload["pointerClicked"] = true
+		case "input.type":
+			payload["textLength"] = len("unit")
+			payload["keyboardInput"] = true
+		case "input.key":
+			payload["key"] = "Enter"
+			payload["keyboardInput"] = true
+		}
+		return payload, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	cases := []struct {
+		name    string
+		args    map[string]any
+		command string
+		hostArg string
+	}{
+		{name: "window.focus", args: map[string]any{"windowHandleHash": "unit-window"}, command: "window.focus", hostArg: "--window-handle-hash\x00unit-window"},
+		{name: "window.restore", args: map[string]any{"windowHandleHash": "unit-window"}, command: "window.restore", hostArg: "--window-handle-hash\x00unit-window"},
+		{name: "input.type", args: map[string]any{"text": "unit"}, command: "input.type", hostArg: "--text\x00unit"},
+		{name: "input.key", args: map[string]any{"key": "Enter"}, command: "input.key", hostArg: "--key\x00Enter"},
+		{name: "pointer.move", args: map[string]any{"x": 2, "y": 3}, command: "pointer.move", hostArg: "--x\x002\x00--y\x003"},
+		{name: "pointer.click", args: map[string]any{"x": 2, "y": 3}, command: "pointer.click", hostArg: "--x\x002\x00--y\x003"},
+	}
+	for index, item := range cases {
+		result := runtime.RunTool(item.name, item.args)
+		if result["ok"] != true {
+			t.Fatalf("%s failed: %#v", item.name, result)
+		}
+		if calls[index].command != item.command || strings.Join(calls[index].args, "\x00") != item.hostArg {
+			t.Fatalf("%s host call = %#v, want %s %q", item.name, calls[index], item.command, item.hostArg)
 		}
 		evidence := result["evidence"].(JSONObject)
-		if evidence["nativeStatus"] != "host-intrusive-action-not-ported" || evidence["provider"] != "windows-host" {
-			t.Fatalf("%s unexpected evidence: %#v", name, evidence)
+		if evidence["nativeStatus"] != "host-intrusive-action" || evidence["provider"] != "windows-host" || evidence["hostTransport"] != "unit" {
+			t.Fatalf("%s unexpected evidence: %#v", item.name, evidence)
 		}
+	}
+}
+
+func TestEnvEnabledIntrusiveHostActionRequiresAcknowledgement(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER": "1"})
+	result := runtime.RunTool("pointer.move", map[string]any{"x": 2, "y": 3})
+	if result["ok"] != false {
+		t.Fatalf("pointer.move without acknowledgement should fail: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "intrusive_ack_required" {
+		t.Fatalf("error code = %v, want intrusive_ack_required", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if evidence["nativeStatus"] != "host-intrusive-action-gated" || recovery["nextInputPath"] != "acknowledgeIntrusive" {
+		t.Fatalf("unexpected acknowledgement evidence: %#v", evidence)
+	}
+}
+
+func TestEnvEnabledIntrusiveHostActionRunsAfterAcknowledgement(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	called := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+		called = true
+		if command != "pointer.move" || strings.Join(args, "\x00") != "--x\x002\x00--y\x003" {
+			t.Fatalf("unexpected host call: %s %#v", command, args)
+		}
+		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": "move", "x": 2, "y": 3, "pointerMoved": true, "foregroundChanged": false, "keyboardInput": false}, nil
+	}
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER": "1"})
+	result := runtime.RunTool("pointer.move", map[string]any{
+		"x":                    2,
+		"y":                    3,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit acknowledged pointer movement",
+		"expectedImpact":       []any{"pointerMoved"},
+	})
+	if result["ok"] != true || !called {
+		t.Fatalf("pointer.move should call host after acknowledgement: %#v", result)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["nativeStatus"] != "host-intrusive-action" || evidence["pointerMoved"] != true {
+		t.Fatalf("unexpected host evidence: %#v", evidence)
 	}
 }
 

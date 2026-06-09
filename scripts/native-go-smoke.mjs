@@ -434,7 +434,7 @@ async function auditNativeSmoke() {
 }
 
 async function hiddenBoundarySmoke() {
-  return withClient("windows-control-mcp-native-hidden-boundary-smoke", nativeEnv({
+  const devAutoResult = await withClient("windows-control-mcp-native-hidden-boundary-smoke", nativeEnv({
     WINDOWS_CONTROL_MCP_PROFILE: "dev-auto"
   }), async (client) => {
     const tools = await client.listTools();
@@ -456,12 +456,6 @@ async function hiddenBoundarySmoke() {
     assert.equal(names.includes("audit.query"), false, "audit.query remains explicit env-only in dev-auto");
 
     const cases = [
-      { name: "window.focus", arguments: { windowHandleHash: "unit-window" }, nativeStatus: "host-intrusive-action-not-ported" },
-      { name: "window.restore", arguments: { windowHandleHash: "unit-window" }, nativeStatus: "host-intrusive-action-not-ported" },
-      { name: "input.type", arguments: { text: "unit" }, nativeStatus: "host-intrusive-action-not-ported" },
-      { name: "input.key", arguments: { key: "Enter" }, nativeStatus: "host-intrusive-action-not-ported" },
-      { name: "pointer.move", arguments: { x: 1, y: 1 }, nativeStatus: "host-intrusive-action-not-ported" },
-      { name: "pointer.click", arguments: { x: 1, y: 1 }, nativeStatus: "host-intrusive-action-not-ported" },
       { name: "dom.find", arguments: { selector: "#unit" }, nativeStatus: "provider-not-ported" },
       { name: "action.setValue", arguments: { targetId: "dom:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
       { name: "action.select", arguments: { targetId: "uia:unit", value: "alpha" }, nativeStatus: "provider-action-not-ported" },
@@ -481,6 +475,27 @@ async function hiddenBoundarySmoke() {
 
     return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length };
   });
+
+  const intrusiveGateResult = await withClient("windows-control-mcp-native-intrusive-gate-smoke", nativeEnv({
+    WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER: "1"
+  }), async (client) => {
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name);
+    assert.equal(names.includes("pointer.move"), true, "pointer.move visible when explicitly enabled");
+    const result = await client.callTool({
+      name: "pointer.move",
+      arguments: { x: 1, y: 1, evidenceLevel: "debug" }
+    });
+    assert.equal(result.isError, true, "pointer.move acknowledgement gate isError");
+    const payload = parsePayload(result, "pointer.move acknowledgement gate");
+    assert.equal(payload.ok, false, "pointer.move acknowledgement gate ok");
+    assert.equal(payload.error.code, "intrusive_ack_required", "pointer.move acknowledgement gate error");
+    assert.equal(payload.evidence.nativeStatus, "host-intrusive-action-gated", "pointer.move acknowledgement nativeStatus");
+    assert.equal(payload.evidence.recoverySummary.nextInputPath, "acknowledgeIntrusive", "pointer.move acknowledgement next input");
+    return { intrusiveGateToolCount: names.length };
+  });
+
+  return { ...devAutoResult, ...intrusiveGateResult };
 }
 
 async function workflowNativeSmoke() {

@@ -31,7 +31,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Host-backed 读取 probe、`automation.step` dry-run 和 observe-only preview 执行，以及 `workflow.run` dry-run/执行计划。
 - 原生 Go `automation.step` 执行当前只接受无截图、无 expected verification、无 side effect 的 observe-only preview 计划。其他动作类型在对应 Provider route 完成移植和验证前，必须返回显式原生边界失败。
 - 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
-- 隐藏的 intrusive Host 动作、DOM Provider 动作、Maa pipeline 动作和可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
+- 隐藏的 intrusive Host 动作已通过现有 Windows Host 命令路由接入 Go，并继续由自动化 profile 或显式 env 加确认参数门控。DOM Provider 动作、Maa pipeline 动作和可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
 - .NET Windows Host 继续作为截图、窗口、剪贴板和 UIA Provider 边界。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
 
 ## 能力边界
