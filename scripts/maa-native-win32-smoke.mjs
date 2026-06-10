@@ -4,9 +4,13 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-import { WindowsControlRuntime } from "../packages/core/dist/src/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const nativeRoot = resolve(root, "native/go");
 
 function psQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
@@ -58,6 +62,21 @@ function createLineTracker(child) {
 
 function log(step, data = {}) {
   console.log(JSON.stringify({ step, ...data }));
+}
+
+function createTransport(env) {
+  return new StdioClientTransport({
+    command: "go",
+    args: ["run", "./cmd/windows-control-mcp-native"],
+    cwd: nativeRoot,
+    env
+  });
+}
+
+function parsePayload(result, label) {
+  const text = result.content?.find((item) => item.type === "text")?.text;
+  assert.equal(typeof text, "string", `${label} text content`);
+  return JSON.parse(text);
 }
 
 async function waitForExit(child) {
@@ -124,27 +143,39 @@ child.stderr.on("data", (chunk) => {
   stderr += chunk.toString();
 });
 
-let runtime;
+let client;
 try {
   await stdout.waitForLine((line) => line === "READY", 10000);
-  runtime = new WindowsControlRuntime({
+  client = new Client({ name: "windows-control-mcp-maa-native-win32-smoke", version: "0.1.0" });
+  await client.connect(createTransport({
+    ...process.env,
     WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
     WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION: "1"
-  });
+  }));
 
-  const target = await runtime.runTool("target.resolve", {
-    kind: "window-region",
-    provider: "maa",
-    query: { windowTitle: title },
-    bounds: { left: 30, top: 40, width: 260, height: 80 }
+  const targetResult = await client.callTool({
+    name: "target.resolve",
+    arguments: {
+      kind: "window-region",
+      provider: "maa",
+      query: { windowTitle: title },
+      bounds: { left: 30, top: 40, width: 260, height: 80 },
+      evidenceLevel: "debug"
+    }
   });
+  assert.equal(targetResult.isError, false, "target.resolve maa native isError");
+  const target = parsePayload(targetResult, "target.resolve maa native");
   assert.equal(target.ok, true, JSON.stringify(target.error ?? target.evidence));
   assert.equal(target.data.route, "maa-win32-region");
   assert.equal(target.data.maa.mode, "native");
   assert.equal(target.evidence.rawHandleRedacted, true);
   log("maa-native-resolve-ok", { targetId: target.data.targetId });
 
-  const capture = await runtime.runTool("screenshot.capture", { targetId: target.data.targetId });
+  const captureResult = await client.callTool({
+    name: "screenshot.capture",
+    arguments: { targetId: target.data.targetId, evidenceLevel: "debug" }
+  });
+  const capture = parsePayload(captureResult, "screenshot.capture maa native");
   if (capture.ok) {
     assert.equal(capture.data.captureMethod, "maa-win32-background");
     assert.equal(capture.data.captureReliable, true);
@@ -152,7 +183,11 @@ try {
     assert.ok(file.size > 0);
     log("maa-native-capture-ok", { bytes: file.size, method: capture.data.captureMethod });
 
-    const click = await runtime.runTool("action.click", { targetId: target.data.targetId });
+    const clickResult = await client.callTool({
+      name: "action.click",
+      arguments: { targetId: target.data.targetId, evidenceLevel: "debug" }
+    });
+    const click = parsePayload(clickResult, "action.click maa native");
     if (click.ok) {
       assert.equal(click.data.route, "maa");
       assert.equal(click.evidence.pointerMoved, false);
@@ -165,26 +200,26 @@ try {
     } else {
       assert.equal(click.error.code, "permission_boundary");
       assert.equal(click.error.provider, "maa");
-      assert.equal(click.evidence.workerIsolated, true);
+      assert.equal(click.evidence.rawHandleRedacted, true);
       log("maa-native-click-permission-boundary-ok", {
         code: click.error.code,
-        workerIsolated: click.evidence.workerIsolated
+        rawHandleRedacted: click.evidence.rawHandleRedacted
       });
     }
   } else {
     assert.equal(capture.error.code, "provider_unavailable");
     assert.equal(capture.error.provider, "maa");
-    assert.equal(capture.evidence.workerIsolated, true);
     assert.equal(capture.evidence.captureReliable, false);
     assert.equal(capture.evidence.fallbackRequired, true);
+    assert.equal(capture.evidence.rawHandleRedacted, true);
     log("maa-native-capture-contained-failure-ok", {
-      exitCode: capture.evidence.exitCode,
-      errorName: capture.evidence.errorName
+      code: capture.error.code,
+      rawHandleRedacted: capture.evidence.rawHandleRedacted
     });
   }
   log("maa-native-win32-smoke-ok");
 } finally {
-  await runtime?.dispose();
+  await client?.close();
   if (child.exitCode === null) {
     child.kill();
   }

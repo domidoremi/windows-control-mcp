@@ -868,6 +868,222 @@ func TestMaaProviderMockRoutesRunInNativeGo(t *testing.T) {
 	}
 }
 
+func TestMaaProviderNativeWin32RoutesRunInNativeGo(t *testing.T) {
+	originalHealth := nativeMaaHealthProvider
+	originalResolve := nativeMaaResolveWindowRegionProvider
+	originalCapture := nativeMaaCaptureProvider
+	originalClick := nativeMaaClickProvider
+	originalScroll := nativeMaaScrollProvider
+	t.Cleanup(func() {
+		nativeMaaHealthProvider = originalHealth
+		nativeMaaResolveWindowRegionProvider = originalResolve
+		nativeMaaCaptureProvider = originalCapture
+		nativeMaaClickProvider = originalClick
+		nativeMaaScrollProvider = originalScroll
+	})
+
+	nativeMaaHealthProvider = func() JSONObject {
+		return JSONObject{
+			"provider": "maa",
+			"status":   "available",
+			"evidence": JSONObject{
+				"mode":             "native",
+				"binding":          "go-win32",
+				"nativeLoaded":     true,
+				"nativeRuntime":    "go",
+				"hasWin32Provider": true,
+			},
+		}
+	}
+	nativeMaaResolveWindowRegionProvider = func(query JSONObject) (JSONObject, error) {
+		if stringValue(query["windowTitle"], "") != "Unit Maa Window" {
+			t.Fatalf("windowTitle = %v, want Unit Maa Window", query["windowTitle"])
+		}
+		bounds := objectValue(query["bounds"])
+		if numberValue(bounds["left"], 0) != 10 || numberValue(bounds["top"], 0) != 20 {
+			t.Fatalf("unexpected Maa bounds: %#v", bounds)
+		}
+		resolved := cloneObject(query)
+		resolved["windowTitle"] = "Unit Maa Window"
+		resolved["className"] = "UnitMaaClass"
+		resolved["windowHandleHash"] = "unit-maa-window"
+		return maaWin32Target(resolved, "native"), nil
+	}
+	nativeMaaCaptureProvider = func(target JSONObject, outputPath string) (JSONObject, error) {
+		if stringValue(target["windowHandleHash"], "") != "unit-maa-window" {
+			t.Fatalf("capture target missing windowHandleHash: %#v", target)
+		}
+		if err := os.WriteFile(outputPath, []byte("unit-maa-png"), 0o644); err != nil {
+			t.Fatalf("write Maa capture artifact: %v", err)
+		}
+		return JSONObject{
+			"provider":         "maa",
+			"mode":             "native",
+			"captureMethod":    "maa-win32-background",
+			"captureReliable":  true,
+			"fallbackRequired": false,
+			"windowState":      "visible",
+			"path":             outputPath,
+			"targetId":         target["targetId"],
+			"bytes":            12,
+			"windowHandleHash": "unit-maa-window",
+		}, nil
+	}
+	nativeMaaClickProvider = func(target JSONObject) (JSONObject, error) {
+		if stringValue(target["windowHandleHash"], "") != "unit-maa-window" {
+			t.Fatalf("click target missing windowHandleHash: %#v", target)
+		}
+		return JSONObject{
+			"route":             "maa",
+			"mode":              "native",
+			"action":            "click",
+			"targetId":          target["targetId"],
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"win32Message":      "PostMessageW",
+			"point":             JSONObject{"x": 70, "y": 45},
+		}, nil
+	}
+	nativeMaaScrollProvider = func(target JSONObject, direction string, amount int) (JSONObject, error) {
+		if direction != "down" || amount != 2 {
+			t.Fatalf("unexpected Maa scroll args: direction=%q amount=%d", direction, amount)
+		}
+		return JSONObject{
+			"route":             "maa",
+			"mode":              "native",
+			"action":            "scroll",
+			"targetId":          target["targetId"],
+			"direction":         direction,
+			"amount":            amount,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"win32Message":      "PostMessageW",
+			"wheelDelta":        JSONObject{"dx": 0, "dy": -240},
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":                      "dev-auto",
+		"WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":                  t.TempDir(),
+	})
+
+	health := runtime.RunTool("provider.health", map[string]any{"providers": []string{"maa"}})
+	if health["ok"] != true {
+		t.Fatalf("provider.health maa native failed: %#v", health)
+	}
+	provider := health["data"].(JSONObject)["providers"].([]JSONObject)[0]
+	if provider["status"] != "available" {
+		t.Fatalf("unexpected Maa native health: %#v", provider)
+	}
+	if evidence := provider["evidence"].(JSONObject); evidence["mode"] != "native" || evidence["binding"] != "go-win32" || evidence["nativeLoaded"] != true {
+		t.Fatalf("unexpected Maa native health evidence: %#v", evidence)
+	}
+
+	resolved := runtime.RunTool("target.resolve", map[string]any{
+		"kind":     "window-region",
+		"provider": "maa",
+		"query": map[string]any{
+			"windowTitle": "Unit Maa Window",
+		},
+		"bounds": map[string]any{"left": 10, "top": 20, "width": 120, "height": 50},
+	})
+	if resolved["ok"] != true {
+		t.Fatalf("target.resolve Maa native window-region failed: %#v", resolved)
+	}
+	data := resolved["data"].(JSONObject)
+	targetID := data["targetId"].(string)
+	if data["route"] != "maa-win32-region" || data["captureReliable"] != true || data["windowHandleHash"] != "unit-maa-window" {
+		t.Fatalf("unexpected Maa native target: %#v", data)
+	}
+	if maa := data["maa"].(JSONObject); maa["mode"] != "native" || maa["windowHandleHash"] != "unit-maa-window" {
+		t.Fatalf("unexpected Maa native target evidence: %#v", maa)
+	}
+
+	preview := runtime.RunTool("target.preview", map[string]any{"targetId": targetID})
+	if preview["ok"] != true {
+		t.Fatalf("target.preview Maa native failed: %#v", preview)
+	}
+	previewEvidence := preview["data"].(JSONObject)["providerEvidence"].(JSONObject)
+	if previewEvidence["captureReliable"] != true || previewEvidence["captureMethod"] != "maa-win32-background" || previewEvidence["mode"] != "native" {
+		t.Fatalf("unexpected Maa native preview evidence: %#v", previewEvidence)
+	}
+
+	click := runtime.RunTool("action.click", map[string]any{"targetId": targetID})
+	if click["ok"] != true {
+		t.Fatalf("action.click Maa native failed: %#v", click)
+	}
+	if click["evidence"].(JSONObject)["mode"] != "native" || click["evidence"].(JSONObject)["pointerMoved"] != false {
+		t.Fatalf("unexpected Maa native click evidence: %#v", click)
+	}
+
+	scroll := runtime.RunTool("action.scroll", map[string]any{"targetId": targetID, "direction": "down", "amount": 2})
+	if scroll["ok"] != true {
+		t.Fatalf("action.scroll Maa native failed: %#v", scroll)
+	}
+	if scroll["evidence"].(JSONObject)["mode"] != "native" || scroll["evidence"].(JSONObject)["foregroundChanged"] != false {
+		t.Fatalf("unexpected Maa native scroll evidence: %#v", scroll)
+	}
+
+	captured := runtime.RunTool("screenshot.capture", map[string]any{"targetId": targetID})
+	if captured["ok"] != true {
+		t.Fatalf("screenshot.capture Maa native failed: %#v", captured)
+	}
+	captureData := captured["data"].(JSONObject)
+	if captureData["captureMethod"] != "maa-win32-background" || captureData["captureReliable"] != true || captureData["fallbackRequired"] != false {
+		t.Fatalf("unexpected Maa native capture data: %#v", captureData)
+	}
+	captureInfo, err := os.Stat(captureData["artifactPath"].(string))
+	if err != nil || captureInfo.Size() == 0 {
+		t.Fatalf("Maa native capture artifact was not written: size=%d err=%v", captureInfoSize(captureInfo), err)
+	}
+}
+
+func TestMaaSemanticRoutesReturnExplicitGoAdapterBoundary(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_ENABLE_MAA_PIPELINE": "1",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":         t.TempDir(),
+	})
+
+	text := runtime.RunTool("target.resolve", map[string]any{
+		"kind":  "text",
+		"query": map[string]any{"text": "Start"},
+	})
+	if text["ok"] != false || text["error"].(JSONObject)["code"] != "provider_unavailable" {
+		t.Fatalf("Maa text without adapter should fail explicitly: %#v", text)
+	}
+	textEvidence := text["evidence"].(JSONObject)
+	if textEvidence["binding"] != "go-maa-semantic-adapter" || textEvidence["nativeStatus"] != "maa-ocr-adapter-not-ported" {
+		t.Fatalf("unexpected Maa text boundary evidence: %#v", textEvidence)
+	}
+
+	image := runtime.RunTool("target.resolve", map[string]any{
+		"kind":  "image",
+		"query": map[string]any{"templateRef": "start-button"},
+	})
+	if image["ok"] != false || image["error"].(JSONObject)["code"] != "provider_unavailable" {
+		t.Fatalf("Maa image without adapter should fail explicitly: %#v", image)
+	}
+	imageEvidence := image["evidence"].(JSONObject)
+	if imageEvidence["binding"] != "go-maa-semantic-adapter" || imageEvidence["nativeStatus"] != "maa-template-adapter-not-ported" {
+		t.Fatalf("unexpected Maa image boundary evidence: %#v", imageEvidence)
+	}
+
+	execute := runtime.RunTool("maa.run", map[string]any{
+		"pipeline":         map[string]any{"tasks": []any{map[string]any{"action": "Click", "target": "Start"}}},
+		"execute":          true,
+		"windowHandleHash": "unit-window",
+		"expectedImpact":   []any{"maaPipelineTask"},
+		"reason":           "unit native Maa execution boundary",
+	})
+	if execute["ok"] != false || execute["error"].(JSONObject)["code"] != "provider_unavailable" {
+		t.Fatalf("Maa execute without task adapter should fail explicitly: %#v", execute)
+	}
+	if execute["evidence"].(JSONObject)["nativeStatus"] != "maa-pipeline-execution-not-ported" {
+		t.Fatalf("unexpected Maa execute boundary evidence: %#v", execute["evidence"])
+	}
+}
+
 func TestMaaRunRequiresImpactOutsideTrustedProfile(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{
 		"WINDOWS_CONTROL_MCP_ENABLE_MAA_PIPELINE": "1",

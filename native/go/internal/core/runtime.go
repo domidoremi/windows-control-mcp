@@ -930,17 +930,20 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 				"captureMethod":     target["captureMethod"],
 				"captureReliable":   target["captureReliable"] == true,
 				"fallbackRequired":  target["fallbackRequired"] == true,
+				"windowHandleHash":  nullableString(stringValue(target["windowHandleHash"], "")),
 				"targetWindowEvidence": JSONObject{
-					"captureReliable": target["captureReliable"] == true,
-					"provider":        "maa",
-					"windowTitle":     nullable(target["windowTitle"]),
-					"className":       nullable(target["className"]),
+					"captureReliable":  target["captureReliable"] == true,
+					"provider":         "maa",
+					"windowTitle":      nullable(target["windowTitle"]),
+					"className":        nullable(target["className"]),
+					"windowHandleHash": nullableString(stringValue(target["windowHandleHash"], "")),
 				},
 				"maa": JSONObject{
-					"route":       target["route"],
-					"mode":        target["mode"],
-					"windowTitle": nullable(target["windowTitle"]),
-					"className":   nullable(target["className"]),
+					"route":            target["route"],
+					"mode":             target["mode"],
+					"windowTitle":      nullable(target["windowTitle"]),
+					"className":        nullable(target["className"]),
+					"windowHandleHash": nullableString(stringValue(target["windowHandleHash"], "")),
 				},
 			}
 			runtime.targets[targetID] = data
@@ -1198,9 +1201,10 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 		maa := objectValue(target["maa"])
 		providerEvidence := JSONObject{
 			"captureReliable":   target["captureReliable"] == true,
-			"captureMethod":     stringValue(target["route"], "maa"),
+			"captureMethod":     firstNonEmpty(target["captureMethod"], target["route"], "maa"),
 			"previewOnly":       true,
 			"mode":              stringValue(maa["mode"], "unknown"),
+			"windowHandleHash":  nullableString(stringValue(target["windowHandleHash"], "")),
 			"rawHandleRedacted": true,
 		}
 		return Success(tool, startedAt, JSONObject{

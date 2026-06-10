@@ -29,6 +29,12 @@ var maaPipelineActionKeys = map[string]bool{
 	"name":   true,
 }
 
+var nativeMaaHealthProvider = nativeMaaHealth
+var nativeMaaResolveWindowRegionProvider = nativeMaaResolveWindowRegion
+var nativeMaaCaptureProvider = nativeMaaCapture
+var nativeMaaClickProvider = nativeMaaClick
+var nativeMaaScrollProvider = nativeMaaScroll
+
 type maaProviderError struct {
 	code     string
 	message  string
@@ -90,19 +96,7 @@ func maaHealth(env RuntimeEnv) JSONObject {
 			},
 		}
 	}
-	return JSONObject{
-		"provider":  "maa",
-		"status":    "warning",
-		"latencyMs": NowMS() - startedAt,
-		"warnings":  []string{"Maa native binding is not ported to the Go runtime yet."},
-		"evidence": JSONObject{
-			"mode":          "unavailable",
-			"binding":       "@maaxyz/maa-node",
-			"nativeLoaded":  false,
-			"nativeStatus":  "native-binding-not-ported",
-			"nativeRuntime": "go",
-		},
-	}
+	return nativeMaaHealthProvider()
 }
 
 func maaTargetBounds(query JSONObject) JSONObject {
@@ -160,6 +154,7 @@ func maaWin32Target(query JSONObject, mode string) JSONObject {
 		"query":            cloneObject(query),
 		"windowTitle":      nullableString(windowTitle),
 		"className":        nullableString(className),
+		"windowHandleHash": nullableString(stringValue(query["windowHandleHash"], "")),
 		"captureMethod":    map[bool]string{true: "maa-win32-background", false: "maa-mock-background"}[captureReliable],
 		"captureReliable":  captureReliable,
 		"fallbackRequired": !captureReliable,
@@ -174,12 +169,12 @@ func maaResolveText(query JSONObject, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
 		return nil, &maaProviderError{
 			code:    "provider_unavailable",
-			message: "Native Maa OCR adapter requires a configured Maa controller profile.",
+			message: "Native Maa OCR adapter requires a configured Go Maa semantic adapter.",
 			evidence: JSONObject{
-				"binding":              "@maaxyz/maa-node",
+				"binding":              "go-maa-semantic-adapter",
 				"mode":                 "unavailable",
 				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "native-binding-not-ported",
+				"nativeStatus":         "maa-ocr-adapter-not-ported",
 			},
 		}
 	}
@@ -193,12 +188,12 @@ func maaResolveImage(query JSONObject, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
 		return nil, &maaProviderError{
 			code:    "provider_unavailable",
-			message: "Native Maa TemplateMatch adapter requires a configured Maa controller profile.",
+			message: "Native Maa TemplateMatch adapter requires a configured Go Maa semantic adapter.",
 			evidence: JSONObject{
-				"binding":              "@maaxyz/maa-node",
+				"binding":              "go-maa-semantic-adapter",
 				"mode":                 "unavailable",
 				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "native-binding-not-ported",
+				"nativeStatus":         "maa-template-adapter-not-ported",
 			},
 		}
 	}
@@ -206,34 +201,15 @@ func maaResolveImage(query JSONObject, env RuntimeEnv) (JSONObject, error) {
 }
 
 func maaResolveWindowRegion(query JSONObject, env RuntimeEnv) (JSONObject, error) {
-	if !maaMockEnabled(env) {
-		return nil, &maaProviderError{
-			code:    "provider_unavailable",
-			message: "Maa native Win32 resolver is unavailable because the Go runtime does not include the Maa native binding yet.",
-			evidence: JSONObject{
-				"binding":              "@maaxyz/maa-node",
-				"mode":                 "unavailable",
-				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "native-binding-not-ported",
-				"rawHandleRedacted":    true,
-			},
-		}
+	if maaMockEnabled(env) {
+		return maaWin32Target(query, "mock"), nil
 	}
-	return maaWin32Target(query, "mock"), nil
+	return nativeMaaResolveWindowRegionProvider(query)
 }
 
 func maaCapture(target JSONObject, outputPath string, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
-		return nil, &maaProviderError{
-			code:    "provider_unavailable",
-			message: "Native Maa screenshot capture requires a configured Maa controller profile.",
-			evidence: JSONObject{
-				"binding":              "@maaxyz/maa-node",
-				"mode":                 "unavailable",
-				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "native-binding-not-ported",
-			},
-		}
+		return nativeMaaCaptureProvider(target, outputPath)
 	}
 	bytes, err := base64.StdEncoding.DecodeString(maaMockScreenshotBase64)
 	if err != nil {
@@ -257,14 +233,7 @@ func maaCapture(target JSONObject, outputPath string, env RuntimeEnv) (JSONObjec
 
 func maaClick(target JSONObject, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
-		return nil, &maaProviderError{
-			code:    "provider_unavailable",
-			message: "Maa low-impact click is unavailable because the Go runtime does not include the Maa native binding yet.",
-			evidence: JSONObject{
-				"mode":         "unavailable",
-				"nativeStatus": "native-binding-not-ported",
-			},
-		}
+		return nativeMaaClickProvider(target)
 	}
 	return JSONObject{
 		"route":             "maa",
@@ -280,14 +249,7 @@ func maaClick(target JSONObject, env RuntimeEnv) (JSONObject, error) {
 
 func maaScroll(target JSONObject, direction string, amount int, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
-		return nil, &maaProviderError{
-			code:    "provider_unavailable",
-			message: "Maa low-impact scroll is unavailable because the Go runtime does not include the Maa native binding yet.",
-			evidence: JSONObject{
-				"mode":         "unavailable",
-				"nativeStatus": "native-binding-not-ported",
-			},
-		}
+		return nativeMaaScrollProvider(target, direction, amount)
 	}
 	return JSONObject{
 		"route":             "maa",
@@ -331,7 +293,7 @@ func maaRunPipeline(args JSONObject, env RuntimeEnv) (JSONObject, error) {
 		return nil, &maaProviderError{code: "provider_unavailable", message: "Native Maa pipeline execution requires a configured Maa controller profile.", evidence: JSONObject{
 			"mode":                 "unavailable",
 			"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-			"nativeStatus":         "native-binding-not-ported",
+			"nativeStatus":         "maa-pipeline-execution-not-ported",
 		}}
 	}
 	return JSONObject{
