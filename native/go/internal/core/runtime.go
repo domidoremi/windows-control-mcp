@@ -22,6 +22,8 @@ var nativeWindowFocusProvider = nativeWindowFocus
 var nativeWindowRestoreProvider = nativeWindowRestore
 var nativePointerMoveProvider = nativePointerMove
 var nativePointerClickProvider = nativePointerClick
+var nativeKeyboardTypeProvider = nativeKeyboardType
+var nativeKeyboardKeyProvider = nativeKeyboardKey
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1980,15 +1982,18 @@ func (runtime *Runtime) inputType(tool ToolDefinition, startedAt int64, args JSO
 	text, ok := args["text"].(string)
 	if !ok || text == "" {
 		return Failure(tool, startedAt, "validation_failed", "input.type requires non-empty text.", "Pass text to type into the active focused control.", JSONObject{
-			"provider":      "windows-host",
-			"keyboardInput": false,
-			"nativeRuntime": "go",
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"keyboardInput":   false,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, false)
 	}
-	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+	if blocked := runtime.intrusiveGoWindowActionPreflight(tool, startedAt, args); blocked != nil {
 		return blocked
 	}
-	payload, err := hostCommandRunner(runtime.env, "input.type", "--text", text)
+	payload, err := nativeKeyboardTypeProvider(text)
 	defaultEvidence := JSONObject{
 		"textLength":        len(text),
 		"keyboardInput":     false,
@@ -1996,9 +2001,9 @@ func (runtime *Runtime) inputType(tool ToolDefinition, startedAt int64, args JSO
 		"foregroundChanged": false,
 	}
 	if err != nil {
-		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
+		return runtime.intrusiveGoWindowActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
 	}
-	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+	return runtime.intrusiveGoWindowActionSuccess(tool, startedAt, JSONObject{
 		"action":     payload,
 		"textLength": len(text),
 	}, payload, defaultEvidence)
@@ -2008,15 +2013,18 @@ func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSON
 	key := strings.TrimSpace(stringValue(args["key"], ""))
 	if key == "" {
 		return Failure(tool, startedAt, "validation_failed", "input.key requires key.", "Pass a supported key name such as Enter, Escape, Tab, Backspace, Delete, or ArrowDown.", JSONObject{
-			"provider":      "windows-host",
-			"keyboardInput": false,
-			"nativeRuntime": "go",
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"keyboardInput":   false,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, false)
 	}
-	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+	if blocked := runtime.intrusiveGoWindowActionPreflight(tool, startedAt, args); blocked != nil {
 		return blocked
 	}
-	payload, err := hostCommandRunner(runtime.env, "input.key", "--key", key)
+	payload, err := nativeKeyboardKeyProvider(key)
 	defaultEvidence := JSONObject{
 		"key":               key,
 		"keyboardInput":     false,
@@ -2024,9 +2032,9 @@ func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSON
 		"foregroundChanged": false,
 	}
 	if err != nil {
-		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
+		return runtime.intrusiveGoWindowActionFailure(tool, startedAt, err, "Focus the target control through a trusted profile, then retry keyboard fallback.", defaultEvidence)
 	}
-	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+	return runtime.intrusiveGoWindowActionSuccess(tool, startedAt, JSONObject{
 		"action": payload,
 		"key":    key,
 	}, payload, defaultEvidence)
@@ -2206,7 +2214,7 @@ func (runtime *Runtime) intrusiveGoWindowActionEvidence(action JSONObject, evide
 	evidence["nativeRuntime"] = "go"
 	evidence["nativeHostRoute"] = true
 	evidence["mode"] = stringValue(action["mode"], "go-win32")
-	for _, key := range []string{"action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "from", "position", "code", "message"} {
+	for _, key := range []string{"action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "from", "position", "textLength", "key", "code", "message"} {
 		if value, ok := action[key]; ok {
 			evidence[key] = value
 		}

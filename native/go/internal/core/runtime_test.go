@@ -72,12 +72,16 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalWindowRestore := nativeWindowRestoreProvider
 	originalPointerMove := nativePointerMoveProvider
 	originalPointerClick := nativePointerClickProvider
+	originalKeyboardType := nativeKeyboardTypeProvider
+	originalKeyboardKey := nativeKeyboardKeyProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
 		nativeWindowRestoreProvider = originalWindowRestore
 		nativePointerMoveProvider = originalPointerMove
 		nativePointerClickProvider = originalPointerClick
+		nativeKeyboardTypeProvider = originalKeyboardType
+		nativeKeyboardKeyProvider = originalKeyboardKey
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -93,6 +97,12 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativePointerClickProvider = func(x int, y int) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "click", "x": x, "y": y, "from": JSONObject{"x": x, "y": y}, "position": JSONObject{"x": x, "y": y}, "pointerMoved": false, "pointerClicked": true, "foregroundChanged": false, "keyboardInput": false}, nil
+	}
+	nativeKeyboardTypeProvider = func(text string) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "type", "textLength": len(text), "keyboardInput": true, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	nativeKeyboardKeyProvider = func(key string) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "key", "key": key, "keyboardInput": true, "pointerMoved": false, "foregroundChanged": false}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -149,58 +159,81 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 }
 
-func TestHiddenKeyboardHandlersExecuteThroughHostWhenProfileEnabled(t *testing.T) {
+func TestHiddenKeyboardHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	type hostCall struct {
-		command string
-		args    []string
+	originalKeyboardType := nativeKeyboardTypeProvider
+	originalKeyboardKey := nativeKeyboardKeyProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeKeyboardTypeProvider = originalKeyboardType
+		nativeKeyboardKeyProvider = originalKeyboardKey
+	})
+	hostCalled := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		hostCalled = true
+		t.Fatalf("keyboard fallback must not call host command route: %s", command)
+		return nil, nil
 	}
-	calls := []hostCall{}
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		calls = append(calls, hostCall{command: command, args: append([]string{}, args...)})
-		payload := JSONObject{
+	nativeKeyboardTypeProvider = func(text string) (JSONObject, error) {
+		if text != "unit" {
+			t.Fatalf("input.type text = %q, want unit", text)
+		}
+		return JSONObject{
 			"ok":                true,
-			"provider":          "windows-host",
-			"mode":              "unit",
-			"action":            command,
-			"foregroundChanged": false,
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"action":            "type",
+			"textLength":        len(text),
+			"keyboardInput":     true,
 			"pointerMoved":      false,
-			"keyboardInput":     false,
+			"foregroundChanged": false,
+		}, nil
+	}
+	nativeKeyboardKeyProvider = func(key string) (JSONObject, error) {
+		if key != "Enter" {
+			t.Fatalf("input.key key = %q, want Enter", key)
 		}
-		switch command {
-		case "input.type":
-			payload["textLength"] = len("unit")
-			payload["keyboardInput"] = true
-		case "input.key":
-			payload["key"] = "Enter"
-			payload["keyboardInput"] = true
-		}
-		return payload, nil
+		return JSONObject{
+			"ok":                true,
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"action":            "key",
+			"key":               key,
+			"keyboardInput":     true,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
 	cases := []struct {
-		name    string
-		args    map[string]any
-		command string
-		hostArg string
+		name   string
+		args   map[string]any
+		action string
 	}{
-		{name: "input.type", args: map[string]any{"text": "unit"}, command: "input.type", hostArg: "--text\x00unit"},
-		{name: "input.key", args: map[string]any{"key": "Enter"}, command: "input.key", hostArg: "--key\x00Enter"},
+		{name: "input.type", args: map[string]any{"text": "unit"}, action: "type"},
+		{name: "input.key", args: map[string]any{"key": "Enter"}, action: "key"},
 	}
-	for index, item := range cases {
+	for _, item := range cases {
 		result := runtime.RunTool(item.name, item.args)
 		if result["ok"] != true {
 			t.Fatalf("%s failed: %#v", item.name, result)
 		}
-		if calls[index].command != item.command || strings.Join(calls[index].args, "\x00") != item.hostArg {
-			t.Fatalf("%s host call = %#v, want %s %q", item.name, calls[index], item.command, item.hostArg)
+		data := result["data"].(JSONObject)
+		action := data["action"].(JSONObject)
+		if action["provider"] != "windows-go" || action["mode"] != "go-win32" || action["action"] != item.action {
+			t.Fatalf("%s unexpected action payload: %#v", item.name, action)
 		}
 		evidence := result["evidence"].(JSONObject)
-		if evidence["nativeStatus"] != "host-intrusive-action" || evidence["provider"] != "windows-host" || evidence["hostTransport"] != "unit" {
+		if evidence["nativeStatus"] != "go-win32-intrusive-action" || evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" {
 			t.Fatalf("%s unexpected evidence: %#v", item.name, evidence)
 		}
+		if evidence["keyboardInput"] != true || evidence["pointerMoved"] != false || evidence["foregroundChanged"] != false {
+			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
+		}
+	}
+	if hostCalled {
+		t.Fatalf("host command route was called")
 	}
 }
 
@@ -289,6 +322,60 @@ func TestHiddenPointerHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T)
 	}
 	if hostCalled {
 		t.Fatalf("host command route was called")
+	}
+}
+
+func TestEnvEnabledKeyboardActionRequiresAcknowledgement(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD": "1"})
+	result := runtime.RunTool("input.type", map[string]any{"text": "unit"})
+	if result["ok"] != false {
+		t.Fatalf("input.type without acknowledgement should fail: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "intrusive_ack_required" {
+		t.Fatalf("error code = %v, want intrusive_ack_required", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if evidence["nativeStatus"] != "go-win32-intrusive-action-gated" || evidence["provider"] != "windows-go" || recovery["nextInputPath"] != "acknowledgeIntrusive" {
+		t.Fatalf("unexpected acknowledgement evidence: %#v", evidence)
+	}
+}
+
+func TestEnvEnabledKeyboardActionRunsThroughGoWin32AfterAcknowledgement(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	originalKeyboardType := nativeKeyboardTypeProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeKeyboardTypeProvider = originalKeyboardType
+	})
+	hostCalled := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		hostCalled = true
+		t.Fatalf("input.type must not call host command route: %s", command)
+		return nil, nil
+	}
+	called := false
+	nativeKeyboardTypeProvider = func(text string) (JSONObject, error) {
+		called = true
+		if text != "unit" {
+			t.Fatalf("input.type text = %q, want unit", text)
+		}
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "type", "textLength": len(text), "keyboardInput": true, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD": "1"})
+	result := runtime.RunTool("input.type", map[string]any{
+		"text":                 "unit",
+		"acknowledgeIntrusive": true,
+		"reason":               "unit acknowledged keyboard input",
+		"expectedImpact":       []any{"keyboardInput"},
+	})
+	if result["ok"] != true || !called || hostCalled {
+		t.Fatalf("input.type should call Go Win32 provider after acknowledgement: %#v", result)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["nativeStatus"] != "go-win32-intrusive-action" || evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["keyboardInput"] != true {
+		t.Fatalf("unexpected Go Win32 evidence: %#v", evidence)
 	}
 }
 

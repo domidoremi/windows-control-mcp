@@ -486,6 +486,8 @@ async function hiddenBoundarySmoke() {
     ]) {
       assert.equal(names.includes(name), true, `${name} visible in dev-auto`);
     }
+    assert.equal(toolsByName.get("input.type")?._meta?.["windows-control-mcp/provider"], "windows-go", "input.type provider metadata");
+    assert.equal(toolsByName.get("input.key")?._meta?.["windows-control-mcp/provider"], "windows-go", "input.key provider metadata");
     assert.equal(toolsByName.get("pointer.move")?._meta?.["windows-control-mcp/provider"], "windows-go", "pointer.move provider metadata");
     assert.equal(toolsByName.get("pointer.click")?._meta?.["windows-control-mcp/provider"], "windows-go", "pointer.click provider metadata");
     assert.equal(names.includes("audit.query"), false, "audit.query remains explicit env-only in dev-auto");
@@ -667,11 +669,13 @@ async function hiddenBoundarySmoke() {
   });
 
   const intrusiveGateResult = await withClient("windows-control-mcp-native-intrusive-gate-smoke", nativeEnv({
-    WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER: "1"
+    WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER: "1",
+    WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD: "1"
   }), async (client) => {
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name);
     assert.equal(names.includes("pointer.move"), true, "pointer.move visible when explicitly enabled");
+    assert.equal(names.includes("input.type"), true, "input.type visible when explicitly enabled");
     const result = await client.callTool({
       name: "pointer.move",
       arguments: { x: 1, y: 1, evidenceLevel: "debug" }
@@ -683,6 +687,18 @@ async function hiddenBoundarySmoke() {
     assert.equal(payload.evidence.provider, "windows-go", "pointer.move acknowledgement provider");
     assert.equal(payload.evidence.nativeStatus, "go-win32-intrusive-action-gated", "pointer.move acknowledgement nativeStatus");
     assert.equal(payload.evidence.recoverySummary.nextInputPath, "acknowledgeIntrusive", "pointer.move acknowledgement next input");
+
+    const keyboardResult = await client.callTool({
+      name: "input.type",
+      arguments: { text: "unit", evidenceLevel: "debug" }
+    });
+    assert.equal(keyboardResult.isError, true, "input.type acknowledgement gate isError");
+    const keyboardPayload = parsePayload(keyboardResult, "input.type acknowledgement gate");
+    assert.equal(keyboardPayload.ok, false, "input.type acknowledgement gate ok");
+    assert.equal(keyboardPayload.error.code, "intrusive_ack_required", "input.type acknowledgement gate error");
+    assert.equal(keyboardPayload.evidence.provider, "windows-go", "input.type acknowledgement provider");
+    assert.equal(keyboardPayload.evidence.nativeStatus, "go-win32-intrusive-action-gated", "input.type acknowledgement nativeStatus");
+    assert.equal(keyboardPayload.evidence.recoverySummary.nextInputPath, "acknowledgeIntrusive", "input.type acknowledgement next input");
     return { intrusiveGateToolCount: names.length };
   });
 
