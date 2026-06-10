@@ -28,6 +28,7 @@ var nativeUiaFindProvider = nativeUiaFind
 var nativeUiaInvokeProvider = nativeUiaInvoke
 var nativeUiaScrollProvider = nativeUiaScroll
 var nativeUiaSetValueProvider = nativeUiaSetValue
+var nativeUiaSelectProvider = nativeUiaSelect
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -546,30 +547,6 @@ func (runtime *Runtime) clipboardSet(tool ToolDefinition, startedAt int64, args 
 	})
 }
 
-func hostUiaArgs(query JSONObject, timeoutMs int) []string {
-	args := []string{"--timeout-ms", strconv.Itoa(clampInt(timeoutMs, 50, 5000))}
-	pushOptionalArg(&args, "--name", query["name"])
-	pushOptionalArg(&args, "--automation-id", query["automationId"])
-	pushOptionalArg(&args, "--control-type", query["controlType"])
-	pushOptionalArg(&args, "--class-name", query["className"])
-	pushOptionalArg(&args, "--window-handle-hash", query["windowHandleHash"])
-	pushOptionalArg(&args, "--runtime-id-hash", query["runtimeIdHash"])
-	return args
-}
-
-func hostUiaActionArgs(target JSONObject, timeoutMs int) []string {
-	query := objectValue(target["query"])
-	uia := objectValue(target["uia"])
-	args := []string{"--timeout-ms", strconv.Itoa(clampInt(timeoutMs, 50, 5000))}
-	pushOptionalArg(&args, "--name", firstNonEmpty(query["name"], uia["name"], target["name"]))
-	pushOptionalArg(&args, "--automation-id", firstNonEmpty(query["automationId"], uia["automationId"], target["automationId"]))
-	pushOptionalArg(&args, "--control-type", firstNonEmpty(query["controlType"], uia["controlType"], target["controlType"]))
-	pushOptionalArg(&args, "--class-name", firstNonEmpty(query["className"], uia["className"], target["className"]))
-	pushOptionalArg(&args, "--window-handle-hash", firstNonEmpty(query["windowHandleHash"], uia["windowHandleHash"], target["windowHandleHash"]))
-	pushOptionalArg(&args, "--runtime-id-hash", firstNonEmpty(query["runtimeIdHash"], uia["runtimeIdHash"], target["runtimeIdHash"]))
-	return args
-}
-
 func firstNonEmpty(values ...any) string {
 	for _, value := range values {
 		if text := strings.TrimSpace(stringValue(value, "")); text != "" {
@@ -577,25 +554,6 @@ func firstNonEmpty(values ...any) string {
 		}
 	}
 	return ""
-}
-
-func hostUiaScrollArgs(target JSONObject, direction string, amount int, timeoutMs int) []string {
-	args := hostUiaActionArgs(target, timeoutMs)
-	args = append(args, "--direction", direction, "--amount", strconv.Itoa(clampInt(amount, 1, 20)))
-	return args
-}
-
-func hostUiaValueArgs(target JSONObject, value string, timeoutMs int) []string {
-	args := hostUiaActionArgs(target, timeoutMs)
-	args = append(args, "--value", value)
-	return args
-}
-
-func pushOptionalArg(args *[]string, flag string, value any) {
-	text := strings.TrimSpace(stringValue(value, ""))
-	if text != "" {
-		*args = append(*args, flag, text)
-	}
 }
 
 func targetWindowHandleHash(args JSONObject, query JSONObject) string {
@@ -1681,43 +1639,46 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
-		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "select", "uia.select", "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.")
+		return runtime.uiaSelectAction(tool, startedAt, args, targetID, value)
 	}
 	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "select")
 }
 
-func (runtime *Runtime) uiaValueAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string, actionName string, hostCommand string, errorNextAction string) JSONObject {
+func (runtime *Runtime) uiaSelectAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string) JSONObject {
 	target, ok := runtime.targets[targetID]
 	if !ok {
-		return Failure(tool, startedAt, "stale_target", "UIA "+actionName+" target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action."+actionName+".", JSONObject{
-			"provider":      "windows-host",
-			"targetId":      targetID,
-			"valueLength":   len(value),
-			"nativeRuntime": "go",
+		return Failure(tool, startedAt, "stale_target", "UIA select target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.select.", JSONObject{
+			"provider":        "windows-go",
+			"targetId":        targetID,
+			"valueLength":     len(value),
+			"hostTransport":   "in-process",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, true)
 	}
 	timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
-	payload, err := hostCommandRunner(runtime.env, hostCommand, hostUiaValueArgs(target, value, timeoutMs)...)
+	payload, err := nativeUiaSelectProvider(target, value, timeoutMs)
 	if err != nil {
 		code := "provider_unavailable"
 		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
 			code = hostErr.Code
 		}
-		return Failure(tool, startedAt, code, err.Error(), errorNextAction, JSONObject{
-			"provider":          "windows-host",
+		return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.", JSONObject{
+			"provider":          "windows-go",
 			"targetId":          targetID,
 			"valueLength":       len(value),
 			"pointerMoved":      false,
 			"foregroundChanged": false,
-			"hostDll":           HostDLLPath(runtime.env),
-			"hostTransport":     "exec-probe",
+			"mode":              "go-win32",
+			"hostTransport":     "in-process",
 			"nativeRuntime":     "go",
+			"nativeHostRoute":   true,
 		}, true)
 	}
 	pattern := nullableString(stringValue(payload["pattern"], ""))
 	action := JSONObject{
-		"type":              actionName,
-		"provider":          "windows-host",
+		"type":              "select",
+		"provider":          "windows-go",
 		"route":             "uia",
 		"targetId":          targetID,
 		"valueLength":       len(value),
@@ -1731,15 +1692,16 @@ func (runtime *Runtime) uiaValueAction(tool ToolDefinition, startedAt int64, arg
 		"targetId":    targetID,
 		"valueLength": len(value),
 	}, JSONObject{
-		"provider":          "windows-host",
+		"provider":          "windows-go",
 		"targetId":          targetID,
 		"valueLength":       len(value),
 		"pattern":           pattern,
 		"pointerMoved":      false,
 		"foregroundChanged": false,
-		"mode":              stringValue(payload["mode"], "exec-probe"),
-		"hostTransport":     "exec-probe",
+		"mode":              stringValue(payload["mode"], "go-win32"),
+		"hostTransport":     "in-process",
 		"nativeRuntime":     "go",
+		"nativeHostRoute":   true,
 	})
 }
 

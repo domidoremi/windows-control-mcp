@@ -19,3 +19,7 @@ func nativeUiaScroll(_ JSONObject, _ string, _ int, _ int) (JSONObject, error) {
 func nativeUiaSetValue(_ JSONObject, _ string, _ int) (JSONObject, error) {
 	return nil, errors.New("Go native UIA-compatible value provider requires Windows.")
 }
+
+func nativeUiaSelect(_ JSONObject, _ string, _ int) (JSONObject, error) {
+	return nil, errors.New("Go native UIA-compatible selection provider requires Windows.")
+}

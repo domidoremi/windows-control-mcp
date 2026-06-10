@@ -78,6 +78,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalUiaInvoke := nativeUiaInvokeProvider
 	originalUiaScroll := nativeUiaScrollProvider
 	originalUiaSetValue := nativeUiaSetValueProvider
+	originalUiaSelect := nativeUiaSelectProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
@@ -90,6 +91,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 		nativeUiaInvokeProvider = originalUiaInvoke
 		nativeUiaScrollProvider = originalUiaScroll
 		nativeUiaSetValueProvider = originalUiaSetValue
+		nativeUiaSelectProvider = originalUiaSelect
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -123,6 +125,9 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativeUiaSetValueProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "setValue", "pattern": "ValuePattern", "valueLength": len(value), "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	nativeUiaSelectProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "select", "pattern": "SelectionItemPattern", "valueLength": len(value), "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -2065,20 +2070,26 @@ func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
 
 func TestActionSelectInvokesCachedUiaTarget(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		if command != "uia.select" {
-			t.Fatalf("unexpected host command: %s", command)
+	originalUiaSelect := nativeUiaSelectProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaSelectProvider = originalUiaSelect
+	})
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("action.select uia must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeUiaSelectProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		query := objectValue(target["query"])
+		if query["automationId"] != "optionList" || query["controlType"] != "List" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
+			t.Fatalf("unexpected native uia select target: %#v", target)
 		}
-		joined := strings.Join(args, " ")
-		for _, expected := range []string{"--automation-id optionList", "--control-type List", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--value beta"} {
-			if !strings.Contains(joined, expected) {
-				t.Fatalf("missing %s in uia.select args: %#v", expected, args)
-			}
+		if value != "beta" {
+			t.Fatalf("unexpected native uia select value: %s", value)
 		}
 		return JSONObject{
-			"provider":          "windows-host",
-			"mode":              "unit",
+			"provider":          "windows-go",
+			"mode":              "go-win32",
 			"route":             "uia",
 			"action":            "select",
 			"pattern":           "SelectionItemPattern",
@@ -2106,7 +2117,7 @@ func TestActionSelectInvokesCachedUiaTarget(t *testing.T) {
 		t.Fatalf("unexpected action data: %#v", data)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["valueLength"] != 4 || evidence["pattern"] != "SelectionItemPattern" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["valueLength"] != 4 || evidence["pattern"] != "SelectionItemPattern" || evidence["hostTransport"] != "in-process" {
 		t.Fatalf("unexpected action evidence: %#v", evidence)
 	}
 	if _, ok := evidence["value"]; ok {
@@ -2753,6 +2764,100 @@ func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) 
 	data := result["data"].(JSONObject)
 	actionResult := data["actionResult"].(JSONObject)
 	if actionResult["valueLength"] != 5 || actionResult["provider"] != "action-router" {
+		t.Fatalf("unexpected action result: %#v", actionResult)
+	}
+	if _, ok := actionResult["value"]; ok {
+		t.Fatalf("actionResult must not include raw value: %#v", actionResult)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if _, ok := evidence["value"]; ok {
+		t.Fatalf("evidence must not include raw value: %#v", evidence)
+	}
+}
+
+func TestAutomationStepExecutesUiaSelectWithoutRawValueEvidence(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	originalUiaFind := nativeUiaFindProvider
+	originalUiaSelect := nativeUiaSelectProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaFindProvider = originalUiaFind
+		nativeUiaSelectProvider = originalUiaSelect
+	})
+	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
+		if query["automationId"] != "optionList" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected uia query: %#v", query)
+		}
+		return JSONObject{
+			"provider": "windows-go",
+			"mode":     "go-win32",
+			"target": JSONObject{
+				"targetId":          "uia:select-runtime",
+				"name":              "Options",
+				"automationId":      "optionList",
+				"controlType":       "List",
+				"runtimeIdHash":     "select-runtime",
+				"windowHandleHash":  "unit-window",
+				"bounds":            JSONObject{"left": 1, "top": 2, "width": 90, "height": 60},
+				"isEnabled":         true,
+				"isOffscreen":       false,
+				"supportedPatterns": []string{"SelectionItem"},
+			},
+		}, nil
+	}
+	nativeUiaSelectProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		query := objectValue(target["query"])
+		if query["automationId"] != "optionList" || query["controlType"] != "List" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected native uia select target: %#v", target)
+		}
+		if value != "beta" {
+			t.Fatalf("unexpected native uia select value: %s", value)
+		}
+		return JSONObject{
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"pattern":           "SelectionItemPattern",
+			"valueLength":       4,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("automation.step uia select must not call host command route: %s", command)
+		return nil, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":     "dev-auto",
+		"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir(),
+	})
+	result := runtime.RunTool("automation.step", map[string]any{
+		"dryRun": false,
+		"resolve": map[string]any{
+			"kind": "uia",
+			"query": map[string]any{
+				"automationId":     "optionList",
+				"controlType":      "List",
+				"windowHandleHash": "unit-window",
+			},
+		},
+		"action": map[string]any{"type": "select", "value": "beta"},
+		"verify": map[string]any{"expected": map[string]any{
+			"route":             "uia",
+			"actionType":        "select",
+			"actionProvider":    "action-router",
+			"valueLength":       4,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}},
+		"budget": map[string]any{"maxSteps": 3, "maxScreenshots": 0},
+	})
+	if result["ok"] != true {
+		t.Fatalf("automation.step uia select failed: %#v", result)
+	}
+	data := result["data"].(JSONObject)
+	actionResult := data["actionResult"].(JSONObject)
+	if actionResult["valueLength"] != 4 || actionResult["provider"] != "action-router" {
 		t.Fatalf("unexpected action result: %#v", actionResult)
 	}
 	if _, ok := actionResult["value"]; ok {

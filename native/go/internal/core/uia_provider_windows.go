@@ -17,15 +17,24 @@ var (
 	procGetDlgCtrlID     = user32.NewProc("GetDlgCtrlID")
 	procSendMessageW     = user32.NewProc("SendMessageW")
 	procSetWindowTextW   = user32.NewProc("SetWindowTextW")
+	procGetParent        = user32.NewProc("GetParent")
 )
 
 const (
-	nativeBMClick    = 0x00F5
-	nativeWMHScroll  = 0x0114
-	nativeWMVScroll  = 0x0115
-	nativeSBLineUp   = 0
-	nativeSBLineDown = 1
+	nativeBMClick           = 0x00F5
+	nativeWMCommand         = 0x0111
+	nativeWMHScroll         = 0x0114
+	nativeWMVScroll         = 0x0115
+	nativeSBLineUp          = 0
+	nativeSBLineDown        = 1
+	nativeLBSetCurSel       = 0x0186
+	nativeLBFindStringExact = 0x01A2
+	nativeCBSetCurSel       = 0x014E
+	nativeCBFindStringExact = 0x0158
+	nativeSelectionChanged  = 1
 )
+
+var nativeMessageError = ^uintptr(0)
 
 func nativeUiaFind(query JSONObject, timeoutMs int) (JSONObject, error) {
 	_, payload, err := nativeUiaFindMatch(query, timeoutMs)
@@ -131,6 +140,40 @@ func nativeUiaSetValue(target JSONObject, value string, timeoutMs int) (JSONObje
 		"mode":              "go-win32",
 		"route":             "uia",
 		"action":            "setValue",
+		"pattern":           pattern,
+		"valueLength":       len(value),
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"target":            payload["target"],
+	}, nil
+}
+
+func nativeUiaSelect(target JSONObject, value string, timeoutMs int) (JSONObject, error) {
+	query := nativeUiaActionQuery(target)
+	match, payload, err := nativeUiaFindMatch(query, timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	if match == nil {
+		return nil, nativeUiaActionError("stale_target", "UIA target disappeared before select.", "select", query)
+	}
+
+	expectedRuntimeIDHash := strings.TrimSpace(stringValue(firstNonEmpty(query["runtimeIdHash"], target["runtimeIdHash"]), ""))
+	currentRuntimeIDHash := nativeUiaRuntimeIDHash(match.hwnd)
+	if expectedRuntimeIDHash != "" && !strings.EqualFold(expectedRuntimeIDHash, currentRuntimeIDHash) {
+		return nil, nativeUiaActionError("stale_target", "UIA target runtime id changed before select.", "select", query)
+	}
+
+	pattern, err := nativeUiaSelectLowImpact(match.hwnd, value)
+	if err != nil {
+		return nil, err
+	}
+	return JSONObject{
+		"ok":                true,
+		"provider":          "windows-go",
+		"mode":              "go-win32",
+		"route":             "uia",
+		"action":            "select",
 		"pattern":           pattern,
 		"valueLength":       len(value),
 		"pointerMoved":      false,
@@ -433,6 +476,53 @@ func nativeUiaSetValueLowImpact(hwnd uintptr, value string) (string, error) {
 		return "", nativeUiaActionError("permission_boundary", message, "setValue", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": controlType})
 	}
 	return "ValuePattern", nil
+}
+
+func nativeUiaSelectLowImpact(hwnd uintptr, value string) (string, error) {
+	enabled, _, _ := procIsWindowEnabled.Call(hwnd)
+	if enabled == 0 {
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA target is disabled.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	valuePtr, err := syscall.UTF16PtrFromString(value)
+	if err != nil {
+		return "", nativeUiaActionError("validation_failed", "UIA select received text that cannot be encoded for Win32.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	className := strings.ToLower(nativeUiaClassName(hwnd))
+	switch {
+	case strings.Contains(className, "listbox"):
+		index, _, _ := procSendMessageW.Call(hwnd, nativeLBFindStringExact, nativeMessageError, uintptr(unsafe.Pointer(valuePtr)))
+		if index == nativeMessageError {
+			return "", nativeUiaActionError("target_not_found", "UIA select value did not match an available selection item.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "valueLength": len(value)})
+		}
+		selected, _, _ := procSendMessageW.Call(hwnd, nativeLBSetCurSel, index, 0)
+		if selected == nativeMessageError {
+			return "", nativeUiaActionError("permission_boundary", "Windows rejected UIA-compatible list selection update.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "valueLength": len(value)})
+		}
+		nativeUiaNotifySelectionChanged(hwnd)
+	case strings.Contains(className, "combobox"):
+		index, _, _ := procSendMessageW.Call(hwnd, nativeCBFindStringExact, nativeMessageError, uintptr(unsafe.Pointer(valuePtr)))
+		if index == nativeMessageError {
+			return "", nativeUiaActionError("target_not_found", "UIA select value did not match an available selection item.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "valueLength": len(value)})
+		}
+		selected, _, _ := procSendMessageW.Call(hwnd, nativeCBSetCurSel, index, 0)
+		if selected == nativeMessageError {
+			return "", nativeUiaActionError("permission_boundary", "Windows rejected UIA-compatible combo selection update.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "valueLength": len(value)})
+		}
+		nativeUiaNotifySelectionChanged(hwnd)
+	default:
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA element does not expose a supported Go-native selection pattern.", "select", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": nativeUiaControlType(hwnd)})
+	}
+	return "SelectionItemPattern", nil
+}
+
+func nativeUiaNotifySelectionChanged(hwnd uintptr) {
+	parent, _, _ := procGetParent.Call(hwnd)
+	if parent == 0 {
+		return
+	}
+	controlID, _, _ := procGetDlgCtrlID.Call(hwnd)
+	wParam := uintptr(uint16(int32(controlID))) | (nativeSelectionChanged << 16)
+	procSendMessageW.Call(parent, nativeWMCommand, wParam, hwnd)
 }
 
 func nativeUiaActionQuery(target JSONObject) JSONObject {

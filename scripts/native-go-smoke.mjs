@@ -245,7 +245,7 @@ async function defaultNativeSmoke() {
     const providerPayload = parsePayload(providerHealth, "provider.health");
     const windowsHost = providerPayload.data.providers.find((item) => item.provider === "windows-host");
     assert.equal(Boolean(windowsHost), true, "provider.health includes windows-host");
-    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed UIA action smoke");
+    assert.equal(typeof windowsHost.evidence.hostBuilt, "boolean", "windows-host diagnostic build evidence is boolean");
 
     const windows = await client.callTool({ name: "window.list", arguments: { limit: 5, evidenceLevel: "debug" } });
     assert.equal(windows.isError, false, "window.list isError");
@@ -663,7 +663,7 @@ async function hiddenBoundarySmoke() {
     assert.equal(staleUiaSelect.isError, true, "action.select stale uia isError");
     const staleUiaSelectPayload = parsePayload(staleUiaSelect, "action.select stale uia");
     assert.equal(staleUiaSelectPayload.error.code, "stale_target", "action.select stale uia code");
-    assert.equal(staleUiaSelectPayload.evidence.provider, "windows-host", "action.select stale uia provider");
+    assert.equal(staleUiaSelectPayload.evidence.provider, "windows-go", "action.select stale uia provider");
     assert.equal(staleUiaSelectPayload.evidence.valueLength, 5, "action.select stale uia valueLength");
 
     return { hiddenBoundaryToolCount: names.length, hiddenBoundaryCaseCount: cases.length, maaTargetRoute: maaTextPayload.data.route, maaScreenshotBytes: maaScreenshotFile.size, maaPipelineActionCount: maaDryRunPayload.evidence.actionCount, staleUiaSetValueCode: staleUiaSetValuePayload.error.code, staleUiaSelectCode: staleUiaSelectPayload.error.code };
