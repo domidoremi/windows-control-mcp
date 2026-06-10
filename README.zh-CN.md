@@ -24,15 +24,15 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `host/WindowsControl.Host` 实现 .NET Windows Host，用于 named-pipe 传输、窗口元数据、截图、剪贴板和 UIA 操作。
 - `scripts` 实现安装、回滚、客户端配置和 smoke 验证命令。
 - `scripts/windows-control-mcp-native.cmd` 是 Go 入口的稳定 Windows 客户端 launcher。它会先切换到 `native/go`，再运行 `go run ./cmd/windows-control-mcp-native`，因此 MCP 客户端不需要提供 working-directory 设置。
-- 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为、Go 原生窗口 probe、Go 原生剪贴板读写 probe，以及 Host-backed 截图和 UIA probe 行为。.NET Windows Host 在后续原生替换完成验证前继续作为未移植 Windows probe 的 Provider 边界。
+- 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为、Go 原生窗口读取/前台/恢复 probe、Go 原生剪贴板读写 probe，以及 Host-backed 截图和 UIA probe 行为。.NET Windows Host 在后续原生替换完成验证前继续作为未移植 Windows probe 的 Provider 边界。
 
 ### 原生重写状态
 
-- `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Go 原生窗口与剪贴板读写 probe、Host-backed 截图/UIA probe、可选 DOM/CDP provider health、可选 Maa mock provider health、`automation.step` dry-run、observe-only preview 执行、UIA low-impact action 执行、已配置 DOM target resolution/action/capture routes、Maa mock target resolution/action/capture routes、expected verification 和 screenshot verification，以及 `workflow.run` dry-run/执行计划。
-- 原生 Go `automation.step` 执行接受 preview 计划、Host-backed screenshot verification、已移植的 UIA click、scroll、setValue 和 select action routes、已配置 DOM/CDP click、scroll、setValue、select 和 screenshot capture routes，以及 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时的 Maa mock click/scroll routes。尚未移植的 Provider routes，包括真实 Maa native binding/controller execution 或 intrusive fallbacks，必须继续返回显式原生边界失败。
+- `native/go` 是默认本地 Go control-plane 路径，覆盖 MCP stdio 初始化、工具目录发布、结果整形、策略门控、`provider.health`、Go 原生窗口读取/前台/恢复与剪贴板读写 probe、Host-backed 截图/UIA probe、可选 DOM/CDP provider health、可选 Maa mock provider health、`automation.step` dry-run、observe-only preview 执行、UIA low-impact action 执行、已配置 DOM target resolution/action/capture routes、Maa mock target resolution/action/capture routes、expected verification 和 screenshot verification，以及 `workflow.run` dry-run/执行计划。
+- 原生 Go `automation.step` 执行接受 preview 计划、Host-backed screenshot verification、已移植的 UIA click、scroll、setValue 和 select action routes、已配置 DOM/CDP click、scroll、setValue、select 和 screenshot capture routes，以及 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时的 Maa mock click/scroll routes。尚未移植的 Provider routes，包括真实 Maa native binding/controller execution，必须继续返回显式原生边界失败。
 - 当前本机验收证据为 `go test ./...`、`corepack pnpm smoke:native-go` 和 `corepack pnpm check:all`。
-- 隐藏的 intrusive Host 动作已通过现有 Windows Host 命令路由接入 Go，并继续由自动化 profile 或显式 env 加确认参数门控。直接 UIA `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 已通过 Windows Host `uia.invoke`、`uia.scroll`、`uia.setValue` 与 `uia.select` 接入 Go。DOM/CDP Provider 动作在已配置 `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` 和 `WINDOWS_CONTROL_MCP_CDP_ENDPOINT` 时接入 Go；Maa mock text/image/window-region resolution、mock click/scroll/capture 和 `maa.run` pipeline scan/dry-run/mock execution 在 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时接入 Go。真实 Maa native binding/controller execution 和其余可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
-- .NET Windows Host 继续作为截图和 UIA Provider 边界。窗口元数据和剪贴板读写由 Go Win32 Provider 提供。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
+- 隐藏的窗口前台/恢复动作已通过 Go Win32 Provider 接入，并继续由自动化 profile 或显式 env 加确认参数门控。隐藏的 pointer 和 keyboard intrusive actions 继续通过现有 Windows Host 命令路由接入 Go。直接 UIA `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 已通过 Windows Host `uia.invoke`、`uia.scroll`、`uia.setValue` 与 `uia.select` 接入 Go。DOM/CDP Provider 动作在已配置 `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` 和 `WINDOWS_CONTROL_MCP_CDP_ENDPOINT` 时接入 Go；Maa mock text/image/window-region resolution、mock click/scroll/capture 和 `maa.run` pipeline scan/dry-run/mock execution 在 `WINDOWS_CONTROL_MCP_MAA_MOCK=1` 时接入 Go。真实 Maa native binding/controller execution 和其余可选语义动作在 Provider 完成移植和验证前，必须从 Go 返回显式原生边界失败。通用 `not-ported` catalog fallthrough 不是可接受状态。
+- .NET Windows Host 继续作为截图和 UIA Provider 边界，并继续承载 pointer/keyboard intrusive fallbacks。窗口元数据、窗口前台/恢复和剪贴板读写由 Go Win32 Provider 提供。Rust 或其他原生 Host 替换属于后续迁移切片，必须经过单独 Host/Provider 验证后才可声明完成。
 
 ## 能力边界
 
@@ -42,7 +42,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - 顶层 `policyManifest.hiddenToolScope` 必须为 `profile-gateable-hidden-tools`；`hiddenToolCount` 和 `hiddenToolsPreview` 不得包含显式 env-only 工具。
 - Profile gate manifest 必须设置 `profileGateToolScope=profile-gateable-hidden-tools`，并暴露被排除的显式 env-only 工具。`allHiddenTools` 只适用于 profile-gateable hidden tools。
 - 隐藏工具必须在对应能力门控或自动化 profile 启用前保持不可用。
-- 隐藏工具包括 Go 原生剪贴板写入、Host-backed 窗口前台/恢复回退、Host-backed 指针回退、键盘回退、argv-only 命令执行、管理员请求记录、Maa pipeline、DOM 查找、可选语义动作和串行工作流。紧凑审计查询保持为显式 env-gated surface，不得仅由自动化 profile 启用。
+- 隐藏工具包括 Go 原生剪贴板写入、Go 原生窗口前台/恢复回退、Host-backed 指针回退、键盘回退、argv-only 命令执行、管理员请求记录、Maa pipeline、DOM 查找、可选语义动作和串行工作流。紧凑审计查询保持为显式 env-gated surface，不得仅由自动化 profile 启用。
 - Windows Host 状态证据必须使用 `windowsStatus` 值 `available`、`unsupported`、`unavailable`、`permission_denied`、`host_unreachable` 和 `timeout`。工具错误码 `permission_boundary` 保持为 Windows 权限拒绝的失败码。
 - 自动化 profile 包括 `desktop-auto`、`input-auto`、`system-auto` 和 `dev-auto`。
 - 旧的 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 和 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 映射为 `dev-auto`。
@@ -174,7 +174,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `automation.step` 必须复用已有目标、动作、截图和 Provider 门控。它不得为低影响、侵入式、exec、admin、workflow、DOM、Maa 或截图控制增加绕行路径。
 - 自动化 profile 只能配置给可信本地客户端。
 - `desktop-auto` 允许桌面语义动作和窗口回退自动化。`input-auto` 额外允许指针和键盘回退。`system-auto` 允许 exec、管理员请求记录、workflow 和 Maa pipeline 工具。`dev-auto` 为本地开发暴露全部隐藏工具。
-- `window.focus` 和 `window.restore` 必须使用 Windows host transport。Windows 拒绝前台激活时，`window.focus` 返回 `permission_boundary`。最小化窗口的 focus 返回 `intrusive_fallback_required`，并带 `restoreRecommended=true` 和 `restoreApplied=false`。`window.restore` 返回 `restoreRecommended`、`restoreApplied`、`foregroundChanged` 和 `boundsChanged`。
+- `window.focus` 和 `window.restore` 必须使用 Go Win32 in-process provider。Windows 拒绝前台激活时，`window.focus` 返回 `permission_boundary`。最小化窗口的 focus 返回 `intrusive_fallback_required`，并带 `restoreRecommended=true` 和 `restoreApplied=false`。`window.restore` 返回 `restoreRecommended`、`restoreApplied`、`foregroundChanged` 和 `boundsChanged`。
 - `pointer.move` 和 `pointer.click` 必须使用 Windows host transport。它们保持为 intrusive input fallback。在自动化 profile 之外，`pointer.move` 必须要求 `pointerMoved` expected impact，`pointer.click` 必须要求 `pointerClicked` expected impact。两者都返回指针 side-effect evidence。
 - Exec、admin、workflow 和 Maa pipeline 调用必须在运行时目录写入审计记录。
 - `workflow.run` allowlist 包含桌面恢复动作 `window.focus` 和 `window.restore`；内部步骤仍必须执行自身 capability/profile gate 和 intrusive-impact preflight。

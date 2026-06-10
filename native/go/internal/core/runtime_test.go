@@ -68,9 +68,21 @@ func TestHiddenToolReturnsCapabilityDisabled(t *testing.T) {
 
 func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	originalWindowFocus := nativeWindowFocusProvider
+	originalWindowRestore := nativeWindowRestoreProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeWindowFocusProvider = originalWindowFocus
+		nativeWindowRestoreProvider = originalWindowRestore
+	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
+	}
+	nativeWindowFocusProvider = func(windowHandleHash string) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "focus", "windowHandleHash": windowHandleHash, "foregroundChanged": false, "alreadyForeground": true, "pointerMoved": false, "keyboardInput": false, "window": JSONObject{"windowHandleHash": windowHandleHash}}, nil
+	}
+	nativeWindowRestoreProvider = func(windowHandleHash string) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "restore", "windowHandleHash": windowHandleHash, "restoreRecommended": false, "restoreApplied": false, "foregroundChanged": false, "boundsChanged": false, "pointerMoved": false, "keyboardInput": false, "after": JSONObject{"windowHandleHash": windowHandleHash}}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -147,16 +159,6 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 			"keyboardInput":     false,
 		}
 		switch command {
-		case "window.focus":
-			payload["windowHandleHash"] = "unit-window"
-			payload["alreadyForeground"] = true
-			payload["window"] = JSONObject{"windowHandleHash": "unit-window"}
-		case "window.restore":
-			payload["windowHandleHash"] = "unit-window"
-			payload["restoreRecommended"] = false
-			payload["restoreApplied"] = false
-			payload["boundsChanged"] = false
-			payload["after"] = JSONObject{"windowHandleHash": "unit-window"}
 		case "pointer.move":
 			payload["x"] = 2
 			payload["y"] = 3
@@ -183,8 +185,6 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 		command string
 		hostArg string
 	}{
-		{name: "window.focus", args: map[string]any{"windowHandleHash": "unit-window"}, command: "window.focus", hostArg: "--window-handle-hash\x00unit-window"},
-		{name: "window.restore", args: map[string]any{"windowHandleHash": "unit-window"}, command: "window.restore", hostArg: "--window-handle-hash\x00unit-window"},
 		{name: "input.type", args: map[string]any{"text": "unit"}, command: "input.type", hostArg: "--text\x00unit"},
 		{name: "input.key", args: map[string]any{"key": "Enter"}, command: "input.key", hostArg: "--key\x00Enter"},
 		{name: "pointer.move", args: map[string]any{"x": 2, "y": 3}, command: "pointer.move", hostArg: "--x\x002\x00--y\x003"},
@@ -202,6 +202,91 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 		if evidence["nativeStatus"] != "host-intrusive-action" || evidence["provider"] != "windows-host" || evidence["hostTransport"] != "unit" {
 			t.Fatalf("%s unexpected evidence: %#v", item.name, evidence)
 		}
+	}
+}
+
+func TestWindowFocusRestoreUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	originalWindowFocus := nativeWindowFocusProvider
+	originalWindowRestore := nativeWindowRestoreProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeWindowFocusProvider = originalWindowFocus
+		nativeWindowRestoreProvider = originalWindowRestore
+	})
+	hostCalled := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		hostCalled = true
+		t.Fatalf("window focus/restore must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeWindowFocusProvider = func(windowHandleHash string) (JSONObject, error) {
+		if windowHandleHash != "unit-window" {
+			t.Fatalf("focus hash = %q, want unit-window", windowHandleHash)
+		}
+		return JSONObject{
+			"ok":                true,
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"action":            "focus",
+			"windowHandleHash":  windowHandleHash,
+			"foregroundChanged": true,
+			"alreadyForeground": false,
+			"pointerMoved":      false,
+			"keyboardInput":     false,
+			"window":            JSONObject{"windowHandleHash": windowHandleHash},
+		}, nil
+	}
+	nativeWindowRestoreProvider = func(windowHandleHash string) (JSONObject, error) {
+		if windowHandleHash != "unit-window" {
+			t.Fatalf("restore hash = %q, want unit-window", windowHandleHash)
+		}
+		return JSONObject{
+			"ok":                 true,
+			"provider":           "windows-go",
+			"mode":               "go-win32",
+			"action":             "restore",
+			"windowHandleHash":   windowHandleHash,
+			"restoreRecommended": true,
+			"restoreApplied":     true,
+			"foregroundChanged":  true,
+			"boundsChanged":      true,
+			"pointerMoved":       false,
+			"keyboardInput":      false,
+			"after":              JSONObject{"windowHandleHash": windowHandleHash},
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	for _, item := range []struct {
+		name   string
+		action string
+	}{
+		{name: "window.focus", action: "focus"},
+		{name: "window.restore", action: "restore"},
+	} {
+		result := runtime.RunTool(item.name, map[string]any{"windowHandleHash": "unit-window"})
+		if result["ok"] != true {
+			t.Fatalf("%s failed: %#v", item.name, result)
+		}
+		data := result["data"].(JSONObject)
+		action := data["action"].(JSONObject)
+		if action["provider"] != "windows-go" || action["mode"] != "go-win32" || action["action"] != item.action {
+			t.Fatalf("%s unexpected action payload: %#v", item.name, action)
+		}
+		evidence := result["evidence"].(JSONObject)
+		if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+			t.Fatalf("%s unexpected provider evidence: %#v", item.name, evidence)
+		}
+		if evidence["nativeRuntime"] != "go" || evidence["nativeHostRoute"] != true || evidence["nativeStatus"] != "go-win32-intrusive-action" {
+			t.Fatalf("%s unexpected native evidence: %#v", item.name, evidence)
+		}
+		if evidence["windowHandleHash"] != "unit-window" || evidence["rawHandleRedacted"] != true || evidence["pointerMoved"] != false || evidence["keyboardInput"] != false {
+			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
+		}
+	}
+	if hostCalled {
+		t.Fatalf("host command route was called")
 	}
 }
 

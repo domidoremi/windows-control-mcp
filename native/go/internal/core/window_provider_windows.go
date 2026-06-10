@@ -37,6 +37,8 @@ var (
 	procIsZoomed                   = user32.NewProc("IsZoomed")
 	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
 	procGetLastInputInfo           = user32.NewProc("GetLastInputInfo")
+	procSetForegroundWindow        = user32.NewProc("SetForegroundWindow")
+	procShowWindow                 = user32.NewProc("ShowWindow")
 	procOpenProcess                = kernel32.NewProc("OpenProcess")
 	procCloseHandle                = kernel32.NewProc("CloseHandle")
 	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
@@ -44,6 +46,7 @@ var (
 )
 
 const processQueryLimitedInformation = 0x1000
+const nativeSWRestore = 9
 
 func nativeWindowList(limit int, includeUntitled bool) (JSONObject, error) {
 	safeLimit := clampInt(limit, 1, 200)
@@ -101,6 +104,76 @@ func nativeWindowActive() (JSONObject, error) {
 	}, nil
 }
 
+func nativeWindowFocus(windowHandleHash string) (JSONObject, error) {
+	hwnd, ok, err := nativeFindWindowByHash(windowHandleHash)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		payload := nativeWindowActionError("target_not_found", "windowHandleHash did not match a current top-level window.", "focus", windowHandleHash)
+		return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+	}
+
+	beforeForeground, _, _ := procGetForegroundWindow.Call()
+	minimized, _, _ := procIsIconic.Call(hwnd)
+	if minimized != 0 {
+		payload := nativeWindowActionPayload("focus", windowHandleHash)
+		payload["ok"] = false
+		payload["code"] = "intrusive_fallback_required"
+		payload["message"] = "window.focus requires window.restore before foreground activation for minimized windows."
+		payload["restoreRecommended"] = true
+		payload["restoreApplied"] = false
+		payload["foregroundChanged"] = false
+		payload["before"] = nativeWindowStateSnapshotForHandle(hwnd)
+		return nil, &HostCommandError{Code: "intrusive_fallback_required", Message: stringValue(payload["message"], ""), Payload: payload}
+	}
+
+	allowed, _, _ := procSetForegroundWindow.Call(hwnd)
+	afterForeground, _, _ := procGetForegroundWindow.Call()
+	if allowed == 0 && afterForeground != hwnd {
+		payload := nativeWindowActionError("permission_boundary", "Windows rejected foreground activation for the requested window.", "focus", windowHandleHash)
+		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+	}
+
+	payload := nativeWindowActionPayload("focus", windowHandleHash)
+	payload["foregroundChanged"] = afterForeground == hwnd && beforeForeground != afterForeground
+	payload["alreadyForeground"] = beforeForeground == hwnd && afterForeground == hwnd
+	payload["window"] = nativeWindowInfoOrSnapshot(hwnd)
+	return payload, nil
+}
+
+func nativeWindowRestore(windowHandleHash string) (JSONObject, error) {
+	hwnd, ok, err := nativeFindWindowByHash(windowHandleHash)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		payload := nativeWindowActionError("target_not_found", "windowHandleHash did not match a current top-level window.", "restore", windowHandleHash)
+		return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+	}
+
+	beforeForeground, _, _ := procGetForegroundWindow.Call()
+	beforeRect, beforeRectOK := nativeWindowRect(hwnd)
+	wasMinimized, _, _ := procIsIconic.Call(hwnd)
+	restoreRecommended := wasMinimized != 0
+	if restoreRecommended {
+		procShowWindow.Call(hwnd, nativeSWRestore)
+	}
+	afterMinimized, _, _ := procIsIconic.Call(hwnd)
+	restoreApplied := restoreRecommended && afterMinimized == 0
+	afterRect, afterRectOK := nativeWindowRect(hwnd)
+	afterForeground, _, _ := procGetForegroundWindow.Call()
+
+	payload := nativeWindowActionPayload("restore", windowHandleHash)
+	payload["restoreRecommended"] = restoreRecommended
+	payload["restoreApplied"] = restoreApplied
+	payload["foregroundChanged"] = beforeForeground != afterForeground
+	payload["boundsChanged"] = beforeRectOK && afterRectOK && !nativeRectEquals(beforeRect, afterRect)
+	payload["before"] = nativeWindowStateSnapshot(beforeRect, wasMinimized != 0)
+	payload["after"] = nativeWindowInfoOrSnapshot(hwnd)
+	return payload, nil
+}
+
 func nativeWindowInfo(hwnd uintptr) (JSONObject, bool) {
 	visible, _, _ := procIsWindowVisible.Call(hwnd)
 	if visible == 0 {
@@ -126,6 +199,88 @@ func nativeWindowInfo(hwnd uintptr) (JSONObject, bool) {
 		"maximized":     maximized != 0,
 		"integrityHint": "unknown",
 	}, true
+}
+
+func nativeFindWindowByHash(windowHandleHash string) (uintptr, bool, error) {
+	requested := strings.ToLower(strings.TrimSpace(windowHandleHash))
+	if requested == "" {
+		return 0, false, nil
+	}
+	foreground, _, _ := procGetForegroundWindow.Call()
+	if foreground != 0 && nativeHashHandle(foreground) == requested {
+		if _, ok := nativeWindowInfo(foreground); ok {
+			return foreground, true, nil
+		}
+	}
+	var matched uintptr
+	callback := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if matched == 0 && nativeHashHandle(hwnd) == requested {
+			if _, ok := nativeWindowInfo(hwnd); !ok {
+				return 1
+			}
+			matched = hwnd
+			return 0
+		}
+		return 1
+	})
+	ret, _, callErr := procEnumWindows.Call(callback, 0)
+	if matched != 0 {
+		return matched, true, nil
+	}
+	if ret == 0 {
+		return 0, false, fmt.Errorf("EnumWindows failed while resolving windowHandleHash: %v", callErr)
+	}
+	return 0, false, nil
+}
+
+func nativeWindowInfoOrSnapshot(hwnd uintptr) JSONObject {
+	if window, ok := nativeWindowInfo(hwnd); ok {
+		return window
+	}
+	return nativeWindowStateSnapshotForHandle(hwnd)
+}
+
+func nativeWindowStateSnapshotForHandle(hwnd uintptr) JSONObject {
+	rect, _ := nativeWindowRect(hwnd)
+	minimized, _, _ := procIsIconic.Call(hwnd)
+	return nativeWindowStateSnapshot(rect, minimized != 0)
+}
+
+func nativeWindowStateSnapshot(rect nativeRect, minimized bool) JSONObject {
+	state := "visible"
+	if minimized {
+		state = "minimized"
+	}
+	return JSONObject{
+		"bounds":      nativeBounds(rect),
+		"windowState": state,
+		"minimized":   minimized,
+	}
+}
+
+func nativeWindowActionPayload(action string, windowHandleHash string) JSONObject {
+	return JSONObject{
+		"ok":                true,
+		"provider":          "windows-go",
+		"mode":              "go-win32",
+		"action":            action,
+		"windowHandleHash":  windowHandleHash,
+		"pointerMoved":      false,
+		"keyboardInput":     false,
+		"foregroundChanged": false,
+	}
+}
+
+func nativeWindowActionError(code string, message string, action string, windowHandleHash string) JSONObject {
+	payload := nativeWindowActionPayload(action, windowHandleHash)
+	payload["ok"] = false
+	payload["code"] = code
+	payload["message"] = message
+	return payload
+}
+
+func nativeRectEquals(left nativeRect, right nativeRect) bool {
+	return left.left == right.left && left.top == right.top && left.right == right.right && left.bottom == right.bottom
 }
 
 func nativeWindowTitle(hwnd uintptr) string {
