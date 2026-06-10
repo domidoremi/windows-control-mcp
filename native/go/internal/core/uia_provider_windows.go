@@ -15,9 +15,50 @@ var (
 	procGetClassNameW    = user32.NewProc("GetClassNameW")
 	procIsWindowEnabled  = user32.NewProc("IsWindowEnabled")
 	procGetDlgCtrlID     = user32.NewProc("GetDlgCtrlID")
+	procSendMessageW     = user32.NewProc("SendMessageW")
 )
 
+const nativeBMClick = 0x00F5
+
 func nativeUiaFind(query JSONObject, timeoutMs int) (JSONObject, error) {
+	_, payload, err := nativeUiaFindMatch(query, timeoutMs)
+	return payload, err
+}
+
+func nativeUiaInvoke(target JSONObject, timeoutMs int) (JSONObject, error) {
+	query := nativeUiaActionQuery(target)
+	match, payload, err := nativeUiaFindMatch(query, timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	if match == nil {
+		return nil, nativeUiaActionError("stale_target", "UIA target disappeared before invocation.", "invoke", query)
+	}
+
+	expectedRuntimeIDHash := strings.TrimSpace(stringValue(firstNonEmpty(query["runtimeIdHash"], target["runtimeIdHash"]), ""))
+	currentRuntimeIDHash := nativeUiaRuntimeIDHash(match.hwnd)
+	if expectedRuntimeIDHash != "" && !strings.EqualFold(expectedRuntimeIDHash, currentRuntimeIDHash) {
+		return nil, nativeUiaActionError("stale_target", "UIA target runtime id changed before invocation.", "invoke", query)
+	}
+
+	pattern, err := nativeUiaInvokeLowImpact(match.hwnd)
+	if err != nil {
+		return nil, err
+	}
+	return JSONObject{
+		"ok":                true,
+		"provider":          "windows-go",
+		"mode":              "go-win32",
+		"route":             "uia",
+		"action":            "invoke",
+		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"target":            payload["target"],
+	}, nil
+}
+
+func nativeUiaFindMatch(query JSONObject, timeoutMs int) (*nativeUiaMatch, JSONObject, error) {
 	started := time.Now()
 	limit := time.Duration(clampInt(timeoutMs, 50, 5000)) * time.Millisecond
 	includeDesktopRoot := limit >= 250*time.Millisecond
@@ -28,17 +69,18 @@ func nativeUiaFind(query JSONObject, timeoutMs int) (JSONObject, error) {
 		match, err = nativeUiaFindOnce(query, windowHandleHash, includeDesktopRoot)
 		if err != nil {
 			payload := nativeUiaError("validation_failed", err.Error(), query)
-			return nil, &HostCommandError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
+			return nil, nil, &HostCommandError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
 		}
 		if match != nil {
-			return JSONObject{
+			payload := JSONObject{
 				"ok":        true,
 				"provider":  "windows-go",
 				"mode":      "go-win32",
 				"route":     "uia",
 				"target":    nativeUiaTargetInfo(match, windowHandleHash),
 				"latencyMs": time.Since(started).Milliseconds(),
-			}, nil
+			}
+			return match, payload, nil
 		}
 		remaining := limit - time.Since(started)
 		if remaining <= 0 {
@@ -50,7 +92,7 @@ func nativeUiaFind(query JSONObject, timeoutMs int) (JSONObject, error) {
 		time.Sleep(remaining)
 	}
 	payload := nativeUiaError("target_not_found", "No UIA element matched the query within the timeout.", query)
-	return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+	return nil, nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
 }
 
 type nativeUiaMatch struct {
@@ -242,6 +284,37 @@ func nativeUiaSupportedPatterns(hwnd uintptr) []string {
 	}
 }
 
+func nativeUiaInvokeLowImpact(hwnd uintptr) (string, error) {
+	enabled, _, _ := procIsWindowEnabled.Call(hwnd)
+	if enabled == 0 {
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA target is disabled.", "invoke", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	if nativeUiaControlType(hwnd) != "Button" {
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA element does not expose a supported Go-native semantic action pattern.", "invoke", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": nativeUiaControlType(hwnd)})
+	}
+	procSendMessageW.Call(hwnd, nativeBMClick, 0, 0)
+	return "InvokePattern", nil
+}
+
+func nativeUiaActionQuery(target JSONObject) JSONObject {
+	query := objectValue(target["query"])
+	uia := objectValue(target["uia"])
+	actionQuery := JSONObject{}
+	nativeUiaSetOptionalQueryField(actionQuery, "name", firstNonEmpty(query["name"], uia["name"], target["name"]))
+	nativeUiaSetOptionalQueryField(actionQuery, "automationId", firstNonEmpty(query["automationId"], uia["automationId"], target["automationId"]))
+	nativeUiaSetOptionalQueryField(actionQuery, "controlType", firstNonEmpty(query["controlType"], uia["controlType"], target["controlType"]))
+	nativeUiaSetOptionalQueryField(actionQuery, "className", firstNonEmpty(query["className"], uia["className"], target["className"]))
+	nativeUiaSetOptionalQueryField(actionQuery, "windowHandleHash", firstNonEmpty(query["windowHandleHash"], uia["windowHandleHash"], target["windowHandleHash"]))
+	nativeUiaSetOptionalQueryField(actionQuery, "runtimeIdHash", firstNonEmpty(query["runtimeIdHash"], uia["runtimeIdHash"], target["runtimeIdHash"]))
+	return actionQuery
+}
+
+func nativeUiaSetOptionalQueryField(query JSONObject, key string, value any) {
+	if text := strings.TrimSpace(stringValue(value, "")); text != "" {
+		query[key] = text
+	}
+}
+
 func nativeIsTopLevelWindow(hwnd uintptr) bool {
 	var isTopLevel bool
 	callback := syscall.NewCallback(func(candidate uintptr, _ uintptr) uintptr {
@@ -265,4 +338,10 @@ func nativeUiaError(code string, message string, query JSONObject) JSONObject {
 		"message":  message,
 		"query":    cloneObject(query),
 	}
+}
+
+func nativeUiaActionError(code string, message string, action string, query JSONObject) error {
+	payload := nativeUiaError(code, message, query)
+	payload["action"] = action
+	return &HostCommandError{Code: code, Message: message, Payload: payload}
 }

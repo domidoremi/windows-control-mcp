@@ -25,6 +25,7 @@ var nativePointerClickProvider = nativePointerClick
 var nativeKeyboardTypeProvider = nativeKeyboardType
 var nativeKeyboardKeyProvider = nativeKeyboardKey
 var nativeUiaFindProvider = nativeUiaFind
+var nativeUiaInvokeProvider = nativeUiaInvoke
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1354,32 +1355,35 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 		target, ok := runtime.targets[targetID]
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "UIA click target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.click.", JSONObject{
-				"provider":      "windows-host",
-				"targetId":      targetID,
-				"nativeRuntime": "go",
+				"provider":        "windows-go",
+				"targetId":        targetID,
+				"hostTransport":   "in-process",
+				"nativeRuntime":   "go",
+				"nativeHostRoute": true,
 			}, true)
 		}
 		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
-		payload, err := hostCommandRunner(runtime.env, "uia.invoke", hostUiaActionArgs(target, timeoutMs)...)
+		payload, err := nativeUiaInvokeProvider(target, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
 			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
 				code = hostErr.Code
 			}
 			return Failure(tool, startedAt, code, err.Error(), "Re-resolve the UIA target and retry, or use an explicit fallback when only intrusive input remains.", JSONObject{
-				"provider":          "windows-host",
+				"provider":          "windows-go",
 				"targetId":          targetID,
 				"pointerMoved":      false,
 				"foregroundChanged": false,
-				"hostDll":           HostDLLPath(runtime.env),
-				"hostTransport":     "exec-probe",
+				"mode":              "go-win32",
+				"hostTransport":     "in-process",
 				"nativeRuntime":     "go",
+				"nativeHostRoute":   true,
 			}, true)
 		}
 		pattern := nullableString(stringValue(payload["pattern"], ""))
 		action := JSONObject{
 			"type":              "click",
-			"provider":          "windows-host",
+			"provider":          "windows-go",
 			"route":             "uia",
 			"targetId":          targetID,
 			"pattern":           pattern,
@@ -1391,14 +1395,15 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 			"route":    "uia",
 			"targetId": targetID,
 		}, JSONObject{
-			"provider":          "windows-host",
+			"provider":          "windows-go",
 			"targetId":          targetID,
 			"pattern":           pattern,
 			"pointerMoved":      false,
 			"foregroundChanged": false,
-			"mode":              stringValue(payload["mode"], "exec-probe"),
-			"hostTransport":     "exec-probe",
+			"mode":              stringValue(payload["mode"], "go-win32"),
+			"hostTransport":     "in-process",
 			"nativeRuntime":     "go",
+			"nativeHostRoute":   true,
 		})
 	}
 	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact click provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{
