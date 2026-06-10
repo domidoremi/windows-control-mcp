@@ -77,6 +77,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalUiaFind := nativeUiaFindProvider
 	originalUiaInvoke := nativeUiaInvokeProvider
 	originalUiaScroll := nativeUiaScrollProvider
+	originalUiaSetValue := nativeUiaSetValueProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
@@ -88,6 +89,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 		nativeUiaFindProvider = originalUiaFind
 		nativeUiaInvokeProvider = originalUiaInvoke
 		nativeUiaScrollProvider = originalUiaScroll
+		nativeUiaSetValueProvider = originalUiaSetValue
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -118,6 +120,9 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativeUiaScrollProvider = func(target JSONObject, direction string, amount int, _ int) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "scroll", "pattern": "ScrollPattern", "direction": direction, "amount": amount, "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	nativeUiaSetValueProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "setValue", "pattern": "ValuePattern", "valueLength": len(value), "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -2003,20 +2008,26 @@ func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
 
 func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		if command != "uia.setValue" {
-			t.Fatalf("unexpected host command: %s", command)
+	originalUiaSetValue := nativeUiaSetValueProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaSetValueProvider = originalUiaSetValue
+	})
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("action.setValue uia must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeUiaSetValueProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		query := objectValue(target["query"])
+		if query["automationId"] != "inputBox" || query["controlType"] != "Edit" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
+			t.Fatalf("unexpected native uia setValue target: %#v", target)
 		}
-		joined := strings.Join(args, " ")
-		for _, expected := range []string{"--automation-id inputBox", "--control-type Edit", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--value alpha"} {
-			if !strings.Contains(joined, expected) {
-				t.Fatalf("missing %s in uia.setValue args: %#v", expected, args)
-			}
+		if value != "alpha" {
+			t.Fatalf("unexpected native uia setValue value: %s", value)
 		}
 		return JSONObject{
-			"provider":          "windows-host",
-			"mode":              "unit",
+			"provider":          "windows-go",
+			"mode":              "go-win32",
 			"route":             "uia",
 			"action":            "setValue",
 			"pattern":           "ValuePattern",
@@ -2044,7 +2055,7 @@ func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
 		t.Fatalf("unexpected action data: %#v", data)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["valueLength"] != 5 || evidence["pattern"] != "ValuePattern" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["valueLength"] != 5 || evidence["pattern"] != "ValuePattern" || evidence["hostTransport"] != "in-process" {
 		t.Fatalf("unexpected action evidence: %#v", evidence)
 	}
 	if _, ok := evidence["value"]; ok {
@@ -2662,9 +2673,11 @@ func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) {
 	originalHostRunner := hostCommandRunner
 	originalUiaFind := nativeUiaFindProvider
+	originalUiaSetValue := nativeUiaSetValueProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeUiaFindProvider = originalUiaFind
+		nativeUiaSetValueProvider = originalUiaSetValue
 	})
 	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
 		if query["automationId"] != "inputBox" || query["windowHandleHash"] != "unit-window" {
@@ -2687,25 +2700,26 @@ func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) 
 			},
 		}, nil
 	}
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		joined := strings.Join(args, " ")
-		switch command {
-		case "uia.setValue":
-			if !strings.Contains(joined, "--automation-id inputBox") || !strings.Contains(joined, "--value alpha") {
-				t.Fatalf("unexpected uia.setValue args: %#v", args)
-			}
-			return JSONObject{
-				"provider":          "windows-host",
-				"mode":              "unit",
-				"pattern":           "ValuePattern",
-				"valueLength":       5,
-				"pointerMoved":      false,
-				"foregroundChanged": false,
-			}, nil
-		default:
-			t.Fatalf("unexpected host command: %s", command)
-			return nil, nil
+	nativeUiaSetValueProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
+		query := objectValue(target["query"])
+		if query["automationId"] != "inputBox" || query["controlType"] != "Edit" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected native uia setValue target: %#v", target)
 		}
+		if value != "alpha" {
+			t.Fatalf("unexpected native uia setValue value: %s", value)
+		}
+		return JSONObject{
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"pattern":           "ValuePattern",
+			"valueLength":       5,
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+		}, nil
+	}
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("automation.step uia setValue must not call host command route: %s", command)
+		return nil, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{

@@ -16,6 +16,7 @@ var (
 	procIsWindowEnabled  = user32.NewProc("IsWindowEnabled")
 	procGetDlgCtrlID     = user32.NewProc("GetDlgCtrlID")
 	procSendMessageW     = user32.NewProc("SendMessageW")
+	procSetWindowTextW   = user32.NewProc("SetWindowTextW")
 )
 
 const (
@@ -98,6 +99,40 @@ func nativeUiaScroll(target JSONObject, direction string, amount int, timeoutMs 
 		"pattern":           pattern,
 		"direction":         direction,
 		"amount":            steps,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"target":            payload["target"],
+	}, nil
+}
+
+func nativeUiaSetValue(target JSONObject, value string, timeoutMs int) (JSONObject, error) {
+	query := nativeUiaActionQuery(target)
+	match, payload, err := nativeUiaFindMatch(query, timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	if match == nil {
+		return nil, nativeUiaActionError("stale_target", "UIA target disappeared before setValue.", "setValue", query)
+	}
+
+	expectedRuntimeIDHash := strings.TrimSpace(stringValue(firstNonEmpty(query["runtimeIdHash"], target["runtimeIdHash"]), ""))
+	currentRuntimeIDHash := nativeUiaRuntimeIDHash(match.hwnd)
+	if expectedRuntimeIDHash != "" && !strings.EqualFold(expectedRuntimeIDHash, currentRuntimeIDHash) {
+		return nil, nativeUiaActionError("stale_target", "UIA target runtime id changed before setValue.", "setValue", query)
+	}
+
+	pattern, err := nativeUiaSetValueLowImpact(match.hwnd, value)
+	if err != nil {
+		return nil, err
+	}
+	return JSONObject{
+		"ok":                true,
+		"provider":          "windows-go",
+		"mode":              "go-win32",
+		"route":             "uia",
+		"action":            "setValue",
+		"pattern":           pattern,
+		"valueLength":       len(value),
 		"pointerMoved":      false,
 		"foregroundChanged": false,
 		"target":            payload["target"],
@@ -372,6 +407,32 @@ func nativeUiaScrollMessage(direction string) (uintptr, uintptr, error) {
 	default:
 		return 0, 0, fmt.Errorf("unsupported scroll direction: %s", direction)
 	}
+}
+
+func nativeUiaSetValueLowImpact(hwnd uintptr, value string) (string, error) {
+	enabled, _, _ := procIsWindowEnabled.Call(hwnd)
+	if enabled == 0 {
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA target is disabled.", "setValue", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	controlType := nativeUiaControlType(hwnd)
+	switch controlType {
+	case "Edit", "ComboBox":
+	default:
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA element does not expose a supported Go-native value pattern.", "setValue", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": controlType})
+	}
+	valuePtr, err := syscall.UTF16PtrFromString(value)
+	if err != nil {
+		return "", nativeUiaActionError("validation_failed", "UIA setValue received text that cannot be encoded for Win32.", "setValue", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	wrote, _, callErr := procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(valuePtr)))
+	if wrote == 0 {
+		message := "Windows rejected UIA-compatible value update."
+		if callErr != syscall.Errno(0) {
+			message = fmt.Sprintf("%s %v", message, callErr)
+		}
+		return "", nativeUiaActionError("permission_boundary", message, "setValue", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": controlType})
+	}
+	return "ValuePattern", nil
 }
 
 func nativeUiaActionQuery(target JSONObject) JSONObject {

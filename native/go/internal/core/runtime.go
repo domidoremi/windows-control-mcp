@@ -27,6 +27,7 @@ var nativeKeyboardKeyProvider = nativeKeyboardKey
 var nativeUiaFindProvider = nativeUiaFind
 var nativeUiaInvokeProvider = nativeUiaInvoke
 var nativeUiaScrollProvider = nativeUiaScroll
+var nativeUiaSetValueProvider = nativeUiaSetValue
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1626,7 +1627,7 @@ func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, arg
 		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
-		return runtime.uiaValueAction(tool, startedAt, args, targetID, value, "setValue", "uia.setValue", "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.")
+		return runtime.uiaSetValueAction(tool, startedAt, args, targetID, value)
 	}
 	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "setValue")
 }
@@ -1739,6 +1740,67 @@ func (runtime *Runtime) uiaValueAction(tool ToolDefinition, startedAt int64, arg
 		"mode":              stringValue(payload["mode"], "exec-probe"),
 		"hostTransport":     "exec-probe",
 		"nativeRuntime":     "go",
+	})
+}
+
+func (runtime *Runtime) uiaSetValueAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string) JSONObject {
+	target, ok := runtime.targets[targetID]
+	if !ok {
+		return Failure(tool, startedAt, "stale_target", "UIA setValue target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.setValue.", JSONObject{
+			"provider":        "windows-go",
+			"targetId":        targetID,
+			"valueLength":     len(value),
+			"hostTransport":   "in-process",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
+		}, true)
+	}
+	timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
+	payload, err := nativeUiaSetValueProvider(target, value, timeoutMs)
+	if err != nil {
+		code := "provider_unavailable"
+		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
+			code = hostErr.Code
+		}
+		return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.", JSONObject{
+			"provider":          "windows-go",
+			"targetId":          targetID,
+			"valueLength":       len(value),
+			"pointerMoved":      false,
+			"foregroundChanged": false,
+			"mode":              "go-win32",
+			"hostTransport":     "in-process",
+			"nativeRuntime":     "go",
+			"nativeHostRoute":   true,
+		}, true)
+	}
+	pattern := nullableString(stringValue(payload["pattern"], ""))
+	action := JSONObject{
+		"type":              "setValue",
+		"provider":          "windows-go",
+		"route":             "uia",
+		"targetId":          targetID,
+		"valueLength":       len(value),
+		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+	}
+	return Success(tool, startedAt, JSONObject{
+		"action":      action,
+		"route":       "uia",
+		"targetId":    targetID,
+		"valueLength": len(value),
+	}, JSONObject{
+		"provider":          "windows-go",
+		"targetId":          targetID,
+		"valueLength":       len(value),
+		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"mode":              stringValue(payload["mode"], "go-win32"),
+		"hostTransport":     "in-process",
+		"nativeRuntime":     "go",
+		"nativeHostRoute":   true,
 	})
 }
 

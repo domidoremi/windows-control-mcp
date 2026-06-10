@@ -653,7 +653,7 @@ async function hiddenBoundarySmoke() {
     assert.equal(staleUiaSetValue.isError, true, "action.setValue stale uia isError");
     const staleUiaSetValuePayload = parsePayload(staleUiaSetValue, "action.setValue stale uia");
     assert.equal(staleUiaSetValuePayload.error.code, "stale_target", "action.setValue stale uia code");
-    assert.equal(staleUiaSetValuePayload.evidence.provider, "windows-host", "action.setValue stale uia provider");
+    assert.equal(staleUiaSetValuePayload.evidence.provider, "windows-go", "action.setValue stale uia provider");
     assert.equal(staleUiaSetValuePayload.evidence.valueLength, 5, "action.setValue stale uia valueLength");
 
     const staleUiaSelect = await client.callTool({
