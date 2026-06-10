@@ -24,6 +24,7 @@ var nativePointerMoveProvider = nativePointerMove
 var nativePointerClickProvider = nativePointerClick
 var nativeKeyboardTypeProvider = nativeKeyboardType
 var nativeKeyboardKeyProvider = nativeKeyboardKey
+var nativeUiaFindProvider = nativeUiaFind
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1056,33 +1057,39 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 	case "uia":
 		if !hasUiaSelector(query) {
 			return Failure(tool, startedAt, "validation_failed", "UIA targets require name, automationId, controlType, or className.", "Provide a bounded UIA selector; use windowHandleHash only to scope an otherwise specific query.", JSONObject{
-				"provider":      "windows-host",
-				"query":         query,
-				"nativeRuntime": "go",
+				"provider":        "windows-go",
+				"mode":            "go-win32",
+				"hostTransport":   "in-process",
+				"query":           query,
+				"nativeRuntime":   "go",
+				"nativeHostRoute": true,
 			}, false)
 		}
 		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
-		payload, err := hostCommandRunner(runtime.env, "uia.find", hostUiaArgs(query, timeoutMs)...)
+		payload, err := nativeUiaFindProvider(query, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
 			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
 				code = hostErr.Code
 			}
-			return Failure(tool, startedAt, code, err.Error(), "Check provider.health for Windows Host status, then refine name/automationId/controlType/className.", JSONObject{
-				"provider":      "windows-host",
-				"query":         query,
-				"hostDll":       HostDLLPath(runtime.env),
-				"hostTransport": "exec-probe",
-				"nativeRuntime": "go",
+			return Failure(tool, startedAt, code, err.Error(), "Check provider.health for Windows availability, then refine name/automationId/controlType/className.", JSONObject{
+				"provider":        "windows-go",
+				"mode":            "go-win32",
+				"query":           query,
+				"hostTransport":   "in-process",
+				"nativeRuntime":   "go",
+				"nativeHostRoute": true,
 			}, true)
 		}
 		target, ok := asObject(payload["target"])
 		if !ok {
-			return Failure(tool, startedAt, "provider_unavailable", "Windows host returned an invalid UIA target payload.", "Check provider.health and rerun target.resolve.", JSONObject{
-				"provider":      "windows-host",
-				"query":         query,
-				"hostTransport": "exec-probe",
-				"nativeRuntime": "go",
+			return Failure(tool, startedAt, "provider_unavailable", "Go native UIA-compatible provider returned an invalid target payload.", "Check provider.health and rerun target.resolve.", JSONObject{
+				"provider":        "windows-go",
+				"mode":            "go-win32",
+				"query":           query,
+				"hostTransport":   "in-process",
+				"nativeRuntime":   "go",
+				"nativeHostRoute": true,
 			}, true)
 		}
 		targetID := stringValue(target["targetId"], "")
@@ -1097,7 +1104,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		captureReliable := scopedWindowHandleHash != ""
 		targetWindowEvidence := JSONObject{
 			"captureReliable":  captureReliable,
-			"provider":         "windows-host",
+			"provider":         "windows-go",
 			"windowHandleHash": nullableString(scopedWindowHandleHash),
 			"targetScope":      stringValue(target["targetScope"], map[bool]string{true: "window", false: "foreground-or-root"}[captureReliable]),
 			"rootScope":        nullableString(stringValue(target["rootScope"], "")),
@@ -1119,13 +1126,14 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		}
 		runtime.targets[targetID] = data
 		return Success(tool, startedAt, data, JSONObject{
-			"provider":      "windows-host",
-			"route":         "uia",
-			"mode":          stringValue(payload["mode"], "exec-probe"),
-			"latencyMs":     payload["latencyMs"],
-			"query":         query,
-			"hostTransport": "exec-probe",
-			"nativeRuntime": "go",
+			"provider":        "windows-go",
+			"route":           "uia",
+			"mode":            stringValue(payload["mode"], "go-win32"),
+			"latencyMs":       payload["latencyMs"],
+			"query":           query,
+			"hostTransport":   "in-process",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		})
 	case "text", "image":
 		var target JSONObject
@@ -1245,7 +1253,7 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 	if strings.HasPrefix(targetID, "point:") {
 		provider = "point-guard"
 	} else if strings.HasPrefix(targetID, "uia:") {
-		provider = "windows-host"
+		provider = "windows-go"
 	} else if strings.HasPrefix(targetID, "dom:") {
 		provider = "dom"
 	}

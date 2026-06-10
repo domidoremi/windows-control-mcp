@@ -245,7 +245,7 @@ async function defaultNativeSmoke() {
     const providerPayload = parsePayload(providerHealth, "provider.health");
     const windowsHost = providerPayload.data.providers.find((item) => item.provider === "windows-host");
     assert.equal(Boolean(windowsHost), true, "provider.health includes windows-host");
-    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed UIA smoke");
+    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed UIA action smoke");
 
     const windows = await client.callTool({ name: "window.list", arguments: { limit: 5, evidenceLevel: "debug" } });
     assert.equal(windows.isError, false, "window.list isError");
@@ -293,7 +293,8 @@ async function defaultNativeSmoke() {
     assert.equal(uiaMissingSelector.isError, true, "target.resolve uia selector isError");
     const uiaMissingSelectorPayload = parsePayload(uiaMissingSelector, "target.resolve uia missing selector");
     assert.equal(uiaMissingSelectorPayload.error.code, "validation_failed", "target.resolve uia missing selector code");
-    assert.equal(uiaMissingSelectorPayload.evidence.provider, "windows-host", "target.resolve uia missing selector provider");
+    assert.equal(uiaMissingSelectorPayload.evidence.provider, "windows-go", "target.resolve uia missing selector provider");
+    assert.equal(uiaMissingSelectorPayload.evidence.hostTransport, "in-process", "target.resolve uia missing selector host transport");
 
     const uiaMissingTarget = await client.callTool({
       name: "target.resolve",
@@ -302,8 +303,8 @@ async function defaultNativeSmoke() {
     assert.equal(uiaMissingTarget.isError, true, "target.resolve uia missing target isError");
     const uiaMissingTargetPayload = parsePayload(uiaMissingTarget, "target.resolve uia missing target");
     assert.equal(uiaMissingTargetPayload.error.code, "target_not_found", "target.resolve uia missing target code");
-    assert.equal(uiaMissingTargetPayload.evidence.provider, "windows-host", "target.resolve uia missing target provider");
-    assert.equal(uiaMissingTargetPayload.evidence.hostTransport, "exec-probe", "target.resolve uia missing target host transport");
+    assert.equal(uiaMissingTargetPayload.evidence.provider, "windows-go", "target.resolve uia missing target provider");
+    assert.equal(uiaMissingTargetPayload.evidence.hostTransport, "in-process", "target.resolve uia missing target host transport");
 
     const clipboard = await client.callTool({ name: "clipboard.get", arguments: { maxChars: 128, evidenceLevel: "debug" } });
     assert.equal(clipboard.isError, false, "clipboard.get isError");

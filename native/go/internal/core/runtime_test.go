@@ -74,6 +74,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalPointerClick := nativePointerClickProvider
 	originalKeyboardType := nativeKeyboardTypeProvider
 	originalKeyboardKey := nativeKeyboardKeyProvider
+	originalUiaFind := nativeUiaFindProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
@@ -82,6 +83,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 		nativePointerClickProvider = originalPointerClick
 		nativeKeyboardTypeProvider = originalKeyboardType
 		nativeKeyboardKeyProvider = originalKeyboardKey
+		nativeUiaFindProvider = originalUiaFind
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -103,6 +105,9 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativeKeyboardKeyProvider = func(key string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "key", "key": key, "keyboardInput": true, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "target": JSONObject{"targetId": "uia:unit-runtime", "name": "Unit", "automationId": stringValue(query["automationId"], ""), "controlType": "Button", "className": "Button", "runtimeIdHash": "unit-runtime", "windowHandleHash": nullableString(stringValue(query["windowHandleHash"], "")), "targetScope": "window", "rootScope": "window", "bounds": JSONObject{"left": 1, "top": 1, "width": 10, "height": 10}, "isEnabled": true, "isOffscreen": false, "supportedPatterns": []string{"Invoke"}}, "latencyMs": 0}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -1719,25 +1724,29 @@ func TestTargetResolveUiaRequiresSelector(t *testing.T) {
 		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" {
-		t.Fatalf("provider = %v, want windows-host", evidence["provider"])
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" {
+		t.Fatalf("unexpected evidence: %#v", evidence)
 	}
 }
 
 func TestTargetResolveUiaStoresQueryForAction(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		if command != "uia.find" {
-			t.Fatalf("unexpected host command: %s", command)
-		}
-		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "--automation-id saveButton") || !strings.Contains(joined, "--window-handle-hash unit-window") {
-			t.Fatalf("unexpected uia.find args: %#v", args)
+	originalUiaFind := nativeUiaFindProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaFindProvider = originalUiaFind
+	})
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("target.resolve uia must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
+		if query["automationId"] != "saveButton" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected uia query: %#v", query)
 		}
 		return JSONObject{
-			"provider": "windows-host",
-			"mode":     "unit",
+			"provider": "windows-go",
+			"mode":     "go-win32",
 			"route":    "uia",
 			"target": JSONObject{
 				"targetId":          "uia:unit-runtime",
@@ -1754,6 +1763,7 @@ func TestTargetResolveUiaStoresQueryForAction(t *testing.T) {
 				"isOffscreen":       false,
 				"supportedPatterns": []string{"Invoke"},
 			},
+			"latencyMs": 0,
 		}, nil
 	}
 
@@ -1780,11 +1790,8 @@ func TestTargetResolveUiaStoresQueryForAction(t *testing.T) {
 	}
 }
 
-func TestTargetResolveUiaUsesHostExecProbeWhenBuilt(t *testing.T) {
+func TestTargetResolveUiaUsesGoWin32Provider(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
-	if !fileExists(HostDLLPath(runtime.env)) {
-		t.Skip("Windows host exec-probe is not built")
-	}
 	active := runtime.RunTool("window.active", map[string]any{})
 	if active["ok"] != true {
 		t.Fatalf("window.active failed: %#v", active)
@@ -1820,11 +1827,11 @@ func TestTargetResolveUiaUsesHostExecProbeWhenBuilt(t *testing.T) {
 	}
 	targetID := data["targetId"].(string)
 	targetEvidence := data["targetWindowEvidence"].(JSONObject)
-	if targetEvidence["provider"] != "windows-host" || targetEvidence["captureReliable"] != true || targetEvidence["targetScope"] != "window" {
+	if targetEvidence["provider"] != "windows-go" || targetEvidence["captureReliable"] != true || targetEvidence["targetScope"] != "window" {
 		t.Fatalf("unexpected target evidence: %#v", targetEvidence)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
 		t.Fatalf("unexpected evidence: %#v", evidence)
 	}
 
@@ -1834,16 +1841,13 @@ func TestTargetResolveUiaUsesHostExecProbeWhenBuilt(t *testing.T) {
 	}
 	previewData := preview["data"].(JSONObject)
 	previewEvidence := previewData["providerEvidence"].(JSONObject)
-	if previewEvidence["provider"] != "windows-host" || previewEvidence["captureReliable"] != true || previewEvidence["previewOnly"] != true {
+	if previewEvidence["provider"] != "windows-go" || previewEvidence["captureReliable"] != true || previewEvidence["previewOnly"] != true {
 		t.Fatalf("unexpected preview evidence: %#v", previewEvidence)
 	}
 }
 
-func TestTargetResolveUiaPreservesHostTargetNotFound(t *testing.T) {
+func TestTargetResolveUiaPreservesGoWin32TargetNotFound(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{})
-	if !fileExists(HostDLLPath(runtime.env)) {
-		t.Skip("Windows host exec-probe is not built")
-	}
 	result := runtime.RunTool("target.resolve", map[string]any{
 		"kind":      "uia",
 		"query":     map[string]any{"name": "windows-control-mcp-missing-uia-target"},
@@ -1857,7 +1861,7 @@ func TestTargetResolveUiaPreservesHostTargetNotFound(t *testing.T) {
 		t.Fatalf("unexpected error object: %#v", errorObject)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" {
 		t.Fatalf("unexpected evidence: %#v", evidence)
 	}
 }
@@ -2530,34 +2534,39 @@ func TestAutomationStepBlocksIneligibleActionBeforeExecution(t *testing.T) {
 
 func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	originalUiaFind := nativeUiaFindProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaFindProvider = originalUiaFind
+	})
 	calls := []string{}
+	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
+		if query["automationId"] != "saveButton" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected uia query: %#v", query)
+		}
+		return JSONObject{
+			"provider": "windows-go",
+			"mode":     "go-win32",
+			"target": JSONObject{
+				"targetId":          "uia:unit-runtime",
+				"name":              "Save",
+				"automationId":      "saveButton",
+				"controlType":       "Button",
+				"className":         "Button",
+				"runtimeIdHash":     "unit-runtime",
+				"windowHandleHash":  "unit-window",
+				"targetScope":       "window",
+				"bounds":            JSONObject{"left": 1, "top": 2, "width": 30, "height": 20},
+				"isEnabled":         true,
+				"isOffscreen":       false,
+				"supportedPatterns": []string{"Invoke"},
+			},
+		}, nil
+	}
 	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
 		calls = append(calls, command)
 		joined := strings.Join(args, " ")
 		switch command {
-		case "uia.find":
-			if !strings.Contains(joined, "--automation-id saveButton") || !strings.Contains(joined, "--window-handle-hash unit-window") {
-				t.Fatalf("unexpected uia.find args: %#v", args)
-			}
-			return JSONObject{
-				"provider": "windows-host",
-				"mode":     "unit",
-				"target": JSONObject{
-					"targetId":          "uia:unit-runtime",
-					"name":              "Save",
-					"automationId":      "saveButton",
-					"controlType":       "Button",
-					"className":         "Button",
-					"runtimeIdHash":     "unit-runtime",
-					"windowHandleHash":  "unit-window",
-					"targetScope":       "window",
-					"bounds":            JSONObject{"left": 1, "top": 2, "width": 30, "height": 20},
-					"isEnabled":         true,
-					"isOffscreen":       false,
-					"supportedPatterns": []string{"Invoke"},
-				},
-			}, nil
 		case "uia.invoke":
 			for _, expected := range []string{"--automation-id saveButton", "--control-type Button", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime"} {
 				if !strings.Contains(joined, expected) {
@@ -2608,8 +2617,8 @@ func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 	if result["ok"] != true {
 		t.Fatalf("automation.step uia click failed: %#v", result)
 	}
-	if strings.Join(calls, ",") != "uia.find,uia.invoke" {
-		t.Fatalf("host calls = %#v, want uia.find,uia.invoke", calls)
+	if strings.Join(calls, ",") != "uia.invoke" {
+		t.Fatalf("host calls = %#v, want uia.invoke", calls)
 	}
 	data := result["data"].(JSONObject)
 	if data["stepsRun"] != 4 || data["verificationStatus"] != "passed" || data["auditRequired"] != true || stringValue(data["auditId"], "") == "" {
@@ -2640,27 +2649,35 @@ func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 
 func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	originalUiaFind := nativeUiaFindProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaFindProvider = originalUiaFind
+	})
+	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
+		if query["automationId"] != "inputBox" || query["windowHandleHash"] != "unit-window" {
+			t.Fatalf("unexpected uia query: %#v", query)
+		}
+		return JSONObject{
+			"provider": "windows-go",
+			"mode":     "go-win32",
+			"target": JSONObject{
+				"targetId":          "uia:input-runtime",
+				"name":              "Input",
+				"automationId":      "inputBox",
+				"controlType":       "Edit",
+				"runtimeIdHash":     "input-runtime",
+				"windowHandleHash":  "unit-window",
+				"bounds":            JSONObject{"left": 1, "top": 2, "width": 90, "height": 20},
+				"isEnabled":         true,
+				"isOffscreen":       false,
+				"supportedPatterns": []string{"Invoke", "Value"},
+			},
+		}, nil
+	}
 	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
 		joined := strings.Join(args, " ")
 		switch command {
-		case "uia.find":
-			return JSONObject{
-				"provider": "windows-host",
-				"mode":     "unit",
-				"target": JSONObject{
-					"targetId":          "uia:input-runtime",
-					"name":              "Input",
-					"automationId":      "inputBox",
-					"controlType":       "Edit",
-					"runtimeIdHash":     "input-runtime",
-					"windowHandleHash":  "unit-window",
-					"bounds":            JSONObject{"left": 1, "top": 2, "width": 90, "height": 20},
-					"isEnabled":         true,
-					"isOffscreen":       false,
-					"supportedPatterns": []string{"Invoke", "Value"},
-				},
-			}, nil
 		case "uia.setValue":
 			if !strings.Contains(joined, "--automation-id inputBox") || !strings.Contains(joined, "--value alpha") {
 				t.Fatalf("unexpected uia.setValue args: %#v", args)
