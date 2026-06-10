@@ -20,6 +20,8 @@ var hostCommandRunner = RunHostCommand
 var nativeScreenshotCaptureProvider = nativeScreenshotCapture
 var nativeWindowFocusProvider = nativeWindowFocus
 var nativeWindowRestoreProvider = nativeWindowRestore
+var nativePointerMoveProvider = nativePointerMove
+var nativePointerClickProvider = nativePointerClick
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1905,17 +1907,20 @@ func (runtime *Runtime) pointerMove(tool ToolDefinition, startedAt int64, args J
 	y := numberValue(args["y"], nan())
 	if !allFinite(x, y) {
 		return Failure(tool, startedAt, "validation_failed", "pointer.move requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", JSONObject{
-			"provider":      "windows-host",
-			"pointerMoved":  false,
-			"nativeRuntime": "go",
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"pointerMoved":    false,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, false)
 	}
-	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+	if blocked := runtime.intrusiveGoWindowActionPreflight(tool, startedAt, args); blocked != nil {
 		return blocked
 	}
 	safeX := int(math.Trunc(x))
 	safeY := int(math.Trunc(y))
-	payload, err := hostCommandRunner(runtime.env, "pointer.move", "--x", strconv.Itoa(safeX), "--y", strconv.Itoa(safeY))
+	payload, err := nativePointerMoveProvider(safeX, safeY)
 	defaultEvidence := JSONObject{
 		"x":                 safeX,
 		"y":                 safeY,
@@ -1924,9 +1929,9 @@ func (runtime *Runtime) pointerMove(tool ToolDefinition, startedAt int64, args J
 		"keyboardInput":     false,
 	}
 	if err != nil {
-		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", defaultEvidence)
+		return runtime.intrusiveGoWindowActionFailure(tool, startedAt, err, "Check provider.health for Windows availability, then retry with visible screen coordinates.", defaultEvidence)
 	}
-	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+	return runtime.intrusiveGoWindowActionSuccess(tool, startedAt, JSONObject{
 		"action": payload,
 		"x":      safeX,
 		"y":      safeY,
@@ -1938,18 +1943,21 @@ func (runtime *Runtime) pointerClick(tool ToolDefinition, startedAt int64, args 
 	y := numberValue(args["y"], nan())
 	if !allFinite(x, y) {
 		return Failure(tool, startedAt, "validation_failed", "pointer.click requires numeric x and y.", "Pass screen coordinates from target.preview, screenshot evidence, or a guarded point target.", JSONObject{
-			"provider":       "windows-host",
-			"pointerMoved":   false,
-			"pointerClicked": false,
-			"nativeRuntime":  "go",
+			"provider":        "windows-go",
+			"mode":            "go-win32",
+			"hostTransport":   "in-process",
+			"pointerMoved":    false,
+			"pointerClicked":  false,
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
 		}, false)
 	}
-	if blocked := runtime.intrusiveHostActionPreflight(tool, startedAt, args); blocked != nil {
+	if blocked := runtime.intrusiveGoWindowActionPreflight(tool, startedAt, args); blocked != nil {
 		return blocked
 	}
 	safeX := int(math.Trunc(x))
 	safeY := int(math.Trunc(y))
-	payload, err := hostCommandRunner(runtime.env, "pointer.click", "--x", strconv.Itoa(safeX), "--y", strconv.Itoa(safeY))
+	payload, err := nativePointerClickProvider(safeX, safeY)
 	defaultEvidence := JSONObject{
 		"x":                 safeX,
 		"y":                 safeY,
@@ -1959,9 +1967,9 @@ func (runtime *Runtime) pointerClick(tool ToolDefinition, startedAt int64, args 
 		"keyboardInput":     false,
 	}
 	if err != nil {
-		return runtime.intrusiveHostActionFailure(tool, startedAt, err, "Check provider.health for Windows Host status, then retry with visible screen coordinates.", defaultEvidence)
+		return runtime.intrusiveGoWindowActionFailure(tool, startedAt, err, "Check provider.health for Windows availability, then retry with visible screen coordinates.", defaultEvidence)
 	}
-	return runtime.intrusiveHostActionSuccess(tool, startedAt, JSONObject{
+	return runtime.intrusiveGoWindowActionSuccess(tool, startedAt, JSONObject{
 		"action": payload,
 		"x":      safeX,
 		"y":      safeY,
@@ -2198,7 +2206,7 @@ func (runtime *Runtime) intrusiveGoWindowActionEvidence(action JSONObject, evide
 	evidence["nativeRuntime"] = "go"
 	evidence["nativeHostRoute"] = true
 	evidence["mode"] = stringValue(action["mode"], "go-win32")
-	for _, key := range []string{"action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "keyboardInput", "alreadyForeground", "code", "message"} {
+	for _, key := range []string{"action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "from", "position", "code", "message"} {
 		if value, ok := action[key]; ok {
 			evidence[key] = value
 		}

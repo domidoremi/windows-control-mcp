@@ -70,10 +70,14 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalHostRunner := hostCommandRunner
 	originalWindowFocus := nativeWindowFocusProvider
 	originalWindowRestore := nativeWindowRestoreProvider
+	originalPointerMove := nativePointerMoveProvider
+	originalPointerClick := nativePointerClickProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
 		nativeWindowRestoreProvider = originalWindowRestore
+		nativePointerMoveProvider = originalPointerMove
+		nativePointerClickProvider = originalPointerClick
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -83,6 +87,12 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativeWindowRestoreProvider = func(windowHandleHash string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "restore", "windowHandleHash": windowHandleHash, "restoreRecommended": false, "restoreApplied": false, "foregroundChanged": false, "boundsChanged": false, "pointerMoved": false, "keyboardInput": false, "after": JSONObject{"windowHandleHash": windowHandleHash}}, nil
+	}
+	nativePointerMoveProvider = func(x int, y int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "move", "x": x, "y": y, "from": JSONObject{"x": x, "y": y}, "position": JSONObject{"x": x, "y": y}, "pointerMoved": false, "pointerClicked": false, "foregroundChanged": false, "keyboardInput": false}, nil
+	}
+	nativePointerClickProvider = func(x int, y int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "click", "x": x, "y": y, "from": JSONObject{"x": x, "y": y}, "position": JSONObject{"x": x, "y": y}, "pointerMoved": false, "pointerClicked": true, "foregroundChanged": false, "keyboardInput": false}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -139,7 +149,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 }
 
-func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.T) {
+func TestHiddenKeyboardHandlersExecuteThroughHostWhenProfileEnabled(t *testing.T) {
 	originalHostRunner := hostCommandRunner
 	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
 	type hostCall struct {
@@ -159,15 +169,6 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 			"keyboardInput":     false,
 		}
 		switch command {
-		case "pointer.move":
-			payload["x"] = 2
-			payload["y"] = 3
-			payload["pointerMoved"] = true
-		case "pointer.click":
-			payload["x"] = 2
-			payload["y"] = 3
-			payload["pointerMoved"] = true
-			payload["pointerClicked"] = true
 		case "input.type":
 			payload["textLength"] = len("unit")
 			payload["keyboardInput"] = true
@@ -187,8 +188,6 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 	}{
 		{name: "input.type", args: map[string]any{"text": "unit"}, command: "input.type", hostArg: "--text\x00unit"},
 		{name: "input.key", args: map[string]any{"key": "Enter"}, command: "input.key", hostArg: "--key\x00Enter"},
-		{name: "pointer.move", args: map[string]any{"x": 2, "y": 3}, command: "pointer.move", hostArg: "--x\x002\x00--y\x003"},
-		{name: "pointer.click", args: map[string]any{"x": 2, "y": 3}, command: "pointer.click", hostArg: "--x\x002\x00--y\x003"},
 	}
 	for index, item := range cases {
 		result := runtime.RunTool(item.name, item.args)
@@ -202,6 +201,94 @@ func TestHiddenIntrusiveHandlersExecuteThroughHostWhenProfileEnabled(t *testing.
 		if evidence["nativeStatus"] != "host-intrusive-action" || evidence["provider"] != "windows-host" || evidence["hostTransport"] != "unit" {
 			t.Fatalf("%s unexpected evidence: %#v", item.name, evidence)
 		}
+	}
+}
+
+func TestHiddenPointerHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
+	originalHostRunner := hostCommandRunner
+	originalPointerMove := nativePointerMoveProvider
+	originalPointerClick := nativePointerClickProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativePointerMoveProvider = originalPointerMove
+		nativePointerClickProvider = originalPointerClick
+	})
+	hostCalled := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		hostCalled = true
+		t.Fatalf("pointer fallback must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativePointerMoveProvider = func(x int, y int) (JSONObject, error) {
+		if x != 2 || y != 3 {
+			t.Fatalf("pointer move coordinates = %d,%d, want 2,3", x, y)
+		}
+		return JSONObject{
+			"ok":                true,
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"action":            "move",
+			"x":                 x,
+			"y":                 y,
+			"from":              JSONObject{"x": 1, "y": 1},
+			"position":          JSONObject{"x": x, "y": y},
+			"pointerMoved":      true,
+			"pointerClicked":    false,
+			"foregroundChanged": false,
+			"keyboardInput":     false,
+		}, nil
+	}
+	nativePointerClickProvider = func(x int, y int) (JSONObject, error) {
+		if x != 2 || y != 3 {
+			t.Fatalf("pointer click coordinates = %d,%d, want 2,3", x, y)
+		}
+		return JSONObject{
+			"ok":                true,
+			"provider":          "windows-go",
+			"mode":              "go-win32",
+			"action":            "click",
+			"x":                 x,
+			"y":                 y,
+			"from":              JSONObject{"x": 1, "y": 1},
+			"position":          JSONObject{"x": x, "y": y},
+			"pointerMoved":      true,
+			"pointerClicked":    true,
+			"foregroundChanged": false,
+			"keyboardInput":     false,
+		}, nil
+	}
+
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_PROFILE": "dev-auto"})
+	for _, item := range []struct {
+		name           string
+		action         string
+		pointerClicked bool
+	}{
+		{name: "pointer.move", action: "move", pointerClicked: false},
+		{name: "pointer.click", action: "click", pointerClicked: true},
+	} {
+		result := runtime.RunTool(item.name, map[string]any{"x": 2, "y": 3})
+		if result["ok"] != true {
+			t.Fatalf("%s failed: %#v", item.name, result)
+		}
+		data := result["data"].(JSONObject)
+		action := data["action"].(JSONObject)
+		if action["provider"] != "windows-go" || action["mode"] != "go-win32" || action["action"] != item.action {
+			t.Fatalf("%s unexpected action payload: %#v", item.name, action)
+		}
+		evidence := result["evidence"].(JSONObject)
+		if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" {
+			t.Fatalf("%s unexpected provider evidence: %#v", item.name, evidence)
+		}
+		if evidence["nativeRuntime"] != "go" || evidence["nativeHostRoute"] != true || evidence["nativeStatus"] != "go-win32-intrusive-action" {
+			t.Fatalf("%s unexpected native evidence: %#v", item.name, evidence)
+		}
+		if evidence["x"] != 2 || evidence["y"] != 3 || evidence["pointerMoved"] != true || evidence["pointerClicked"] != item.pointerClicked || evidence["keyboardInput"] != false {
+			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
+		}
+	}
+	if hostCalled {
+		t.Fatalf("host command route was called")
 	}
 }
 
@@ -290,7 +377,7 @@ func TestWindowFocusRestoreUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
 	}
 }
 
-func TestEnvEnabledIntrusiveHostActionRequiresAcknowledgement(t *testing.T) {
+func TestEnvEnabledPointerActionRequiresAcknowledgement(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER": "1"})
 	result := runtime.RunTool("pointer.move", map[string]any{"x": 2, "y": 3})
 	if result["ok"] != false {
@@ -302,21 +389,31 @@ func TestEnvEnabledIntrusiveHostActionRequiresAcknowledgement(t *testing.T) {
 	}
 	evidence := result["evidence"].(JSONObject)
 	recovery := evidence["recoverySummary"].(JSONObject)
-	if evidence["nativeStatus"] != "host-intrusive-action-gated" || recovery["nextInputPath"] != "acknowledgeIntrusive" {
+	if evidence["nativeStatus"] != "go-win32-intrusive-action-gated" || evidence["provider"] != "windows-go" || recovery["nextInputPath"] != "acknowledgeIntrusive" {
 		t.Fatalf("unexpected acknowledgement evidence: %#v", evidence)
 	}
 }
 
-func TestEnvEnabledIntrusiveHostActionRunsAfterAcknowledgement(t *testing.T) {
+func TestEnvEnabledPointerActionRunsThroughGoWin32AfterAcknowledgement(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
+	originalPointerMove := nativePointerMoveProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativePointerMoveProvider = originalPointerMove
+	})
+	hostCalled := false
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		hostCalled = true
+		t.Fatalf("pointer.move must not call host command route: %s", command)
+		return nil, nil
+	}
 	called := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
+	nativePointerMoveProvider = func(x int, y int) (JSONObject, error) {
 		called = true
-		if command != "pointer.move" || strings.Join(args, "\x00") != "--x\x002\x00--y\x003" {
-			t.Fatalf("unexpected host call: %s %#v", command, args)
+		if x != 2 || y != 3 {
+			t.Fatalf("pointer.move coordinates = %d,%d, want 2,3", x, y)
 		}
-		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": "move", "x": 2, "y": 3, "pointerMoved": true, "foregroundChanged": false, "keyboardInput": false}, nil
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "move", "x": 2, "y": 3, "from": JSONObject{"x": 1, "y": 1}, "position": JSONObject{"x": 2, "y": 3}, "pointerMoved": true, "pointerClicked": false, "foregroundChanged": false, "keyboardInput": false}, nil
 	}
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER": "1"})
 	result := runtime.RunTool("pointer.move", map[string]any{
@@ -326,12 +423,12 @@ func TestEnvEnabledIntrusiveHostActionRunsAfterAcknowledgement(t *testing.T) {
 		"reason":               "unit acknowledged pointer movement",
 		"expectedImpact":       []any{"pointerMoved"},
 	})
-	if result["ok"] != true || !called {
-		t.Fatalf("pointer.move should call host after acknowledgement: %#v", result)
+	if result["ok"] != true || !called || hostCalled {
+		t.Fatalf("pointer.move should call Go Win32 provider after acknowledgement: %#v", result)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["nativeStatus"] != "host-intrusive-action" || evidence["pointerMoved"] != true {
-		t.Fatalf("unexpected host evidence: %#v", evidence)
+	if evidence["nativeStatus"] != "go-win32-intrusive-action" || evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["pointerMoved"] != true {
+		t.Fatalf("unexpected Go Win32 evidence: %#v", evidence)
 	}
 }
 

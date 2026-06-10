@@ -470,6 +470,7 @@ async function hiddenBoundarySmoke() {
   }), async (client) => {
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name);
+    const toolsByName = new Map(tools.tools.map((tool) => [tool.name, tool]));
     for (const name of [
       "clipboard.set",
       "window.focus",
@@ -485,6 +486,8 @@ async function hiddenBoundarySmoke() {
     ]) {
       assert.equal(names.includes(name), true, `${name} visible in dev-auto`);
     }
+    assert.equal(toolsByName.get("pointer.move")?._meta?.["windows-control-mcp/provider"], "windows-go", "pointer.move provider metadata");
+    assert.equal(toolsByName.get("pointer.click")?._meta?.["windows-control-mcp/provider"], "windows-go", "pointer.click provider metadata");
     assert.equal(names.includes("audit.query"), false, "audit.query remains explicit env-only in dev-auto");
 
     const cases = [
@@ -677,7 +680,8 @@ async function hiddenBoundarySmoke() {
     const payload = parsePayload(result, "pointer.move acknowledgement gate");
     assert.equal(payload.ok, false, "pointer.move acknowledgement gate ok");
     assert.equal(payload.error.code, "intrusive_ack_required", "pointer.move acknowledgement gate error");
-    assert.equal(payload.evidence.nativeStatus, "host-intrusive-action-gated", "pointer.move acknowledgement nativeStatus");
+    assert.equal(payload.evidence.provider, "windows-go", "pointer.move acknowledgement provider");
+    assert.equal(payload.evidence.nativeStatus, "go-win32-intrusive-action-gated", "pointer.move acknowledgement nativeStatus");
     assert.equal(payload.evidence.recoverySummary.nextInputPath, "acknowledgeIntrusive", "pointer.move acknowledgement next input");
     return { intrusiveGateToolCount: names.length };
   });
