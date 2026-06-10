@@ -18,7 +18,13 @@ var (
 	procSendMessageW     = user32.NewProc("SendMessageW")
 )
 
-const nativeBMClick = 0x00F5
+const (
+	nativeBMClick    = 0x00F5
+	nativeWMHScroll  = 0x0114
+	nativeWMVScroll  = 0x0115
+	nativeSBLineUp   = 0
+	nativeSBLineDown = 1
+)
 
 func nativeUiaFind(query JSONObject, timeoutMs int) (JSONObject, error) {
 	_, payload, err := nativeUiaFindMatch(query, timeoutMs)
@@ -52,6 +58,46 @@ func nativeUiaInvoke(target JSONObject, timeoutMs int) (JSONObject, error) {
 		"route":             "uia",
 		"action":            "invoke",
 		"pattern":           pattern,
+		"pointerMoved":      false,
+		"foregroundChanged": false,
+		"target":            payload["target"],
+	}, nil
+}
+
+func nativeUiaScroll(target JSONObject, direction string, amount int, timeoutMs int) (JSONObject, error) {
+	query := nativeUiaActionQuery(target)
+	match, payload, err := nativeUiaFindMatch(query, timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	if match == nil {
+		return nil, nativeUiaActionError("stale_target", "UIA target disappeared before scroll.", "scroll", query)
+	}
+
+	expectedRuntimeIDHash := strings.TrimSpace(stringValue(firstNonEmpty(query["runtimeIdHash"], target["runtimeIdHash"]), ""))
+	currentRuntimeIDHash := nativeUiaRuntimeIDHash(match.hwnd)
+	if expectedRuntimeIDHash != "" && !strings.EqualFold(expectedRuntimeIDHash, currentRuntimeIDHash) {
+		return nil, nativeUiaActionError("stale_target", "UIA target runtime id changed before scroll.", "scroll", query)
+	}
+
+	steps := clampInt(amount, 1, 20)
+	message, command, err := nativeUiaScrollMessage(direction)
+	if err != nil {
+		return nil, nativeUiaActionError("validation_failed", err.Error(), "scroll", query)
+	}
+	pattern, err := nativeUiaScrollLowImpact(match.hwnd, message, command, steps)
+	if err != nil {
+		return nil, err
+	}
+	return JSONObject{
+		"ok":                true,
+		"provider":          "windows-go",
+		"mode":              "go-win32",
+		"route":             "uia",
+		"action":            "scroll",
+		"pattern":           pattern,
+		"direction":         direction,
+		"amount":            steps,
 		"pointerMoved":      false,
 		"foregroundChanged": false,
 		"target":            payload["target"],
@@ -294,6 +340,38 @@ func nativeUiaInvokeLowImpact(hwnd uintptr) (string, error) {
 	}
 	procSendMessageW.Call(hwnd, nativeBMClick, 0, 0)
 	return "InvokePattern", nil
+}
+
+func nativeUiaScrollLowImpact(hwnd uintptr, message uintptr, command uintptr, steps int) (string, error) {
+	enabled, _, _ := procIsWindowEnabled.Call(hwnd)
+	if enabled == 0 {
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA target is disabled.", "scroll", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd)})
+	}
+	controlType := nativeUiaControlType(hwnd)
+	switch controlType {
+	case "List", "ComboBox", "Tree", "Window", "Custom":
+	default:
+		return "", nativeUiaActionError("intrusive_fallback_required", "UIA element does not expose a supported Go-native scroll pattern.", "scroll", JSONObject{"runtimeIdHash": nativeUiaRuntimeIDHash(hwnd), "controlType": controlType})
+	}
+	for i := 0; i < steps; i++ {
+		procSendMessageW.Call(hwnd, message, command, 0)
+	}
+	return "ScrollPattern", nil
+}
+
+func nativeUiaScrollMessage(direction string) (uintptr, uintptr, error) {
+	switch strings.ToLower(strings.TrimSpace(direction)) {
+	case "up":
+		return nativeWMVScroll, nativeSBLineUp, nil
+	case "down":
+		return nativeWMVScroll, nativeSBLineDown, nil
+	case "left":
+		return nativeWMHScroll, nativeSBLineUp, nil
+	case "right":
+		return nativeWMHScroll, nativeSBLineDown, nil
+	default:
+		return 0, 0, fmt.Errorf("unsupported scroll direction: %s", direction)
+	}
 }
 
 func nativeUiaActionQuery(target JSONObject) JSONObject {

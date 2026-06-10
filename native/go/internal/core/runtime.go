@@ -26,6 +26,7 @@ var nativeKeyboardTypeProvider = nativeKeyboardType
 var nativeKeyboardKeyProvider = nativeKeyboardKey
 var nativeUiaFindProvider = nativeUiaFind
 var nativeUiaInvokeProvider = nativeUiaInvoke
+var nativeUiaScrollProvider = nativeUiaScroll
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -1507,29 +1508,32 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		target, ok := runtime.targets[targetID]
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "UIA scroll target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.scroll.", JSONObject{
-				"provider":      "windows-host",
-				"targetId":      targetID,
-				"direction":     direction,
-				"nativeRuntime": "go",
+				"provider":        "windows-go",
+				"targetId":        targetID,
+				"direction":       direction,
+				"hostTransport":   "in-process",
+				"nativeRuntime":   "go",
+				"nativeHostRoute": true,
 			}, true)
 		}
 		timeoutMs := clampInt(int(numberValue(args["timeoutMs"], 800)), 50, 5000)
-		payload, err := hostCommandRunner(runtime.env, "uia.scroll", hostUiaScrollArgs(target, direction, amount, timeoutMs)...)
+		payload, err := nativeUiaScrollProvider(target, direction, amount, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
 			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
 				code = hostErr.Code
 			}
 			return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA ScrollPattern target, or explicitly enable an intrusive wheel fallback in a trusted profile.", JSONObject{
-				"provider":          "windows-host",
+				"provider":          "windows-go",
 				"targetId":          targetID,
 				"direction":         direction,
 				"amount":            amount,
 				"pointerMoved":      false,
 				"foregroundChanged": false,
-				"hostDll":           HostDLLPath(runtime.env),
-				"hostTransport":     "exec-probe",
+				"mode":              "go-win32",
+				"hostTransport":     "in-process",
 				"nativeRuntime":     "go",
+				"nativeHostRoute":   true,
 			}, true)
 		}
 		pattern := nullableString(stringValue(payload["pattern"], ""))
@@ -1537,7 +1541,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		actualAmount := int(numberValue(payload["amount"], float64(amount)))
 		action := JSONObject{
 			"type":              "scroll",
-			"provider":          "windows-host",
+			"provider":          "windows-go",
 			"route":             "uia",
 			"targetId":          targetID,
 			"direction":         actualDirection,
@@ -1551,16 +1555,17 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 			"route":    "uia",
 			"targetId": targetID,
 		}, JSONObject{
-			"provider":          "windows-host",
+			"provider":          "windows-go",
 			"targetId":          targetID,
 			"direction":         actualDirection,
 			"amount":            actualAmount,
 			"pattern":           pattern,
 			"pointerMoved":      false,
 			"foregroundChanged": false,
-			"mode":              stringValue(payload["mode"], "exec-probe"),
-			"hostTransport":     "exec-probe",
+			"mode":              stringValue(payload["mode"], "go-win32"),
+			"hostTransport":     "in-process",
 			"nativeRuntime":     "go",
+			"nativeHostRoute":   true,
 		})
 	}
 	return Failure(tool, startedAt, "provider_unavailable", "No native Go low-impact scroll provider is available for this target.", "Resolve a native point/window-region target for preview-only validation, or port the required semantic provider before execution.", JSONObject{

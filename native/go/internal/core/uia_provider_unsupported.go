@@ -11,3 +11,7 @@ func nativeUiaFind(_ JSONObject, _ int) (JSONObject, error) {
 func nativeUiaInvoke(_ JSONObject, _ int) (JSONObject, error) {
 	return nil, errors.New("Go native UIA-compatible action provider requires Windows.")
 }
+
+func nativeUiaScroll(_ JSONObject, _ string, _ int, _ int) (JSONObject, error) {
+	return nil, errors.New("Go native UIA-compatible scroll provider requires Windows.")
+}

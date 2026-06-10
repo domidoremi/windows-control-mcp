@@ -370,7 +370,7 @@ async function defaultNativeSmoke() {
     assert.equal(staleUiaScroll.isError, true, "action.scroll stale uia isError");
     const staleUiaScrollPayload = parsePayload(staleUiaScroll, "action.scroll stale uia");
     assert.equal(staleUiaScrollPayload.error.code, "stale_target", "action.scroll stale uia code");
-    assert.equal(staleUiaScrollPayload.evidence.provider, "windows-host", "action.scroll stale uia provider");
+    assert.equal(staleUiaScrollPayload.evidence.provider, "windows-go", "action.scroll stale uia provider");
 
     const scroll = await client.callTool({
       name: "action.scroll",

@@ -76,6 +76,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalKeyboardKey := nativeKeyboardKeyProvider
 	originalUiaFind := nativeUiaFindProvider
 	originalUiaInvoke := nativeUiaInvokeProvider
+	originalUiaScroll := nativeUiaScrollProvider
 	t.Cleanup(func() {
 		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
@@ -86,6 +87,7 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 		nativeKeyboardKeyProvider = originalKeyboardKey
 		nativeUiaFindProvider = originalUiaFind
 		nativeUiaInvokeProvider = originalUiaInvoke
+		nativeUiaScrollProvider = originalUiaScroll
 	})
 	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
@@ -113,6 +115,9 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	}
 	nativeUiaInvokeProvider = func(target JSONObject, _ int) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "invoke", "pattern": "InvokePattern", "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
+	}
+	nativeUiaScrollProvider = func(target JSONObject, direction string, amount int, _ int) (JSONObject, error) {
+		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "route": "uia", "action": "scroll", "pattern": "ScrollPattern", "direction": direction, "amount": amount, "target": target, "pointerMoved": false, "foregroundChanged": false}, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -1939,20 +1944,26 @@ func TestActionClickInvokesCachedUiaTarget(t *testing.T) {
 
 func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		if command != "uia.scroll" {
-			t.Fatalf("unexpected host command: %s", command)
+	originalUiaScroll := nativeUiaScrollProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeUiaScrollProvider = originalUiaScroll
+	})
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("action.scroll uia must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeUiaScrollProvider = func(target JSONObject, direction string, amount int, _ int) (JSONObject, error) {
+		query := objectValue(target["query"])
+		if query["automationId"] != "listBox" || query["controlType"] != "List" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
+			t.Fatalf("unexpected native uia scroll target: %#v", target)
 		}
-		joined := strings.Join(args, " ")
-		for _, expected := range []string{"--automation-id listBox", "--control-type List", "--window-handle-hash unit-window", "--runtime-id-hash unit-runtime", "--direction left", "--amount 20"} {
-			if !strings.Contains(joined, expected) {
-				t.Fatalf("missing %s in uia.scroll args: %#v", expected, args)
-			}
+		if direction != "left" || amount != 20 {
+			t.Fatalf("unexpected native uia scroll args: direction=%s amount=%d", direction, amount)
 		}
 		return JSONObject{
-			"provider":          "windows-host",
-			"mode":              "unit",
+			"provider":          "windows-go",
+			"mode":              "go-win32",
 			"route":             "uia",
 			"action":            "scroll",
 			"pattern":           "ScrollPattern",
@@ -1985,7 +1996,7 @@ func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
 		t.Fatalf("unexpected action data: %#v", data)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["direction"] != "left" || evidence["amount"] != 20 || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["direction"] != "left" || evidence["amount"] != 20 || evidence["hostTransport"] != "in-process" {
 		t.Fatalf("unexpected action evidence: %#v", evidence)
 	}
 }
