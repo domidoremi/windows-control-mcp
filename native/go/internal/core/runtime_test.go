@@ -1392,27 +1392,37 @@ func TestScreenshotCaptureRequiresTargetOrWindowHash(t *testing.T) {
 	}
 }
 
-func TestScreenshotCaptureUsesHostExecProbeWhenBuilt(t *testing.T) {
-	env := RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()}
-	runtime := NewRuntime(env)
-	if !fileExists(HostDLLPath(runtime.env)) {
-		t.Skip("Windows host exec-probe is not built")
-	}
-	active := runtime.RunTool("window.active", map[string]any{})
-	if active["ok"] != true {
-		t.Fatalf("window.active failed: %#v", active)
-	}
-	activeData := active["data"].(JSONObject)
-	activeWindow, ok := asObject(activeData["active"])
-	if !ok {
-		t.Skip("No active window is available for screenshot capture")
-	}
-	handleHash := stringValue(activeWindow["handleHash"], "")
-	if handleHash == "" {
-		t.Skip("Active window does not expose handleHash")
+func TestScreenshotCaptureUsesGoWin32Provider(t *testing.T) {
+	originalScreenshotCapture := nativeScreenshotCaptureProvider
+	t.Cleanup(func() { nativeScreenshotCaptureProvider = originalScreenshotCapture })
+	nativeScreenshotCaptureProvider = func(windowHandleHash string, outputPath string) (JSONObject, error) {
+		if windowHandleHash != "unit-window" {
+			t.Fatalf("windowHandleHash = %q, want unit-window", windowHandleHash)
+		}
+		if err := os.WriteFile(outputPath, []byte("unit-png"), 0o644); err != nil {
+			t.Fatalf("write screenshot artifact: %v", err)
+		}
+		return JSONObject{
+			"provider":         "windows-go",
+			"mode":             "go-win32",
+			"captureMethod":    "desktop-copy-from-screen-target-visible",
+			"captureReliable":  false,
+			"fallbackRequired": true,
+			"windowState":      "visible",
+			"windowHandleHash": windowHandleHash,
+			"left":             1,
+			"top":              2,
+			"width":            30,
+			"height":           40,
+			"bytes":            8,
+			"windowsStatus":    "available",
+		}, nil
 	}
 
-	result := runtime.RunTool("screenshot.capture", map[string]any{"windowHandleHash": handleHash})
+	env := RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()}
+	runtime := NewRuntime(env)
+
+	result := runtime.RunTool("screenshot.capture", map[string]any{"windowHandleHash": "unit-window"})
 	if result["ok"] != true {
 		t.Fatalf("screenshot.capture failed: %#v", result)
 	}
@@ -1432,7 +1442,7 @@ func TestScreenshotCaptureUsesHostExecProbeWhenBuilt(t *testing.T) {
 		t.Fatalf("unexpected capture reliability: %#v", data)
 	}
 	evidence := result["evidence"].(JSONObject)
-	if evidence["provider"] != "windows-host" || evidence["hostTransport"] != "exec-probe" {
+	if evidence["provider"] != "windows-go" || evidence["hostTransport"] != "in-process" || evidence["mode"] != "go-win32" || evidence["nativeHostRoute"] != true {
 		t.Fatalf("unexpected evidence: %#v", evidence)
 	}
 }
@@ -2102,30 +2112,25 @@ func TestAutomationStepExecutesPreviewExpectedVerification(t *testing.T) {
 
 func TestAutomationStepExecutesPreviewScreenshotVerification(t *testing.T) {
 	originalHostRunner := hostCommandRunner
-	t.Cleanup(func() { hostCommandRunner = originalHostRunner })
-	hostCommandRunner = func(_ RuntimeEnv, command string, args ...string) (JSONObject, error) {
-		if command != "screenshot.capture" {
-			t.Fatalf("unexpected host command: %s", command)
-		}
-		var outputPath string
-		var windowHandleHash string
-		for index := 0; index < len(args)-1; index++ {
-			if args[index] == "--output" {
-				outputPath = args[index+1]
-			}
-			if args[index] == "--window-handle-hash" {
-				windowHandleHash = args[index+1]
-			}
-		}
+	originalScreenshotCapture := nativeScreenshotCaptureProvider
+	t.Cleanup(func() {
+		hostCommandRunner = originalHostRunner
+		nativeScreenshotCaptureProvider = originalScreenshotCapture
+	})
+	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
+		t.Fatalf("screenshot verification must not call host command route: %s", command)
+		return nil, nil
+	}
+	nativeScreenshotCaptureProvider = func(windowHandleHash string, outputPath string) (JSONObject, error) {
 		if outputPath == "" || windowHandleHash != "unit-window-hash" {
-			t.Fatalf("unexpected screenshot args: %#v", args)
+			t.Fatalf("unexpected screenshot provider args: hash=%q output=%q", windowHandleHash, outputPath)
 		}
 		if err := os.WriteFile(outputPath, []byte("unit-png"), 0o644); err != nil {
 			t.Fatalf("write screenshot artifact: %v", err)
 		}
 		return JSONObject{
-			"provider":         "windows-host",
-			"mode":             "unit",
+			"provider":         "windows-go",
+			"mode":             "go-win32",
 			"captureMethod":    "unit-capture",
 			"captureReliable":  true,
 			"fallbackRequired": false,

@@ -245,7 +245,7 @@ async function defaultNativeSmoke() {
     const providerPayload = parsePayload(providerHealth, "provider.health");
     const windowsHost = providerPayload.data.providers.find((item) => item.provider === "windows-host");
     assert.equal(Boolean(windowsHost), true, "provider.health includes windows-host");
-    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed screenshot/UIA smoke");
+    assert.equal(windowsHost.evidence.hostBuilt, true, "windows-host built for native host-backed UIA smoke");
 
     const windows = await client.callTool({ name: "window.list", arguments: { limit: 5, evidenceLevel: "debug" } });
     assert.equal(windows.isError, false, "window.list isError");
@@ -279,8 +279,10 @@ async function defaultNativeSmoke() {
     assert.equal(screenshotPayload.data.artifactRef.startsWith("wcm-artifact://screenshot_"), true, "screenshot.capture artifactRef");
     assert.equal(screenshotPayload.data.captureReliable, false, "screenshot.capture captureReliable");
     assert.equal(screenshotPayload.data.fallbackRequired, true, "screenshot.capture fallbackRequired");
-    assert.equal(screenshotPayload.evidence.provider, "windows-host", "screenshot.capture evidence provider");
-    assert.equal(screenshotPayload.evidence.hostTransport, "exec-probe", "screenshot.capture host transport");
+    assert.equal(screenshotPayload.evidence.provider, "windows-go", "screenshot.capture evidence provider");
+    assert.equal(screenshotPayload.evidence.hostTransport, "in-process", "screenshot.capture host transport");
+    assert.equal(screenshotPayload.evidence.mode, "go-win32", "screenshot.capture mode");
+    assert.equal(screenshotPayload.evidence.nativeHostRoute, true, "screenshot.capture native host route");
     const screenshotFile = await stat(screenshotPayload.data.artifactPath);
     assert.ok(screenshotFile.size > 0, "screenshot.capture artifact bytes");
 

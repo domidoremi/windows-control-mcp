@@ -17,6 +17,7 @@ import (
 
 var unknownTool = ToolDefinition{Name: "unknown", Title: "Unknown", Description: "Unknown tool", Capability: "unknown", Provider: "core", Risk: RiskRead, DefaultVisible: false, InputSchema: objectSchema(nil, nil)}
 var hostCommandRunner = RunHostCommand
+var nativeScreenshotCaptureProvider = nativeScreenshotCapture
 var nativeWindowFocusProvider = nativeWindowFocus
 var nativeWindowRestoreProvider = nativeWindowRestore
 
@@ -799,10 +800,10 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		})
 	}
 
-	payload, err := hostCommandRunner(runtime.env, "screenshot.capture", "--output", artifactPath, "--window-handle-hash", windowHandleHash)
+	payload, err := nativeScreenshotCaptureProvider(windowHandleHash, artifactPath)
 	if err != nil {
 		code := "provider_unavailable"
-		nextAction := "Start or build the Windows host, then retry with a current windowHandleHash."
+		nextAction := "Run this tool on Windows, then retry with a current windowHandleHash."
 		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
 			code = hostErr.Code
 			if code == "target_not_found" || code == "validation_failed" {
@@ -810,7 +811,8 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			}
 		}
 		return Failure(tool, startedAt, code, err.Error(), nextAction, JSONObject{
-			"provider":         "windows-host",
+			"provider":         "windows-go",
+			"mode":             "go-win32",
 			"artifactPath":     artifactPath,
 			"targetId":         nullableString(targetID),
 			"windowHandleHash": nullableString(windowHandleHash),
@@ -818,9 +820,9 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			"captureMethod":    "none",
 			"captureReliable":  false,
 			"fallbackRequired": true,
-			"hostDll":          HostDLLPath(runtime.env),
-			"hostTransport":    "exec-probe",
+			"hostTransport":    "in-process",
 			"nativeRuntime":    "go",
+			"nativeHostRoute":  true,
 		}, true)
 	}
 
@@ -830,8 +832,8 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 	if statErr == nil {
 		bytes = float64(fileInfo.Size())
 	}
-	provider := stringValue(payload["provider"], "windows-host")
-	mode := stringValue(payload["mode"], "exec-probe")
+	provider := stringValue(payload["provider"], "windows-go")
+	mode := stringValue(payload["mode"], "go-win32")
 	captureMethod := stringValue(payload["captureMethod"], "desktop-copy-from-screen-target-visible")
 	captureReliable := payload["captureReliable"] == true
 	fallbackRequired := payload["fallbackRequired"] == true || !captureReliable
@@ -865,8 +867,9 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		"fallbackRequired": fallbackRequired,
 		"mode":             mode,
 		"windowsStatus":    stringValue(payload["windowsStatus"], "available"),
-		"hostTransport":    "exec-probe",
+		"hostTransport":    "in-process",
 		"nativeRuntime":    "go",
+		"nativeHostRoute":  true,
 		"windowHandleHash": nullableString(hostWindowHash),
 	})
 }
