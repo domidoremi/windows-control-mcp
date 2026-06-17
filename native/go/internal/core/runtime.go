@@ -255,38 +255,15 @@ func (runtime *Runtime) capabilities(tool ToolDefinition, startedAt int64, args 
 
 func (runtime *Runtime) providerHealth(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	requested := stringSlice(args["providers"])
-	statuses := []JSONObject{
-		{"provider": "core", "status": "available", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"nativeRuntime": "go"}},
-		{"provider": "windows-host", "status": hostStatus(runtime.env), "latencyMs": 0, "warnings": hostWarnings(runtime.env), "evidence": JSONObject{"hostDll": HostDLLPath(runtime.env), "hostBuilt": fileExists(HostDLLPath(runtime.env)), "hostTransport": runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")}},
-		{"provider": "agent", "status": "disabled", "latencyMs": 0, "warnings": []string{}, "evidence": JSONObject{"agentAutoStart": false}},
-		runtime.domProviderStatus(),
-		maaHealth(runtime.env),
-	}
-	if len(requested) > 0 {
-		allow := stringSet(requested)
-		filtered := []JSONObject{}
-		for _, status := range statuses {
-			if provider, ok := status["provider"].(string); ok && allow[provider] {
-				filtered = append(filtered, status)
-			}
-		}
-		statuses = filtered
-	}
-	issueProviders := []string{}
-	for _, status := range statuses {
-		if status["status"] != "available" {
-			if provider, ok := status["provider"].(string); ok {
-				issueProviders = append(issueProviders, provider)
-			}
-		}
-	}
-	return Success(tool, startedAt, JSONObject{
-		"providers":              statuses,
-		"providerAvailableCount": countProviderStatus(statuses, "available"),
-		"providerIssueCount":     len(issueProviders),
-		"issueProviders":         issueProviders,
-		"requestedProviderCount": len(requested),
-	}, JSONObject{"requested": requested, "nativeRuntime": "go"})
+	statuses := runtime.providerHealthStatuses()
+	statuses = attachProviderActionHints(statuses, runtime.env)
+	summary, warnings := summarizeProviderHealth(statuses, requested)
+	result := Success(tool, startedAt, summary, JSONObject{
+		"requested":     requested,
+		"nativeRuntime": "go",
+	})
+	result["warnings"] = warnings
+	return result
 }
 
 func (runtime *Runtime) observeStart(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -2303,12 +2280,29 @@ func (runtime *Runtime) intrusiveGoWindowActionEvidence(action JSONObject, evide
 	evidence["nativeRuntime"] = "go"
 	evidence["nativeHostRoute"] = true
 	evidence["mode"] = stringValue(action["mode"], "go-win32")
+	if _, ok := evidence["windowsStatus"]; !ok {
+		evidence["windowsStatus"] = goWindowActionStatusFromCode(stringValue(action["code"], ""))
+	}
+	if reason := stringValue(action["message"], ""); reason != "" {
+		evidence["windowsStatusReason"] = reason
+	}
 	for _, key := range []string{"action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "from", "position", "textLength", "key", "code", "message"} {
 		if value, ok := action[key]; ok {
 			evidence[key] = value
 		}
 	}
 	return evidence
+}
+
+func goWindowActionStatusFromCode(code string) string {
+	switch strings.TrimSpace(strings.ToLower(code)) {
+	case "", "target_not_found", "intrusive_fallback_required":
+		return "available"
+	case "permission_boundary":
+		return "permission_denied"
+	default:
+		return "unavailable"
+	}
 }
 
 func requiredIntrusiveImpact(tool ToolDefinition) string {
@@ -4102,6 +4096,201 @@ func hostWarnings(env RuntimeEnv) []string {
 		return []string{}
 	}
 	return []string{"Windows host is not built."}
+}
+
+func (runtime *Runtime) providerHealthStatuses() []JSONObject {
+	hostBuilt := fileExists(HostDLLPath(runtime.env))
+	hostSupported := runtimeGOOS() == "windows"
+	return []JSONObject{
+		{
+			"provider":  "core",
+			"status":    "available",
+			"latencyMs": 0,
+			"warnings":  []string{},
+			"evidence": JSONObject{
+				"pid":           os.Getpid(),
+				"adapterOnly":   true,
+				"nativeRuntime": "go",
+			},
+		},
+		{
+			"provider":  "powershell-probe",
+			"status":    map[bool]string{true: "available", false: "unavailable"}[hostSupported],
+			"latencyMs": 0,
+			"warnings":  map[bool][]string{true: []string{}, false: []string{"PowerShell Windows probes require win32 platform."}}[hostSupported],
+			"evidence":  JSONObject{"platform": runtimeGOOS()},
+		},
+		{
+			"provider":  "agent",
+			"status":    "disabled",
+			"latencyMs": 0,
+			"warnings":  []string{"MCP adapter does not auto-start the agent."},
+			"evidence":  JSONObject{"port": int(numberValueString(runtime.envOrDefault("WINDOWS_CONTROL_MCP_AGENT_PORT", "43127"), 43127))},
+		},
+		createWindowsHostProviderStatus(runtime.env, hostBuilt, hostSupported),
+		maaHealth(runtime.env),
+		runtime.domProviderStatus(),
+	}
+}
+
+func createWindowsHostProviderStatus(env RuntimeEnv, hostBuilt bool, hostSupported bool) JSONObject {
+	windowsStatus := "unsupported"
+	status := "warning"
+	warnings := []string{"Native .NET host requires win32 platform."}
+	if hostSupported {
+		if hostBuilt {
+			windowsStatus = "available"
+			status = "available"
+			warnings = []string{"Native .NET host exec-probe is available; named-pipe server mode is implemented and smoke-tested."}
+		} else {
+			windowsStatus = "unavailable"
+			status = "warning"
+			warnings = []string{"Native .NET host exec-probe is not built; using lightweight probes where possible."}
+		}
+	}
+	return JSONObject{
+		"provider":      "windows-host",
+		"status":        status,
+		"windowsStatus": windowsStatus,
+		"latencyMs":     0,
+		"warnings":      warnings,
+		"evidence": JSONObject{
+			"transport":     runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+			"hostDll":       HostDLLPath(env),
+			"hostBuilt":     hostBuilt,
+			"hostTransport": runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+			"windowsStatus": windowsStatus,
+		},
+	}
+}
+
+func attachProviderActionHints(statuses []JSONObject, env RuntimeEnv) []JSONObject {
+	result := make([]JSONObject, 0, len(statuses))
+	for _, status := range statuses {
+		next := cloneObject(status)
+		if hint := providerActionHint(status, env); hint != nil {
+			next["actionHint"] = hint
+		}
+		result = append(result, next)
+	}
+	return result
+}
+
+func providerActionHint(status JSONObject, env RuntimeEnv) JSONObject {
+	if stringValue(status["status"], "available") == "available" {
+		return nil
+	}
+	provider := stringValue(status["provider"], "")
+	switch provider {
+	case "agent":
+		return JSONObject{
+			"provider":   provider,
+			"action":     "start-agent",
+			"inputPath":  "external.agent",
+			"inputValue": int(numberValueString(runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_AGENT_PORT", "43127"), 43127)),
+			"feasible":   false,
+		}
+	case "dom":
+		return JSONObject{
+			"provider":   provider,
+			"action":     "configure-endpoint",
+			"inputPath":  "WINDOWS_CONTROL_MCP_CDP_ENDPOINT",
+			"inputValue": env["WINDOWS_CONTROL_MCP_CDP_ENDPOINT"] != "",
+			"feasible":   false,
+		}
+	case "maa":
+		return JSONObject{
+			"provider":   provider,
+			"action":     "enable-provider-or-mock",
+			"inputPath":  "WINDOWS_CONTROL_MCP_MAA_MOCK",
+			"inputValue": env["WINDOWS_CONTROL_MCP_MAA_MOCK"] == "1",
+			"feasible":   false,
+		}
+	case "windows-host":
+		return JSONObject{
+			"provider":   provider,
+			"action":     "build-host-probe",
+			"inputPath":  "WINDOWS_CONTROL_MCP_HOST_TRANSPORT",
+			"inputValue": runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+			"feasible":   false,
+		}
+	case "powershell-probe":
+		return JSONObject{
+			"provider":   provider,
+			"action":     "run-on-windows",
+			"inputPath":  "process.platform",
+			"inputValue": runtimeGOOS(),
+			"feasible":   false,
+		}
+	default:
+		return JSONObject{
+			"provider":   provider,
+			"action":     "inspect-provider",
+			"inputPath":  "provider.health.providers",
+			"inputValue": provider,
+			"feasible":   false,
+		}
+	}
+}
+
+func summarizeProviderHealth(statuses []JSONObject, requested []string) (JSONObject, []string) {
+	requestedSet := stringSet(requested)
+	filtered := []JSONObject{}
+	knownProviders := map[string]bool{}
+	for _, status := range statuses {
+		provider := stringValue(status["provider"], "")
+		if provider == "" {
+			continue
+		}
+		knownProviders[provider] = true
+		if len(requestedSet) == 0 || requestedSet[provider] {
+			filtered = append(filtered, status)
+		}
+	}
+	unknownRequested := []string{}
+	for _, provider := range requested {
+		if !knownProviders[provider] {
+			unknownRequested = append(unknownRequested, provider)
+		}
+	}
+
+	issueProviders := []string{}
+	providerActionHints := []JSONObject{}
+	warnings := []string{}
+	for _, status := range filtered {
+		statusWarnings := stringSlice(status["warnings"])
+		warnings = append(warnings, statusWarnings...)
+		if stringValue(status["status"], "available") != "available" {
+			issueProviders = append(issueProviders, stringValue(status["provider"], ""))
+		}
+		if hint, ok := asObject(status["actionHint"]); ok && hint != nil {
+			providerActionHints = append(providerActionHints, hint)
+		}
+	}
+	for _, provider := range unknownRequested {
+		warnings = append(warnings, "Unknown requested provider: "+provider)
+	}
+
+	return JSONObject{
+		"providers":                     filtered,
+		"requestedProviderCount":       len(requested),
+		"unknownRequestedProviderCount": len(unknownRequested),
+		"unknownRequestedProviders":    unknownRequested,
+		"providerAvailableCount":       countProviderStatus(filtered, "available"),
+		"providerIssueCount":           len(issueProviders),
+		"providerDisabledCount":        countProviderStatus(filtered, "disabled"),
+		"providerUnavailableCount":     countProviderStatus(filtered, "unavailable"),
+		"providerWarningCount":         countProviderStatus(filtered, "warning"),
+		"issueProviders":               issueProviders,
+		"providerActionHints":          providerActionHints,
+	}, warnings
+}
+
+func runtimeEnvOrDefault(env RuntimeEnv, key string, fallback string) string {
+	if value := env[key]; value != "" {
+		return value
+	}
+	return fallback
 }
 
 func providerStatusFromEnv(env RuntimeEnv, key string) string {

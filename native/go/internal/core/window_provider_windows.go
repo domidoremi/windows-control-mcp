@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -43,6 +44,30 @@ var (
 	procCloseHandle                = kernel32.NewProc("CloseHandle")
 	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
 	procGetTickCount               = kernel32.NewProc("GetTickCount")
+
+	enumWindowsMu           sync.Mutex
+	enumWindowsCurrent      func(hwnd uintptr) bool
+	enumWindowsCallbackProc = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if enumWindowsCurrent == nil {
+			return 0
+		}
+		if enumWindowsCurrent(hwnd) {
+			return 1
+		}
+		return 0
+	})
+
+	enumChildWindowsMu           sync.Mutex
+	enumChildWindowsCurrent      func(hwnd uintptr) bool
+	enumChildWindowsCallbackProc = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if enumChildWindowsCurrent == nil {
+			return 0
+		}
+		if enumChildWindowsCurrent(hwnd) {
+			return 1
+		}
+		return 0
+	})
 )
 
 const processQueryLimitedInformation = 0x1000
@@ -51,23 +76,22 @@ const nativeSWRestore = 9
 func nativeWindowList(limit int, includeUntitled bool) (JSONObject, error) {
 	safeLimit := clampInt(limit, 1, 200)
 	windows := []JSONObject{}
-	callback := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	err := nativeEnumWindows(func(hwnd uintptr) bool {
 		if len(windows) >= safeLimit {
-			return 0
+			return false
 		}
 		window, ok := nativeWindowInfo(hwnd)
 		if !ok {
-			return 1
+			return true
 		}
 		if !includeUntitled && strings.TrimSpace(stringValue(window["title"], "")) == "" {
-			return 1
+			return true
 		}
 		windows = append(windows, window)
-		return 1
+		return true
 	})
-	ret, _, callErr := procEnumWindows.Call(callback, 0)
-	if ret == 0 && len(windows) == 0 {
-		return nil, fmt.Errorf("EnumWindows failed: %v", callErr)
+	if err != nil && len(windows) == 0 {
+		return nil, fmt.Errorf("EnumWindows failed: %v", err)
 	}
 	return JSONObject{
 		"ok":       true,
@@ -213,22 +237,21 @@ func nativeFindWindowByHash(windowHandleHash string) (uintptr, bool, error) {
 		}
 	}
 	var matched uintptr
-	callback := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	err := nativeEnumWindows(func(hwnd uintptr) bool {
 		if matched == 0 && nativeHashHandle(hwnd) == requested {
 			if _, ok := nativeWindowInfo(hwnd); !ok {
-				return 1
+				return true
 			}
 			matched = hwnd
-			return 0
+			return false
 		}
-		return 1
+		return true
 	})
-	ret, _, callErr := procEnumWindows.Call(callback, 0)
 	if matched != 0 {
 		return matched, true, nil
 	}
-	if ret == 0 {
-		return 0, false, fmt.Errorf("EnumWindows failed while resolving windowHandleHash: %v", callErr)
+	if err != nil {
+		return 0, false, fmt.Errorf("EnumWindows failed while resolving windowHandleHash: %v", err)
 	}
 	return 0, false, nil
 }
@@ -360,4 +383,50 @@ func nativeHashHandle(hwnd uintptr) string {
 func nativeHashText(text string) string {
 	sum := sha256.Sum256([]byte(text))
 	return strings.ToLower(hex.EncodeToString(sum[:]))[:16]
+}
+
+func nativeEnumWindows(fn func(hwnd uintptr) bool) error {
+	enumWindowsMu.Lock()
+	defer enumWindowsMu.Unlock()
+
+	stopped := false
+	enumWindowsCurrent = func(hwnd uintptr) bool {
+		cont := fn(hwnd)
+		if !cont {
+			stopped = true
+		}
+		return cont
+	}
+	defer func() {
+		enumWindowsCurrent = nil
+	}()
+
+	ret, _, callErr := procEnumWindows.Call(enumWindowsCallbackProc, 0)
+	if ret == 0 && !stopped && callErr != syscall.Errno(0) {
+		return fmt.Errorf("%v", callErr)
+	}
+	return nil
+}
+
+func nativeEnumChildWindows(parent uintptr, fn func(hwnd uintptr) bool) error {
+	enumChildWindowsMu.Lock()
+	defer enumChildWindowsMu.Unlock()
+
+	stopped := false
+	enumChildWindowsCurrent = func(hwnd uintptr) bool {
+		cont := fn(hwnd)
+		if !cont {
+			stopped = true
+		}
+		return cont
+	}
+	defer func() {
+		enumChildWindowsCurrent = nil
+	}()
+
+	ret, _, callErr := procEnumChildWindows.Call(parent, enumChildWindowsCallbackProc, 0)
+	if ret == 0 && !stopped && callErr != syscall.Errno(0) {
+		return fmt.Errorf("%v", callErr)
+	}
+	return nil
 }

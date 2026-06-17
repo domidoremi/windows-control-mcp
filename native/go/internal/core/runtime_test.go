@@ -480,6 +480,9 @@ func TestWindowFocusRestoreUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
 		if evidence["nativeRuntime"] != "go" || evidence["nativeHostRoute"] != true || evidence["nativeStatus"] != "go-win32-intrusive-action" {
 			t.Fatalf("%s unexpected native evidence: %#v", item.name, evidence)
 		}
+		if evidence["windowsStatus"] != "available" {
+			t.Fatalf("%s windowsStatus = %v, want available", item.name, evidence["windowsStatus"])
+		}
 		if evidence["windowHandleHash"] != "unit-window" || evidence["rawHandleRedacted"] != true || evidence["pointerMoved"] != false || evidence["keyboardInput"] != false {
 			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
 		}
@@ -720,6 +723,91 @@ func TestDomProviderRunsAgainstMockCdp(t *testing.T) {
 	}
 	if staleCapture["evidence"].(JSONObject)["captureReliable"] != false {
 		t.Fatalf("stale dom capture must not claim reliability: %#v", staleCapture)
+	}
+}
+
+func TestProviderHealthExposesIssueCountsAndActionHints(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
+	})
+
+	result := runtime.RunTool("provider.health", map[string]any{})
+	if result["ok"] != true {
+		t.Fatalf("provider.health failed: %#v", result)
+	}
+
+	data := result["data"].(JSONObject)
+	providers := data["providers"].([]JSONObject)
+	issueProviders := data["issueProviders"].([]string)
+	actionHints := data["providerActionHints"].([]JSONObject)
+	if len(providers) < 4 {
+		t.Fatalf("providers too short: %#v", providers)
+	}
+	if data["providerAvailableCount"] == nil || data["providerIssueCount"] == nil {
+		t.Fatalf("missing provider counts: %#v", data)
+	}
+	if len(issueProviders) != int(data["providerIssueCount"].(int)) {
+		t.Fatalf("issueProviders length mismatch: %#v", data)
+	}
+	if len(actionHints) != len(issueProviders) {
+		t.Fatalf("providerActionHints length mismatch: %#v", data)
+	}
+
+	var windowsHost JSONObject
+	for _, provider := range providers {
+		if provider["provider"] == "windows-host" {
+			windowsHost = provider
+			break
+		}
+	}
+	if windowsHost == nil {
+		t.Fatalf("windows-host provider missing: %#v", providers)
+	}
+	if windowsHost["status"] == "available" {
+		t.Fatalf("windows-host should not be available with missing host DLL: %#v", windowsHost)
+	}
+	if windowsHost["windowsStatus"] != "unavailable" {
+		t.Fatalf("windows-host windowsStatus = %v, want unavailable", windowsHost["windowsStatus"])
+	}
+
+	foundHint := false
+	for _, hint := range actionHints {
+		if hint["provider"] == "windows-host" {
+			foundHint = true
+			if hint["action"] != "build-host-probe" || hint["inputPath"] != "WINDOWS_CONTROL_MCP_HOST_TRANSPORT" || hint["feasible"] != false {
+				t.Fatalf("unexpected windows-host action hint: %#v", hint)
+			}
+		}
+	}
+	if !foundHint {
+		t.Fatalf("windows-host action hint missing: %#v", actionHints)
+	}
+}
+
+func TestProviderHealthTracksUnknownRequestedProviders(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("provider.health", map[string]any{"providers": []string{"core", "missing-provider"}})
+	if result["ok"] != true {
+		t.Fatalf("provider.health filtered failed: %#v", result)
+	}
+
+	data := result["data"].(JSONObject)
+	providers := data["providers"].([]JSONObject)
+	if len(providers) != 1 || providers[0]["provider"] != "core" {
+		t.Fatalf("unexpected filtered providers: %#v", providers)
+	}
+	if data["requestedProviderCount"] != 2 {
+		t.Fatalf("requestedProviderCount = %v, want 2", data["requestedProviderCount"])
+	}
+	if data["unknownRequestedProviderCount"] != 1 {
+		t.Fatalf("unknownRequestedProviderCount = %v, want 1", data["unknownRequestedProviderCount"])
+	}
+	if unknown := data["unknownRequestedProviders"].([]string); len(unknown) != 1 || unknown[0] != "missing-provider" {
+		t.Fatalf("unexpected unknownRequestedProviders: %#v", data["unknownRequestedProviders"])
+	}
+	warnings := result["warnings"].([]string)
+	if len(warnings) == 0 || warnings[len(warnings)-1] != "Unknown requested provider: missing-provider" {
+		t.Fatalf("missing unknown requested provider warning: %#v", warnings)
 	}
 }
 

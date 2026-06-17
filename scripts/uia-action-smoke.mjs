@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { WindowsControlRuntime } from "../packages/core/dist/src/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
 
 function log(step, data = {}) {
   console.log(JSON.stringify({ step, ...data }));
@@ -38,14 +44,14 @@ function createLineTracker(child) {
         return Promise.resolve(existing);
       }
 
-      return new Promise((resolve, reject) => {
+      return new Promise((resolveWait, reject) => {
         let settled = false;
         const onLine = (line) => {
           if (!settled && predicate(line)) {
             settled = true;
             clearTimeout(timer);
             listeners.splice(listeners.indexOf(onLine), 1);
-            resolve(line);
+            resolveWait(line);
           }
         };
         const timer = setTimeout(() => {
@@ -64,7 +70,7 @@ function createLineTracker(child) {
             listeners.splice(listeners.indexOf(onLine), 1);
             const lateLine = lines.find(predicate);
             if (lateLine) {
-              resolve(lateLine);
+              resolveWait(lateLine);
             } else {
               reject(new Error(`Smoke window exited before expected output. Exit code: ${code}. Output: ${lines.join("|")}`));
             }
@@ -75,39 +81,61 @@ function createLineTracker(child) {
   };
 }
 
-function waitForLine(child, predicate, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let buffer = "";
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        reject(new Error(`Timed out waiting for smoke window output after ${timeoutMs}ms.`));
-      }
-    }, timeoutMs);
-
-    child.stdout.on("data", (chunk) => {
-      buffer += chunk.toString();
-      while (buffer.includes("\n")) {
-        const index = buffer.indexOf("\n");
-        const line = buffer.slice(0, index).trim();
-        buffer = buffer.slice(index + 1);
-        if (!settled && predicate(line)) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(line);
-        }
-      }
-    });
-
-    child.once("exit", (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error(`Smoke window exited before expected output. Exit code: ${code}`));
-      }
-    });
+function createTransport(env) {
+  return new StdioClientTransport({
+    command: nativeLauncher,
+    args: [],
+    cwd: root,
+    env: {
+      ...process.env,
+      ...env
+    }
   });
+}
+
+async function withClient(name, env, fn) {
+  const transport = createTransport(env);
+  const client = new Client({ name, version: "0.1.0" });
+  await client.connect(transport);
+  try {
+    return await fn(client);
+  } finally {
+    await client.close();
+  }
+}
+
+function parsePayload(result, label) {
+  const first = Array.isArray(result.content) ? result.content[0] : null;
+  assert.equal(first?.type, "text", `${label} content type`);
+  const payload = JSON.parse(first?.text ?? "{}");
+  assert.deepEqual(result.structuredContent, payload, `${label} structuredContent parity`);
+  return payload;
+}
+
+function delay(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+async function findWindow(client, title, timeoutMs) {
+  const started = Date.now();
+  let lastMatch = null;
+  while (Date.now() - started < timeoutMs) {
+    const result = await client.callTool({
+      name: "window.list",
+      arguments: { limit: 200, includeUntitled: true, evidenceLevel: "debug" }
+    });
+    const payload = parsePayload(result, "window.list");
+    assert.equal(result.isError, false, JSON.stringify(payload.error ?? payload.evidence));
+    assert.equal(payload.ok, true, JSON.stringify(payload.error ?? payload.evidence));
+    const windows = Array.isArray(payload.data?.windows) ? payload.data.windows : [];
+    const match = windows.find((window) => window.title === title);
+    if (match) {
+      return match;
+    }
+    lastMatch = match ?? lastMatch;
+    await delay(150);
+  }
+  throw new Error(`Timed out waiting for UIA smoke window: ${title}. Last match: ${JSON.stringify(lastMatch)}`);
 }
 
 const runId = `${process.pid}-${Date.now()}`;
@@ -171,91 +199,144 @@ child.stderr.on("data", (chunk) => {
   stderr += chunk.toString();
 });
 
-let runtime;
 try {
   await stdout.waitForLine((line) => line === "READY", 10000);
   log("uia-smoke-window-ready", { title });
 
-  runtime = new WindowsControlRuntime(process.env);
+  await withClient("windows-control-mcp-uia-action-smoke", {}, async (client) => {
+    const smokeWindow = await findWindow(client, title, 10000);
+    assert.equal(typeof smokeWindow.handleHash, "string", JSON.stringify(smokeWindow));
+    assert.ok(smokeWindow.handleHash.length > 0, JSON.stringify(smokeWindow));
+    log("uia-smoke-window-found", { handleHash: smokeWindow.handleHash });
 
-  const scrollTarget = await runtime.runTool("target.resolve", {
-    kind: "uia",
-    query: { name: listName, controlType: "List" },
-    timeoutMs: 3000
+    const scrollTargetResult = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        kind: "uia",
+        query: {
+          controlType: "List",
+          windowHandleHash: smokeWindow.handleHash
+        },
+        timeoutMs: 3000,
+        evidenceLevel: "debug"
+      }
+    });
+    const scrollTarget = parsePayload(scrollTargetResult, "target.resolve scroll");
+    assert.equal(scrollTargetResult.isError, false, JSON.stringify(scrollTarget.error ?? scrollTarget.evidence));
+    assert.equal(scrollTarget.ok, true, JSON.stringify(scrollTarget.error ?? scrollTarget.evidence));
+    assert.equal(scrollTarget.data.route, "uia");
+    assert.match(scrollTarget.data.targetId, /^uia:/);
+    assert.equal(typeof scrollTarget.data.confidence, "number");
+    assert.equal(scrollTarget.data.stalenessMs, 0);
+    assert.equal(scrollTarget.data.targetWindowEvidence.captureReliable, true);
+    assert.equal(scrollTarget.data.targetWindowEvidence.provider, "windows-go");
+    assert.equal(scrollTarget.data.targetWindowEvidence.windowHandleHash, smokeWindow.handleHash);
+    assert.equal(scrollTarget.data.targetWindowEvidence.targetScope, "window");
+    log("uia-resolve-scroll-ok", {
+      targetId: scrollTarget.data.targetId,
+      patterns: scrollTarget.data.uia.supportedPatterns
+    });
+
+    const scrollPreviewResult = await client.callTool({
+      name: "target.preview",
+      arguments: { targetId: scrollTarget.data.targetId, evidenceLevel: "debug" }
+    });
+    const scrollPreview = parsePayload(scrollPreviewResult, "target.preview scroll");
+    assert.equal(scrollPreviewResult.isError, false, JSON.stringify(scrollPreview.error ?? scrollPreview.evidence));
+    assert.equal(scrollPreview.ok, true, JSON.stringify(scrollPreview.error ?? scrollPreview.evidence));
+    assert.equal(scrollPreview.data.providerEvidence.previewOnly, true);
+    assert.equal(scrollPreview.data.providerEvidence.provider, "windows-go");
+    assert.equal(scrollPreview.data.providerEvidence.captureReliable, true);
+    assert.equal(scrollPreview.data.providerEvidence.windowHandleHash, smokeWindow.handleHash);
+    assert.equal(scrollPreview.data.providerEvidence.targetScope, "window");
+    log("uia-preview-scroll-ok", { targetId: scrollPreview.data.targetId });
+
+    const scrollResult = await client.callTool({
+      name: "action.scroll",
+      arguments: {
+        targetId: scrollTarget.data.targetId,
+        direction: "down",
+        amount: 1,
+        timeoutMs: 3000,
+        evidenceLevel: "debug"
+      }
+    });
+    const scroll = parsePayload(scrollResult, "action.scroll");
+    assert.equal(scrollResult.isError, false, JSON.stringify(scroll.error ?? scroll.evidence));
+    assert.equal(scroll.ok, true, JSON.stringify(scroll.error ?? scroll.evidence));
+    assert.equal(scroll.data.route, "uia");
+    assert.equal(scroll.evidence.provider, "windows-go");
+    assert.equal(scroll.evidence.hostTransport, "in-process");
+    assert.equal(scroll.evidence.pointerMoved, false);
+    log("uia-scroll-ok", { pattern: scroll.evidence.pattern });
+
+    const buttonTargetResult = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        kind: "uia",
+        query: {
+          controlType: "Button",
+          windowHandleHash: smokeWindow.handleHash
+        },
+        timeoutMs: 3000,
+        evidenceLevel: "debug"
+      }
+    });
+    const buttonTarget = parsePayload(buttonTargetResult, "target.resolve button");
+    assert.equal(buttonTargetResult.isError, false, JSON.stringify(buttonTarget.error ?? buttonTarget.evidence));
+    assert.equal(buttonTarget.ok, true, JSON.stringify(buttonTarget.error ?? buttonTarget.evidence));
+    assert.equal(buttonTarget.data.route, "uia");
+    assert.equal(buttonTarget.data.actionEligible, true);
+    assert.equal(typeof buttonTarget.data.confidence, "number");
+    assert.equal(buttonTarget.data.stalenessMs, 0);
+    assert.equal(buttonTarget.data.targetWindowEvidence.captureReliable, true);
+    assert.equal(buttonTarget.data.targetWindowEvidence.provider, "windows-go");
+    assert.equal(buttonTarget.data.targetWindowEvidence.windowHandleHash, smokeWindow.handleHash);
+    assert.equal(buttonTarget.data.targetWindowEvidence.targetScope, "window");
+    log("uia-resolve-button-ok", {
+      targetId: buttonTarget.data.targetId,
+      patterns: buttonTarget.data.uia.supportedPatterns
+    });
+
+    const buttonPreviewResult = await client.callTool({
+      name: "target.preview",
+      arguments: { targetId: buttonTarget.data.targetId, evidenceLevel: "debug" }
+    });
+    const buttonPreview = parsePayload(buttonPreviewResult, "target.preview button");
+    assert.equal(buttonPreviewResult.isError, false, JSON.stringify(buttonPreview.error ?? buttonPreview.evidence));
+    assert.equal(buttonPreview.ok, true, JSON.stringify(buttonPreview.error ?? buttonPreview.evidence));
+    assert.equal(buttonPreview.data.providerEvidence.previewOnly, true);
+    assert.equal(buttonPreview.data.providerEvidence.provider, "windows-go");
+    assert.equal(buttonPreview.data.providerEvidence.captureReliable, true);
+    assert.equal(buttonPreview.data.providerEvidence.windowHandleHash, smokeWindow.handleHash);
+    assert.equal(buttonPreview.data.providerEvidence.targetScope, "window");
+    log("uia-preview-button-ok", { targetId: buttonPreview.data.targetId });
+
+    const clickResult = await client.callTool({
+      name: "action.click",
+      arguments: {
+        targetId: buttonTarget.data.targetId,
+        timeoutMs: 3000,
+        evidenceLevel: "debug"
+      }
+    });
+    const click = parsePayload(clickResult, "action.click");
+    assert.equal(clickResult.isError, false, JSON.stringify(click.error ?? click.evidence));
+    assert.equal(click.ok, true, JSON.stringify(click.error ?? click.evidence));
+    assert.equal(click.data.route, "uia");
+    assert.equal(click.evidence.provider, "windows-go");
+    assert.equal(click.evidence.hostTransport, "in-process");
+    assert.equal(click.evidence.pointerMoved, false);
+    assert.equal(click.evidence.foregroundChanged, false);
+    log("uia-click-ok", { pattern: click.evidence.pattern });
+
+    const clicked = await stdout.waitForLine((line) => line === "CLICKED", 10000);
+    assert.equal(clicked, "CLICKED");
+    const [code] = await once(child, "exit");
+    assert.equal(code, 0, stderr);
+    log("uia-action-smoke-ok");
   });
-  assert.equal(scrollTarget.ok, true, JSON.stringify(scrollTarget.error ?? scrollTarget.evidence));
-  assert.equal(scrollTarget.data.route, "uia");
-  assert.match(scrollTarget.data.targetId, /^uia:/);
-  assert.equal(typeof scrollTarget.data.confidence, "number");
-  assert.equal(scrollTarget.data.stalenessMs, 0);
-  assert.equal(scrollTarget.data.targetWindowEvidence.captureReliable, false);
-  assert.equal(scrollTarget.data.targetWindowEvidence.targetScope, "foreground-or-root");
-  log("uia-resolve-scroll-ok", {
-    targetId: scrollTarget.data.targetId,
-    patterns: scrollTarget.data.uia.supportedPatterns
-  });
-
-  const scrollPreview = await runtime.runTool("target.preview", { targetId: scrollTarget.data.targetId });
-  assert.equal(scrollPreview.ok, true, JSON.stringify(scrollPreview.error ?? scrollPreview.evidence));
-  assert.equal(scrollPreview.data.providerEvidence.captureMethod, "uia");
-  assert.equal(scrollPreview.data.providerEvidence.previewOnly, true);
-  assert.equal(scrollPreview.data.providerEvidence.captureReliable, false);
-  assert.equal(scrollPreview.data.providerEvidence.targetScope, "foreground-or-root");
-  log("uia-preview-scroll-ok", { targetId: scrollPreview.data.targetId });
-
-  const scroll = await runtime.runTool("action.scroll", {
-    targetId: scrollTarget.data.targetId,
-    direction: "down",
-    amount: 1,
-    timeoutMs: 3000
-  });
-  assert.equal(scroll.ok, true, JSON.stringify(scroll.error ?? scroll.evidence));
-  assert.equal(scroll.data.route, "uia");
-  assert.equal(scroll.evidence.pointerMoved, false);
-  log("uia-scroll-ok", { pattern: scroll.evidence.pattern });
-
-  const buttonTarget = await runtime.runTool("target.resolve", {
-    kind: "uia",
-    query: { name: buttonName, controlType: "Button" },
-    timeoutMs: 3000
-  });
-  assert.equal(buttonTarget.ok, true, JSON.stringify(buttonTarget.error ?? buttonTarget.evidence));
-  assert.equal(buttonTarget.data.route, "uia");
-  assert.equal(buttonTarget.data.actionEligible, true);
-  assert.equal(typeof buttonTarget.data.confidence, "number");
-  assert.equal(buttonTarget.data.stalenessMs, 0);
-  assert.equal(buttonTarget.data.targetWindowEvidence.captureReliable, false);
-  assert.equal(buttonTarget.data.targetWindowEvidence.targetScope, "foreground-or-root");
-  log("uia-resolve-button-ok", {
-    targetId: buttonTarget.data.targetId,
-    patterns: buttonTarget.data.uia.supportedPatterns
-  });
-
-  const buttonPreview = await runtime.runTool("target.preview", { targetId: buttonTarget.data.targetId });
-  assert.equal(buttonPreview.ok, true, JSON.stringify(buttonPreview.error ?? buttonPreview.evidence));
-  assert.equal(buttonPreview.data.providerEvidence.captureMethod, "uia");
-  assert.equal(buttonPreview.data.providerEvidence.previewOnly, true);
-  assert.equal(buttonPreview.data.providerEvidence.captureReliable, false);
-  assert.equal(buttonPreview.data.providerEvidence.targetScope, "foreground-or-root");
-  log("uia-preview-button-ok", { targetId: buttonPreview.data.targetId });
-
-  const click = await runtime.runTool("action.click", {
-    targetId: buttonTarget.data.targetId,
-    timeoutMs: 3000
-  });
-  assert.equal(click.ok, true, JSON.stringify(click.error ?? click.evidence));
-  assert.equal(click.data.route, "uia");
-  assert.equal(click.evidence.pointerMoved, false);
-  assert.equal(click.evidence.foregroundChanged, false);
-  log("uia-click-ok", { pattern: click.evidence.pattern });
-
-  const clicked = await stdout.waitForLine((line) => line === "CLICKED", 10000);
-  assert.equal(clicked, "CLICKED");
-  const [code] = await once(child, "exit");
-  assert.equal(code, 0, stderr);
-  log("uia-action-smoke-ok");
 } finally {
-  await runtime?.dispose();
   if (child.exitCode === null) {
     child.kill();
   }

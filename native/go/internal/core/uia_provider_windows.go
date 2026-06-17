@@ -235,12 +235,14 @@ func nativeUiaFindOnce(query JSONObject, windowHandleHash string, includeDesktop
 		if !ok {
 			return nil, fmt.Errorf("windowHandleHash did not match a current top-level window")
 		}
-		return nativeUiaFindInRoot(root, root, "window", "window", query), nil
+		return nativeUiaFindInRoot(root, root, "window", "window", query)
 	}
 
 	foreground, _, _ := procGetForegroundWindow.Call()
 	if foreground != 0 {
-		if match := nativeUiaFindInRoot(foreground, foreground, "foreground", "foreground-or-root", query); match != nil {
+		if match, err := nativeUiaFindInRoot(foreground, foreground, "foreground", "foreground-or-root", query); err != nil {
+			return nil, err
+		} else if match != nil {
 			return match, nil
 		}
 	}
@@ -249,40 +251,53 @@ func nativeUiaFindOnce(query JSONObject, windowHandleHash string, includeDesktop
 	}
 
 	var matched *nativeUiaMatch
-	callback := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if matched != nil {
-			return 0
+	var findErr error
+	err := nativeEnumWindows(func(hwnd uintptr) bool {
+		if matched != nil || findErr != nil {
+			return false
 		}
-		if match := nativeUiaFindInRoot(hwnd, hwnd, "desktop-root", "foreground-or-root", query); match != nil {
+		match, err := nativeUiaFindInRoot(hwnd, hwnd, "desktop-root", "foreground-or-root", query)
+		if err != nil {
+			findErr = err
+			return false
+		}
+		if match != nil {
 			matched = match
-			return 0
+			return false
 		}
-		return 1
+		return true
 	})
-	procEnumWindows.Call(callback, 0)
+	if err != nil {
+		return nil, err
+	}
+	if findErr != nil {
+		return nil, findErr
+	}
 	return matched, nil
 }
 
-func nativeUiaFindInRoot(hwnd uintptr, rootHwnd uintptr, rootScope string, targetScope string, query JSONObject) *nativeUiaMatch {
+func nativeUiaFindInRoot(hwnd uintptr, rootHwnd uintptr, rootScope string, targetScope string, query JSONObject) (*nativeUiaMatch, error) {
 	if nativeUiaElementMatches(hwnd, query) {
-		return &nativeUiaMatch{hwnd: hwnd, rootHwnd: rootHwnd, rootScope: rootScope, targetScope: targetScope}
+		return &nativeUiaMatch{hwnd: hwnd, rootHwnd: rootHwnd, rootScope: rootScope, targetScope: targetScope}, nil
 	}
 	var matched uintptr
-	callback := syscall.NewCallback(func(child uintptr, _ uintptr) uintptr {
+	err := nativeEnumChildWindows(hwnd, func(child uintptr) bool {
 		if matched != 0 {
-			return 0
+			return false
 		}
 		if nativeUiaElementMatches(child, query) {
 			matched = child
-			return 0
+			return false
 		}
-		return 1
+		return true
 	})
-	procEnumChildWindows.Call(hwnd, callback, 0)
-	if matched == 0 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return &nativeUiaMatch{hwnd: matched, rootHwnd: rootHwnd, rootScope: rootScope, targetScope: targetScope}
+	if matched == 0 {
+		return nil, nil
+	}
+	return &nativeUiaMatch{hwnd: matched, rootHwnd: rootHwnd, rootScope: rootScope, targetScope: targetScope}, nil
 }
 
 func nativeUiaElementMatches(hwnd uintptr, query JSONObject) bool {
@@ -545,16 +560,8 @@ func nativeUiaSetOptionalQueryField(query JSONObject, key string, value any) {
 }
 
 func nativeIsTopLevelWindow(hwnd uintptr) bool {
-	var isTopLevel bool
-	callback := syscall.NewCallback(func(candidate uintptr, _ uintptr) uintptr {
-		if candidate == hwnd {
-			isTopLevel = true
-			return 0
-		}
-		return 1
-	})
-	procEnumWindows.Call(callback, 0)
-	return isTopLevel
+	parent, _, _ := procGetParent.Call(hwnd)
+	return parent == 0
 }
 
 func nativeUiaError(code string, message string, query JSONObject) JSONObject {
