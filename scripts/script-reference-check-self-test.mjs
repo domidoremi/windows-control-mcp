@@ -44,7 +44,7 @@ function setupRepo(name, mutate = () => {}) {
       "ps-command:node": "powershell -NoProfile -Command \"node scripts/powershell-command.mjs\"",
       "ps-command:file": "pwsh -NoProfile -Command \"& scripts/command-install.ps1\"",
       "test": "node --test packages/core/dist/test/*.test.js",
-      "start:agent": "node packages/agent/dist/src/cli.js start"
+      "start:agent": "scripts\\windows-control-agent-native.cmd start"
     }
   };
   const files = [

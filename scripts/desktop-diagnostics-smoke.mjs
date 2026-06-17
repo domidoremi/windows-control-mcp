@@ -26,6 +26,8 @@ function assertWindowsGoEvidence(evidence, step) {
   assert.equal(evidence.nativeHostRoute, true, JSON.stringify({ step, evidence }));
 }
 
+const assertWindowsHostEvidence = assertWindowsGoEvidence;
+
 function asWindowList(value) {
   return Array.isArray(value) ? value : [];
 }

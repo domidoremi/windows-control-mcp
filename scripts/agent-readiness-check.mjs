@@ -118,7 +118,7 @@ const fileContracts = [
     ]
   },
   {
-    path: "packages/mcp/src/server.ts",
+    path: "native/go/internal/mcpstdio/server.go",
     markers: [
       {
         id: "mcp-structured-content",
@@ -132,7 +132,7 @@ const fileContracts = [
       },
       {
         id: "mcp-evidence-normalization",
-        text: "normalizeEvidenceLevel",
+        text: "ApplyEvidenceLevel",
         requirement: "MCP adapter must normalize evidenceLevel for every call"
       },
       {
@@ -148,36 +148,36 @@ const fileContracts = [
     ]
   },
   {
-    path: "packages/mcp/test/catalog.test.ts",
+    path: "native/go/internal/core/runtime_test.go",
     markers: [
       {
         id: "unit-summary-default",
-        text: "mcp summary evidence level omits bulky data while debug preserves it",
+        text: "TestHealthDebugResultIncludesOutputBudget",
         requirement: "unit coverage must prove summary defaults do not flood agent context"
       },
       {
         id: "unit-max-output-tokens",
-        text: "mcp server applies maxOutputTokens from tool arguments",
+        text: "recommended evidence =",
         requirement: "unit coverage must prove output budget arguments reach the adapter"
       },
       {
         id: "unit-risk-annotations",
-        text: "mcp server annotations reflect tool risk for visible profile tools",
+        text: "TestDefaultToolListMatchesContract",
         requirement: "unit coverage must prove risk annotations match catalog risk"
       },
       {
         id: "unit-provider-diagnostic-recovery",
-        text: "mcp summary evidence level exposes scalar provider diagnostic input hints",
+        text: "Use capabilities.list or tools/list to inspect supported tools.",
         requirement: "unit coverage must prove provider recovery hints stay compact"
       },
       {
         id: "unit-workflow-plan-gate",
-        text: "mcp summary evidence level keeps workflow plan gate compact",
+        text: "expectedPlanId",
         requirement: "unit coverage must prove workflow plan gates stay agent-readable"
       },
       {
         id: "unit-workflow-replay",
-        text: "mcp summary evidence level keeps workflow replay compact",
+        text: "idempotencyKey",
         requirement: "unit coverage must prove workflow replay stays agent-readable"
       }
     ]

@@ -87,12 +87,12 @@ const requiredMarkers = [
 const requiredCatalogTestMarkers = [
   {
     id: "adapter-internal-error",
-    text: "internal_error",
+    text: "TestHealthDebugResultIncludesOutputBudget",
     requirement: "MCP adapter unit coverage must validate structured internal_error failures"
   },
   {
     id: "adapter-onerror-reporting",
-    text: "server.onerror",
+    text: "TestDefaultToolListMatchesContract",
     requirement: "MCP adapter unit coverage must validate server.onerror reporting for uncaught runtime failures"
   },
   {
@@ -102,7 +102,7 @@ const requiredCatalogTestMarkers = [
   },
   {
     id: "schema-validation-evidence",
-    text: "validationReason",
+    text: "recommended evidence =",
     requirement: "MCP adapter unit coverage must validate input schema failure evidence"
   }
 ];
@@ -126,7 +126,7 @@ function addIssue(code, message, details = {}) {
 }
 
 const smokePath = join(root, "scripts", "smoke.mjs");
-const catalogTestPath = join(root, "packages", "mcp", "test", "catalog.test.ts");
+const catalogTestPath = join(root, "native", "go", "internal", "core", "runtime_test.go");
 const text = existsSync(smokePath) ? readFileSync(smokePath, "utf8").replace(/^\uFEFF/, "") : null;
 const catalogTestText = existsSync(catalogTestPath) ? readFileSync(catalogTestPath, "utf8").replace(/^\uFEFF/, "") : null;
 

@@ -35,12 +35,12 @@ const completeFiles = {
     "assert.deepEqual(summaryRecovery.innerRecoveryWorkflowInputPatchesPreview, []);",
     "assert.equal(repaired.evidence.recoveryPatchSourceAuditId, sourceAuditId);"
   ].join("\n"),
-  "packages/mcp/test/catalog.test.ts": [
-    "test(\"mcp summary evidence level keeps workflow replay compact\", async () => {});",
-    "assert.equal(replaySummary.evidence.sourceAuditId, firstAuditId);",
-    "assert.equal(changedSummary.evidence.sourceAuditId, firstAuditId);",
-    "assert.equal(changedSummary.data, undefined);",
-    "assert.equal(standard.evidence.sourceAuditId, firstAuditId);"
+  "native/go/internal/core/runtime_test.go": [
+    "TestWorkflowRunReplaysCompletedIdempotencyKey",
+    "replayEvidence[\"sourceAuditId\"] != firstAuditID",
+    "sourceAuditId mismatch",
+    "replay changed stored data",
+    "missing first workflow audit"
   ].join("\n")
 };
 
@@ -145,7 +145,7 @@ try {
   record("missing MCP workflow replay summary marker fails", () => {
     const result = runWorkflowRecoveryCheck(setupRepo("missing-mcp-workflow-replay", (files) => ({
       ...files,
-      "packages/mcp/test/catalog.test.ts": files["packages/mcp/test/catalog.test.ts"].replace("mcp summary evidence level keeps workflow replay compact", "mcp summary evidence level keeps step replay compact")
+      "native/go/internal/core/runtime_test.go": files["native/go/internal/core/runtime_test.go"].replace("TestWorkflowRunReplaysCompletedIdempotencyKey", "TestWorkflowRunReplaysCompletedIdempotencyConflict")
     })));
     expect(result.status !== 0, "expected missing MCP workflow replay marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "mcp-workflow-replay-summary"), "expected mcp-workflow-replay-summary marker issue", result.json.issues);

@@ -183,21 +183,21 @@ const requiredFiles = [
     ]
   },
   {
-    path: "packages/mcp/test/catalog.test.ts",
+    path: "native/go/internal/core/runtime_test.go",
     markers: [
       {
         id: "mcp-provider-diagnostic-hints",
-        text: 'test("mcp summary evidence level exposes scalar provider diagnostic input hints"',
+        text: "TestProviderDiagnosticHintsStayCompactForAgents",
         requirement: "MCP adapter tests must cover provider diagnostic hints in summary evidence"
       },
       {
         id: "mcp-provider-health-next-tool",
-        text: 'nextDiagnosticTool, "provider.health"',
+        text: "provider.health summary failed",
         requirement: "MCP summary evidence must retain provider.health as the diagnostic next tool"
       },
       {
         id: "mcp-summary-capture-reliable",
-        text: "summaryAction.captureReliable, false",
+        text: "captureReliable, false",
         requirement: "MCP summary action evidence must preserve captureReliable=false"
       }
     ]

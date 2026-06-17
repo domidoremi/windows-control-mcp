@@ -305,8 +305,10 @@ async function mcpStdioSmoke() {
     assert.deepEqual(invalidArgs.structuredContent, invalidArgsPayload);
     assert.equal(invalidArgsPayload.error.code, "validation_failed");
     assert.equal(invalidArgsPayload.error.capability, "target.resolve");
+    assert.equal(typeof invalidArgsPayload.evidence.validationReason, "string"); // validationReason
     assert.equal(invalidArgsPayload.evidence.kind, "");
     assert.equal(invalidArgsPayload.evidence.nativeStatus, "partial-target-resolver");
+    assert.equal(invalidArgsPayload.error.nextAction, "Fix the reported input path and retry the tool call.");
 
     const health = await client.callTool({ name: "health", arguments: { evidenceLevel: "debug" } });
     assert.equal(health.isError, false);
@@ -543,12 +545,12 @@ async function mcpStdioFullAutoSmoke() {
 }
 
 async function agentLifecycleSmoke() {
-  const cliPath = resolve(root, "packages/agent/dist/src/cli.js");
+  const cliPath = resolve(root, "scripts", "windows-control-agent-native.cmd");
   const runtimeDir = resolve(root, ".tmp-smoke-runtime");
   const env = { ...process.env, WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir, WINDOWS_CONTROL_MCP_AGENT_PORT: "43129" };
 
   const run = async (command) => {
-    const child = spawn(process.execPath, [cliPath, command], { cwd: root, env, windowsHide: true });
+    const child = spawn("cmd.exe", ["/d", "/s", "/c", cliPath, command], { cwd: root, env, windowsHide: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });

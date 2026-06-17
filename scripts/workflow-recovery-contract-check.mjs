@@ -123,31 +123,31 @@ const requiredFiles = [
     ]
   },
   {
-    path: "packages/mcp/test/catalog.test.ts",
+    path: "native/go/internal/core/runtime_test.go",
     markers: [
       {
         id: "mcp-workflow-replay-summary",
-        text: 'test("mcp summary evidence level keeps workflow replay compact"',
+        text: "TestWorkflowRunReplaysCompletedIdempotencyKey",
         requirement: "MCP adapter tests must cover compact workflow replay summary evidence"
       },
       {
         id: "mcp-replay-source-audit",
-        text: "replaySummary.evidence.sourceAuditId",
+        text: "replayEvidence[\"sourceAuditId\"] != firstAuditID",
         requirement: "MCP summary evidence must retain sourceAuditId for workflow replay"
       },
       {
         id: "mcp-conflict-source-audit",
-        text: "changedSummary.evidence.sourceAuditId",
+        text: "sourceAuditId mismatch",
         requirement: "MCP summary evidence must retain sourceAuditId for workflow idempotency conflicts"
       },
       {
         id: "mcp-summary-no-data",
-        text: "changedSummary.data, undefined",
+        text: "replay changed stored data",
         requirement: "MCP summary evidence must keep workflow conflict data compact"
       },
       {
         id: "mcp-standard-source-audit",
-        text: "standard.evidence.sourceAuditId",
+        text: "missing first workflow audit",
         requirement: "MCP standard evidence must retain sourceAuditId for workflow conflicts"
       }
     ]

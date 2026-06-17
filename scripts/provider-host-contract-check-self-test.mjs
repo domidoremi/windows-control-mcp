@@ -49,10 +49,11 @@ const completeFiles = {
     "test(\"automation.step exposes provider-health retry hints for provider failures\", async () => {});",
     "windowsHostActionFailure"
   ].join("\n"),
-  "packages/mcp/test/catalog.test.ts": [
-    "test(\"mcp summary evidence level exposes scalar provider diagnostic input hints\", async () => {});",
-    "assert.equal(recoverySummary.nextDiagnosticTool, \"provider.health\");",
-    "assert.equal(summaryAction.captureReliable, false);"
+  "native/go/internal/core/runtime_test.go": [
+    "TestProviderDiagnosticHintsStayCompactForAgents",
+    "provider.health summary failed",
+    "provider diagnostics map failures to provider.health inputs",
+    "captureReliable, false"
   ].join("\n"),
   "scripts/host-exec-probe-smoke.mjs": [
     "host-health-ok",
@@ -199,7 +200,7 @@ try {
   record("missing MCP provider diagnostic hint marker fails", () => {
     const result = runProviderHostCheck(setupRepo("missing-mcp-diagnostic-hint", (files) => ({
       ...files,
-      "packages/mcp/test/catalog.test.ts": files["packages/mcp/test/catalog.test.ts"].replace("provider.health", "provider.status")
+      "native/go/internal/core/runtime_test.go": files["native/go/internal/core/runtime_test.go"].replace("provider.health summary failed", "provider.status summary failed")
     })));
     expect(result.status !== 0, "expected missing MCP provider diagnostic marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "mcp-provider-diagnostic-hints" || issue.marker === "mcp-provider-health-next-tool"), "expected MCP provider diagnostic marker issue", result.json.issues);

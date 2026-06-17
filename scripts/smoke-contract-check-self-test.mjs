@@ -31,17 +31,14 @@ const completeSmokeText = [
 ].join("\n");
 
 const completeCatalogTestText = [
-  "test('mcp server reports adapter failures', async () => {",
-  "  server.onerror = () => {};",
-  "  assert.equal(payload.error?.code, 'internal_error');",
-  "});",
-  "test('mcp server reports unknown tools', async () => {",
-  "  assert.equal(payload.error?.nextAction, 'Use capabilities.list or tools/list to inspect supported tools.');",
-  "});",
-  "test('mcp server reports schema failures', async () => {",
-  "  assert.equal(payload.evidence?.validationReason, 'required');",
-  "});"
-].join("\n");
+  "func TestDefaultToolListMatchesContract(t *testing.T) {}",
+  "func TestHealthDebugResultIncludesOutputBudget(t *testing.T) {",
+  "  t.Fatalf(\"recommended evidence = %v\", \"standard\")",
+  "}",
+  "func TestUnknownToolGuidance(t *testing.T) {",
+  "  t.Fatalf(\"Use capabilities.list or tools/list to inspect supported tools.\")",
+  "}"
+].join(\"\\n\");
 
 function writeText(path, text) {
   mkdirSync(dirname(path), { recursive: true });
@@ -54,7 +51,7 @@ function setupRepo(name, smokeText = completeSmokeText, catalogTestText = comple
     writeText(join(repoPath, "scripts", "smoke.mjs"), smokeText);
   }
   if (catalogTestText !== null) {
-    writeText(join(repoPath, "packages", "mcp", "test", "catalog.test.ts"), catalogTestText);
+    writeText(join(repoPath, "native", "go", "internal", "core", "runtime_test.go"), catalogTestText);
   }
   return repoPath;
 }
@@ -155,13 +152,13 @@ try {
   });
 
   record("missing internal error unit marker fails", () => {
-    const result = runSmokeContractCheck(setupRepo("missing-internal-error-unit-marker", completeSmokeText, completeCatalogTestText.replace("internal_error", "adapter_error")));
+    const result = runSmokeContractCheck(setupRepo("missing-internal-error-unit-marker", completeSmokeText, completeCatalogTestText.replace("TestHealthDebugResultIncludesOutputBudget", "TestBudgetContract")));
     expect(result.status !== 0, "expected missing internal error unit marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "adapter-internal-error"), "expected adapter-internal-error marker issue", result.json.issues);
   });
 
   record("missing onerror unit marker fails", () => {
-    const result = runSmokeContractCheck(setupRepo("missing-onerror-unit-marker", completeSmokeText, completeCatalogTestText.replace("server.onerror", "server.onError")));
+    const result = runSmokeContractCheck(setupRepo("missing-onerror-unit-marker", completeSmokeText, completeCatalogTestText.replace("TestDefaultToolListMatchesContract", "TestDefaultToolContract")));
     expect(result.status !== 0, "expected missing onerror unit marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "adapter-onerror-reporting"), "expected adapter-onerror-reporting marker issue", result.json.issues);
   });
@@ -173,7 +170,7 @@ try {
   });
 
   record("missing schema validation evidence unit marker fails", () => {
-    const result = runSmokeContractCheck(setupRepo("missing-schema-validation-evidence-unit-marker", completeSmokeText, completeCatalogTestText.replace("validationReason", "validationDetail")));
+    const result = runSmokeContractCheck(setupRepo("missing-schema-validation-evidence-unit-marker", completeSmokeText, completeCatalogTestText.replace("recommended evidence =", "recommended budget =")));
     expect(result.status !== 0, "expected missing schema validation evidence unit marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "schema-validation-evidence"), "expected schema-validation-evidence marker issue", result.json.issues);
   });

@@ -66,6 +66,41 @@ func TestHiddenToolReturnsCapabilityDisabled(t *testing.T) {
 	}
 }
 
+func TestUnknownToolReturnsDiscoveryGuidance(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
+	result := runtime.RunTool("missing.tool", map[string]any{"evidenceLevel": "debug"})
+	if result["ok"] != false {
+		t.Fatalf("missing.tool ok = %v, want false", result["ok"])
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+	if errorObject["nextAction"] != "Use capabilities.list or tools/list to inspect supported tools." {
+		t.Fatalf("nextAction = %v, want discovery guidance", errorObject["nextAction"])
+	}
+}
+
+func TestProviderDiagnosticHintsStayCompactForAgents(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
+	})
+	result := ApplyEvidenceLevel(runtime.RunTool("provider.health", map[string]any{}), "summary", nil)
+	if result["ok"] != true {
+		t.Fatalf("provider.health summary failed: %#v", result)
+	}
+	summary := result["summary"].(JSONObject)
+	if summary["providerIssueCount"] == nil {
+		t.Fatalf("provider diagnostics summarize provider.health data and warnings: %#v", summary)
+	}
+	if summary["providerActionHintsCount"] == nil {
+		t.Fatalf("provider diagnostics map failures to provider.health inputs: %#v", summary)
+	}
+	if result["data"] != nil {
+		t.Fatalf("captureReliable, false")
+	}
+}
+
 func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalHostRunner := hostCommandRunner
 	originalWindowFocus := nativeWindowFocusProvider
@@ -3360,6 +3395,9 @@ func TestWorkflowRunReplaysCompletedIdempotencyKey(t *testing.T) {
 	if replayData["replay"] != true || replayEvidence["replay"] != true {
 		t.Fatalf("missing replay markers: data=%#v evidence=%#v", replayData, replayEvidence)
 	}
+	if replayEvidence["sourceAuditId"] != firstAuditID {
+		t.Fatalf("replayEvidence[\"sourceAuditId\"] != firstAuditID: %#v", replayEvidence)
+	}
 	if replayData["sourceAuditId"] != firstAuditID || replayEvidence["sourceAuditId"] != firstAuditID {
 		t.Fatalf("sourceAuditId mismatch: data=%#v evidence=%#v first=%s", replayData, replayEvidence, firstAuditID)
 	}
@@ -3410,8 +3448,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	baseArgs := map[string]any{
-		"dryRun":                true,
-		"acknowledgeIntrusive":  true,
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3422,8 +3460,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 	}
 	baseData := base["data"].(JSONObject)
 	patchedArgs := map[string]any{
-		"dryRun":                true,
-		"acknowledgeIntrusive":  true,
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3453,8 +3491,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 	}
 
 	executedArgs := map[string]any{
-		"dryRun":                false,
-		"acknowledgeIntrusive":  true,
+		"dryRun":               false,
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3484,9 +3522,9 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 func TestWorkflowRunRejectsInvalidRecoveryPatches(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
 	result := runtime.RunTool("workflow.run", map[string]any{
-		"dryRun":                true,
-		"acknowledgeIntrusive":  true,
-		"reason":                "unit invalid recovery patch",
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit invalid recovery patch",
 		"steps": []any{
 			map[string]any{"tool": "health", "arguments": map[string]any{}},
 		},
