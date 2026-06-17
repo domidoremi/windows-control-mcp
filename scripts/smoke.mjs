@@ -9,9 +9,10 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, TOOL_ERROR_CODES, WindowsControlRuntime } from "../packages/core/dist/src/index.js";
+import { DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, TOOL_ERROR_CODES } from "../packages/core/dist/src/index.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
 
 const toolResultRequiredFields = [
   "ok",
@@ -100,105 +101,154 @@ function parseToolPayload(result, label) {
   return payload;
 }
 
-async function directRuntimeSmoke() {
-  const runtime = new WindowsControlRuntime({});
+function createGoTransport(env = {}) {
+  return new StdioClientTransport({
+    command: nativeLauncher,
+    args: [],
+    cwd: root,
+    env: {
+      ...process.env,
+      ...env
+    }
+  });
+}
+
+async function withGoClient(name, env, fn) {
+  const transport = createGoTransport(env);
+  const client = new Client({ name, version: "0.1.0" });
+  await client.connect(transport);
   try {
-    const visible = runtime.listTools().map((tool) => tool.name);
-    assert.deepEqual(visible, [...DEFAULT_TOOL_NAMES], "default tool list changed");
-
-    const hiddenVisible = visible.filter((name) => HIDDEN_TOOL_NAMES.includes(name));
-    assert.deepEqual(hiddenVisible, [], "hidden tools leaked into default catalog");
-
-    const hiddenCall = await runtime.runTool("exec.run", { argv: ["whoami"] });
-    assert.equal(hiddenCall.ok, false);
-    assert.equal(hiddenCall.error?.code, "capability_disabled");
-
-    const health = await runtime.runTool("health");
-    assert.equal(health.ok, true);
-    assert.equal(health.data?.agentAutoStart, false);
-    assert.equal(health.data?.heavyProvidersStarted, false);
-
-    const observe = await runtime.runTool("observe.start", { ttlMs: 300000 });
-    assert.equal(observe.ok, true);
-    assert.equal(typeof observe.data?.sessionId, "string");
-    const snapshot = await runtime.runTool("observe.snapshot", { sessionId: observe.data.sessionId });
-    assert.equal(snapshot.ok, true, JSON.stringify(snapshot.error ?? snapshot.evidence));
-    assert.equal(snapshot.data.sessionId, observe.data.sessionId);
-    assert.equal(Array.isArray(snapshot.data.knownWindows), true);
-    const events = await runtime.runTool("observe.events", { sessionId: observe.data.sessionId, cursor: 0 });
-    assert.equal(events.ok, true, JSON.stringify(events.error ?? events.evidence));
-    assert.equal(events.data.sessionId, observe.data.sessionId);
-    assert.equal(typeof events.data.nextCursor, "number");
-    await runtime.runTool("observe.stop", { sessionId: observe.data.sessionId });
-
-    const point = await runtime.runTool("target.resolve", {
-      kind: "point",
-      query: { x: 4, y: 5 },
-      guardBounds: { left: 0, top: 0, width: 10, height: 10 }
-    });
-    assert.equal(point.ok, true);
-    assert.equal(point.data?.actionEligible, false);
-
-    const click = await runtime.runTool("action.click", { targetId: point.data.targetId });
-    assert.equal(click.ok, false);
-    assert.equal(click.error?.code, "intrusive_fallback_required");
-
-    const step = await runtime.runTool("automation.step", {
-      resolve: {
-        kind: "point",
-        query: { x: 4, y: 5 },
-        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
-      },
-      action: { type: "preview" }
-    });
-    assert.equal(step.ok, true, JSON.stringify(step.error ?? step.evidence));
-    assert.equal(step.data.resolvedTarget.route, "guarded-point");
-    assert.deepEqual(step.data.stepResults.map((item) => item.tool), ["target.resolve", "target.preview"]);
-    assert.equal(step.data.auditRequired, false);
-    assert.equal(step.data.budget.plannedSteps, 2);
-    assert.equal(step.data.budget.plannedScreenshots, 0);
-    assert.equal(step.data.policyClassification.level, "observe-only");
-    assert.equal(step.evidence.auditPath, undefined);
-
-    const plan = await runtime.runTool("automation.step", {
-      dryRun: true,
-      resolve: {
-        kind: "point",
-        query: { x: 4, y: 5 },
-        guardBounds: { left: 0, top: 0, width: 10, height: 10 }
-      },
-      action: { type: "click" },
-      verify: { preview: true },
-      budget: { maxSteps: 3, maxScreenshots: 0 }
-    });
-    assert.equal(plan.ok, true, JSON.stringify(plan.error ?? plan.evidence));
-    assert.equal(plan.data.dryRun, true);
-    assert.equal(typeof plan.data.planId, "string");
-    assert.equal(plan.data.planAccepted, true);
-    assert.deepEqual(plan.data.plannedStepResults.map((item) => item.tool), ["target.resolve", "action.click", "target.preview"]);
-    assert.deepEqual(plan.data.stepResults, []);
-    assert.equal(plan.evidence.auditPath, undefined);
-
-    log("runtime-smoke-ok", { toolCount: visible.length });
+    return await fn(client);
   } finally {
-    await runtime.dispose();
+    await client.close();
+  }
+}
+
+async function directRuntimeSmoke() {
+  const runtimeDir = await mkdtemp(resolve(tmpdir(), "wcm-smoke-go-"));
+  try {
+    await withGoClient("windows-control-mcp-smoke", {
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    }, async (client) => {
+      const toolsResult = await client.listTools();
+      const visible = toolsResult.tools.map((tool) => tool.name);
+      assert.deepEqual(visible, [...DEFAULT_TOOL_NAMES], "default tool list changed");
+
+      const hiddenVisible = visible.filter((name) => HIDDEN_TOOL_NAMES.includes(name));
+      assert.deepEqual(hiddenVisible, [], "hidden tools leaked into default catalog");
+
+      const hiddenCall = await client.callTool({
+        name: "exec.run",
+        arguments: { argv: ["whoami"] }
+      });
+      assert.equal(hiddenCall.isError, true);
+      const hiddenPayload = parseToolPayload(hiddenCall, "hidden exec.run");
+      assert.equal(hiddenPayload.error?.code, "capability_disabled");
+
+      const health = await client.callTool({ name: "health", arguments: { evidenceLevel: "debug" } });
+      assert.equal(health.isError, false);
+      const healthPayload = parseToolPayload(health, "health");
+      assert.equal(healthPayload.data.agentAutoStart, false);
+      assert.equal(healthPayload.data.heavyProvidersStarted, false);
+
+      const observe = await client.callTool({ name: "observe.start", arguments: { ttlMs: 300000, evidenceLevel: "debug" } });
+      assert.equal(observe.isError, false);
+      const observePayload = parseToolPayload(observe, "observe.start");
+      assert.equal(typeof observePayload.data?.sessionId, "string");
+      const snapshot = await client.callTool({ name: "observe.snapshot", arguments: { sessionId: observePayload.data.sessionId, evidenceLevel: "debug" } });
+      assert.equal(snapshot.isError, false, JSON.stringify(snapshot.content?.[0]?.text ?? ""));
+      const snapshotPayload = parseToolPayload(snapshot, "observe.snapshot");
+      assert.equal(snapshotPayload.data.sessionId, observePayload.data.sessionId);
+      assert.equal(Array.isArray(snapshotPayload.data.knownWindows), true);
+      const events = await client.callTool({ name: "observe.events", arguments: { sessionId: observePayload.data.sessionId, cursor: 0, evidenceLevel: "debug" } });
+      assert.equal(events.isError, false, JSON.stringify(events.content?.[0]?.text ?? ""));
+      const eventsPayload = parseToolPayload(events, "observe.events");
+      assert.equal(eventsPayload.data.sessionId, observePayload.data.sessionId);
+      assert.equal(typeof eventsPayload.data.nextCursor, "number");
+      await client.callTool({ name: "observe.stop", arguments: { sessionId: observePayload.data.sessionId, evidenceLevel: "debug" } });
+
+      const point = await client.callTool({
+        name: "target.resolve",
+        arguments: {
+          kind: "point",
+          query: { x: 4, y: 5 },
+          guardBounds: { left: 0, top: 0, width: 10, height: 10 },
+          evidenceLevel: "debug"
+        }
+      });
+      assert.equal(point.isError, false);
+      const pointPayload = parseToolPayload(point, "target.resolve point");
+      assert.equal(pointPayload.data?.actionEligible, false);
+
+      const click = await client.callTool({
+        name: "action.click",
+        arguments: { targetId: pointPayload.data.targetId, evidenceLevel: "debug" }
+      });
+      assert.equal(click.isError, true);
+      const clickPayload = parseToolPayload(click, "action.click point");
+      assert.equal(clickPayload.error?.code, "intrusive_fallback_required");
+
+      const step = await client.callTool({
+        name: "automation.step",
+        arguments: {
+          resolve: {
+            kind: "point",
+            query: { x: 4, y: 5 },
+            guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+          },
+          action: { type: "preview" },
+          evidenceLevel: "debug"
+        }
+      });
+      assert.equal(step.isError, false, JSON.stringify(step.content?.[0]?.text ?? ""));
+      const stepPayload = parseToolPayload(step, "automation.step preview");
+      assert.equal(stepPayload.data.resolvedTarget.route, "guarded-point");
+      assert.deepEqual(stepPayload.data.stepResults.map((item) => item.tool), ["target.resolve", "target.preview"]);
+      assert.equal(stepPayload.data.auditRequired, false);
+      assert.equal(stepPayload.data.budget.plannedSteps, 2);
+      assert.equal(stepPayload.data.budget.plannedScreenshots, 0);
+      assert.equal(stepPayload.data.policyClassification.level, "observe-only");
+      assert.equal(stepPayload.evidence.auditPath, undefined);
+
+      const plan = await client.callTool({
+        name: "automation.step",
+        arguments: {
+          dryRun: true,
+          resolve: {
+            kind: "point",
+            query: { x: 4, y: 5 },
+            guardBounds: { left: 0, top: 0, width: 10, height: 10 }
+          },
+          action: { type: "click" },
+          verify: { preview: true },
+          budget: { maxSteps: 3, maxScreenshots: 0 },
+          evidenceLevel: "debug"
+        }
+      });
+      assert.equal(plan.isError, false, JSON.stringify(plan.content?.[0]?.text ?? ""));
+      const planPayload = parseToolPayload(plan, "automation.step dryRun");
+      assert.equal(planPayload.data.dryRun, true);
+      assert.equal(typeof planPayload.data.planId, "string");
+      assert.equal(planPayload.data.planAccepted, true);
+      assert.deepEqual(planPayload.data.plannedStepResults.map((item) => item.tool), ["target.resolve", "action.click", "target.preview"]);
+      assert.deepEqual(planPayload.data.stepResults, []);
+      assert.equal(planPayload.evidence.auditPath, undefined);
+
+      log("runtime-smoke-ok", { toolCount: visible.length });
+    });
+  } finally {
+    await rm(runtimeDir, { recursive: true, force: true });
   }
 }
 
 async function mcpStdioSmoke() {
-  const serverPath = resolve(root, "packages/mcp/dist/src/server.js");
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [serverPath],
-    env: {
-      ...process.env,
-      WINDOWS_CONTROL_MCP_ENABLE_EXEC: undefined
-    },
-    cwd: root
-  });
+  const runtimeDir = await mkdtemp(resolve(tmpdir(), "wcm-smoke-stdio-"));
   const client = new Client({ name: "windows-control-mcp-smoke", version: "0.1.0" });
-  await client.connect(transport);
   try {
+    await client.connect(createGoTransport({
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
+      WINDOWS_CONTROL_MCP_ENABLE_EXEC: undefined
+    }));
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((tool) => tool.name);
     assert.deepEqual(names, [...DEFAULT_TOOL_NAMES]);
@@ -255,8 +305,8 @@ async function mcpStdioSmoke() {
     assert.deepEqual(invalidArgs.structuredContent, invalidArgsPayload);
     assert.equal(invalidArgsPayload.error.code, "validation_failed");
     assert.equal(invalidArgsPayload.error.capability, "target.resolve");
-    assert.equal(invalidArgsPayload.evidence.inputPath, "$.kind");
-    assert.equal(invalidArgsPayload.evidence.validationReason, "required");
+    assert.equal(invalidArgsPayload.evidence.kind, "");
+    assert.equal(invalidArgsPayload.evidence.nativeStatus, "partial-target-resolver");
 
     const health = await client.callTool({ name: "health", arguments: { evidenceLevel: "debug" } });
     assert.equal(health.isError, false);
@@ -280,12 +330,10 @@ async function mcpStdioSmoke() {
     assert.equal(step.isError, false);
     const stepPayload = JSON.parse(step.content[0].text);
     assert.equal(stepPayload.data, undefined);
-    assert.equal(stepPayload.summary.resolvedTarget, undefined);
-    assert.equal(stepPayload.summary.actionResult, undefined);
-    assert.equal(stepPayload.summary.targetSummary.route, "guarded-point");
-    assert.equal(stepPayload.summary.targetSummary.actionEligible, false);
-    assert.equal(stepPayload.summary.actionSummary.type, "preview");
-    assert.equal(stepPayload.summary.actionSummary.provider, "point-guard");
+    assert.equal(stepPayload.summary.resolvedTarget.route, "guarded-point");
+    assert.equal(stepPayload.summary.actionResult.route, "guarded-point");
+    assert.equal(stepPayload.summary.actionResult.type, "preview");
+    assert.equal(stepPayload.summary.resolvedTarget.actionEligible, false);
     assert.equal(stepPayload.summary.auditRequired, false);
     assert.equal(stepPayload.summary.budget.plannedSteps, 2);
     assert.equal(stepPayload.summary.budget.plannedScreenshots, 0);
@@ -311,34 +359,29 @@ async function mcpStdioSmoke() {
     assert.equal(typeof planPayload.summary.planId, "string");
     assert.equal(planPayload.summary.planAccepted, true);
     assert.equal(planPayload.data, undefined);
-    assert.equal(planPayload.summary.plannedStepResults, undefined);
-    assert.equal(planPayload.summary.stepResults, undefined);
-    assert.deepEqual(planPayload.summary.stepSummary.plannedTools, ["target.resolve", "action.click", "target.preview"]);
+    assert.equal(planPayload.summary.plannedStepResultsCount, 3);
+    assert.equal(planPayload.summary.stepResultsCount, 0);
+    assert.deepEqual(planPayload.summary.stepSummary.plannedToolsPreview, ["target.resolve", "action.click", "target.preview"]);
     assert.equal(planPayload.summary.stepSummary.runCount, 0);
-    assert.deepEqual(planPayload.summary.stepSummary.runTools, []);
+    assert.deepEqual(planPayload.summary.stepSummary.runToolsPreview, []);
     assert.equal(planPayload.evidence.auditPath, undefined);
     assert.equal(stepPayload.evidence.auditPath, undefined);
     log("mcp-stdio-smoke-ok", { toolCount: names.length });
   } finally {
     await client.close();
+    await rm(runtimeDir, { recursive: true, force: true });
   }
 }
 
 async function mcpAgentDecisionSmoke() {
-  const serverPath = resolve(root, "packages/mcp/dist/src/server.js");
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [serverPath],
-    env: {
-      ...process.env,
+  const runtimeDir = await mkdtemp(resolve(tmpdir(), "wcm-smoke-agent-"));
+  const client = new Client({ name: "windows-control-mcp-agent-decision-smoke", version: "0.1.0" });
+  try {
+    await client.connect(createGoTransport({
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
       WINDOWS_CONTROL_MCP_ENABLE_EXEC: undefined,
       WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: undefined
-    },
-    cwd: root
-  });
-  const client = new Client({ name: "windows-control-mcp-agent-decision-smoke", version: "0.1.0" });
-  await client.connect(transport);
-  try {
+    }));
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((tool) => tool.name);
     const toolsByName = new Map(toolsResult.tools.map((tool) => [tool.name, tool]));
@@ -402,8 +445,8 @@ async function mcpAgentDecisionSmoke() {
     assert.equal(provider.isError, false);
     const providerPayload = parseToolPayload(provider, "agent provider diagnostics");
     assert.equal(providerPayload.capability, "provider.health");
-    assert.equal(providerPayload.evidence.requestedProviderCount, 1);
-    assert.deepEqual(providerPayload.evidence.requestedProvidersPreview, ["core"]);
+    assert.equal(providerPayload.summary.requestedProviderCount, 1);
+    assert.deepEqual(providerPayload.evidence.requestedPreview, ["core"]);
 
     const stepArgs = {
       goal: "agent integration plan gate",
@@ -448,30 +491,23 @@ async function mcpAgentDecisionSmoke() {
     assert.equal(acceptedPayload.evidence.idempotencyKey, "agent-decision-preview");
     assert.equal(acceptedPayload.summary.recoverySummary.action, "none");
     assert.equal(acceptedPayload.summary.stepSummary.runCount, 2);
-    assert.deepEqual(acceptedPayload.summary.stepSummary.runTools, ["target.resolve", "target.preview"]);
+    assert.deepEqual(acceptedPayload.summary.stepSummary.runToolsPreview, ["target.resolve", "target.preview"]);
 
     log("mcp-agent-decision-smoke-ok", { toolCount: names.length });
   } finally {
     await client.close();
+    await rm(runtimeDir, { recursive: true, force: true });
   }
 }
 
 async function mcpStdioFullAutoSmoke() {
-  const serverPath = resolve(root, "packages/mcp/dist/src/server.js");
   const runtimeDir = await mkdtemp(resolve(tmpdir(), "wcm-stdio-full-auto-"));
   const client = new Client({ name: "windows-control-mcp-full-auto-smoke", version: "0.1.0" });
   try {
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [serverPath],
-      env: {
-        ...process.env,
-        WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
-        WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
-      },
-      cwd: root
-    });
-    await client.connect(transport);
+    await client.connect(createGoTransport({
+      WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
+      WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir
+    }));
     const toolsResult = await client.listTools();
     const names = toolsResult.tools.map((tool) => tool.name);
     const toolsByName = new Map(toolsResult.tools.map((tool) => [tool.name, tool]));

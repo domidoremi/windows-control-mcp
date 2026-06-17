@@ -71,10 +71,14 @@ function resolveGoCommand(lookup) {
 
 const allowedProfiles = new Set(["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
 const allowedHostTransports = new Set(["named-pipe", "exec-probe"]);
-const serverEntryMarkers = [
+const requiredServerEntryMarkers = [
   { key: "nativeGoDirectory", pattern: "..\\native\\go" },
-  { key: "nativeGoEntrypoint", pattern: "cmd\\windows-control-mcp-native\\main.go" },
-  { key: "goRunEntrypoint", pattern: "go run ./cmd/windows-control-mcp-native" }
+  { key: "nativeGoEntrypoint", pattern: "cmd\\windows-control-mcp-native\\main.go" }
+];
+const alternateServerEntryMarkers = [
+  { key: "goRunEntrypoint", pattern: "go run ./cmd/windows-control-mcp-native" },
+  { key: "goCommandLauncher", pattern: "GO_COMMAND" },
+  { key: "goRunLauncher", pattern: "run ./cmd/windows-control-mcp-native" }
 ];
 const issues = [];
 const nextActions = [];
@@ -344,7 +348,7 @@ function inspectServerEntry(path) {
     isFile: false,
     sizeBytes: null,
     valid: false,
-    missingMarkers: serverEntryMarkers.map((marker) => marker.key),
+    missingMarkers: requiredServerEntryMarkers.map((marker) => marker.key).concat("launcherCommand"),
     goCommand,
     goCommandCandidates,
     goCommandResolvedFromPath: !goCommandLookupError
@@ -361,9 +365,14 @@ function inspectServerEntry(path) {
   }
   try {
     const text = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
-    status.missingMarkers = serverEntryMarkers
+    const missingMarkers = requiredServerEntryMarkers
       .filter((marker) => !text.includes(marker.pattern))
       .map((marker) => marker.key);
+    const hasLauncherMarker = alternateServerEntryMarkers.some((marker) => text.includes(marker.pattern));
+    if (!hasLauncherMarker) {
+      missingMarkers.push("launcherCommand");
+    }
+    status.missingMarkers = missingMarkers;
     status.valid = status.missingMarkers.length === 0;
   } catch (error) {
     status.readError = error instanceof Error ? error.message : String(error);

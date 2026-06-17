@@ -12,6 +12,9 @@ import (
 )
 
 func (runtime *Runtime) adminRequest(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	if blocked := runtime.intrusiveSystemActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
 	reason := strings.TrimSpace(stringValue(args["reason"], ""))
 	if reason == "" && IsTrustedFullAuto(runtime.env) {
 		reason = fullAutoReason(tool, runtime.env)

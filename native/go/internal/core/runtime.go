@@ -2096,6 +2096,10 @@ func (runtime *Runtime) intrusiveGoWindowActionPreflight(tool ToolDefinition, st
 	return runtime.intrusiveActionPreflight(tool, startedAt, args, runtime.intrusiveGoWindowActionPreflightFailure)
 }
 
+func (runtime *Runtime) intrusiveSystemActionPreflight(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	return runtime.intrusiveActionPreflight(tool, startedAt, args, runtime.intrusiveSystemActionPreflightFailure)
+}
+
 func (runtime *Runtime) intrusiveActionPreflight(tool ToolDefinition, startedAt int64, args JSONObject, preflightFailure intrusivePreflightFailureFunc) JSONObject {
 	if IsToolEnabledByProfile(tool, runtime.env) {
 		return nil
@@ -2106,9 +2110,11 @@ func (runtime *Runtime) intrusiveActionPreflight(tool ToolDefinition, startedAt 
 	if strings.TrimSpace(stringValue(args["reason"], "")) == "" {
 		return preflightFailure(tool, startedAt, "reason", "reason", nil, false, nil, tool.Name+" requires a reason.", "Provide a concise reason for the intrusive operation.")
 	}
-	requiredImpact := requiredIntrusiveImpact(tool)
-	if !stringSet(stringSlice(args["expectedImpact"]))[requiredImpact] {
-		return preflightFailure(tool, startedAt, "expectedImpact", "expectedImpact", requiredImpact, true, requiredImpact, tool.Name+" requires expectedImpact to include "+requiredImpact+".", "Add the required expectedImpact after reviewing the visible side effect.")
+	if tool.Risk == RiskIntrusive {
+		requiredImpact := requiredIntrusiveImpact(tool)
+		if !stringSet(stringSlice(args["expectedImpact"]))[requiredImpact] {
+			return preflightFailure(tool, startedAt, "expectedImpact", "expectedImpact", requiredImpact, true, requiredImpact, tool.Name+" requires expectedImpact to include "+requiredImpact+".", "Add the required expectedImpact after reviewing the visible side effect.")
+		}
 	}
 	return nil
 }
@@ -2182,6 +2188,43 @@ func (runtime *Runtime) intrusiveGoWindowActionPreflightFailure(tool ToolDefinit
 		"nativeStatus":       "go-win32-intrusive-action-gated",
 		"nativeRuntime":      "go",
 		"nativeHostRoute":    true,
+		"acknowledgementVia": "tool-arguments",
+	}
+	if requiredImpact != nil {
+		evidence["requiredImpact"] = requiredImpact
+	}
+	return Failure(tool, startedAt, "intrusive_ack_required", message, nextAction, evidence, true)
+}
+
+func (runtime *Runtime) intrusiveSystemActionPreflightFailure(tool ToolDefinition, startedAt int64, reason string, nextInputPath string, nextInputValue any, nextInputFeasible bool, requiredImpact any, message string, nextAction string) JSONObject {
+	planSummary := JSONObject{"status": "plan-blocked", "readyToRun": false, "willExecute": false, "blockedReason": reason, "recommendedAction": "submit-plan"}
+	auditSummary := JSONObject{"state": "skipped-plan-blocked", "required": false, "willWrite": false, "written": false, "reason": reason}
+	recoverySummary := JSONObject{
+		"status":            "recommended",
+		"action":            "submit-plan",
+		"recoveryState":     "ready-to-submit",
+		"nextTool":          "same-tool",
+		"nextEvidenceLevel": "summary",
+		"retryable":         true,
+		"reason":            reason,
+		"nextPlanRequired":  false,
+		"nextInputPath":     nextInputPath,
+		"nextInputValue":    nextInputValue,
+		"nextInputFeasible": nextInputFeasible,
+		"nextRetryClass":    "input-refinement",
+	}
+	executionSummary := JSONObject{"state": "blocked", "serial": true, "plannedSteps": 1, "stepsRun": 0, "stoppedAt": nil, "failedStep": tool.Name, "errorCode": "intrusive_ack_required"}
+	evidence := JSONObject{
+		"risk":               tool.Risk,
+		"automationProfile":  ResolveAutomationProfile(runtime.env),
+		"trustedFullAuto":    IsTrustedFullAuto(runtime.env),
+		"planSummary":        planSummary,
+		"auditSummary":       auditSummary,
+		"recoverySummary":    recoverySummary,
+		"executionSummary":   executionSummary,
+		"provider":           tool.Provider,
+		"nativeStatus":       "system-intrusive-action-gated",
+		"nativeRuntime":      "go",
 		"acknowledgementVia": "tool-arguments",
 	}
 	if requiredImpact != nil {
@@ -3411,6 +3454,9 @@ func (runtime *Runtime) automationStepBudgetFailure(tool ToolDefinition, started
 }
 
 func (runtime *Runtime) workflowRun(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+	if blocked := runtime.intrusiveSystemActionPreflight(tool, startedAt, args); blocked != nil {
+		return blocked
+	}
 	plan, planErr := buildWorkflowPlan(args)
 	if planErr != nil {
 		return Failure(tool, startedAt, "validation_failed", stringValue(planErr["message"], "workflow.run plan validation failed."), stringValue(planErr["nextAction"], "Fix the workflow.run arguments."), JSONObject{"automationProfile": ResolveAutomationProfile(runtime.env)}, true)

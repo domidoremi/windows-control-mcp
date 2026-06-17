@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 
-import { WindowsControlRuntime } from "../packages/core/dist/src/index.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 function encodeFrame(text) {
   const payload = Buffer.from(text, "utf8");
@@ -45,6 +50,7 @@ function decodeFrame(buffer) {
 }
 
 async function startMockCdp() {
+  const sockets = new Set();
   let pages = [
     {
       id: "page-1",
@@ -75,6 +81,9 @@ async function startMockCdp() {
   });
 
   server.on("upgrade", (request, socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
     const key = request.headers["sec-websocket-key"];
     const accept = createHash("sha1")
       .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
@@ -155,87 +164,173 @@ async function startMockCdp() {
       webSocketDebuggerUrl: page.webSocketDebuggerUrl || `ws://127.0.0.1:${port}/devtools/page/${page.id}`
     }));
   };
+  server.closeActiveSockets = () => {
+    for (const socket of sockets) {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore best-effort cleanup in smoke test
+      }
+    }
+    sockets.clear();
+  };
   return server;
 }
 
+const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
+
+function createTransport(env) {
+  return new StdioClientTransport({
+    command: nativeLauncher,
+    args: [],
+    cwd: root,
+    env: {
+      ...process.env,
+      ...env
+    }
+  });
+}
+
+async function withClient(name, env, fn) {
+  const transport = createTransport(env);
+  const client = new Client({ name, version: "0.1.0" });
+  await client.connect(transport);
+  try {
+    return await fn(client);
+  } finally {
+    await client.close();
+  }
+}
+
+function parsePayload(result, label) {
+  const first = Array.isArray(result.content) ? result.content[0] : null;
+  assert.equal(first?.type, "text", `${label} content type`);
+  const payload = JSON.parse(first?.text ?? "{}");
+  assert.deepEqual(result.structuredContent, payload, `${label} structuredContent parity`);
+  return payload;
+}
+
 const server = await startMockCdp();
+const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-dom-provider-"));
 try {
   const port = server.address().port;
-  const runtime = new WindowsControlRuntime({
+  await withClient("windows-control-mcp-dom-provider", {
+    WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
     WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER: "1",
     WINDOWS_CONTROL_MCP_CDP_ENDPOINT: `http://127.0.0.1:${port}`
+  }, async (client) => {
+    const provider = await client.callTool({
+      name: "provider.health",
+      arguments: { providers: ["dom"], evidenceLevel: "debug" }
+    });
+    assert.equal(provider.isError, false);
+    const providerPayload = parsePayload(provider, "provider.health dom");
+    assert.equal(providerPayload.data.providers[0].status, "available");
+    console.log(JSON.stringify({ step: "dom-health-ok", pageCount: providerPayload.data.providers[0].evidence.pageCount }));
+
+    const found = await client.callTool({
+      name: "dom.find",
+      arguments: { selector: "#save", text: "Save", evidenceLevel: "debug" }
+    });
+    assert.equal(found.isError, false);
+    const foundPayload = parsePayload(found, "dom.find");
+    assert.equal(foundPayload.data.target.route, "dom");
+    assert.equal(foundPayload.data.target.bounds.width, 80);
+    console.log(JSON.stringify({ step: "dom-find-ok", targetId: foundPayload.data.target.targetId }));
+
+    const resolved = await client.callTool({
+      name: "target.resolve",
+      arguments: {
+        kind: "dom",
+        query: { selector: "#save", text: "Save" },
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(resolved.isError, false);
+    const resolvedPayload = parsePayload(resolved, "target.resolve dom");
+    assert.equal(resolvedPayload.data.route, "dom");
+    assert.equal(resolvedPayload.data.actionEligible, true);
+    console.log(JSON.stringify({ step: "dom-resolve-ok", targetId: resolvedPayload.data.targetId }));
+
+    const clicked = await client.callTool({
+      name: "action.click",
+      arguments: { targetId: resolvedPayload.data.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(clicked.isError, false);
+    const clickedPayload = parsePayload(clicked, "action.click dom");
+    assert.equal(clickedPayload.data.route, "dom");
+    assert.equal(clickedPayload.data.action.action, "click");
+    assert.equal(clickedPayload.evidence.pointerMoved, false);
+    console.log(JSON.stringify({ step: "dom-click-ok", targetId: clickedPayload.data.targetId }));
+
+    const scrolled = await client.callTool({
+      name: "action.scroll",
+      arguments: {
+        targetId: resolvedPayload.data.targetId,
+        direction: "down",
+        amount: 2,
+        evidenceLevel: "debug"
+      }
+    });
+    assert.equal(scrolled.isError, false);
+    const scrolledPayload = parsePayload(scrolled, "action.scroll dom");
+    assert.equal(scrolledPayload.data.route, "dom");
+    assert.equal(scrolledPayload.data.action.action, "scroll");
+    assert.equal(scrolledPayload.evidence.pointerMoved, false);
+    console.log(JSON.stringify({ step: "dom-scroll-ok", targetId: scrolledPayload.data.targetId }));
+
+    const captured = await client.callTool({
+      name: "screenshot.capture",
+      arguments: { targetId: resolvedPayload.data.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(captured.isError, false);
+    const capturedPayload = parsePayload(captured, "screenshot.capture dom");
+    assert.equal(capturedPayload.data.captureMethod, "cdp-page-capture");
+    assert.equal(capturedPayload.data.captureReliable, true);
+    assert.equal(capturedPayload.data.fallbackRequired, false);
+    console.log(JSON.stringify({ step: "dom-capture-ok", bytes: capturedPayload.data.bytes }));
+
+    server.setPages([
+      { id: "page-1", title: "Mock Page", url: "https://example.test/" },
+      { id: "page-2", title: "Other Page", url: "https://example.test/other" }
+    ]);
+    const ambiguous = await client.callTool({
+      name: "dom.find",
+      arguments: { selector: "#save", text: "Save", evidenceLevel: "debug" }
+    });
+    assert.equal(ambiguous.isError, true);
+    const ambiguousPayload = parsePayload(ambiguous, "dom.find ambiguous");
+    assert.equal(ambiguousPayload.error.code, "validation_failed");
+    console.log(JSON.stringify({ step: "dom-ambiguous-page-block-ok", pageCount: ambiguousPayload.evidence.pageCount }));
+
+    const constrained = await client.callTool({
+      name: "dom.find",
+      arguments: { selector: "#save", text: "Save", pageId: "page-1", evidenceLevel: "debug" }
+    });
+    assert.equal(constrained.isError, false);
+    const constrainedPayload = parsePayload(constrained, "dom.find constrained");
+    assert.equal(constrainedPayload.data.target.page.id, "page-1");
+    console.log(JSON.stringify({ step: "dom-page-constraint-ok", targetId: constrainedPayload.data.target.targetId }));
+
+    server.setPages([
+      { id: "page-2", title: "Other Page", url: "https://example.test/other" }
+    ]);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1050));
+    const staleCapture = await client.callTool({
+      name: "screenshot.capture",
+      arguments: { targetId: constrainedPayload.data.target.targetId, evidenceLevel: "debug" }
+    });
+    assert.equal(staleCapture.isError, true);
+    const staleCapturePayload = parsePayload(staleCapture, "screenshot.capture stale dom");
+    assert.equal(staleCapturePayload.error.code, "stale_target");
+    assert.equal(staleCapturePayload.evidence.captureReliable, false);
+    console.log(JSON.stringify({ step: "dom-stale-page-block-ok", code: staleCapturePayload.error.code }));
+
+    console.log(JSON.stringify({ step: "dom-provider-smoke-ok" }));
   });
-
-  const provider = await runtime.runTool("provider.health", { providers: ["dom"] });
-  assert.equal(provider.ok, true);
-  assert.equal(provider.data.providers[0].status, "available");
-  console.log(JSON.stringify({ step: "dom-health-ok", pageCount: provider.data.providers[0].evidence.pageCount }));
-
-  const found = await runtime.runTool("dom.find", { selector: "#save", text: "Save" });
-  assert.equal(found.ok, true);
-  assert.equal(found.data.target.route, "dom");
-  assert.equal(found.data.target.bounds.width, 80);
-  console.log(JSON.stringify({ step: "dom-find-ok", targetId: found.data.target.targetId }));
-
-  const resolved = await runtime.runTool("target.resolve", {
-    kind: "dom",
-    query: { selector: "#save", text: "Save" }
-  });
-  assert.equal(resolved.ok, true);
-  assert.equal(resolved.data.route, "dom");
-  assert.equal(resolved.data.actionEligible, true);
-  console.log(JSON.stringify({ step: "dom-resolve-ok", targetId: resolved.data.targetId }));
-
-  const clicked = await runtime.runTool("action.click", { targetId: resolved.data.targetId });
-  assert.equal(clicked.ok, true);
-  assert.equal(clicked.data.route, "dom");
-  assert.equal(clicked.data.action.action, "click");
-  assert.equal(clicked.evidence.pointerMoved, false);
-  console.log(JSON.stringify({ step: "dom-click-ok", targetId: clicked.data.targetId }));
-
-  const scrolled = await runtime.runTool("action.scroll", {
-    targetId: resolved.data.targetId,
-    direction: "down",
-    amount: 2
-  });
-  assert.equal(scrolled.ok, true);
-  assert.equal(scrolled.data.route, "dom");
-  assert.equal(scrolled.data.action.action, "scroll");
-  assert.equal(scrolled.evidence.pointerMoved, false);
-  console.log(JSON.stringify({ step: "dom-scroll-ok", targetId: scrolled.data.targetId }));
-
-  const captured = await runtime.runTool("screenshot.capture", { targetId: resolved.data.targetId });
-  assert.equal(captured.ok, true);
-  assert.equal(captured.data.captureMethod, "cdp-page-capture");
-  assert.equal(captured.data.captureReliable, true);
-  assert.equal(captured.data.fallbackRequired, false);
-  console.log(JSON.stringify({ step: "dom-capture-ok", bytes: captured.data.bytes }));
-
-  server.setPages([
-    { id: "page-1", title: "Mock Page", url: "https://example.test/" },
-    { id: "page-2", title: "Other Page", url: "https://example.test/other" }
-  ]);
-  const ambiguous = await runtime.runTool("dom.find", { selector: "#save", text: "Save" });
-  assert.equal(ambiguous.ok, false);
-  assert.equal(ambiguous.error.code, "validation_failed");
-  console.log(JSON.stringify({ step: "dom-ambiguous-page-block-ok", pageCount: ambiguous.evidence.pageCount }));
-
-  const constrained = await runtime.runTool("dom.find", { selector: "#save", text: "Save", pageId: "page-1" });
-  assert.equal(constrained.ok, true);
-  assert.equal(constrained.data.target.page.id, "page-1");
-  console.log(JSON.stringify({ step: "dom-page-constraint-ok", targetId: constrained.data.target.targetId }));
-
-  server.setPages([
-    { id: "page-2", title: "Other Page", url: "https://example.test/other" }
-  ]);
-  await new Promise((resolve) => setTimeout(resolve, 1050));
-  const staleCapture = await runtime.runTool("screenshot.capture", { targetId: constrained.data.target.targetId });
-  assert.equal(staleCapture.ok, false);
-  assert.equal(staleCapture.error.code, "stale_target");
-  assert.equal(staleCapture.evidence.captureReliable, false);
-  console.log(JSON.stringify({ step: "dom-stale-page-block-ok", code: staleCapture.error.code }));
-
-  console.log(JSON.stringify({ step: "dom-provider-smoke-ok" }));
 } finally {
+  server.closeActiveSockets?.();
   await new Promise((resolve) => server.close(resolve));
+  await rm(runtimeDir, { recursive: true, force: true });
 }

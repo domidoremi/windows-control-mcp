@@ -1427,9 +1427,22 @@ func TestAdminRequestWritesPendingRequestAndAuditRecord(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":          runtimeDir,
 	})
 
-	missingReason := runtime.RunTool("admin.request", map[string]any{"action": "inspect service state"})
-	if missingReason["ok"] != false || missingReason["error"].(JSONObject)["code"] != "validation_failed" {
-		t.Fatalf("admin.request without reason should fail: %#v", missingReason)
+	missingAck := runtime.RunTool("admin.request", map[string]any{"action": "inspect service state"})
+	if missingAck["ok"] != false || missingAck["error"].(JSONObject)["code"] != "intrusive_ack_required" {
+		t.Fatalf("admin.request without acknowledgement should fail: %#v", missingAck)
+	}
+	missingAckEvidence := missingAck["evidence"].(JSONObject)
+	missingAckRecovery := missingAckEvidence["recoverySummary"].(JSONObject)
+	if missingAckEvidence["nativeStatus"] != "system-intrusive-action-gated" || missingAckRecovery["nextInputPath"] != "acknowledgeIntrusive" {
+		t.Fatalf("unexpected admin.request missing acknowledgement evidence: %#v", missingAckEvidence)
+	}
+
+	missingReason := runtime.RunTool("admin.request", map[string]any{
+		"action":               "inspect service state",
+		"acknowledgeIntrusive": true,
+	})
+	if missingReason["ok"] != false || missingReason["error"].(JSONObject)["code"] != "intrusive_ack_required" {
+		t.Fatalf("admin.request without reason should fail intrusive preflight: %#v", missingReason)
 	}
 
 	result := runtime.RunTool("admin.request", map[string]any{
@@ -1538,9 +1551,22 @@ func TestClipboardTextLengthUsesUTF16CodeUnits(t *testing.T) {
 
 func TestExecRunUsesArgvOnlyAndWritesAuditRecord(t *testing.T) {
 	runtimeDir := t.TempDir()
-	invalid := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_EXEC": "1"}).RunTool("exec.run", map[string]any{"argv": []any{}})
+	missingAck := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_EXEC": "1"}).RunTool("exec.run", map[string]any{"argv": []any{}})
+	if missingAck["ok"] != false || missingAck["error"].(JSONObject)["code"] != "intrusive_ack_required" {
+		t.Fatalf("exec.run without acknowledgement should fail intrusive preflight: %#v", missingAck)
+	}
+	missingAckEvidence := missingAck["evidence"].(JSONObject)
+	if missingAckEvidence["nativeStatus"] != "system-intrusive-action-gated" || missingAckEvidence["provider"] != "exec" {
+		t.Fatalf("unexpected exec.run preflight evidence: %#v", missingAckEvidence)
+	}
+
+	invalid := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_EXEC": "1"}).RunTool("exec.run", map[string]any{
+		"argv":                 []any{},
+		"acknowledgeIntrusive": true,
+		"reason":               "unit test invalid argv",
+	})
 	if invalid["ok"] != false || invalid["error"].(JSONObject)["code"] != "validation_failed" {
-		t.Fatalf("empty argv should fail validation: %#v", invalid)
+		t.Fatalf("empty argv should fail validation after acknowledgement: %#v", invalid)
 	}
 
 	originalRunner := argvRunner
@@ -1566,8 +1592,9 @@ func TestExecRunUsesArgvOnlyAndWritesAuditRecord(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	result := runtime.RunTool("exec.run", map[string]any{
-		"argv":   []any{"node", "-e", "console.log('argv-only')"},
-		"reason": "unit test",
+		"argv":                 []any{"node", "-e", "console.log('argv-only')"},
+		"acknowledgeIntrusive": true,
+		"reason":               "unit test",
 	})
 	if result["ok"] != true {
 		t.Fatalf("exec.run failed: %#v", result)
@@ -3095,8 +3122,23 @@ func TestWorkflowRunDryRunPlansWhenEnabled(t *testing.T) {
 		},
 	}
 	result := runtime.RunTool("workflow.run", args)
+	if result["ok"] != false {
+		t.Fatalf("workflow.run dryRun without acknowledgement should fail: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "intrusive_ack_required" {
+		t.Fatalf("error code = %v, want intrusive_ack_required", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if evidence["nativeStatus"] != "system-intrusive-action-gated" || evidence["provider"] != "workflow" || recovery["nextInputPath"] != "acknowledgeIntrusive" {
+		t.Fatalf("unexpected workflow preflight evidence: %#v", evidence)
+	}
+	args["acknowledgeIntrusive"] = true
+	args["reason"] = "unit workflow dry-run"
+	result = runtime.RunTool("workflow.run", args)
 	if result["ok"] != true {
-		t.Fatalf("workflow.run dryRun failed: %#v", result)
+		t.Fatalf("workflow.run dryRun failed after acknowledgement: %#v", result)
 	}
 	data := result["data"].(JSONObject)
 	if data["dryRun"] != true {
@@ -3109,9 +3151,9 @@ func TestWorkflowRunDryRunPlansWhenEnabled(t *testing.T) {
 	if summary["plannedCount"] != 2 || summary["runCount"] != 0 {
 		t.Fatalf("unexpected step summary: %#v", summary)
 	}
-	recovery := data["recoverySummary"].(JSONObject)
-	if recovery["action"] != "submit-plan" || recovery["nextInputValue"] != data["planId"] {
-		t.Fatalf("unexpected recovery summary: %#v", recovery)
+	planRecovery := data["recoverySummary"].(JSONObject)
+	if planRecovery["action"] != "submit-plan" || planRecovery["nextInputValue"] != data["planId"] {
+		t.Fatalf("unexpected recovery summary: %#v", planRecovery)
 	}
 	execution := data["executionSummary"].(JSONObject)
 	if execution["state"] != "dry-run" || execution["stepsRun"] != 0 {
@@ -3127,6 +3169,7 @@ func TestWorkflowRunExecutesSafeSerialStepsAndWritesAudit(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	args := map[string]any{
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "health", "arguments": map[string]any{}},
 			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{}},
@@ -3196,7 +3239,8 @@ func TestWorkflowRunReplaysCompletedIdempotencyKey(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	args := map[string]any{
-		"idempotencyKey": "idem-workflow-unit",
+		"idempotencyKey":       "idem-workflow-unit",
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-replay"}, "reason": "unit workflow step"}},
 		},
@@ -3278,7 +3322,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	baseArgs := map[string]any{
-		"dryRun": true,
+		"dryRun":                true,
+		"acknowledgeIntrusive":  true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3289,7 +3334,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 	}
 	baseData := base["data"].(JSONObject)
 	patchedArgs := map[string]any{
-		"dryRun": true,
+		"dryRun":                true,
+		"acknowledgeIntrusive":  true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3319,7 +3365,8 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 	}
 
 	executedArgs := map[string]any{
-		"dryRun": false,
+		"dryRun":                false,
+		"acknowledgeIntrusive":  true,
 		"steps": []any{
 			map[string]any{"tool": "exec.run", "arguments": map[string]any{"argv": []any{"unit", "workflow-patch"}, "cwd": "before", "reason": "unit workflow patch"}},
 		},
@@ -3349,7 +3396,9 @@ func TestWorkflowRunAppliesRecoveryPatchesBeforePlanningAndExecution(t *testing.
 func TestWorkflowRunRejectsInvalidRecoveryPatches(t *testing.T) {
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
 	result := runtime.RunTool("workflow.run", map[string]any{
-		"dryRun": true,
+		"dryRun":                true,
+		"acknowledgeIntrusive":  true,
+		"reason":                "unit invalid recovery patch",
 		"steps": []any{
 			map[string]any{"tool": "health", "arguments": map[string]any{}},
 		},
@@ -3381,6 +3430,7 @@ func TestWorkflowRunLiftsInnerRecoveryHintsFromFailedStep(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":     runtimeDir,
 	})
 	result := runtime.RunTool("workflow.run", map[string]any{
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{
 				"tool": "automation.step",
@@ -3421,7 +3471,9 @@ func TestWorkflowRunRejectsIdempotencyKeyBoundToDifferentPlan(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":     runtimeDir,
 	})
 	firstArgs := map[string]any{
-		"idempotencyKey": "idem-conflict-unit",
+		"idempotencyKey":       "idem-conflict-unit",
+		"acknowledgeIntrusive": true,
+		"reason":               "unit workflow idempotency",
 		"steps": []any{
 			map[string]any{"tool": "health", "arguments": map[string]any{}},
 		},
@@ -3431,7 +3483,9 @@ func TestWorkflowRunRejectsIdempotencyKeyBoundToDifferentPlan(t *testing.T) {
 		t.Fatalf("initial workflow.run failed: %#v", first)
 	}
 	changed := runtime.RunTool("workflow.run", map[string]any{
-		"idempotencyKey": "idem-conflict-unit",
+		"idempotencyKey":       "idem-conflict-unit",
+		"acknowledgeIntrusive": true,
+		"reason":               "unit workflow idempotency changed plan",
 		"steps": []any{
 			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{}},
 		},
@@ -3465,6 +3519,7 @@ func TestWorkflowRunStopsOnFailedStepAndWritesFailureAudit(t *testing.T) {
 		"WINDOWS_CONTROL_MCP_RUNTIME_DIR":        runtimeDir,
 	})
 	result := runtime.RunTool("workflow.run", map[string]any{
+		"acknowledgeIntrusive": true,
 		"steps": []any{
 			map[string]any{"tool": "health", "arguments": map[string]any{}},
 			map[string]any{"tool": "observe.snapshot", "arguments": map[string]any{"sessionId": "missing-session"}},

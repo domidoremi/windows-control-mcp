@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
-const nativeRoot = resolve(root, "native/go");
+const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
 const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-native-go-"));
 
 const defaultToolNames = [
@@ -70,9 +70,9 @@ function nativeEnv(overrides = {}) {
 
 function createTransport(env) {
   return new StdioClientTransport({
-    command: "go",
-    args: ["run", "./cmd/windows-control-mcp-native"],
-    cwd: nativeRoot,
+    command: nativeLauncher,
+    args: [],
+    cwd: root,
     env
   });
 }
@@ -413,6 +413,7 @@ async function auditNativeSmoke() {
       name: "admin.request",
       arguments: {
         action: "inspect service state",
+        acknowledgeIntrusive: true,
         reason: "native go smoke",
         expectedImpact: ["pending admin broker review"],
         evidenceLevel: "debug"
@@ -439,6 +440,7 @@ async function auditNativeSmoke() {
       name: "exec.run",
       arguments: {
         argv: [process.execPath, "-e", "console.log('native-exec')"],
+        acknowledgeIntrusive: true,
         reason: "native go smoke",
         evidenceLevel: "debug"
       }
@@ -883,6 +885,7 @@ async function workflowNativeSmoke() {
       name: "workflow.run",
       arguments: {
         dryRun: true,
+        acknowledgeIntrusive: true,
         steps: [
           { tool: "health", arguments: {} },
           { tool: "capabilities.list", arguments: {} }
@@ -905,6 +908,7 @@ async function workflowNativeSmoke() {
     const workflow = await client.callTool({
       name: "workflow.run",
       arguments: {
+        acknowledgeIntrusive: true,
         steps: [
           { tool: "health", arguments: {} },
           { tool: "capabilities.list", arguments: {} }

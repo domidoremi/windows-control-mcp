@@ -20,10 +20,14 @@ if ([string]::IsNullOrWhiteSpace($ServerPath)) {
 }
 $BackupDir = Join-Path $ProjectRoot "docs\evidence\client-config-backups"
 $GoCommand = (Get-Command go -ErrorAction Stop).Source
-$ServerEntryMarkers = @(
+$RequiredServerEntryMarkers = @(
   [ordered]@{ key = "nativeGoDirectory"; pattern = "..\native\go" },
-  [ordered]@{ key = "nativeGoEntrypoint"; pattern = "cmd\windows-control-mcp-native\main.go" },
-  [ordered]@{ key = "goRunEntrypoint"; pattern = "go run ./cmd/windows-control-mcp-native" }
+  [ordered]@{ key = "nativeGoEntrypoint"; pattern = "cmd\windows-control-mcp-native\main.go" }
+)
+$AlternateServerEntryMarkers = @(
+  [ordered]@{ key = "goRunEntrypoint"; pattern = "go run ./cmd/windows-control-mcp-native" },
+  [ordered]@{ key = "goCommandLauncher"; pattern = "GO_COMMAND" },
+  [ordered]@{ key = "goRunLauncher"; pattern = "run ./cmd/windows-control-mcp-native" }
 )
 
 function Normalize-PathText {
@@ -58,7 +62,7 @@ function Get-ServerEntryStatus {
     isFile = $false
     sizeBytes = $null
     valid = $false
-    missingMarkers = @($ServerEntryMarkers | ForEach-Object { [string]$_.key })
+    missingMarkers = @($RequiredServerEntryMarkers | ForEach-Object { [string]$_.key }) + @("launcherCommand")
     readError = $null
     goCommand = $GoCommand
     goCommandResolvedFromPath = $true
@@ -78,10 +82,20 @@ function Get-ServerEntryStatus {
   try {
     $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
     $missingMarkers = [System.Collections.ArrayList]::new()
-    foreach ($marker in $ServerEntryMarkers) {
+    foreach ($marker in $RequiredServerEntryMarkers) {
       if (-not $text.Contains([string]$marker.pattern)) {
         [void]$missingMarkers.Add([string]$marker.key)
       }
+    }
+    $hasLauncherMarker = $false
+    foreach ($marker in $AlternateServerEntryMarkers) {
+      if ($text.Contains([string]$marker.pattern)) {
+        $hasLauncherMarker = $true
+        break
+      }
+    }
+    if (-not $hasLauncherMarker) {
+      [void]$missingMarkers.Add("launcherCommand")
     }
     $status.missingMarkers = @($missingMarkers)
     $status.valid = $missingMarkers.Count -eq 0
