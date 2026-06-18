@@ -101,7 +101,7 @@ function setupRepo(name, options = {}) {
     const manifest = {
       name: `@windows-control-mcp/${packageName}`,
       version: "0.1.0",
-      private: false,
+      private: packageName === "agent" || packageName === "mcp",
       type: "module",
       files: ["dist/"],
       engines: {
@@ -122,16 +122,13 @@ function setupRepo(name, options = {}) {
       }
     };
     if (packageName === "agent") {
-      manifest.bin = {
-        "windows-control-agent": "./dist/src/cli.js"
-      };
+      delete manifest.main;
+      delete manifest.types;
+      delete manifest.exports;
     }
     if (packageName === "mcp") {
-      manifest.bin = {
-        "windows-control-mcp": "./dist/src/server.js"
-      };
-      manifest.main = "./dist/src/server.js";
-      manifest.types = "./dist/src/server.d.ts";
+      delete manifest.main;
+      delete manifest.types;
       delete manifest.exports;
     }
     if (options.missingPackagePrivate && packageName === "core") {
@@ -140,7 +137,7 @@ function setupRepo(name, options = {}) {
     if (options.missingPackageType && packageName === "core") {
       delete manifest.type;
     }
-    if (options.missingPackageFiles && packageName === "mcp") {
+    if (options.missingPackageFiles && packageName === "core") {
       delete manifest.files;
     }
     if (options.missingPackageEngine && packageName === "core") {
@@ -164,17 +161,27 @@ function setupRepo(name, options = {}) {
     if (options.packageLicenseWithoutRootSource && packageName === "core") {
       manifest.license = "MIT";
     }
-    if (options.packageBinString && packageName === "agent") {
-      manifest.bin = "./dist/src/cli.js";
-    }
-    if (options.packageBinNameMismatch && packageName === "agent") {
+    if (options.privatePackageHasPublicEntrypoint && packageName === "agent") {
+      manifest.main = "./dist/src/index.js";
+      manifest.types = "./dist/src/index.d.ts";
       manifest.bin = {
-        "windows-control-agent-dev": "./dist/src/cli.js"
+        "windows-control-agent": "./dist/src/cli.js"
       };
     }
-    if (options.packageBinPathMismatch && packageName === "mcp") {
+    if (options.privatePackageNotPrivate && packageName === "mcp") {
+      manifest.private = false;
+    }
+    if (options.packageBinString && packageName === "core") {
+      manifest.bin = "./dist/src/index.js";
+    }
+    if (options.packageBinNameMismatch && packageName === "core") {
       manifest.bin = {
-        "windows-control-mcp": "./dist/src/index.js"
+        "windows-control-core-dev": "./dist/src/index.js"
+      };
+    }
+    if (options.packageBinPathMismatch && packageName === "core") {
+      manifest.bin = {
+        "windows-control-core": "./dist/src/wrong.js"
       };
     }
     if (options.unexpectedPackageBin && packageName === "core") {
@@ -182,7 +189,7 @@ function setupRepo(name, options = {}) {
         "windows-control-core": "./dist/src/index.js"
       };
     }
-    if (options.missingPackageBin && packageName === "mcp") {
+    if (options.missingPackageBin && packageName === "core") {
       delete manifest.bin;
     }
     if (options.missingPackageTypes && packageName === "core") {
@@ -197,16 +204,16 @@ function setupRepo(name, options = {}) {
     if (options.packageExportsTypesMismatch && packageName === "core") {
       manifest.exports["."].types = "./dist/src/other.d.ts";
     }
-    if (options.forbiddenPackageFiles && packageName === "agent") {
+    if (options.forbiddenPackageFiles && packageName === "core") {
       manifest.files = ["dist/", "src/"];
     }
-    if (options.forbiddenPackageSubpaths && packageName === "agent") {
+    if (options.forbiddenPackageSubpaths && packageName === "core") {
       manifest.files = ["dist/", "docs/evidence/", ".codex/agents/"];
     }
-    if (options.parentTraversalPackageFiles && packageName === "agent") {
+    if (options.parentTraversalPackageFiles && packageName === "core") {
       manifest.files = ["dist/", "dist/../src/"];
     }
-    if (options.outsidePackageFiles && packageName === "agent") {
+    if (options.outsidePackageFiles && packageName === "core") {
       manifest.files = ["dist/", "../outside/"];
     }
     if (options.entrypointOutsideFiles && packageName === "core") {
@@ -312,8 +319,13 @@ try {
     expect(result.json.trackedInternalPaths.length === 0, "expected no tracked internal paths", result.json.trackedInternalPaths);
     expect(result.json.packageManifestBoundary.length === 4, "expected four workspace package manifests", result.json.packageManifestBoundary);
     expect(
-      result.json.packageManifestBoundary.some((entry) => entry.path === "packages/agent/package.json" && entry.binManifest?.actual?.some((bin) => bin.name === "windows-control-agent" && bin.path === "dist/src/cli.js")),
-      "expected agent bin manifest evidence",
+      result.json.packageManifestBoundary.some((entry) => entry.path === "packages/agent/package.json" && entry.private === true && entry.mainEntrypoint === null && entry.typesEntrypoint === null),
+      "expected agent private-package evidence",
+      result.json.packageManifestBoundary
+    );
+    expect(
+      result.json.packageManifestBoundary.some((entry) => entry.path === "packages/mcp/package.json" && entry.private === true && entry.mainEntrypoint === null && entry.typesEntrypoint === null),
+      "expected mcp private-package evidence",
       result.json.packageManifestBoundary
     );
   });
@@ -435,7 +447,7 @@ try {
     expect(result.status !== 0, "expected package bin string failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.actualShape === "string" && issue.path === "packages/agent/package.json"),
+      result.json.issues.some((issue) => issue.actualShape === "string" && issue.path === "packages/core/package.json"),
       "expected string bin shape evidence",
       result.json.issues
     );
@@ -446,8 +458,8 @@ try {
     expect(result.status !== 0, "expected package bin name failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.path === "packages/agent/package.json" && issue.expected?.some((bin) => bin.name === "windows-control-agent")),
-      "expected agent bin policy evidence",
+      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.expected?.length === 0 && issue.actual?.some((bin) => bin.name === "windows-control-core-dev")),
+      "expected core bin policy evidence",
       result.json.issues
     );
   });
@@ -457,8 +469,8 @@ try {
     expect(result.status !== 0, "expected package bin path failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.path === "packages/mcp/package.json" && issue.expected?.some((bin) => bin.path === "dist/src/server.js")),
-      "expected mcp bin path policy evidence",
+      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.actual?.some((bin) => bin.path === "dist/src/wrong.js")),
+      "expected core bin path policy evidence",
       result.json.issues
     );
   });
@@ -470,17 +482,6 @@ try {
     expect(
       result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.actual?.some((bin) => bin.name === "windows-control-core")),
       "expected unexpected core bin evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package required bin must be declared", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-bin", { missingPackageBin: true }));
-    expect(result.status !== 0, "expected missing package bin failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.path === "packages/mcp/package.json" && issue.expected?.some((bin) => bin.name === "windows-control-mcp")),
-      "expected missing mcp bin evidence",
       result.json.issues
     );
   });
@@ -611,6 +612,18 @@ try {
       "expected packages/core/src/missing.ts in missing entrypoint sources",
       result.json.issues
     );
+  });
+
+  record("private compatibility package must not publish entrypoints", () => {
+    const result = runPublicationCheck(setupRepo("private-package-entrypoint", { privatePackageHasPublicEntrypoint: true }));
+    expect(result.status !== 0, "expected private package entrypoint failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("private_package_public_entrypoint_present"), "expected private_package_public_entrypoint_present", result.json.issues);
+  });
+
+  record("private compatibility package must remain private", () => {
+    const result = runPublicationCheck(setupRepo("private-package-not-private", { privatePackageNotPrivate: true }));
+    expect(result.status !== 0, "expected private package private-flag failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("package_private_flag_must_be_true"), "expected package_private_flag_must_be_true", result.json.issues);
   });
 
   record("new workspace packages are checked dynamically", () => {

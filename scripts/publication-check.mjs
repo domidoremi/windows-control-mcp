@@ -21,9 +21,9 @@ const requiredNodeEngine = ">=22 <25";
 const allowedPublishConfigKeys = new Set(["access", "registry", "tag", "provenance"]);
 const allowedPublishConfigAccess = new Set(["public", "restricted"]);
 const allowedPublishConfigRegistries = new Set(["https://registry.npmjs.org", "https://registry.npmjs.org/"]);
-const expectedPackageBins = new Map([
-  ["packages/agent/package.json", new Map([["windows-control-agent", "dist/src/cli.js"]])],
-  ["packages/mcp/package.json", new Map([["windows-control-mcp", "dist/src/server.js"]])]
+const privateWorkspacePackagePaths = new Set([
+  "packages/agent/package.json",
+  "packages/mcp/package.json"
 ]);
 const forbiddenPackageFileEntries = new Set([
   ".",
@@ -489,7 +489,6 @@ for (const manifestPath of workspacePackageManifests) {
   const rootExportEntrypoints = getRootExportCondition(manifest.exports);
   const entrypoints = collectPackageEntrypoints(manifest);
   const binManifest = collectPackageBinEntries(manifest);
-  const expectedBinEntries = expectedPackageBins.get(manifestPath) ?? new Map();
   const entrypointSources = entrypoints
     .filter((entrypoint) => !isForbiddenPackageEntrypointPath(entrypoint.path))
     .map((entrypoint) => mapEntrypointToSource(manifestPath, entrypoint))
@@ -513,8 +512,7 @@ for (const manifestPath of workspacePackageManifests) {
     rootExportEntrypoints,
     binManifest: {
       shape: binManifest.shape,
-      actual: binManifest.entries,
-      expected: [...expectedBinEntries].map(([name, path]) => ({ name, path }))
+      actual: binManifest.entries
     },
     publishConfig: publishConfig ?? null
   });
@@ -524,7 +522,24 @@ for (const manifestPath of workspacePackageManifests) {
       name: manifest.name ?? null
     });
   }
-  if (manifest.private !== true) {
+  if (privateWorkspacePackagePaths.has(manifestPath)) {
+    if (manifest.private !== true) {
+      addIssue("package_private_flag_must_be_true", "Private compatibility workspace packages must remain private.", {
+        path: manifestPath,
+        name: manifest.name ?? null,
+        actual: manifest.private ?? null
+      });
+    }
+    if (manifest.main !== undefined || manifest.types !== undefined || manifest.bin !== undefined) {
+      addIssue("private_package_public_entrypoint_present", "Private compatibility workspace packages must not publish public entrypoints.", {
+        path: manifestPath,
+        name: manifest.name ?? null,
+        main: manifest.main ?? null,
+        types: manifest.types ?? null,
+        bin: manifest.bin ?? null
+      });
+    }
+  } else if (manifest.private !== true) {
     const expectedDirectory = manifestPath.replace(/\/package\.json$/, "");
     if (manifest.type !== "module") {
       addIssue("package_type_module_required", "Publishable workspace packages must declare type=module for emitted JavaScript entrypoints.", {
@@ -574,13 +589,13 @@ for (const manifestPath of workspacePackageManifests) {
         actual: manifest.license
       });
     }
-    if (!binManifest.validShape || !packageBinEntriesMatch(binManifest.entries, expectedBinEntries)) {
+    if (!binManifest.validShape || !packageBinEntriesMatch(binManifest.entries, new Map())) {
       addIssue("package_bin_manifest_mismatch", "Publishable workspace package bin commands must match the approved CLI surface exactly.", {
         path: manifestPath,
         name: manifest.name ?? null,
         actualShape: binManifest.shape,
         actual: binManifest.entries,
-        expected: [...expectedBinEntries].map(([binName, binPath]) => ({ name: binName, path: binPath }))
+        expected: []
       });
     }
     if (expectedTypesEntrypoint && typesEntrypoint !== expectedTypesEntrypoint) {

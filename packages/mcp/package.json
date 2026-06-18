@@ -1,7 +1,7 @@
 {
   "name": "@windows-control-mcp/mcp",
   "version": "0.1.0",
-  "private": false,
+  "private": true,
   "type": "module",
   "engines": {
     "node": ">=22 <25"
@@ -14,11 +14,6 @@
   "files": [
     "dist/"
   ],
-  "main": "./dist/src/server.js",
-  "types": "./dist/src/server.d.ts",
-  "bin": {
-    "windows-control-mcp": "./dist/src/server.js"
-  },
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },
