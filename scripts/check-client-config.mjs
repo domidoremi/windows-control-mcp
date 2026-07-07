@@ -382,8 +382,7 @@ function inspectServerEntry(path) {
 
 const filesToScan = [
   "package.json",
-  "pnpm-workspace.yaml",
-  "tsconfig.base.json"
+  "pnpm-workspace.yaml"
 ];
 
 const activeFileOffenders = [];

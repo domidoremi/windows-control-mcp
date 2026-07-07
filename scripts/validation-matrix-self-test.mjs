@@ -227,7 +227,7 @@ try {
   const missingPublishMetadataMarkerMatrixPath = join(tempDir, "validation-matrix-missing-publish-metadata-marker.mjs");
   writeFileSync(
     missingPublishMetadataMarkerMatrixPath,
-    readFileSync(matrixPath, "utf8").replace("TypeScript compatibility package entrypoints, publish metadata", "TypeScript compatibility package entrypoints"),
+    readFileSync(matrixPath, "utf8").replace("archived package manifests, public entrypoints, publish metadata", "archived package manifests, public entrypoints"),
     "utf8"
   );
   const missingSupportingCoverageMatrixPath = join(tempDir, "validation-matrix-missing-supporting-coverage.mjs");

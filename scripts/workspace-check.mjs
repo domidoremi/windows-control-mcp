@@ -22,49 +22,14 @@ const dependencyFields = [
 ];
 const requiredRootDependencySpecs = {
   devDependencies: {
-    "@modelcontextprotocol/sdk": "1.29.0",
-    "@types/node": "24.0.4",
-    typescript: "5.8.3"
+    "@modelcontextprotocol/sdk": "1.29.0"
   }
 };
-const requiredWorkspacePackageDevDependencySpecs = {
-  "@types/node": "24.0.4",
-  typescript: "5.8.3"
-};
-const requiredWorkspacePackageDependencySpecsByDir = {
-  core: {
-    dependencies: {
-      zod: "4.0.0"
-    }
-  },
-  "maa-provider": {
-    optionalDependencies: {
-      "@maaxyz/maa-node": "5.10.5"
-    }
-  },
-  mcp: {
-    dependencies: {
-      "@modelcontextprotocol/sdk": "1.29.0",
-      zod: "4.0.0"
-    }
-  }
-};
-const requiredBaseTsconfigCompilerOptions = {
-  target: "ES2022",
-  module: "NodeNext",
-  moduleResolution: "NodeNext",
-  strict: true,
-  declaration: true,
-  sourceMap: true,
-  esModuleInterop: true,
-  forceConsistentCasingInFileNames: true,
-  skipLibCheck: true,
-  resolveJsonModule: true,
-  types: ["node"]
-};
-const requiredPackageTsconfigExtends = "../../tsconfig.base.json";
-const requiredPackageRootDir = ".";
-const requiredPackageOutDir = "dist";
+const forbiddenTypeScriptDependencies = new Set(["typescript", "@types/node", "ts-node", "tsx"]);
+const forbiddenTypeScriptConfigPaths = [
+  "tsconfig.base.json",
+  "tsconfig.json"
+];
 
 function readOption(name) {
   const index = argv.indexOf(name);
@@ -94,19 +59,6 @@ function readJson(path) {
     });
     return null;
   }
-}
-
-function arrayMatches(actual, expected) {
-  return Array.isArray(actual)
-    && actual.length === expected.length
-    && expected.every((value, index) => actual[index] === value);
-}
-
-function valueMatches(actual, expected) {
-  if (Array.isArray(expected)) {
-    return arrayMatches(actual, expected);
-  }
-  return actual === expected;
 }
 
 function validateRequiredDependencySpecs(manifest, requiredSpecs, issueContext) {
@@ -150,6 +102,31 @@ function summarizeRequiredDependencySpecs(manifest, requiredSpecs) {
   return entries;
 }
 
+function dependencyEntries(manifest) {
+  const entries = [];
+  for (const field of dependencyFields) {
+    const dependencies = manifest?.[field];
+    if (!dependencies || typeof dependencies !== "object" || Array.isArray(dependencies)) {
+      continue;
+    }
+    for (const [dependencyName, dependencySpec] of Object.entries(dependencies)) {
+      entries.push({ field, dependencyName, dependencySpec });
+    }
+  }
+  return entries;
+}
+
+function validateNoTypeScriptToolchain(manifest, packageDir) {
+  for (const entry of dependencyEntries(manifest)) {
+    if (forbiddenTypeScriptDependencies.has(entry.dependencyName)) {
+      addIssue("typescript_toolchain_dependency_present", "Go-native workspace must not keep TypeScript toolchain dependencies.", {
+        packageDir,
+        ...entry
+      });
+    }
+  }
+}
+
 const packageJsonPath = join(root, "package.json");
 const rootPackage = existsSync(packageJsonPath) ? readJson(packageJsonPath) : null;
 if (!rootPackage) {
@@ -170,7 +147,7 @@ if (rootPackage?.private !== true) {
 }
 
 if (rootPackage?.type !== "module") {
-  addIssue("root_package_type_mismatch", "Root workspace package must stay ESM for local validation scripts and NodeNext packages.", {
+  addIssue("root_package_type_mismatch", "Root workspace package must stay ESM for local validation scripts.", {
     expected: "module",
     actual: rootPackage?.type ?? null
   });
@@ -185,11 +162,12 @@ if (rootPackage?.engines?.node !== requiredNodeEngine) {
 
 validateRequiredDependencySpecs(rootPackage, requiredRootDependencySpecs, {
   code: "root_dependency_spec_mismatch",
-  message: "Root workspace package must keep the validated toolchain dependency versions.",
+  message: "Root workspace package must keep the validated Go-native JavaScript helper dependency versions.",
   details: {
     packageDir: "."
   }
 });
+validateNoTypeScriptToolchain(rootPackage, ".");
 
 const buildScript = rootPackage?.scripts?.build;
 if (buildScript !== "scripts\\go-build-native.cmd") {
@@ -199,31 +177,17 @@ if (buildScript !== "scripts\\go-build-native.cmd") {
   });
 }
 
-const buildTsScript = rootPackage?.scripts?.["build:ts"];
-if (buildTsScript !== "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build") {
-  addIssue("typescript_build_selector_mismatch", "build:ts must use the validated pnpm workspace selector.", {
-    expected: "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
-    actual: buildTsScript ?? null
+if (rootPackage?.scripts?.["build:ts"] !== undefined) {
+  addIssue("typescript_build_script_present", "Root package must not expose build:ts after Go-native migration.", {
+    actual: rootPackage.scripts["build:ts"]
   });
 }
 
-const baseTsconfigPath = join(root, "tsconfig.base.json");
-const baseTsconfig = existsSync(baseTsconfigPath) ? readJson(baseTsconfigPath) : null;
-if (!baseTsconfig) {
-  addIssue("base_tsconfig_missing", "Shared tsconfig.base.json must be present and readable.", {
-    path: baseTsconfigPath
+const rootTypeScriptConfigPaths = forbiddenTypeScriptConfigPaths.filter((path) => existsSync(join(root, path)));
+if (rootTypeScriptConfigPaths.length > 0) {
+  addIssue("typescript_config_present", "Go-native workspace must not keep root TypeScript config files.", {
+    paths: rootTypeScriptConfigPaths
   });
-} else {
-  for (const [option, expected] of Object.entries(requiredBaseTsconfigCompilerOptions)) {
-    const actual = baseTsconfig.compilerOptions?.[option];
-    if (!valueMatches(actual, expected)) {
-      addIssue("base_tsconfig_compiler_option_mismatch", "Shared tsconfig.base.json compiler options must keep the validated NodeNext TypeScript contract.", {
-        option,
-        expected,
-        actual: actual ?? null
-      });
-    }
-  }
 }
 
 const lockfilePath = join(root, "pnpm-lock.yaml");
@@ -243,10 +207,10 @@ if (forbiddenLockfiles.length > 0) {
 const workspacePath = join(root, "pnpm-workspace.yaml");
 const workspaceText = existsSync(workspacePath) ? readFileSync(workspacePath, "utf8").replace(/^\uFEFF/, "") : "";
 if (!workspaceText) {
-  addIssue("workspace_file_missing", "pnpm-workspace.yaml must be present.", { path: workspacePath });
+  addIssue("workspace_file_missing", "pnpm-workspace.yaml must be present while archived package manifests remain.", { path: workspacePath });
 }
 if (!/^\s*packages:\s*$/m.test(workspaceText) || !/^\s*-\s*["']?packages\/\*["']?\s*$/m.test(workspaceText)) {
-  addIssue("workspace_pattern_mismatch", "pnpm-workspace.yaml must include packages/* as the package boundary.", {
+  addIssue("workspace_pattern_mismatch", "pnpm-workspace.yaml must include packages/* as the archived package boundary.", {
     expected: "packages/*"
   });
 }
@@ -257,19 +221,20 @@ const workspacePackages = existsSync(packagesDir)
     .filter((name) => statSync(join(packagesDir, name)).isDirectory())
     .sort()
   : [];
-const expectedWorkspacePackageNames = new Set(workspacePackages.map((name) => `@windows-control-mcp/${name}`));
 if (workspacePackages.length === 0) {
-  addIssue("workspace_packages_missing", "Workspace must contain package directories under packages/.");
+  addIssue("workspace_packages_missing", "Workspace must contain archived package manifests under packages/ until the archive is removed.", {
+    path: "packages"
+  });
 }
 
 const packageSummaries = [];
 for (const packageDirName of workspacePackages) {
   const manifestPath = join(packagesDir, packageDirName, "package.json");
   const packageDirPath = join(packagesDir, packageDirName);
-  const tsconfigPath = join(packageDirPath, "tsconfig.json");
+  const relativeManifestPath = `packages/${packageDirName}/package.json`;
   const manifest = existsSync(manifestPath) ? readJson(manifestPath) : null;
   if (!manifest) {
-    addIssue("workspace_package_manifest_missing", "Workspace package must include package.json.", {
+    addIssue("workspace_package_manifest_missing", "Archived workspace package must include package.json.", {
       packageDir: packageDirName,
       path: manifestPath
     });
@@ -277,128 +242,91 @@ for (const packageDirName of workspacePackages) {
   }
   const expectedName = `@windows-control-mcp/${packageDirName}`;
   if (manifest.name !== expectedName) {
-    addIssue("workspace_package_name_mismatch", "Workspace package name must match its directory.", {
+    addIssue("workspace_package_name_mismatch", "Archived workspace package name must match its directory.", {
       packageDir: packageDirName,
       expected: expectedName,
       actual: manifest.name ?? null
     });
   }
   if (typeof rootPackage?.version === "string" && manifest.version !== rootPackage.version) {
-    addIssue("workspace_package_version_mismatch", "Workspace package version must match the root workspace version.", {
+    addIssue("workspace_package_version_mismatch", "Archived workspace package version must match the root workspace version.", {
       packageDir: packageDirName,
       expected: rootPackage.version,
       actual: manifest.version ?? null
     });
   }
+  if (manifest.private !== true) {
+    addIssue("workspace_package_private_mismatch", "Archived workspace package must remain private.", {
+      packageDir: packageDirName,
+      expected: true,
+      actual: manifest.private ?? null
+    });
+  }
   if (manifest.type !== "module") {
-    addIssue("workspace_package_type_mismatch", "Workspace package must stay ESM.", {
+    addIssue("workspace_package_type_mismatch", "Archived workspace package must stay ESM metadata only.", {
       packageDir: packageDirName,
       expected: "module",
       actual: manifest.type ?? null
     });
   }
-  if (manifest.scripts?.build !== "tsc -p tsconfig.json") {
-    addIssue("workspace_build_script_missing", "Workspace package must expose the standard TypeScript build script.", {
+  if (manifest.engines?.node !== requiredNodeEngine) {
+    addIssue("workspace_package_node_engine_mismatch", "Archived workspace package must keep the validated Node engine range.", {
       packageDir: packageDirName,
-      expected: "tsc -p tsconfig.json",
-      actual: manifest.scripts?.build ?? null
+      expected: requiredNodeEngine,
+      actual: manifest.engines?.node ?? null
     });
   }
-  const requiredPackageDependencySpecs = {
-    ...requiredWorkspacePackageDependencySpecsByDir[packageDirName],
-    devDependencies: requiredWorkspacePackageDevDependencySpecs
-  };
-  validateRequiredDependencySpecs(manifest, requiredPackageDependencySpecs, {
-    code: "workspace_dependency_spec_mismatch",
-    message: "Workspace package must keep the validated dependency versions.",
-    details: {
-      packageDir: packageDirName
-    }
-  });
-  const tsconfig = existsSync(tsconfigPath) ? readJson(tsconfigPath) : null;
-  if (!tsconfig) {
-    addIssue("workspace_package_tsconfig_missing", "Workspace package must include a readable tsconfig.json.", {
+  if (manifest.scripts && Object.keys(manifest.scripts).length > 0) {
+    addIssue("workspace_package_script_present", "Archived metadata-only workspace packages must not expose build, test, or runtime scripts.", {
       packageDir: packageDirName,
-      path: tsconfigPath
+      scripts: manifest.scripts
     });
-  } else {
-    if (tsconfig.extends !== requiredPackageTsconfigExtends) {
-      addIssue("workspace_package_tsconfig_extends_mismatch", "Workspace package tsconfig must extend the shared base config.", {
-        packageDir: packageDirName,
-        expected: requiredPackageTsconfigExtends,
-        actual: tsconfig.extends ?? null
-      });
-    }
-    if (tsconfig.compilerOptions?.rootDir !== requiredPackageRootDir) {
-      addIssue("workspace_package_tsconfig_root_dir_mismatch", "Workspace package tsconfig must keep rootDir at the package root.", {
-        packageDir: packageDirName,
-        expected: requiredPackageRootDir,
-        actual: tsconfig.compilerOptions?.rootDir ?? null
-      });
-    }
-    if (tsconfig.compilerOptions?.outDir !== requiredPackageOutDir) {
-      addIssue("workspace_package_tsconfig_out_dir_mismatch", "Workspace package tsconfig must emit into dist.", {
-        packageDir: packageDirName,
-        expected: requiredPackageOutDir,
-        actual: tsconfig.compilerOptions?.outDir ?? null
-      });
-    }
-    const expectedInclude = existsSync(join(packageDirPath, "test"))
-      ? ["src/**/*.ts", "test/**/*.ts"]
-      : ["src/**/*.ts"];
-    if (!arrayMatches(tsconfig.include, expectedInclude)) {
-      addIssue("workspace_package_tsconfig_include_mismatch", "Workspace package tsconfig include patterns must match the package source/test layout.", {
-        packageDir: packageDirName,
-        expected: expectedInclude,
-        actual: Array.isArray(tsconfig.include) ? tsconfig.include : null
-      });
-    }
   }
-  for (const field of dependencyFields) {
-    const dependencies = manifest[field];
-    if (!dependencies || typeof dependencies !== "object" || Array.isArray(dependencies)) {
-      continue;
-    }
-    for (const [dependencyName, dependencySpec] of Object.entries(dependencies)) {
-      if (!dependencyName.startsWith("@windows-control-mcp/")) {
-        continue;
-      }
-      if (!expectedWorkspacePackageNames.has(dependencyName)) {
-        addIssue("workspace_internal_dependency_unknown", "Internal workspace dependency must target a discovered workspace package.", {
-          packageDir: packageDirName,
-          field,
-          dependencyName,
-          dependencySpec
-        });
-        continue;
-      }
-      if (dependencySpec !== "workspace:*") {
-        addIssue("workspace_internal_dependency_spec_mismatch", "Internal workspace dependency must use workspace:*.", {
-          packageDir: packageDirName,
-          field,
-          dependencyName,
-          expected: "workspace:*",
-          actual: dependencySpec
-        });
-      }
-    }
+  const dependencies = dependencyEntries(manifest);
+  if (dependencies.length > 0) {
+    addIssue("workspace_package_dependency_present", "Archived metadata-only workspace packages must not keep runtime or toolchain dependencies.", {
+      packageDir: packageDirName,
+      dependencies
+    });
+  }
+  validateNoTypeScriptToolchain(manifest, packageDirName);
+  const packageTsconfigPath = join(packageDirPath, "tsconfig.json");
+  if (existsSync(packageTsconfigPath)) {
+    addIssue("workspace_package_tsconfig_present", "Archived metadata-only workspace packages must not keep tsconfig build contracts.", {
+      packageDir: packageDirName,
+      path: `packages/${packageDirName}/tsconfig.json`
+    });
+  }
+  if (existsSync(join(packageDirPath, "test"))) {
+    addIssue("workspace_package_test_dir_present", "Archived metadata-only workspace packages must not keep package-level tests.", {
+      packageDir: packageDirName,
+      path: `packages/${packageDirName}/test`
+    });
+  }
+  if (existsSync(join(packageDirPath, "dist"))) {
+    addIssue("workspace_package_dist_present", "Archived metadata-only workspace packages must not keep generated dist outputs.", {
+      packageDir: packageDirName,
+      path: `packages/${packageDirName}/dist`
+    });
+  }
+  if (existsSync(join(packageDirPath, "src"))) {
+    addIssue("workspace_package_source_dir_present", "Archived metadata-only workspace packages must not keep package source directories.", {
+      packageDir: packageDirName,
+      path: `packages/${packageDirName}/src`
+    });
   }
   packageSummaries.push({
     dir: packageDirName,
+    path: relativeManifestPath,
     name: manifest.name ?? null,
     version: manifest.version ?? null,
-    internalDependencyCount: dependencyFields.reduce((count, field) => {
-      const dependencies = manifest[field];
-      if (!dependencies || typeof dependencies !== "object" || Array.isArray(dependencies)) {
-        return count;
-      }
-      return count + Object.keys(dependencies).filter((name) => name.startsWith("@windows-control-mcp/")).length;
-    }, 0),
-    requiredDependencySpecs: summarizeRequiredDependencySpecs(manifest, requiredPackageDependencySpecs),
-    hasBuild: manifest.scripts?.build === "tsc -p tsconfig.json",
-    hasTsconfig: Boolean(tsconfig),
-    tsconfigExtends: tsconfig?.extends ?? null,
-    tsconfigOutDir: tsconfig?.compilerOptions?.outDir ?? null
+    private: manifest.private ?? null,
+    dependencyCount: dependencies.length,
+    hasScripts: Boolean(manifest.scripts && Object.keys(manifest.scripts).length > 0),
+    hasTsconfig: existsSync(packageTsconfigPath),
+    hasTestDir: existsSync(join(packageDirPath, "test")),
+    hasDist: existsSync(join(packageDirPath, "dist")),
+    hasSourceDir: existsSync(join(packageDirPath, "src"))
   });
 }
 
@@ -409,9 +337,11 @@ const result = {
   rootPackageType: rootPackage?.type ?? null,
   nodeEngine: rootPackage?.engines?.node ?? null,
   rootDependencySpecs: summarizeRequiredDependencySpecs(rootPackage, requiredRootDependencySpecs),
-  baseTsconfig: {
-    path: "tsconfig.base.json",
-    compilerOptions: baseTsconfig?.compilerOptions ?? null
+  goNativeWorkspace: {
+    rootBuildScript: buildScript ?? null,
+    buildTsPresent: rootPackage?.scripts?.["build:ts"] !== undefined,
+    rootTypeScriptConfigPaths,
+    forbiddenTypeScriptDependencies: [...forbiddenTypeScriptDependencies].sort()
   },
   workspaceVersion: rootPackage?.version ?? null,
   workspacePattern: "packages/*",

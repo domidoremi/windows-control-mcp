@@ -28,7 +28,7 @@ function setupRepo(name, mutate = () => {}) {
       "smoke": "node scripts/smoke.mjs",
       "check:client-config": "node scripts/check-client-config.mjs",
       "check:all": "corepack pnpm smoke",
-      "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
+      "build:workspace": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
       "install:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1",
       "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
       "chain:ok": "node scripts/smoke.mjs && node scripts/chained.mjs",
@@ -65,14 +65,15 @@ function setupRepo(name, mutate = () => {}) {
     "packages/core/scripts/package-dir-exec.mjs",
     "packages/core/scripts/package-dir-long-exec.mjs",
     "packages/core/scripts/package-dir-inline-exec.mjs",
-    "packages/core/scripts/package-command.mjs"
+    "packages/core/scripts/package-command.mjs",
+    "packages/core/scripts/package-build.mjs"
   ];
   const workspacePackages = {
     core: {
       name: "@fixture/core",
       private: false,
       scripts: {
-        build: "tsc -p tsconfig.json",
+        build: "node scripts/package-build.mjs",
         "workspace-only": "echo workspace-only",
         "package-check": "node scripts/package-check.mjs",
         "package-exec": "corepack pnpm exec node scripts/package-exec.mjs",
@@ -145,7 +146,7 @@ try {
   record("valid package script references pass", () => {
     const result = runScriptReferenceCheck(setupRepo("valid"));
     expect(result.status === 0, "expected valid script references status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.checkedReferenceCount === 24, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, direct command wrappers, chained, Go test wrapper, and workspace package script references", result.json);
+    expect(result.json.checkedReferenceCount === 25, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, direct command wrappers, chained, Go test wrapper, and workspace package script references", result.json);
     expect(
       result.json.checkedReferences.some((reference) => reference.scriptName === "chain:ok" && reference.path === "scripts/chained.mjs"),
       "expected chained node script reference to be checked",
@@ -219,6 +220,11 @@ try {
     expect(
       result.json.checkedReferences.some((reference) => reference.scriptName === "packages/core:package-check" && reference.path === "packages/core/scripts/package-check.mjs"),
       "expected package-local script reference to be checked",
+      result.json.checkedReferences
+    );
+    expect(
+      result.json.checkedReferences.some((reference) => reference.scriptName === "packages/core:build" && reference.path === "packages/core/scripts/package-build.mjs"),
+      "expected package-local build script reference to be checked",
       result.json.checkedReferences
     );
     expect(

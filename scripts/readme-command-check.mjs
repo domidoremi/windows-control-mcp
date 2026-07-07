@@ -41,8 +41,8 @@ const requiredReadmeProseRequirements = [
     markers: ["validation-matrix", "summary contract", "resource policy", "resource_state_stale", "package script classification", "unclassified package scripts", "reachable validation coverage", "sufficient resource coverage", "expectedScriptFiles", "packageCheckScriptFileReferences", "untrackedCheckScriptFileReferences", "untracked_check_script_file"]
   },
   {
-    id: "workspace-internal-dependency-contract",
-    markers: ["@windows-control-mcp/*", "workspace dependency", "workspace:*", "tsconfig", "NodeNext", "validated dependency versions"]
+    id: "go-native-workspace-contract",
+    markers: ["Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "validated dependency versions"]
   },
   {
     id: "script-reference-pnpm-cwd-contract",
@@ -70,7 +70,7 @@ const requiredReadmeProseRequirements = [
   },
   {
     id: "publication-metadata-contract",
-    markers: ["packageManifestBoundary", "private=true", "TypeScript compatibility package", "public entrypoints", "publish metadata", "main", "types", "exports", "bin"]
+    markers: ["packageManifestBoundary", "private=true", "archived private package manifests", "public entrypoints", "publish metadata", "scripts", "dependencies", "files", "main", "types", "exports", "bin"]
   }
 ];
 const issues = [];

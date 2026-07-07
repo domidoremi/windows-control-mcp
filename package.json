@@ -13,7 +13,6 @@
   },
   "scripts": {
     "build": "scripts\\go-build-native.cmd",
-    "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
     "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
     "test": "scripts\\go-test-native.cmd",
     "test:unit": "scripts\\go-test-native.cmd",
@@ -73,8 +72,6 @@
     "check:publication-self-test": "node scripts/publication-check-self-test.mjs"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.29.0",
-    "@types/node": "24.0.4",
-    "typescript": "5.8.3"
+    "@modelcontextprotocol/sdk": "1.29.0"
   }
 }

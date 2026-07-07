@@ -49,14 +49,14 @@ const baseCommands = [
 const baseReadmeProse = [
   "`check:validation-matrix` returns summary counts, the matrix summary contract, package script classification, unclassified package scripts, reachable validation coverage, sufficient resource coverage, expectedScriptFiles, packageCheckScriptFileReferences, untrackedCheckScriptFileReferences, and untracked_check_script_file.",
   "`check:validation-matrix --describe` exposes the runnable resource policy and returns `resource_state_stale` for stale evidence.",
-  "`check:workspace` validates internal `@windows-control-mcp/*` workspace dependency specs, requires `workspace:*`, verifies validated dependency versions, verifies the shared NodeNext tsconfig contract, and verifies package tsconfig output shape.",
+  "`check:workspace` validates the Go-native workspace boundary, rejects build:ts aliases, rejects TypeScript toolchain dependencies, rejects root TypeScript config files, keeps archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and verifies validated dependency versions.",
   "`check:script-references` validates pnpm -C/--dir/--dir= cwd-selected local script files, package scope invocations, and outside-pnpm-dir failure paths.",
   "`check:smoke-contract` validates structuredContent parity, outputSchema stability, annotations, validation_failed error-code evidence, and internal_error adapter failure coverage.",
   "`smoke:install-rollback` validates clientTarget metadata, sessionReloadRequired diagnostics, codex-toml target diagnostics, runtime process diagnostics, sessionReadinessStatus diagnostics, processPreviewLimit diagnostics, runtimeProcessListTruncated diagnostics, launcherProcessListTruncated diagnostics, warningCount diagnostics, duplicate runtime process diagnostics, currentSessionToolListInspected=false boundary evidence, --client-tool-list-json client-surface-required-tools-observed evidence, currentSessionToolListRequiredTools, currentSessionToolListMissingTools, currentSessionToolListNamespaceObserved, go-command-unresolved diagnostics, restore-native-launcher diagnostics, missing-entry diagnostics, server-entry-invalid diagnostics, and strict-mode non-zero failure behavior.",
   "`check:agent-readiness` validates agent integration readiness markers for agent decision stdio simulation, capabilities.list, provider.health, evidenceLevel, maxOutputTokens, recoverySummary, dry-run plan gates, expectedPlanId, and idempotencyKey.",
   "`check:workflow-recovery-contract` validates workflow.run expectedPlanId, idempotencyKey, recoveryPatches, and innerRecoveryWorkflowInputPatches contract markers.",
   "`check:provider-host-contract` validates provider.health, windows-host, DOM, Maa, captureReliable, and fallbackRequired contract markers.",
-  "`check:publication` returns `packageManifestBoundary` and validates private=true for every TypeScript compatibility package while rejecting public entrypoints, publish metadata, main, types, exports, and bin package surfaces."
+  "`check:publication` returns `packageManifestBoundary` and validates private=true for archived private package manifests while rejecting public entrypoints, publish metadata, scripts, dependencies, files, main, types, exports, and bin package surfaces."
 ].join("\n");
 
 function writeJson(path, value) {

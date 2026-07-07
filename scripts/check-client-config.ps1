@@ -434,7 +434,7 @@ if (-not [string]::IsNullOrWhiteSpace($GoCommandLookupError)) {
   Add-NextAction "fix-go-path" "go version" "go_command_unresolved"
 }
 
-foreach ($file in @("package.json", "pnpm-workspace.yaml", "tsconfig.base.json")) {
+foreach ($file in @("package.json", "pnpm-workspace.yaml")) {
   Test-ActiveFileForOldPath (Join-Path $ProjectRoot $file)
 }
 

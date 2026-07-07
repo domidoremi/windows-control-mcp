@@ -10,20 +10,5 @@
     "type": "git",
     "url": "https://github.com/domidoremi/windows-control-mcp.git",
     "directory": "packages/mcp"
-  },
-  "files": [
-    "dist/"
-  ],
-  "scripts": {
-    "build": "tsc -p tsconfig.json"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "1.29.0",
-    "@windows-control-mcp/core": "workspace:*",
-    "zod": "4.0.0"
-  },
-  "devDependencies": {
-    "@types/node": "24.0.4",
-    "typescript": "5.8.3"
   }
 }

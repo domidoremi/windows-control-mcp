@@ -11,73 +11,14 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.29.0
         version: 1.29.0(zod@4.0.0)
-      '@types/node':
-        specifier: 24.0.4
-        version: 24.0.4
-      typescript:
-        specifier: 5.8.3
-        version: 5.8.3
 
-  packages/agent:
-    dependencies:
-      '@windows-control-mcp/core':
-        specifier: workspace:*
-        version: link:../core
-    devDependencies:
-      '@types/node':
-        specifier: 24.0.4
-        version: 24.0.4
-      typescript:
-        specifier: 5.8.3
-        version: 5.8.3
+  packages/agent: {}
 
-  packages/core:
-    dependencies:
-      '@windows-control-mcp/maa-provider':
-        specifier: workspace:*
-        version: link:../maa-provider
-      zod:
-        specifier: 4.0.0
-        version: 4.0.0
-    devDependencies:
-      '@types/node':
-        specifier: 24.0.4
-        version: 24.0.4
-      typescript:
-        specifier: 5.8.3
-        version: 5.8.3
+  packages/core: {}
 
-  packages/maa-provider:
-    devDependencies:
-      '@types/node':
-        specifier: 24.0.4
-        version: 24.0.4
-      typescript:
-        specifier: 5.8.3
-        version: 5.8.3
-    optionalDependencies:
-      '@maaxyz/maa-node':
-        specifier: 5.10.5
-        version: 5.10.5
+  packages/maa-provider: {}
 
-  packages/mcp:
-    dependencies:
-      '@modelcontextprotocol/sdk':
-        specifier: 1.29.0
-        version: 1.29.0(zod@4.0.0)
-      '@windows-control-mcp/core':
-        specifier: workspace:*
-        version: link:../core
-      zod:
-        specifier: 4.0.0
-        version: 4.0.0
-    devDependencies:
-      '@types/node':
-        specifier: 24.0.4
-        version: 24.0.4
-      typescript:
-        specifier: 5.8.3
-        version: 5.8.3
+  packages/mcp: {}
 
 packages:
 
@@ -86,40 +27,6 @@ packages:
     engines: {node: '>=18.14.1'}
     peerDependencies:
       hono: ^4
-
-  '@maaxyz/maa-node-darwin-arm64@5.10.5':
-    resolution: {integrity: sha512-weilrQt1Qd9Scldxk2wIegf6KUfHGsGgd8ktjfJEqWD2YhhkBi91KZYMVn0FKA0HswDzHKWiHYaHfPdLnDG7fQ==}
-    cpu: [arm64]
-    os: [darwin]
-
-  '@maaxyz/maa-node-darwin-x64@5.10.5':
-    resolution: {integrity: sha512-9RAZaRQzY2l97ivcFqaCEVTsgEW4AMepa29cKzyezBqloZhKRCNNcgOoBLxow4FfqPgqQOJIqqf1rP7bW8jscw==}
-    cpu: [x64]
-    os: [darwin]
-
-  '@maaxyz/maa-node-linux-arm64@5.10.5':
-    resolution: {integrity: sha512-hV6rtUbtm48c1UJ2bwECYFR9TayVE2dNMosDMxd7rEK2Ucm8izYJMA1/g/IOT41jcysTQ+DU1spceU0i9+bjpQ==}
-    cpu: [arm64]
-    os: [linux]
-
-  '@maaxyz/maa-node-linux-x64@5.10.5':
-    resolution: {integrity: sha512-LdS3uPnukaQ0mvDtEup/zJTDV3DVwoUrVIRI67CkZ45HjWQaxcwVuFHfjQAgfYWKlCVOcRTQnOLC8fIO1CzOzw==}
-    cpu: [x64]
-    os: [linux]
-
-  '@maaxyz/maa-node-win32-arm64@5.10.5':
-    resolution: {integrity: sha512-lOYS6yTefQx5otjGUHGM20EDQ9qiASo3gAcnQ74ZHyNR5wNAdwxZp1rKwrXQcKi+pNTKCLQthBlG7nfdTnM62g==}
-    cpu: [arm64]
-    os: [win32]
-
-  '@maaxyz/maa-node-win32-x64@5.10.5':
-    resolution: {integrity: sha512-4Mn+gJ7VPW+nXkeE7+hPVB4UP25oKnQeGkm/zMPKY6EBFQWZcEiaIL12WXQioiVdPVXpCJuvjM4WRKf2Nc9CgQ==}
-    cpu: [x64]
-    os: [win32]
-
-  '@maaxyz/maa-node@5.10.5':
-    resolution: {integrity: sha512-eqtaW848Q/CeAWR2+5k3jILAqSJkWAPATYRb9RgP7UOMAPhPyxXDZt6ZVxfSPakQXsgewR8z3OPDa808r6Msow==}
-    engines: {node: '>= 20.0.0'}
 
   '@modelcontextprotocol/sdk@1.29.0':
     resolution: {integrity: sha512-zo37mZA9hJWpULgkRpowewez1y6ML5GsXJPY8FI0tBBCd77HEvza4jDqRKOXgHNn867PVGCyTdzqpz0izu5ZjQ==}
@@ -130,9 +37,6 @@ packages:
     peerDependenciesMeta:
       '@cfworker/json-schema':
         optional: true
-
-  '@types/node@24.0.4':
-    resolution: {integrity: sha512-ulyqAkrhnuNq9pB76DRBTkcS6YsmDALy6Ua63V8OhrOBgbcYt6IOdzpw5P1+dyRIyMerzLkeYWBeOXPpA9GMAA==}
 
   accepts@2.0.0:
     resolution: {integrity: sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng==}
@@ -464,14 +368,6 @@ packages:
     resolution: {integrity: sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA==}
     engines: {node: '>= 18'}
 
-  typescript@5.8.3:
-    resolution: {integrity: sha512-p1diW6TqL9L07nNxvRMM7hMMw4c5XOo/1ibL4aAIGmSAt9slTE1Xgw5KWuof2uTOvCg9BY7ZRi+GaF+7sfgPeQ==}
-    engines: {node: '>=14.17'}
-    hasBin: true
-
-  undici-types@7.8.0:
-    resolution: {integrity: sha512-9UJ2xGDvQ43tYyVMpuHlsgApydB8ZKfVYTsLDhXkFL/6gfkp+U8xTGdh8pMJv1SpZna0zxG1DwsKZsreLbXBxw==}
-
   unpipe@1.0.0:
     resolution: {integrity: sha512-pjy2bYhSsufwWlKwPc+l3cN7+wuJlK6uz0YdJEOlQDbl6jo/YlPi4mb8agUkVC8BF7V8NuzeyPNqRksA3hztKQ==}
     engines: {node: '>= 0.8'}
@@ -502,34 +398,6 @@ snapshots:
     dependencies:
       hono: 4.12.23
 
-  '@maaxyz/maa-node-darwin-arm64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node-darwin-x64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node-linux-arm64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node-linux-x64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node-win32-arm64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node-win32-x64@5.10.5':
-    optional: true
-
-  '@maaxyz/maa-node@5.10.5':
-    optionalDependencies:
-      '@maaxyz/maa-node-darwin-arm64': 5.10.5
-      '@maaxyz/maa-node-darwin-x64': 5.10.5
-      '@maaxyz/maa-node-linux-arm64': 5.10.5
-      '@maaxyz/maa-node-linux-x64': 5.10.5
-      '@maaxyz/maa-node-win32-arm64': 5.10.5
-      '@maaxyz/maa-node-win32-x64': 5.10.5
-    optional: true
-
   '@modelcontextprotocol/sdk@1.29.0(zod@4.0.0)':
     dependencies:
       '@hono/node-server': 1.19.14(hono@4.12.23)
@@ -551,10 +419,6 @@ snapshots:
       zod-to-json-schema: 3.25.2(zod@4.0.0)
     transitivePeerDependencies:
       - supports-color
-
-  '@types/node@24.0.4':
-    dependencies:
-      undici-types: 7.8.0
 
   accepts@2.0.0:
     dependencies:
@@ -906,10 +770,6 @@ snapshots:
       content-type: 2.0.0
       media-typer: 1.1.0
       mime-types: 3.0.2
-
-  typescript@5.8.3: {}
-
-  undici-types@7.8.0: {}
 
   unpipe@1.0.0: {}
 

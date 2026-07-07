@@ -19,6 +19,15 @@ const requiredIgnoredPaths = [
 const rootPackageManifest = "package.json";
 const requiredNodeEngine = ">=22 <25";
 const privatePackagePublicSurfaceFields = ["main", "types", "bin", "exports", "publishConfig"];
+const archivedPackageForbiddenMetadataFields = [
+  ...privatePackagePublicSurfaceFields,
+  "files",
+  "scripts",
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies"
+];
 const forbiddenPackageFileEntries = new Set([
   ".",
   "./",
@@ -464,23 +473,29 @@ for (const manifestPath of workspacePackageManifests) {
     });
   }
   if (manifest.private !== true) {
-    addIssue("package_private_flag_must_be_true", "Workspace TypeScript compatibility packages must remain private.", {
+    addIssue("package_private_flag_must_be_true", "Archived private package manifests must remain private.", {
       path: manifestPath,
       name: manifest.name ?? null,
       actual: manifest.private ?? null
     });
   }
-  const publicSurfaceFields = privatePackagePublicSurfaceFields.filter((field) => manifest[field] !== undefined);
-  if (publicSurfaceFields.length > 0) {
-    addIssue("private_package_public_entrypoint_present", "Workspace TypeScript compatibility packages must not publish public entrypoints or publish metadata.", {
+  const forbiddenMetadataFields = archivedPackageForbiddenMetadataFields.filter((field) => manifest[field] !== undefined);
+  if (forbiddenMetadataFields.length > 0) {
+    addIssue("private_package_public_entrypoint_present", "Archived private package manifests must not expose package scripts, dependencies, files, public entrypoints, or publish metadata.", {
       path: manifestPath,
       name: manifest.name ?? null,
-      fields: publicSurfaceFields,
+      fields: forbiddenMetadataFields,
       main: manifest.main ?? null,
       types: manifest.types ?? null,
       bin: manifest.bin ?? null,
       exports: manifest.exports ?? null,
-      publishConfig: manifest.publishConfig ?? null
+      publishConfig: manifest.publishConfig ?? null,
+      files: manifest.files ?? null,
+      scripts: manifest.scripts ?? null,
+      dependencies: manifest.dependencies ?? null,
+      devDependencies: manifest.devDependencies ?? null,
+      optionalDependencies: manifest.optionalDependencies ?? null,
+      peerDependencies: manifest.peerDependencies ?? null
     });
   }
 }

@@ -49,8 +49,8 @@ const tracks = [
   },
   {
     id: "p0-workspace-boundary",
-    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, shared NodeNext tsconfig, validated dependency versions, workspace package versions/manifests, package tsconfig output shape, internal dependency protocol, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.",
-    defaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, shared NodeNext tsconfig compiler options, validated dependency versions, package versions, package tsconfig extends/output/include patterns, internal workspace dependency targets/specs, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.",
+    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, validated root dependency versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain/build/config/source surfaces, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.",
+    defaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, validated dependency versions, package versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain dependencies, build:ts aliases, root TypeScript config files, package source/test/dist/config directories, Go-native root build/test aliases, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.",
     acceptance: ["check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test"]
   },
   {
@@ -87,7 +87,7 @@ const tracks = [
   {
     id: "p5-publication-boundary",
     objective: "Keep public repository contents and package metadata free of local evidence, machine paths, client backups, secrets, agent instructions, and publish-surface drift.",
-    defaultBehavior: "Fail fast when tracked docs, ignored internal paths, workspace package privacy, TypeScript compatibility package entrypoints, publish metadata, or package surface boundaries drift.",
+    defaultBehavior: "Fail fast when tracked docs, ignored internal paths, workspace package privacy, archived package manifests, public entrypoints, publish metadata, or package surface boundaries drift.",
     acceptance: ["check:publication", "check:publication-self-test"]
   }
 ];
@@ -152,13 +152,6 @@ const supportingPackageScripts = [
     resourceClass: "medium",
     coveredBy: ["test"],
     defaultBehavior: "Manual unit-test alias for the canonical test command."
-  },
-  {
-    script: "build:ts",
-    role: "legacy-compat-build",
-    resourceClass: "high",
-    coveredBy: ["check:all"],
-    defaultBehavior: "Manual compatibility build for private TypeScript packages; Go-native delivery validation must not require it."
   },
   {
     script: "smoke:agent-lifecycle",
@@ -282,11 +275,11 @@ const requiredTrackBehaviorMarkers = [
   },
   {
     trackId: "p0-workspace-boundary",
-    markers: ["filtered-pnpm-exec", "pnpm-dir", "root/workspace/package"]
+    markers: ["filtered-pnpm-exec", "pnpm-dir", "root/workspace/package", "Go-native root build/test aliases", "forbidden TypeScript toolchain", "archived metadata-only workspace package manifests"]
   },
   {
     trackId: "p5-publication-boundary",
-    markers: ["workspace package privacy", "TypeScript compatibility package entrypoints", "publish metadata"]
+    markers: ["workspace package privacy", "archived package manifests", "public entrypoints", "publish metadata"]
   }
 ];
 

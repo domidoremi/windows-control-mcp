@@ -21,6 +21,8 @@ func validateMcpToolArguments(tool core.ToolDefinition, args any) *schemaValidat
 func validationFailureEvidence(tool core.ToolDefinition, args map[string]any, issue *schemaValidationIssue) core.JSONObject {
 	evidence := core.JSONObject{
 		"requestedTool":    tool.Name,
+		"provider":         tool.Provider,
+		"nativeRuntime":    "go",
 		"inputPath":        issue.Path,
 		"validationReason": issue.Reason,
 		"expected":         issue.Expected,

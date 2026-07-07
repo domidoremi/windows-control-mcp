@@ -91,19 +91,11 @@ function setupRepo(name, options = {}) {
   }
   writeJson(join(repoPath, "package.json"), rootPackage);
   for (const packageName of ["agent", "core", "maa-provider", "mcp"]) {
-    writeFile(join(repoPath, "packages", packageName, "src", "index.ts"), "export {};\n");
-    if (packageName === "agent") {
-      writeFile(join(repoPath, "packages", packageName, "src", "cli.ts"), "export {};\n");
-    }
-    if (packageName === "mcp") {
-      writeFile(join(repoPath, "packages", packageName, "src", "server.ts"), "export {};\n");
-    }
     const manifest = {
       name: `@windows-control-mcp/${packageName}`,
       version: "0.1.0",
       private: true,
       type: "module",
-      files: ["dist/"],
       engines: {
         node: ">=22 <25"
       },
@@ -159,6 +151,11 @@ function setupRepo(name, options = {}) {
     }
     if (options.privatePackageNotPrivate && packageName === "mcp") {
       manifest.private = false;
+    }
+    if (options.archivedPackageForbiddenMetadata && packageName === "core") {
+      manifest.files = ["dist/"];
+      manifest.scripts = { build: "node scripts/build.mjs" };
+      manifest.dependencies = { zod: "4.0.0" };
     }
     if (options.packageBinString && packageName === "core") {
       manifest.bin = "./dist/src/index.js";
@@ -384,13 +381,24 @@ try {
     expect(issueCodes(result).includes("package_private_flag_must_be_true"), "expected package_private_flag_must_be_true", result.json.issues);
   });
 
-  record("private compatibility package must not publish entrypoints", () => {
+  record("archived package must not publish entrypoints", () => {
     const result = runPublicationCheck(setupRepo("private-package-entrypoint", { privatePackageHasPublicEntrypoint: true }));
     expect(result.status !== 0, "expected private package entrypoint failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("private_package_public_entrypoint_present"), "expected private_package_public_entrypoint_present", result.json.issues);
     expect(
       result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.fields?.includes("exports") && issue.fields?.includes("publishConfig")),
       "expected private package public-surface field evidence",
+      result.json.issues
+    );
+  });
+
+  record("archived package must not expose files scripts or dependencies", () => {
+    const result = runPublicationCheck(setupRepo("archived-package-forbidden-metadata", { archivedPackageForbiddenMetadata: true }));
+    expect(result.status !== 0, "expected archived package metadata failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("private_package_public_entrypoint_present"), "expected private_package_public_entrypoint_present", result.json.issues);
+    expect(
+      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.fields?.includes("files") && issue.fields?.includes("scripts") && issue.fields?.includes("dependencies")),
+      "expected archived package forbidden metadata field evidence",
       result.json.issues
     );
   });
