@@ -10,7 +10,7 @@ const tempDir = mkdtempSync(join(tmpdir(), "wcm-smoke-contract-check-"));
 const tests = [];
 
 const completeSmokeText = [
-  "import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';",
+  "import { Client, StdioClientTransport } from './mcp-stdio-client.mjs';",
   "function assertToolResultOutputSchema() {}",
   "async function mcpStdioSmoke() {",
   "  console.log('windows-control-mcp/capability');",

@@ -70,8 +70,5 @@
     "check:all": "node scripts/validation-matrix.mjs --run-all --allow-resource high",
     "check:publication": "node scripts/publication-check.mjs",
     "check:publication-self-test": "node scripts/publication-check-self-test.mjs"
-  },
-  "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.29.0"
   }
 }

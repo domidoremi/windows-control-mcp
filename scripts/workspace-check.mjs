@@ -20,11 +20,6 @@ const dependencyFields = [
   "optionalDependencies",
   "peerDependencies"
 ];
-const requiredRootDependencySpecs = {
-  devDependencies: {
-    "@modelcontextprotocol/sdk": "1.29.0"
-  }
-};
 const forbiddenTypeScriptDependencies = new Set(["typescript", "@types/node", "ts-node", "tsx"]);
 const forbiddenTypeScriptConfigPaths = [
   "tsconfig.base.json",
@@ -61,47 +56,6 @@ function readJson(path) {
   }
 }
 
-function validateRequiredDependencySpecs(manifest, requiredSpecs, issueContext) {
-  if (!manifest) {
-    return;
-  }
-  for (const [field, dependencies] of Object.entries(requiredSpecs)) {
-    for (const [dependencyName, expected] of Object.entries(dependencies)) {
-      const actualDependencies = manifest[field];
-      const actual = actualDependencies && typeof actualDependencies === "object" && !Array.isArray(actualDependencies)
-        ? actualDependencies[dependencyName]
-        : null;
-      if (actual !== expected) {
-        addIssue(issueContext.code, issueContext.message, {
-          ...issueContext.details,
-          field,
-          dependencyName,
-          expected,
-          actual: actual ?? null
-        });
-      }
-    }
-  }
-}
-
-function summarizeRequiredDependencySpecs(manifest, requiredSpecs) {
-  const entries = [];
-  for (const [field, dependencies] of Object.entries(requiredSpecs)) {
-    for (const [dependencyName, expected] of Object.entries(dependencies)) {
-      const actualDependencies = manifest?.[field];
-      entries.push({
-        field,
-        dependencyName,
-        expected,
-        actual: actualDependencies && typeof actualDependencies === "object" && !Array.isArray(actualDependencies)
-          ? actualDependencies[dependencyName] ?? null
-          : null
-      });
-    }
-  }
-  return entries;
-}
-
 function dependencyEntries(manifest) {
   const entries = [];
   for (const field of dependencyFields) {
@@ -124,6 +78,16 @@ function validateNoTypeScriptToolchain(manifest, packageDir) {
         ...entry
       });
     }
+  }
+}
+
+function validateNoRootExternalDependencies(manifest) {
+  const dependencies = dependencyEntries(manifest);
+  if (dependencies.length > 0) {
+    addIssue("root_dependency_present", "Go-native workspace helper scripts must not require external Node package dependencies.", {
+      packageDir: ".",
+      dependencies
+    });
   }
 }
 
@@ -160,13 +124,7 @@ if (rootPackage?.engines?.node !== requiredNodeEngine) {
   });
 }
 
-validateRequiredDependencySpecs(rootPackage, requiredRootDependencySpecs, {
-  code: "root_dependency_spec_mismatch",
-  message: "Root workspace package must keep the validated Go-native JavaScript helper dependency versions.",
-  details: {
-    packageDir: "."
-  }
-});
+validateNoRootExternalDependencies(rootPackage);
 validateNoTypeScriptToolchain(rootPackage, ".");
 
 const buildScript = rootPackage?.scripts?.build;
@@ -336,7 +294,7 @@ const result = {
   packageManager: rootPackage?.packageManager ?? null,
   rootPackageType: rootPackage?.type ?? null,
   nodeEngine: rootPackage?.engines?.node ?? null,
-  rootDependencySpecs: summarizeRequiredDependencySpecs(rootPackage, requiredRootDependencySpecs),
+  rootExternalDependencyCount: dependencyEntries(rootPackage).length,
   goNativeWorkspace: {
     rootBuildScript: buildScript ?? null,
     buildTsPresent: rootPackage?.scripts?.["build:ts"] !== undefined,

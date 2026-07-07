@@ -22,9 +22,6 @@ const completeFiles = {
     scripts: {
       build: "scripts\\go-build-native.cmd",
       test: "scripts\\go-test-native.cmd"
-    },
-    devDependencies: {
-      "@modelcontextprotocol/sdk": "1.29.0"
     }
   },
   packageManifest: {
@@ -156,13 +153,13 @@ try {
     expect(issueCodes(result).includes("node_engine_mismatch"), "expected node_engine_mismatch", result.json.issues);
   });
 
-  record("root helper dependency mismatch fails", () => {
-    const result = runWorkspaceCheck(setupWorkspace("bad-root-helper-dependency", (files) => {
-      files.rootPackage.devDependencies["@modelcontextprotocol/sdk"] = "1.28.0";
+  record("root external dependency fails", () => {
+    const result = runWorkspaceCheck(setupWorkspace("root-external-dependency", (files) => {
+      files.rootPackage.devDependencies = { "left-pad": "1.3.0" };
       return files;
     }));
-    expect(result.status !== 0, "expected root dependency version mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("root_dependency_spec_mismatch"), "expected root_dependency_spec_mismatch", result.json.issues);
+    expect(result.status !== 0, "expected root external dependency failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("root_dependency_present"), "expected root_dependency_present", result.json.issues);
   });
 
   record("root type mismatch fails", () => {
@@ -176,7 +173,7 @@ try {
 
   record("root TypeScript dependency fails", () => {
     const result = runWorkspaceCheck(setupWorkspace("root-typescript-dependency", (files) => {
-      files.rootPackage.devDependencies.typescript = "5.8.3";
+      files.rootPackage.devDependencies = { typescript: "5.8.3" };
       return files;
     }));
     expect(result.status !== 0, "expected root TypeScript dependency failure", { status: result.status, issues: result.json.issues });

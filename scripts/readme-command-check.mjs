@@ -42,7 +42,7 @@ const requiredReadmeProseRequirements = [
   },
   {
     id: "go-native-workspace-contract",
-    markers: ["Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "validated dependency versions"]
+    markers: ["Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "external Node dependencies"]
   },
   {
     id: "script-reference-pnpm-cwd-contract",

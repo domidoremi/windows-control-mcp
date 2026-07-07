@@ -49,8 +49,8 @@ const tracks = [
   },
   {
     id: "p0-workspace-boundary",
-    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, validated root dependency versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain/build/config/source surfaces, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.",
-    defaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, validated dependency versions, package versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain dependencies, build:ts aliases, root TypeScript config files, package source/test/dist/config directories, Go-native root build/test aliases, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.",
+    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, absence of root external Node dependencies, archived metadata-only workspace package manifests, forbidden TypeScript toolchain/build/config/source surfaces, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.",
+    defaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, root external Node dependencies, package versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain dependencies, build:ts aliases, root TypeScript config files, package source/test/dist/config directories, Go-native root build/test aliases, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.",
     acceptance: ["check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test"]
   },
   {

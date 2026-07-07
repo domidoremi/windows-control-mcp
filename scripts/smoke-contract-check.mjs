@@ -10,7 +10,7 @@ const requiredMarkers = [
   {
     id: "stdio-client-transport",
     text: "StdioClientTransport",
-    requirement: "smoke must exercise the built MCP stdio server through an SDK client"
+    requirement: "smoke must exercise the built MCP stdio server through the local stdio client"
   },
   {
     id: "default-stdio-smoke",
@@ -50,7 +50,7 @@ const requiredMarkers = [
   {
     id: "tools-list-annotations",
     text: "readOnlyHint",
-    requirement: "tools/list smoke must validate MCP SDK annotations"
+    requirement: "tools/list smoke must validate MCP annotations"
   },
   {
     id: "structured-content-parity",
