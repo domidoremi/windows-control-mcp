@@ -578,8 +578,6 @@ const expectedScriptFiles = [
   "scripts/readme-command-check.mjs",
   "scripts/script-reference-check-self-test.mjs",
   "scripts/script-reference-check.mjs",
-  "scripts/smoke-contract-check-self-test.mjs",
-  "scripts/smoke-contract-check.mjs",
   "scripts/validation-matrix-self-test.mjs",
   "scripts/validation-matrix.mjs",
   "scripts/workflow-recovery-contract-check-self-test.mjs",
