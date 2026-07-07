@@ -563,8 +563,6 @@ const packageScriptClassifications = packageScriptNames.map((scriptName) => {
 });
 
 const expectedScriptFiles = [
-  "scripts/agent-readiness-check.mjs",
-  "scripts/agent-readiness-check-self-test.mjs",
   "scripts/agent-session-diagnostics.mjs",
   "scripts/agent-session-diagnostics-self-test.mjs",
   "scripts/check-client-config.mjs",

@@ -28,6 +28,8 @@ func main() {
 		os.Exit(runProviderHostContractCheck(os.Args[2:]))
 	case "install-diagnostics-contract-check":
 		os.Exit(runInstallDiagnosticsContractCheck(os.Args[2:]))
+	case "agent-readiness-check":
+		os.Exit(runAgentReadinessCheck(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -152,6 +154,25 @@ func runInstallDiagnosticsContractCheck(args []string) int {
 	return 0
 }
 
+func runAgentReadinessCheck(args []string) int {
+	flags := flag.NewFlagSet("agent-readiness-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	result := devcheck.CheckAgentReadiness(*root)
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode agent-readiness-check result: %v\n", err)
+		return 2
+	}
+	if !result.OK {
+		return 1
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
@@ -160,4 +181,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workflow-recovery-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev provider-host-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-diagnostics-contract-check [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-readiness-check [--root <repo-root>]")
 }
