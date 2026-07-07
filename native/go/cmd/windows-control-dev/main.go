@@ -32,6 +32,8 @@ func main() {
 		os.Exit(runAgentReadinessCheck(os.Args[2:]))
 	case "script-reference-check":
 		os.Exit(runScriptReferenceCheck(os.Args[2:]))
+	case "client-config-check":
+		os.Exit(runClientConfigCheck(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -194,6 +196,57 @@ func runScriptReferenceCheck(args []string) int {
 	return 0
 }
 
+func runClientConfigCheck(args []string) int {
+	flags := flag.NewFlagSet("client-config-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	client := "auto"
+	configPath := ""
+	serverPath := ""
+	expectedProfile := ""
+	strict := false
+	flags.StringVar(&client, "client", client, "client target: auto, codex, or custom JSON config")
+	flags.StringVar(&client, "Client", client, "client target alias")
+	flags.StringVar(&configPath, "config-path", configPath, "client config path")
+	flags.StringVar(&configPath, "ConfigPath", configPath, "client config path alias")
+	flags.StringVar(&serverPath, "server-path", serverPath, "native Go launcher path")
+	flags.StringVar(&serverPath, "ServerPath", serverPath, "native Go launcher path alias")
+	flags.StringVar(&expectedProfile, "expected-profile", expectedProfile, "expected WINDOWS_CONTROL_MCP_PROFILE")
+	flags.StringVar(&expectedProfile, "ExpectedProfile", expectedProfile, "expected profile alias")
+	flags.BoolVar(&strict, "strict", strict, "exit 1 when the client config is not OK")
+	flags.BoolVar(&strict, "Strict", strict, "strict alias")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	result := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{
+		Root:            *root,
+		Client:          client,
+		ConfigPath:      configPath,
+		ServerPath:      serverPath,
+		Strict:          strict,
+		ExpectedProfile: expectedProfile,
+	})
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode client-config-check result: %v\n", err)
+		return 2
+	}
+	if strict && result["ok"] != true {
+		return 1
+	}
+	return 0
+}
+
+func discardArgumentSeparators(args []string) []string {
+	filtered := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg != "--" {
+			filtered = append(filtered, arg)
+		}
+	}
+	return filtered
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
@@ -204,4 +257,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-diagnostics-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-readiness-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev script-reference-check [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--server-path <path>] [--expected-profile <profile>] [--strict]")
 }
