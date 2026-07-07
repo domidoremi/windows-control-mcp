@@ -65,7 +65,7 @@
     "check:core-smoke": "node scripts/validation-matrix.mjs --phase core-smoke --run --allow-resource medium",
     "check:host-provider": "node scripts/validation-matrix.mjs --phase host-provider-smoke --run --allow-resource high",
     "check:all": "node scripts/validation-matrix.mjs --run-all --allow-resource high",
-    "check:publication": "node scripts/publication-check.mjs",
-    "check:publication-self-test": "node scripts/publication-check-self-test.mjs"
+    "check:publication": "go -C native\\go run ./cmd/windows-control-dev publication-check",
+    "check:publication-self-test": "go -C native\\go test ./internal/devcheck -run TestPublicationCheckContract"
   }
 }
