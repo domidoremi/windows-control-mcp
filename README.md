@@ -309,6 +309,8 @@ corepack pnpm check:publication-self-test
 
 `check:agent-readiness` must verify agent integration readiness markers for `capabilities.list`, `provider.health`, `evidenceLevel`, `maxOutputTokens`, `recoverySummary`, dry-run plan gates, `expectedPlanId`, `idempotencyKey`, hidden dangerous tools, risk annotations, summary evidence, real stdio-client smoke coverage, and agent decision stdio simulation. It runs through the Go `windows-control-dev agent-readiness-check` CLI; the removed Node agent-readiness check scripts must not be restored.
 
+`check:script-references` must validate local script-file references and package-script invocations from root, workspace, package, chained, PowerShell-command, filtered `pnpm exec`, and `pnpm -C/--dir/--dir=` command surfaces. It runs through the Go `windows-control-dev script-reference-check` CLI; the removed Node script-reference check scripts must not be restored.
+
 `check:validation-matrix --describe` must expose reachable validation coverage and sufficient resource coverage for every supporting/manual package script classification. It must also expose `expectedScriptFiles`, `packageCheckScriptFileReferences`, and empty `untrackedCheckScriptFileReferences`; untracked check-script file references must fail as `untracked_check_script_file`.
 
 `check:workspace` must also validate the Go-native workspace boundary, reject `build:ts` aliases, reject TypeScript toolchain dependencies, reject root TypeScript config files, keep archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and reject root external Node dependencies. It runs through the Go `windows-control-dev workspace-check` CLI; the removed Node workspace-check scripts must not be restored.

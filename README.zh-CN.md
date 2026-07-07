@@ -310,6 +310,8 @@ corepack pnpm check:publication-self-test
 
 `check:agent-readiness` 必须验证 agent integration readiness markers，覆盖 agent decision stdio simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId`、`idempotencyKey`、危险工具默认隐藏、risk annotations、summary evidence、真实 stdio-client smoke coverage、discovery recovery、provider diagnostics、accepted plan retries 和 `idempotencyKey` evidence。`check:agent-readiness-self-test` 必须验证 complete-contract、missing-file、missing response-control、missing discovery-hint、missing MCP output-budget、missing unit-recovery、missing smoke plan-marker 和 missing agent-decision smoke-marker 失败路径。它必须通过 Go `windows-control-dev agent-readiness-check` CLI 运行；不得恢复已移除的 Node agent-readiness check scripts。
 
+`check:script-references` 必须验证 root、workspace、package、chained、PowerShell-command、filtered `pnpm exec` 和 `pnpm -C/--dir/--dir=` command surfaces 的本地 script-file references 与 package-script invocations。它必须通过 Go `windows-control-dev script-reference-check` CLI 运行；不得恢复已移除的 Node script-reference check scripts。
+
 `check:validation-matrix --describe` 必须为每个 supporting/manual package script classification 暴露 reachable validation coverage 和 sufficient resource coverage。它还必须暴露 `expectedScriptFiles`、`packageCheckScriptFileReferences`，以及空的 `untrackedCheckScriptFileReferences`；未追踪的 check-script file references 必须以 `untracked_check_script_file` 失败。
 
 `check:script-references` 对 cwd-selected pnpm 语法必须同时覆盖 `pnpm -C/--dir/--dir=`，并将这些命令的本地文件引用和 package scope 调用按选定目录解析。
