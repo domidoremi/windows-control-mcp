@@ -4,7 +4,6 @@ param(
   [string]$ConfigPath,
   [switch]$Strict,
   [string]$ExpectedProfile,
-  [string]$ExpectedHostTransport,
   [string]$ServerPath
 )
 
@@ -35,7 +34,6 @@ try {
   $GoCommandLookupError = $_.Exception.Message
 }
 $AllowedProfiles = @("desktop-auto", "input-auto", "system-auto", "dev-auto")
-$AllowedHostTransports = @("named-pipe", "exec-probe")
 $RequiredServerEntryMarkers = @(
   [ordered]@{ key = "nativeGoDirectory"; pattern = "..\native\go" },
   [ordered]@{ key = "nativeGoEntrypoint"; pattern = "cmd\windows-control-mcp-native\main.go" }
@@ -97,7 +95,6 @@ function Get-InstallClientConfigCommand {
   }
 
   $profile = if ([string]::IsNullOrWhiteSpace($ExpectedProfile)) { "desktop-auto" } else { $ExpectedProfile }
-  $hostTransport = if ([string]::IsNullOrWhiteSpace($ExpectedHostTransport)) { "named-pipe" } else { $ExpectedHostTransport }
   return @(
     "powershell",
     "-NoProfile",
@@ -109,9 +106,7 @@ function Get-InstallClientConfigCommand {
     "-ConfigPath",
     (Quote-PowerShellArgument $ConfigPath),
     "-Profile",
-    (Quote-PowerShellArgument $profile),
-    "-HostTransport",
-    (Quote-PowerShellArgument $hostTransport)
+    (Quote-PowerShellArgument $profile)
   ) -join " "
 }
 
@@ -568,15 +563,9 @@ if ($null -ne $Entry) {
   if (-not [string]::IsNullOrWhiteSpace($ExpectedProfile) -and $AutomationProfile -ne $ExpectedProfile) {
     Add-Issue "profile_mismatch" "Client automation profile does not match the expected profile." @{ expected = $ExpectedProfile; actual = $AutomationProfile }
   }
-  if ([string]::IsNullOrWhiteSpace($HostTransport) -or $HostTransport -notin $AllowedHostTransports) {
-    Add-Issue "host_transport_invalid" "Client host transport is missing or invalid." @{ actual = $HostTransport }
-  }
-  if (-not [string]::IsNullOrWhiteSpace($ExpectedHostTransport) -and $HostTransport -ne $ExpectedHostTransport) {
-    Add-Issue "host_transport_mismatch" "Client host transport does not match the expected transport." @{ expected = $ExpectedHostTransport; actual = $HostTransport }
-  }
 }
 
-$invalidEntryCodes = @("old_client_source_path", "command_mismatch", "server_path_mismatch", "profile_invalid", "profile_mismatch", "host_transport_invalid", "host_transport_mismatch")
+$invalidEntryCodes = @("old_client_source_path", "command_mismatch", "server_path_mismatch", "profile_invalid", "profile_mismatch")
 $hasInvalidEntry = $false
 foreach ($issue in $Issues) {
   if ($issue.code -in $invalidEntryCodes) {
@@ -637,7 +626,6 @@ $ExpectedEntry = [ordered]@{
   args = @()
   env = [ordered]@{
     WINDOWS_CONTROL_MCP_PROFILE = if ([string]::IsNullOrWhiteSpace($ExpectedProfile)) { "desktop-auto" } else { $ExpectedProfile }
-    WINDOWS_CONTROL_MCP_HOST_TRANSPORT = if ([string]::IsNullOrWhiteSpace($ExpectedHostTransport)) { "named-pipe" } else { $ExpectedHostTransport }
   }
 }
 

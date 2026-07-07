@@ -148,19 +148,9 @@ const requiredMarkers = [
     requirement: "install rollback smoke must validate invalid automation profile diagnostics"
   },
   {
-    id: "invalid-host-transport",
-    text: '"host_transport_invalid"',
-    requirement: "install rollback smoke must validate invalid host transport diagnostics"
-  },
-  {
     id: "profile-mismatch",
     text: '"profile_mismatch"',
     requirement: "install rollback smoke must validate expected profile mismatch diagnostics"
-  },
-  {
-    id: "host-transport-mismatch",
-    text: '"host_transport_mismatch"',
-    requirement: "install rollback smoke must validate expected host transport mismatch diagnostics"
   },
   {
     id: "server-missing",

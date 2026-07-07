@@ -50,8 +50,8 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 
 ## デフォルト動作
 
-- Host 伝送はデフォルトで `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=named-pipe` を使用します。
-- `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=exec-probe` は診断用フォールバックとして残ります。
+- クライアント設定は `WINDOWS_CONTROL_MCP_HOST_TRANSPORT` を設定しません。Go stdio runtime は既定で in-process Windows providers を使用します。
+- 旧 Host provider diagnostic env handling は install/client configuration contract の範囲外です。
 - 実行時成果物ディレクトリはデフォルトで `%LOCALAPPDATA%\WindowsControlMcp` を使用します。
 - スクリーンショット取得は、最小 1000 ms 間隔でスロットリングされなければなりません。
 - スクリーンショット取得は `targetId` または `windowHandleHash` を要求します。ターゲットなしのデスクトップスクリーンショットは拒否されます。
@@ -216,9 +216,9 @@ corepack pnpm check:codex-config
 corepack pnpm check:agent-session
 ```
 
-インストーラーは現在のマシン用の JSON `mcpServers` クライアントエントリを書き込みます。対象マシンの Go command を解決し、`scripts/windows-control-mcp-native.cmd` が native Go stdio launcher であることを検証し、dry-run と apply output に `serverEntry` evidence を返し、`mcpServers` JSON config path の `clientTarget` evidence を返し、既定では Claude Desktop config path を対象にし、custom `-ConfigPath` targets を `custom-mcpServers-json` として記録し、既に実行中の AI/agent session は client configuration を reload するまで server を利用できないため `sessionReloadRequired=true` を設定します。ローカルクライアント向けに `desktop-auto` を有効化し、named-pipe Host 伝送を選択します。より広い自動化 profile をインストールする場合は `-Profile input-auto`、`-Profile system-auto`、`-Profile dev-auto` を使用します。`install-dev.ps1` は Codex `config.toml` に書き込んではなりません。Codex は `[mcp_servers.windows-control-mcp]` TOML config を使用します。
+インストーラーは現在のマシン用の JSON `mcpServers` クライアントエントリを書き込みます。対象マシンの Go command を解決し、`scripts/windows-control-mcp-native.cmd` が native Go stdio launcher であることを検証し、dry-run と apply output に `serverEntry` evidence を返し、`mcpServers` JSON config path の `clientTarget` evidence を返し、既定では Claude Desktop config path を対象にし、custom `-ConfigPath` targets を `custom-mcpServers-json` として記録し、既に実行中の AI/agent session は client configuration を reload するまで server を利用できないため `sessionReloadRequired=true` を設定します。ローカルクライアント向けに `desktop-auto` を有効化します。より広い自動化 profile をインストールする場合は `-Profile input-auto`、`-Profile system-auto`、`-Profile dev-auto` を使用します。`install-dev.ps1` は Codex `config.toml` に書き込んではなりません。Codex は `[mcp_servers.windows-control-mcp]` TOML config を使用します。
 
-`check-client-config` は machine-readable な `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry`、`observedEntry` fields を返します。`clientTarget` は `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired`、`currentSessionInspected=false` を返します。これは config file target を診断し、現在実行中の AI/agent session が既に server を読み込んだとは主張しません。既定の対象は Claude Desktop JSON です。`--client codex` は `$HOME\.codex\config.toml` を対象にし、`client=codex` と `configFormat=codex-toml` を返し、`[mcp_servers.windows-control-mcp]` とその `.env` table を読み取ります。`check:codex-config` は現在のマシンで Codex TOML diagnostic を実行します。Go command、native Go launcher entry shape、client config、command、server path、automation profile、または host transport が期待される local installation state と一致しない場合、`-Strict` は non-zero で終了しなければなりません。`WINDOWS_CONTROL_MCP_PROFILE=full-auto` または `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` を含む旧 client entry は、observed `automationProfile=dev-auto` と `trustedFullAuto=true` に正規化されます。`configStatus` values は `configured`、`go-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry`、`entry-invalid` です。`go-command-unresolved` は `go_command_unresolved` を記録し、`fix-go-path` を返します。`server-missing` は `server_missing` を記録し、`restore-native-launcher` を返します。`server-entry-invalid` は native Go launcher に required launcher markers がない場合に `server_entry_invalid` を記録し、`restore-native-launcher` を返します。`entry-invalid` は `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch`、`host_transport_invalid`、`host_transport_mismatch` を対象にします。旧 path diagnostics は `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount`、`activeFileOldOpenClawPathLocations` を公開します。
+`check-client-config` は machine-readable な `configStatus`、`issues`、`nextActions`、`clientTarget`、`serverEntry`、`expectedEntry`、`observedEntry` fields を返します。`clientTarget` は `client`、`configFormat`、`serverName`、`defaultConfigPath`、`defaultConfigPathKind`、`configPath`、`sessionReloadRequired`、`currentSessionInspected=false` を返します。これは config file target を診断し、現在実行中の AI/agent session が既に server を読み込んだとは主張しません。既定の対象は Claude Desktop JSON です。`--client codex` は `$HOME\.codex\config.toml` を対象にし、`client=codex` と `configFormat=codex-toml` を返し、`[mcp_servers.windows-control-mcp]` とその `.env` table を読み取ります。`check:codex-config` は現在のマシンで Codex TOML diagnostic を実行します。Go command、native Go launcher entry shape、client config、command、server path、または automation profile が期待される local installation state と一致しない場合、`-Strict` は non-zero で終了しなければなりません。`WINDOWS_CONTROL_MCP_PROFILE=full-auto` または `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` を含む旧 client entry は、observed `automationProfile=dev-auto` と `trustedFullAuto=true` に正規化されます。`configStatus` values は `configured`、`go-command-unresolved`、`server-missing`、`server-entry-invalid`、`missing-config`、`parse-error`、`missing-entry`、`entry-invalid` です。`go-command-unresolved` は `go_command_unresolved` を記録し、`fix-go-path` を返します。`server-missing` は `server_missing` を記録し、`restore-native-launcher` を返します。`server-entry-invalid` は native Go launcher に required launcher markers がない場合に `server_entry_invalid` を記録し、`restore-native-launcher` を返します。`entry-invalid` は `old_client_source_path`、`command_mismatch`、`server_path_mismatch`、`profile_invalid`、`profile_mismatch` を対象にします。既存 entry は `observedEntry.hostTransport` を報告できますが、host transport は `expectedEntry` の一部ではなく、strict blocker ではありません。旧 path diagnostics は `clientConfigHasOldOpenClawPath`、`activeFileOldOpenClawPathCount`、`activeFileOldOpenClawPathLocations` を公開します。
 
 `check:agent-session` は client config diagnostic と現在のマシンの runtime process evidence を返します。Client-surface evidence が渡されない場合、`currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、bounded `runtimeProcesses`、`launcherProcessCount`、bounded `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings`、`currentSessionToolListInspected=false` を報告します。Duplicate runtime process evidence と missing runtime evidence は既定では success blocker ではなく warnings として報告されます。この script は config files と OS processes を検査できますが、現在実行中の AI/agent conversation の tool list が MCP server を既に含むとは主張してはなりません。Client restart 後、active tool namespace は client surface で検証しなければなりません。Caller が `--client-tool-list-json <path>` を指定すると、script は caller-supplied tool-list evidence を検査し、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、`client_surface_required_tools_missing` で必須 entry tool の有無を報告します。
 
@@ -231,8 +231,7 @@ corepack pnpm check:agent-session
   "command": "C:\\Path\\To\\windows-control-mcp\\scripts\\windows-control-mcp-native.cmd",
   "args": [],
   "env": {
-    "WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto",
-    "WINDOWS_CONTROL_MCP_HOST_TRANSPORT": "named-pipe"
+    "WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto"
   }
 }
 ```
@@ -247,7 +246,6 @@ args = []
 
 [mcp_servers.windows-control-mcp.env]
 WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
-WINDOWS_CONTROL_MCP_HOST_TRANSPORT = "named-pipe"
 ```
 
 ## 設定項目
@@ -257,8 +255,7 @@ WINDOWS_CONTROL_MCP_HOST_TRANSPORT = "named-pipe"
 - `WINDOWS_CONTROL_MCP_PROFILE=system-auto` は exec、管理者要求、workflow、Maa pipeline ツールを有効化します。
 - `WINDOWS_CONTROL_MCP_PROFILE=dev-auto` はローカル開発向けにすべての隠しツールを有効化します。
 - `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` と `WINDOWS_CONTROL_MCP_PROFILE=full-auto` は、`dev-auto` の旧式 alias として残ります。
-- `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=named-pipe` は native host named-pipe 伝送を選択します。
-- `WINDOWS_CONTROL_MCP_HOST_TRANSPORT=exec-probe` は診断用 exec-probe 伝送を選択します。
+- 標準 Go stdio client entry は `WINDOWS_CONTROL_MCP_HOST_TRANSPORT` を設定してはなりません。
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR` は実行時成果物ディレクトリを上書きします。
 - `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` は、`WINDOWS_CONTROL_MCP_CDP_ENDPOINT` が到達可能な場合に任意 DOM/CDP Provider を有効化します。
 - `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1` はコンパクトな local audit query を明示的な env-gated capability として有効化します。
@@ -324,7 +321,7 @@ corepack pnpm check:publication-self-test
 
 Phase entrypoints は `check:lightweight`、`check:go-unit`、`check:core-smoke`、`check:host-provider` です。Aggregate entrypoint は `check:all` です。Medium と high resource phases は、resource preflight が許可した後でのみ実行しなければなりません。
 
-`smoke:install-rollback` は install、rollback、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、configured-state diagnostics、`clientTarget` metadata、`sessionReloadRequired` diagnostics、`codex-toml` target diagnostics、runtime process diagnostics、`sessionReadinessStatus` diagnostics、`processPreviewLimit` diagnostics、`runtimeProcessListTruncated` diagnostics、`launcherProcessListTruncated` diagnostics、`warningCount` diagnostics、duplicate runtime process diagnostics、`currentSessionToolListInspected=false` boundary evidence、`--client-tool-list-json` client-surface diagnostics、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved diagnostics、restore-native-launcher diagnostics、missing-config diagnostics、missing-entry diagnostics、parse-error diagnostics、stale path diagnostics、invalid profile/transport diagnostics、expected profile/transport mismatch diagnostics、server-missing diagnostics、server-entry-invalid diagnostics、strict-mode non-zero failure behavior を検証しなければなりません。`check:install-diagnostics-contract` は lightweight validation でこれらの diagnostics markers を保持しなければなりません。
+`smoke:install-rollback` は install、rollback、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、configured-state diagnostics、`clientTarget` metadata、`sessionReloadRequired` diagnostics、`codex-toml` target diagnostics、runtime process diagnostics、`sessionReadinessStatus` diagnostics、`processPreviewLimit` diagnostics、`runtimeProcessListTruncated` diagnostics、`launcherProcessListTruncated` diagnostics、`warningCount` diagnostics、duplicate runtime process diagnostics、`currentSessionToolListInspected=false` boundary evidence、`--client-tool-list-json` client-surface diagnostics、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved diagnostics、restore-native-launcher diagnostics、missing-config diagnostics、missing-entry diagnostics、parse-error diagnostics、stale path diagnostics、invalid profile diagnostics、expected profile mismatch diagnostics、server-missing diagnostics、server-entry-invalid diagnostics、strict-mode non-zero failure behavior を検証しなければなりません。`check:install-diagnostics-contract` は lightweight validation でこれらの diagnostics markers を保持しなければなりません。
 
 `check:lightweight` は README command guard の前に `check:workflow-recovery-contract-self-test` と `check:workflow-recovery-contract` を実行し、publication boundary checks の前に `check:install-diagnostics-contract-self-test` と `check:install-diagnostics-contract` を実行しなければなりません。
 

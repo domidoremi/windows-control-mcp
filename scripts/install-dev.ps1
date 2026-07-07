@@ -2,8 +2,6 @@ param(
   [switch]$Apply,
   [ValidateSet("desktop-auto", "input-auto", "system-auto", "dev-auto")]
   [string]$Profile = "desktop-auto",
-  [ValidateSet("named-pipe", "exec-probe")]
-  [string]$HostTransport = "named-pipe",
   [string]$ConfigPath = "$env:APPDATA\Claude\claude_desktop_config.json",
   [string]$ServerPath
 )
@@ -123,7 +121,6 @@ $entry = [ordered]@{
   args = @()
   env = [ordered]@{
     WINDOWS_CONTROL_MCP_PROFILE = $Profile
-    WINDOWS_CONTROL_MCP_HOST_TRANSPORT = $HostTransport
   }
 }
 
@@ -148,7 +145,6 @@ if (-not $Apply) {
     args = @()
     goCommand = $GoCommand
     profile = $Profile
-    hostTransport = $HostTransport
     template = $template
   } | ConvertTo-Json -Depth 10
   exit 0
@@ -185,6 +181,5 @@ $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ConfigPath -Encod
   args = @()
   goCommand = $GoCommand
   profile = $Profile
-  hostTransport = $HostTransport
   backupDir = $BackupDir
 } | ConvertTo-Json -Depth 10

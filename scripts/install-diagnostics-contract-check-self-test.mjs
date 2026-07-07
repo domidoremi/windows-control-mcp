@@ -40,9 +40,7 @@ const completeSmokeText = [
   "console.log('\"parse-error\"');",
   "console.log('\"old_client_source_path\"');",
   "console.log('\"profile_invalid\"');",
-  "console.log('\"host_transport_invalid\"');",
   "console.log('\"profile_mismatch\"');",
-  "console.log('\"host_transport_mismatch\"');",
   "console.log('\"server-missing\"');",
   "console.log('\"server-entry-invalid\"');",
   "console.log('\"restore-native-launcher\"');"
@@ -113,7 +111,7 @@ try {
   record("complete install diagnostics contract passes", () => {
     const result = runInstallDiagnosticsCheck(setupRepo("valid"));
     expect(result.status === 0, "expected complete install diagnostics contract status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.requiredMarkerCount === 35, "expected thirty-five required install diagnostics markers", result.json);
+    expect(result.json.requiredMarkerCount === 33, "expected thirty-three required install diagnostics markers", result.json);
   });
 
   record("missing install rollback smoke script fails", () => {

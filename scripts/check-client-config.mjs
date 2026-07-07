@@ -17,7 +17,6 @@ const strict = argv.includes("--strict") || argv.includes("-Strict");
 const configPath = explicitConfigPath
   ?? (requestedClient === "codex" ? defaultCodexConfigPath : defaultClaudeConfigPath);
 const expectedProfile = readOption("--expected-profile") ?? readOption("-ExpectedProfile");
-const expectedHostTransport = readOption("--expected-host-transport") ?? readOption("-ExpectedHostTransport");
 const goCommandResolution = resolveGoCommand(readGoCommandCandidates());
 const goCommandCandidates = goCommandResolution.candidates;
 const goCommand = goCommandResolution.command;
@@ -70,7 +69,6 @@ function resolveGoCommand(lookup) {
 }
 
 const allowedProfiles = new Set(["desktop-auto", "input-auto", "system-auto", "dev-auto"]);
-const allowedHostTransports = new Set(["named-pipe", "exec-probe"]);
 const requiredServerEntryMarkers = [
   { key: "nativeGoDirectory", pattern: "..\\native\\go" },
   { key: "nativeGoEntrypoint", pattern: "cmd\\windows-control-mcp-native\\main.go" }
@@ -120,9 +118,7 @@ function installCommand() {
     "-ConfigPath",
     psQuote(configPath),
     "-Profile",
-    psQuote(expectedProfile ?? "desktop-auto"),
-    "-HostTransport",
-    psQuote(expectedHostTransport ?? "named-pipe")
+    psQuote(expectedProfile ?? "desktop-auto")
   ].join(" ");
 }
 
@@ -518,15 +514,9 @@ if (entry) {
   if (expectedProfile && automationProfile !== expectedProfile) {
     addIssue("profile_mismatch", "Client automation profile does not match the expected profile.", { expected: expectedProfile, actual: automationProfile });
   }
-  if (!hostTransport || !allowedHostTransports.has(hostTransport)) {
-    addIssue("host_transport_invalid", "Client host transport is missing or invalid.", { actual: hostTransport });
-  }
-  if (expectedHostTransport && hostTransport !== expectedHostTransport) {
-    addIssue("host_transport_mismatch", "Client host transport does not match the expected transport.", { expected: expectedHostTransport, actual: hostTransport });
-  }
 }
 
-const invalidEntryCodes = ["old_client_source_path", "command_mismatch", "server_path_mismatch", "profile_invalid", "profile_mismatch", "host_transport_invalid", "host_transport_mismatch"];
+const invalidEntryCodes = ["old_client_source_path", "command_mismatch", "server_path_mismatch", "profile_invalid", "profile_mismatch"];
 const hasInvalidEntry = issues.some((issue) => invalidEntryCodes.includes(issue.code));
 const hasServerMissing = issues.some((issue) => issue.code === "server_missing");
 const hasServerEntryInvalid = issues.some((issue) => issue.code === "server_entry_invalid");
@@ -560,8 +550,7 @@ const expectedEntry = {
   goCommandResolvedFromPath: !goCommandLookupError,
   args: [],
   env: {
-    WINDOWS_CONTROL_MCP_PROFILE: expectedProfile ?? "desktop-auto",
-    WINDOWS_CONTROL_MCP_HOST_TRANSPORT: expectedHostTransport ?? "named-pipe"
+    WINDOWS_CONTROL_MCP_PROFILE: expectedProfile ?? "desktop-auto"
   }
 };
 

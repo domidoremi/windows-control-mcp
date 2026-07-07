@@ -48,7 +48,6 @@ async function writeCodexConfig(path, serverPath) {
     "",
     "[mcp_servers.windows-control-mcp.env]",
     "WINDOWS_CONTROL_MCP_PROFILE = 'dev-auto'",
-    "WINDOWS_CONTROL_MCP_HOST_TRANSPORT = 'named-pipe'",
     ""
   ].join("\n"));
 }

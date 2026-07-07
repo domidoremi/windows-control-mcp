@@ -96,7 +96,6 @@ function comparablePayload(payload) {
     observedAutomationProfile: payload.observedEntry?.automationProfile ?? null,
     observedHostTransport: payload.observedEntry?.hostTransport ?? null,
     expectedProfile: payload.expectedEntry?.env?.WINDOWS_CONTROL_MCP_PROFILE ?? null,
-    expectedHostTransport: payload.expectedEntry?.env?.WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? null,
     expectedArgCount: Array.isArray(payload.expectedEntry?.args) ? payload.expectedEntry.args.length : null
   };
 }
@@ -136,7 +135,7 @@ async function writeCodexConfig(path, entry) {
   await writeFile(path, lines.join("\n"), "utf8");
 }
 
-async function runPair({ configPath, serverPath, expectedProfile, expectedHostTransport, strict = true, client }) {
+async function runPair({ configPath, serverPath, expectedProfile, strict = true, client }) {
   const nodeArgs = [
     strict ? "--strict" : null,
     client ? "--client" : null,
@@ -144,9 +143,7 @@ async function runPair({ configPath, serverPath, expectedProfile, expectedHostTr
     "--config-path", configPath,
     "--server-path", serverPath,
     expectedProfile ? "--expected-profile" : null,
-    expectedProfile,
-    expectedHostTransport ? "--expected-host-transport" : null,
-    expectedHostTransport
+    expectedProfile
   ].filter(Boolean);
   const powerShellArgs = [
     strict ? "-Strict" : null,
@@ -155,9 +152,7 @@ async function runPair({ configPath, serverPath, expectedProfile, expectedHostTr
     "-ConfigPath", configPath,
     "-ServerPath", serverPath,
     expectedProfile ? "-ExpectedProfile" : null,
-    expectedProfile,
-    expectedHostTransport ? "-ExpectedHostTransport" : null,
-    expectedHostTransport
+    expectedProfile
   ].filter(Boolean);
   return {
     node: await runNodeChecker(nodeArgs),
@@ -212,8 +207,7 @@ try {
       command: serverPath,
       args: [],
       env: {
-        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
       }
     });
     assertPair(await runPair({ configPath, serverPath }), "configured");
@@ -227,8 +221,7 @@ try {
       command: serverPath,
       args: [],
       env: {
-        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
       }
     });
     const pair = await runPair({
@@ -252,8 +245,7 @@ try {
       command: serverPath,
       args: [],
       env: {
-        WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+        WINDOWS_CONTROL_MCP_PROFILE: "dev-auto"
       }
     });
     const pair = await runPair({
@@ -261,7 +253,6 @@ try {
       configPath,
       serverPath,
       expectedProfile: "dev-auto",
-      expectedHostTransport: "named-pipe",
       strict: true
     });
     assertPair(pair, "configured");
@@ -271,7 +262,7 @@ try {
     assert.equal(pair.node.payload.clientTarget.sessionReloadRequired, true);
     assert.equal(pair.node.payload.clientTarget.currentSessionInspected, false);
     assert.equal(pair.node.payload.automationProfile, "dev-auto");
-    assert.equal(pair.powerShell.payload.hostTransport, "named-pipe");
+    assert.equal(pair.powerShell.payload.hostTransport, null);
   });
 
   record("legacy full-auto profile parity", async () => {
@@ -287,7 +278,7 @@ try {
         WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
       }
     });
-    const pair = await runPair({ configPath, serverPath, expectedProfile: "dev-auto", expectedHostTransport: "named-pipe" });
+    const pair = await runPair({ configPath, serverPath, expectedProfile: "dev-auto" });
     assertPair(pair, "configured");
     assert.equal(pair.node.payload.automationProfile, "dev-auto");
     assert.equal(pair.powerShell.payload.trustedFullAuto, true);
@@ -318,8 +309,7 @@ try {
       command: serverPath,
       args: [],
       env: {
-        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+        WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
       }
     });
     const pair = await runPair({ configPath, serverPath });

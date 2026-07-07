@@ -113,10 +113,6 @@ async function runClientConfigChecks(configPath, options = {}) {
     powerShellArgs.push("-ExpectedProfile", options.expectedProfile);
     nodeArgs.push("--expected-profile", options.expectedProfile);
   }
-  if (options.expectedHostTransport) {
-    powerShellArgs.push("-ExpectedHostTransport", options.expectedHostTransport);
-    nodeArgs.push("--expected-host-transport", options.expectedHostTransport);
-  }
   if (options.serverPath) {
     powerShellArgs.push("-ServerPath", options.serverPath);
     nodeArgs.push("--server-path", options.serverPath);
@@ -193,7 +189,7 @@ try {
   assert.equal(entry.command, serverPath);
   assert.deepEqual(entry.args, []);
   assert.equal(entry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
-  assert.equal(entry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe");
+  assert.equal("WINDOWS_CONTROL_MCP_HOST_TRANSPORT" in entry.env, false);
 
   const check = (await runPowerShell(join(root, "scripts", "check-client-config.ps1"), ["-Strict", "-ConfigPath", configPath])).payload;
   assert.equal(check.ok, true);
@@ -205,7 +201,7 @@ try {
   assert.equal(check.clientTarget.currentSessionInspected, false);
   assert.equal(check.hasWindowsControlMcp, true);
   assert.equal(check.automationProfile, "desktop-auto");
-  assert.equal(check.hostTransport, "named-pipe");
+  assert.equal(check.hostTransport, null);
   assert.equal(check.serverEntry.valid, true);
   assert.deepEqual(check.serverEntry.missingMarkers, []);
   assert.equal(check.issueCount, 0);
@@ -213,9 +209,8 @@ try {
   assert.equal(check.nextActionCount, 0);
   assert.deepEqual(check.nextActions, []);
   assert.equal(check.expectedEntry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
-  assert.equal(check.expectedEntry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe");
   assert.equal(check.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(check.observedEntry.hostTransport, "named-pipe");
+  assert.equal(check.observedEntry.hostTransport, null);
 
   const nodeCheck = (await runNode(join(root, "scripts", "check-client-config.mjs"), ["--strict", "--config-path", configPath])).payload;
   assert.equal(nodeCheck.ok, true);
@@ -229,36 +224,32 @@ try {
   assert.equal(nodeCheck.serverEntry.valid, true);
   assert.deepEqual(nodeCheck.serverEntry.missingMarkers, []);
   assert.equal(nodeCheck.expectedEntry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
-  assert.equal(nodeCheck.expectedEntry.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT, "named-pipe");
   assert.equal(nodeCheck.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(nodeCheck.observedEntry.hostTransport, "named-pipe");
+  assert.equal(nodeCheck.observedEntry.hostTransport, null);
 
   const nodeInlineOptionCheck = (await runNode(join(root, "scripts", "check-client-config.mjs"), [
     "--strict",
     `--config-path=${configPath}`,
     "--expected-profile=desktop-auto",
-    "--expected-host-transport=named-pipe",
     `--server-path=${serverPath}`
   ])).payload;
   assert.equal(nodeInlineOptionCheck.ok, true);
   assert.equal(nodeInlineOptionCheck.configStatus, "configured");
   assert.equal(nodeInlineOptionCheck.serverEntry.valid, true);
   assert.equal(nodeInlineOptionCheck.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(nodeInlineOptionCheck.observedEntry.hostTransport, "named-pipe");
+  assert.equal(nodeInlineOptionCheck.observedEntry.hostTransport, null);
 
   const codexTomlConfigPath = join(dir, "codex_config.toml");
   await writeFile(codexTomlConfigPath, codexTomlConfig({
     command: serverPath,
     args: [],
     env: {
-      WINDOWS_CONTROL_MCP_PROFILE: "dev-auto",
-      WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+      WINDOWS_CONTROL_MCP_PROFILE: "dev-auto"
     }
   }), "utf8");
   const codexTomlChecks = await runClientConfigChecks(codexTomlConfigPath, {
     client: "codex",
-    expectedProfile: "dev-auto",
-    expectedHostTransport: "named-pipe"
+    expectedProfile: "dev-auto"
   });
   for (const result of [codexTomlChecks.powerShell, codexTomlChecks.node]) {
     assert.equal(result.code, 0);
@@ -270,7 +261,7 @@ try {
     assert.equal(result.payload.clientTarget.sessionReloadRequired, true);
     assert.equal(result.payload.clientTarget.currentSessionInspected, false);
     assert.equal(result.payload.automationProfile, "dev-auto");
-    assert.equal(result.payload.hostTransport, "named-pipe");
+    assert.equal(result.payload.hostTransport, null);
     assert.equal(result.payload.hasWindowsControlMcp, true);
     assert.equal(result.payload.issueCount, 0);
   }
@@ -423,11 +414,10 @@ try {
   });
 
   assertFailedConfigPair(await runClientConfigChecks(configPath, {
-    expectedProfile: "dev-auto",
-    expectedHostTransport: "exec-probe"
+    expectedProfile: "dev-auto"
   }), {
     configStatus: "entry-invalid",
-    issueCodes: ["profile_mismatch", "host_transport_mismatch"],
+    issueCodes: ["profile_mismatch"],
     nextActions: ["reinstall-client-config"]
   });
 
@@ -490,7 +480,7 @@ try {
   }), "utf8");
   assertFailedConfigPair(await runClientConfigChecks(invalidPolicyConfigPath), {
     configStatus: "entry-invalid",
-    issueCodes: ["profile_invalid", "host_transport_invalid"],
+    issueCodes: ["profile_invalid"],
     nextActions: ["reinstall-client-config"]
   });
 
