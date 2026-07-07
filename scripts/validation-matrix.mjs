@@ -570,8 +570,6 @@ const expectedScriptFiles = [
   "scripts/check-client-config.mjs",
   "scripts/check-client-config-parity-self-test.mjs",
   "scripts/contract-output-shape.mjs",
-  "scripts/install-diagnostics-contract-check.mjs",
-  "scripts/install-diagnostics-contract-check-self-test.mjs",
   "scripts/readme-command-check-self-test.mjs",
   "scripts/readme-command-check.mjs",
   "scripts/script-reference-check-self-test.mjs",
