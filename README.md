@@ -305,6 +305,8 @@ corepack pnpm check:publication-self-test
 
 `check:workflow-recovery-contract` must verify that `workflow.run` retains `expectedPlanId`, `idempotencyKey`, `recoveryPatches`, and `innerRecoveryWorkflowInputPatches` contract markers for plan identity, replay, audit provenance, and recovery-patch handoff. It runs through the Go `windows-control-dev workflow-recovery-contract-check` CLI; the removed Node workflow-recovery check scripts must not be restored.
 
+`check:provider-host-contract` must verify that `provider.health`, `windows-host`, DOM, Maa, `captureReliable`, and `fallbackRequired` contract markers remain present in runtime, unit coverage, MCP summary coverage, and provider smoke entrypoints. It runs through the Go `windows-control-dev provider-host-contract-check` CLI; the removed Node provider-host check scripts must not be restored.
+
 `check:validation-matrix --describe` must expose reachable validation coverage and sufficient resource coverage for every supporting/manual package script classification. It must also expose `expectedScriptFiles`, `packageCheckScriptFileReferences`, and empty `untrackedCheckScriptFileReferences`; untracked check-script file references must fail as `untracked_check_script_file`.
 
 `check:workspace` must also validate the Go-native workspace boundary, reject `build:ts` aliases, reject TypeScript toolchain dependencies, reject root TypeScript config files, keep archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and reject root external Node dependencies. It runs through the Go `windows-control-dev workspace-check` CLI; the removed Node workspace-check scripts must not be restored.

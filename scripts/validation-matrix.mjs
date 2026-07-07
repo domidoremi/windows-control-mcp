@@ -572,8 +572,6 @@ const expectedScriptFiles = [
   "scripts/contract-output-shape.mjs",
   "scripts/install-diagnostics-contract-check.mjs",
   "scripts/install-diagnostics-contract-check-self-test.mjs",
-  "scripts/provider-host-contract-check-self-test.mjs",
-  "scripts/provider-host-contract-check.mjs",
   "scripts/readme-command-check-self-test.mjs",
   "scripts/readme-command-check.mjs",
   "scripts/script-reference-check-self-test.mjs",

@@ -24,6 +24,8 @@ func main() {
 		os.Exit(runSmokeContractCheck(os.Args[2:]))
 	case "workflow-recovery-contract-check":
 		os.Exit(runWorkflowRecoveryContractCheck(os.Args[2:]))
+	case "provider-host-contract-check":
+		os.Exit(runProviderHostContractCheck(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -110,10 +112,30 @@ func runWorkflowRecoveryContractCheck(args []string) int {
 	return 0
 }
 
+func runProviderHostContractCheck(args []string) int {
+	flags := flag.NewFlagSet("provider-host-contract-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	result := devcheck.CheckProviderHostContract(*root)
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode provider-host-contract-check result: %v\n", err)
+		return 2
+	}
+	if !result.OK {
+		return 1
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev publication-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev smoke-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workflow-recovery-contract-check [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev provider-host-contract-check [--root <repo-root>]")
 }

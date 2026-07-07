@@ -306,6 +306,8 @@ corepack pnpm check:publication-self-test
 
 `check:workflow-recovery-contract` 必须验证 `workflow.run` 保留 `expectedPlanId`、`idempotencyKey`、`recoveryPatches` 和 `innerRecoveryWorkflowInputPatches` contract markers，覆盖 plan identity、replay、audit provenance 和 recovery-patch handoff。它必须通过 Go `windows-control-dev workflow-recovery-contract-check` CLI 运行；不得恢复已移除的 Node workflow-recovery check scripts。
 
+`check:provider-host-contract` 必须验证 `provider.health`、`windows-host`、DOM、Maa、`captureReliable` 和 `fallbackRequired` contract markers 保留在 runtime、unit 覆盖、MCP summary 覆盖以及 provider smoke entrypoints 中。它必须通过 Go `windows-control-dev provider-host-contract-check` CLI 运行；不得恢复已移除的 Node provider-host check scripts。
+
 `check:agent-readiness` 必须验证 agent integration readiness markers，覆盖 agent decision stdio simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId`、`idempotencyKey`、危险工具默认隐藏、risk annotations、summary evidence、真实 stdio-client smoke coverage、discovery recovery、provider diagnostics、accepted plan retries 和 `idempotencyKey` evidence。`check:agent-readiness-self-test` 必须验证 complete-contract、missing-file、missing response-control、missing discovery-hint、missing MCP output-budget、missing unit-recovery、missing smoke plan-marker 和 missing agent-decision smoke-marker 失败路径。
 
 `check:validation-matrix --describe` 必须为每个 supporting/manual package script classification 暴露 reachable validation coverage 和 sufficient resource coverage。它还必须暴露 `expectedScriptFiles`、`packageCheckScriptFileReferences`，以及空的 `untrackedCheckScriptFileReferences`；未追踪的 check-script file references 必须以 `untracked_check_script_file` 失败。
