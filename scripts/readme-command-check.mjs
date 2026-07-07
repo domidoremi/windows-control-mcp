@@ -9,7 +9,6 @@ const readmeFiles = ["README.md", "README.zh-CN.md", "README.ja.md"];
 const allowedPnpmBuiltins = new Set(["install"]);
 const baseRequiredReadmeCommands = [
   "install",
-  "build:ts",
   "build:host",
   "check:validation-matrix",
   "check:validation-self-test",
@@ -33,7 +32,8 @@ const baseRequiredReadmeCommands = [
   "check:provider-host-contract-self-test",
   "check:publication",
   "check:publication-self-test",
-  "check:client-config"
+  "check:client-config",
+  "check:go-unit"
 ];
 const requiredReadmeProseRequirements = [
   {
@@ -70,7 +70,7 @@ const requiredReadmeProseRequirements = [
   },
   {
     id: "publication-metadata-contract",
-    markers: ["packageManifestBoundary", "type=module", "Node engine", "repository metadata", "license", "publishConfig", "approved `bin` object", "CLI command", "types entrypoint", "source file"]
+    markers: ["packageManifestBoundary", "private=true", "TypeScript compatibility package", "public entrypoints", "publish metadata", "main", "types", "exports", "bin"]
   }
 ];
 const issues = [];

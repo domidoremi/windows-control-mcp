@@ -12,11 +12,11 @@
     "url": "https://github.com/domidoremi/windows-control-mcp.git"
   },
   "scripts": {
-    "build": "corepack pnpm -r --workspace-concurrency=1 build",
+    "build": "scripts\\go-build-native.cmd",
     "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
     "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
-    "test": "node --test packages/core/dist/test/*.test.js",
-    "test:unit": "node --test packages/core/dist/test/*.test.js",
+    "test": "scripts\\go-test-native.cmd",
+    "test:unit": "scripts\\go-test-native.cmd",
     "smoke": "node scripts/smoke.mjs",
     "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
     "smoke:host-named-pipe": "node scripts/host-named-pipe-smoke.mjs",
@@ -65,7 +65,7 @@
     "check:validation-self-test": "node scripts/validation-matrix-self-test.mjs",
     "check:diff-whitespace": "git diff --check",
     "check:lightweight": "node scripts/validation-matrix.mjs --phase lightweight --run",
-    "check:typescript-unit": "node scripts/validation-matrix.mjs --phase typescript-and-unit --run --allow-resource medium",
+    "check:go-unit": "node scripts/validation-matrix.mjs --phase go-unit --run --allow-resource medium",
     "check:core-smoke": "node scripts/validation-matrix.mjs --phase core-smoke --run --allow-resource medium",
     "check:host-provider": "node scripts/validation-matrix.mjs --phase host-provider-smoke --run --allow-resource high",
     "check:all": "node scripts/validation-matrix.mjs --run-all --allow-resource high",

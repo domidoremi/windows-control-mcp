@@ -43,7 +43,7 @@ function setupRepo(name, mutate = () => {}) {
       "run:dir-inline": "corepack pnpm --dir=packages/core run package-check",
       "ps-command:node": "powershell -NoProfile -Command \"node scripts/powershell-command.mjs\"",
       "ps-command:file": "pwsh -NoProfile -Command \"& scripts/command-install.ps1\"",
-      "test": "node --test packages/core/dist/test/*.test.js",
+      "test": "scripts\\go-test-native.cmd",
       "start:agent": "scripts\\windows-control-agent-native.cmd start"
     }
   };
@@ -51,10 +51,12 @@ function setupRepo(name, mutate = () => {}) {
     "scripts/smoke.mjs",
     "scripts/chained.mjs",
     "scripts/exec-check.mjs",
+    "scripts/go-test-native.cmd",
     "scripts/powershell-command.mjs",
     "scripts/check-client-config.mjs",
     "scripts/install-dev.ps1",
     "scripts/command-install.ps1",
+    "scripts/windows-control-agent-native.cmd",
     "host/WindowsControl.Host/WindowsControl.Host.csproj",
     "packages/core/scripts/package-check.mjs",
     "packages/core/scripts/package-exec.mjs",
@@ -143,7 +145,7 @@ try {
   record("valid package script references pass", () => {
     const result = runScriptReferenceCheck(setupRepo("valid"));
     expect(result.status === 0, "expected valid script references status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.checkedReferenceCount === 22, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, chained, and workspace package script references", result.json);
+    expect(result.json.checkedReferenceCount === 24, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, direct command wrappers, chained, Go test wrapper, and workspace package script references", result.json);
     expect(
       result.json.checkedReferences.some((reference) => reference.scriptName === "chain:ok" && reference.path === "scripts/chained.mjs"),
       "expected chained node script reference to be checked",
@@ -202,6 +204,16 @@ try {
     expect(
       result.json.checkedReferences.some((reference) => reference.scriptName === "ps-command:file" && reference.path === "scripts/command-install.ps1"),
       "expected PowerShell -Command script file reference to be checked",
+      result.json.checkedReferences
+    );
+    expect(
+      result.json.checkedReferences.some((reference) => reference.scriptName === "test" && reference.path === "scripts/go-test-native.cmd"),
+      "expected direct Go test wrapper reference to be checked",
+      result.json.checkedReferences
+    );
+    expect(
+      result.json.checkedReferences.some((reference) => reference.scriptName === "start:agent" && reference.path === "scripts/windows-control-agent-native.cmd"),
+      "expected direct agent wrapper reference to be checked",
       result.json.checkedReferences
     );
     expect(

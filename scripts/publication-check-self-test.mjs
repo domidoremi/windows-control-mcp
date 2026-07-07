@@ -101,7 +101,7 @@ function setupRepo(name, options = {}) {
     const manifest = {
       name: `@windows-control-mcp/${packageName}`,
       version: "0.1.0",
-      private: packageName === "agent" || packageName === "mcp",
+      private: true,
       type: "module",
       files: ["dist/"],
       engines: {
@@ -111,26 +111,8 @@ function setupRepo(name, options = {}) {
         type: "git",
         url: "https://github.com/domidoremi/windows-control-mcp.git",
         directory: `packages/${packageName}`
-      },
-      main: "./dist/src/index.js",
-      types: "./dist/src/index.d.ts",
-      exports: {
-        ".": {
-          types: "./dist/src/index.d.ts",
-          import: "./dist/src/index.js"
-        }
       }
     };
-    if (packageName === "agent") {
-      delete manifest.main;
-      delete manifest.types;
-      delete manifest.exports;
-    }
-    if (packageName === "mcp") {
-      delete manifest.main;
-      delete manifest.types;
-      delete manifest.exports;
-    }
     if (options.missingPackagePrivate && packageName === "core") {
       delete manifest.private;
     }
@@ -161,12 +143,19 @@ function setupRepo(name, options = {}) {
     if (options.packageLicenseWithoutRootSource && packageName === "core") {
       manifest.license = "MIT";
     }
-    if (options.privatePackageHasPublicEntrypoint && packageName === "agent") {
+    if (options.privatePackageHasPublicEntrypoint && packageName === "core") {
       manifest.main = "./dist/src/index.js";
       manifest.types = "./dist/src/index.d.ts";
-      manifest.bin = {
-        "windows-control-agent": "./dist/src/cli.js"
+      manifest.exports = {
+        ".": {
+          types: "./dist/src/index.d.ts",
+          import: "./dist/src/index.js"
+        }
       };
+      manifest.bin = {
+        "windows-control-core": "./dist/src/index.js"
+      };
+      manifest.publishConfig = { access: "public" };
     }
     if (options.privatePackageNotPrivate && packageName === "mcp") {
       manifest.private = false;
@@ -319,13 +308,8 @@ try {
     expect(result.json.trackedInternalPaths.length === 0, "expected no tracked internal paths", result.json.trackedInternalPaths);
     expect(result.json.packageManifestBoundary.length === 4, "expected four workspace package manifests", result.json.packageManifestBoundary);
     expect(
-      result.json.packageManifestBoundary.some((entry) => entry.path === "packages/agent/package.json" && entry.private === true && entry.mainEntrypoint === null && entry.typesEntrypoint === null),
-      "expected agent private-package evidence",
-      result.json.packageManifestBoundary
-    );
-    expect(
-      result.json.packageManifestBoundary.some((entry) => entry.path === "packages/mcp/package.json" && entry.private === true && entry.mainEntrypoint === null && entry.typesEntrypoint === null),
-      "expected mcp private-package evidence",
+      result.json.packageManifestBoundary.every((entry) => entry.private === true && entry.mainEntrypoint === null && entry.typesEntrypoint === null && entry.rootExportEntrypoints === null),
+      "expected every workspace package to remain private without public entrypoints",
       result.json.packageManifestBoundary
     );
   });
@@ -394,242 +378,27 @@ try {
     expect(issueCodes(result).includes("package_private_flag_missing"), "expected package_private_flag_missing", result.json.issues);
   });
 
-  record("publishable workspace package type module is required", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-type", { missingPackageType: true }));
-    expect(result.status !== 0, "expected package type module failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_type_module_required"), "expected package_type_module_required", result.json.issues);
-  });
-
-  record("publishable workspace package node engine is required", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-engine", { missingPackageEngine: true }));
-    expect(result.status !== 0, "expected package node engine boundary failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_node_engine_mismatch"), "expected package_node_engine_mismatch", result.json.issues);
-  });
-
-  record("publishable workspace package node engine must match root", () => {
-    const result = runPublicationCheck(setupRepo("package-engine-mismatch", { packageEngineMismatch: true }));
-    expect(result.status !== 0, "expected package node engine mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_node_engine_mismatch"), "expected package_node_engine_mismatch", result.json.issues);
-  });
-
-  record("publishable workspace package repository is required", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-repository", { missingPackageRepository: true }));
-    expect(result.status !== 0, "expected package repository boundary failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_repository_mismatch"), "expected package_repository_mismatch", result.json.issues);
-  });
-
-  record("publishable workspace package repository directory must match package", () => {
-    const result = runPublicationCheck(setupRepo("package-repository-mismatch", { packageRepositoryMismatch: true }));
-    expect(result.status !== 0, "expected package repository mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_repository_mismatch"), "expected package_repository_mismatch", result.json.issues);
-  });
-
-  record("publishable workspace package publishConfig rejects content overrides", () => {
-    const result = runPublicationCheck(setupRepo("publish-config-unknown-key", { packagePublishConfigUnknownKey: true }));
-    expect(result.status !== 0, "expected publishConfig unknown key failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_publish_config_unknown_key"), "expected package_publish_config_unknown_key", result.json.issues);
-  });
-
-  record("publishable workspace package publishConfig rejects non-npm registry", () => {
-    const result = runPublicationCheck(setupRepo("publish-config-registry-mismatch", { packagePublishConfigRegistryMismatch: true }));
-    expect(result.status !== 0, "expected publishConfig registry failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_publish_config_registry_invalid"), "expected package_publish_config_registry_invalid", result.json.issues);
-  });
-
-  record("publishable workspace package license needs root source", () => {
-    const result = runPublicationCheck(setupRepo("package-license-without-root-source", { packageLicenseWithoutRootSource: true }));
-    expect(result.status !== 0, "expected package license source failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_license_without_root_source"), "expected package_license_without_root_source", result.json.issues);
-  });
-
-  record("publishable workspace package bin string form is rejected", () => {
-    const result = runPublicationCheck(setupRepo("package-bin-string", { packageBinString: true }));
-    expect(result.status !== 0, "expected package bin string failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.actualShape === "string" && issue.path === "packages/core/package.json"),
-      "expected string bin shape evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package bin command name must match policy", () => {
-    const result = runPublicationCheck(setupRepo("package-bin-name-mismatch", { packageBinNameMismatch: true }));
-    expect(result.status !== 0, "expected package bin name failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.expected?.length === 0 && issue.actual?.some((bin) => bin.name === "windows-control-core-dev")),
-      "expected core bin policy evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package bin path must match policy", () => {
-    const result = runPublicationCheck(setupRepo("package-bin-path-mismatch", { packageBinPathMismatch: true }));
-    expect(result.status !== 0, "expected package bin path failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.actual?.some((bin) => bin.path === "dist/src/wrong.js")),
-      "expected core bin path policy evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package rejects unexpected bin commands", () => {
-    const result = runPublicationCheck(setupRepo("unexpected-package-bin", { unexpectedPackageBin: true }));
-    expect(result.status !== 0, "expected unexpected package bin failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_bin_manifest_mismatch"), "expected package_bin_manifest_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.actual?.some((bin) => bin.name === "windows-control-core")),
-      "expected unexpected core bin evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package types entrypoint is required", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-types", { missingPackageTypes: true }));
-    expect(result.status !== 0, "expected package types entrypoint failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_types_entrypoint_mismatch"), "expected package_types_entrypoint_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.expected === "dist/src/index.d.ts" && issue.actual === null),
-      "expected missing package types evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package types entrypoint must match main", () => {
-    const result = runPublicationCheck(setupRepo("package-types-mismatch", { packageTypesMismatch: true }));
-    expect(result.status !== 0, "expected package types mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_types_entrypoint_mismatch"), "expected package_types_entrypoint_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.expected === "dist/src/index.d.ts" && issue.actual === "dist/src/wrong.d.ts"),
-      "expected mismatched package types evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package root export import must match main", () => {
-    const result = runPublicationCheck(setupRepo("package-exports-main-mismatch", { packageExportsMainMismatch: true }));
-    expect(result.status !== 0, "expected package exports main mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_exports_main_mismatch"), "expected package_exports_main_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.expected === "dist/src/index.js" && issue.actual === "dist/src/other.js"),
-      "expected mismatched root export import evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package root export types must match package types", () => {
-    const result = runPublicationCheck(setupRepo("package-exports-types-mismatch", { packageExportsTypesMismatch: true }));
-    expect(result.status !== 0, "expected package exports types mismatch failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_exports_types_mismatch"), "expected package_exports_types_mismatch", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.expected === "dist/src/index.d.ts" && issue.actual === "dist/src/other.d.ts"),
-      "expected mismatched root export types evidence",
-      result.json.issues
-    );
-  });
-
-  record("publishable workspace package files allowlist is required", () => {
-    const result = runPublicationCheck(setupRepo("missing-package-files", { missingPackageFiles: true }));
-    expect(result.status !== 0, "expected package files allowlist failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_allowlist_missing"), "expected package_files_allowlist_missing", result.json.issues);
-    expect(issueCodes(result).includes("package_files_dist_missing"), "expected package_files_dist_missing", result.json.issues);
-  });
-
-  record("workspace package files allowlist rejects source entries", () => {
-    const result = runPublicationCheck(setupRepo("forbidden-package-files", { forbiddenPackageFiles: true }));
-    expect(result.status !== 0, "expected forbidden package files failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_forbidden_entry"), "expected package_files_forbidden_entry", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entries) && issue.entries.includes("src/")),
-      "expected src/ in forbidden files entries",
-      result.json.issues
-    );
-  });
-
-  record("workspace package files allowlist rejects internal subpaths", () => {
-    const result = runPublicationCheck(setupRepo("forbidden-package-subpaths", { forbiddenPackageSubpaths: true }));
-    expect(result.status !== 0, "expected forbidden package subpaths failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_forbidden_entry"), "expected package_files_forbidden_entry", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entries) && issue.entries.includes("docs/evidence/") && issue.entries.includes(".codex/agents/")),
-      "expected internal subpaths in forbidden files entries",
-      result.json.issues
-    );
-  });
-
-  record("workspace package files allowlist rejects parent traversal entries", () => {
-    const result = runPublicationCheck(setupRepo("parent-traversal-package-files", { parentTraversalPackageFiles: true }));
-    expect(result.status !== 0, "expected parent traversal package files failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_forbidden_entry"), "expected package_files_forbidden_entry", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entries) && issue.entries.includes("dist/../src/")),
-      "expected dist/../src/ in forbidden files entries",
-      result.json.issues
-    );
-  });
-
-  record("workspace package files allowlist rejects outside-root entries", () => {
-    const result = runPublicationCheck(setupRepo("outside-package-files", { outsidePackageFiles: true }));
-    expect(result.status !== 0, "expected outside package files failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_forbidden_entry"), "expected package_files_forbidden_entry", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entries) && issue.entries.includes("../outside/")),
-      "expected outside path in forbidden files entries",
-      result.json.issues
-    );
-  });
-
-  record("workspace package entrypoints reject parent traversal paths", () => {
-    const result = runPublicationCheck(setupRepo("entrypoint-parent-traversal", { entrypointParentTraversal: true }));
-    expect(result.status !== 0, "expected entrypoint parent traversal failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_entrypoint_forbidden_path"), "expected package_entrypoint_forbidden_path", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entrypoints) && issue.entrypoints.some((entrypoint) => entrypoint.path === "dist/../src/index.js")),
-      "expected dist/../src/index.js in forbidden entrypoints",
-      result.json.issues
-    );
-  });
-
-  record("workspace package entrypoints must be covered by files allowlist", () => {
-    const result = runPublicationCheck(setupRepo("entrypoint-outside-files", { entrypointOutsideFiles: true }));
-    expect(result.status !== 0, "expected package entrypoint allowlist failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_entrypoint_not_allowlisted"), "expected package_entrypoint_not_allowlisted", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entrypoints) && issue.entrypoints.some((entrypoint) => entrypoint.path === "lib/index.js")),
-      "expected lib/index.js in uncovered entrypoints",
-      result.json.issues
-    );
-  });
-
-  record("workspace package dist entrypoints must map to source files", () => {
-    const result = runPublicationCheck(setupRepo("missing-entrypoint-source", { missingEntrypointSource: true }));
-    expect(result.status !== 0, "expected package entrypoint source failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_entrypoint_source_missing"), "expected package_entrypoint_source_missing", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => Array.isArray(issue.entrypoints) && issue.entrypoints.some((entrypoint) => entrypoint.sourcePath === "packages/core/src/missing.ts")),
-      "expected packages/core/src/missing.ts in missing entrypoint sources",
-      result.json.issues
-    );
+  record("workspace package must remain private", () => {
+    const result = runPublicationCheck(setupRepo("private-package-not-private", { privatePackageNotPrivate: true }));
+    expect(result.status !== 0, "expected private package private-flag failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("package_private_flag_must_be_true"), "expected package_private_flag_must_be_true", result.json.issues);
   });
 
   record("private compatibility package must not publish entrypoints", () => {
     const result = runPublicationCheck(setupRepo("private-package-entrypoint", { privatePackageHasPublicEntrypoint: true }));
     expect(result.status !== 0, "expected private package entrypoint failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("private_package_public_entrypoint_present"), "expected private_package_public_entrypoint_present", result.json.issues);
-  });
-
-  record("private compatibility package must remain private", () => {
-    const result = runPublicationCheck(setupRepo("private-package-not-private", { privatePackageNotPrivate: true }));
-    expect(result.status !== 0, "expected private package private-flag failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_private_flag_must_be_true"), "expected package_private_flag_must_be_true", result.json.issues);
+    expect(
+      result.json.issues.some((issue) => issue.path === "packages/core/package.json" && issue.fields?.includes("exports") && issue.fields?.includes("publishConfig")),
+      "expected private package public-surface field evidence",
+      result.json.issues
+    );
   });
 
   record("new workspace packages are checked dynamically", () => {
     const result = runPublicationCheck(setupRepo("extra-package-missing-files", { extraPackageMissingFiles: true }));
     expect(result.status !== 0, "expected extra workspace package boundary failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("package_files_allowlist_missing"), "expected package_files_allowlist_missing", result.json.issues);
+    expect(issueCodes(result).includes("package_private_flag_must_be_true"), "expected package_private_flag_must_be_true", result.json.issues);
     expect(
       result.json.packageManifestBoundary.some((entry) => entry.path === "packages/extra/package.json"),
       "expected extra package manifest in boundary summary",

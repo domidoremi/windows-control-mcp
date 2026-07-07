@@ -37,6 +37,7 @@ function setupWorkspace(name, mutate = () => {}) {
       typescript: "5.8.3"
     },
     scripts: {
+      build: "scripts\\go-build-native.cmd",
       "build:ts": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build"
     }
   };
@@ -327,6 +328,14 @@ try {
     }));
     expect(result.status !== 0, "expected selector mismatch failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("typescript_build_selector_mismatch"), "expected typescript_build_selector_mismatch", result.json.issues);
+  });
+
+  record("root Go build wrapper mismatch fails", () => {
+    const result = runWorkspaceCheck(setupWorkspace("bad-go-build", (files) => {
+      files.rootPackage.scripts.build = "corepack pnpm -r build";
+    }));
+    expect(result.status !== 0, "expected root Go build wrapper mismatch failure", { status: result.status, issues: result.json.issues });
+    expect(issueCodes(result).includes("go_build_script_mismatch"), "expected go_build_script_mismatch", result.json.issues);
   });
 } finally {
   rmSync(tempDir, { recursive: true, force: true });

@@ -10,7 +10,6 @@ const tempDir = mkdtempSync(join(tmpdir(), "wcm-readme-command-check-"));
 const tests = [];
 const baseCommands = [
   "install",
-  "build:ts",
   "build:host",
   "check:validation-matrix",
   "check:validation-self-test",
@@ -36,7 +35,7 @@ const baseCommands = [
   "check:provider-host-contract",
   "check:provider-host-contract-self-test",
   "check:lightweight",
-  "check:typescript-unit",
+  "check:go-unit",
   "check:core-smoke",
   "check:host-provider",
   "check:all",
@@ -57,7 +56,7 @@ const baseReadmeProse = [
   "`check:agent-readiness` validates agent integration readiness markers for agent decision stdio simulation, capabilities.list, provider.health, evidenceLevel, maxOutputTokens, recoverySummary, dry-run plan gates, expectedPlanId, and idempotencyKey.",
   "`check:workflow-recovery-contract` validates workflow.run expectedPlanId, idempotencyKey, recoveryPatches, and innerRecoveryWorkflowInputPatches contract markers.",
   "`check:provider-host-contract` validates provider.health, windows-host, DOM, Maa, captureReliable, and fallbackRequired contract markers.",
-  "`check:publication` returns `packageManifestBoundary` and validates type=module, Node engine, repository metadata, license, publishConfig, approved `bin` object CLI command policy, types entrypoint, and entrypoint source file boundaries."
+  "`check:publication` returns `packageManifestBoundary` and validates private=true for every TypeScript compatibility package while rejecting public entrypoints, publish metadata, main, types, exports, and bin package surfaces."
 ].join("\n");
 
 function writeJson(path, value) {
@@ -247,7 +246,7 @@ function setupRepo(name, mutate = () => {}) {
     "README.zh-CN.md": baseReadmeProse,
     "README.ja.md": baseReadmeProse
   };
-  const matrixPhaseScripts = ["check:lightweight", "check:typescript-unit", "check:core-smoke", "check:host-provider"];
+  const matrixPhaseScripts = ["check:lightweight", "check:go-unit", "check:core-smoke", "check:host-provider"];
   const matrixAggregateScripts = ["check:all"];
   const matrixAcceptanceCommands = ["check:lightweight", "check:diff-whitespace", "smoke:install-rollback", "smoke:optional", "smoke"];
   const matrixOptions = { omitTracks: false, aggregateScripts: matrixAggregateScripts };
@@ -355,13 +354,13 @@ try {
 
   record("required README prose marker missing fails", () => {
     const result = runReadmeCheck(setupRepo("missing-required-prose", ({ proseByReadme }) => {
-      proseByReadme["README.md"] = proseByReadme["README.md"].replace("publishConfig", "publish configuration");
+      proseByReadme["README.md"] = proseByReadme["README.md"].replace("publish metadata", "publish configuration");
     }));
     expect(result.status !== 0, "expected missing README prose marker failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("missing_required_readme_prose"), "expected missing_required_readme_prose", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.file === "README.md" && issue.requirements?.some((requirement) => requirement.missingMarkers.includes("publishConfig"))),
-      "expected missing publishConfig marker detail",
+      result.json.issues.some((issue) => issue.file === "README.md" && issue.requirements?.some((requirement) => requirement.missingMarkers.includes("publish metadata"))),
+      "expected missing publish metadata marker detail",
       result.json.issues
     );
   });
@@ -379,15 +378,15 @@ try {
     );
   });
 
-  record("required README approved bin prose marker missing fails", () => {
-    const result = runReadmeCheck(setupRepo("missing-approved-bin-prose", ({ proseByReadme }) => {
-      proseByReadme["README.md"] = proseByReadme["README.md"].replace("approved `bin` object", "bin manifest");
+  record("required README exports prose marker missing fails", () => {
+    const result = runReadmeCheck(setupRepo("missing-exports-prose", ({ proseByReadme }) => {
+      proseByReadme["README.md"] = proseByReadme["README.md"].replace("exports", "export map");
     }));
-    expect(result.status !== 0, "expected missing README approved bin prose marker failure", { status: result.status, issues: result.json.issues });
+    expect(result.status !== 0, "expected missing README exports prose marker failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("missing_required_readme_prose"), "expected missing_required_readme_prose", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.file === "README.md" && issue.requirements?.some((requirement) => requirement.id === "publication-metadata-contract" && requirement.missingMarkers.includes("approved `bin` object"))),
-      "expected missing approved bin marker detail",
+      result.json.issues.some((issue) => issue.file === "README.md" && issue.requirements?.some((requirement) => requirement.id === "publication-metadata-contract" && requirement.missingMarkers.includes("exports"))),
+      "expected missing exports marker detail",
       result.json.issues
     );
   });

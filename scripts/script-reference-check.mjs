@@ -143,6 +143,12 @@ function shouldCheckPowerShellPath(path) {
     && (normalized.startsWith("scripts/") || normalized.endsWith(".ps1"));
 }
 
+function shouldCheckCommandPath(path) {
+  const normalized = normalizeScriptPath(path);
+  return !isGeneratedOrGlob(normalized)
+    && (normalized.startsWith("scripts/") || /\.(cmd|bat|ps1)$/i.test(normalized));
+}
+
 function executableName(word) {
   return normalizeScriptPath(word)
     .split("/")
@@ -441,6 +447,10 @@ function commandSegments(words) {
 
 function inspectExecutableSegment(scriptName, command, words, baseDir) {
   const directScriptIndex = words[0] === "&" || words[0] === "." ? 1 : 0;
+  if (words[directScriptIndex] && shouldCheckCommandPath(words[directScriptIndex])) {
+    checkReference(scriptName, command, "command-file", words[directScriptIndex], baseDir);
+    return;
+  }
   if (words[directScriptIndex] && shouldCheckPowerShellPath(words[directScriptIndex])) {
     checkReference(scriptName, command, "powershell-command-file", words[directScriptIndex], baseDir);
     return;

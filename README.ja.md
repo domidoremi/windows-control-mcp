@@ -17,10 +17,9 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 ## アーキテクチャ
 
 - `native/go` は既定のローカル stdio MCP control-plane entrypoint を実装します。
-- `packages/mcp` は private な TypeScript compatibility package として保持し、正式な MCP runtime、CLI、publication surface を定義してはなりません。
-- `packages/core` はツールカタログ、能力ゲート、結果モデル、Provider ルーティング、観測セッション、ターゲットキャッシュ、`automation.step`、ワークフロー実行時を実装します。
-- `packages/agent` は private な TypeScript compatibility package として保持し、正式な agent lifecycle や CLI surface を定義してはなりません。
-- `packages/maa-provider` は任意 Maa Provider 境界、mock/native ヘルスチェック、ターゲット解決、低影響アクションルーティング、pipeline スキャンを実装します。
+- `native/go/internal/core` は正式な tool catalog、capability gates、result model、Provider routing、observation sessions、target cache、`automation.step`、workflow runtime を実装します。
+- `native/go/internal/core/maa_provider.go` は Go runtime から利用できる正式な任意 Maa mock と Win32 Provider boundary を実装します。
+- `packages/mcp`、`packages/core`、`packages/agent`、`packages/maa-provider` は private な TypeScript compatibility package として保持し、正式な runtime、CLI、publication、`main`、`types`、`exports`、`bin` surface を定義してはなりません。
 - `host/WindowsControl.Host` は named-pipe 伝送、UIA operations、Go runtime が Host-backed Provider を置き換える間に保持する legacy diagnostic probes 用の .NET Windows Host を実装します。
 - `scripts` はインストール、ロールバック、クライアント設定、smoke 検証コマンドを実装します。
 - `scripts/windows-control-mcp-native.cmd` は Go entrypoint 用の安定した Windows client launcher です。`native/go` へ移動してから `go run ./cmd/windows-control-mcp-native` を実行するため、MCP client は working-directory 設定を必要としません。
@@ -210,7 +209,6 @@ git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 corepack enable
 corepack pnpm install
-corepack pnpm build:ts
 corepack pnpm build:host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -Apply
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
@@ -293,11 +291,10 @@ corepack pnpm check:install-diagnostics-contract-self-test
 corepack pnpm check:agent-readiness
 corepack pnpm check:agent-readiness-self-test
 corepack pnpm check:lightweight
-corepack pnpm check:typescript-unit
+corepack pnpm check:go-unit
 corepack pnpm check:core-smoke
 corepack pnpm check:host-provider
 corepack pnpm check:all
-corepack pnpm build:ts
 corepack pnpm build:host
 corepack pnpm test
 corepack pnpm smoke
@@ -325,7 +322,7 @@ corepack pnpm check:publication-self-test
 
 `check:validation-matrix --describe` は runnable resource policy を公開しなければなりません。これには default low-resource allowance、serial execution、medium self-state requirement、600-second self-state max age、high `risk=ok` requirement、danger-risk による non-low phases の blocking を含めます。Self-state evidence が policy limit より古い場合、medium と high phases は commands を実行する前に `resource_state_stale` を返さなければなりません。`check:readme-commands` は、その describe resource policy が missing または mismatched の場合に失敗しなければなりません。
 
-Phase entrypoints は `check:lightweight`、`check:typescript-unit`、`check:core-smoke`、`check:host-provider` です。Aggregate entrypoint は `check:all` です。Medium と high resource phases は、resource preflight が許可した後でのみ実行しなければなりません。
+Phase entrypoints は `check:lightweight`、`check:go-unit`、`check:core-smoke`、`check:host-provider` です。Aggregate entrypoint は `check:all` です。Medium と high resource phases は、resource preflight が許可した後でのみ実行しなければなりません。
 
 `smoke:install-rollback` は install、rollback、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、configured-state diagnostics、`clientTarget` metadata、`sessionReloadRequired` diagnostics、`codex-toml` target diagnostics、runtime process diagnostics、`sessionReadinessStatus` diagnostics、`processPreviewLimit` diagnostics、`runtimeProcessListTruncated` diagnostics、`launcherProcessListTruncated` diagnostics、`warningCount` diagnostics、duplicate runtime process diagnostics、`currentSessionToolListInspected=false` boundary evidence、`--client-tool-list-json` client-surface diagnostics、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved diagnostics、restore-native-launcher diagnostics、missing-config diagnostics、missing-entry diagnostics、parse-error diagnostics、stale path diagnostics、invalid profile/transport diagnostics、expected profile/transport mismatch diagnostics、server-missing diagnostics、server-entry-invalid diagnostics、strict-mode non-zero failure behavior を検証しなければなりません。`check:install-diagnostics-contract` は lightweight validation でこれらの diagnostics markers を保持しなければなりません。
 
@@ -354,7 +351,7 @@ corepack pnpm check:publication
 corepack pnpm check:publication-self-test
 ```
 
-`check:publication` は machine-readable な `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary`、`issues` を返します。追跡中の Markdown 文書として localized README ファイルのみを返し、`.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json`、`docs/evidence/RECOVERY_EVIDENCE.md` を ignore 対象かつ untracked として示さなければなりません。Workspace root package は `private=true` を維持し、検証済み Node engine range と git repository metadata source を宣言しなければなりません。検出されたすべての `packages/*` workspace package は `private` を明示しなければなりません。TypeScript compatibility package である `packages/agent` と `packages/mcp` は private のまま維持し、公開 `main`、`types`、`bin` entrypoint を宣言してはなりません。Publishable workspace package は type=module、一致する Node engine metadata、package directory 付き root git repository metadata、root license source が存在する場合のみ license metadata、access、registry、tag、provenance controls に限定された任意の `publishConfig`、`dist/` を含む `files` allowlist を宣言しなければなりません。この allowlist は source、docs、local agent context entries、その subpaths、root-outside paths、parent-traversal paths を含んではならず、宣言されたすべての `main`、`types`、`bin`、`exports` entrypoint をカバーしなければなりません。これらの entrypoint は source、docs、local agent context、absolute path、parent-traversal path を指してはならず、各 dist JavaScript `main` は一致する types entrypoint を宣言し、宣言された root exports は package `main` と `types` に一致し、各 `dist/*.js`、`dist/*.mjs`、`dist/*.cjs`、`dist/*.d.ts` entrypoint は存在する TypeScript source file に mapping しなければなりません。CLI command を公開する publishable package は approved `bin` object を使わなければならず、`bin` から未承認の CLI command を公開してはなりません。`check:publication-self-test` は temporary git repositories で README-only allowlist success、unexpected tracked docs failure、unignored internal-path failure、unignored Codex context failure、tracked internal-path failure、root package privacy and metadata failures、package private flag failure、private compatibility package public-entrypoint failure、private compatibility package privacy failure、package type=module failure、package Node engine failure、package repository failure、package publishConfig failure、package license source failure、package bin string form failure、package bin command-name failure、package bin path failure、unexpected package bin failure、missing required package bin failure、missing package files allowlist failure、forbidden package files entry/subpath/parent-traversal failure、outside package files entry failure、forbidden package entrypoint path failure、uncovered package entrypoint failure、missing dist entrypoint source failure、dynamically discovered package failure を検証しなければなりません。
+`check:publication` は machine-readable な `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary`、`issues` を返します。追跡中の Markdown 文書として localized README ファイルのみを返し、`.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json`、`docs/evidence/RECOVERY_EVIDENCE.md` を ignore 対象かつ untracked として示さなければなりません。Workspace root package は `private=true` を維持し、検証済み Node engine range と git repository metadata source を宣言しなければなりません。検出されたすべての `packages/*` TypeScript compatibility package は `private=true` を明示し、public entrypoints や publish metadata を宣言してはなりません。これには `main`、`types`、`exports`、`bin`、`publishConfig` が含まれます。`check:publication-self-test` は temporary git repositories で README-only allowlist success、unexpected tracked docs failure、unignored internal-path failure、unignored Codex context failure、tracked internal-path failure、root package privacy and metadata failures、package private flag failure、private compatibility package public-entrypoint failure、private compatibility package privacy failure、dynamically discovered package failure を検証しなければなりません。
 
 ## コントリビューション境界
 

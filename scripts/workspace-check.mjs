@@ -191,6 +191,14 @@ validateRequiredDependencySpecs(rootPackage, requiredRootDependencySpecs, {
   }
 });
 
+const buildScript = rootPackage?.scripts?.build;
+if (buildScript !== "scripts\\go-build-native.cmd") {
+  addIssue("go_build_script_mismatch", "Root build script must use the native Go build wrapper.", {
+    expected: "scripts\\go-build-native.cmd",
+    actual: buildScript ?? null
+  });
+}
+
 const buildTsScript = rootPackage?.scripts?.["build:ts"];
 if (buildTsScript !== "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build") {
   addIssue("typescript_build_selector_mismatch", "build:ts must use the validated pnpm workspace selector.", {

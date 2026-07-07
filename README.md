@@ -17,10 +17,9 @@ The project scope is local automation on trusted Windows desktops. It must not b
 ## Architecture
 
 - `native/go` implements the default local stdio MCP control-plane entrypoint.
-- `packages/mcp` remains a private TypeScript compatibility package and must not define the formal MCP runtime, CLI, or publication surface.
-- `packages/core` implements the tool catalog, capability gates, result model, provider routing, observation sessions, target cache, `automation.step`, and workflow runtime.
-- `packages/agent` remains a private TypeScript compatibility package and must not define the formal agent lifecycle or CLI surface.
-- `packages/maa-provider` implements the optional Maa provider boundary, mock/native health checks, target resolution, low-impact action routing, and pipeline scan.
+- `native/go/internal/core` implements the formal tool catalog, capability gates, result model, provider routing, observation sessions, target cache, `automation.step`, and workflow runtime.
+- `native/go/internal/core/maa_provider.go` implements the formal optional Maa mock and Win32 provider boundary that is available from the Go runtime.
+- `packages/mcp`, `packages/core`, `packages/agent`, and `packages/maa-provider` remain private TypeScript compatibility packages and must not define formal runtime, CLI, publication, `main`, `types`, `exports`, or `bin` surfaces.
 - `host/WindowsControl.Host` implements the .NET Windows host for named-pipe transport, UIA operations, and legacy diagnostic probes retained while the Go runtime replaces host-backed providers.
 - `scripts` implements installation, rollback, client configuration, and smoke validation commands.
 - `scripts/windows-control-mcp-native.cmd` is the stable Windows client launcher for the Go entrypoint. It changes into `native/go` before running `go run ./cmd/windows-control-mcp-native`, so MCP clients do not need a working-directory setting.
@@ -210,7 +209,6 @@ git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 corepack enable
 corepack pnpm install
-corepack pnpm build:ts
 corepack pnpm build:host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -Apply
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
@@ -293,11 +291,10 @@ corepack pnpm check:install-diagnostics-contract-self-test
 corepack pnpm check:agent-readiness
 corepack pnpm check:agent-readiness-self-test
 corepack pnpm check:lightweight
-corepack pnpm check:typescript-unit
+corepack pnpm check:go-unit
 corepack pnpm check:core-smoke
 corepack pnpm check:host-provider
 corepack pnpm check:all
-corepack pnpm build:ts
 corepack pnpm build:host
 corepack pnpm test
 corepack pnpm smoke
@@ -321,7 +318,7 @@ corepack pnpm check:publication-self-test
 
 `check:validation-matrix --describe` must expose the runnable resource policy: default low-resource allowance, serial execution, medium self-state requirement, 600-second self-state max age, high `risk=ok` requirement, and danger-risk blocking for non-low phases. Medium and high phases must return `resource_state_stale` before running commands when self-state evidence is older than the policy limit. `check:readme-commands` must fail when that describe resource policy is missing or mismatched.
 
-Phase entrypoints are `check:lightweight`, `check:typescript-unit`, `check:core-smoke`, and `check:host-provider`; the aggregate entrypoint is `check:all`. Medium and high resource phases must run only after resource preflight allows them.
+Phase entrypoints are `check:lightweight`, `check:go-unit`, `check:core-smoke`, and `check:host-provider`; the aggregate entrypoint is `check:all`. Medium and high resource phases must run only after resource preflight allows them.
 
 `smoke:install-rollback` validates install, rollback, PowerShell `check-client-config.ps1`, Node `check-client-config.mjs`, configured-state diagnostics, `clientTarget` metadata, `sessionReloadRequired` diagnostics, `codex-toml` target diagnostics, runtime process diagnostics, `sessionReadinessStatus` diagnostics, `processPreviewLimit` diagnostics, `runtimeProcessListTruncated` diagnostics, `launcherProcessListTruncated` diagnostics, `warningCount` diagnostics, duplicate runtime process diagnostics, `currentSessionToolListInspected=false` boundary evidence, `--client-tool-list-json` client-surface diagnostics, `client-surface-required-tools-observed`, `currentSessionToolListRequiredTools`, `currentSessionToolListMissingTools`, `currentSessionToolListNamespaceObserved`, go-command-unresolved diagnostics, restore-native-launcher diagnostics, missing-config diagnostics, missing-entry diagnostics, parse-error diagnostics, stale path diagnostics, invalid profile/transport diagnostics, expected profile/transport mismatch diagnostics, server-missing diagnostics, server-entry-invalid diagnostics, and strict-mode non-zero failure behavior. `check:install-diagnostics-contract` must preserve those diagnostics markers in lightweight validation.
 
@@ -348,7 +345,7 @@ corepack pnpm check:publication
 corepack pnpm check:publication-self-test
 ```
 
-`check:publication` returns machine-readable `trackedDocs`, `trackedInternalPaths`, `ignoredPaths`, `packageManifestBoundary`, and `issues`. It must return only localized README files as tracked Markdown documents and must mark `.env`, `.env.local`, `.codex/config.toml`, `.codex/agents/project-architect.toml`, `AGENTS.md`, `WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`, `docs/evidence/client-config-backups/claude_desktop_config.example.json`, and `docs/evidence/RECOVERY_EVIDENCE.md` as ignored and untracked. The workspace root package must remain `private=true`, declare the validated Node engine range, and declare a git repository metadata source. Every discovered `packages/*` workspace package must explicitly declare `private`. The TypeScript compatibility packages `packages/agent` and `packages/mcp` must remain private and must not declare public `main`, `types`, or `bin` entrypoints. Publishable workspace packages must declare type=module, matching Node engine metadata, root git repository metadata with their package directory, license metadata only when a root license source exists, an optional `publishConfig` limited to access, registry, tag, and provenance controls, and a `files` allowlist that includes `dist/`, excludes source, docs, local agent context entries, their subpaths, root-outside paths, and parent-traversal paths, covers every declared `main`, `types`, `bin`, and `exports` entrypoint without source, docs, local agent context, absolute, or parent-traversal paths, requires each dist JavaScript `main` to declare its matching types entrypoint, requires declared root exports to match package `main` and `types`, and maps each `dist/*.js`, `dist/*.mjs`, `dist/*.cjs`, or `dist/*.d.ts` entrypoint to an existing TypeScript source file. Publishable packages that expose CLI commands must use an approved `bin` object and must not expose unexpected CLI commands. `check:publication-self-test` must verify the allowlisted README-only success case, unexpected tracked docs failure, unignored internal-path failure, unignored Codex context failure, tracked internal-path failure, root package privacy and metadata failures, package private flag failure, private compatibility package public-entrypoint failure, private compatibility package privacy failure, package type=module failure, package Node engine failure, package repository failure, package publishConfig failure, package license source failure, package bin string form failure, package bin command-name failure, package bin path failure, unexpected package bin failure, missing required package bin failure, missing package files allowlist failure, forbidden package files entry/subpath/parent-traversal failure, outside package files entry failure, forbidden package entrypoint path failure, uncovered package entrypoint failure, missing dist entrypoint source failure, and dynamically discovered package failure in temporary git repositories.
+`check:publication` returns machine-readable `trackedDocs`, `trackedInternalPaths`, `ignoredPaths`, `packageManifestBoundary`, and `issues`. It must return only localized README files as tracked Markdown documents and must mark `.env`, `.env.local`, `.codex/config.toml`, `.codex/agents/project-architect.toml`, `AGENTS.md`, `WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`, `docs/evidence/client-config-backups/claude_desktop_config.example.json`, and `docs/evidence/RECOVERY_EVIDENCE.md` as ignored and untracked. The workspace root package must remain `private=true`, declare the validated Node engine range, and declare a git repository metadata source. Every discovered `packages/*` TypeScript compatibility package must explicitly declare `private=true` and must not declare public entrypoints or publish metadata, including `main`, `types`, `exports`, `bin`, or `publishConfig`. `check:publication-self-test` must verify the allowlisted README-only success case, unexpected tracked docs failure, unignored internal-path failure, unignored Codex context failure, tracked internal-path failure, root package privacy and metadata failures, package private flag failure, private compatibility package public-entrypoint failure, private compatibility package privacy failure, and dynamically discovered package failure in temporary git repositories.
 
 ## Contribution Boundary
 

@@ -9,10 +9,15 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { DEFAULT_TOOL_NAMES, HIDDEN_TOOL_NAMES, TOOL_ERROR_CODES } from "../packages/core/dist/src/index.js";
+import { loadGoContract } from "./go-contract.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
+const {
+  defaultToolNames: DEFAULT_TOOL_NAMES,
+  hiddenToolNames: HIDDEN_TOOL_NAMES,
+  toolErrorCodes: TOOL_ERROR_CODES
+} = await loadGoContract();
 
 const toolResultRequiredFields = [
   "ok",

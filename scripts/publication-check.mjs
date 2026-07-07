@@ -18,13 +18,7 @@ const requiredIgnoredPaths = [
 ];
 const rootPackageManifest = "package.json";
 const requiredNodeEngine = ">=22 <25";
-const allowedPublishConfigKeys = new Set(["access", "registry", "tag", "provenance"]);
-const allowedPublishConfigAccess = new Set(["public", "restricted"]);
-const allowedPublishConfigRegistries = new Set(["https://registry.npmjs.org", "https://registry.npmjs.org/"]);
-const privateWorkspacePackagePaths = new Set([
-  "packages/agent/package.json",
-  "packages/mcp/package.json"
-]);
+const privatePackagePublicSurfaceFields = ["main", "types", "bin", "exports", "publishConfig"];
 const forbiddenPackageFileEntries = new Set([
   ".",
   "./",
@@ -317,57 +311,6 @@ function normalizeRepository(repository) {
   };
 }
 
-function validatePublishConfig(manifest, manifestPath) {
-  if (manifest.publishConfig === undefined) {
-    return null;
-  }
-  if (!isPlainObject(manifest.publishConfig)) {
-    addIssue("package_publish_config_invalid", "Publishable package publishConfig must be an object when declared.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      actualType: Array.isArray(manifest.publishConfig) ? "array" : typeof manifest.publishConfig
-    });
-    return manifest.publishConfig;
-  }
-  const unknownKeys = Object.keys(manifest.publishConfig).filter((key) => !allowedPublishConfigKeys.has(key));
-  if (unknownKeys.length > 0) {
-    addIssue("package_publish_config_unknown_key", "Publishable package publishConfig must not override package content or entrypoint fields.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      keys: unknownKeys
-    });
-  }
-  if (manifest.publishConfig.access !== undefined && !allowedPublishConfigAccess.has(manifest.publishConfig.access)) {
-    addIssue("package_publish_config_access_invalid", "Publishable package publishConfig.access must be public or restricted when declared.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      actual: manifest.publishConfig.access
-    });
-  }
-  if (manifest.publishConfig.registry !== undefined && !allowedPublishConfigRegistries.has(manifest.publishConfig.registry)) {
-    addIssue("package_publish_config_registry_invalid", "Publishable package publishConfig.registry must target the npm registry when declared.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      actual: manifest.publishConfig.registry
-    });
-  }
-  if (manifest.publishConfig.tag !== undefined && (typeof manifest.publishConfig.tag !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(manifest.publishConfig.tag))) {
-    addIssue("package_publish_config_tag_invalid", "Publishable package publishConfig.tag must be a valid npm dist-tag when declared.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      actual: manifest.publishConfig.tag
-    });
-  }
-  if (manifest.publishConfig.provenance !== undefined && typeof manifest.publishConfig.provenance !== "boolean") {
-    addIssue("package_publish_config_provenance_invalid", "Publishable package publishConfig.provenance must be boolean when declared.", {
-      path: manifestPath,
-      name: manifest.name ?? null,
-      actual: manifest.publishConfig.provenance
-    });
-  }
-  return manifest.publishConfig;
-}
-
 function parseIgnoreLine(line) {
   const [sourceText, path] = line.split("\t");
   const match = /^(.*):(\d+):(.*)$/.exec(sourceText ?? "");
@@ -430,7 +373,6 @@ if (unignoredPaths.length > 0) {
 const packageManifestBoundary = [];
 let rootRepository = null;
 let rootNodeEngine = null;
-let rootLicense = null;
 const workspacePackageManifests = discoverWorkspacePackageManifests();
 const rootPackagePath = join(root, rootPackageManifest);
 if (!existsSync(rootPackagePath)) {
@@ -447,7 +389,6 @@ if (!existsSync(rootPackagePath)) {
   }
   if (rootPackageJson) {
     rootNodeEngine = rootPackageJson.engines?.node ?? null;
-    rootLicense = typeof rootPackageJson.license === "string" ? rootPackageJson.license : null;
     if (rootNodeEngine !== requiredNodeEngine) {
       addIssue("root_package_node_engine_mismatch", "Workspace root package must keep the validated Node engine range for publication metadata.", {
         path: rootPackageManifest,
@@ -457,7 +398,7 @@ if (!existsSync(rootPackagePath)) {
     }
     rootRepository = normalizeRepository(rootPackageJson.repository);
     if (!rootRepository.validShape || rootRepository.type !== "git" || !rootRepository.url) {
-      addIssue("root_package_repository_invalid", "Workspace root package must declare a git repository object used by publishable packages.", {
+      addIssue("root_package_repository_invalid", "Workspace root package must declare a git repository metadata source.", {
         path: rootPackageManifest,
         repository: rootPackageJson.repository ?? null
       });
@@ -494,7 +435,7 @@ for (const manifestPath of workspacePackageManifests) {
     .map((entrypoint) => mapEntrypointToSource(manifestPath, entrypoint))
     .filter(Boolean);
   const repository = normalizeRepository(manifest.repository);
-  const publishConfig = validatePublishConfig(manifest, manifestPath);
+  const publishConfig = manifest.publishConfig;
   packageManifestBoundary.push({
     path: manifestPath,
     name: typeof manifest.name === "string" ? manifest.name : null,
@@ -522,154 +463,25 @@ for (const manifestPath of workspacePackageManifests) {
       name: manifest.name ?? null
     });
   }
-  if (privateWorkspacePackagePaths.has(manifestPath)) {
-    if (manifest.private !== true) {
-      addIssue("package_private_flag_must_be_true", "Private compatibility workspace packages must remain private.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        actual: manifest.private ?? null
-      });
-    }
-    if (manifest.main !== undefined || manifest.types !== undefined || manifest.bin !== undefined) {
-      addIssue("private_package_public_entrypoint_present", "Private compatibility workspace packages must not publish public entrypoints.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        main: manifest.main ?? null,
-        types: manifest.types ?? null,
-        bin: manifest.bin ?? null
-      });
-    }
-  } else if (manifest.private !== true) {
-    const expectedDirectory = manifestPath.replace(/\/package\.json$/, "");
-    if (manifest.type !== "module") {
-      addIssue("package_type_module_required", "Publishable workspace packages must declare type=module for emitted JavaScript entrypoints.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: "module",
-        actual: manifest.type ?? null
-      });
-    }
-    if (manifest.engines?.node !== rootNodeEngine || manifest.engines?.node !== requiredNodeEngine) {
-      addIssue("package_node_engine_mismatch", "Publishable workspace packages must declare the same Node engine range as the root workspace.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: rootNodeEngine ?? requiredNodeEngine,
-        actual: manifest.engines?.node ?? null
-      });
-    }
-    if (
-      !repository.validShape
-      || repository.type !== "git"
-      || repository.url !== rootRepository?.url
-      || repository.directory !== expectedDirectory
-    ) {
-      addIssue("package_repository_mismatch", "Publishable workspace packages must declare the root git repository with their package directory.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: {
-          type: "git",
-          url: rootRepository?.url ?? null,
-          directory: expectedDirectory
-        },
-        actual: manifest.repository ?? null
-      });
-    }
-    if (rootLicense && manifest.license !== rootLicense) {
-      addIssue("package_license_mismatch", "Publishable workspace packages must use the root package license when a root license is declared.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: rootLicense,
-        actual: manifest.license ?? null
-      });
-    }
-    if (!rootLicense && typeof manifest.license === "string") {
-      addIssue("package_license_without_root_source", "Publishable workspace package licenses must not diverge without a root license source.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        actual: manifest.license
-      });
-    }
-    if (!binManifest.validShape || !packageBinEntriesMatch(binManifest.entries, new Map())) {
-      addIssue("package_bin_manifest_mismatch", "Publishable workspace package bin commands must match the approved CLI surface exactly.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        actualShape: binManifest.shape,
-        actual: binManifest.entries,
-        expected: []
-      });
-    }
-    if (expectedTypesEntrypoint && typesEntrypoint !== expectedTypesEntrypoint) {
-      addIssue("package_types_entrypoint_mismatch", "Publishable workspace packages with a dist JavaScript main entrypoint must declare the matching declaration entrypoint.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        main: mainEntrypoint,
-        expected: expectedTypesEntrypoint,
-        actual: typesEntrypoint
-      });
-    }
-    if (rootExportEntrypoints?.import && mainEntrypoint && rootExportEntrypoints.import !== mainEntrypoint) {
-      addIssue("package_exports_main_mismatch", "Publishable workspace package root export import entrypoint must match package main.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: mainEntrypoint,
-        actual: rootExportEntrypoints.import
-      });
-    }
-    if (rootExportEntrypoints && typesEntrypoint && rootExportEntrypoints.types !== typesEntrypoint) {
-      addIssue("package_exports_types_mismatch", "Publishable workspace package root export types entrypoint must match package types.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        expected: typesEntrypoint,
-        actual: rootExportEntrypoints.types
-      });
-    }
-    if (filesNormalized.length === 0) {
-      addIssue("package_files_allowlist_missing", "Publishable workspace packages must declare a package files allowlist.", {
-        path: manifestPath,
-        name: manifest.name ?? null
-      });
-    }
-    if (!hasDist) {
-      addIssue("package_files_dist_missing", "Publishable workspace packages must include dist in the package files allowlist.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        files: filesNormalized
-      });
-    }
-    if (forbiddenFiles.length > 0) {
-      addIssue("package_files_forbidden_entry", "Package files allowlist must not include source, docs, or local agent context entries.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        entries: forbiddenFiles
-      });
-    }
-    const forbiddenEntrypoints = entrypoints.filter((entrypoint) => isForbiddenPackageEntrypointPath(entrypoint.path));
-    if (forbiddenEntrypoints.length > 0) {
-      addIssue("package_entrypoint_forbidden_path", "Publishable package entrypoints must not target source, docs, local agent context, absolute paths, or parent-traversal paths.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        entrypoints: forbiddenEntrypoints
-      });
-    }
-    const uncoveredEntrypoints = entrypoints
-      .filter((entrypoint) => !isForbiddenPackageEntrypointPath(entrypoint.path))
-      .filter((entrypoint) => !isPathCoveredByPackageFiles(entrypoint.path, filesNormalized));
-    if (uncoveredEntrypoints.length > 0) {
-      addIssue("package_entrypoint_not_allowlisted", "Publishable package entrypoints must be covered by the package files allowlist.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        entrypoints: uncoveredEntrypoints,
-        files: filesNormalized
-      });
-    }
-    const missingEntrypointSources = entrypointSources.filter((entrypoint) => !entrypoint.sourceExists);
-    if (missingEntrypointSources.length > 0) {
-      addIssue("package_entrypoint_source_missing", "Publishable package dist entrypoints must map to existing TypeScript source files.", {
-        path: manifestPath,
-        name: manifest.name ?? null,
-        entrypoints: missingEntrypointSources
-      });
-    }
+  if (manifest.private !== true) {
+    addIssue("package_private_flag_must_be_true", "Workspace TypeScript compatibility packages must remain private.", {
+      path: manifestPath,
+      name: manifest.name ?? null,
+      actual: manifest.private ?? null
+    });
+  }
+  const publicSurfaceFields = privatePackagePublicSurfaceFields.filter((field) => manifest[field] !== undefined);
+  if (publicSurfaceFields.length > 0) {
+    addIssue("private_package_public_entrypoint_present", "Workspace TypeScript compatibility packages must not publish public entrypoints or publish metadata.", {
+      path: manifestPath,
+      name: manifest.name ?? null,
+      fields: publicSurfaceFields,
+      main: manifest.main ?? null,
+      types: manifest.types ?? null,
+      bin: manifest.bin ?? null,
+      exports: manifest.exports ?? null,
+      publishConfig: manifest.publishConfig ?? null
+    });
   }
 }
 

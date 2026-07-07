@@ -68,6 +68,20 @@ func (server *Server) handle(id any, method string, params map[string]any) map[s
 		name, _ := params["name"].(string)
 		arguments := objectParam(params["arguments"])
 		evidenceLevel, _ := arguments["evidenceLevel"].(string)
+		visibleTool := server.visibleTool(name)
+		if visibleTool != nil {
+			if validationIssue := validateMcpToolArguments(*visibleTool, arguments); validationIssue != nil {
+				result := core.ApplyEvidenceLevel(core.Failure(*visibleTool, core.NowMS(), "validation_failed", "MCP tool arguments do not match the published input schema.", "Fix the reported input path and retry the tool call.", validationFailureEvidence(*visibleTool, arguments, validationIssue), false), evidenceLevel, arguments["maxOutputTokens"])
+				payload, _ := json.MarshalIndent(result, "", "  ")
+				return successResponse(id, map[string]any{
+					"isError":           true,
+					"structuredContent": result,
+					"content": []map[string]any{
+						{"type": "text", "text": string(payload)},
+					},
+				})
+			}
+		}
 		result := server.runtime.RunTool(name, arguments)
 		result = core.ApplyEvidenceLevel(result, evidenceLevel, arguments["maxOutputTokens"])
 		payload, _ := json.MarshalIndent(result, "", "  ")
@@ -81,6 +95,16 @@ func (server *Server) handle(id any, method string, params map[string]any) map[s
 	default:
 		return errorResponse(id, -32601, "Method not found", fmt.Sprintf("Unsupported method: %s", method))
 	}
+}
+
+func (server *Server) visibleTool(name string) *core.ToolDefinition {
+	for _, tool := range server.runtime.ListTools() {
+		if tool.Name == name {
+			next := tool
+			return &next
+		}
+	}
+	return nil
 }
 
 func toMCPTool(tool core.ToolDefinition) map[string]any {

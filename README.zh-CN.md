@@ -17,10 +17,9 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 ## 架构
 
 - `native/go` 实现默认本地 stdio MCP control-plane 入口。
-- `packages/mcp` 保留为私有 TypeScript 兼容包，不得定义正式 MCP runtime、CLI 或 publication surface。
-- `packages/core` 实现工具目录、能力门控、结果模型、Provider 路由、观测会话、目标缓存、`automation.step` 和工作流运行时。
-- `packages/agent` 保留为私有 TypeScript 兼容包，不得定义正式 agent 生命周期或 CLI surface。
-- `packages/maa-provider` 实现可选 Maa Provider 边界、mock/native 健康检查、目标解析、低影响动作路由和 pipeline 扫描。
+- `native/go/internal/core` 实现正式工具目录、能力门控、结果模型、Provider 路由、观测会话、目标缓存、`automation.step` 和工作流运行时。
+- `native/go/internal/core/maa_provider.go` 实现 Go runtime 可用的正式可选 Maa mock 与 Win32 Provider 边界。
+- `packages/mcp`、`packages/core`、`packages/agent` 和 `packages/maa-provider` 保留为私有 TypeScript 兼容包，不得定义正式 runtime、CLI、publication、`main`、`types`、`exports` 或 `bin` surface。
 - `host/WindowsControl.Host` 实现 .NET Windows Host，用于 named-pipe 传输、UIA 操作，以及 Go runtime 替换 Host-backed Provider 期间保留的 legacy diagnostic probes。
 - `scripts` 实现安装、回滚、客户端配置和 smoke 验证命令。
 - `scripts/windows-control-mcp-native.cmd` 是 Go 入口的稳定 Windows 客户端 launcher。它会先切换到 `native/go`，再运行 `go run ./cmd/windows-control-mcp-native`，因此 MCP 客户端不需要提供 working-directory 设置。
@@ -210,7 +209,6 @@ git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 corepack enable
 corepack pnpm install
-corepack pnpm build:ts
 corepack pnpm build:host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1 -Apply
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-client-config.ps1 -Strict
@@ -293,11 +291,10 @@ corepack pnpm check:install-diagnostics-contract-self-test
 corepack pnpm check:agent-readiness
 corepack pnpm check:agent-readiness-self-test
 corepack pnpm check:lightweight
-corepack pnpm check:typescript-unit
+corepack pnpm check:go-unit
 corepack pnpm check:core-smoke
 corepack pnpm check:host-provider
 corepack pnpm check:all
-corepack pnpm build:ts
 corepack pnpm build:host
 corepack pnpm test
 corepack pnpm smoke
@@ -325,7 +322,7 @@ corepack pnpm check:publication-self-test
 
 `check:validation-matrix --describe` 必须暴露可运行的资源策略：默认 low-resource allowance、串行执行、medium self-state requirement、600 秒 self-state max age、high `risk=ok` requirement，以及 danger-risk 对 non-low phases 的阻断。当 self-state evidence 早于策略限制时，medium 和 high phases 必须在运行命令前返回 `resource_state_stale`。`check:readme-commands` 必须在该 describe resource policy 缺失或不匹配时失败。
 
-阶段入口为 `check:lightweight`、`check:typescript-unit`、`check:core-smoke` 和 `check:host-provider`；aggregate entrypoint 为 `check:all`。Medium 和 high resource phases 必须只在资源预检允许后运行。
+阶段入口为 `check:lightweight`、`check:go-unit`、`check:core-smoke` 和 `check:host-provider`；aggregate entrypoint 为 `check:all`。Medium 和 high resource phases 必须只在资源预检允许后运行。
 
 `smoke:install-rollback` 必须验证安装、回滚、PowerShell `check-client-config.ps1`、Node `check-client-config.mjs`、已配置状态诊断、`clientTarget` metadata、`sessionReloadRequired` 诊断、`codex-toml` 目标诊断、runtime process 诊断、`sessionReadinessStatus` 诊断、`processPreviewLimit` 诊断、`runtimeProcessListTruncated` 诊断、`launcherProcessListTruncated` 诊断、`warningCount` 诊断、duplicate runtime process 诊断、`currentSessionToolListInspected=false` 边界证据、`--client-tool-list-json` client-surface 诊断、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved 诊断、restore-native-launcher 诊断、缺配置诊断、missing-entry 诊断、parse-error 诊断、旧路径诊断、无效 profile/transport 诊断、expected profile/transport mismatch 诊断、server-missing 诊断、server-entry-invalid 诊断和 strict-mode non-zero 失败行为。`check:install-diagnostics-contract` 必须在 lightweight validation 中保留这些诊断 marker。
 
@@ -354,7 +351,7 @@ corepack pnpm check:publication
 corepack pnpm check:publication-self-test
 ```
 
-`check:publication` 返回机器可读的 `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary` 和 `issues`。它必须只返回本地化 README 文件作为被跟踪的 Markdown 文档，并必须将 `.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json` 和 `docs/evidence/RECOVERY_EVIDENCE.md` 标记为已忽略且未被跟踪。Workspace root package 必须保持 `private=true`，声明已验证的 Node engine range，并声明 git repository metadata source。每个发现到的 `packages/*` workspace package 都必须显式声明 `private`。TypeScript 兼容包 `packages/agent` 与 `packages/mcp` 必须保持私有，且不得声明公开 `main`、`types` 或 `bin` 入口。可发布 workspace package 必须声明 type=module、匹配的 Node engine metadata、带 package directory 的 root git repository metadata、仅在 root license source 存在时声明 license metadata、仅包含 access、registry、tag 和 provenance controls 的可选 `publishConfig`，以及包含 `dist/` 的 `files` allowlist；该 allowlist 不得包含 source、docs、local agent context entries、这些路径的 subpaths、root-outside paths 和 parent-traversal paths，并且必须覆盖每个已声明的 `main`、`types`、`bin` 与 `exports` entrypoint；这些入口不得指向 source、docs、local agent context、absolute path 或 parent-traversal path。每个 dist JavaScript `main` 必须声明匹配的 types entrypoint，已声明 root exports 必须与 package `main` 和 `types` 一致，每个 `dist/*.js`、`dist/*.mjs`、`dist/*.cjs` 或 `dist/*.d.ts` entrypoint 都必须映射到存在的 TypeScript source file。发布这些 CLI command 的包必须使用 approved `bin` object，并且不得暴露未批准的 CLI command。`check:publication-self-test` 必须在临时 git 仓库中验证 README-only allowlist 成功路径、意外 tracked docs 失败路径、内部路径未忽略失败路径、Codex 本地上下文未忽略失败路径、内部路径被跟踪失败路径、root package privacy 和 metadata 失败路径、package private flag 失败路径、private compatibility package public-entrypoint failure、private compatibility package privacy failure、package type=module failure、package Node engine 失败路径、package repository 失败路径、package publishConfig 失败路径、package license source 失败路径、package bin string form failure、package bin command-name failure、package bin path failure、unexpected package bin failure、missing required package bin failure、缺 package files allowlist 失败路径、forbidden package files entry/subpath/parent-traversal 失败路径、outside package files entry 失败路径、forbidden package entrypoint path 失败路径、uncovered package entrypoint 失败路径、missing dist entrypoint source failure 和 dynamically discovered package 失败路径。
+`check:publication` 返回机器可读的 `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary` 和 `issues`。它必须只返回本地化 README 文件作为被跟踪的 Markdown 文档，并必须将 `.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json` 和 `docs/evidence/RECOVERY_EVIDENCE.md` 标记为已忽略且未被跟踪。Workspace root package 必须保持 `private=true`，声明已验证的 Node engine range，并声明 git repository metadata source。每个发现到的 `packages/*` TypeScript compatibility package（TypeScript 兼容包）都必须显式声明 `private=true`，且不得声明 public entrypoints 或 publish metadata，包括 `main`、`types`、`exports`、`bin` 或 `publishConfig`。`check:publication-self-test` 必须在临时 git 仓库中验证 README-only allowlist 成功路径、意外 tracked docs 失败路径、内部路径未忽略失败路径、Codex 本地上下文未忽略失败路径、内部路径被跟踪失败路径、root package privacy 和 metadata 失败路径、package private flag 失败路径、private compatibility package public-entrypoint failure、private compatibility package privacy failure 和 dynamically discovered package 失败路径。
 
 ## 贡献边界
 

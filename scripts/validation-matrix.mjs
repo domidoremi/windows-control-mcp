@@ -27,7 +27,7 @@ const tracks = [
     id: "p0-delivery-stability",
     objective: "Keep the MCP hardening branch shippable and bounded.",
     defaultBehavior: "Run lightweight checks first, classify every package script, then serial heavy validation when memory allows.",
-    acceptance: ["check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test", "check:readme-commands", "check:readme-commands-self-test", "check:lightweight", "check:all", "check:publication", "check:publication-self-test", "build:ts", "test", "smoke"]
+    acceptance: ["check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test", "check:readme-commands", "check:readme-commands-self-test", "check:lightweight", "check:all", "check:publication", "check:publication-self-test", "test", "smoke"]
   },
   {
     id: "p0-doc-command-boundary",
@@ -39,19 +39,19 @@ const tracks = [
     id: "p1-mcp-protocol-contract",
     objective: "Keep MCP tools/list, tools/call, structuredContent, outputSchema, annotations, and error codes stable.",
     defaultBehavior: "Treat structuredContent, outputSchema, annotations, error codes, and response metadata changes as protocol contract changes requiring unit, stdio smoke, and smoke-contract coverage.",
-    acceptance: ["check:smoke-contract", "check:smoke-contract-self-test", "build:ts", "test", "smoke"]
+    acceptance: ["check:smoke-contract", "check:smoke-contract-self-test", "test", "smoke"]
   },
   {
     id: "p1-agent-integration-readiness",
     objective: "Keep real AI/agent clients able to discover safe entrypoints, control output size, diagnose providers, and recover from plan or tool failures.",
     defaultBehavior: "Treat capabilities.list discovery, provider.health diagnostics, evidenceLevel and maxOutputTokens response-control arguments, risk annotations, summary evidence, recoverySummary hints, stdio agent decision simulation, dry-run plan gates, accepted plan retries, and idempotency replay keys as agent-facing contract changes.",
-    acceptance: ["check:agent-readiness", "check:agent-readiness-self-test", "check:smoke-contract", "build:ts", "test", "smoke"]
+    acceptance: ["check:agent-readiness", "check:agent-readiness-self-test", "check:smoke-contract", "test", "smoke"]
   },
   {
     id: "p0-workspace-boundary",
-    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, shared NodeNext tsconfig, validated dependency versions, workspace package versions/manifests, package tsconfig output shape, internal dependency protocol, and root/workspace/package/chained package-script references stable.",
+    objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, shared NodeNext tsconfig, validated dependency versions, workspace package versions/manifests, package tsconfig output shape, internal dependency protocol, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.",
     defaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, shared NodeNext tsconfig compiler options, validated dependency versions, package versions, package tsconfig extends/output/include patterns, internal workspace dependency targets/specs, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.",
-    acceptance: ["check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test", "build:ts"]
+    acceptance: ["check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test"]
   },
   {
     id: "p2-install-diagnostics",
@@ -87,7 +87,7 @@ const tracks = [
   {
     id: "p5-publication-boundary",
     objective: "Keep public repository contents and package metadata free of local evidence, machine paths, client backups, secrets, agent instructions, and publish-surface drift.",
-    defaultBehavior: "Fail fast when tracked docs, ignored internal paths, package files, approved bin commands, entrypoints, types entrypoint consistency, exports consistency, entrypoint source mappings, type=module, repository metadata, Node engine metadata, or publishConfig boundaries drift.",
+    defaultBehavior: "Fail fast when tracked docs, ignored internal paths, workspace package privacy, TypeScript compatibility package entrypoints, publish metadata, or package surface boundaries drift.",
     acceptance: ["check:publication", "check:publication-self-test"]
   }
 ];
@@ -101,11 +101,11 @@ const validationPhases = [
     commands: ["check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace-self-test", "check:workspace", "check:script-references-self-test", "check:script-references", "check:smoke-contract-self-test", "check:smoke-contract", "check:agent-readiness-self-test", "check:agent-readiness", "check:workflow-recovery-contract-self-test", "check:workflow-recovery-contract", "check:provider-host-contract-self-test", "check:provider-host-contract", "check:readme-commands-self-test", "check:readme-commands", "check:client-config-parity-self-test", "check:agent-session-self-test", "check:install-diagnostics-contract-self-test", "check:install-diagnostics-contract", "check:publication-self-test", "check:publication", "check:client-config"]
   },
   {
-    id: "typescript-and-unit",
-    script: "check:typescript-unit",
+    id: "go-unit",
+    script: "check:go-unit",
     resourceClass: "medium",
     cadence: "before commit",
-    commands: ["build:ts", "test"]
+    commands: ["build", "test"]
   },
   {
     id: "core-smoke",
@@ -147,18 +147,18 @@ const aggregateValidationEntrypoints = [
 
 const supportingPackageScripts = [
   {
-    script: "build",
-    role: "workspace-build-alias",
-    resourceClass: "high",
-    coveredBy: ["build:ts", "build:host"],
-    defaultBehavior: "Manual full workspace build alias; validation phases keep TypeScript and Host builds serial and separately observable."
-  },
-  {
     script: "test:unit",
     role: "test-alias",
     resourceClass: "medium",
     coveredBy: ["test"],
     defaultBehavior: "Manual unit-test alias for the canonical test command."
+  },
+  {
+    script: "build:ts",
+    role: "legacy-compat-build",
+    resourceClass: "high",
+    coveredBy: ["check:all"],
+    defaultBehavior: "Manual compatibility build for private TypeScript packages; Go-native delivery validation must not require it."
   },
   {
     script: "smoke:agent-lifecycle",
@@ -286,7 +286,7 @@ const requiredTrackBehaviorMarkers = [
   },
   {
     trackId: "p5-publication-boundary",
-    markers: ["approved bin commands", "types entrypoint consistency", "entrypoint source mappings"]
+    markers: ["workspace package privacy", "TypeScript compatibility package entrypoints", "publish metadata"]
   }
 ];
 

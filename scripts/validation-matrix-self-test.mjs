@@ -86,8 +86,6 @@ const lowMemoryStatePath = join(tempDir, "state-low-memory.json");
 const staleStatePath = join(tempDir, "state-stale.json");
 const invalidStatePath = join(tempDir, "invalid-state.json");
 const missingStatePath = join(tempDir, "missing-state.json");
-const noProjectsScriptPath = join(tempDir, "no-projects-output.mjs");
-const packageOverridePath = join(tempDir, "package.json");
 const missingPackageScriptPath = join(tempDir, "missing-package-script.json");
 const unclassifiedPackageScriptPath = join(tempDir, "unclassified-package-script.json");
 const missingSupportingPackageScriptPath = join(tempDir, "missing-supporting-package-script.json");
@@ -100,17 +98,6 @@ try {
   writeState(lowMemoryStatePath, "low-memory");
   writeState(staleStatePath, "ok", { generatedAt: new Date(Date.now() - 3600_000).toISOString() });
   writeFileSync(invalidStatePath, "{\"generatedAt\":\"2026-06-07T00:00:00.000Z\",", "utf8");
-  writeFileSync(
-    noProjectsScriptPath,
-    "console.log('No projects matched the filters in \"G:\\\\Project\\\\windows-control-mcp\"');\n",
-    "utf8"
-  );
-  const packageOverride = JSON.parse(readFileSync(packageJsonPath, "utf8").replace(/^\uFEFF/, ""));
-  packageOverride.scripts = {
-    ...packageOverride.scripts,
-    "build:ts": `${process.execPath} ${noProjectsScriptPath}`
-  };
-  writeFileSync(packageOverridePath, JSON.stringify(packageOverride, null, 2), "utf8");
   const missingPackageScript = JSON.parse(readFileSync(packageJsonPath, "utf8").replace(/^\uFEFF/, ""));
   delete missingPackageScript.scripts["check:client-config"];
   writeFileSync(missingPackageScriptPath, JSON.stringify(missingPackageScript, null, 2), "utf8");
@@ -237,10 +224,10 @@ try {
     readFileSync(matrixPath, "utf8").replace("provider.health diagnostics, Windows Host status evidence", "provider diagnostics, Windows Host status evidence"),
     "utf8"
   );
-  const missingApprovedBinMarkerMatrixPath = join(tempDir, "validation-matrix-missing-approved-bin-marker.mjs");
+  const missingPublishMetadataMarkerMatrixPath = join(tempDir, "validation-matrix-missing-publish-metadata-marker.mjs");
   writeFileSync(
-    missingApprovedBinMarkerMatrixPath,
-    readFileSync(matrixPath, "utf8").replace("package files, approved bin commands, entrypoints", "package files, entrypoints"),
+    missingPublishMetadataMarkerMatrixPath,
+    readFileSync(matrixPath, "utf8").replace("TypeScript compatibility package entrypoints, publish metadata", "TypeScript compatibility package entrypoints"),
     "utf8"
   );
   const missingSupportingCoverageMatrixPath = join(tempDir, "validation-matrix-missing-supporting-coverage.mjs");
@@ -338,7 +325,7 @@ try {
     expect(result.json.summary?.resourceClassCounts?.high === 1, "expected one high-resource phase", result.json.summary);
     expect(
       Array.isArray(result.json.summary?.serialPhaseOrder)
-        && result.json.summary.serialPhaseOrder.join(",") === "lightweight,typescript-and-unit,core-smoke,host-provider-smoke",
+        && result.json.summary.serialPhaseOrder.join(",") === "lightweight,go-unit,core-smoke,host-provider-smoke",
       "expected summary serial phase order",
       result.json.summary
     );
@@ -486,8 +473,8 @@ try {
       trackById.get("p0-workspace-boundary")
     );
     expect(
-      trackById.get("p5-publication-boundary")?.defaultBehavior?.includes("approved bin commands"),
-      "expected publication track approved bin contract marker",
+      trackById.get("p5-publication-boundary")?.defaultBehavior?.includes("publish metadata"),
+      "expected publication track publish metadata contract marker",
       trackById.get("p5-publication-boundary")
     );
     expect(result.json.issueCount === 0, "expected zero describe issues", result.json);
@@ -496,7 +483,7 @@ try {
 
   record("medium phase requires self-state evidence", () => {
     const result = runMatrix([
-      "--phase", "typescript-and-unit",
+      "--phase", "go-unit",
       "--run",
       "--allow-resource", "medium",
       "--self-state-path", missingStatePath
@@ -508,7 +495,7 @@ try {
 
   record("invalid medium self-state carries retry evidence in issue", () => {
     const result = runMatrix([
-      "--phase", "typescript-and-unit",
+      "--phase", "go-unit",
       "--run",
       "--allow-resource", "medium",
       "--self-state-path", invalidStatePath
@@ -523,7 +510,7 @@ try {
 
   record("stale medium self-state blocks before commands", () => {
     const result = runMatrix([
-      "--phase", "typescript-and-unit",
+      "--phase", "go-unit",
       "--run",
       "--allow-resource", "medium",
       "--self-state-path", staleStatePath
@@ -539,7 +526,7 @@ try {
 
   record("danger risk blocks non-low phase before commands", () => {
     const result = runMatrix([
-      "--phase", "typescript-and-unit",
+      "--phase", "go-unit",
       "--run",
       "--allow-resource", "medium",
       "--self-state-path", dangerStatePath
@@ -605,7 +592,7 @@ try {
     ]);
     expect(result.status !== 0, "expected run-all danger risk to fail", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("resource_risk_blocks_phase"), "expected resource_risk_blocks_phase", result.json.issues);
-    for (const phase of ["typescript-and-unit", "core-smoke", "host-provider-smoke"]) {
+    for (const phase of ["go-unit", "core-smoke", "host-provider-smoke"]) {
       expect(result.json.issues.some((issue) => issue.phase === phase), `expected ${phase} resource issue`, result.json.issues);
     }
     expect(result.json.runResults.length === 0, "expected commands not to run", result.json.runResults);
@@ -629,18 +616,6 @@ try {
     expect(result.json.runResults.length === 0, "expected commands not to run", result.json.runResults);
   });
 
-  record("workspace filter no-projects output fails the phase", () => {
-    const result = runMatrix([
-      "--phase", "typescript-and-unit",
-      "--run",
-      "--allow-resource", "medium",
-      "--self-state-path", okStatePath,
-      "--package-json-path", packageOverridePath
-    ]);
-    expect(result.status !== 0, "expected no-projects output to fail", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("phase_command_failed"), "expected phase_command_failed", result.json.issues);
-    expect(result.json.runResults[0]?.error === "workspace_filter_matched_no_projects", "expected no-projects error marker", result.json.runResults);
-  });
 
   record("missing matrix package script fails before phase execution", () => {
     const result = runMatrix(["--package-json-path", missingPackageScriptPath]);
@@ -916,13 +891,13 @@ try {
     );
   });
 
-  record("missing publication approved bin marker fails", () => {
-    const result = runMatrix(["--root", root], { matrixPath: missingApprovedBinMarkerMatrixPath });
-    expect(result.status !== 0, "expected missing approved bin marker to fail", { status: result.status, issues: result.json.issues });
+  record("missing publication publish metadata marker fails", () => {
+    const result = runMatrix(["--root", root], { matrixPath: missingPublishMetadataMarkerMatrixPath });
+    expect(result.status !== 0, "expected missing publish metadata marker to fail", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("track_default_behavior_marker_missing"), "expected track_default_behavior_marker_missing", result.json.issues);
     expect(
-      result.json.issues.some((issue) => issue.track === "p5-publication-boundary" && Array.isArray(issue.markers) && issue.markers.includes("approved bin commands")),
-      "expected p5-publication-boundary missing approved bin marker",
+      result.json.issues.some((issue) => issue.track === "p5-publication-boundary" && Array.isArray(issue.markers) && issue.markers.includes("publish metadata")),
+      "expected p5-publication-boundary missing publish metadata marker",
       result.json.issues
     );
   });

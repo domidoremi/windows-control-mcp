@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { HIDDEN_TOOL_NAMES } from "../packages/core/dist/src/index.js";
+import { loadGoContract } from "./go-contract.mjs";
 
 function log(step, data = {}) {
   console.log(JSON.stringify({ step, ...data }));
@@ -14,6 +14,7 @@ function log(step, data = {}) {
 
 const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
+const { hiddenToolNames: HIDDEN_TOOL_NAMES } = await loadGoContract();
 
 function createTransport(env) {
   return new StdioClientTransport({

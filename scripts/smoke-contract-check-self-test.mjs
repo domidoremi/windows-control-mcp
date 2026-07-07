@@ -38,7 +38,7 @@ const completeCatalogTestText = [
   "func TestUnknownToolGuidance(t *testing.T) {",
   "  t.Fatalf(\"Use capabilities.list or tools/list to inspect supported tools.\")",
   "}"
-].join(\"\\n\");
+].join("\n");
 
 function writeText(path, text) {
   mkdirSync(dirname(path), { recursive: true });
