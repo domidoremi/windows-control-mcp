@@ -310,7 +310,7 @@ corepack pnpm check:publication-self-test
 
 `check:script-references` 对 cwd-selected pnpm 语法必须同时覆盖 `pnpm -C/--dir/--dir=`，并将这些命令的本地文件引用和 package scope 调用按选定目录解析。
 
-`check:workspace` 还必须验证 Go-native workspace boundary，拒绝 `build:ts` aliases，拒绝 TypeScript toolchain dependencies，拒绝 root TypeScript config files，并确保 archived metadata-only package manifests 不含 package scripts、dependencies 和 source directory content，并拒绝 root external Node dependencies。
+`check:workspace` 还必须验证 Go-native workspace boundary，拒绝 `build:ts` aliases，拒绝 TypeScript toolchain dependencies，拒绝 root TypeScript config files，并确保 archived metadata-only package manifests 不含 package scripts、dependencies 和 source directory content，并拒绝 root external Node dependencies。它必须通过 Go `windows-control-dev workspace-check` CLI 运行；不得恢复已移除的 Node workspace-check scripts。
 
 `check:validation-matrix --describe` 必须暴露可运行的资源策略：默认 low-resource allowance、串行执行、medium self-state requirement、600 秒 self-state max age、high `risk=ok` requirement，以及 danger-risk 对 non-low phases 的阻断。当 self-state evidence 早于策略限制时，medium 和 high phases 必须在运行命令前返回 `resource_state_stale`。`check:readme-commands` 必须在该 describe resource policy 缺失或不匹配时失败。
 

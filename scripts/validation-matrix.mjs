@@ -586,8 +586,6 @@ const expectedScriptFiles = [
   "scripts/validation-matrix.mjs",
   "scripts/workflow-recovery-contract-check-self-test.mjs",
   "scripts/workflow-recovery-contract-check.mjs",
-  "scripts/workspace-check-self-test.mjs",
-  "scripts/workspace-check.mjs",
   "scripts/install-rollback-smoke.mjs",
   "scripts/smoke.mjs"
 ];

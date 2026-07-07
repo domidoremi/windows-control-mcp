@@ -310,7 +310,7 @@ corepack pnpm check:publication-self-test
 
 `check:script-references` は cwd-selected pnpm syntax として `pnpm -C/--dir/--dir=` をすべて扱い、local file references と package scope invocations を選択された directory から解決しなければなりません。
 
-`check:workspace` は Go-native workspace boundary も検証し、`build:ts` aliases、TypeScript toolchain dependencies、root TypeScript config files を拒否し、archived metadata-only package manifests に package scripts、dependencies、source directory content がないことを要求し、root external Node dependencies を拒否しなければなりません。
+`check:workspace` は Go-native workspace boundary も検証し、`build:ts` aliases、TypeScript toolchain dependencies、root TypeScript config files を拒否し、archived metadata-only package manifests に package scripts、dependencies、source directory content がないことを要求し、root external Node dependencies を拒否しなければなりません。Go `windows-control-dev workspace-check` CLI 経由で実行し、削除済みの Node workspace-check scripts を復元してはなりません。
 
 `check:validation-matrix --describe` は runnable resource policy を公開しなければなりません。これには default low-resource allowance、serial execution、medium self-state requirement、600-second self-state max age、high `risk=ok` requirement、danger-risk による non-low phases の blocking を含めます。Self-state evidence が policy limit より古い場合、medium と high phases は commands を実行する前に `resource_state_stale` を返さなければなりません。`check:readme-commands` は、その describe resource policy が missing または mismatched の場合に失敗しなければなりません。
 

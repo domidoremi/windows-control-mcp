@@ -1,0 +1,53 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/devcheck"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+
+	switch os.Args[1] {
+	case "workspace-check":
+		os.Exit(runWorkspaceCheck(os.Args[2:]))
+	case "-h", "--help", "help":
+		printUsage()
+		os.Exit(0)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func runWorkspaceCheck(args []string) int {
+	flags := flag.NewFlagSet("workspace-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	result := devcheck.CheckWorkspace(*root)
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode workspace-check result: %v\n", err)
+		return 2
+	}
+	if !result.OK {
+		return 1
+	}
+	return 0
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, "usage:")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
+}

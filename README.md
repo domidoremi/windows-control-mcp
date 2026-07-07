@@ -305,7 +305,7 @@ corepack pnpm check:publication-self-test
 
 `check:validation-matrix --describe` must expose reachable validation coverage and sufficient resource coverage for every supporting/manual package script classification. It must also expose `expectedScriptFiles`, `packageCheckScriptFileReferences`, and empty `untrackedCheckScriptFileReferences`; untracked check-script file references must fail as `untracked_check_script_file`.
 
-`check:workspace` must also validate the Go-native workspace boundary, reject `build:ts` aliases, reject TypeScript toolchain dependencies, reject root TypeScript config files, keep archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and reject root external Node dependencies.
+`check:workspace` must also validate the Go-native workspace boundary, reject `build:ts` aliases, reject TypeScript toolchain dependencies, reject root TypeScript config files, keep archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and reject root external Node dependencies. It runs through the Go `windows-control-dev workspace-check` CLI; the removed Node workspace-check scripts must not be restored.
 
 `check:validation-matrix --describe` must expose the runnable resource policy: default low-resource allowance, serial execution, medium self-state requirement, 600-second self-state max age, high `risk=ok` requirement, and danger-risk blocking for non-low phases. Medium and high phases must return `resource_state_stale` before running commands when self-state evidence is older than the policy limit. `check:readme-commands` must fail when that describe resource policy is missing or mismatched.
 
