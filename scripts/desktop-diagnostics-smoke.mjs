@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,8 +9,6 @@ import { Client, StdioClientTransport } from "./mcp-stdio-client.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
-const hostDll = process.env.WINDOWS_CONTROL_MCP_HOST_DLL
-  || join(root, "host", "WindowsControl.Host", "bin", "Release", "net10.0-windows", "WindowsControl.Host.dll");
 
 function log(step, data = {}) {
   console.log(JSON.stringify({ step, ...data }));
@@ -24,8 +21,6 @@ function assertWindowsGoEvidence(evidence, step) {
   assert.equal(evidence.hostTransport, "in-process", JSON.stringify({ step, evidence }));
   assert.equal(evidence.nativeHostRoute, true, JSON.stringify({ step, evidence }));
 }
-
-const assertWindowsHostEvidence = assertWindowsGoEvidence;
 
 function asWindowList(value) {
   return Array.isArray(value) ? value : [];
@@ -167,17 +162,12 @@ $form.Add_Shown({
   return { child, stderr: () => stderr };
 }
 
-if (!existsSync(hostDll)) {
-  throw new Error(`Windows host build is required before desktop diagnostics smoke: ${hostDll}`);
-}
-
 const runId = `${process.pid}-${Date.now()}`;
 const diagnosticTitle = `WCM Desktop Diagnostics ${runId}`;
 const diagnosticWindow = createDiagnosticWindow(diagnosticTitle);
 const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-desktop-diagnostics-"));
 const runtimeEnv = {
   WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
-  WINDOWS_CONTROL_MCP_HOST_DLL: hostDll,
   WINDOWS_CONTROL_MCP_ENABLE_WINDOW_FOREGROUND: "1",
   WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE: "1",
   WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW: "1"
@@ -185,38 +175,6 @@ const runtimeEnv = {
 
 try {
   await waitForLine(diagnosticWindow.child, "READY", 10000);
-
-  await withClient("windows-control-mcp-desktop-diagnostics-missing-host", {
-    ...runtimeEnv,
-    WINDOWS_CONTROL_MCP_HOST_DLL: join(runtimeDir, "missing-host.dll")
-  }, async (client) => {
-    const missingHostHealthResult = await client.callTool({
-      name: "provider.health",
-      arguments: { providers: ["windows-host"], evidenceLevel: "standard" }
-    });
-    const missingHostHealth = parsePayload(missingHostHealthResult, "provider.health missing host");
-    assert.equal(missingHostHealthResult.isError, false, JSON.stringify(missingHostHealth.error ?? missingHostHealth.evidence));
-    assert.equal(missingHostHealth.ok, true, JSON.stringify(missingHostHealth.error ?? missingHostHealth.evidence));
-    const missingProviders = asWindowList(missingHostHealth.data?.providers);
-    const missingHints = asActionHints(missingHostHealth.data?.providerActionHints);
-    assert.equal(missingProviders.length, 1, JSON.stringify(missingHostHealth.data));
-    assert.equal(missingProviders[0].provider, "windows-host");
-    assert.notEqual(missingProviders[0].status, "available", JSON.stringify(missingProviders[0]));
-    assert.equal(missingProviders[0].windowsStatus, "unavailable", JSON.stringify(missingProviders[0]));
-    assert.equal(missingHints.length, 1, JSON.stringify(missingHostHealth.data));
-    assert.deepEqual(missingHints[0], {
-      provider: "windows-host",
-      action: "build-host-probe",
-      inputPath: "WINDOWS_CONTROL_MCP_HOST_TRANSPORT",
-      inputValue: process.env.WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? "named-pipe",
-      feasible: false
-    });
-    log("desktop-diagnostics-provider-hint-ok", {
-      provider: missingHints[0].provider,
-      action: missingHints[0].action,
-      inputPath: missingHints[0].inputPath
-    });
-  });
 
   let targetWindow;
   await withClient("windows-control-mcp-desktop-diagnostics", runtimeEnv, async (client) => {
@@ -233,8 +191,15 @@ try {
     assert.equal(providers[0].provider, "windows-host");
     assert.equal(providers[0].status, "available", JSON.stringify(providers[0]));
     assert.equal(providers[0].windowsStatus, "available", JSON.stringify(providers[0]));
+    assert.equal(providers[0].evidence?.hostTransport, "in-process", JSON.stringify(providers[0]));
+    assert.equal(providers[0].evidence?.nativeRuntime, "go", JSON.stringify(providers[0]));
     assert.equal(providers[0].actionHint, undefined, JSON.stringify(providers[0]));
     assert.equal(actionHints.length, 0, JSON.stringify(health.data));
+    log("desktop-diagnostics-provider-inprocess-ok", {
+      provider: providers[0].provider,
+      hostTransport: providers[0].evidence?.hostTransport,
+      nativeRuntime: providers[0].evidence?.nativeRuntime
+    });
     log("desktop-diagnostics-provider-health-ok", {
       provider: providers[0].provider,
       windowsStatus: providers[0].windowsStatus
@@ -373,7 +338,6 @@ try {
       name: "workflow.run",
       arguments: {
         acknowledgeIntrusive: true,
-        expectedImpact: ["pointerMoved"],
         reason: "desktop diagnostics smoke runs restore and screenshot as a serial workflow",
         evidenceLevel: "standard",
         steps: [
@@ -502,7 +466,6 @@ try {
       name: "workflow.run",
       arguments: {
         acknowledgeIntrusive: true,
-        expectedImpact: ["pointerMoved"],
         reason: "desktop diagnostics summary smoke runs restore and screenshot as a serial workflow",
         evidenceLevel: "summary",
         steps: [

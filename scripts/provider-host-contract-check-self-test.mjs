@@ -14,7 +14,7 @@ const completeFiles = {
     "requested := stringSlice(args[\"providers\"])",
     "func (runtime *Runtime) providerHealthStatuses() []JSONObject",
     "func providerActionHint",
-    "\"build-host-probe\"",
+    "\"run-on-windows\"",
     "\"configure-endpoint\"",
     "\"enable-provider-or-mock\"",
     "requestedSet := stringSet(requested)",
@@ -24,7 +24,7 @@ const completeFiles = {
     "\"windowsStatus\": windowsStatus",
     "evidence[\"windowsStatus\"] = goWindowActionStatusFromCode",
     "\"provider\":      \"windows-host\"",
-    "runtimeEnvOrDefault(env, \"WINDOWS_CONTROL_MCP_HOST_TRANSPORT\", \"named-pipe\")",
+    "\"hostTransport\":   \"in-process\"",
     "func (runtime *Runtime) providerHealth(tool ToolDefinition",
     "statuses := runtime.providerHealthStatuses()",
     "attachProviderActionHints(statuses, runtime.env)",
@@ -50,19 +50,10 @@ const completeFiles = {
     "provider.health summary failed",
     "captureReliable, false"
   ].join("\n"),
-  "scripts/host-exec-probe-smoke.mjs": [
-    "host-health-ok",
-    "host-screenshot-ok",
-    "fallbackRequired, true"
-  ].join("\n"),
-  "scripts/host-named-pipe-smoke.mjs": [
-    "serve-named-pipe",
-    "host-named-pipe-smoke-ok"
-  ].join("\n"),
   "scripts/desktop-diagnostics-smoke.mjs": [
-    "desktop-diagnostics-provider-hint-ok",
+    "desktop-diagnostics-provider-inprocess-ok",
     "desktop-diagnostics-provider-health-ok",
-    "assertWindowsHostEvidence"
+    "assertWindowsGoEvidence"
   ].join("\n"),
   "scripts/uia-action-smoke.mjs": [
     "uia-smoke-window-ready",
@@ -162,7 +153,7 @@ try {
   record("complete provider host contract passes", () => {
     const result = runProviderHostCheck(setupRepo("valid"));
     expect(result.status === 0, "expected complete provider host contract status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.requiredMarkerCount === 58, "expected fifty-eight provider/host markers", result.json);
+    expect(result.json.requiredMarkerCount === 53, "expected fifty-three provider/host markers", result.json);
   });
 
   record("missing provider diagnostics source fails", () => {
@@ -183,13 +174,13 @@ try {
     expect(result.json.issues.some((issue) => issue.marker === "runtime-provider-health-tool"), "expected runtime-provider-health-tool marker issue", result.json.issues);
   });
 
-  record("missing named-pipe smoke marker fails", () => {
-    const result = runProviderHostCheck(setupRepo("missing-named-pipe-smoke", (files) => ({
+  record("missing desktop provider in-process marker fails", () => {
+    const result = runProviderHostCheck(setupRepo("missing-desktop-provider-inprocess", (files) => ({
       ...files,
-      "scripts/host-named-pipe-smoke.mjs": files["scripts/host-named-pipe-smoke.mjs"].replace("host-named-pipe-smoke-ok", "named-pipe-ok")
+      "scripts/desktop-diagnostics-smoke.mjs": files["scripts/desktop-diagnostics-smoke.mjs"].replace("desktop-diagnostics-provider-inprocess-ok", "desktop-provider-ok")
     })));
-    expect(result.status !== 0, "expected missing named-pipe smoke marker failure", { status: result.status, issues: result.json.issues });
-    expect(result.json.issues.some((issue) => issue.marker === "host-named-pipe-ok"), "expected host-named-pipe-ok marker issue", result.json.issues);
+    expect(result.status !== 0, "expected missing desktop provider in-process marker failure", { status: result.status, issues: result.json.issues });
+    expect(result.json.issues.some((issue) => issue.marker === "desktop-provider-inprocess"), "expected desktop-provider-inprocess marker issue", result.json.issues);
   });
 
   record("missing MCP provider diagnostic hint marker fails", () => {

@@ -62,12 +62,10 @@ const tracks = [
   {
     id: "p3-provider-host-stability",
     objective: "Keep Windows Host, DOM, Maa, UIA, screenshot, and minimized-window behavior observable and recoverable.",
-    defaultBehavior: "Preserve provider.health diagnostics, Windows Host status evidence, DOM and Maa provider health, native Go host-backed window/clipboard/screenshot/UIA probes, captureReliable/fallbackRequired reliability fields, bounded recovery hints, minimized-window policy, and host/provider smoke entrypoints before action fallback.",
+    defaultBehavior: "Preserve provider.health diagnostics, Go in-process Windows Host status evidence, DOM and Maa provider health, native Go window/clipboard/screenshot/UIA probes, captureReliable/fallbackRequired reliability fields, bounded recovery hints, minimized-window policy, and provider smoke entrypoints before action fallback.",
     acceptance: [
       "check:provider-host-contract",
       "check:provider-host-contract-self-test",
-      "smoke:host-exec-probe",
-      "smoke:host-named-pipe",
       "smoke:native-go",
       "smoke:desktop-diagnostics",
       "smoke:uia-action",
@@ -118,11 +116,8 @@ const validationPhases = [
     id: "host-provider-smoke",
     script: "check:host-provider",
     resourceClass: "high",
-    cadence: "before release or host/provider changes",
+    cadence: "before release or provider changes",
     commands: [
-      "build:host",
-      "smoke:host-named-pipe",
-      "smoke:host-exec-probe",
       "smoke:native-go",
       "smoke:desktop-diagnostics",
       "smoke:uia-action",
@@ -185,7 +180,7 @@ const supportingPackageScripts = [
     script: "smoke:performance",
     role: "manual-release-smoke",
     resourceClass: "high",
-    coveredBy: ["smoke:host-named-pipe", "smoke:host-exec-probe", "smoke:uia-action"],
+    coveredBy: ["smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"],
     defaultBehavior: "Manual performance smoke for release or regression investigation; it must not run inside lightweight validation."
   },
   {
@@ -267,7 +262,7 @@ const requiredTrackBehaviorMarkers = [
   },
   {
     trackId: "p3-provider-host-stability",
-    markers: ["provider.health", "Windows Host status", "DOM", "Maa", "captureReliable/fallbackRequired", "smoke entrypoints"]
+    markers: ["provider.health", "Go in-process Windows Host status", "DOM", "Maa", "captureReliable/fallbackRequired", "smoke entrypoints"]
   },
   {
     trackId: "p4-workflow-recovery",
@@ -952,7 +947,7 @@ for (const phase of phasesToRun) {
       resourceClass: phase.resourceClass,
       risk: resourceState.risk,
       freePhysicalGB: resourceState.freePhysicalGB,
-      nextAction: "Re-run host/provider validation only after resource preflight reports risk=ok."
+      nextAction: "Re-run provider validation only after resource preflight reports risk=ok."
     });
   }
 }

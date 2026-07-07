@@ -61,7 +61,7 @@ func nativeScreenshotCapture(windowHandleHash string, outputPath string) (JSONOb
 	}
 	if !ok {
 		payload := nativeScreenshotError("target_not_found", "windowHandleHash did not match a current top-level window.", windowHandleHash)
-		return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 
 	rect, rectOK := nativeWindowRect(hwnd)

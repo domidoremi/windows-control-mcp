@@ -13,13 +13,10 @@
   },
   "scripts": {
     "build": "scripts\\go-build-native.cmd",
-    "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
     "test": "scripts\\go-test-native.cmd",
     "test:unit": "scripts\\go-test-native.cmd",
     "smoke": "node scripts/smoke.mjs",
     "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
-    "smoke:host-named-pipe": "node scripts/host-named-pipe-smoke.mjs",
-    "smoke:host-exec-probe": "node scripts/host-exec-probe-smoke.mjs",
     "smoke:native-go": "node scripts/native-go-smoke.mjs",
     "smoke:desktop-diagnostics": "node scripts/desktop-diagnostics-smoke.mjs",
     "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",

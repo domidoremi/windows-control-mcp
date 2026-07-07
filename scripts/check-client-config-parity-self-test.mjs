@@ -74,7 +74,6 @@ function comparablePayload(payload) {
     hasWindowsControlMcp: payload.hasWindowsControlMcp,
     trustedFullAuto: payload.trustedFullAuto,
     automationProfile: payload.automationProfile,
-    hostTransport: payload.hostTransport,
     issueCodes: [...new Set((payload.issues ?? []).map((issue) => issue.code))].sort(),
     nextActions: [...new Set((payload.nextActions ?? []).map((item) => item.action))].sort(),
     serverEntryExists: Boolean(payload.serverEntry?.exists),
@@ -94,7 +93,6 @@ function comparablePayload(payload) {
     observedArgLeaves: (payload.observedEntry?.args ?? []).map((arg) => basename(normalizePathText(arg))).sort(),
     observedTrustedFullAuto: payload.observedEntry?.trustedFullAuto ?? null,
     observedAutomationProfile: payload.observedEntry?.automationProfile ?? null,
-    observedHostTransport: payload.observedEntry?.hostTransport ?? null,
     expectedProfile: payload.expectedEntry?.env?.WINDOWS_CONTROL_MCP_PROFILE ?? null,
     expectedArgCount: Array.isArray(payload.expectedEntry?.args) ? payload.expectedEntry.args.length : null
   };
@@ -262,7 +260,6 @@ try {
     assert.equal(pair.node.payload.clientTarget.sessionReloadRequired, true);
     assert.equal(pair.node.payload.clientTarget.currentSessionInspected, false);
     assert.equal(pair.node.payload.automationProfile, "dev-auto");
-    assert.equal(pair.powerShell.payload.hostTransport, null);
   });
 
   record("legacy full-auto profile parity", async () => {
@@ -274,8 +271,7 @@ try {
       args: [],
       env: {
         WINDOWS_CONTROL_MCP_PROFILE: "full-auto",
-        WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+        WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1"
       }
     });
     const pair = await runPair({ configPath, serverPath, expectedProfile: "dev-auto" });
@@ -294,8 +290,7 @@ try {
       command: "not-native-launcher",
       args: [join(tempDir, "other-server.cmd")],
       env: {
-        WINDOWS_CONTROL_MCP_PROFILE: "manual",
-        WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "bad-transport"
+        WINDOWS_CONTROL_MCP_PROFILE: "manual"
       }
     });
     assertPair(await runPair({ configPath, serverPath }), "entry-invalid");

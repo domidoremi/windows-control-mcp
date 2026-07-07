@@ -27,8 +27,8 @@ const requiredFiles = [
       },
       {
         id: "windows-host-action-hint",
-        text: '"build-host-probe"',
-        requirement: "windows-host health issues must include a build-host-probe action hint"
+        text: '"run-on-windows"',
+        requirement: "windows-host health issues must include a Go platform action hint"
       },
       {
         id: "dom-action-hint",
@@ -76,9 +76,9 @@ const requiredFiles = [
         requirement: "provider.health must include Windows Host provider status"
       },
       {
-        id: "windows-host-named-pipe-default",
-        text: 'runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")',
-        requirement: "Windows Host provider evidence must retain named-pipe as the default transport"
+        id: "windows-host-in-process-transport",
+        text: '"hostTransport":   "in-process"',
+        requirement: "Windows Host provider evidence must report Go in-process transport"
       },
       {
         id: "runtime-provider-health-tool",
@@ -193,47 +193,12 @@ const requiredFiles = [
     ]
   },
   {
-    path: "scripts/host-exec-probe-smoke.mjs",
-    markers: [
-      {
-        id: "host-exec-health",
-        text: "host-health-ok",
-        requirement: "host exec-probe smoke must cover Windows Host health"
-      },
-      {
-        id: "host-exec-screenshot",
-        text: "host-screenshot-ok",
-        requirement: "host exec-probe smoke must cover screenshot capture"
-      },
-      {
-        id: "host-exec-fallback-required",
-        text: "fallbackRequired, true",
-        requirement: "host exec-probe smoke must verify unreliable screenshot fallback evidence"
-      }
-    ]
-  },
-  {
-    path: "scripts/host-named-pipe-smoke.mjs",
-    markers: [
-      {
-        id: "host-named-pipe-server",
-        text: "serve-named-pipe",
-        requirement: "named-pipe smoke must start the Windows Host named-pipe server"
-      },
-      {
-        id: "host-named-pipe-ok",
-        text: "host-named-pipe-smoke-ok",
-        requirement: "named-pipe smoke must keep an explicit success marker"
-      }
-    ]
-  },
-  {
     path: "scripts/desktop-diagnostics-smoke.mjs",
     markers: [
       {
-        id: "desktop-provider-hint",
-        text: "desktop-diagnostics-provider-hint-ok",
-        requirement: "desktop diagnostics smoke must cover provider.health action hints"
+        id: "desktop-provider-inprocess",
+        text: "desktop-diagnostics-provider-inprocess-ok",
+        requirement: "desktop diagnostics smoke must cover Go in-process Windows Host evidence"
       },
       {
         id: "desktop-provider-health",
@@ -242,7 +207,7 @@ const requiredFiles = [
       },
       {
         id: "desktop-windows-host-evidence",
-        text: "assertWindowsHostEvidence",
+        text: "assertWindowsGoEvidence",
         requirement: "desktop diagnostics smoke must validate Windows Host status evidence"
       }
     ]

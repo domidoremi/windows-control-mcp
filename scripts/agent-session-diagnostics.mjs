@@ -504,7 +504,6 @@ const result = {
     serverEntry: clientConfig.serverEntry ?? null,
     hasWindowsControlMcp: Boolean(clientConfig.hasWindowsControlMcp),
     automationProfile: clientConfig.automationProfile ?? null,
-    hostTransport: clientConfig.hostTransport ?? null,
     issueCount: clientConfig.issueCount ?? 0,
     issues: clientConfig.issues ?? [],
     nextActionCount: clientConfig.nextActionCount ?? 0,

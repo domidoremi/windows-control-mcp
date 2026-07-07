@@ -188,8 +188,8 @@ try {
   const entry = config.mcpServers["windows-control-mcp"];
   assert.equal(entry.command, serverPath);
   assert.deepEqual(entry.args, []);
+  assert.deepEqual(Object.keys(entry.env).sort(), ["WINDOWS_CONTROL_MCP_PROFILE"]);
   assert.equal(entry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
-  assert.equal("WINDOWS_CONTROL_MCP_HOST_TRANSPORT" in entry.env, false);
 
   const check = (await runPowerShell(join(root, "scripts", "check-client-config.ps1"), ["-Strict", "-ConfigPath", configPath])).payload;
   assert.equal(check.ok, true);
@@ -201,7 +201,6 @@ try {
   assert.equal(check.clientTarget.currentSessionInspected, false);
   assert.equal(check.hasWindowsControlMcp, true);
   assert.equal(check.automationProfile, "desktop-auto");
-  assert.equal(check.hostTransport, null);
   assert.equal(check.serverEntry.valid, true);
   assert.deepEqual(check.serverEntry.missingMarkers, []);
   assert.equal(check.issueCount, 0);
@@ -210,7 +209,6 @@ try {
   assert.deepEqual(check.nextActions, []);
   assert.equal(check.expectedEntry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
   assert.equal(check.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(check.observedEntry.hostTransport, null);
 
   const nodeCheck = (await runNode(join(root, "scripts", "check-client-config.mjs"), ["--strict", "--config-path", configPath])).payload;
   assert.equal(nodeCheck.ok, true);
@@ -225,7 +223,6 @@ try {
   assert.deepEqual(nodeCheck.serverEntry.missingMarkers, []);
   assert.equal(nodeCheck.expectedEntry.env.WINDOWS_CONTROL_MCP_PROFILE, "desktop-auto");
   assert.equal(nodeCheck.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(nodeCheck.observedEntry.hostTransport, null);
 
   const nodeInlineOptionCheck = (await runNode(join(root, "scripts", "check-client-config.mjs"), [
     "--strict",
@@ -237,7 +234,6 @@ try {
   assert.equal(nodeInlineOptionCheck.configStatus, "configured");
   assert.equal(nodeInlineOptionCheck.serverEntry.valid, true);
   assert.equal(nodeInlineOptionCheck.observedEntry.automationProfile, "desktop-auto");
-  assert.equal(nodeInlineOptionCheck.observedEntry.hostTransport, null);
 
   const codexTomlConfigPath = join(dir, "codex_config.toml");
   await writeFile(codexTomlConfigPath, codexTomlConfig({
@@ -261,7 +257,6 @@ try {
     assert.equal(result.payload.clientTarget.sessionReloadRequired, true);
     assert.equal(result.payload.clientTarget.currentSessionInspected, false);
     assert.equal(result.payload.automationProfile, "dev-auto");
-    assert.equal(result.payload.hostTransport, null);
     assert.equal(result.payload.hasWindowsControlMcp, true);
     assert.equal(result.payload.issueCount, 0);
   }
@@ -358,8 +353,7 @@ try {
         command: serverPath,
         args: [],
         env: {
-          WINDOWS_CONTROL_MCP_PROFILE: "full-auto",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+          WINDOWS_CONTROL_MCP_PROFILE: "full-auto"
         }
       }
     }
@@ -385,8 +379,7 @@ try {
         command: serverPath,
         args: [],
         env: {
-          WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+          WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO: "1"
         }
       }
     }
@@ -434,8 +427,7 @@ try {
         command: "node",
         args: [join(oldOpenClawPath, "packages", "mcp", "dist", "src", "server.js")],
         env: {
-          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
         }
       }
     }
@@ -472,8 +464,7 @@ try {
         command: serverPath,
         args: [],
         env: {
-          WINDOWS_CONTROL_MCP_PROFILE: "manual",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "stdio"
+          WINDOWS_CONTROL_MCP_PROFILE: "manual"
         }
       }
     }
@@ -500,8 +491,7 @@ try {
         command: missingServerPath,
         args: [],
         env: {
-          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
         }
       }
     }
@@ -535,8 +525,7 @@ try {
         command: invalidServerPath,
         args: [],
         env: {
-          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto",
-          WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe"
+          WINDOWS_CONTROL_MCP_PROFILE: "desktop-auto"
         }
       }
     }

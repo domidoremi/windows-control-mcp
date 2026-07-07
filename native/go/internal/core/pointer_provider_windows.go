@@ -43,7 +43,7 @@ func nativePointerMove(x int, y int) (JSONObject, error) {
 	ok, _, callErr := procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
 	if ok == 0 {
 		payload := nativePointerActionError("permission_boundary", "Windows rejected pointer movement.", "move", x, y)
-		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 	after, afterOK := nativeCursorPosition()
 	if !beforeOK {
@@ -60,14 +60,14 @@ func nativePointerClick(x int, y int) (JSONObject, error) {
 	ok, _, callErr := procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
 	if ok == 0 {
 		payload := nativePointerActionError("permission_boundary", "Windows rejected pointer movement.", "click", x, y)
-		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 	if !beforeOK {
 		before = nativePoint{x: int32(x), y: int32(y)}
 	}
 	if err := nativeSendLeftClick(); err != nil {
 		payload := nativePointerActionError("permission_boundary", err.Error(), "click", x, y)
-		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 	after, afterOK := nativeCursorPosition()
 	if !afterOK {

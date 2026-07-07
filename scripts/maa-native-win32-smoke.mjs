@@ -156,14 +156,13 @@ try {
     name: "target.resolve",
     arguments: {
       kind: "window-region",
-      provider: "maa",
-      query: { windowTitle: title },
+      query: { provider: "maa", windowTitle: title },
       bounds: { left: 30, top: 40, width: 260, height: 80 },
       evidenceLevel: "debug"
     }
   });
-  assert.equal(targetResult.isError, false, "target.resolve maa native isError");
   const target = parsePayload(targetResult, "target.resolve maa native");
+  assert.equal(targetResult.isError, false, JSON.stringify(target.error ?? target.evidence));
   assert.equal(target.ok, true, JSON.stringify(target.error ?? target.evidence));
   assert.equal(target.data.route, "maa-win32-region");
   assert.equal(target.data.maa.mode, "native");

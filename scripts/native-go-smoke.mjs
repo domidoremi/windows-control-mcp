@@ -244,7 +244,8 @@ async function defaultNativeSmoke() {
     const providerPayload = parsePayload(providerHealth, "provider.health");
     const windowsHost = providerPayload.data.providers.find((item) => item.provider === "windows-host");
     assert.equal(Boolean(windowsHost), true, "provider.health includes windows-host");
-    assert.equal(typeof windowsHost.evidence.hostBuilt, "boolean", "windows-host diagnostic build evidence is boolean");
+    assert.equal(windowsHost.evidence.hostTransport, "in-process", "windows-host diagnostic transport is Go in-process");
+    assert.equal(windowsHost.evidence.nativeRuntime, "go", "windows-host diagnostic runtime is Go");
 
     const windows = await client.callTool({ name: "window.list", arguments: { limit: 5, evidenceLevel: "debug" } });
     assert.equal(windows.isError, false, "window.list isError");

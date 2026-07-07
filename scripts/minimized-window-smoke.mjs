@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,8 +9,6 @@ import { Client, StdioClientTransport } from "./mcp-stdio-client.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nativeLauncher = resolve(root, "scripts", "windows-control-mcp-native.cmd");
-const hostDll = process.env.WINDOWS_CONTROL_MCP_HOST_DLL
-  || join(root, "host", "WindowsControl.Host", "bin", "Release", "net10.0-windows", "WindowsControl.Host.dll");
 
 function log(step, data = {}) {
   console.log(JSON.stringify({ step, ...data }));
@@ -104,10 +101,6 @@ async function findWindow(client, title, timeoutMs, expectedWindowState = null) 
 const runId = `${process.pid}-${Date.now()}`;
 const title = `WCM Minimized Smoke ${runId}`;
 
-if (!existsSync(hostDll)) {
-  throw new Error(`Windows host build is required before minimized window restore smoke: ${hostDll}`);
-}
-
 const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-minimized-"));
 
 const script = `
@@ -160,7 +153,6 @@ try {
 
   await withClient("windows-control-mcp-minimized-window-smoke", {
     WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir,
-    WINDOWS_CONTROL_MCP_HOST_DLL: hostDll,
     WINDOWS_CONTROL_MCP_ENABLE_WINDOW_FOREGROUND: "1",
     WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE: "1"
   }, async (client) => {

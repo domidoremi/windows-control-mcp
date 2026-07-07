@@ -30,7 +30,6 @@ function setupRepo(name, mutate = () => {}) {
       "check:all": "corepack pnpm smoke",
       "build:workspace": "corepack pnpm -r --workspace-concurrency=1 --filter ./packages/* build",
       "install:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-dev.ps1",
-      "build:host": "dotnet build host/WindowsControl.Host/WindowsControl.Host.csproj -c Release --nologo",
       "chain:ok": "node scripts/smoke.mjs && node scripts/chained.mjs",
       "exec:ok": "corepack pnpm exec node scripts/exec-check.mjs",
       "exec:filter-path": "corepack pnpm --filter ./packages/core exec node scripts/package-filter-exec.mjs",
@@ -57,7 +56,6 @@ function setupRepo(name, mutate = () => {}) {
     "scripts/install-dev.ps1",
     "scripts/command-install.ps1",
     "scripts/windows-control-agent-native.cmd",
-    "host/WindowsControl.Host/WindowsControl.Host.csproj",
     "packages/core/scripts/package-check.mjs",
     "packages/core/scripts/package-exec.mjs",
     "packages/core/scripts/package-filter-exec.mjs",
@@ -146,7 +144,7 @@ try {
   record("valid package script references pass", () => {
     const result = runScriptReferenceCheck(setupRepo("valid"));
     expect(result.status === 0, "expected valid script references status 0", { status: result.status, issues: result.json.issues });
-    expect(result.json.checkedReferenceCount === 25, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, direct command wrappers, chained, Go test wrapper, and workspace package script references", result.json);
+    expect(result.json.checkedReferenceCount === 24, "expected root, filtered pnpm exec, pnpm cwd, inline pnpm cwd, PowerShell command, direct command wrappers, chained, Go test wrapper, and workspace package script references", result.json);
     expect(
       result.json.checkedReferences.some((reference) => reference.scriptName === "chain:ok" && reference.path === "scripts/chained.mjs"),
       "expected chained node script reference to be checked",
@@ -390,32 +388,11 @@ try {
     );
   });
 
-  record("missing chained dotnet project file fails", () => {
-    const result = runScriptReferenceCheck(setupRepo("missing-chained-dotnet", ({ packageJson }) => {
-      packageJson.scripts["chain:dotnet"] = "node scripts/smoke.mjs && dotnet build host/WindowsControl.Host/Missing.Host.csproj -c Release --nologo";
-    }));
-    expect(result.status !== 0, "expected missing chained dotnet project failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("script_reference_missing"), "expected script_reference_missing", result.json.issues);
-    expect(
-      result.json.issues.some((issue) => issue.scriptName === "chain:dotnet" && issue.path === "host/WindowsControl.Host/Missing.Host.csproj"),
-      "expected chained dotnet missing project evidence",
-      result.json.issues
-    );
-  });
-
   record("missing PowerShell script file fails", () => {
     const result = runScriptReferenceCheck(setupRepo("missing-powershell", ({ files }) => {
       files.splice(files.indexOf("scripts/install-dev.ps1"), 1);
     }));
     expect(result.status !== 0, "expected missing PowerShell script failure", { status: result.status, issues: result.json.issues });
-    expect(issueCodes(result).includes("script_reference_missing"), "expected script_reference_missing", result.json.issues);
-  });
-
-  record("missing dotnet project file fails", () => {
-    const result = runScriptReferenceCheck(setupRepo("missing-csproj", ({ files }) => {
-      files.splice(files.indexOf("host/WindowsControl.Host/WindowsControl.Host.csproj"), 1);
-    }));
-    expect(result.status !== 0, "expected missing dotnet project failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("script_reference_missing"), "expected script_reference_missing", result.json.issues);
   });
 

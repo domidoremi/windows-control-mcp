@@ -469,7 +469,6 @@ let observedEntry = null;
 let hasWindowsControlMcp = false;
 let trustedFullAuto = false;
 let automationProfile = null;
-let hostTransport = null;
 
 if (config && !entry) {
   addIssue("entry_missing", "Client config does not contain windows-control-mcp.", {
@@ -490,16 +489,12 @@ if (entry) {
   const normalizedProfile = normalizeAutomationProfile(entryEnv);
   trustedFullAuto = normalizedProfile.trustedFullAuto;
   automationProfile = normalizedProfile.automationProfile;
-  hostTransport = typeof entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT === "string"
-    ? entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT
-    : null;
   hasWindowsControlMcp = commandMatches(entry.command) && argsMatch;
   observedEntry = {
     command: entry.command ?? null,
     args: entryArgs,
     automationProfile,
-    trustedFullAuto,
-    hostTransport
+    trustedFullAuto
   };
 
   if (!commandMatches(entry.command)) {
@@ -576,7 +571,6 @@ const result = {
   hasWindowsControlMcp,
   trustedFullAuto,
   automationProfile,
-  hostTransport,
   issueCount: issues.length,
   issues,
   nextActionCount: nextActions.length,

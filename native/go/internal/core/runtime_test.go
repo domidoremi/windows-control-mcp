@@ -82,9 +82,7 @@ func TestUnknownToolReturnsDiscoveryGuidance(t *testing.T) {
 }
 
 func TestProviderDiagnosticHintsStayCompactForAgents(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{
-		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
-	})
+	runtime := NewRuntime(RuntimeEnv{})
 	result := ApplyEvidenceLevel(runtime.RunTool("provider.health", map[string]any{}), "summary", nil)
 	if result["ok"] != true {
 		t.Fatalf("provider.health summary failed: %#v", result)
@@ -102,7 +100,6 @@ func TestProviderDiagnosticHintsStayCompactForAgents(t *testing.T) {
 }
 
 func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalWindowFocus := nativeWindowFocusProvider
 	originalWindowRestore := nativeWindowRestoreProvider
 	originalPointerMove := nativePointerMoveProvider
@@ -115,7 +112,6 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 	originalUiaSetValue := nativeUiaSetValueProvider
 	originalUiaSelect := nativeUiaSelectProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
 		nativeWindowRestoreProvider = originalWindowRestore
 		nativePointerMoveProvider = originalPointerMove
@@ -128,9 +124,6 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 		nativeUiaSetValueProvider = originalUiaSetValue
 		nativeUiaSelectProvider = originalUiaSelect
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		return JSONObject{"ok": true, "provider": "windows-host", "mode": "unit", "action": command}, nil
-	}
 	nativeWindowFocusProvider = func(windowHandleHash string) (JSONObject, error) {
 		return JSONObject{"ok": true, "provider": "windows-go", "mode": "go-win32", "action": "focus", "windowHandleHash": windowHandleHash, "foregroundChanged": false, "alreadyForeground": true, "pointerMoved": false, "keyboardInput": false, "window": JSONObject{"windowHandleHash": windowHandleHash}}, nil
 	}
@@ -220,20 +213,12 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 }
 
 func TestHiddenKeyboardHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalKeyboardType := nativeKeyboardTypeProvider
 	originalKeyboardKey := nativeKeyboardKeyProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeKeyboardTypeProvider = originalKeyboardType
 		nativeKeyboardKeyProvider = originalKeyboardKey
 	})
-	hostCalled := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		hostCalled = true
-		t.Fatalf("keyboard fallback must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeKeyboardTypeProvider = func(text string) (JSONObject, error) {
 		if text != "unit" {
 			t.Fatalf("input.type text = %q, want unit", text)
@@ -292,26 +277,15 @@ func TestHiddenKeyboardHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T
 			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
 		}
 	}
-	if hostCalled {
-		t.Fatalf("host command route was called")
-	}
 }
 
 func TestHiddenPointerHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalPointerMove := nativePointerMoveProvider
 	originalPointerClick := nativePointerClickProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativePointerMoveProvider = originalPointerMove
 		nativePointerClickProvider = originalPointerClick
 	})
-	hostCalled := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		hostCalled = true
-		t.Fatalf("pointer fallback must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativePointerMoveProvider = func(x int, y int) (JSONObject, error) {
 		if x != 2 || y != 3 {
 			t.Fatalf("pointer move coordinates = %d,%d, want 2,3", x, y)
@@ -380,9 +354,6 @@ func TestHiddenPointerHandlersUseGoWin32ProviderWhenProfileEnabled(t *testing.T)
 			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
 		}
 	}
-	if hostCalled {
-		t.Fatalf("host command route was called")
-	}
 }
 
 func TestEnvEnabledKeyboardActionRequiresAcknowledgement(t *testing.T) {
@@ -403,18 +374,10 @@ func TestEnvEnabledKeyboardActionRequiresAcknowledgement(t *testing.T) {
 }
 
 func TestEnvEnabledKeyboardActionRunsThroughGoWin32AfterAcknowledgement(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalKeyboardType := nativeKeyboardTypeProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeKeyboardTypeProvider = originalKeyboardType
 	})
-	hostCalled := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		hostCalled = true
-		t.Fatalf("input.type must not call host command route: %s", command)
-		return nil, nil
-	}
 	called := false
 	nativeKeyboardTypeProvider = func(text string) (JSONObject, error) {
 		called = true
@@ -430,7 +393,7 @@ func TestEnvEnabledKeyboardActionRunsThroughGoWin32AfterAcknowledgement(t *testi
 		"reason":               "unit acknowledged keyboard input",
 		"expectedImpact":       []any{"keyboardInput"},
 	})
-	if result["ok"] != true || !called || hostCalled {
+	if result["ok"] != true || !called {
 		t.Fatalf("input.type should call Go Win32 provider after acknowledgement: %#v", result)
 	}
 	evidence := result["evidence"].(JSONObject)
@@ -440,20 +403,12 @@ func TestEnvEnabledKeyboardActionRunsThroughGoWin32AfterAcknowledgement(t *testi
 }
 
 func TestWindowFocusRestoreUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalWindowFocus := nativeWindowFocusProvider
 	originalWindowRestore := nativeWindowRestoreProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeWindowFocusProvider = originalWindowFocus
 		nativeWindowRestoreProvider = originalWindowRestore
 	})
-	hostCalled := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		hostCalled = true
-		t.Fatalf("window focus/restore must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeWindowFocusProvider = func(windowHandleHash string) (JSONObject, error) {
 		if windowHandleHash != "unit-window" {
 			t.Fatalf("focus hash = %q, want unit-window", windowHandleHash)
@@ -522,9 +477,6 @@ func TestWindowFocusRestoreUseGoWin32ProviderWhenProfileEnabled(t *testing.T) {
 			t.Fatalf("%s unexpected side-effect evidence: %#v", item.name, evidence)
 		}
 	}
-	if hostCalled {
-		t.Fatalf("host command route was called")
-	}
 }
 
 func TestEnvEnabledPointerActionRequiresAcknowledgement(t *testing.T) {
@@ -545,18 +497,10 @@ func TestEnvEnabledPointerActionRequiresAcknowledgement(t *testing.T) {
 }
 
 func TestEnvEnabledPointerActionRunsThroughGoWin32AfterAcknowledgement(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalPointerMove := nativePointerMoveProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativePointerMoveProvider = originalPointerMove
 	})
-	hostCalled := false
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		hostCalled = true
-		t.Fatalf("pointer.move must not call host command route: %s", command)
-		return nil, nil
-	}
 	called := false
 	nativePointerMoveProvider = func(x int, y int) (JSONObject, error) {
 		called = true
@@ -573,7 +517,7 @@ func TestEnvEnabledPointerActionRunsThroughGoWin32AfterAcknowledgement(t *testin
 		"reason":               "unit acknowledged pointer movement",
 		"expectedImpact":       []any{"pointerMoved"},
 	})
-	if result["ok"] != true || !called || hostCalled {
+	if result["ok"] != true || !called {
 		t.Fatalf("pointer.move should call Go Win32 provider after acknowledgement: %#v", result)
 	}
 	evidence := result["evidence"].(JSONObject)
@@ -762,9 +706,7 @@ func TestDomProviderRunsAgainstMockCdp(t *testing.T) {
 }
 
 func TestProviderHealthExposesIssueCountsAndActionHints(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{
-		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
-	})
+	runtime := NewRuntime(RuntimeEnv{})
 
 	result := runtime.RunTool("provider.health", map[string]any{})
 	if result["ok"] != true {
@@ -798,23 +740,36 @@ func TestProviderHealthExposesIssueCountsAndActionHints(t *testing.T) {
 	if windowsHost == nil {
 		t.Fatalf("windows-host provider missing: %#v", providers)
 	}
-	if windowsHost["status"] == "available" {
-		t.Fatalf("windows-host should not be available with missing host DLL: %#v", windowsHost)
+	expectedWindowsStatus := "unsupported"
+	expectedStatus := "warning"
+	if runtimeGOOS() == "windows" {
+		expectedWindowsStatus = "available"
+		expectedStatus = "available"
 	}
-	if windowsHost["windowsStatus"] != "unavailable" {
-		t.Fatalf("windows-host windowsStatus = %v, want unavailable", windowsHost["windowsStatus"])
+	if windowsHost["status"] != expectedStatus {
+		t.Fatalf("windows-host status = %v, want %v: %#v", windowsHost["status"], expectedStatus, windowsHost)
+	}
+	if windowsHost["windowsStatus"] != expectedWindowsStatus {
+		t.Fatalf("windows-host windowsStatus = %v, want %v", windowsHost["windowsStatus"], expectedWindowsStatus)
+	}
+	evidence := windowsHost["evidence"].(JSONObject)
+	if evidence["hostTransport"] != "in-process" || evidence["nativeRuntime"] != "go" {
+		t.Fatalf("windows-host evidence should describe Go in-process provider: %#v", evidence)
 	}
 
 	foundHint := false
 	for _, hint := range actionHints {
 		if hint["provider"] == "windows-host" {
 			foundHint = true
-			if hint["action"] != "build-host-probe" || hint["inputPath"] != "WINDOWS_CONTROL_MCP_HOST_TRANSPORT" || hint["feasible"] != false {
+			if hint["action"] != "run-on-windows" || hint["inputPath"] != "process.platform" || hint["feasible"] != false {
 				t.Fatalf("unexpected windows-host action hint: %#v", hint)
 			}
 		}
 	}
-	if !foundHint {
+	if runtimeGOOS() == "windows" && foundHint {
+		t.Fatalf("windows-host action hint should be absent when Go provider is available: %#v", actionHints)
+	}
+	if runtimeGOOS() != "windows" && !foundHint {
 		t.Fatalf("windows-host action hint missing: %#v", actionHints)
 	}
 }
@@ -1808,10 +1763,8 @@ func TestObserveSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestWindowListUsesGoWin32WithoutHostDll(t *testing.T) {
-	runtime := NewRuntime(RuntimeEnv{
-		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
-	})
+func TestWindowListUsesGoWin32InProcess(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{})
 	result := runtime.RunTool("window.list", map[string]any{"limit": 500, "includeUntitled": true})
 	evidence := result["evidence"].(JSONObject)
 	if evidence["limit"] != 200 {
@@ -1874,9 +1827,7 @@ func TestClipboardGetUnsupportedPlatformReturnsProviderUnavailable(t *testing.T)
 	if goruntime.GOOS == "windows" {
 		t.Skip("Go native clipboard provider is available on Windows")
 	}
-	runtime := NewRuntime(RuntimeEnv{
-		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
-	})
+	runtime := NewRuntime(RuntimeEnv{})
 	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 500000, "includeText": true})
 	if result["ok"] != false {
 		t.Fatalf("clipboard.get ok = %v, want false", result["ok"])
@@ -1897,13 +1848,11 @@ func TestClipboardGetUnsupportedPlatformReturnsProviderUnavailable(t *testing.T)
 	}
 }
 
-func TestClipboardGetIgnoresMissingHostOnWindows(t *testing.T) {
+func TestClipboardGetUsesGoWin32OnWindows(t *testing.T) {
 	if goruntime.GOOS != "windows" {
 		t.Skip("Go native clipboard provider requires Windows")
 	}
-	runtime := NewRuntime(RuntimeEnv{
-		"WINDOWS_CONTROL_MCP_HOST_DLL": filepath.Join(t.TempDir(), "missing", "WindowsControl.Host.dll"),
-	})
+	runtime := NewRuntime(RuntimeEnv{})
 	result := runtime.RunTool("clipboard.get", map[string]any{"maxChars": 500000})
 	if result["ok"] != true {
 		evidence := result["evidence"].(JSONObject)
@@ -2116,16 +2065,10 @@ func TestTargetResolveUiaRequiresSelector(t *testing.T) {
 }
 
 func TestTargetResolveUiaStoresQueryForAction(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaFind := nativeUiaFindProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaFindProvider = originalUiaFind
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("target.resolve uia must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeUiaFindProvider = func(query JSONObject, _ int) (JSONObject, error) {
 		if query["automationId"] != "saveButton" || query["windowHandleHash"] != "unit-window" {
 			t.Fatalf("unexpected uia query: %#v", query)
@@ -2265,16 +2208,10 @@ func TestTargetResolveUnportedSemanticKindStaysExplicitlyPartial(t *testing.T) {
 }
 
 func TestActionClickInvokesCachedUiaTarget(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaInvoke := nativeUiaInvokeProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaInvokeProvider = originalUiaInvoke
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("action.click uia must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeUiaInvokeProvider = func(target JSONObject, _ int) (JSONObject, error) {
 		query := objectValue(target["query"])
 		if query["automationId"] != "saveButton" || query["controlType"] != "Button" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
@@ -2319,16 +2256,10 @@ func TestActionClickInvokesCachedUiaTarget(t *testing.T) {
 }
 
 func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaScroll := nativeUiaScrollProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaScrollProvider = originalUiaScroll
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("action.scroll uia must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeUiaScrollProvider = func(target JSONObject, direction string, amount int, _ int) (JSONObject, error) {
 		query := objectValue(target["query"])
 		if query["automationId"] != "listBox" || query["controlType"] != "List" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
@@ -2378,16 +2309,10 @@ func TestActionScrollInvokesCachedUiaTarget(t *testing.T) {
 }
 
 func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaSetValue := nativeUiaSetValueProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaSetValueProvider = originalUiaSetValue
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("action.setValue uia must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeUiaSetValueProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
 		query := objectValue(target["query"])
 		if query["automationId"] != "inputBox" || query["controlType"] != "Edit" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
@@ -2435,16 +2360,10 @@ func TestActionSetValueInvokesCachedUiaTarget(t *testing.T) {
 }
 
 func TestActionSelectInvokesCachedUiaTarget(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaSelect := nativeUiaSelectProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaSelectProvider = originalUiaSelect
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("action.select uia must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeUiaSelectProvider = func(target JSONObject, value string, _ int) (JSONObject, error) {
 		query := objectValue(target["query"])
 		if query["automationId"] != "optionList" || query["controlType"] != "List" || query["windowHandleHash"] != "unit-window" || query["runtimeIdHash"] != "unit-runtime" {
@@ -2706,16 +2625,10 @@ func TestAutomationStepExecutesPreviewExpectedVerification(t *testing.T) {
 }
 
 func TestAutomationStepExecutesPreviewScreenshotVerification(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalScreenshotCapture := nativeScreenshotCaptureProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeScreenshotCaptureProvider = originalScreenshotCapture
 	})
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("screenshot verification must not call host command route: %s", command)
-		return nil, nil
-	}
 	nativeScreenshotCaptureProvider = func(windowHandleHash string, outputPath string) (JSONObject, error) {
 		if outputPath == "" || windowHandleHash != "unit-window-hash" {
 			t.Fatalf("unexpected screenshot provider args: hash=%q output=%q", windowHandleHash, outputPath)
@@ -2880,7 +2793,7 @@ func TestAutomationVerificationFailureCountIncludesCappedNames(t *testing.T) {
 		"previewCaptureReliable":    true,
 		"screenshotCaptureReliable": true,
 		"actionType":                "click",
-		"actionProvider":            "windows-host",
+		"actionProvider":            "windows-go",
 		"pointerMoved":              true,
 		"pointerClicked":            true,
 		"foregroundChanged":         true,
@@ -2940,11 +2853,9 @@ func TestAutomationStepBlocksIneligibleActionBeforeExecution(t *testing.T) {
 }
 
 func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaFind := nativeUiaFindProvider
 	originalUiaInvoke := nativeUiaInvokeProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaFindProvider = originalUiaFind
 		nativeUiaInvokeProvider = originalUiaInvoke
 	})
@@ -2983,10 +2894,6 @@ func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 			"pointerMoved":      false,
 			"foregroundChanged": false,
 		}, nil
-	}
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("automation.step uia click must not call host command route: %s", command)
-		return nil, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_RUNTIME_DIR": t.TempDir()})
@@ -3048,11 +2955,9 @@ func TestAutomationStepExecutesUiaClickActionAndVerification(t *testing.T) {
 }
 
 func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaFind := nativeUiaFindProvider
 	originalUiaSetValue := nativeUiaSetValueProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaFindProvider = originalUiaFind
 		nativeUiaSetValueProvider = originalUiaSetValue
 	})
@@ -3093,10 +2998,6 @@ func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) 
 			"pointerMoved":      false,
 			"foregroundChanged": false,
 		}, nil
-	}
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("automation.step uia setValue must not call host command route: %s", command)
-		return nil, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{
@@ -3142,11 +3043,9 @@ func TestAutomationStepExecutesUiaSetValueWithoutRawValueEvidence(t *testing.T) 
 }
 
 func TestAutomationStepExecutesUiaSelectWithoutRawValueEvidence(t *testing.T) {
-	originalHostRunner := hostCommandRunner
 	originalUiaFind := nativeUiaFindProvider
 	originalUiaSelect := nativeUiaSelectProvider
 	t.Cleanup(func() {
-		hostCommandRunner = originalHostRunner
 		nativeUiaFindProvider = originalUiaFind
 		nativeUiaSelectProvider = originalUiaSelect
 	})
@@ -3187,10 +3086,6 @@ func TestAutomationStepExecutesUiaSelectWithoutRawValueEvidence(t *testing.T) {
 			"pointerMoved":      false,
 			"foregroundChanged": false,
 		}, nil
-	}
-	hostCommandRunner = func(_ RuntimeEnv, command string, _ ...string) (JSONObject, error) {
-		t.Fatalf("automation.step uia select must not call host command route: %s", command)
-		return nil, nil
 	}
 
 	runtime := NewRuntime(RuntimeEnv{

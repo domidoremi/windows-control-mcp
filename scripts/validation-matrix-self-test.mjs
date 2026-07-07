@@ -221,7 +221,7 @@ try {
   const missingProviderHealthMarkerMatrixPath = join(tempDir, "validation-matrix-missing-provider-health-marker.mjs");
   writeFileSync(
     missingProviderHealthMarkerMatrixPath,
-    readFileSync(matrixPath, "utf8").replace("provider.health diagnostics, Windows Host status evidence", "provider diagnostics, Windows Host status evidence"),
+    readFileSync(matrixPath, "utf8").replace("provider.health diagnostics, Go in-process Windows Host status evidence", "provider diagnostics, Go in-process Windows Host status evidence"),
     "utf8"
   );
   const missingPublishMetadataMarkerMatrixPath = join(tempDir, "validation-matrix-missing-publish-metadata-marker.mjs");
@@ -234,7 +234,7 @@ try {
   writeFileSync(
     missingSupportingCoverageMatrixPath,
     readFileSync(matrixPath, "utf8").replace(
-      'coveredBy: ["smoke:host-named-pipe", "smoke:host-exec-probe", "smoke:uia-action"]',
+      'coveredBy: ["smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"]',
       'coveredBy: ["smoke:missing-performance-coverage"]'
     ),
     "utf8"
@@ -243,7 +243,7 @@ try {
   writeFileSync(
     unreachableSupportingCoverageMatrixPath,
     readFileSync(matrixPath, "utf8").replace(
-      'coveredBy: ["smoke:host-named-pipe", "smoke:host-exec-probe", "smoke:uia-action"]',
+      'coveredBy: ["smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"]',
       'coveredBy: ["smoke:agent-lifecycle"]'
     ),
     "utf8"
@@ -252,7 +252,7 @@ try {
   writeFileSync(
     insufficientSupportingCoverageMatrixPath,
     readFileSync(matrixPath, "utf8").replace(
-      'coveredBy: ["smoke:host-named-pipe", "smoke:host-exec-probe", "smoke:uia-action"]',
+      'coveredBy: ["smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"]',
       'coveredBy: ["smoke"]'
     ),
     "utf8"
@@ -341,7 +341,7 @@ try {
     expect(Array.isArray(result.json.packageScriptClassifications), "expected packageScriptClassifications in describe output", result.json);
     expect(Array.isArray(result.json.unclassifiedPackageScripts) && result.json.unclassifiedPackageScripts.length === 0, "expected no unclassified package scripts in describe output", result.json);
     expect(
-      result.json.packageScriptClassifications.some((entry) => entry.script === "smoke:performance" && entry.classification === "manual-release-smoke" && entry.resourceClass === "high" && entry.reachableCoverageResourceClass === "high" && entry.reachableCoveredBy.includes("smoke:host-named-pipe")),
+      result.json.packageScriptClassifications.some((entry) => entry.script === "smoke:performance" && entry.classification === "manual-release-smoke" && entry.resourceClass === "high" && entry.reachableCoverageResourceClass === "high" && entry.reachableCoveredBy.includes("smoke:native-go")),
       "expected performance smoke manual release classification",
       result.json.packageScriptClassifications
     );

@@ -10,7 +10,6 @@ const tempDir = mkdtempSync(join(tmpdir(), "wcm-readme-command-check-"));
 const tests = [];
 const baseCommands = [
   "install",
-  "build:host",
   "check:validation-matrix",
   "check:validation-self-test",
   "check:diff-whitespace",

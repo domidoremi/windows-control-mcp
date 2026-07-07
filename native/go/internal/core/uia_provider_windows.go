@@ -193,7 +193,7 @@ func nativeUiaFindMatch(query JSONObject, timeoutMs int) (*nativeUiaMatch, JSONO
 		match, err = nativeUiaFindOnce(query, windowHandleHash, includeDesktopRoot)
 		if err != nil {
 			payload := nativeUiaError("validation_failed", err.Error(), query)
-			return nil, nil, &HostCommandError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
+			return nil, nil, &WindowsProviderError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
 		}
 		if match != nil {
 			payload := JSONObject{
@@ -216,7 +216,7 @@ func nativeUiaFindMatch(query JSONObject, timeoutMs int) (*nativeUiaMatch, JSONO
 		time.Sleep(remaining)
 	}
 	payload := nativeUiaError("target_not_found", "No UIA element matched the query within the timeout.", query)
-	return nil, nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+	return nil, nil, &WindowsProviderError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
 }
 
 type nativeUiaMatch struct {
@@ -579,5 +579,5 @@ func nativeUiaError(code string, message string, query JSONObject) JSONObject {
 func nativeUiaActionError(code string, message string, action string, query JSONObject) error {
 	payload := nativeUiaError(code, message, query)
 	payload["action"] = action
-	return &HostCommandError{Code: code, Message: message, Payload: payload}
+	return &WindowsProviderError{Code: code, Message: message, Payload: payload}
 }

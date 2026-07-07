@@ -482,13 +482,6 @@ function inspectExecutableSegment(scriptName, command, words, baseDir) {
     return;
   }
 
-  if (executable === "dotnet" || executable.endsWith("/dotnet") || executable.endsWith("\\dotnet")) {
-    for (const word of words.slice(1)) {
-      if (normalizeScriptPath(word).endsWith(".csproj")) {
-        checkReference(scriptName, command, "dotnet-project", word, baseDir);
-      }
-    }
-  }
 }
 
 function inspectScript(scriptName, command, baseDir = root) {

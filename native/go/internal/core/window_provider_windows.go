@@ -135,7 +135,7 @@ func nativeWindowFocus(windowHandleHash string) (JSONObject, error) {
 	}
 	if !ok {
 		payload := nativeWindowActionError("target_not_found", "windowHandleHash did not match a current top-level window.", "focus", windowHandleHash)
-		return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 
 	beforeForeground, _, _ := procGetForegroundWindow.Call()
@@ -149,14 +149,14 @@ func nativeWindowFocus(windowHandleHash string) (JSONObject, error) {
 		payload["restoreApplied"] = false
 		payload["foregroundChanged"] = false
 		payload["before"] = nativeWindowStateSnapshotForHandle(hwnd)
-		return nil, &HostCommandError{Code: "intrusive_fallback_required", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "intrusive_fallback_required", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 
 	allowed, _, _ := procSetForegroundWindow.Call(hwnd)
 	afterForeground, _, _ := procGetForegroundWindow.Call()
 	if allowed == 0 && afterForeground != hwnd {
 		payload := nativeWindowActionError("permission_boundary", "Windows rejected foreground activation for the requested window.", "focus", windowHandleHash)
-		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 
 	payload := nativeWindowActionPayload("focus", windowHandleHash)
@@ -173,7 +173,7 @@ func nativeWindowRestore(windowHandleHash string) (JSONObject, error) {
 	}
 	if !ok {
 		payload := nativeWindowActionError("target_not_found", "windowHandleHash did not match a current top-level window.", "restore", windowHandleHash)
-		return nil, &HostCommandError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "target_not_found", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 
 	beforeForeground, _, _ := procGetForegroundWindow.Call()

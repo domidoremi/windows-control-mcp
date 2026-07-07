@@ -9,7 +9,6 @@ const readmeFiles = ["README.md", "README.zh-CN.md", "README.ja.md"];
 const allowedPnpmBuiltins = new Set(["install"]);
 const baseRequiredReadmeCommands = [
   "install",
-  "build:host",
   "check:validation-matrix",
   "check:validation-self-test",
   "check:workspace",

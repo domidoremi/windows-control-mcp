@@ -485,7 +485,6 @@ $ObservedEntry = $null
 $HasWindowsControlMcp = $false
 $TrustedFullAuto = $false
 $AutomationProfile = $null
-$HostTransport = $null
 
 if (-not $ConfigExists) {
   Add-Issue "config_missing" "Client config file is missing." @{ path = $ConfigPath }
@@ -539,7 +538,6 @@ if ($null -ne $Entry) {
   $normalizedProfile = Resolve-AutomationProfileFromEntryEnv $entryEnv
   $TrustedFullAuto = [bool]$normalizedProfile.trustedFullAuto
   $AutomationProfile = [string]$normalizedProfile.automationProfile
-  $HostTransport = if ($null -ne $entryEnv -and $null -ne $entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT) { [string]$entryEnv.WINDOWS_CONTROL_MCP_HOST_TRANSPORT } else { $null }
 
   $commandMatches = Test-NativeLauncherCommandMatch $Entry.command
   $HasWindowsControlMcp = $commandMatches -and $argsMatch
@@ -548,7 +546,6 @@ if ($null -ne $Entry) {
     args = @($EntryArgs)
     automationProfile = $AutomationProfile
     trustedFullAuto = $TrustedFullAuto
-    hostTransport = $HostTransport
   }
 
   if (-not $commandMatches) {
@@ -651,7 +648,6 @@ $result = [ordered]@{
   hasWindowsControlMcp = $HasWindowsControlMcp
   trustedFullAuto = $TrustedFullAuto
   automationProfile = $AutomationProfile
-  hostTransport = $HostTransport
   issueCount = $Issues.Count
   issues = @($Issues)
   nextActionCount = $NextActions.Count

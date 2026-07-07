@@ -1,12 +1,9 @@
 package core
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -16,7 +13,6 @@ import (
 )
 
 var unknownTool = ToolDefinition{Name: "unknown", Title: "Unknown", Description: "Unknown tool", Capability: "unknown", Provider: "core", Risk: RiskRead, DefaultVisible: false, InputSchema: objectSchema(nil, nil)}
-var hostCommandRunner = RunHostCommand
 var nativeScreenshotCaptureProvider = nativeScreenshotCapture
 var nativeWindowFocusProvider = nativeWindowFocus
 var nativeWindowRestoreProvider = nativeWindowRestore
@@ -60,13 +56,13 @@ type ObservationSession struct {
 	WindowSummary []JSONObject
 }
 
-type HostCommandError struct {
+type WindowsProviderError struct {
 	Code    string
 	Message string
 	Payload JSONObject
 }
 
-func (err *HostCommandError) Error() string {
+func (err *WindowsProviderError) Error() string {
 	if err == nil {
 		return ""
 	}
@@ -380,7 +376,7 @@ func (runtime *Runtime) liveSession(sessionID string) (ObservationSession, bool)
 func (runtime *Runtime) windowActive(tool ToolDefinition, startedAt int64) JSONObject {
 	payload, err := nativeWindowActive()
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows, or use the .NET Windows Host diagnostic route for host-backed probes.", JSONObject{
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows with the Go in-process Windows provider.", JSONObject{
 			"provider":        "windows-go",
 			"mode":            "go-win32",
 			"hostTransport":   "in-process",
@@ -404,7 +400,7 @@ func (runtime *Runtime) windowList(tool ToolDefinition, startedAt int64, args JS
 	includeUntitled := args["includeUntitled"] == true
 	payload, err := nativeWindowList(limit, includeUntitled)
 	if err != nil {
-		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows, or use the .NET Windows Host diagnostic route for host-backed probes.", JSONObject{
+		return Failure(tool, startedAt, "provider_unavailable", err.Error(), "Run this tool on Windows with the Go in-process Windows provider.", JSONObject{
 			"provider":        "windows-go",
 			"mode":            "go-win32",
 			"hostTransport":   "in-process",
@@ -747,8 +743,8 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 	if err != nil {
 		code := "provider_unavailable"
 		nextAction := "Run this tool on Windows, then retry with a current windowHandleHash."
-		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-			code = hostErr.Code
+		if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+			code = providerErr.Code
 			if code == "target_not_found" || code == "validation_failed" {
 				nextAction = "Refresh window.list/window.active and retry with a current windowHandleHash."
 			}
@@ -1010,8 +1006,8 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		payload, err := nativeUiaFindProvider(query, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
-			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-				code = hostErr.Code
+			if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+				code = providerErr.Code
 			}
 			return Failure(tool, startedAt, code, err.Error(), "Check provider.health for Windows availability, then refine name/automationId/controlType/className.", JSONObject{
 				"provider":        "windows-go",
@@ -1307,8 +1303,8 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 		payload, err := nativeUiaInvokeProvider(target, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
-			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-				code = hostErr.Code
+			if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+				code = providerErr.Code
 			}
 			return Failure(tool, startedAt, code, err.Error(), "Re-resolve the UIA target and retry, or use an explicit fallback when only intrusive input remains.", JSONObject{
 				"provider":          "windows-go",
@@ -1460,8 +1456,8 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		payload, err := nativeUiaScrollProvider(target, direction, amount, timeoutMs)
 		if err != nil {
 			code := "provider_unavailable"
-			if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-				code = hostErr.Code
+			if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+				code = providerErr.Code
 			}
 			return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA ScrollPattern target, or explicitly enable an intrusive wheel fallback in a trusted profile.", JSONObject{
 				"provider":          "windows-go",
@@ -1641,8 +1637,8 @@ func (runtime *Runtime) uiaSelectAction(tool ToolDefinition, startedAt int64, ar
 	payload, err := nativeUiaSelectProvider(target, value, timeoutMs)
 	if err != nil {
 		code := "provider_unavailable"
-		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-			code = hostErr.Code
+		if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+			code = providerErr.Code
 		}
 		return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA SelectionItem target or selectable container, or explicitly enable pointer fallback in a trusted profile.", JSONObject{
 			"provider":          "windows-go",
@@ -1702,8 +1698,8 @@ func (runtime *Runtime) uiaSetValueAction(tool ToolDefinition, startedAt int64, 
 	payload, err := nativeUiaSetValueProvider(target, value, timeoutMs)
 	if err != nil {
 		code := "provider_unavailable"
-		if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-			code = hostErr.Code
+		if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+			code = providerErr.Code
 		}
 		return Failure(tool, startedAt, code, err.Error(), "Re-resolve a UIA ValuePattern target, or explicitly enable keyboard fallback in a trusted profile.", JSONObject{
 			"provider":          "windows-go",
@@ -1764,7 +1760,7 @@ func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt i
 	if strings.HasPrefix(targetID, "dom:") {
 		provider = "dom"
 	} else if strings.HasPrefix(targetID, "uia:") {
-		provider = "windows-host"
+		provider = "windows-go"
 	}
 	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+tool.Name+" does not yet include the "+provider+" provider action.", "Port and validate the native Go "+provider+" provider action before executing this semantic action.", JSONObject{
 		"provider":          provider,
@@ -2065,10 +2061,6 @@ func (runtime *Runtime) inputKey(tool ToolDefinition, startedAt int64, args JSON
 
 type intrusivePreflightFailureFunc func(ToolDefinition, int64, string, string, any, bool, any, string, string) JSONObject
 
-func (runtime *Runtime) intrusiveHostActionPreflight(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
-	return runtime.intrusiveActionPreflight(tool, startedAt, args, runtime.intrusiveHostActionPreflightFailure)
-}
-
 func (runtime *Runtime) intrusiveGoWindowActionPreflight(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	return runtime.intrusiveActionPreflight(tool, startedAt, args, runtime.intrusiveGoWindowActionPreflightFailure)
 }
@@ -2094,43 +2086,6 @@ func (runtime *Runtime) intrusiveActionPreflight(tool ToolDefinition, startedAt 
 		}
 	}
 	return nil
-}
-
-func (runtime *Runtime) intrusiveHostActionPreflightFailure(tool ToolDefinition, startedAt int64, reason string, nextInputPath string, nextInputValue any, nextInputFeasible bool, requiredImpact any, message string, nextAction string) JSONObject {
-	planSummary := JSONObject{"status": "plan-blocked", "readyToRun": false, "willExecute": false, "blockedReason": reason, "recommendedAction": "submit-plan"}
-	auditSummary := JSONObject{"state": "skipped-plan-blocked", "required": false, "willWrite": false, "written": false, "reason": reason}
-	recoverySummary := JSONObject{
-		"status":            "recommended",
-		"action":            "submit-plan",
-		"recoveryState":     "ready-to-submit",
-		"nextTool":          "same-tool",
-		"nextEvidenceLevel": "summary",
-		"retryable":         true,
-		"reason":            reason,
-		"nextPlanRequired":  false,
-		"nextInputPath":     nextInputPath,
-		"nextInputValue":    nextInputValue,
-		"nextInputFeasible": nextInputFeasible,
-		"nextRetryClass":    "input-refinement",
-	}
-	executionSummary := JSONObject{"state": "blocked", "serial": true, "plannedSteps": 1, "stepsRun": 0, "stoppedAt": nil, "failedStep": tool.Name, "errorCode": "intrusive_ack_required"}
-	evidence := JSONObject{
-		"risk":               tool.Risk,
-		"automationProfile":  ResolveAutomationProfile(runtime.env),
-		"trustedFullAuto":    IsTrustedFullAuto(runtime.env),
-		"planSummary":        planSummary,
-		"auditSummary":       auditSummary,
-		"recoverySummary":    recoverySummary,
-		"executionSummary":   executionSummary,
-		"provider":           "windows-host",
-		"nativeStatus":       "host-intrusive-action-gated",
-		"nativeRuntime":      "go",
-		"acknowledgementVia": "tool-arguments",
-	}
-	if requiredImpact != nil {
-		evidence["requiredImpact"] = requiredImpact
-	}
-	return Failure(tool, startedAt, "intrusive_ack_required", message, nextAction, evidence, true)
 }
 
 func (runtime *Runtime) intrusiveGoWindowActionPreflightFailure(tool ToolDefinition, startedAt int64, reason string, nextInputPath string, nextInputValue any, nextInputFeasible bool, requiredImpact any, message string, nextAction string) JSONObject {
@@ -2210,43 +2165,6 @@ func (runtime *Runtime) intrusiveSystemActionPreflightFailure(tool ToolDefinitio
 	return Failure(tool, startedAt, "intrusive_ack_required", message, nextAction, evidence, true)
 }
 
-func (runtime *Runtime) intrusiveHostActionSuccess(tool ToolDefinition, startedAt int64, data JSONObject, action JSONObject, evidence JSONObject) JSONObject {
-	return Success(tool, startedAt, data, runtime.intrusiveHostActionEvidence(action, evidence))
-}
-
-func (runtime *Runtime) intrusiveHostActionFailure(tool ToolDefinition, startedAt int64, err error, nextAction string, evidence JSONObject) JSONObject {
-	code := "provider_unavailable"
-	message := err.Error()
-	action := JSONObject{}
-	if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-		code = hostErr.Code
-		message = hostErr.Message
-		action = hostErr.Payload
-	}
-	return Failure(tool, startedAt, code, message, nextAction, runtime.intrusiveHostActionEvidence(action, evidence), true)
-}
-
-func (runtime *Runtime) intrusiveHostActionEvidence(action JSONObject, evidence JSONObject) JSONObject {
-	if evidence == nil {
-		evidence = JSONObject{}
-	} else {
-		evidence = cloneObject(evidence)
-	}
-	evidence["provider"] = "windows-host"
-	evidence["hostTransport"] = stringValue(action["mode"], "exec-probe")
-	evidence["hostDll"] = HostDLLPath(runtime.env)
-	evidence["trustedFullAuto"] = IsTrustedFullAuto(runtime.env)
-	evidence["automationProfile"] = ResolveAutomationProfile(runtime.env)
-	evidence["nativeStatus"] = "host-intrusive-action"
-	evidence["nativeRuntime"] = "go"
-	for _, key := range []string{"mode", "action", "windowHandleHash", "restoreRecommended", "restoreApplied", "foregroundChanged", "boundsChanged", "pointerMoved", "pointerClicked", "keyboardInput", "alreadyForeground", "x", "y", "textLength", "key", "code", "message"} {
-		if value, ok := action[key]; ok {
-			evidence[key] = value
-		}
-	}
-	return evidence
-}
-
 func (runtime *Runtime) intrusiveGoWindowActionSuccess(tool ToolDefinition, startedAt int64, data JSONObject, action JSONObject, evidence JSONObject) JSONObject {
 	return Success(tool, startedAt, data, runtime.intrusiveGoWindowActionEvidence(action, evidence))
 }
@@ -2255,10 +2173,10 @@ func (runtime *Runtime) intrusiveGoWindowActionFailure(tool ToolDefinition, star
 	code := "provider_unavailable"
 	message := err.Error()
 	action := JSONObject{}
-	if hostErr := (*HostCommandError)(nil); errors.As(err, &hostErr) {
-		code = hostErr.Code
-		message = hostErr.Message
-		action = hostErr.Payload
+	if providerErr := (*WindowsProviderError)(nil); errors.As(err, &providerErr) {
+		code = providerErr.Code
+		message = providerErr.Message
+		action = providerErr.Payload
 	}
 	if tool.Name == "window.focus" && code == "intrusive_fallback_required" {
 		nextAction = "Run window.restore before retrying window.focus."
@@ -3904,7 +3822,7 @@ func (runtime *Runtime) policyManifest(visibleTools []string, enabledOptionalToo
 		"explicitEnvOnlyTools":                        ExplicitEnvOnlyToolNames,
 		"envGatedToolCount":                           len(ListEnvGatedToolNames()),
 		"envGatedTools":                               ListEnvGatedToolNames(),
-		"hostTransport":                               runtime.envOrDefault("WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+		"hostTransport":                               "in-process",
 		"agentAutoStart":                              false,
 		"heavyProvidersStarted":                       false,
 		"targetBindingRequired":                       true,
@@ -3980,47 +3898,6 @@ func appendUnique(base []string, values ...string) []string {
 	return base
 }
 
-func HostDLLPath(env RuntimeEnv) string {
-	if value := env["WINDOWS_CONTROL_MCP_HOST_DLL"]; value != "" {
-		return value
-	}
-	root := repositoryRoot()
-	return filepath.Join(root, "host", "WindowsControl.Host", "bin", "Release", "net10.0-windows", "WindowsControl.Host.dll")
-}
-
-func RunHostCommand(env RuntimeEnv, command string, args ...string) (JSONObject, error) {
-	dll := HostDLLPath(env)
-	if !fileExists(dll) {
-		return nil, errors.New("Windows host exec-probe is not built: " + dll)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmdArgs := append([]string{dll, command}, args...)
-	cmd := exec.CommandContext(ctx, "dotnet", cmdArgs...)
-	output, err := cmd.Output()
-	if err != nil {
-		if len(output) == 0 {
-			return nil, err
-		}
-	}
-	var payload JSONObject
-	if err := json.Unmarshal(output, &payload); err != nil {
-		return nil, err
-	}
-	if ok, _ := payload["ok"].(bool); !ok {
-		code, _ := payload["code"].(string)
-		message, _ := payload["message"].(string)
-		if code == "" {
-			code = "provider_unavailable"
-		}
-		if message == "" {
-			message = code
-		}
-		return nil, &HostCommandError{Code: code, Message: message, Payload: payload}
-	}
-	return payload, nil
-}
-
 func clampInt(value int, min int, max int) int {
 	if value < min {
 		return min
@@ -4063,7 +3940,7 @@ func repositoryRoot() string {
 	}
 	dir := wd
 	for {
-		if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "host", "WindowsControl.Host", "WindowsControl.Host.csproj")) {
+		if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "native", "go", "go.mod")) {
 			return dir
 		}
 		parent := filepath.Dir(dir)
@@ -4084,22 +3961,7 @@ func runtimeDir(env RuntimeEnv) string {
 	return filepath.Join(os.TempDir(), "WindowsControlMcp")
 }
 
-func hostStatus(env RuntimeEnv) string {
-	if fileExists(HostDLLPath(env)) {
-		return "available"
-	}
-	return "unavailable"
-}
-
-func hostWarnings(env RuntimeEnv) []string {
-	if fileExists(HostDLLPath(env)) {
-		return []string{}
-	}
-	return []string{"Windows host is not built."}
-}
-
 func (runtime *Runtime) providerHealthStatuses() []JSONObject {
-	hostBuilt := fileExists(HostDLLPath(runtime.env))
 	hostSupported := runtimeGOOS() == "windows"
 	return []JSONObject{
 		{
@@ -4127,26 +3989,20 @@ func (runtime *Runtime) providerHealthStatuses() []JSONObject {
 			"warnings":  []string{"MCP adapter does not auto-start the agent."},
 			"evidence":  JSONObject{"port": int(numberValueString(runtime.envOrDefault("WINDOWS_CONTROL_MCP_AGENT_PORT", "43127"), 43127))},
 		},
-		createWindowsHostProviderStatus(runtime.env, hostBuilt, hostSupported),
+		createWindowsHostProviderStatus(hostSupported),
 		maaHealth(runtime.env),
 		runtime.domProviderStatus(),
 	}
 }
 
-func createWindowsHostProviderStatus(env RuntimeEnv, hostBuilt bool, hostSupported bool) JSONObject {
+func createWindowsHostProviderStatus(hostSupported bool) JSONObject {
 	windowsStatus := "unsupported"
 	status := "warning"
-	warnings := []string{"Native .NET host requires win32 platform."}
+	warnings := []string{"Go Windows providers require win32 platform."}
 	if hostSupported {
-		if hostBuilt {
-			windowsStatus = "available"
-			status = "available"
-			warnings = []string{"Native .NET host exec-probe is available; named-pipe server mode is implemented and smoke-tested."}
-		} else {
-			windowsStatus = "unavailable"
-			status = "warning"
-			warnings = []string{"Native .NET host exec-probe is not built; using lightweight probes where possible."}
-		}
+		windowsStatus = "available"
+		status = "available"
+		warnings = []string{}
 	}
 	return JSONObject{
 		"provider":      "windows-host",
@@ -4155,11 +4011,11 @@ func createWindowsHostProviderStatus(env RuntimeEnv, hostBuilt bool, hostSupport
 		"latencyMs":     0,
 		"warnings":      warnings,
 		"evidence": JSONObject{
-			"transport":     runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
-			"hostDll":       HostDLLPath(env),
-			"hostBuilt":     hostBuilt,
-			"hostTransport": runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
-			"windowsStatus": windowsStatus,
+			"transport":       "in-process",
+			"hostTransport":   "in-process",
+			"nativeRuntime":   "go",
+			"nativeHostRoute": true,
+			"windowsStatus":   windowsStatus,
 		},
 	}
 }
@@ -4209,9 +4065,9 @@ func providerActionHint(status JSONObject, env RuntimeEnv) JSONObject {
 	case "windows-host":
 		return JSONObject{
 			"provider":   provider,
-			"action":     "build-host-probe",
-			"inputPath":  "WINDOWS_CONTROL_MCP_HOST_TRANSPORT",
-			"inputValue": runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe"),
+			"action":     "run-on-windows",
+			"inputPath":  "process.platform",
+			"inputValue": runtimeGOOS(),
 			"feasible":   false,
 		}
 	case "powershell-probe":
@@ -4273,16 +4129,16 @@ func summarizeProviderHealth(statuses []JSONObject, requested []string) (JSONObj
 
 	return JSONObject{
 		"providers":                     filtered,
-		"requestedProviderCount":       len(requested),
+		"requestedProviderCount":        len(requested),
 		"unknownRequestedProviderCount": len(unknownRequested),
-		"unknownRequestedProviders":    unknownRequested,
-		"providerAvailableCount":       countProviderStatus(filtered, "available"),
-		"providerIssueCount":           len(issueProviders),
-		"providerDisabledCount":        countProviderStatus(filtered, "disabled"),
-		"providerUnavailableCount":     countProviderStatus(filtered, "unavailable"),
-		"providerWarningCount":         countProviderStatus(filtered, "warning"),
-		"issueProviders":               issueProviders,
-		"providerActionHints":          providerActionHints,
+		"unknownRequestedProviders":     unknownRequested,
+		"providerAvailableCount":        countProviderStatus(filtered, "available"),
+		"providerIssueCount":            len(issueProviders),
+		"providerDisabledCount":         countProviderStatus(filtered, "disabled"),
+		"providerUnavailableCount":      countProviderStatus(filtered, "unavailable"),
+		"providerWarningCount":          countProviderStatus(filtered, "warning"),
+		"issueProviders":                issueProviders,
+		"providerActionHints":           providerActionHints,
 	}, warnings
 }
 

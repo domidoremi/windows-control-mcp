@@ -47,7 +47,7 @@ const (
 func nativeKeyboardType(text string) (JSONObject, error) {
 	if err := nativeSendTextInput(text); err != nil {
 		payload := nativeKeyboardActionError("permission_boundary", err.Error(), "type", text, "")
-		return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+		return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 	}
 	return nativeKeyboardActionPayload("type", text, ""), nil
 }
@@ -56,19 +56,19 @@ func nativeKeyboardKey(key string) (JSONObject, error) {
 	if spec, ok := nativeKeyboardKeySpec(key); ok {
 		if err := nativeSendVirtualKey(spec.vk, spec.extended); err != nil {
 			payload := nativeKeyboardActionError("permission_boundary", err.Error(), "key", "", key)
-			return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+			return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 		}
 		return nativeKeyboardActionPayload("key", "", key), nil
 	}
 	if len([]rune(key)) == 1 {
 		if err := nativeSendTextInput(key); err != nil {
 			payload := nativeKeyboardActionError("permission_boundary", err.Error(), "key", "", key)
-			return nil, &HostCommandError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
+			return nil, &WindowsProviderError{Code: "permission_boundary", Message: stringValue(payload["message"], ""), Payload: payload}
 		}
 		return nativeKeyboardActionPayload("key", "", key), nil
 	}
 	payload := nativeKeyboardActionError("validation_failed", "input.key received an unsupported key.", "key", "", key)
-	return nil, &HostCommandError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
+	return nil, &WindowsProviderError{Code: "validation_failed", Message: stringValue(payload["message"], ""), Payload: payload}
 }
 
 func nativeKeyboardKeySpec(key string) (nativeKeySpec, bool) {

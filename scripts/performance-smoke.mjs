@@ -3,7 +3,6 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -13,7 +12,6 @@ import { Client, StdioClientTransport } from "./mcp-stdio-client.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nativeGoDir = join(root, "native", "go");
-const hostDll = join(root, "host", "WindowsControl.Host", "bin", "Release", "net10.0-windows", "WindowsControl.Host.dll");
 const defaultGoCommand = "G:\\dev\\managers\\mise\\data\\installs\\go\\1.26.4\\bin\\go.exe";
 
 function percentile(values, p) {
@@ -164,63 +162,6 @@ async function getProcessStats(pid) {
   return JSON.parse(stdout);
 }
 
-async function createPipeClient(pipePath) {
-  const socket = await new Promise((resolveSocket, reject) => {
-    const next = net.createConnection(pipePath, () => resolveSocket(next));
-    next.once("error", reject);
-  });
-  let buffer = "";
-  const pending = [];
-  socket.setEncoding("utf8");
-  socket.on("data", (chunk) => {
-    buffer += chunk;
-    while (buffer.includes("\n")) {
-      const index = buffer.indexOf("\n");
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
-      const next = pending.shift();
-      if (next && line) {
-        next.resolve(JSON.parse(line));
-      }
-    }
-  });
-  socket.on("error", (error) => {
-    while (pending.length > 0) {
-      pending.shift().reject(error);
-    }
-  });
-
-  return {
-    request(payload) {
-      return new Promise((resolveRequest, reject) => {
-        pending.push({ resolve: resolveRequest, reject });
-        socket.write(`${JSON.stringify(payload)}\n`, "utf8", (error) => {
-          if (error) {
-            reject(error);
-          }
-        });
-      });
-    },
-    close() {
-      socket.end();
-    }
-  };
-}
-
-async function connectPipeWithRetry(pipePath, timeoutMs = 5000) {
-  const started = Date.now();
-  let lastError;
-  while (Date.now() - started < timeoutMs) {
-    try {
-      return await createPipeClient(pipePath);
-    } catch (error) {
-      lastError = error;
-      await delay(100);
-    }
-  }
-  throw lastError ?? new Error("Timed out connecting to host named pipe.");
-}
-
 function createUiaWindow() {
   const runId = `${process.pid}-${Date.now()}`;
   const title = `WCM Perf UIA ${runId}`;
@@ -284,18 +225,12 @@ async function findWindow(client, title, timeoutMs) {
   throw new Error(`Timed out waiting for UIA performance smoke window: ${title}`);
 }
 
-if (!existsSync(hostDll)) {
-  throw new Error(`Windows host build is required before performance smoke: ${hostDll}`);
-}
-
 const runtimeDir = await mkdtemp(join(tmpdir(), "wcm-perf-"));
 const nativeBinary = join(runtimeDir, "windows-control-mcp-native.exe");
 const nativeRuntimeDir = join(runtimeDir, "native-runtime");
 const runtimeEnv = {
   ...process.env,
-  WINDOWS_CONTROL_MCP_RUNTIME_DIR: nativeRuntimeDir,
-  WINDOWS_CONTROL_MCP_HOST_TRANSPORT: "named-pipe",
-  WINDOWS_CONTROL_MCP_HOST_DLL: hostDll
+  WINDOWS_CONTROL_MCP_RUNTIME_DIR: nativeRuntimeDir
 };
 const cleanup = [];
 
@@ -393,38 +328,6 @@ try {
     assert.ok(nativeRssMb < 150, `native stdio RSS ${nativeRssMb}MB exceeded 150MB`);
     assert.ok(nativeCpuPercent < 1, `native stdio idle CPU ${nativeCpuPercent}% exceeded 1%`);
   });
-
-  const pipeName = `windows-control-mcp-perf-${process.pid}-${Date.now()}`;
-  const pipePath = `\\\\.\\pipe\\${pipeName}`;
-  const host = spawn("dotnet", [hostDll, "serve-named-pipe", "--name", pipeName], {
-    cwd: root,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"]
-  });
-  cleanup.push(() => {
-    if (host.exitCode === null) {
-      host.kill();
-    }
-  });
-  const client = await connectPipeWithRetry(pipePath);
-  cleanup.push(() => client.close());
-  const health = await client.request({ command: "health" });
-  assert.equal(health.ok, true);
-  await delay(1000);
-  const hostA = await getProcessStats(health.pid);
-  await delay(1000);
-  const hostB = await getProcessStats(health.pid);
-  const hostRssMb = Math.round((hostB.WorkingSet64 / 1024 / 1024) * 100) / 100;
-  console.log(JSON.stringify({
-    label: "host resources",
-    rssMb: hostRssMb,
-    rssBudgetMb: 100
-  }));
-  assert.ok(hostRssMb < 100, `host RSS ${hostRssMb}MB exceeded 100MB`);
-  const shutdown = await client.request({ command: "shutdown" });
-  assert.equal(shutdown.ok, true);
-  client.close();
-  await once(host, "exit");
 
   console.log(JSON.stringify({ step: "performance-smoke-ok" }));
 } finally {
