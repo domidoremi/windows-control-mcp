@@ -8,18 +8,23 @@ const issues = [];
 
 const requiredFiles = [
   {
-    path: "packages/core/src/runtime.ts",
+    path: "native/go/internal/core/plan.go",
     markers: [
       {
         id: "runtime-patch-parse",
-        text: "parseWorkflowRecoveryPatches(args.recoveryPatches",
+        text: 'parsedRecoveryPatches := parseWorkflowRecoveryPatches(args["recoveryPatches"], len(steps))',
         requirement: "workflow.run must parse recoveryPatches before planning or execution"
       },
       {
         id: "runtime-patch-apply",
-        text: "applyWorkflowRecoveryPatches(originalSteps",
+        text: "steps = applyWorkflowRecoveryPatches(steps, parsedRecoveryPatches.patches)",
         requirement: "workflow.run must apply valid recovery patches before plan identity is computed"
-      },
+      }
+    ]
+  },
+  {
+    path: "native/go/internal/core/runtime.go",
+    markers: [
       {
         id: "runtime-patch-reject-before-execution",
         text: "workflow.run recoveryPatches contains an unsupported patch.",
@@ -27,32 +32,32 @@ const requiredFiles = [
       },
       {
         id: "runtime-patch-next-input",
-        text: 'nextInputPath: "recoveryPatches"',
+        text: 'workflowRecoverySummary("refine-target", stringValue(plan.recoveryPatchError["reason"], "recoveryPatches"), true, "recoveryPatches"',
         requirement: "rejected recovery patches must expose the next input path for repair"
       },
       {
         id: "runtime-expected-plan-diff",
-        text: 'workflowPlanDiff("changed", "expectedPlanId")',
+        text: 'planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plan.plannedTools, plan.planInputFields, "expectedPlanId"',
         requirement: "expectedPlanId mismatch must expose a compact planDiff"
       },
       {
         id: "runtime-idempotency-plan-diff",
-        text: 'workflowPlanDiff("changed", "idempotencyKey"',
+        text: 'planDiff("changed", tool.Name, plan.currentPlanID, expectedPlanID, idempotencyKey, plan.plannedTools, plan.planInputFields, "idempotencyKey"',
         requirement: "idempotency plan conflicts must expose a compact planDiff"
       },
       {
         id: "runtime-workflow-replay-namespace",
-        text: "WORKFLOW_RUN_REPLAY_PREFIX",
+        text: "workflowRunReplayPrefix",
         requirement: "workflow.run replay entries must remain namespaced separately from automation.step"
       },
       {
         id: "runtime-stored-patch-evidence",
-        text: "storedWorkflowRecoveryPatchEvidence(replay.data)",
+        text: "addObjectFields(data, plan.recoveryPatchSummary)",
         requirement: "replay and idempotency conflicts must preserve stored recovery patch evidence"
       },
       {
         id: "runtime-current-patch-evidence",
-        text: "currentWorkflowRecoveryPatchEvidence(recoveryPatchSummary)",
+        text: "addObjectFields(evidence, plan.recoveryPatchSummary)",
         requirement: "idempotency conflicts must expose current recovery patch evidence"
       },
       {
@@ -62,69 +67,84 @@ const requiredFiles = [
       },
       {
         id: "runtime-inner-recovery-hints",
-        text: "Object.assign(recoverySummary, innerRecoveryHints)",
+        text: "addObjectFields(recoverySummary, workflowInnerRecoveryHints(result, index))",
         requirement: "workflow failures must carry bounded inner recovery hints in outer recoverySummary"
       },
       {
         id: "runtime-source-audit-id",
-        text: "sourceAuditId: asString(audit.auditId)",
+        text: 'sourceAuditID: stringValue(audit["auditId"], "")',
         requirement: "completed workflow replay records must retain their source audit id"
       }
     ]
   },
   {
-    path: "packages/core/test/catalog.test.ts",
+    path: "native/go/internal/core/workflow_recovery_patch.go",
     markers: [
       {
-        id: "test-expected-plan",
-        text: 'test("workflow.run enforces expectedPlanId before executing steps"',
-        requirement: "core tests must cover expectedPlanId pre-execution rejection"
+        id: "patch-parser-boundary",
+        text: "func parseWorkflowRecoveryPatches",
+        requirement: "Go recovery patch parsing must stay in the native workflow recovery boundary"
       },
       {
-        id: "test-response-control-plan-identity",
-        text: 'test("workflow.run ignores response control args for plan identity and replay"',
-        requirement: "core tests must cover response-control exclusion from workflow plan identity"
+        id: "patch-apply-boundary",
+        text: "func applyWorkflowRecoveryPatches",
+        requirement: "Go recovery patch application must stay in the native workflow recovery boundary"
       },
       {
-        id: "test-workflow-replay",
-        text: 'test("workflow.run replays completed idempotencyKey without rerunning steps"',
-        requirement: "core tests must cover successful workflow idempotency replay"
-      },
-      {
-        id: "test-inner-single-patch",
-        text: 'test("workflow.run maps single inner argument recovery inputs to workflow patch paths"',
-        requirement: "core tests must cover inner recovery hints mapped to workflow patch paths"
-      },
-      {
-        id: "test-invalid-recovery-patch",
-        text: 'test("workflow.run rejects recovery patches outside workflow step arguments"',
-        requirement: "core tests must reject recovery patches outside workflow step arguments"
-      },
-      {
-        id: "test-partial-recovery-patch",
-        text: 'test("workflow.run exposes partial recovery patch state when a later patch is rejected"',
-        requirement: "core tests must cover partial recovery patch evidence"
-      },
-      {
-        id: "test-current-patch-conflict",
-        text: "currentRecoveryPatchState",
-        requirement: "core tests must cover current recovery patch evidence on idempotency conflicts"
-      },
-      {
-        id: "test-inner-patch-preview",
-        text: "innerRecoveryWorkflowInputPatchesPreview",
-        requirement: "core tests must cover summary-level inner recovery patch previews"
-      },
-      {
-        id: "test-patch-source-audit",
-        text: "recoveryPatchSourceAuditId",
-        requirement: "core tests must cover recovery patch audit provenance"
+        id: "patch-inner-handoff",
+        text: 'hints["innerRecoveryWorkflowInputPatches"] = workflowInputPatches',
+        requirement: "inner recovery hints must produce workflow-level recovery patch handoff data"
       }
     ]
   },
   {
     path: "native/go/internal/core/runtime_test.go",
     markers: [
+      {
+        id: "test-expected-plan",
+        text: "TestWorkflowRunEnforcesExpectedPlanIDBeforeExecutingSteps",
+        requirement: "core tests must cover expectedPlanId pre-execution rejection"
+      },
+      {
+        id: "test-response-control-plan-identity",
+        text: "TestWorkflowRunIgnoresResponseControlArgsForPlanIdentityAndReplay",
+        requirement: "core tests must cover response-control exclusion from workflow plan identity"
+      },
+      {
+        id: "test-workflow-replay",
+        text: "TestWorkflowRunReplaysCompletedIdempotencyKey",
+        requirement: "core tests must cover successful workflow idempotency replay"
+      },
+      {
+        id: "test-inner-single-patch",
+        text: "TestWorkflowRunLiftsInnerRecoveryHintsFromFailedStep",
+        requirement: "core tests must cover inner recovery hints mapped to workflow patch paths"
+      },
+      {
+        id: "test-invalid-recovery-patch",
+        text: "TestWorkflowRunRejectsInvalidRecoveryPatches",
+        requirement: "core tests must reject recovery patches outside workflow step arguments"
+      },
+      {
+        id: "test-partial-recovery-patch",
+        text: "TestWorkflowRunExposesPartialRecoveryPatchStateWhenLaterPatchRejected",
+        requirement: "core tests must cover partial recovery patch evidence"
+      },
+      {
+        id: "test-current-patch-conflict",
+        text: "idempotency conflict missing current recovery patch evidence",
+        requirement: "core tests must cover current recovery patch evidence on idempotency conflicts"
+      },
+      {
+        id: "test-inner-patch-preview",
+        text: "innerRecoveryWorkflowInputPatches",
+        requirement: "core tests must cover summary-level inner recovery patch previews"
+      },
+      {
+        id: "test-patch-source-audit",
+        text: "recoveryPatchSourceAuditId",
+        requirement: "core tests must cover recovery patch audit provenance"
+      },
       {
         id: "mcp-workflow-replay-summary",
         text: "TestWorkflowRunReplaysCompletedIdempotencyKey",

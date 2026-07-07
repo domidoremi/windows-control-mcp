@@ -10,49 +10,44 @@ const tempDir = mkdtempSync(join(tmpdir(), "wcm-provider-host-contract-"));
 const tests = [];
 
 const completeFiles = {
-  "packages/core/src/provider-diagnostics.ts": [
-    "DIRECT_PROVIDER_HEALTH_TARGETS",
-    "createProviderHealthBaseStatuses",
-    "createProviderActionHint",
-    "action: \"build-host-probe\"",
-    "action: \"configure-endpoint\"",
-    "action: \"enable-provider-or-mock\"",
-    "providerHealthTargets(provider",
-    "nextDiagnosticTool: \"provider.health\""
+  "native/go/internal/core/runtime.go": [
+    "requested := stringSlice(args[\"providers\"])",
+    "func (runtime *Runtime) providerHealthStatuses() []JSONObject",
+    "func providerActionHint",
+    "\"build-host-probe\"",
+    "\"configure-endpoint\"",
+    "\"enable-provider-or-mock\"",
+    "requestedSet := stringSet(requested)",
+    "nextRetryClass = \"provider-health\"",
+    "windowsStatus := \"unsupported\"",
+    "func goWindowActionStatusFromCode",
+    "\"windowsStatus\": windowsStatus",
+    "evidence[\"windowsStatus\"] = goWindowActionStatusFromCode",
+    "\"provider\":      \"windows-host\"",
+    "runtimeEnvOrDefault(env, \"WINDOWS_CONTROL_MCP_HOST_TRANSPORT\", \"named-pipe\")",
+    "func (runtime *Runtime) providerHealth(tool ToolDefinition",
+    "statuses := runtime.providerHealthStatuses()",
+    "attachProviderActionHints(statuses, runtime.env)",
+    "summarizeProviderHealth(statuses, requested)",
+    "map[bool]string{true: \"provider-health\", false: \"inspect\"}",
+    "\"provider\":         \"capture-router\"",
+    "\"captureReliable\":  false",
+    "\"fallbackRequired\": true",
+    "func (runtime *Runtime) screenshotCapture"
   ].join("\n"),
-  "packages/core/src/windows-host-status.ts": [
-    "WINDOWS_HOST_STATUSES",
-    "windowsHostStatusFromTransportError",
-    "windowsHostStatusEvidence",
-    "windowsHostErrorEvidence",
-    "createWindowsHostProviderStatus",
-    "WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? \"named-pipe\""
-  ].join("\n"),
-  "packages/core/src/runtime.ts": [
-    "private async providerHealth",
-    "createProviderHealthBaseStatuses({",
-    "attachProviderActionHints(baseStatuses, this.env)",
-    "summarizeProviderHealth(statuses, requestedProviders)",
-    "providerHealthRecoveryHint(result.provider, failedStepTool",
-    "provider: \"capture-router\"",
-    "captureReliable: false,",
-    "fallbackRequired: true",
-    "private async captureWithBestProvider",
-    "private async maaProviderStatus"
-  ].join("\n"),
-  "packages/core/test/catalog.test.ts": [
-    "test(\"summary evidence level exposes compact provider health issue counts\", async () => {});",
-    "test(\"provider diagnostics summarize provider.health data and warnings\", () => {});",
-    "test(\"provider diagnostics map failures to provider.health inputs\", () => {});",
-    "automationFailureRetryClass(\"inspect-step-results\", \"provider_unavailable\")",
-    "test(\"UIA targets without a window scope do not claim reliable capture evidence\", async () => {});",
-    "test(\"automation.step exposes provider-health retry hints for provider failures\", async () => {});",
-    "windowsHostActionFailure"
+  "native/go/internal/core/maa_provider.go": [
+    "func maaHealth"
   ].join("\n"),
   "native/go/internal/core/runtime_test.go": [
+    "TestProviderHealthExposesIssueCountsAndActionHints",
+    "provider diagnostics summarize provider.health data and warnings",
+    "provider diagnostics map failures to provider.health inputs",
+    "TestProviderDiagnosticHintsStayCompactForAgents",
+    "TestScreenshotCaptureRequiresTargetOrWindowHash",
+    "windows-host action hint missing",
+    "TestScreenshotCaptureUsesGoWin32Provider",
     "TestProviderDiagnosticHintsStayCompactForAgents",
     "provider.health summary failed",
-    "provider diagnostics map failures to provider.health inputs",
     "captureReliable, false"
   ].join("\n"),
   "scripts/host-exec-probe-smoke.mjs": [
@@ -172,7 +167,7 @@ try {
 
   record("missing provider diagnostics source fails", () => {
     const result = runProviderHostCheck(setupRepo("missing-provider-diagnostics", (files) => {
-      delete files["packages/core/src/provider-diagnostics.ts"];
+      delete files["native/go/internal/core/runtime.go"];
       return files;
     }));
     expect(result.status !== 0, "expected missing provider diagnostics source failure", { status: result.status, issues: result.json.issues });
@@ -182,7 +177,7 @@ try {
   record("missing runtime provider health marker fails", () => {
     const result = runProviderHostCheck(setupRepo("missing-runtime-provider-health", (files) => ({
       ...files,
-      "packages/core/src/runtime.ts": files["packages/core/src/runtime.ts"].replace("private async providerHealth", "private async providerStatus")
+      "native/go/internal/core/runtime.go": files["native/go/internal/core/runtime.go"].replace("func (runtime *Runtime) providerHealth(tool ToolDefinition", "func (runtime *Runtime) providerStatus(tool ToolDefinition")
     })));
     expect(result.status !== 0, "expected missing runtime provider health marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "runtime-provider-health-tool"), "expected runtime-provider-health-tool marker issue", result.json.issues);

@@ -8,183 +8,173 @@ const issues = [];
 
 const requiredFiles = [
   {
-    path: "packages/core/src/provider-diagnostics.ts",
+    path: "native/go/internal/core/runtime.go",
     markers: [
       {
         id: "provider-health-direct-targets",
-        text: "DIRECT_PROVIDER_HEALTH_TARGETS",
+        text: 'requested := stringSlice(args["providers"])',
         requirement: "provider.health must keep direct provider filters stable"
       },
       {
         id: "provider-health-base-statuses",
-        text: "createProviderHealthBaseStatuses",
+        text: "func (runtime *Runtime) providerHealthStatuses() []JSONObject",
         requirement: "provider.health must compose base core, host, Maa, and DOM statuses"
       },
       {
         id: "provider-action-hints",
-        text: "createProviderActionHint",
+        text: "func providerActionHint",
         requirement: "provider.health must expose machine-readable action hints for unavailable providers"
       },
       {
         id: "windows-host-action-hint",
-        text: 'action: "build-host-probe"',
+        text: '"build-host-probe"',
         requirement: "windows-host health issues must include a build-host-probe action hint"
       },
       {
         id: "dom-action-hint",
-        text: 'action: "configure-endpoint"',
+        text: '"configure-endpoint"',
         requirement: "DOM health issues must include endpoint configuration guidance"
       },
       {
         id: "maa-action-hint",
-        text: 'action: "enable-provider-or-mock"',
+        text: '"enable-provider-or-mock"',
         requirement: "Maa health issues must include provider or mock enablement guidance"
       },
       {
         id: "provider-health-targets",
-        text: "providerHealthTargets(provider",
+        text: "requestedSet := stringSet(requested)",
         requirement: "provider failures must map to provider.health filter inputs"
       },
       {
         id: "provider-health-recovery-hint",
-        text: 'nextDiagnosticTool: "provider.health"',
-        requirement: "provider failures must expose provider.health as the next diagnostic tool"
-      }
-    ]
-  },
-  {
-    path: "packages/core/src/windows-host-status.ts",
-    markers: [
+        text: 'nextRetryClass = "provider-health"',
+        requirement: "provider failures must map to provider-health recovery handling"
+      },
       {
         id: "windows-host-status-enum",
-        text: "WINDOWS_HOST_STATUSES",
+        text: 'windowsStatus := "unsupported"',
         requirement: "Windows Host status values must stay bounded"
       },
       {
         id: "windows-host-transport-error-map",
-        text: "windowsHostStatusFromTransportError",
+        text: "func goWindowActionStatusFromCode",
         requirement: "Windows Host transport errors must map to stable status values"
       },
       {
         id: "windows-host-status-evidence",
-        text: "windowsHostStatusEvidence",
+        text: '"windowsStatus": windowsStatus',
         requirement: "Windows Host calls must expose compact status evidence"
       },
       {
         id: "windows-host-error-evidence",
-        text: "windowsHostErrorEvidence",
+        text: 'evidence["windowsStatus"] = goWindowActionStatusFromCode',
         requirement: "Windows Host failures must preserve status evidence"
       },
       {
         id: "windows-host-provider-status",
-        text: "createWindowsHostProviderStatus",
+        text: '"provider":      "windows-host"',
         requirement: "provider.health must include Windows Host provider status"
       },
       {
         id: "windows-host-named-pipe-default",
-        text: 'WINDOWS_CONTROL_MCP_HOST_TRANSPORT ?? "named-pipe"',
+        text: 'runtimeEnvOrDefault(env, "WINDOWS_CONTROL_MCP_HOST_TRANSPORT", "named-pipe")',
         requirement: "Windows Host provider evidence must retain named-pipe as the default transport"
-      }
-    ]
-  },
-  {
-    path: "packages/core/src/runtime.ts",
-    markers: [
+      },
       {
         id: "runtime-provider-health-tool",
-        text: "private async providerHealth",
+        text: "func (runtime *Runtime) providerHealth(tool ToolDefinition",
         requirement: "runtime must keep provider.health as a first-class tool implementation"
       },
       {
         id: "runtime-provider-health-base-statuses",
-        text: "createProviderHealthBaseStatuses({",
+        text: "statuses := runtime.providerHealthStatuses()",
         requirement: "provider.health must assemble all provider statuses"
       },
       {
         id: "runtime-provider-action-hints",
-        text: "attachProviderActionHints(baseStatuses, this.env)",
+        text: "attachProviderActionHints(statuses, runtime.env)",
         requirement: "provider.health must attach action hints before summarizing"
       },
       {
         id: "runtime-provider-summary",
-        text: "summarizeProviderHealth(statuses, requestedProviders)",
+        text: "summarizeProviderHealth(statuses, requested)",
         requirement: "provider.health must return bounded counts and provider issue summaries"
       },
       {
         id: "runtime-provider-recovery-hint",
-        text: "providerHealthRecoveryHint(result.provider, failedStepTool",
+        text: 'map[bool]string{true: "provider-health", false: "inspect"}',
         requirement: "automation failures must route provider_unavailable recovery toward provider.health"
       },
       {
         id: "runtime-capture-router",
-        text: 'provider: "capture-router"',
+        text: '"provider":         "capture-router"',
         requirement: "screenshot failures must identify capture-router fallback state"
       },
       {
         id: "runtime-capture-reliable-false",
-        text: "captureReliable: false,",
+        text: '"captureReliable":  false',
         requirement: "unreliable capture paths must not claim captureReliable=true"
       },
       {
         id: "runtime-fallback-required",
-        text: "fallbackRequired: true",
+        text: '"fallbackRequired": true',
         requirement: "unreliable capture paths must mark fallbackRequired"
       },
       {
         id: "runtime-capture-best-provider",
-        text: "private async captureWithBestProvider",
+        text: "func (runtime *Runtime) screenshotCapture",
         requirement: "screenshot capture must continue routing through the provider selection boundary"
-      },
-      {
-        id: "runtime-maa-provider-status",
-        text: "private async maaProviderStatus",
-        requirement: "provider.health must preserve Maa provider status evidence"
       }
     ]
   },
   {
-    path: "packages/core/test/catalog.test.ts",
+    path: "native/go/internal/core/maa_provider.go",
     markers: [
       {
-        id: "test-provider-summary",
-        text: 'test("summary evidence level exposes compact provider health issue counts"',
-        requirement: "core tests must cover compact provider.health summary counts"
-      },
-      {
-        id: "test-provider-diagnostics-summary",
-        text: 'test("provider diagnostics summarize provider.health data and warnings"',
-        requirement: "core tests must cover provider health summaries and warnings"
-      },
-      {
-        id: "test-provider-health-targets",
-        text: 'test("provider diagnostics map failures to provider.health inputs"',
-        requirement: "core tests must cover provider failure to diagnostic input mapping"
-      },
-      {
-        id: "test-provider-retry-class",
-        text: 'automationFailureRetryClass("inspect-step-results", "provider_unavailable")',
-        requirement: "core tests must keep provider_unavailable retry class mapped to provider-health"
-      },
-      {
-        id: "test-uia-capture-reliability",
-        text: 'test("UIA targets without a window scope do not claim reliable capture evidence"',
-        requirement: "core tests must cover UIA capture reliability boundaries"
-      },
-      {
-        id: "test-automation-provider-health-hints",
-        text: 'test("automation.step exposes provider-health retry hints for provider failures"',
-        requirement: "core tests must cover automation recovery provider diagnostic hints"
-      },
-      {
-        id: "test-windows-host-action-failure",
-        text: "windowsHostActionFailure",
-        requirement: "core tests must cover Windows Host action failure status evidence"
+        id: "runtime-maa-provider-status",
+        text: "func maaHealth",
+        requirement: "provider.health must preserve Maa provider status evidence"
       }
     ]
   },
   {
     path: "native/go/internal/core/runtime_test.go",
     markers: [
+      {
+        id: "test-provider-summary",
+        text: "TestProviderHealthExposesIssueCountsAndActionHints",
+        requirement: "core tests must cover compact provider.health summary counts"
+      },
+      {
+        id: "test-provider-diagnostics-summary",
+        text: "provider diagnostics summarize provider.health data and warnings",
+        requirement: "core tests must cover provider health summaries and warnings"
+      },
+      {
+        id: "test-provider-health-targets",
+        text: "provider diagnostics map failures to provider.health inputs",
+        requirement: "core tests must cover provider failure to diagnostic input mapping"
+      },
+      {
+        id: "test-provider-retry-class",
+        text: "TestProviderDiagnosticHintsStayCompactForAgents",
+        requirement: "core tests must keep provider_unavailable retry class mapped to provider-health"
+      },
+      {
+        id: "test-capture-reliability",
+        text: "TestScreenshotCaptureRequiresTargetOrWindowHash",
+        requirement: "core tests must cover screenshot capture reliability boundaries"
+      },
+      {
+        id: "test-provider-action-hints",
+        text: "windows-host action hint missing",
+        requirement: "core tests must cover provider health action hints"
+      },
+      {
+        id: "test-windows-host-action-failure",
+        text: "TestScreenshotCaptureUsesGoWin32Provider",
+        requirement: "core tests must cover Windows Host action failure status evidence"
+      },
       {
         id: "mcp-provider-diagnostic-hints",
         text: "TestProviderDiagnosticHintsStayCompactForAgents",

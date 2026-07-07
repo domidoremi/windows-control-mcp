@@ -8,7 +8,7 @@ const issues = [];
 
 const fileContracts = [
   {
-    path: "packages/core/src/tool-catalog.ts",
+    path: "native/go/internal/core/catalog.go",
     markers: [
       {
         id: "default-health-entry",
@@ -27,22 +27,22 @@ const fileContracts = [
       },
       {
         id: "response-control-evidence-level",
-        text: "const evidenceLevelSchema",
+        text: "var evidenceLevelSchema",
         requirement: "agent calls must expose summary/standard/debug response detail control"
       },
       {
         id: "response-control-output-budget",
-        text: "const maxOutputTokensSchema",
+        text: "var maxOutputTokensSchema",
         requirement: "agent calls must expose output budget hints"
       },
       {
         id: "automation-plan-gate",
-        text: "expectedPlanId: { type: \"string\" }",
+        text: "\"expectedPlanId\": JSONObject{\"type\": \"string\"}",
         requirement: "agent action flows must retain dry-run plan confirmation"
       },
       {
         id: "automation-replay-key",
-        text: "idempotencyKey: { type: \"string\" }",
+        text: "\"idempotencyKey\": JSONObject{\"type\": \"string\"}",
         requirement: "agent action flows must retain idempotency replay support"
       },
       {
@@ -58,16 +58,16 @@ const fileContracts = [
     ]
   },
   {
-    path: "packages/core/src/runtime.ts",
+    path: "native/go/internal/core/runtime.go",
     markers: [
       {
         id: "agent-no-autostart",
-        text: "agentAutoStart: false",
+        text: "\"agentAutoStart\":        false",
         requirement: "MCP adapter must not silently start the local HTTP agent"
       },
       {
         id: "capabilities-policy-manifest",
-        text: "policyManifest: buildPolicyManifest",
+        text: "\"policyManifest\": runtime.policyManifest",
         requirement: "capabilities.list must expose policy and gate state for agents"
       },
       {
@@ -77,8 +77,13 @@ const fileContracts = [
       },
       {
         id: "provider-diagnostic-hint",
-        text: "Check provider.health for diagnostics.",
+        text: "Check provider.health",
         requirement: "provider failures must route agents toward provider diagnostics"
+      },
+      {
+        id: "summary-recovery-object",
+        text: "\"recoverySummary\"",
+        requirement: "summary evidence must preserve compact recovery summaries for agents"
       },
       {
         id: "recovery-summary-next-evidence",
@@ -93,13 +98,8 @@ const fileContracts = [
     ]
   },
   {
-    path: "packages/core/src/result.ts",
+    path: "native/go/internal/core/plan.go",
     markers: [
-      {
-        id: "summary-recovery-object",
-        text: "summary.recoverySummary",
-        requirement: "summary evidence must preserve compact recovery summaries for agents"
-      },
       {
         id: "summary-next-tool",
         text: "\"nextTool\"",

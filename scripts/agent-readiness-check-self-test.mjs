@@ -10,27 +10,27 @@ const tempDir = mkdtempSync(join(tmpdir(), "wcm-agent-readiness-contract-"));
 const tests = [];
 
 const completeFiles = new Map([
-  ["packages/core/src/tool-catalog.ts", [
+  ["native/go/internal/core/catalog.go", [
     "\"health\"",
     "\"capabilities.list\"",
     "\"provider.health\"",
-    "const evidenceLevelSchema",
-    "const maxOutputTokensSchema",
-    "expectedPlanId: { type: \"string\" }",
-    "idempotencyKey: { type: \"string\" }",
+    "var evidenceLevelSchema",
+    "var maxOutputTokensSchema",
+    "\"expectedPlanId\": JSONObject{\"type\": \"string\"}",
+    "\"idempotencyKey\": JSONObject{\"type\": \"string\"}",
     "\"exec.run\"",
     "\"workflow.run\""
   ].join("\n")],
-  ["packages/core/src/runtime.ts", [
-    "agentAutoStart: false",
-    "policyManifest: buildPolicyManifest",
+  ["native/go/internal/core/runtime.go", [
+    "\"agentAutoStart\":        false",
+    "\"policyManifest\": runtime.policyManifest",
     "Use capabilities.list or tools/list to inspect supported tools.",
-    "Check provider.health for diagnostics.",
+    "Check provider.health",
+    "\"recoverySummary\"",
     "nextEvidenceLevel",
     "nextInputPath"
   ].join("\n")],
-  ["packages/core/src/result.ts", [
-    "summary.recoverySummary",
+  ["native/go/internal/core/plan.go", [
     "\"nextTool\"",
     "\"nextEvidenceLevel\"",
     "\"nextInputPath\""
@@ -138,7 +138,7 @@ try {
 
   record("missing tool catalog source fails", () => {
     const result = runAgentReadinessCheck(setupRepo("missing-tool-catalog", (files) => {
-      files.delete("packages/core/src/tool-catalog.ts");
+      files.delete("native/go/internal/core/catalog.go");
     }));
     expect(result.status !== 0, "expected missing tool catalog failure", { status: result.status, issues: result.json.issues });
     expect(issueCodes(result).includes("agent_readiness_file_missing"), "expected agent_readiness_file_missing", result.json.issues);
@@ -146,7 +146,7 @@ try {
 
   record("missing response control marker fails", () => {
     const result = runAgentReadinessCheck(setupRepo("missing-response-control", (files) => {
-      files.set("packages/core/src/tool-catalog.ts", files.get("packages/core/src/tool-catalog.ts").replace("const maxOutputTokensSchema", "const outputSizeSchema"));
+      files.set("native/go/internal/core/catalog.go", files.get("native/go/internal/core/catalog.go").replace("var maxOutputTokensSchema", "var outputSizeSchema"));
     }));
     expect(result.status !== 0, "expected response control marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "response-control-output-budget"), "expected response-control-output-budget marker issue", result.json.issues);
@@ -154,7 +154,7 @@ try {
 
   record("missing runtime discovery hint fails", () => {
     const result = runAgentReadinessCheck(setupRepo("missing-runtime-discovery-hint", (files) => {
-      files.set("packages/core/src/runtime.ts", files.get("packages/core/src/runtime.ts").replace("Use capabilities.list or tools/list to inspect supported tools.", "Inspect supported tools."));
+      files.set("native/go/internal/core/runtime.go", files.get("native/go/internal/core/runtime.go").replace("Use capabilities.list or tools/list to inspect supported tools.", "Inspect supported tools."));
     }));
     expect(result.status !== 0, "expected runtime discovery hint failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "unknown-tool-discovery-hint"), "expected unknown-tool-discovery-hint marker issue", result.json.issues);
@@ -162,7 +162,7 @@ try {
 
   record("missing summary nextTool marker fails", () => {
     const result = runAgentReadinessCheck(setupRepo("missing-summary-next-tool-marker", (files) => {
-      files.set("packages/core/src/result.ts", files.get("packages/core/src/result.ts").replace("\"nextTool\"", "\"nextActionTool\""));
+      files.set("native/go/internal/core/plan.go", files.get("native/go/internal/core/plan.go").replace("\"nextTool\"", "\"nextActionTool\""));
     }));
     expect(result.status !== 0, "expected summary nextTool marker failure", { status: result.status, issues: result.json.issues });
     expect(result.json.issues.some((issue) => issue.marker === "summary-next-tool"), "expected summary-next-tool marker issue", result.json.issues);

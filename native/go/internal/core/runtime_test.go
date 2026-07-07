@@ -3284,6 +3284,123 @@ func TestWorkflowRunDryRunPlansWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunEnforcesExpectedPlanIDBeforeExecutingSteps(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
+	args := map[string]any{
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit workflow expected plan",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+	}
+	plan := runtime.RunTool("workflow.run", args)
+	if plan["ok"] != true {
+		t.Fatalf("workflow.run dryRun failed: %#v", plan)
+	}
+	planID := stringValue(plan["data"].(JSONObject)["planId"], "")
+	if planID == "" {
+		t.Fatalf("dryRun did not return planId: %#v", plan)
+	}
+
+	executeArgs := cloneObject(objectValue(args))
+	executeArgs["dryRun"] = false
+	executeArgs["expectedPlanId"] = "stale-plan"
+	result := runtime.RunTool("workflow.run", executeArgs)
+	if result["ok"] != false {
+		t.Fatalf("workflow.run should reject stale expectedPlanId: %#v", result)
+	}
+	errorObject := result["error"].(JSONObject)
+	if errorObject["code"] != "validation_failed" {
+		t.Fatalf("error code = %v, want validation_failed", errorObject["code"])
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["planAccepted"] != false || evidence["planId"] != planID || evidence["expectedPlanId"] != "stale-plan" {
+		t.Fatalf("unexpected expectedPlanId evidence: %#v", evidence)
+	}
+	recovery := evidence["recoverySummary"].(JSONObject)
+	if recovery["nextInputPath"] != "expectedPlanId" || recovery["nextInputValue"] != planID {
+		t.Fatalf("unexpected expectedPlanId recovery summary: %#v", recovery)
+	}
+	diff := evidence["planDiff"].(JSONObject)
+	if diff["comparison"] != "expectedPlanId" || diff["responseControlExcluded"] != true {
+		t.Fatalf("unexpected expectedPlanId plan diff: %#v", diff)
+	}
+	execution := evidence["executionSummary"].(JSONObject)
+	if execution["state"] != "blocked" || execution["stepsRun"] != 0 {
+		t.Fatalf("workflow.run executed despite stale plan: %#v", execution)
+	}
+}
+
+func TestWorkflowRunIgnoresResponseControlArgsForPlanIdentityAndReplay(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
+	baseArgs := map[string]any{
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit workflow response control",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+	}
+	withResponseControlArgs := map[string]any{
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit workflow response control",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{"evidenceLevel": "debug", "maxOutputTokens": 128}},
+		},
+	}
+	base := runtime.RunTool("workflow.run", baseArgs)
+	if base["ok"] != true {
+		t.Fatalf("base workflow dryRun failed: %#v", base)
+	}
+	withResponseControl := runtime.RunTool("workflow.run", withResponseControlArgs)
+	if withResponseControl["ok"] != true {
+		t.Fatalf("response-control workflow dryRun failed: %#v", withResponseControl)
+	}
+	baseData := base["data"].(JSONObject)
+	responseControlData := withResponseControl["data"].(JSONObject)
+	if baseData["planId"] != responseControlData["planId"] {
+		t.Fatalf("response control args changed workflow plan identity: base=%#v responseControl=%#v", baseData, responseControlData)
+	}
+	diff := responseControlData["planDiff"].(JSONObject)
+	excludedArgs := diff["responseControlArgsExcluded"].([]string)
+	if diff["responseControlExcluded"] != true || len(excludedArgs) != 2 || excludedArgs[0] != "evidenceLevel" || excludedArgs[1] != "maxOutputTokens" {
+		t.Fatalf("workflow plan diff missing response-control exclusion evidence: %#v", diff)
+	}
+
+	executeBaseArgs := map[string]any{
+		"dryRun":               false,
+		"acknowledgeIntrusive": true,
+		"idempotencyKey":       "response-control-replay-unit",
+		"reason":               "unit workflow response-control replay",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+	}
+	executeResponseControlArgs := map[string]any{
+		"dryRun":               false,
+		"acknowledgeIntrusive": true,
+		"idempotencyKey":       "response-control-replay-unit",
+		"reason":               "unit workflow response-control replay",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{"evidenceLevel": "debug", "maxOutputTokens": 128}},
+		},
+	}
+	first := runtime.RunTool("workflow.run", executeBaseArgs)
+	if first["ok"] != true {
+		t.Fatalf("initial response-control workflow execution failed: %#v", first)
+	}
+	replay := runtime.RunTool("workflow.run", executeResponseControlArgs)
+	if replay["ok"] != true {
+		t.Fatalf("response-control workflow replay failed: %#v", replay)
+	}
+	replayData := replay["data"].(JSONObject)
+	if replayData["replay"] != true || replayData["idempotencyKey"] != "response-control-replay-unit" {
+		t.Fatalf("response control args should not prevent workflow replay: %#v", replayData)
+	}
+}
+
 func TestWorkflowRunExecutesSafeSerialStepsAndWritesAudit(t *testing.T) {
 	runtimeDir := t.TempDir()
 	runtime := NewRuntime(RuntimeEnv{
@@ -3549,6 +3666,33 @@ func TestWorkflowRunRejectsInvalidRecoveryPatches(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunExposesPartialRecoveryPatchStateWhenLaterPatchRejected(t *testing.T) {
+	runtime := NewRuntime(RuntimeEnv{"WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW": "1"})
+	result := runtime.RunTool("workflow.run", map[string]any{
+		"dryRun":               true,
+		"acknowledgeIntrusive": true,
+		"reason":               "unit partial recovery patch",
+		"steps": []any{
+			map[string]any{"tool": "health", "arguments": map[string]any{}},
+		},
+		"recoveryPatches": []any{
+			map[string]any{"path": "steps.0.arguments.reason", "value": "patched"},
+			map[string]any{"path": "steps.0.arguments.env.SECRET", "value": "blocked"},
+		},
+	})
+	if result["ok"] != false {
+		t.Fatalf("partial invalid recovery patch should fail: %#v", result)
+	}
+	evidence := result["evidence"].(JSONObject)
+	if evidence["recoveryPatchState"] != "partial" || evidence["recoveryPatchAppliedCount"] != 1 || evidence["recoveryPatchRejectedReason"] != "unsupportedRecoveryPatchInputPath" {
+		t.Fatalf("unexpected partial recovery patch evidence: %#v", evidence)
+	}
+	paths := evidence["recoveryPatchPaths"].([]string)
+	if len(paths) != 1 || paths[0] != "steps.0.arguments.reason" {
+		t.Fatalf("unexpected partial recovery patch paths: %#v", paths)
+	}
+}
+
 func TestWorkflowRunLiftsInnerRecoveryHintsFromFailedStep(t *testing.T) {
 	runtimeDir := t.TempDir()
 	runtime := NewRuntime(RuntimeEnv{
@@ -3615,6 +3759,9 @@ func TestWorkflowRunRejectsIdempotencyKeyBoundToDifferentPlan(t *testing.T) {
 		"steps": []any{
 			map[string]any{"tool": "capabilities.list", "arguments": map[string]any{}},
 		},
+		"recoveryPatches": []any{
+			map[string]any{"path": "steps.0.arguments.includeHidden", "value": true},
+		},
 	})
 	if changed["ok"] != false {
 		t.Fatalf("changed workflow should fail idempotency binding: %#v", changed)
@@ -3626,6 +3773,9 @@ func TestWorkflowRunRejectsIdempotencyKeyBoundToDifferentPlan(t *testing.T) {
 	evidence := changed["evidence"].(JSONObject)
 	if evidence["replay"] != false || evidence["previousPlanId"] == evidence["planId"] {
 		t.Fatalf("unexpected idempotency conflict evidence: %#v", evidence)
+	}
+	if evidence["recoveryPatchState"] != "complete" || evidence["recoveryPatchComplete"] != true {
+		t.Fatalf("idempotency conflict missing current recovery patch evidence: %#v", evidence)
 	}
 	recovery := evidence["recoverySummary"].(JSONObject)
 	if recovery["action"] != "change-idempotency-key" || recovery["nextInputPath"] != "idempotencyKey" {
