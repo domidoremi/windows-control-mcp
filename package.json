@@ -30,7 +30,7 @@
     "smoke:uia-action": "go -C native\\go run ./cmd/windows-control-smoke uia-action",
     "smoke:minimized-window": "go -C native\\go run ./cmd/windows-control-smoke minimized-window",
     "smoke:optional": "go -C native\\go run ./cmd/windows-control-smoke optional",
-    "smoke:performance": "node scripts/performance-smoke.mjs",
+    "smoke:performance": "go -C native\\go run ./cmd/windows-control-smoke performance",
     "start:agent": "go -C native\\go run ./cmd/windows-control-agent start",
     "status:agent": "go -C native\\go run ./cmd/windows-control-agent status",
     "stop:agent": "go -C native\\go run ./cmd/windows-control-agent stop",

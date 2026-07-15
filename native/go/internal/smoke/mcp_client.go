@@ -162,6 +162,13 @@ func (client *MCPClient) ListToolNames() ([]string, error) {
 	return names, nil
 }
 
+func (client *MCPClient) PID() (int, error) {
+	if client == nil || client.command == nil || client.command.Process == nil {
+		return 0, fmt.Errorf("MCP server process is not running")
+	}
+	return client.command.Process.Pid, nil
+}
+
 func (result MCPToolResult) TextPayload() (map[string]any, error) {
 	for _, item := range result.Content {
 		if item.Type != "text" {

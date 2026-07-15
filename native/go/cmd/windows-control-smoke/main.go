@@ -31,6 +31,8 @@ func main() {
 		os.Exit(runMinimizedWindow(os.Args[2:]))
 	case "uia-action":
 		os.Exit(runUIAAction(os.Args[2:]))
+	case "performance":
+		os.Exit(runPerformance(os.Args[2:]))
 	case "fixture-window":
 		os.Exit(runFixtureWindow(os.Args[2:]))
 	case "echo":
@@ -44,6 +46,36 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runPerformance(args []string) int {
+	flags := flag.NewFlagSet("performance", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 3*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	fixtureExecutable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	events, err := smoke.RunPerformance(ctx, *root, fixtureExecutable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "performance: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	for _, event := range events {
+		if err := encoder.Encode(event); err != nil {
+			fmt.Fprintf(os.Stderr, "encode performance event: %v\n", err)
+			return 2
+		}
+	}
+	return 0
 }
 
 func runUIAAction(args []string) int {
@@ -253,4 +285,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-win32 [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke minimized-window [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke uia-action [--root <repo-root>] [--timeout <duration>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke performance [--root <repo-root>] [--timeout <duration>]")
 }
