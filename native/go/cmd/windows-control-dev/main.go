@@ -47,6 +47,8 @@ func main() {
 		os.Exit(runAgentSessionCheck(os.Args[2:]))
 	case "agent-lifecycle-smoke":
 		os.Exit(runAgentLifecycleSmoke(os.Args[2:]))
+	case "task":
+		os.Exit(runTask(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -457,6 +459,36 @@ func runAgentLifecycleSmoke(args []string) int {
 	return 0
 }
 
+func runTask(args []string) int {
+	flags := flag.NewFlagSet("task", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root")
+	list := flags.Bool("list", false, "list registered tasks")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	if *list {
+		if flags.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "task --list does not accept positional arguments")
+			return 2
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(devcheck.DefaultTaskDefinitions()); err != nil {
+			fmt.Fprintf(os.Stderr, "encode task list: %v\n", err)
+			return 2
+		}
+		return 0
+	}
+	if flags.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "task requires a task id")
+		return 2
+	}
+	result, err := devcheck.RunTask(*root, flags.Arg(0), flags.Args()[1:], os.Stdout, os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "task %s: %v\n", flags.Arg(0), err)
+	}
+	return result.Status
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-client [--root <repo-root>] [--apply] [--profile <profile>] [--config-path <path>] [--entrypoint-path <main.go>]")
@@ -474,4 +506,6 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--entrypoint-path <main.go>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-lifecycle-smoke [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev task [--root <repo-root>] <task-id> [-- <task-args>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev task --list")
 }
