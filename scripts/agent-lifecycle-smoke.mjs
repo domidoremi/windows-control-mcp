@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const cliPath = resolve(root, "scripts", "windows-control-agent-native.cmd");
+const nativeGoDir = resolve(root, "native", "go");
 const runtimeDir = resolve(root, ".tmp-agent-lifecycle-runtime");
 const env = {
   ...process.env,
@@ -18,7 +18,7 @@ function log(step, data = {}) {
 }
 
 async function run(command) {
-  const child = spawn("cmd.exe", ["/d", "/s", "/c", cliPath, command], { cwd: root, env, windowsHide: true });
+  const child = spawn("go", ["-C", nativeGoDir, "run", "./cmd/windows-control-agent", command], { cwd: root, env, windowsHide: true });
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => {

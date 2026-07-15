@@ -20,8 +20,8 @@ func TestScriptReferenceCheckContract(t *testing.T) {
 			name:   "valid package script references pass",
 			wantOK: true,
 			verify: func(t *testing.T, result ScriptReferenceResult) {
-				if result.CheckedReferenceCount != 23 {
-					t.Fatalf("checkedReferenceCount = %d, want 23; references=%#v", result.CheckedReferenceCount, result.CheckedReferences)
+				if result.CheckedReferenceCount != 22 {
+					t.Fatalf("checkedReferenceCount = %d, want 22; references=%#v", result.CheckedReferenceCount, result.CheckedReferences)
 				}
 				for _, expectation := range []struct {
 					script string
@@ -36,7 +36,6 @@ func TestScriptReferenceCheckContract(t *testing.T) {
 					{"exec:dir-inline", "packages/core/scripts/package-dir-inline-exec.mjs"},
 					{"ps-command:node", "scripts/powershell-command.mjs"},
 					{"ps-command:file", "scripts/command-install.ps1"},
-					{"start:agent", "scripts/windows-control-agent-native.cmd"},
 					{"packages/core:package-check", "packages/core/scripts/package-check.mjs"},
 					{"packages/core:build", "packages/core/scripts/package-build.mjs"},
 					{"packages/core:package-exec", "packages/core/scripts/package-exec.mjs"},
@@ -310,7 +309,7 @@ func newScriptReferenceFixture() *scriptReferenceFixture {
 				"ps-command:node":     `powershell -NoProfile -Command "node scripts/powershell-command.mjs"`,
 				"ps-command:file":     `pwsh -NoProfile -Command "& scripts/command-install.ps1"`,
 				"test":                `go -C native\go test ./...`,
-				"start:agent":         `scripts\windows-control-agent-native.cmd start`,
+				"start:agent":         `go -C native\go run ./cmd/windows-control-agent start`,
 			},
 		},
 		files: map[string]bool{
@@ -321,7 +320,6 @@ func newScriptReferenceFixture() *scriptReferenceFixture {
 			"scripts/check-client-config.mjs":                    true,
 			"scripts/install-dev.ps1":                            true,
 			"scripts/command-install.ps1":                        true,
-			"scripts/windows-control-agent-native.cmd":           true,
 			"packages/core/scripts/package-check.mjs":            true,
 			"packages/core/scripts/package-exec.mjs":             true,
 			"packages/core/scripts/package-filter-exec.mjs":      true,

@@ -549,12 +549,12 @@ async function mcpStdioFullAutoSmoke() {
 }
 
 async function agentLifecycleSmoke() {
-  const cliPath = resolve(root, "scripts", "windows-control-agent-native.cmd");
+  const nativeGoDir = resolve(root, "native", "go");
   const runtimeDir = resolve(root, ".tmp-smoke-runtime");
   const env = { ...process.env, WINDOWS_CONTROL_MCP_RUNTIME_DIR: runtimeDir, WINDOWS_CONTROL_MCP_AGENT_PORT: "43129" };
 
   const run = async (command) => {
-    const child = spawn("cmd.exe", ["/d", "/s", "/c", cliPath, command], { cwd: root, env, windowsHide: true });
+    const child = spawn("go", ["-C", nativeGoDir, "run", "./cmd/windows-control-agent", command], { cwd: root, env, windowsHide: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
