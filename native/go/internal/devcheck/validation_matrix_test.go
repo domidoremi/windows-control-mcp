@@ -215,14 +215,14 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name: "untracked check script file fails before phase execution",
 			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["check:workspace"] = "node scripts/optional-smoke.mjs"
+				manifest["scripts"].(map[string]any)["check:workspace"] = "node scripts/untracked-check.mjs"
 			},
 			writeExpected: true,
 			want:          []string{"untracked_check_script_file"},
 			verify: func(t *testing.T, result map[string]any) {
 				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
 					for _, reference := range validationMatrixMapSlice(issue["references"]) {
-						if reference["scriptName"] == "check:workspace" && reference["path"] == "scripts/optional-smoke.mjs" {
+						if reference["scriptName"] == "check:workspace" && reference["path"] == "scripts/untracked-check.mjs" {
 							return true
 						}
 					}

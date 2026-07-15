@@ -225,24 +225,6 @@ func RunMaaProvider(ctx context.Context, root string) ([]MaaProviderEvent, error
 	return events, nil
 }
 
-func callSmokeTool(client *MCPClient, name string, arguments map[string]any, expectError bool) (map[string]any, error) {
-	result, err := client.CallTool(name, arguments)
-	if err != nil {
-		return nil, err
-	}
-	payload, err := result.TextPayload()
-	if err != nil {
-		return nil, err
-	}
-	if result.IsError != expectError {
-		return nil, fmt.Errorf("%s isError=%v, want %v", name, result.IsError, expectError)
-	}
-	if !expectError && payload["ok"] != true {
-		return nil, fmt.Errorf("%s reported ok=%v", name, payload["ok"])
-	}
-	return payload, nil
-}
-
 func validateMaaResolvedTarget(payload map[string]any, route string) (map[string]any, error) {
 	data, err := smokeObject(payload["data"], "target.resolve data")
 	if err != nil {

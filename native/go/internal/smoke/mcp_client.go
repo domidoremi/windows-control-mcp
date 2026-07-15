@@ -142,6 +142,26 @@ func (client *MCPClient) CallTool(name string, arguments map[string]any) (MCPToo
 	return toolResult, nil
 }
 
+func (client *MCPClient) ListToolNames() ([]string, error) {
+	result, err := client.request("tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(result, &payload); err != nil {
+		return nil, fmt.Errorf("decode tools/list result: %w", err)
+	}
+	names := make([]string, 0, len(payload.Tools))
+	for _, tool := range payload.Tools {
+		names = append(names, tool.Name)
+	}
+	return names, nil
+}
+
 func (result MCPToolResult) TextPayload() (map[string]any, error) {
 	for _, item := range result.Content {
 		if item.Type != "text" {
@@ -157,6 +177,24 @@ func (result MCPToolResult) TextPayload() (map[string]any, error) {
 		return payload, nil
 	}
 	return nil, fmt.Errorf("MCP tool result did not include text content")
+}
+
+func callSmokeTool(client *MCPClient, name string, arguments map[string]any, expectError bool) (map[string]any, error) {
+	result, err := client.CallTool(name, arguments)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := result.TextPayload()
+	if err != nil {
+		return nil, err
+	}
+	if result.IsError != expectError {
+		return nil, fmt.Errorf("%s isError=%v, want %v", name, result.IsError, expectError)
+	}
+	if !expectError && payload["ok"] != true {
+		return nil, fmt.Errorf("%s reported ok=%v", name, payload["ok"])
+	}
+	return payload, nil
 }
 
 func (client *MCPClient) Close() error {

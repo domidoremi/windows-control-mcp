@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/domidoremi/windows-control-mcp/native-go/internal/devcheck"
@@ -22,6 +23,11 @@ func main() {
 		os.Exit(runMaaNativeHealth(os.Args[2:]))
 	case "maa-provider":
 		os.Exit(runMaaProvider(os.Args[2:]))
+	case "optional":
+		os.Exit(runOptional(os.Args[2:]))
+	case "echo":
+		fmt.Fprintln(os.Stdout, strings.Join(os.Args[2:], " "))
+		os.Exit(0)
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -30,6 +36,40 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runOptional(args []string) int {
+	flags := flag.NewFlagSet("optional", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 2*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "optional does not accept positional arguments")
+		return 2
+	}
+	echoCommand, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	events, err := smoke.RunOptional(ctx, *root, echoCommand)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "optional: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	for _, event := range events {
+		if err := encoder.Encode(event); err != nil {
+			fmt.Fprintf(os.Stderr, "encode optional event: %v\n", err)
+			return 2
+		}
+	}
+	return 0
 }
 
 func runMaaProvider(args []string) int {
@@ -95,4 +135,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-health [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-provider [--root <repo-root>] [--timeout <duration>] [win32|action|workflow]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke optional [--root <repo-root>] [--timeout <duration>]")
 }
