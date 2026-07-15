@@ -21,6 +21,8 @@ func main() {
 	switch os.Args[1] {
 	case "core":
 		os.Exit(runCore(os.Args[2:]))
+	case "native-go":
+		os.Exit(runNativeGo(os.Args[2:]))
 	case "maa-native-health":
 		os.Exit(runMaaNativeHealth(os.Args[2:]))
 	case "maa-provider":
@@ -52,6 +54,37 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runNativeGo(args []string) int {
+	flags := flag.NewFlagSet("native-go", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 4*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "native-go does not accept positional arguments")
+		return 2
+	}
+	smokeExecutable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	result, err := smoke.RunNativeGo(ctx, *root, smokeExecutable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "native-go: %v\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode native Go smoke result: %v\n", err)
+		return 2
+	}
+	return 0
 }
 
 func runCore(args []string) int {
@@ -375,6 +408,7 @@ func runMaaNativeHealth(args []string) int {
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke core [--root <repo-root>] [--timeout <duration>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke native-go [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-health [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-provider [--root <repo-root>] [--timeout <duration>] [win32|action|workflow]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke optional [--root <repo-root>] [--timeout <duration>]")
