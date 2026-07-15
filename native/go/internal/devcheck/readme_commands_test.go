@@ -80,31 +80,31 @@ func TestReadmeCommandCheckContract(t *testing.T) {
 			want: []string{"validation_matrix_describe_missing_summary"},
 		},
 		{
-			name: "matrix describe package script classification missing role fails",
+			name: "matrix describe task classification missing role fails",
 			mutate: func(fixture *readmeCommandFixture) {
-				classifications := validationMatrixMapSlice(fixture.matrixDescription["packageScriptClassifications"])
+				classifications := validationMatrixMapSlice(fixture.matrixDescription["taskClassifications"])
 				delete(classifications[0], "classification")
-				fixture.matrixDescription["packageScriptClassifications"] = classifications
+				fixture.matrixDescription["taskClassifications"] = classifications
 			},
-			want: []string{"validation_matrix_describe_package_script_classification_missing_role"},
+			want: []string{"validation_matrix_describe_task_classification_missing_role"},
 		},
 		{
-			name: "matrix describe duplicate package script classification fails",
+			name: "matrix describe duplicate task classification fails",
 			mutate: func(fixture *readmeCommandFixture) {
-				classifications := validationMatrixMapSlice(fixture.matrixDescription["packageScriptClassifications"])
+				classifications := validationMatrixMapSlice(fixture.matrixDescription["taskClassifications"])
 				classifications = append(classifications, classifications[0])
-				fixture.matrixDescription["packageScriptClassifications"] = classifications
+				fixture.matrixDescription["taskClassifications"] = classifications
 			},
-			want: []string{"validation_matrix_describe_duplicate_package_script_classification"},
+			want: []string{"validation_matrix_describe_duplicate_task_classification"},
 		},
 		{
 			name: "matrix describe unknown task classification fails",
 			mutate: func(fixture *readmeCommandFixture) {
-				classifications := validationMatrixMapSlice(fixture.matrixDescription["packageScriptClassifications"])
-				classifications[0]["script"] = "missing-task"
-				fixture.matrixDescription["packageScriptClassifications"] = classifications
+				classifications := validationMatrixMapSlice(fixture.matrixDescription["taskClassifications"])
+				classifications[0]["task"] = "missing-task"
+				fixture.matrixDescription["taskClassifications"] = classifications
 			},
-			want: []string{"validation_matrix_describe_unknown_package_script_classification"},
+			want: []string{"validation_matrix_describe_unknown_task_classification"},
 		},
 		{
 			name: "matrix describe resource policy mismatch fails",
@@ -192,8 +192,8 @@ func (fixture *readmeCommandFixture) write(t *testing.T) string {
 
 func readmeRequiredCommandsForDefinition(definition ValidationMatrixDefinition) []string {
 	commands := append([]string{}, readmeBaseRequiredCommands...)
-	commands = append(commands, validationPhaseScripts(definition.ValidationPhases)...)
-	commands = append(commands, validationAggregateScripts(definition.AggregateValidationEntrypoint)...)
+	commands = append(commands, validationPhaseTasks(definition.ValidationPhases)...)
+	commands = append(commands, validationAggregateTasks(definition.AggregateValidationEntrypoint)...)
 	commands = append(commands, validationTrackAcceptanceCommands(definition.Tracks)...)
 	return validationUniqueSorted(commands)
 }
@@ -209,8 +209,8 @@ func readmeCommandFixtureText(commands []string, prose string) string {
 
 func readmeCommandFixtureProse() string {
 	return strings.Join([]string{
-		"`check:validation-matrix` returns summary counts, the matrix summary contract, package script classification, unclassified package scripts, reachable validation coverage, sufficient resource coverage, expectedScriptFiles, packageCheckScriptFileReferences, untrackedCheckScriptFileReferences, and untracked_check_script_file.",
-		"`check:validation-matrix --describe` exposes the runnable resource policy, uses direct-process execution, rejects shell operators as shell_operator_not_supported, and returns `resource_state_stale` for stale evidence.",
+		"`check:validation-matrix` returns summary counts, the matrix summary contract, taskRegistry evidence, task classification, unclassified tasks, reachable validation coverage, and sufficient resource coverage.",
+		"`check:validation-matrix --describe` exposes the runnable resource policy, uses direct-process execution, rejects invalid task definitions as invalid_task_definition, and returns `resource_state_stale` for stale evidence.",
 		"`check:workspace` validates the Go-native workspace boundary, rejects build:ts aliases, rejects TypeScript toolchain dependencies, rejects root TypeScript config files, keeps archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and rejects root external Node dependencies.",
 		"`check:script-references` validates pnpm -C/--dir/--dir= cwd-selected local script files, package scope invocations, and outside-pnpm-dir failure paths.",
 		"`check:smoke-contract` validates structuredContent parity, outputSchema stability, annotations, validation_failed error-code evidence, and internal_error adapter failure coverage.",

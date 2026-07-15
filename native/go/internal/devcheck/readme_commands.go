@@ -52,7 +52,7 @@ var readmeBaseRequiredCommands = []string{
 }
 
 var readmeRequiredProseRequirements = []readmeProseRequirement{
-	{ID: "matrix-resource-policy-contract", Markers: []string{"validation-matrix", "summary contract", "resource policy", "resource_state_stale", "direct-process", "shell_operator_not_supported", "package script classification", "unclassified package scripts", "reachable validation coverage", "sufficient resource coverage", "expectedScriptFiles", "packageCheckScriptFileReferences", "untrackedCheckScriptFileReferences", "untracked_check_script_file"}},
+	{ID: "matrix-resource-policy-contract", Markers: []string{"validation-matrix", "summary contract", "resource policy", "resource_state_stale", "direct-process", "taskRegistry", "invalid_task_definition", "task classification", "unclassified tasks", "reachable validation coverage", "sufficient resource coverage"}},
 	{ID: "go-native-workspace-contract", Markers: []string{"Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "external Node dependencies"}},
 	{ID: "script-reference-pnpm-cwd-contract", Markers: []string{"pnpm -C/--dir/--dir=", "package scope", "outside-pnpm-dir"}},
 	{ID: "mcp-protocol-smoke-contract", Markers: []string{"check:smoke-contract", "structuredContent", "outputSchema", "annotations", "validation_failed", "internal_error"}},
@@ -64,17 +64,14 @@ var readmeRequiredProseRequirements = []readmeProseRequirement{
 }
 
 type readmeMatrixDescription struct {
-	PhaseScripts                       []string
-	AggregateScripts                   []string
-	AcceptanceCommands                 []string
-	Summary                            any
-	ResourcePolicy                     any
-	PackageScriptClassifications       []map[string]any
-	SupportingPackageScripts           []map[string]any
-	UnclassifiedPackageScripts         []string
-	ExpectedScriptFiles                []string
-	PackageCheckScriptFileReferences   []map[string]any
-	UntrackedCheckScriptFileReferences []map[string]any
+	PhaseTasks          []string
+	AggregateTasks      []string
+	AcceptanceCommands  []string
+	Summary             any
+	ResourcePolicy      any
+	TaskClassifications []map[string]any
+	SupportingTasks     []map[string]any
+	UnclassifiedTasks   []string
 }
 
 func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
@@ -97,12 +94,12 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 	}
 
 	tasks := validationTaskMap(DefaultTaskDefinitions())
-	scripts := validationTaskCommandStrings(tasks)
-	scriptNames := validationSortedKeys(scripts)
-	scriptNameSet := validationStringSet(scriptNames)
+	taskCommands := validationTaskCommandStrings(tasks)
+	taskNames := validationSortedKeys(taskCommands)
+	taskNameSet := validationStringSet(taskNames)
 
-	matrixDescription := readmeReadMatrixDescription(root, scripts, options, addIssue)
-	requiredReadmeCommands := validationUniqueSorted(append(append(append([]string{}, readmeBaseRequiredCommands...), matrixDescription.PhaseScripts...), append(matrixDescription.AggregateScripts, matrixDescription.AcceptanceCommands...)...))
+	matrixDescription := readmeReadMatrixDescription(root, taskCommands, options, addIssue)
+	requiredReadmeCommands := validationUniqueSorted(append(append(append([]string{}, readmeBaseRequiredCommands...), matrixDescription.PhaseTasks...), append(matrixDescription.AggregateTasks, matrixDescription.AcceptanceCommands...)...))
 
 	readmes := []map[string]any{}
 	for _, file := range readmeFiles {
@@ -121,7 +118,7 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 		})
 		unknownCommands := []string{}
 		for _, command := range commands {
-			if _, ok := scriptNameSet[command]; !ok {
+			if _, ok := taskNameSet[command]; !ok {
 				unknownCommands = append(unknownCommands, command)
 			}
 		}
@@ -192,27 +189,24 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 	}
 
 	result := map[string]any{
-		"ok":                                       len(issues) == 0,
-		"projectRoot":                              root,
-		"matrixPhaseScripts":                       matrixDescription.PhaseScripts,
-		"matrixAggregateScripts":                   matrixDescription.AggregateScripts,
-		"matrixAcceptanceCommands":                 matrixDescription.AcceptanceCommands,
-		"matrixSummary":                            matrixDescription.Summary,
-		"matrixResourcePolicy":                     matrixDescription.ResourcePolicy,
-		"matrixExpectedScriptFiles":                matrixDescription.ExpectedScriptFiles,
-		"matrixPackageCheckScriptFileReferences":   matrixDescription.PackageCheckScriptFileReferences,
-		"matrixUntrackedCheckScriptFileReferences": matrixDescription.UntrackedCheckScriptFileReferences,
-		"requiredReadmeCommands":                   requiredReadmeCommands,
-		"requiredReadmeProseRequirements":          readmeProseRequirementsForOutput(),
-		"readmes":                                  readmes,
-		"taskCount":                                len(scriptNames),
-		"issueCount":                               len(issues),
-		"issues":                                   issues,
+		"ok":                              len(issues) == 0,
+		"projectRoot":                     root,
+		"matrixPhaseTasks":                matrixDescription.PhaseTasks,
+		"matrixAggregateTasks":            matrixDescription.AggregateTasks,
+		"matrixAcceptanceCommands":        matrixDescription.AcceptanceCommands,
+		"matrixSummary":                   matrixDescription.Summary,
+		"matrixResourcePolicy":            matrixDescription.ResourcePolicy,
+		"requiredReadmeCommands":          requiredReadmeCommands,
+		"requiredReadmeProseRequirements": readmeProseRequirementsForOutput(),
+		"readmes":                         readmes,
+		"taskCount":                       len(taskNames),
+		"issueCount":                      len(issues),
+		"issues":                          issues,
 	}
 	return result
 }
 
-func readmeReadMatrixDescription(root string, scripts map[string]string, options ReadmeCommandOptions, addIssue func(string, string, map[string]any)) readmeMatrixDescription {
+func readmeReadMatrixDescription(root string, taskCommands map[string]string, options ReadmeCommandOptions, addIssue func(string, string, map[string]any)) readmeMatrixDescription {
 	matrixSource := filepath.Join(root, "native", "go", "internal", "devcheck", "validation_matrix.go")
 	var matrix map[string]any
 	if options.MatrixDescription != nil {
@@ -246,59 +240,46 @@ func readmeReadMatrixDescription(root string, scripts map[string]string, options
 		addIssue("validation_matrix_describe_missing_summary", "validation matrix describe must expose summary counts.", map[string]any{"path": matrixSource})
 		return readmeMatrixDescription{}
 	}
-	packageScriptClassifications, hasPackageScriptClassifications := readmeMapSliceWithPresence(matrix, "packageScriptClassifications")
-	if !hasPackageScriptClassifications {
-		addIssue("validation_matrix_describe_missing_package_script_classifications", "validation matrix describe must expose packageScriptClassifications.", map[string]any{"path": matrixSource})
+	taskClassifications, hasTaskClassifications := readmeMapSliceWithPresence(matrix, "taskClassifications")
+	if !hasTaskClassifications {
+		addIssue("validation_matrix_describe_missing_task_classifications", "validation matrix describe must expose taskClassifications.", map[string]any{"path": matrixSource})
 	}
-	supportingPackageScripts, hasSupportingPackageScripts := readmeMapSliceWithPresence(matrix, "supportingPackageScripts")
-	if !hasSupportingPackageScripts {
-		addIssue("validation_matrix_describe_missing_supporting_package_scripts", "validation matrix describe must expose supportingPackageScripts.", map[string]any{"path": matrixSource})
+	supportingTasks, hasSupportingTasks := readmeMapSliceWithPresence(matrix, "supportingTasks")
+	if !hasSupportingTasks {
+		addIssue("validation_matrix_describe_missing_supporting_tasks", "validation matrix describe must expose supportingTasks.", map[string]any{"path": matrixSource})
 	}
-	unclassifiedPackageScripts, hasUnclassifiedPackageScripts := readmeStringSliceWithPresence(matrix, "unclassifiedPackageScripts")
-	if !hasUnclassifiedPackageScripts {
-		addIssue("validation_matrix_describe_missing_unclassified_package_scripts", "validation matrix describe must expose unclassifiedPackageScripts.", map[string]any{"path": matrixSource})
-	}
-	expectedScriptFiles, hasExpectedScriptFiles := readmeStringSliceWithPresence(matrix, "expectedScriptFiles")
-	if !hasExpectedScriptFiles {
-		addIssue("validation_matrix_describe_missing_expected_script_files", "validation matrix describe must expose expectedScriptFiles.", map[string]any{"path": matrixSource})
-	}
-	packageCheckScriptFileReferences, hasPackageCheckScriptFileReferences := readmeMapSliceWithPresence(matrix, "packageCheckScriptFileReferences")
-	if !hasPackageCheckScriptFileReferences {
-		addIssue("validation_matrix_describe_missing_package_check_script_file_references", "validation matrix describe must expose packageCheckScriptFileReferences.", map[string]any{"path": matrixSource})
-	}
-	untrackedCheckScriptFileReferences, hasUntrackedCheckScriptFileReferences := readmeMapSliceWithPresence(matrix, "untrackedCheckScriptFileReferences")
-	if !hasUntrackedCheckScriptFileReferences {
-		addIssue("validation_matrix_describe_missing_untracked_check_script_file_references", "validation matrix describe must expose untrackedCheckScriptFileReferences.", map[string]any{"path": matrixSource})
+	unclassifiedTasks, hasUnclassifiedTasks := readmeStringSliceWithPresence(matrix, "unclassifiedTasks")
+	if !hasUnclassifiedTasks {
+		addIssue("validation_matrix_describe_missing_unclassified_tasks", "validation matrix describe must expose unclassifiedTasks.", map[string]any{"path": matrixSource})
 	}
 
-	phaseScripts := validationUniqueSorted(readmeMapStringFields(validationPhases, "script"))
+	phaseTasks := validationUniqueSorted(readmeMapStringFields(validationPhases, "task"))
 	aggregateEntrypointMaps := readmeMapSlice(matrix["aggregateValidationEntrypoints"])
-	aggregateScripts := validationUniqueSorted(readmeMapStringFields(aggregateEntrypointMaps, "script"))
+	aggregateTasks := validationUniqueSorted(readmeMapStringFields(aggregateEntrypointMaps, "task"))
 	acceptanceCommands := validationUniqueSorted(readmeTrackAcceptanceCommands(tracks))
 	phaseCommands := validationUniqueSorted(readmePhaseCommands(validationPhases))
-	phaseReachableCommands := validationUniqueSorted(append(phaseScripts, phaseCommands...))
-	matrixCommands := validationUniqueSorted(append(append(append(acceptanceCommands, aggregateScripts...), phaseScripts...), phaseCommands...))
+	phaseReachableCommands := validationUniqueSorted(append(phaseTasks, phaseCommands...))
+	matrixCommands := validationUniqueSorted(append(append(append(acceptanceCommands, aggregateTasks...), phaseTasks...), phaseCommands...))
 	resourceClassCounts := validationCountValues(readmeMapStringFields(validationPhases, "resourceClass"), []string{"low", "medium", "high"})
 	serialPhaseOrder := readmeMapStringFields(validationPhases, "id")
 	aggregateEntrypoints := readmeAggregateSummaries(aggregateEntrypointMaps)
-	scriptNames := validationSortedKeys(scripts)
-	scriptNameSet := validationStringSet(scriptNames)
-	expectedScriptFileSet := validationStringSet(expectedScriptFiles)
-	supportingPackageScriptNames := validationStringSet(readmeMapStringFields(supportingPackageScripts, "script"))
-	classificationsByScript := map[string]map[string]any{}
-	classificationScriptList := []string{}
-	for _, entry := range packageScriptClassifications {
-		if script, ok := entry["script"].(string); ok && script != "" {
-			classificationScriptList = append(classificationScriptList, script)
-			classificationsByScript[script] = entry
+	taskNames := validationSortedKeys(taskCommands)
+	taskNameSet := validationStringSet(taskNames)
+	supportingTaskNames := validationStringSet(readmeMapStringFields(supportingTasks, "task"))
+	classificationsByTask := map[string]map[string]any{}
+	classificationTaskList := []string{}
+	for _, entry := range taskClassifications {
+		if task, ok := entry["task"].(string); ok && task != "" {
+			classificationTaskList = append(classificationTaskList, task)
+			classificationsByTask[task] = entry
 		}
 	}
-	classificationScriptNames := validationStringSet(classificationScriptList)
+	classificationTaskNames := validationStringSet(classificationTaskList)
 	supportingReachableCoverageCount := 0
 	supportingSufficientCoverageCount := 0
-	for _, entry := range supportingPackageScripts {
-		script, _ := entry["script"].(string)
-		classification := classificationsByScript[script]
+	for _, entry := range supportingTasks {
+		task, _ := entry["task"].(string)
+		classification := classificationsByTask[task]
 		if len(readmeStringSlice(classification["reachableCoveredBy"])) > 0 {
 			supportingReachableCoverageCount++
 		}
@@ -321,12 +302,12 @@ func readmeReadMatrixDescription(root string, scripts map[string]string, options
 	readmeAddMismatch("acceptanceCommandCount", len(acceptanceCommands), summary["acceptanceCommandCount"])
 	readmeAddMismatch("phaseReachableCommandCount", len(phaseReachableCommands), summary["phaseReachableCommandCount"])
 	readmeAddMismatch("matrixCommandCount", len(matrixCommands), summary["matrixCommandCount"])
-	readmeAddMismatch("packageScriptCount", len(scriptNames), summary["packageScriptCount"])
-	readmeAddMismatch("classifiedPackageScriptCount", readmeClassifiedPackageScriptCount(packageScriptClassifications), summary["classifiedPackageScriptCount"])
-	readmeAddMismatch("supportingPackageScriptCount", len(supportingPackageScripts), summary["supportingPackageScriptCount"])
-	readmeAddMismatch("supportingPackageScriptReachableCoverageCount", supportingReachableCoverageCount, summary["supportingPackageScriptReachableCoverageCount"])
-	readmeAddMismatch("supportingPackageScriptSufficientCoverageCount", supportingSufficientCoverageCount, summary["supportingPackageScriptSufficientCoverageCount"])
-	readmeAddMismatch("unclassifiedPackageScriptCount", len(unclassifiedPackageScripts), summary["unclassifiedPackageScriptCount"])
+	readmeAddMismatch("taskCount", len(taskNames), summary["taskCount"])
+	readmeAddMismatch("classifiedTaskCount", readmeClassifiedTaskCount(taskClassifications), summary["classifiedTaskCount"])
+	readmeAddMismatch("supportingTaskCount", len(supportingTasks), summary["supportingTaskCount"])
+	readmeAddMismatch("supportingTaskReachableCoverageCount", supportingReachableCoverageCount, summary["supportingTaskReachableCoverageCount"])
+	readmeAddMismatch("supportingTaskSufficientCoverageCount", supportingSufficientCoverageCount, summary["supportingTaskSufficientCoverageCount"])
+	readmeAddMismatch("unclassifiedTaskCount", len(unclassifiedTasks), summary["unclassifiedTaskCount"])
 	readmeAddMismatch("resourceClassCounts", resourceClassCounts, summary["resourceClassCounts"])
 	readmeAddMismatch("serialPhaseOrder", serialPhaseOrder, summary["serialPhaseOrder"])
 	readmeAddMismatch("aggregateEntrypoints", aggregateEntrypoints, summary["aggregateEntrypoints"])
@@ -337,80 +318,80 @@ func readmeReadMatrixDescription(root string, scripts map[string]string, options
 		})
 	}
 
-	duplicateClassificationScripts := validationDuplicateValues(classificationScriptList)
-	if len(duplicateClassificationScripts) > 0 {
-		addIssue("validation_matrix_describe_duplicate_package_script_classification", "validation matrix describe packageScriptClassifications must contain one entry per package script.", map[string]any{
-			"path":    matrixSource,
-			"scripts": duplicateClassificationScripts,
+	duplicateClassificationTasks := validationDuplicateValues(classificationTaskList)
+	if len(duplicateClassificationTasks) > 0 {
+		addIssue("validation_matrix_describe_duplicate_task_classification", "validation matrix describe taskClassifications must contain one entry per task.", map[string]any{
+			"path":  matrixSource,
+			"tasks": duplicateClassificationTasks,
 		})
 	}
-	unknownClassificationScripts := []string{}
-	for scriptName := range classificationScriptNames {
-		if _, ok := scriptNameSet[scriptName]; !ok {
-			unknownClassificationScripts = append(unknownClassificationScripts, scriptName)
+	unknownClassificationTasks := []string{}
+	for taskName := range classificationTaskNames {
+		if _, ok := taskNameSet[taskName]; !ok {
+			unknownClassificationTasks = append(unknownClassificationTasks, taskName)
 		}
 	}
-	sort.Strings(unknownClassificationScripts)
-	if len(unknownClassificationScripts) > 0 {
-		addIssue("validation_matrix_describe_unknown_package_script_classification", "validation matrix describe packageScriptClassifications must not reference unknown package scripts.", map[string]any{
-			"path":    matrixSource,
-			"scripts": unknownClassificationScripts,
+	sort.Strings(unknownClassificationTasks)
+	if len(unknownClassificationTasks) > 0 {
+		addIssue("validation_matrix_describe_unknown_task_classification", "validation matrix describe taskClassifications must not reference unknown tasks.", map[string]any{
+			"path":  matrixSource,
+			"tasks": unknownClassificationTasks,
 		})
 	}
-	for index, entry := range packageScriptClassifications {
-		script := readmeNullableString(entry["script"])
+	for index, entry := range taskClassifications {
+		task := readmeNullableString(entry["task"])
 		classification, _ := entry["classification"].(string)
 		isUnclassified := classification == "unclassified"
 		if classification == "" {
-			addIssue("validation_matrix_describe_package_script_classification_missing_role", "validation matrix describe packageScriptClassifications entries must declare a classification role.", map[string]any{
-				"path":   matrixSource,
-				"index":  index,
-				"script": script,
+			addIssue("validation_matrix_describe_task_classification_missing_role", "validation matrix describe taskClassifications entries must declare a classification role.", map[string]any{
+				"path":  matrixSource,
+				"index": index,
+				"task":  task,
 			})
 		}
 		if behavior, ok := entry["defaultBehavior"].(string); !ok || behavior == "" {
-			addIssue("validation_matrix_describe_package_script_classification_missing_behavior", "validation matrix describe packageScriptClassifications entries must describe default behavior.", map[string]any{
+			addIssue("validation_matrix_describe_task_classification_missing_behavior", "validation matrix describe taskClassifications entries must describe default behavior.", map[string]any{
 				"path":           matrixSource,
 				"index":          index,
-				"script":         script,
+				"task":           task,
 				"classification": readmeNullableString(classification),
 			})
 		}
 		if isUnclassified {
 			if entry["resourceClass"] != nil {
-				addIssue("validation_matrix_describe_package_script_classification_resource_class_invalid", "validation matrix describe unclassified package script entries must use resourceClass=null.", map[string]any{
+				addIssue("validation_matrix_describe_task_classification_resource_class_invalid", "validation matrix describe unclassified task entries must use resourceClass=null.", map[string]any{
 					"path":          matrixSource,
 					"index":         index,
-					"script":        script,
+					"task":          task,
 					"resourceClass": readmeNullableAny(entry["resourceClass"]),
 				})
 			}
 			coveredBy, hasCoveredBy := entry["coveredBy"].([]any)
 			if !hasCoveredBy || len(coveredBy) > 0 {
-				addIssue("validation_matrix_describe_package_script_classification_coverage_invalid", "validation matrix describe unclassified package script entries must expose an empty coveredBy array.", map[string]any{
+				addIssue("validation_matrix_describe_task_classification_coverage_invalid", "validation matrix describe unclassified task entries must expose an empty coveredBy array.", map[string]any{
 					"path":      matrixSource,
 					"index":     index,
-					"script":    script,
+					"task":      task,
 					"coveredBy": readmeNullableAny(entry["coveredBy"]),
 				})
 			}
 			continue
 		}
 		if readmeResourceClassRank(entry["resourceClass"]) == 0 {
-			addIssue("validation_matrix_describe_package_script_classification_resource_class_invalid", "validation matrix describe classified package script entries must expose a valid resource class.", map[string]any{
+			addIssue("validation_matrix_describe_task_classification_resource_class_invalid", "validation matrix describe classified task entries must expose a valid resource class.", map[string]any{
 				"path":           matrixSource,
 				"index":          index,
-				"script":         script,
+				"task":           task,
 				"classification": readmeNullableString(classification),
 				"resourceClass":  readmeNullableAny(entry["resourceClass"]),
 			})
 		}
 		coveredBy := readmeStringSlice(entry["coveredBy"])
 		if len(coveredBy) == 0 {
-			addIssue("validation_matrix_describe_package_script_classification_coverage_invalid", "validation matrix describe classified package script entries must expose non-empty coveredBy package script references.", map[string]any{
+			addIssue("validation_matrix_describe_task_classification_coverage_invalid", "validation matrix describe classified task entries must expose non-empty coveredBy task references.", map[string]any{
 				"path":           matrixSource,
 				"index":          index,
-				"script":         script,
+				"task":           task,
 				"classification": readmeNullableString(classification),
 				"coveredBy":      readmeNullableAny(entry["coveredBy"]),
 			})
@@ -418,177 +399,99 @@ func readmeReadMatrixDescription(root string, scripts map[string]string, options
 		}
 		unknownCoveredBy := []string{}
 		for _, command := range coveredBy {
-			if _, ok := scriptNameSet[command]; !ok {
+			if _, ok := taskNameSet[command]; !ok {
 				unknownCoveredBy = append(unknownCoveredBy, command)
 			}
 		}
 		if len(unknownCoveredBy) > 0 {
-			addIssue("validation_matrix_describe_package_script_classification_coverage_unknown", "validation matrix describe packageScriptClassifications coveredBy entries must reference existing package scripts.", map[string]any{
+			addIssue("validation_matrix_describe_task_classification_coverage_unknown", "validation matrix describe taskClassifications coveredBy entries must reference existing tasks.", map[string]any{
 				"path":           matrixSource,
 				"index":          index,
-				"script":         script,
+				"task":           task,
 				"classification": readmeNullableString(classification),
 				"coveredBy":      unknownCoveredBy,
 			})
 		}
 	}
-	missingClassificationScripts := []string{}
-	for _, scriptName := range scriptNames {
-		if _, ok := classificationScriptNames[scriptName]; !ok {
-			missingClassificationScripts = append(missingClassificationScripts, scriptName)
+	missingClassificationTasks := []string{}
+	for _, taskName := range taskNames {
+		if _, ok := classificationTaskNames[taskName]; !ok {
+			missingClassificationTasks = append(missingClassificationTasks, taskName)
 		}
 	}
-	if len(missingClassificationScripts) > 0 {
-		addIssue("validation_matrix_describe_package_script_classification_missing", "validation matrix describe packageScriptClassifications must cover every package script.", map[string]any{
-			"path":    matrixSource,
-			"scripts": missingClassificationScripts,
+	if len(missingClassificationTasks) > 0 {
+		addIssue("validation_matrix_describe_task_classification_missing", "validation matrix describe taskClassifications must cover every task.", map[string]any{
+			"path":  matrixSource,
+			"tasks": missingClassificationTasks,
 		})
 	}
 	missingSupportingClassifications := []string{}
-	for scriptName := range supportingPackageScriptNames {
-		if _, ok := classificationsByScript[scriptName]; !ok {
-			missingSupportingClassifications = append(missingSupportingClassifications, scriptName)
+	for taskName := range supportingTaskNames {
+		if _, ok := classificationsByTask[taskName]; !ok {
+			missingSupportingClassifications = append(missingSupportingClassifications, taskName)
 		}
 	}
 	sort.Strings(missingSupportingClassifications)
 	if len(missingSupportingClassifications) > 0 {
-		addIssue("validation_matrix_describe_supporting_classification_missing", "validation matrix describe packageScriptClassifications must include each supporting package script.", map[string]any{
-			"path":    matrixSource,
-			"scripts": missingSupportingClassifications,
+		addIssue("validation_matrix_describe_supporting_classification_missing", "validation matrix describe taskClassifications must include each supporting task.", map[string]any{
+			"path":  matrixSource,
+			"tasks": missingSupportingClassifications,
 		})
 	}
-	unclassifiedClassificationScripts := []string{}
-	for _, entry := range packageScriptClassifications {
+	unclassifiedClassificationTasks := []string{}
+	for _, entry := range taskClassifications {
 		if entry["classification"] == "unclassified" {
-			if script, ok := entry["script"].(string); ok && script != "" {
-				unclassifiedClassificationScripts = append(unclassifiedClassificationScripts, script)
+			if task, ok := entry["task"].(string); ok && task != "" {
+				unclassifiedClassificationTasks = append(unclassifiedClassificationTasks, task)
 			}
 		}
 	}
-	sort.Strings(unclassifiedClassificationScripts)
-	unclassifiedScriptNames := validationStringSet(unclassifiedPackageScripts)
-	unknownUnclassifiedScripts := []string{}
-	for _, scriptName := range unclassifiedPackageScripts {
-		if _, ok := scriptNameSet[scriptName]; !ok {
-			unknownUnclassifiedScripts = append(unknownUnclassifiedScripts, scriptName)
+	sort.Strings(unclassifiedClassificationTasks)
+	unclassifiedTaskNames := validationStringSet(unclassifiedTasks)
+	unknownUnclassifiedTasks := []string{}
+	for _, taskName := range unclassifiedTasks {
+		if _, ok := taskNameSet[taskName]; !ok {
+			unknownUnclassifiedTasks = append(unknownUnclassifiedTasks, taskName)
 		}
 	}
-	if len(unknownUnclassifiedScripts) > 0 {
-		addIssue("validation_matrix_describe_unknown_unclassified_package_script", "validation matrix describe unclassifiedPackageScripts must not reference unknown package scripts.", map[string]any{
-			"path":    matrixSource,
-			"scripts": unknownUnclassifiedScripts,
+	if len(unknownUnclassifiedTasks) > 0 {
+		addIssue("validation_matrix_describe_unknown_unclassified_task", "validation matrix describe unclassifiedTasks must not reference unknown tasks.", map[string]any{
+			"path":  matrixSource,
+			"tasks": unknownUnclassifiedTasks,
 		})
 	}
-	missingUnclassifiedScripts := []string{}
-	for _, scriptName := range unclassifiedClassificationScripts {
-		if _, ok := unclassifiedScriptNames[scriptName]; !ok {
-			missingUnclassifiedScripts = append(missingUnclassifiedScripts, scriptName)
+	missingUnclassifiedTasks := []string{}
+	for _, taskName := range unclassifiedClassificationTasks {
+		if _, ok := unclassifiedTaskNames[taskName]; !ok {
+			missingUnclassifiedTasks = append(missingUnclassifiedTasks, taskName)
 		}
 	}
-	extraUnclassifiedScripts := []string{}
-	classificationUnclassifiedSet := validationStringSet(unclassifiedClassificationScripts)
-	for _, scriptName := range unclassifiedPackageScripts {
-		if _, ok := classificationUnclassifiedSet[scriptName]; !ok {
-			extraUnclassifiedScripts = append(extraUnclassifiedScripts, scriptName)
+	extraUnclassifiedTasks := []string{}
+	classificationUnclassifiedSet := validationStringSet(unclassifiedClassificationTasks)
+	for _, taskName := range unclassifiedTasks {
+		if _, ok := classificationUnclassifiedSet[taskName]; !ok {
+			extraUnclassifiedTasks = append(extraUnclassifiedTasks, taskName)
 		}
 	}
-	if len(missingUnclassifiedScripts) > 0 || len(extraUnclassifiedScripts) > 0 {
-		addIssue("validation_matrix_describe_unclassified_package_scripts_mismatch", "validation matrix describe unclassifiedPackageScripts must match packageScriptClassifications entries marked unclassified.", map[string]any{
+	if len(missingUnclassifiedTasks) > 0 || len(extraUnclassifiedTasks) > 0 {
+		addIssue("validation_matrix_describe_unclassified_tasks_mismatch", "validation matrix describe unclassifiedTasks must match taskClassifications entries marked unclassified.", map[string]any{
 			"path":    matrixSource,
-			"missing": missingUnclassifiedScripts,
-			"extra":   extraUnclassifiedScripts,
-		})
-	}
-	if readmeHasInvalidStringEntries(matrix["expectedScriptFiles"]) {
-		addIssue("validation_matrix_describe_invalid_expected_script_file", "validation matrix describe expectedScriptFiles entries must be non-empty strings.", map[string]any{
-			"path":    matrixSource,
-			"entries": matrix["expectedScriptFiles"],
-		})
-	}
-	if len(untrackedCheckScriptFileReferences) > 0 {
-		addIssue("validation_matrix_describe_untracked_check_script_file_reference", "validation matrix describe must not expose untracked check script file references.", map[string]any{
-			"path":       matrixSource,
-			"references": untrackedCheckScriptFileReferences,
-		})
-	}
-	validMatrixCheckScriptFileReferences := []map[string]any{}
-	for index, entry := range packageCheckScriptFileReferences {
-		scriptName, scriptOK := entry["scriptName"].(string)
-		scriptPath, pathOK := entry["path"].(string)
-		if !scriptOK || scriptName == "" || !pathOK || scriptPath == "" {
-			addIssue("validation_matrix_describe_check_script_file_reference_invalid", "validation matrix describe packageCheckScriptFileReferences entries must expose non-empty scriptName and path.", map[string]any{
-				"path":      matrixSource,
-				"index":     index,
-				"reference": entry,
-			})
-			continue
-		}
-		validMatrixCheckScriptFileReferences = append(validMatrixCheckScriptFileReferences, map[string]any{"scriptName": scriptName, "path": scriptPath})
-		if !strings.HasPrefix(scriptName, "check:") {
-			addIssue("validation_matrix_describe_check_script_file_reference_non_check_script", "validation matrix describe packageCheckScriptFileReferences must only reference check:* package scripts.", map[string]any{
-				"path":       matrixSource,
-				"index":      index,
-				"scriptName": scriptName,
-				"scriptPath": scriptPath,
-			})
-		}
-		if _, ok := scriptNameSet[scriptName]; !ok {
-			addIssue("validation_matrix_describe_check_script_file_reference_unknown_script", "validation matrix describe packageCheckScriptFileReferences must reference existing package scripts.", map[string]any{
-				"path":       matrixSource,
-				"index":      index,
-				"scriptName": scriptName,
-				"scriptPath": scriptPath,
-			})
-		}
-		if _, ok := expectedScriptFileSet[scriptPath]; !ok {
-			addIssue("validation_matrix_describe_check_script_file_reference_unexpected_path", "validation matrix describe packageCheckScriptFileReferences paths must be listed in expectedScriptFiles.", map[string]any{
-				"path":       matrixSource,
-				"index":      index,
-				"scriptName": scriptName,
-				"scriptPath": scriptPath,
-			})
-		}
-	}
-	actualPackageCheckScriptFileReferences := readmePackageCheckScriptFileReferences(scripts)
-	matrixReferenceKeys := readmeReferenceKeySet(validMatrixCheckScriptFileReferences)
-	actualReferenceKeys := readmeReferenceKeySet(actualPackageCheckScriptFileReferences)
-	missingMatrixReferences := []map[string]any{}
-	for _, reference := range actualPackageCheckScriptFileReferences {
-		if _, ok := matrixReferenceKeys[readmeReferenceKey(reference)]; !ok {
-			missingMatrixReferences = append(missingMatrixReferences, reference)
-		}
-	}
-	extraMatrixReferences := []map[string]any{}
-	for _, reference := range validMatrixCheckScriptFileReferences {
-		scriptName, _ := reference["scriptName"].(string)
-		if _, ok := scriptNameSet[scriptName]; ok && strings.HasPrefix(scriptName, "check:") {
-			if _, found := actualReferenceKeys[readmeReferenceKey(reference)]; !found {
-				extraMatrixReferences = append(extraMatrixReferences, reference)
-			}
-		}
-	}
-	if len(missingMatrixReferences) > 0 || len(extraMatrixReferences) > 0 {
-		addIssue("validation_matrix_describe_check_script_file_references_mismatch", "validation matrix describe packageCheckScriptFileReferences must match check:* package scripts that call node scripts/*.mjs.", map[string]any{
-			"path":    matrixSource,
-			"missing": missingMatrixReferences,
-			"extra":   extraMatrixReferences,
+			"missing": missingUnclassifiedTasks,
+			"extra":   extraUnclassifiedTasks,
 		})
 	}
 	resourcePolicy, hasResourcePolicy := matrix["resourcePolicy"].(map[string]any)
 	if !hasResourcePolicy || resourcePolicy == nil {
 		addIssue("validation_matrix_describe_missing_resource_policy", "validation matrix describe must expose resource policy.", map[string]any{"path": matrixSource})
 		return readmeMatrixDescription{
-			PhaseScripts:                       phaseScripts,
-			AggregateScripts:                   aggregateScripts,
-			AcceptanceCommands:                 acceptanceCommands,
-			Summary:                            summary,
-			ResourcePolicy:                     nil,
-			PackageScriptClassifications:       packageScriptClassifications,
-			SupportingPackageScripts:           supportingPackageScripts,
-			UnclassifiedPackageScripts:         unclassifiedPackageScripts,
-			ExpectedScriptFiles:                expectedScriptFiles,
-			PackageCheckScriptFileReferences:   packageCheckScriptFileReferences,
-			UntrackedCheckScriptFileReferences: untrackedCheckScriptFileReferences,
+			PhaseTasks:          phaseTasks,
+			AggregateTasks:      aggregateTasks,
+			AcceptanceCommands:  acceptanceCommands,
+			Summary:             summary,
+			ResourcePolicy:      nil,
+			TaskClassifications: taskClassifications,
+			SupportingTasks:     supportingTasks,
+			UnclassifiedTasks:   unclassifiedTasks,
 		}
 	}
 	resourcePolicyMismatches := []map[string]any{}
@@ -618,17 +521,14 @@ func readmeReadMatrixDescription(root string, scripts map[string]string, options
 		})
 	}
 	return readmeMatrixDescription{
-		PhaseScripts:                       phaseScripts,
-		AggregateScripts:                   aggregateScripts,
-		AcceptanceCommands:                 acceptanceCommands,
-		Summary:                            summary,
-		ResourcePolicy:                     resourcePolicy,
-		PackageScriptClassifications:       packageScriptClassifications,
-		SupportingPackageScripts:           supportingPackageScripts,
-		UnclassifiedPackageScripts:         unclassifiedPackageScripts,
-		ExpectedScriptFiles:                expectedScriptFiles,
-		PackageCheckScriptFileReferences:   packageCheckScriptFileReferences,
-		UntrackedCheckScriptFileReferences: untrackedCheckScriptFileReferences,
+		PhaseTasks:          phaseTasks,
+		AggregateTasks:      aggregateTasks,
+		AcceptanceCommands:  acceptanceCommands,
+		Summary:             summary,
+		ResourcePolicy:      resourcePolicy,
+		TaskClassifications: taskClassifications,
+		SupportingTasks:     supportingTasks,
+		UnclassifiedTasks:   unclassifiedTasks,
 	}
 }
 
@@ -782,7 +682,7 @@ func readmeAggregateSummaries(aggregates []map[string]any) []map[string]any {
 	for _, entrypoint := range aggregates {
 		result = append(result, map[string]any{
 			"id":            readmeNullableString(entrypoint["id"]),
-			"script":        readmeNullableString(entrypoint["script"]),
+			"task":          readmeNullableString(entrypoint["task"]),
 			"resourceClass": readmeNullableString(entrypoint["resourceClass"]),
 			"mode":          readmeNullableString(entrypoint["mode"]),
 			"phaseCount":    len(readmeStringSlice(entrypoint["phases"])),
@@ -791,7 +691,7 @@ func readmeAggregateSummaries(aggregates []map[string]any) []map[string]any {
 	return result
 }
 
-func readmeClassifiedPackageScriptCount(classifications []map[string]any) int {
+func readmeClassifiedTaskCount(classifications []map[string]any) int {
 	count := 0
 	for _, entry := range classifications {
 		if entry["classification"] != "unclassified" {
@@ -816,45 +716,6 @@ func readmeValuesMatch(left any, right any) bool {
 		return string(leftPayload) == string(rightPayload)
 	}
 	return reflect.DeepEqual(left, right)
-}
-
-func readmeHasInvalidStringEntries(value any) bool {
-	items, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	for _, item := range items {
-		text, ok := item.(string)
-		if !ok || text == "" {
-			return true
-		}
-	}
-	return false
-}
-
-func readmePackageCheckScriptFileReferences(scripts map[string]string) []map[string]any {
-	references := []map[string]any{}
-	for _, scriptName := range validationSortedKeys(scripts) {
-		if !strings.HasPrefix(scriptName, "check:") {
-			continue
-		}
-		for _, scriptPath := range validationExtractNodeScriptFileReferences(scripts[scriptName]) {
-			references = append(references, map[string]any{"scriptName": scriptName, "path": scriptPath})
-		}
-	}
-	return references
-}
-
-func readmeReferenceKeySet(references []map[string]any) map[string]struct{} {
-	result := map[string]struct{}{}
-	for _, reference := range references {
-		result[readmeReferenceKey(reference)] = struct{}{}
-	}
-	return result
-}
-
-func readmeReferenceKey(reference map[string]any) string {
-	return readmeStringValue(reference["scriptName"]) + "\n" + readmeStringValue(reference["path"])
 }
 
 func readmeStringValue(value any) string {

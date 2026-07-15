@@ -3,7 +3,6 @@ package devcheck
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,9 +27,8 @@ type ValidationMatrixDefinition struct {
 	Tracks                        []ValidationTrack
 	ValidationPhases              []ValidationPhase
 	AggregateValidationEntrypoint []ValidationAggregateEntrypoint
-	SupportingPackageScripts      []ValidationSupportingPackageScript
+	SupportingTasks               []ValidationSupportingTask
 	RequiredTrackBehaviorMarkers  []ValidationTrackBehaviorRequirement
-	ExpectedScriptFiles           []string
 }
 
 type ValidationTrack struct {
@@ -42,7 +40,7 @@ type ValidationTrack struct {
 
 type ValidationPhase struct {
 	ID            string   `json:"id"`
-	Script        string   `json:"script"`
+	Task          string   `json:"task"`
 	ResourceClass string   `json:"resourceClass"`
 	Cadence       string   `json:"cadence"`
 	Commands      []string `json:"commands"`
@@ -50,14 +48,14 @@ type ValidationPhase struct {
 
 type ValidationAggregateEntrypoint struct {
 	ID            string   `json:"id"`
-	Script        string   `json:"script"`
+	Task          string   `json:"task"`
 	ResourceClass string   `json:"resourceClass"`
 	Mode          string   `json:"mode"`
 	Phases        []string `json:"phases"`
 }
 
-type ValidationSupportingPackageScript struct {
-	Script          string   `json:"script"`
+type ValidationSupportingTask struct {
+	Task            string   `json:"task"`
 	Role            string   `json:"role"`
 	ResourceClass   string   `json:"resourceClass"`
 	CoveredBy       []string `json:"coveredBy"`
@@ -119,7 +117,7 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		taskDefinitions = append([]TaskDefinition{}, options.Tasks...)
 	}
 	tasks := validationTaskMap(taskDefinitions)
-	scripts := validationTaskCommandStrings(tasks)
+	taskCommands := validationTaskCommandStrings(tasks)
 	duplicateTaskIDs := validationDuplicateValues(validationTaskIDs(taskDefinitions))
 	for _, task := range taskDefinitions {
 		if task.ID == "" || (task.Executable != "go" && task.Executable != "git") || len(task.Args) == 0 || validationResourceClassRanks[task.ResourceClass] == 0 {
@@ -135,92 +133,79 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 	tracks := definition.Tracks
 	validationPhases := definition.ValidationPhases
 	aggregateEntrypoints := definition.AggregateValidationEntrypoint
-	supportingPackageScripts := definition.SupportingPackageScripts
-	expectedScriptFiles := definition.ExpectedScriptFiles
+	supportingTasks := definition.SupportingTasks
 
 	matrixCommands := validationUniqueSorted(append(append(append(
 		validationTrackAcceptanceCommands(tracks),
-		validationAggregateScripts(aggregateEntrypoints)...),
-		validationPhaseScripts(validationPhases)...),
+		validationAggregateTasks(aggregateEntrypoints)...),
+		validationPhaseTasks(validationPhases)...),
 		validationPhaseCommands(validationPhases)...))
-	phaseReachableCommands := validationUniqueSorted(append(validationPhaseScripts(validationPhases), validationPhaseCommands(validationPhases)...))
-	validationEntrypointCommands := validationUniqueSorted(append(phaseReachableCommands, validationAggregateScripts(aggregateEntrypoints)...))
+	phaseReachableCommands := validationUniqueSorted(append(validationPhaseTasks(validationPhases), validationPhaseCommands(validationPhases)...))
+	validationEntrypointCommands := validationUniqueSorted(append(phaseReachableCommands, validationAggregateTasks(aggregateEntrypoints)...))
 	acceptanceCommands := validationUniqueSorted(validationTrackAcceptanceCommands(tracks))
-	packageScriptNames := validationSortedKeys(scripts)
+	taskNames := validationSortedKeys(taskCommands)
 	validationResourceClassByCommand := validationCommandResourceClasses(validationPhases, aggregateEntrypoints)
-	supportingPackageScriptMap := map[string]ValidationSupportingPackageScript{}
-	for _, entry := range supportingPackageScripts {
-		supportingPackageScriptMap[entry.Script] = entry
+	supportingTaskMap := map[string]ValidationSupportingTask{}
+	for _, entry := range supportingTasks {
+		supportingTaskMap[entry.Task] = entry
 	}
-	duplicateSupportingPackageScripts := validationDuplicateValues(validationSupportingScriptNames(supportingPackageScripts))
-	classifiedPackageScriptNames := validationUniqueSorted(append(matrixCommands, validationSupportingScriptNames(supportingPackageScripts)...))
-	unclassifiedPackageScripts := []string{}
-	for _, scriptName := range packageScriptNames {
-		if !validationContains(classifiedPackageScriptNames, scriptName) {
-			unclassifiedPackageScripts = append(unclassifiedPackageScripts, scriptName)
+	duplicateSupportingTasks := validationDuplicateValues(validationSupportingTaskNames(supportingTasks))
+	classifiedTaskNames := validationUniqueSorted(append(matrixCommands, validationSupportingTaskNames(supportingTasks)...))
+	unclassifiedTasks := []string{}
+	for _, taskName := range taskNames {
+		if !validationContains(classifiedTaskNames, taskName) {
+			unclassifiedTasks = append(unclassifiedTasks, taskName)
 		}
 	}
-	supportingReachableCoverage := validationSupportingReachableCoverage(supportingPackageScripts, validationEntrypointCommands)
-	supportingCoverageResourceClass := validationSupportingCoverageResourceClasses(supportingPackageScripts, supportingReachableCoverage, validationResourceClassByCommand)
-	packageScriptClassifications := validationPackageScriptClassifications(packageScriptNames, supportingPackageScriptMap, matrixCommands, validationEntrypointCommands, validationPhases, validationResourceClassByCommand, supportingReachableCoverage, supportingCoverageResourceClass)
-	packageCheckScriptFileReferences := validationPackageCheckScriptFileReferences(scripts)
-	expectedScriptFileSet := validationStringSet(expectedScriptFiles)
-	untrackedCheckScriptFileReferences := []map[string]any{}
-	for _, reference := range packageCheckScriptFileReferences {
-		if _, ok := expectedScriptFileSet[fmt.Sprint(reference["path"])]; !ok {
-			untrackedCheckScriptFileReferences = append(untrackedCheckScriptFileReferences, reference)
-		}
-	}
-
+	supportingReachableCoverage := validationSupportingReachableCoverage(supportingTasks, validationEntrypointCommands)
+	supportingCoverageResourceClass := validationSupportingCoverageResourceClasses(supportingTasks, supportingReachableCoverage, validationResourceClassByCommand)
+	taskClassifications := validationTaskClassifications(taskNames, supportingTaskMap, matrixCommands, validationEntrypointCommands, validationPhases, validationResourceClassByCommand, supportingReachableCoverage, supportingCoverageResourceClass)
 	validationSummary := map[string]any{
-		"trackCount":                                     len(tracks),
-		"phaseCount":                                     len(validationPhases),
-		"aggregateEntrypointCount":                       len(aggregateEntrypoints),
-		"acceptanceCommandCount":                         len(acceptanceCommands),
-		"phaseReachableCommandCount":                     len(phaseReachableCommands),
-		"matrixCommandCount":                             len(matrixCommands),
-		"packageScriptCount":                             len(packageScriptNames),
-		"classifiedPackageScriptCount":                   validationClassifiedPackageScriptCount(packageScriptClassifications),
-		"supportingPackageScriptCount":                   len(supportingPackageScripts),
-		"supportingPackageScriptReachableCoverageCount":  validationSupportingReachableCoverageCount(supportingPackageScripts, supportingReachableCoverage),
-		"supportingPackageScriptSufficientCoverageCount": validationSupportingSufficientCoverageCount(supportingPackageScripts, supportingCoverageResourceClass),
-		"unclassifiedPackageScriptCount":                 len(unclassifiedPackageScripts),
-		"resourceClassCounts":                            validationCountValues(validationPhaseResourceClasses(validationPhases), []string{"low", "medium", "high"}),
-		"serialPhaseOrder":                               validationPhaseIDs(validationPhases),
-		"aggregateEntrypoints":                           validationAggregateSummary(aggregateEntrypoints),
+		"trackCount":                            len(tracks),
+		"phaseCount":                            len(validationPhases),
+		"aggregateEntrypointCount":              len(aggregateEntrypoints),
+		"acceptanceCommandCount":                len(acceptanceCommands),
+		"phaseReachableCommandCount":            len(phaseReachableCommands),
+		"matrixCommandCount":                    len(matrixCommands),
+		"taskCount":                             len(taskNames),
+		"classifiedTaskCount":                   validationClassifiedTaskCount(taskClassifications),
+		"supportingTaskCount":                   len(supportingTasks),
+		"supportingTaskReachableCoverageCount":  validationSupportingReachableCoverageCount(supportingTasks, supportingReachableCoverage),
+		"supportingTaskSufficientCoverageCount": validationSupportingSufficientCoverageCount(supportingTasks, supportingCoverageResourceClass),
+		"unclassifiedTaskCount":                 len(unclassifiedTasks),
+		"resourceClassCounts":                   validationCountValues(validationPhaseResourceClasses(validationPhases), []string{"low", "medium", "high"}),
+		"serialPhaseOrder":                      validationPhaseIDs(validationPhases),
+		"aggregateEntrypoints":                  validationAggregateSummary(aggregateEntrypoints),
 	}
 	duplicateTrackIDs := validationDuplicateValues(validationTrackIDs(tracks))
 	duplicatePhaseIDs := validationDuplicateValues(validationPhaseIDs(validationPhases))
-	duplicatePhaseScripts := validationDuplicateValues(validationPhaseScripts(validationPhases))
+	duplicatePhaseTasks := validationDuplicateValues(validationPhaseTasks(validationPhases))
 	duplicatePhaseCommands := validationDuplicatePhaseCommands(validationPhases)
 
 	if options.Describe {
 		return map[string]any{
-			"ok":                                 true,
-			"projectRoot":                        root,
-			"taskRegistry":                       "go-native",
-			"longTermGoal":                       validationLongTermGoal,
-			"summary":                            validationSummary,
-			"tracks":                             tracks,
-			"validationPhases":                   validationPhases,
-			"aggregateValidationEntrypoints":     aggregateEntrypoints,
-			"phaseReachableCommands":             phaseReachableCommands,
-			"validationEntrypointCommands":       validationEntrypointCommands,
-			"matrixCommands":                     matrixCommands,
-			"supportingPackageScripts":           supportingPackageScripts,
-			"packageScriptClassifications":       packageScriptClassifications,
-			"unclassifiedPackageScripts":         unclassifiedPackageScripts,
-			"expectedScriptFiles":                expectedScriptFiles,
-			"packageCheckScriptFileReferences":   packageCheckScriptFileReferences,
-			"untrackedCheckScriptFileReferences": untrackedCheckScriptFileReferences,
-			"duplicateTrackIds":                  duplicateTrackIDs,
-			"duplicatePhaseIds":                  duplicatePhaseIDs,
-			"duplicatePhaseScripts":              duplicatePhaseScripts,
-			"duplicatePhaseCommands":             duplicatePhaseCommands,
-			"duplicateSupportingPackageScripts":  duplicateSupportingPackageScripts,
-			"resourcePolicy":                     validationResourcePolicy(allowedResourceClass),
-			"issueCount":                         0,
-			"issues":                             []Issue{},
+			"ok":                             true,
+			"projectRoot":                    root,
+			"taskRegistry":                   "go-native",
+			"longTermGoal":                   validationLongTermGoal,
+			"summary":                        validationSummary,
+			"tracks":                         tracks,
+			"validationPhases":               validationPhases,
+			"aggregateValidationEntrypoints": aggregateEntrypoints,
+			"phaseReachableCommands":         phaseReachableCommands,
+			"validationEntrypointCommands":   validationEntrypointCommands,
+			"matrixCommands":                 matrixCommands,
+			"supportingTasks":                supportingTasks,
+			"taskClassifications":            taskClassifications,
+			"unclassifiedTasks":              unclassifiedTasks,
+			"duplicateTrackIds":              duplicateTrackIDs,
+			"duplicatePhaseIds":              duplicatePhaseIDs,
+			"duplicatePhaseTasks":            duplicatePhaseTasks,
+			"duplicatePhaseCommands":         duplicatePhaseCommands,
+			"duplicateSupportingTasks":       duplicateSupportingTasks,
+			"resourcePolicy":                 validationResourcePolicy(allowedResourceClass),
+			"issueCount":                     0,
+			"issues":                         []Issue{},
 		}
 	}
 
@@ -230,74 +215,74 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 	if len(duplicatePhaseIDs) > 0 {
 		addIssue("duplicate_phase_id", "Validation matrix phase ids must be unique.", map[string]any{"ids": duplicatePhaseIDs})
 	}
-	if len(duplicatePhaseScripts) > 0 {
-		addIssue("duplicate_phase_script", "Validation matrix phase scripts must be unique.", map[string]any{"scripts": duplicatePhaseScripts})
+	if len(duplicatePhaseTasks) > 0 {
+		addIssue("duplicate_phase_task", "Validation matrix phase tasks must be unique.", map[string]any{"tasks": duplicatePhaseTasks})
 	}
 	for _, entry := range duplicatePhaseCommands {
 		addIssue("duplicate_phase_command", "Validation matrix phase commands must be unique within each phase.", entry)
 	}
-	if len(duplicateSupportingPackageScripts) > 0 {
-		addIssue("duplicate_supporting_package_script", "Supporting package script classifications must be unique.", map[string]any{
-			"scripts": duplicateSupportingPackageScripts,
+	if len(duplicateSupportingTasks) > 0 {
+		addIssue("duplicate_supporting_task", "Supporting task classifications must be unique.", map[string]any{
+			"tasks": duplicateSupportingTasks,
 		})
 	}
 	for _, command := range matrixCommands {
-		if scripts[command] == "" {
-			addIssue("missing_package_script", "Validation matrix references a missing package script.", map[string]any{"command": command})
+		if taskCommands[command] == "" {
+			addIssue("missing_task", "Validation matrix references a missing task.", map[string]any{"command": command})
 		}
 	}
-	for _, entry := range supportingPackageScripts {
+	for _, entry := range supportingTasks {
 		if entry.Role == "" {
-			addIssue("supporting_package_script_role_missing", "Supporting package script classifications must declare a role.", map[string]any{"script": entry.Script})
+			addIssue("supporting_task_role_missing", "Supporting task classifications must declare a role.", map[string]any{"task": entry.Task})
 		}
 		if _, ok := validationResourceClassRanks[entry.ResourceClass]; !ok {
-			addIssue("supporting_package_script_resource_class_invalid", "Supporting package script classifications must declare a valid resource class.", map[string]any{
-				"script":        entry.Script,
+			addIssue("supporting_task_resource_class_invalid", "Supporting task classifications must declare a valid resource class.", map[string]any{
+				"task":          entry.Task,
 				"role":          entry.Role,
 				"resourceClass": entry.ResourceClass,
 			})
 		}
 		if len(entry.CoveredBy) == 0 {
-			addIssue("supporting_package_script_coverage_missing", "Supporting package script classifications must declare coverage commands.", map[string]any{
-				"script": entry.Script,
-				"role":   entry.Role,
+			addIssue("supporting_task_coverage_missing", "Supporting task classifications must declare coverage commands.", map[string]any{
+				"task": entry.Task,
+				"role": entry.Role,
 			})
 			continue
 		}
 		if entry.DefaultBehavior == "" {
-			addIssue("supporting_package_script_behavior_missing", "Supporting package script classifications must describe default behavior.", map[string]any{
-				"script": entry.Script,
-				"role":   entry.Role,
+			addIssue("supporting_task_behavior_missing", "Supporting task classifications must describe default behavior.", map[string]any{
+				"task": entry.Task,
+				"role": entry.Role,
 			})
 		}
-		if scripts[entry.Script] == "" {
-			addIssue("missing_supporting_package_script", "Supporting package script classification references a missing package script.", map[string]any{
-				"script": entry.Script,
-				"role":   entry.Role,
+		if taskCommands[entry.Task] == "" {
+			addIssue("missing_supporting_task", "Supporting task classification references a missing task.", map[string]any{
+				"task": entry.Task,
+				"role": entry.Role,
 			})
 		}
 		for _, coveredBy := range entry.CoveredBy {
-			if scripts[coveredBy] == "" {
-				addIssue("supporting_package_script_coverage_missing", "Supporting package script coverage must reference an existing package script.", map[string]any{
-					"script":    entry.Script,
+			if taskCommands[coveredBy] == "" {
+				addIssue("supporting_task_coverage_missing", "Supporting task coverage must reference an existing task.", map[string]any{
+					"task":      entry.Task,
 					"role":      entry.Role,
 					"coveredBy": coveredBy,
 				})
 			}
 		}
-		reachableCoveredBy := supportingReachableCoverage[entry.Script]
+		reachableCoveredBy := supportingReachableCoverage[entry.Task]
 		if len(reachableCoveredBy) == 0 {
-			addIssue("supporting_package_script_coverage_unreachable", "Supporting package scripts must have at least one coveredBy command reachable through the validation matrix.", map[string]any{
-				"script":                       entry.Script,
+			addIssue("supporting_task_coverage_unreachable", "Supporting tasks must have at least one coveredBy command reachable through the validation matrix.", map[string]any{
+				"task":                         entry.Task,
 				"role":                         entry.Role,
 				"coveredBy":                    entry.CoveredBy,
 				"validationEntrypointCommands": validationEntrypointCommands,
 			})
 		}
-		reachableCoverageResourceClass := supportingCoverageResourceClass[entry.Script]
+		reachableCoverageResourceClass := supportingCoverageResourceClass[entry.Task]
 		if reachableCoverageResourceClass != "" && validationResourceClassRanks[reachableCoverageResourceClass] < validationResourceClassRanks[entry.ResourceClass] {
-			addIssue("supporting_package_script_coverage_resource_class_insufficient", "Supporting package script reachable coverage must be at least as strong as the script resource class.", map[string]any{
-				"script":                         entry.Script,
+			addIssue("supporting_task_coverage_resource_class_insufficient", "Supporting task reachable coverage must be at least as strong as the task resource class.", map[string]any{
+				"task":                           entry.Task,
 				"role":                           entry.Role,
 				"resourceClass":                  entry.ResourceClass,
 				"reachableCoverageResourceClass": reachableCoverageResourceClass,
@@ -305,9 +290,9 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 			})
 		}
 	}
-	if len(unclassifiedPackageScripts) > 0 {
-		addIssue("unclassified_package_script", "Every package script must be declared as a validation matrix command or supporting manual entrypoint.", map[string]any{
-			"scripts": unclassifiedPackageScripts,
+	if len(unclassifiedTasks) > 0 {
+		addIssue("unclassified_task", "Every task must be declared as a validation matrix command or supporting manual entrypoint.", map[string]any{
+			"tasks": unclassifiedTasks,
 		})
 	}
 	for _, track := range tracks {
@@ -345,7 +330,7 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		}
 	}
 	for _, phase := range validationPhases {
-		command := scripts[phase.Script]
+		command := taskCommands[phase.Task]
 		if command == "" {
 			continue
 		}
@@ -355,8 +340,8 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		}
 		missingSequences := validationMissingCommandSequences(command, requiredSequences)
 		if len(missingSequences) > 0 {
-			addIssue("phase_script_mismatch", "Validation phase package script must run its declared matrix phase.", map[string]any{
-				"scriptName":       phase.Script,
+			addIssue("phase_task_mismatch", "Validation phase task must run its declared matrix phase.", map[string]any{
+				"taskName":         phase.Task,
 				"phase":            phase.ID,
 				"resourceClass":    phase.ResourceClass,
 				"command":          command,
@@ -365,35 +350,21 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		}
 	}
 	for _, entrypoint := range aggregateEntrypoints {
-		command := scripts[entrypoint.Script]
+		command := taskCommands[entrypoint.Task]
 		if command == "" {
 			continue
 		}
 		requiredSequences := []string{"validation-matrix-check", "--run-all", "--allow-resource " + entrypoint.ResourceClass}
 		missingSequences := validationMissingCommandSequences(command, requiredSequences)
 		if len(missingSequences) > 0 {
-			addIssue("aggregate_script_mismatch", "Aggregate validation package script must run the declared matrix mode.", map[string]any{
-				"scriptName":       entrypoint.Script,
+			addIssue("aggregate_task_mismatch", "Aggregate validation task must run the declared matrix mode.", map[string]any{
+				"taskName":         entrypoint.Task,
 				"mode":             entrypoint.Mode,
 				"resourceClass":    entrypoint.ResourceClass,
 				"command":          command,
 				"missingSequences": missingSequences,
 			})
 		}
-	}
-	missingScriptFiles := []string{}
-	for _, path := range expectedScriptFiles {
-		if !fileExists(filepath.Join(root, filepath.FromSlash(path))) {
-			missingScriptFiles = append(missingScriptFiles, path)
-		}
-	}
-	if len(missingScriptFiles) > 0 {
-		addIssue("missing_script_file", "Required validation script files are missing.", map[string]any{"paths": missingScriptFiles})
-	}
-	if len(untrackedCheckScriptFileReferences) > 0 {
-		addIssue("untracked_check_script_file", "Package check scripts that run repository validation files must be listed in expectedScriptFiles.", map[string]any{
-			"references": untrackedCheckScriptFileReferences,
-		})
 	}
 	var selectedPhase any
 	phasesToRun := []ValidationPhase{}
@@ -502,38 +473,35 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		}
 	}
 	result := map[string]any{
-		"ok":                                 len(issues) == 0,
-		"projectRoot":                        root,
-		"taskRegistry":                       "go-native",
-		"longTermGoal":                       validationLongTermGoal,
-		"summary":                            validationSummary,
-		"tracks":                             tracks,
-		"validationPhases":                   validationPhases,
-		"aggregateValidationEntrypoints":     aggregateEntrypoints,
-		"phaseReachableCommands":             phaseReachableCommands,
-		"validationEntrypointCommands":       validationEntrypointCommands,
-		"matrixCommands":                     matrixCommands,
-		"supportingPackageScripts":           supportingPackageScripts,
-		"packageScriptClassifications":       packageScriptClassifications,
-		"unclassifiedPackageScripts":         unclassifiedPackageScripts,
-		"expectedScriptFiles":                expectedScriptFiles,
-		"packageCheckScriptFileReferences":   packageCheckScriptFileReferences,
-		"untrackedCheckScriptFileReferences": untrackedCheckScriptFileReferences,
-		"duplicateTrackIds":                  duplicateTrackIDs,
-		"duplicatePhaseIds":                  duplicatePhaseIDs,
-		"duplicatePhaseScripts":              duplicatePhaseScripts,
-		"duplicatePhaseCommands":             duplicatePhaseCommands,
-		"duplicateSupportingPackageScripts":  duplicateSupportingPackageScripts,
-		"resourcePolicy":                     validationResourcePolicy(allowedResourceClass),
-		"resourceState":                      resourceState,
-		"selectedPhase":                      selectedPhase,
-		"selectedPhases":                     validationPhaseIDs(phasesToRun),
-		"run":                                len(phasesToRun) > 0,
-		"runAll":                             options.RunAll,
-		"allowedResourceClass":               allowedResourceClass,
-		"runResults":                         runResults,
-		"issueCount":                         len(issues),
-		"issues":                             issues,
+		"ok":                             len(issues) == 0,
+		"projectRoot":                    root,
+		"taskRegistry":                   "go-native",
+		"longTermGoal":                   validationLongTermGoal,
+		"summary":                        validationSummary,
+		"tracks":                         tracks,
+		"validationPhases":               validationPhases,
+		"aggregateValidationEntrypoints": aggregateEntrypoints,
+		"phaseReachableCommands":         phaseReachableCommands,
+		"validationEntrypointCommands":   validationEntrypointCommands,
+		"matrixCommands":                 matrixCommands,
+		"supportingTasks":                supportingTasks,
+		"taskClassifications":            taskClassifications,
+		"unclassifiedTasks":              unclassifiedTasks,
+		"duplicateTrackIds":              duplicateTrackIDs,
+		"duplicatePhaseIds":              duplicatePhaseIDs,
+		"duplicatePhaseTasks":            duplicatePhaseTasks,
+		"duplicatePhaseCommands":         duplicatePhaseCommands,
+		"duplicateSupportingTasks":       duplicateSupportingTasks,
+		"resourcePolicy":                 validationResourcePolicy(allowedResourceClass),
+		"resourceState":                  resourceState,
+		"selectedPhase":                  selectedPhase,
+		"selectedPhases":                 validationPhaseIDs(phasesToRun),
+		"run":                            len(phasesToRun) > 0,
+		"runAll":                         options.RunAll,
+		"allowedResourceClass":           allowedResourceClass,
+		"runResults":                     runResults,
+		"issueCount":                     len(issues),
+		"issues":                         issues,
 	}
 	if selectedPhase == nil {
 		result["selectedPhase"] = nil
@@ -543,55 +511,54 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 
 func DefaultValidationMatrixDefinition() ValidationMatrixDefinition {
 	tracks := []ValidationTrack{
-		{ID: "p0-delivery-stability", Objective: "Keep the MCP hardening branch shippable and bounded.", DefaultBehavior: "Run lightweight checks first, classify every package script, then serial heavy validation when memory allows.", Acceptance: []string{"check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test", "check:readme-commands", "check:readme-commands-self-test", "check:lightweight", "check:all", "check:publication", "check:publication-self-test", "test", "smoke"}},
-		{ID: "p0-doc-command-boundary", Objective: "Keep localized README validation commands synchronized with package scripts.", DefaultBehavior: "Fail lightweight validation when README command surfaces drift or reference missing package scripts.", Acceptance: []string{"check:readme-commands", "check:readme-commands-self-test"}},
+		{ID: "p0-delivery-stability", Objective: "Keep the MCP hardening branch shippable and bounded.", DefaultBehavior: "Run lightweight checks first, classify every task, then serial heavy validation when memory allows.", Acceptance: []string{"check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test", "check:readme-commands", "check:readme-commands-self-test", "check:lightweight", "check:all", "check:publication", "check:publication-self-test", "test", "smoke"}},
+		{ID: "p0-doc-command-boundary", Objective: "Keep localized README validation commands synchronized with tasks.", DefaultBehavior: "Fail lightweight validation when README command surfaces drift or reference missing tasks.", Acceptance: []string{"check:readme-commands", "check:readme-commands-self-test"}},
 		{ID: "p1-mcp-protocol-contract", Objective: "Keep MCP tools/list, tools/call, structuredContent, outputSchema, annotations, and error codes stable.", DefaultBehavior: "Treat structuredContent, outputSchema, annotations, error codes, and response metadata changes as protocol contract changes requiring unit, stdio smoke, and smoke-contract coverage.", Acceptance: []string{"check:smoke-contract", "check:smoke-contract-self-test", "test", "smoke"}},
 		{ID: "p1-agent-integration-readiness", Objective: "Keep real AI/agent clients able to discover safe entrypoints, control output size, diagnose providers, and recover from plan or tool failures.", DefaultBehavior: "Treat capabilities.list discovery, provider.health diagnostics, evidenceLevel and maxOutputTokens response-control arguments, risk annotations, summary evidence, recoverySummary hints, stdio agent decision simulation, dry-run plan gates, accepted plan retries, and idempotency replay keys as agent-facing contract changes.", Acceptance: []string{"check:agent-readiness", "check:agent-readiness-self-test", "check:smoke-contract", "test", "smoke"}},
-		{ID: "p0-workspace-boundary", Objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, absence of root external Node dependencies, archived metadata-only workspace package manifests, forbidden TypeScript toolchain/build/config/source surfaces, Go-native root build/test aliases, and root/workspace/package/chained package-script references stable.", DefaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, root external Node dependencies, package versions, archived metadata-only workspace package manifests, forbidden TypeScript toolchain dependencies, build:ts aliases, root TypeScript config files, package source/test/dist/config directories, Go-native root build/test aliases, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package package-script invocation references drift.", Acceptance: []string{"check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test"}},
+		{ID: "p0-workspace-boundary", Objective: "Keep package manager, root type=module, Node engine, lockfile, workspace selector, absence of root external Node dependencies, archived metadata-only workspace package manifests, forbidden TypeTask toolchain/build/config/source surfaces, Go-native root build/test aliases, and root/workspace/package/chained task references stable.", DefaultBehavior: "Fail lightweight validation when package manager, root type=module, Node engine, workspace shape, root external Node dependencies, package versions, archived metadata-only workspace package manifests, forbidden TypeTask toolchain dependencies, build:ts aliases, root TypeTask config files, package source/test/dist/config directories, Go-native root build/test aliases, direct/chained/filtered-pnpm-exec/pnpm-dir/powershell-command script file references, or root/workspace/package task invocation references drift.", Acceptance: []string{"check:workspace", "check:workspace-self-test", "check:script-references", "check:script-references-self-test"}},
 		{ID: "p2-install-diagnostics", Objective: "Keep local client install, rollback, server-entry detection, and config diagnostics machine-readable.", DefaultBehavior: "Preserve Go install, rollback, server-entry detection, configStatus, issues, warnings, nextActions, strict-mode failures, Codex TOML target diagnostics, agent session runtime process diagnostics, bounded process previews, sessionReadinessStatus, duplicate runtime process warnings, currentSessionToolListInspected=false evidence, caller-supplied client tool-list evidence, required client surface tools, missing client surface tools, namespace observed evidence, and Go installer/checker status and evidence shapes.", Acceptance: []string{"smoke:install-rollback", "check:client-config", "check:client-config-self-test", "check:agent-session-self-test", "check:install-diagnostics-contract", "check:install-diagnostics-contract-self-test"}},
 		{ID: "p3-provider-host-stability", Objective: "Keep Windows Host, DOM, Maa, UIA, screenshot, and minimized-window behavior observable and recoverable.", DefaultBehavior: "Preserve provider.health diagnostics, Go in-process Windows Host status evidence, DOM and Maa provider health, native Go window/clipboard/screenshot/UIA probes, captureReliable/fallbackRequired reliability fields, bounded recovery hints, minimized-window policy, and provider smoke entrypoints before action fallback.", Acceptance: []string{"check:provider-host-contract", "check:provider-host-contract-self-test", "smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action", "smoke:minimized-window", "smoke:dom-provider", "smoke:maa-provider", "smoke:maa-native-health", "smoke:maa-native-win32"}},
 		{ID: "p4-workflow-recovery", Objective: "Keep automation.step and workflow.run plan identity, replay, audit, and recovery patch behavior resumable.", DefaultBehavior: "Preserve plan identity, replay, audit behavior, recovery patch behavior, summary evidence, and inner recovery workflow patch hints before requiring debug output.", Acceptance: []string{"check:workflow-recovery-contract", "check:workflow-recovery-contract-self-test", "test", "smoke:optional", "smoke"}},
 		{ID: "p5-publication-boundary", Objective: "Keep public repository contents and package metadata free of local evidence, machine paths, client backups, secrets, agent instructions, and publish-surface drift.", DefaultBehavior: "Fail fast when tracked docs, ignored internal paths, workspace package privacy, archived package manifests, public entrypoints, publish metadata, or package surface boundaries drift.", Acceptance: []string{"check:publication", "check:publication-self-test"}},
 	}
 	phases := []ValidationPhase{
-		{ID: "lightweight", Script: "check:lightweight", ResourceClass: "low", Cadence: "every change", Commands: []string{"check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace-self-test", "check:workspace", "check:script-references-self-test", "check:script-references", "check:smoke-contract-self-test", "check:smoke-contract", "check:agent-readiness-self-test", "check:agent-readiness", "check:workflow-recovery-contract-self-test", "check:workflow-recovery-contract", "check:provider-host-contract-self-test", "check:provider-host-contract", "check:readme-commands-self-test", "check:readme-commands", "check:client-config-self-test", "check:agent-session-self-test", "check:install-diagnostics-contract-self-test", "check:install-diagnostics-contract", "check:publication-self-test", "check:publication", "check:client-config"}},
-		{ID: "go-unit", Script: "check:go-unit", ResourceClass: "medium", Cadence: "before commit", Commands: []string{"build", "test"}},
-		{ID: "core-smoke", Script: "check:core-smoke", ResourceClass: "medium", Cadence: "before handoff", Commands: []string{"smoke", "smoke:install-rollback", "smoke:optional"}},
-		{ID: "host-provider-smoke", Script: "check:host-provider", ResourceClass: "high", Cadence: "before release or provider changes", Commands: []string{"smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action", "smoke:minimized-window", "smoke:dom-provider", "smoke:maa-provider", "smoke:maa-native-health", "smoke:maa-native-win32"}},
+		{ID: "lightweight", Task: "check:lightweight", ResourceClass: "low", Cadence: "every change", Commands: []string{"check:validation-matrix", "check:validation-self-test", "check:diff-whitespace", "check:workspace-self-test", "check:workspace", "check:script-references-self-test", "check:script-references", "check:smoke-contract-self-test", "check:smoke-contract", "check:agent-readiness-self-test", "check:agent-readiness", "check:workflow-recovery-contract-self-test", "check:workflow-recovery-contract", "check:provider-host-contract-self-test", "check:provider-host-contract", "check:readme-commands-self-test", "check:readme-commands", "check:client-config-self-test", "check:agent-session-self-test", "check:install-diagnostics-contract-self-test", "check:install-diagnostics-contract", "check:publication-self-test", "check:publication", "check:client-config"}},
+		{ID: "go-unit", Task: "check:go-unit", ResourceClass: "medium", Cadence: "before commit", Commands: []string{"build", "test"}},
+		{ID: "core-smoke", Task: "check:core-smoke", ResourceClass: "medium", Cadence: "before handoff", Commands: []string{"smoke", "smoke:install-rollback", "smoke:optional"}},
+		{ID: "host-provider-smoke", Task: "check:host-provider", ResourceClass: "high", Cadence: "before release or provider changes", Commands: []string{"smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action", "smoke:minimized-window", "smoke:dom-provider", "smoke:maa-provider", "smoke:maa-native-health", "smoke:maa-native-win32"}},
 	}
-	aggregates := []ValidationAggregateEntrypoint{{ID: "all", Script: "check:all", ResourceClass: "high", Mode: "run-all", Phases: validationPhaseIDs(phases)}}
-	supporting := []ValidationSupportingPackageScript{
-		{Script: "test:unit", Role: "test-alias", ResourceClass: "medium", CoveredBy: []string{"test"}, DefaultBehavior: "Manual unit-test alias for the canonical test command."},
-		{Script: "smoke:agent-lifecycle", Role: "core-smoke-subcase", ResourceClass: "medium", CoveredBy: []string{"smoke"}, DefaultBehavior: "Manual agent lifecycle smoke entrypoint; core smoke must retain agent lifecycle coverage."},
-		{Script: "smoke:maa-win32", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider", "smoke:maa-native-win32"}, DefaultBehavior: "Manual Maa Win32 provider variant for provider-specific investigation."},
-		{Script: "smoke:maa-action", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider"}, DefaultBehavior: "Manual Maa action provider variant for provider-specific investigation."},
-		{Script: "smoke:maa-workflow", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider", "smoke:optional"}, DefaultBehavior: "Manual Maa workflow provider variant for provider-specific investigation."},
-		{Script: "smoke:performance", Role: "manual-release-smoke", ResourceClass: "high", CoveredBy: []string{"smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"}, DefaultBehavior: "Manual performance smoke for release or regression investigation; it must not run inside lightweight validation."},
-		{Script: "start:agent", Role: "manual-agent-lifecycle", ResourceClass: "medium", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
-		{Script: "status:agent", Role: "manual-agent-lifecycle", ResourceClass: "low", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
-		{Script: "stop:agent", Role: "manual-agent-lifecycle", ResourceClass: "medium", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
-		{Script: "install:dev", Role: "manual-local-install", ResourceClass: "medium", CoveredBy: []string{"smoke:install-rollback"}, DefaultBehavior: "Manual local client install command covered by install/rollback smoke."},
-		{Script: "uninstall:dev", Role: "manual-local-install", ResourceClass: "medium", CoveredBy: []string{"smoke:install-rollback"}, DefaultBehavior: "Manual local client uninstall command covered by install/rollback smoke."},
-		{Script: "check:codex-config", Role: "manual-agent-client-diagnostic", ResourceClass: "low", CoveredBy: []string{"smoke:install-rollback", "check:client-config-self-test"}, DefaultBehavior: "Manual Codex TOML client diagnostic for the current machine; it must not run in generic lightweight validation because Codex config is local user state."},
-		{Script: "check:agent-session", Role: "manual-agent-client-diagnostic", ResourceClass: "low", CoveredBy: []string{"check:agent-session-self-test"}, DefaultBehavior: "Manual agent session diagnostic for the current machine; it reports config readiness, runtime process evidence, an explicit current-session tool-list inspection boundary, and optional caller-supplied client tool-list verification."},
+	aggregates := []ValidationAggregateEntrypoint{{ID: "all", Task: "check:all", ResourceClass: "high", Mode: "run-all", Phases: validationPhaseIDs(phases)}}
+	supporting := []ValidationSupportingTask{
+		{Task: "test:unit", Role: "test-alias", ResourceClass: "medium", CoveredBy: []string{"test"}, DefaultBehavior: "Manual unit-test alias for the canonical test command."},
+		{Task: "smoke:agent-lifecycle", Role: "core-smoke-subcase", ResourceClass: "medium", CoveredBy: []string{"smoke"}, DefaultBehavior: "Manual agent lifecycle smoke entrypoint; core smoke must retain agent lifecycle coverage."},
+		{Task: "smoke:maa-win32", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider", "smoke:maa-native-win32"}, DefaultBehavior: "Manual Maa Win32 provider variant for provider-specific investigation."},
+		{Task: "smoke:maa-action", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider"}, DefaultBehavior: "Manual Maa action provider variant for provider-specific investigation."},
+		{Task: "smoke:maa-workflow", Role: "provider-variant", ResourceClass: "high", CoveredBy: []string{"smoke:maa-provider", "smoke:optional"}, DefaultBehavior: "Manual Maa workflow provider variant for provider-specific investigation."},
+		{Task: "smoke:performance", Role: "manual-release-smoke", ResourceClass: "high", CoveredBy: []string{"smoke:native-go", "smoke:desktop-diagnostics", "smoke:uia-action"}, DefaultBehavior: "Manual performance smoke for release or regression investigation; it must not run inside lightweight validation."},
+		{Task: "start:agent", Role: "manual-agent-lifecycle", ResourceClass: "medium", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
+		{Task: "status:agent", Role: "manual-agent-lifecycle", ResourceClass: "low", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
+		{Task: "stop:agent", Role: "manual-agent-lifecycle", ResourceClass: "medium", CoveredBy: []string{"smoke:agent-lifecycle", "smoke"}, DefaultBehavior: "Manual agent lifecycle command; MCP adapter must not auto-start the HTTP agent."},
+		{Task: "install:dev", Role: "manual-local-install", ResourceClass: "medium", CoveredBy: []string{"smoke:install-rollback"}, DefaultBehavior: "Manual local client install command covered by install/rollback smoke."},
+		{Task: "uninstall:dev", Role: "manual-local-install", ResourceClass: "medium", CoveredBy: []string{"smoke:install-rollback"}, DefaultBehavior: "Manual local client uninstall command covered by install/rollback smoke."},
+		{Task: "check:codex-config", Role: "manual-agent-client-diagnostic", ResourceClass: "low", CoveredBy: []string{"smoke:install-rollback", "check:client-config-self-test"}, DefaultBehavior: "Manual Codex TOML client diagnostic for the current machine; it must not run in generic lightweight validation because Codex config is local user state."},
+		{Task: "check:agent-session", Role: "manual-agent-client-diagnostic", ResourceClass: "low", CoveredBy: []string{"check:agent-session-self-test"}, DefaultBehavior: "Manual agent session diagnostic for the current machine; it reports config readiness, runtime process evidence, an explicit current-session tool-list inspection boundary, and optional caller-supplied client tool-list verification."},
 	}
 	requirements := []ValidationTrackBehaviorRequirement{
-		{TrackID: "p0-delivery-stability", Markers: []string{"lightweight checks", "classify every package script", "serial heavy validation"}},
+		{TrackID: "p0-delivery-stability", Markers: []string{"lightweight checks", "classify every task", "serial heavy validation"}},
 		{TrackID: "p1-mcp-protocol-contract", Markers: []string{"structuredContent", "outputSchema", "annotations", "error codes"}},
 		{TrackID: "p1-agent-integration-readiness", Markers: []string{"capabilities.list", "provider.health", "evidenceLevel", "maxOutputTokens", "recoverySummary", "dry-run plan gates", "idempotency replay"}},
 		{TrackID: "p2-install-diagnostics", Markers: []string{"Go install", "server-entry detection", "configStatus", "issues, warnings, nextActions", "nextActions", "strict-mode", "Codex TOML", "agent session runtime process", "bounded process previews", "sessionReadinessStatus", "duplicate runtime process", "currentSessionToolListInspected=false", "caller-supplied client tool-list evidence", "required client surface tools", "missing client surface tools", "namespace observed evidence", "Go installer/checker"}},
 		{TrackID: "p3-provider-host-stability", Markers: []string{"provider.health", "Go in-process Windows Host status", "DOM", "Maa", "captureReliable/fallbackRequired", "smoke entrypoints"}},
 		{TrackID: "p4-workflow-recovery", Markers: []string{"plan identity", "replay", "audit", "recovery patch", "summary evidence", "inner recovery"}},
-		{TrackID: "p0-workspace-boundary", Markers: []string{"filtered-pnpm-exec", "pnpm-dir", "root/workspace/package", "Go-native root build/test aliases", "forbidden TypeScript toolchain", "archived metadata-only workspace package manifests"}},
+		{TrackID: "p0-workspace-boundary", Markers: []string{"filtered-pnpm-exec", "pnpm-dir", "root/workspace/package", "Go-native root build/test aliases", "forbidden TypeTask toolchain", "archived metadata-only workspace package manifests"}},
 		{TrackID: "p5-publication-boundary", Markers: []string{"workspace package privacy", "archived package manifests", "public entrypoints", "publish metadata"}},
 	}
 	return ValidationMatrixDefinition{
 		Tracks:                        tracks,
 		ValidationPhases:              phases,
 		AggregateValidationEntrypoint: aggregates,
-		SupportingPackageScripts:      supporting,
+		SupportingTasks:               supporting,
 		RequiredTrackBehaviorMarkers:  requirements,
-		ExpectedScriptFiles:           []string{},
 	}
 }
 
@@ -622,28 +589,6 @@ func validationTaskIDs(definitions []TaskDefinition) []string {
 		ids = append(ids, definition.ID)
 	}
 	return ids
-}
-
-func readValidationPackageScripts(path string) (map[string]string, []Issue) {
-	issues := []Issue{}
-	text, err := os.ReadFile(path)
-	if err != nil {
-		return map[string]string{}, []Issue{{"code": "json_parse_failed", "message": "Required JSON file could not be parsed.", "path": path, "error": err.Error()}}
-	}
-	text = bytes.TrimPrefix(text, []byte{0xEF, 0xBB, 0xBF})
-	var manifest map[string]any
-	if err := json.Unmarshal(text, &manifest); err != nil {
-		return map[string]string{}, []Issue{{"code": "json_parse_failed", "message": "Required JSON file could not be parsed.", "path": path, "error": err.Error()}}
-	}
-	scripts := map[string]string{}
-	if object, ok := manifest["scripts"].(map[string]any); ok {
-		for key, value := range object {
-			if text, ok := value.(string); ok {
-				scripts[key] = text
-			}
-		}
-	}
-	return scripts, issues
 }
 
 func validationResourcePolicy(allowedResourceClass string) map[string]any {
@@ -803,78 +748,43 @@ func validationParseJSONFileWithRetry(path string, attempts int, delay time.Dura
 	return nil, attempts, lastErr
 }
 
-func validationPackageCheckScriptFileReferences(scripts map[string]string) []map[string]any {
-	references := []map[string]any{}
-	for _, scriptName := range validationSortedKeys(scripts) {
-		if !strings.HasPrefix(scriptName, "check:") {
-			continue
-		}
-		for _, path := range validationExtractNodeScriptFileReferences(scripts[scriptName]) {
-			references = append(references, map[string]any{"scriptName": scriptName, "path": path})
-		}
-	}
-	return references
-}
-
-func validationExtractNodeScriptFileReferences(command string) []string {
-	fields := shellWords(command)
-	references := []string{}
-	for index, word := range fields {
-		executable := executableName(word)
-		if executable != "node" {
-			continue
-		}
-		for _, arg := range fields[index+1:] {
-			if strings.HasPrefix(arg, "-") {
-				continue
-			}
-			normalized := normalizeScriptPath(arg)
-			if strings.HasPrefix(normalized, "scripts/") && strings.HasSuffix(normalized, ".mjs") {
-				references = append(references, normalized)
-				break
-			}
-		}
-	}
-	return validationUniqueSorted(references)
-}
-
-func validationPackageScriptClassifications(packageScriptNames []string, supportingPackageScriptMap map[string]ValidationSupportingPackageScript, matrixCommands []string, validationEntrypointCommands []string, validationPhases []ValidationPhase, validationResourceClassByCommand map[string]string, supportingReachableCoverage map[string][]string, supportingCoverageResourceClass map[string]string) []map[string]any {
+func validationTaskClassifications(taskNames []string, supportingTaskMap map[string]ValidationSupportingTask, matrixCommands []string, validationEntrypointCommands []string, validationPhases []ValidationPhase, validationResourceClassByCommand map[string]string, supportingReachableCoverage map[string][]string, supportingCoverageResourceClass map[string]string) []map[string]any {
 	result := []map[string]any{}
-	for _, scriptName := range packageScriptNames {
-		if supporting, ok := supportingPackageScriptMap[scriptName]; ok {
-			reachableCoverageResourceClass := supportingCoverageResourceClass[scriptName]
+	for _, taskName := range taskNames {
+		if supporting, ok := supportingTaskMap[taskName]; ok {
+			reachableCoverageResourceClass := supportingCoverageResourceClass[taskName]
 			var coverageClass any
 			if reachableCoverageResourceClass != "" {
 				coverageClass = reachableCoverageResourceClass
 			}
 			result = append(result, map[string]any{
-				"script":                         scriptName,
+				"task":                           taskName,
 				"classification":                 supporting.Role,
 				"resourceClass":                  supporting.ResourceClass,
 				"coveredBy":                      supporting.CoveredBy,
-				"reachableCoveredBy":             supportingReachableCoverage[scriptName],
+				"reachableCoveredBy":             supportingReachableCoverage[taskName],
 				"reachableCoverageResourceClass": coverageClass,
 				"defaultBehavior":                supporting.DefaultBehavior,
 			})
 			continue
 		}
-		if validationContains(matrixCommands, scriptName) {
+		if validationContains(matrixCommands, taskName) {
 			coveredBy := []string{}
-			if validationContains(validationEntrypointCommands, scriptName) {
-				coveredBy = append(coveredBy, scriptName)
+			if validationContains(validationEntrypointCommands, taskName) {
+				coveredBy = append(coveredBy, taskName)
 			} else {
 				for _, phase := range validationPhases {
-					if validationContains(phase.Commands, scriptName) {
-						coveredBy = append(coveredBy, phase.Script)
+					if validationContains(phase.Commands, taskName) {
+						coveredBy = append(coveredBy, phase.Task)
 					}
 				}
 			}
-			resourceClass := validationResourceClassByCommand[scriptName]
+			resourceClass := validationResourceClassByCommand[taskName]
 			if resourceClass == "" {
 				resourceClass = "low"
 			}
 			result = append(result, map[string]any{
-				"script":          scriptName,
+				"task":            taskName,
 				"classification":  "validation-matrix",
 				"resourceClass":   resourceClass,
 				"coveredBy":       coveredBy,
@@ -883,37 +793,37 @@ func validationPackageScriptClassifications(packageScriptNames []string, support
 			continue
 		}
 		result = append(result, map[string]any{
-			"script":          scriptName,
+			"task":            taskName,
 			"classification":  "unclassified",
 			"resourceClass":   nil,
 			"coveredBy":       []string{},
-			"defaultBehavior": "Unclassified package scripts fail validation-matrix until assigned a validation or supporting role.",
+			"defaultBehavior": "Unclassified tasks fail validation-matrix until assigned a validation or supporting role.",
 		})
 	}
 	return result
 }
 
-func validationSupportingReachableCoverage(supporting []ValidationSupportingPackageScript, validationEntrypointCommands []string) map[string][]string {
+func validationSupportingReachableCoverage(supporting []ValidationSupportingTask, validationEntrypointCommands []string) map[string][]string {
 	result := map[string][]string{}
 	for _, entry := range supporting {
 		for _, coveredBy := range entry.CoveredBy {
 			if validationContains(validationEntrypointCommands, coveredBy) {
-				result[entry.Script] = append(result[entry.Script], coveredBy)
+				result[entry.Task] = append(result[entry.Task], coveredBy)
 			}
 		}
-		if result[entry.Script] == nil {
-			result[entry.Script] = []string{}
+		if result[entry.Task] == nil {
+			result[entry.Task] = []string{}
 		}
 	}
 	return result
 }
 
-func validationSupportingCoverageResourceClasses(supporting []ValidationSupportingPackageScript, reachable map[string][]string, resourceClassByCommand map[string]string) map[string]string {
+func validationSupportingCoverageResourceClasses(supporting []ValidationSupportingTask, reachable map[string][]string, resourceClassByCommand map[string]string) map[string]string {
 	result := map[string]string{}
 	for _, entry := range supporting {
 		bestRank := 0
 		bestClass := ""
-		for _, command := range reachable[entry.Script] {
+		for _, command := range reachable[entry.Task] {
 			class := resourceClassByCommand[command]
 			if class == "" {
 				class = "low"
@@ -923,7 +833,7 @@ func validationSupportingCoverageResourceClasses(supporting []ValidationSupporti
 				bestClass = class
 			}
 		}
-		result[entry.Script] = bestClass
+		result[entry.Task] = bestClass
 	}
 	return result
 }
@@ -931,13 +841,13 @@ func validationSupportingCoverageResourceClasses(supporting []ValidationSupporti
 func validationCommandResourceClasses(phases []ValidationPhase, aggregates []ValidationAggregateEntrypoint) map[string]string {
 	result := map[string]string{}
 	for _, phase := range phases {
-		result[phase.Script] = phase.ResourceClass
+		result[phase.Task] = phase.ResourceClass
 		for _, command := range phase.Commands {
 			result[command] = phase.ResourceClass
 		}
 	}
 	for _, aggregate := range aggregates {
-		result[aggregate.Script] = aggregate.ResourceClass
+		result[aggregate.Task] = aggregate.ResourceClass
 	}
 	return result
 }
@@ -984,10 +894,10 @@ func validationPhaseIDs(phases []ValidationPhase) []string {
 	return values
 }
 
-func validationPhaseScripts(phases []ValidationPhase) []string {
+func validationPhaseTasks(phases []ValidationPhase) []string {
 	values := make([]string, 0, len(phases))
 	for _, phase := range phases {
-		values = append(values, phase.Script)
+		values = append(values, phase.Task)
 	}
 	return values
 }
@@ -1008,10 +918,10 @@ func validationPhaseResourceClasses(phases []ValidationPhase) []string {
 	return values
 }
 
-func validationAggregateScripts(aggregates []ValidationAggregateEntrypoint) []string {
+func validationAggregateTasks(aggregates []ValidationAggregateEntrypoint) []string {
 	values := make([]string, 0, len(aggregates))
 	for _, aggregate := range aggregates {
-		values = append(values, aggregate.Script)
+		values = append(values, aggregate.Task)
 	}
 	return values
 }
@@ -1021,7 +931,7 @@ func validationAggregateSummary(aggregates []ValidationAggregateEntrypoint) []ma
 	for _, entrypoint := range aggregates {
 		result = append(result, map[string]any{
 			"id":            entrypoint.ID,
-			"script":        entrypoint.Script,
+			"task":          entrypoint.Task,
 			"resourceClass": entrypoint.ResourceClass,
 			"mode":          entrypoint.Mode,
 			"phaseCount":    len(entrypoint.Phases),
@@ -1030,15 +940,15 @@ func validationAggregateSummary(aggregates []ValidationAggregateEntrypoint) []ma
 	return result
 }
 
-func validationSupportingScriptNames(supporting []ValidationSupportingPackageScript) []string {
+func validationSupportingTaskNames(supporting []ValidationSupportingTask) []string {
 	values := make([]string, 0, len(supporting))
 	for _, entry := range supporting {
-		values = append(values, entry.Script)
+		values = append(values, entry.Task)
 	}
 	return values
 }
 
-func validationClassifiedPackageScriptCount(classifications []map[string]any) int {
+func validationClassifiedTaskCount(classifications []map[string]any) int {
 	count := 0
 	for _, entry := range classifications {
 		if entry["classification"] != "unclassified" {
@@ -1048,20 +958,20 @@ func validationClassifiedPackageScriptCount(classifications []map[string]any) in
 	return count
 }
 
-func validationSupportingReachableCoverageCount(supporting []ValidationSupportingPackageScript, reachable map[string][]string) int {
+func validationSupportingReachableCoverageCount(supporting []ValidationSupportingTask, reachable map[string][]string) int {
 	count := 0
 	for _, entry := range supporting {
-		if len(reachable[entry.Script]) > 0 {
+		if len(reachable[entry.Task]) > 0 {
 			count++
 		}
 	}
 	return count
 }
 
-func validationSupportingSufficientCoverageCount(supporting []ValidationSupportingPackageScript, coverageClass map[string]string) int {
+func validationSupportingSufficientCoverageCount(supporting []ValidationSupportingTask, coverageClass map[string]string) int {
 	count := 0
 	for _, entry := range supporting {
-		class := coverageClass[entry.Script]
+		class := coverageClass[entry.Task]
 		if class != "" && validationResourceClassRanks[class] >= validationResourceClassRanks[entry.ResourceClass] {
 			count++
 		}

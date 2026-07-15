@@ -33,13 +33,13 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			},
 			wantOK: true,
 			verify: func(t *testing.T, result map[string]any) {
-				if !validationMatrixMapSliceHasString(result, "validationPhases", "script", "check:lightweight") {
+				if !validationMatrixMapSliceHasString(result, "validationPhases", "task", "check:lightweight") {
 					t.Fatalf("describe missing check:lightweight phase: %#v", result["validationPhases"])
 				}
-				if !validationMatrixMapSliceHasString(result, "validationPhases", "script", "check:host-provider") {
+				if !validationMatrixMapSliceHasString(result, "validationPhases", "task", "check:host-provider") {
 					t.Fatalf("describe missing check:host-provider phase: %#v", result["validationPhases"])
 				}
-				if !validationMatrixMapSliceHasString(result, "aggregateValidationEntrypoints", "script", "check:all") {
+				if !validationMatrixMapSliceHasString(result, "aggregateValidationEntrypoints", "task", "check:all") {
 					t.Fatalf("describe missing check:all aggregate: %#v", result["aggregateValidationEntrypoints"])
 				}
 				if !validationMatrixStringFieldContains(result, "phaseReachableCommands", "check:diff-whitespace") {
@@ -58,11 +58,11 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				if validationMatrixInt(summary["phaseCount"]) != len(baseDefinition.ValidationPhases) {
 					t.Fatalf("phaseCount = %#v, want %d", summary["phaseCount"], len(baseDefinition.ValidationPhases))
 				}
-				if validationMatrixInt(summary["supportingPackageScriptReachableCoverageCount"]) != len(baseDefinition.SupportingPackageScripts) {
-					t.Fatalf("reachable supporting coverage count = %#v, want %d", summary["supportingPackageScriptReachableCoverageCount"], len(baseDefinition.SupportingPackageScripts))
+				if validationMatrixInt(summary["supportingTaskReachableCoverageCount"]) != len(baseDefinition.SupportingTasks) {
+					t.Fatalf("reachable supporting coverage count = %#v, want %d", summary["supportingTaskReachableCoverageCount"], len(baseDefinition.SupportingTasks))
 				}
-				if validationMatrixInt(summary["unclassifiedPackageScriptCount"]) != 0 {
-					t.Fatalf("unclassifiedPackageScriptCount = %#v, want 0", summary["unclassifiedPackageScriptCount"])
+				if validationMatrixInt(summary["unclassifiedTaskCount"]) != 0 {
+					t.Fatalf("unclassifiedTaskCount = %#v, want 0", summary["unclassifiedTaskCount"])
 				}
 			},
 		},
@@ -188,7 +188,7 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				return validationMatrixRemoveTask(tasks, "check:client-config")
 			},
 			writeExpected: true,
-			want:          []string{"missing_package_script"},
+			want:          []string{"missing_task"},
 		},
 		{
 			name: "unclassified task fails before phase execution",
@@ -196,10 +196,10 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				return append(tasks, TaskDefinition{ID: "smoke:unclassified", Executable: "go", Args: []string{"version"}, ResourceClass: "low"})
 			},
 			writeExpected: true,
-			want:          []string{"unclassified_package_script"},
+			want:          []string{"unclassified_task"},
 			verify: func(t *testing.T, result map[string]any) {
 				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
-					return issue["code"] == "unclassified_package_script" && slices.Contains(validationMatrixStringSlice(issue["scripts"]), "smoke:unclassified")
+					return issue["code"] == "unclassified_task" && slices.Contains(validationMatrixStringSlice(issue["tasks"]), "smoke:unclassified")
 				}) {
 					t.Fatalf("missing smoke:unclassified detail: %#v", result["issues"])
 				}
@@ -211,7 +211,7 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				return validationMatrixRemoveTask(tasks, "smoke:performance")
 			},
 			writeExpected: true,
-			want:          []string{"missing_supporting_package_script"},
+			want:          []string{"missing_supporting_task"},
 		},
 		{
 			name: "non-Go check task fails before phase execution",
@@ -222,61 +222,49 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				})
 			},
 			writeExpected: true,
-			want:          []string{"invalid_task_definition", "untracked_check_script_file"},
-			verify: func(t *testing.T, result map[string]any) {
-				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
-					for _, reference := range validationMatrixMapSlice(issue["references"]) {
-						if reference["scriptName"] == "check:workspace" && reference["path"] == "scripts/untracked-check.mjs" {
-							return true
-						}
-					}
-					return false
-				}) {
-					t.Fatalf("missing untracked reference detail: %#v", result["issues"])
-				}
-			},
+			want:          []string{"invalid_task_definition"},
 		},
 		{
-			name: "missing supporting package coverage fails",
+			name: "missing supporting task coverage fails",
 			definition: func() ValidationMatrixDefinition {
 				definition := DefaultValidationMatrixDefinition()
-				for index := range definition.SupportingPackageScripts {
-					if definition.SupportingPackageScripts[index].Script == "smoke:performance" {
-						definition.SupportingPackageScripts[index].CoveredBy = []string{"smoke:missing-performance-coverage"}
+				for index := range definition.SupportingTasks {
+					if definition.SupportingTasks[index].Task == "smoke:performance" {
+						definition.SupportingTasks[index].CoveredBy = []string{"smoke:missing-performance-coverage"}
 					}
 				}
 				return definition
 			},
 			writeExpected: true,
-			want:          []string{"supporting_package_script_coverage_missing"},
+			want:          []string{"supporting_task_coverage_missing"},
 		},
 		{
-			name: "unreachable supporting package coverage fails",
+			name: "unreachable supporting task coverage fails",
 			definition: func() ValidationMatrixDefinition {
 				definition := DefaultValidationMatrixDefinition()
-				for index := range definition.SupportingPackageScripts {
-					if definition.SupportingPackageScripts[index].Script == "smoke:performance" {
-						definition.SupportingPackageScripts[index].CoveredBy = []string{"smoke:agent-lifecycle"}
+				for index := range definition.SupportingTasks {
+					if definition.SupportingTasks[index].Task == "smoke:performance" {
+						definition.SupportingTasks[index].CoveredBy = []string{"smoke:agent-lifecycle"}
 					}
 				}
 				return definition
 			},
 			writeExpected: true,
-			want:          []string{"supporting_package_script_coverage_unreachable"},
+			want:          []string{"supporting_task_coverage_unreachable"},
 		},
 		{
-			name: "insufficient supporting package coverage resource class fails",
+			name: "insufficient supporting task coverage resource class fails",
 			definition: func() ValidationMatrixDefinition {
 				definition := DefaultValidationMatrixDefinition()
-				for index := range definition.SupportingPackageScripts {
-					if definition.SupportingPackageScripts[index].Script == "smoke:performance" {
-						definition.SupportingPackageScripts[index].CoveredBy = []string{"smoke"}
+				for index := range definition.SupportingTasks {
+					if definition.SupportingTasks[index].Task == "smoke:performance" {
+						definition.SupportingTasks[index].CoveredBy = []string{"smoke"}
 					}
 				}
 				return definition
 			},
 			writeExpected: true,
-			want:          []string{"supporting_package_script_coverage_resource_class_insufficient"},
+			want:          []string{"supporting_task_coverage_resource_class_insufficient"},
 		},
 		{
 			name: "matrix phase task mismatch fails",
@@ -286,7 +274,7 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				})
 			},
 			writeExpected: true,
-			want:          []string{"phase_script_mismatch"},
+			want:          []string{"phase_task_mismatch"},
 		},
 		{
 			name: "matrix aggregate task mismatch fails",
@@ -296,7 +284,7 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				})
 			},
 			writeExpected: true,
-			want:          []string{"aggregate_script_mismatch"},
+			want:          []string{"aggregate_task_mismatch"},
 		},
 		{
 			name: "unreachable track acceptance command fails",
@@ -323,14 +311,14 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			want:          []string{"duplicate_track_id", "duplicate_phase_id"},
 		},
 		{
-			name: "duplicate phase scripts fail",
+			name: "duplicate phase tasks fail",
 			definition: func() ValidationMatrixDefinition {
 				definition := DefaultValidationMatrixDefinition()
-				definition.ValidationPhases[len(definition.ValidationPhases)-1].Script = definition.ValidationPhases[2].Script
+				definition.ValidationPhases[len(definition.ValidationPhases)-1].Task = definition.ValidationPhases[2].Task
 				return definition
 			},
 			writeExpected: true,
-			want:          []string{"duplicate_phase_script"},
+			want:          []string{"duplicate_phase_task"},
 		},
 		{
 			name: "duplicate phase commands fail",
@@ -355,24 +343,6 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			},
 			writeExpected: true,
 			want:          []string{"track_default_behavior_marker_missing"},
-		},
-		{
-			name: "missing expected validation script files fail",
-			definition: func() ValidationMatrixDefinition {
-				definition := baseDefinition
-				definition.ExpectedScriptFiles = []string{"native/go/internal/devcheck/missing_validation_check.go"}
-				return definition
-			},
-			writeExpected: false,
-			want:          []string{"missing_script_file"},
-			verify: func(t *testing.T, result map[string]any) {
-				firstExpectedPath := "native/go/internal/devcheck/missing_validation_check.go"
-				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
-					return issue["code"] == "missing_script_file" && slices.Contains(validationMatrixStringSlice(issue["paths"]), firstExpectedPath)
-				}) {
-					t.Fatalf("missing expected script path %q in issues: %#v", firstExpectedPath, result["issues"])
-				}
-			},
 		},
 	}
 
@@ -467,7 +437,7 @@ func TestValidationMatrixCommandHelper(t *testing.T) {
 	}
 }
 
-func setupValidationMatrixRepo(t *testing.T, name string, definition ValidationMatrixDefinition, mutateTasks func([]TaskDefinition) []TaskDefinition, writeExpected bool) (string, []TaskDefinition) {
+func setupValidationMatrixRepo(t *testing.T, name string, _ ValidationMatrixDefinition, mutateTasks func([]TaskDefinition) []TaskDefinition, _ bool) (string, []TaskDefinition) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -476,11 +446,6 @@ func setupValidationMatrixRepo(t *testing.T, name string, definition ValidationM
 	tasks := DefaultTaskDefinitions()
 	if mutateTasks != nil {
 		tasks = mutateTasks(tasks)
-	}
-	if writeExpected {
-		for _, path := range definition.ExpectedScriptFiles {
-			writeText(t, filepath.Join(root, filepath.FromSlash(path)), "")
-		}
 	}
 	return root, tasks
 }
