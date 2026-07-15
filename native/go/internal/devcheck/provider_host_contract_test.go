@@ -165,7 +165,7 @@ func providerHostCompleteFiles() map[string]string {
 			"maa-pipeline-risk-block-ok",
 			"WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION",
 		}, "\n"),
-		"scripts/maa-native-health-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/maa_native_health.go": strings.Join([]string{
 			"maa-native-health-ok",
 			"nativeLoaded",
 		}, "\n"),

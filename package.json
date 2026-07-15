@@ -22,7 +22,7 @@
     "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",
     "smoke:dom-provider": "node scripts/dom-provider-smoke.mjs",
     "smoke:maa-provider": "node scripts/maa-provider-smoke.mjs",
-    "smoke:maa-native-health": "node scripts/maa-native-health-smoke.mjs",
+    "smoke:maa-native-health": "go -C native\\go run ./cmd/windows-control-smoke maa-native-health",
     "smoke:maa-native-win32": "node scripts/maa-native-win32-smoke.mjs",
     "smoke:maa-win32": "node scripts/maa-provider-smoke.mjs win32",
     "smoke:maa-action": "node scripts/maa-provider-smoke.mjs action",

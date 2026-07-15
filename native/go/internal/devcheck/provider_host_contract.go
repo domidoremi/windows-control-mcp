@@ -294,7 +294,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/maa-native-health-smoke.mjs",
+		Path: "native/go/internal/smoke/maa_native_health.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "maa-native-health",
