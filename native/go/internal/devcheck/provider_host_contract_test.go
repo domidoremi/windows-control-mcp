@@ -150,7 +150,7 @@ func providerHostCompleteFiles() map[string]string {
 			"uia-smoke-window-ready",
 			"action.click",
 		}, "\n"),
-		"scripts/minimized-window-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/minimized_window.go": strings.Join([]string{
 			"minimized-capture-policy-ok",
 			"minimized-window-focus-preflight-ok",
 			"minimized-window-restore-ok",

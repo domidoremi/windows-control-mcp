@@ -234,7 +234,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/minimized-window-smoke.mjs",
+		Path: "native/go/internal/smoke/minimized_window.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "minimized-capture-policy",

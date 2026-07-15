@@ -18,8 +18,21 @@ type WindowFixture struct {
 	waitErr error
 }
 
+type WindowFixtureOptions struct {
+	Title     string
+	Minimized bool
+}
+
 func StartWindowFixture(ctx context.Context, executable string, title string) (*WindowFixture, error) {
-	command := exec.CommandContext(ctx, executable, "fixture-window", "--title", title)
+	return StartWindowFixtureWithOptions(ctx, executable, WindowFixtureOptions{Title: title})
+}
+
+func StartWindowFixtureWithOptions(ctx context.Context, executable string, options WindowFixtureOptions) (*WindowFixture, error) {
+	arguments := []string{"fixture-window", "--title", options.Title}
+	if options.Minimized {
+		arguments = append(arguments, "--minimized")
+	}
+	command := exec.CommandContext(ctx, executable, arguments...)
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open window fixture stdout: %w", err)

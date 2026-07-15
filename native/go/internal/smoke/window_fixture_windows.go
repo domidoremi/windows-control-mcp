@@ -17,6 +17,7 @@ const (
 	fixtureCSHRedraw          = 0x0002
 	fixtureCSVRedraw          = 0x0001
 	fixtureSWShow             = 5
+	fixtureSWMinimize         = 6
 	fixtureWMDestroy          = 0x0002
 	fixtureWMClose            = 0x0010
 	fixtureWMTimer            = 0x0113
@@ -77,7 +78,8 @@ type fixtureMessage struct {
 	Private uint32
 }
 
-func RunFixtureWindow(title string) error {
+func RunFixtureWindow(options WindowFixtureOptions) error {
+	title := options.Title
 	className, err := syscall.UTF16PtrFromString(fmt.Sprintf("WindowsControlMcpSmoke_%d", os.Getpid()))
 	if err != nil {
 		return err
@@ -133,6 +135,9 @@ func RunFixtureWindow(title string) error {
 	}
 	fixtureShowWindow.Call(window, fixtureSWShow)
 	fixtureUpdateWindow.Call(window)
+	if options.Minimized {
+		fixtureShowWindow.Call(window, fixtureSWMinimize)
+	}
 	fixtureSetTimer.Call(window, 1, 60000, 0)
 	fmt.Fprintln(os.Stdout, "READY")
 

@@ -28,7 +28,7 @@
     "smoke:maa-action": "go -C native\\go run ./cmd/windows-control-smoke maa-provider action",
     "smoke:maa-workflow": "go -C native\\go run ./cmd/windows-control-smoke maa-provider workflow",
     "smoke:uia-action": "node scripts/uia-action-smoke.mjs",
-    "smoke:minimized-window": "node scripts/minimized-window-smoke.mjs",
+    "smoke:minimized-window": "go -C native\\go run ./cmd/windows-control-smoke minimized-window",
     "smoke:optional": "go -C native\\go run ./cmd/windows-control-smoke optional",
     "smoke:performance": "node scripts/performance-smoke.mjs",
     "start:agent": "go -C native\\go run ./cmd/windows-control-agent start",
