@@ -219,7 +219,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/uia-action-smoke.mjs",
+		Path: "native/go/internal/smoke/uia_action.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "uia-window-ready",

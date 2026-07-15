@@ -19,8 +19,9 @@ type WindowFixture struct {
 }
 
 type WindowFixtureOptions struct {
-	Title     string
-	Minimized bool
+	Title       string
+	Minimized   bool
+	UIAControls bool
 }
 
 func StartWindowFixture(ctx context.Context, executable string, title string) (*WindowFixture, error) {
@@ -31,6 +32,9 @@ func StartWindowFixtureWithOptions(ctx context.Context, executable string, optio
 	arguments := []string{"fixture-window", "--title", options.Title}
 	if options.Minimized {
 		arguments = append(arguments, "--minimized")
+	}
+	if options.UIAControls {
+		arguments = append(arguments, "--uia-controls")
 	}
 	command := exec.CommandContext(ctx, executable, arguments...)
 	stdout, err := command.StdoutPipe()

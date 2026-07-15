@@ -29,6 +29,8 @@ func main() {
 		os.Exit(runMaaNativeWin32(os.Args[2:]))
 	case "minimized-window":
 		os.Exit(runMinimizedWindow(os.Args[2:]))
+	case "uia-action":
+		os.Exit(runUIAAction(os.Args[2:]))
 	case "fixture-window":
 		os.Exit(runFixtureWindow(os.Args[2:]))
 	case "echo":
@@ -42,6 +44,36 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runUIAAction(args []string) int {
+	flags := flag.NewFlagSet("uia-action", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 2*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	fixtureExecutable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	events, err := smoke.RunUIAAction(ctx, *root, fixtureExecutable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "uia-action: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	for _, event := range events {
+		if err := encoder.Encode(event); err != nil {
+			fmt.Fprintf(os.Stderr, "encode uia-action event: %v\n", err)
+			return 2
+		}
+	}
+	return 0
 }
 
 func runMinimizedWindow(args []string) int {
@@ -109,10 +141,11 @@ func runFixtureWindow(args []string) int {
 	flags.SetOutput(os.Stderr)
 	title := flags.String("title", "Windows Control MCP Smoke", "fixture window title")
 	minimized := flags.Bool("minimized", false, "start the fixture minimized")
+	uiaControls := flags.Bool("uia-controls", false, "create UIA list and button controls")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if err := smoke.RunFixtureWindow(smoke.WindowFixtureOptions{Title: *title, Minimized: *minimized}); err != nil {
+	if err := smoke.RunFixtureWindow(smoke.WindowFixtureOptions{Title: *title, Minimized: *minimized, UIAControls: *uiaControls}); err != nil {
 		fmt.Fprintf(os.Stderr, "fixture-window: %v\n", err)
 		return 1
 	}
@@ -219,4 +252,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke optional [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-win32 [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke minimized-window [--root <repo-root>] [--timeout <duration>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke uia-action [--root <repo-root>] [--timeout <duration>]")
 }

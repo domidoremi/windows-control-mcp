@@ -14,15 +14,24 @@ const (
 	fixtureWSExTopmost        = 0x00000008
 	fixtureWSOverlappedWindow = 0x00CF0000
 	fixtureWSVisible          = 0x10000000
+	fixtureWSChild            = 0x40000000
+	fixtureWSVScroll          = 0x00200000
+	fixtureWSBorder           = 0x00800000
+	fixtureWSTabStop          = 0x00010000
+	fixtureLBSNotify          = 0x0001
 	fixtureCSHRedraw          = 0x0002
 	fixtureCSVRedraw          = 0x0001
 	fixtureSWShow             = 5
 	fixtureSWMinimize         = 6
 	fixtureWMDestroy          = 0x0002
 	fixtureWMClose            = 0x0010
+	fixtureWMCommand          = 0x0111
 	fixtureWMTimer            = 0x0113
 	fixtureWMLButtonUp        = 0x0202
+	fixtureLBAddString        = 0x0180
 	fixtureIDCArrow           = 32512
+	fixtureListControlID      = 1001
+	fixtureButtonControlID    = 1002
 )
 
 var (
@@ -39,6 +48,7 @@ var (
 	fixtureLoadCursorW      = fixtureUser32.NewProc("LoadCursorW")
 	fixturePostQuitMessage  = fixtureUser32.NewProc("PostQuitMessage")
 	fixtureSetTimer         = fixtureUser32.NewProc("SetTimer")
+	fixtureSendMessageW     = fixtureUser32.NewProc("SendMessageW")
 	fixtureShowWindow       = fixtureUser32.NewProc("ShowWindow")
 	fixtureTranslateMessage = fixtureUser32.NewProc("TranslateMessage")
 	fixtureUpdateWindow     = fixtureUser32.NewProc("UpdateWindow")
@@ -123,8 +133,8 @@ func RunFixtureWindow(options WindowFixtureOptions) error {
 		fixtureWSOverlappedWindow|fixtureWSVisible,
 		200,
 		200,
-		360,
-		180,
+		fixtureWindowWidth(options),
+		fixtureWindowHeight(options),
 		0,
 		0,
 		instance,
@@ -132,6 +142,12 @@ func RunFixtureWindow(options WindowFixtureOptions) error {
 	)
 	if window == 0 {
 		return fmt.Errorf("CreateWindowExW failed: %v", callErr)
+	}
+	if options.UIAControls {
+		if err := createFixtureUIAControls(window, instance, title); err != nil {
+			fixtureDestroyWindow.Call(window)
+			return err
+		}
 	}
 	fixtureShowWindow.Call(window, fixtureSWShow)
 	fixtureUpdateWindow.Call(window)
@@ -159,6 +175,18 @@ func RunFixtureWindow(options WindowFixtureOptions) error {
 
 func fixtureWindowProc(window uintptr, message uint32, wParam uintptr, lParam uintptr) uintptr {
 	switch message {
+	case fixtureWMCommand:
+		controlID := uint16(wParam & 0xffff)
+		notification := uint16((wParam >> 16) & 0xffff)
+		if controlID == fixtureButtonControlID && notification == 0 {
+			if fixtureClicked.CompareAndSwap(false, true) {
+				fmt.Fprintln(os.Stdout, "CLICKED")
+			}
+			fixtureDestroyWindow.Call(window)
+			return 0
+		}
+		result, _, _ := fixtureDefWindowProcW.Call(window, uintptr(message), wParam, lParam)
+		return result
 	case fixtureWMLButtonUp:
 		if fixtureClicked.CompareAndSwap(false, true) {
 			fmt.Fprintln(os.Stdout, "CLICKED")
@@ -175,4 +203,80 @@ func fixtureWindowProc(window uintptr, message uint32, wParam uintptr, lParam ui
 		result, _, _ := fixtureDefWindowProcW.Call(window, uintptr(message), wParam, lParam)
 		return result
 	}
+}
+
+func fixtureWindowWidth(options WindowFixtureOptions) uintptr {
+	if options.UIAControls {
+		return 460
+	}
+	return 360
+}
+
+func fixtureWindowHeight(options WindowFixtureOptions) uintptr {
+	if options.UIAControls {
+		return 300
+	}
+	return 180
+}
+
+func createFixtureUIAControls(parent uintptr, instance uintptr, title string) error {
+	listClass, err := syscall.UTF16PtrFromString("LISTBOX")
+	if err != nil {
+		return err
+	}
+	emptyText, err := syscall.UTF16PtrFromString("")
+	if err != nil {
+		return err
+	}
+	list, _, callErr := fixtureCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(listClass)),
+		uintptr(unsafe.Pointer(emptyText)),
+		fixtureWSChild|fixtureWSVisible|fixtureWSVScroll|fixtureWSBorder|fixtureLBSNotify,
+		16,
+		16,
+		410,
+		160,
+		parent,
+		fixtureListControlID,
+		instance,
+		0,
+	)
+	if list == 0 {
+		return fmt.Errorf("create UIA list fixture: %v", callErr)
+	}
+	for index := 0; index <= 80; index++ {
+		item, itemErr := syscall.UTF16PtrFromString(fmt.Sprintf("Item %d", index))
+		if itemErr != nil {
+			return itemErr
+		}
+		fixtureSendMessageW.Call(list, fixtureLBAddString, 0, uintptr(unsafe.Pointer(item)))
+	}
+
+	buttonClass, err := syscall.UTF16PtrFromString("BUTTON")
+	if err != nil {
+		return err
+	}
+	buttonText, err := syscall.UTF16PtrFromString("Close " + title)
+	if err != nil {
+		return err
+	}
+	button, _, callErr := fixtureCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(buttonClass)),
+		uintptr(unsafe.Pointer(buttonText)),
+		fixtureWSChild|fixtureWSVisible|fixtureWSTabStop,
+		16,
+		192,
+		410,
+		36,
+		parent,
+		fixtureButtonControlID,
+		instance,
+		0,
+	)
+	if button == 0 {
+		return fmt.Errorf("create UIA button fixture: %v", callErr)
+	}
+	return nil
 }

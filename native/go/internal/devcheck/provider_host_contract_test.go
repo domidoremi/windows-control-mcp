@@ -146,7 +146,7 @@ func providerHostCompleteFiles() map[string]string {
 			"desktop-diagnostics-provider-health-ok",
 			"assertWindowsGoEvidence",
 		}, "\n"),
-		"scripts/uia-action-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/uia_action.go": strings.Join([]string{
 			"uia-smoke-window-ready",
 			"action.click",
 		}, "\n"),
