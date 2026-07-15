@@ -11,7 +11,7 @@ import (
 
 const (
 	expectedGoModulePath = "github.com/domidoremi/windows-control-mcp/native-go"
-	expectedGoVersion    = "1.26"
+	expectedGoVersion    = "1.26.5"
 )
 
 var forbiddenLegacyWorkspacePaths = []string{

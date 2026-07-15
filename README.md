@@ -195,7 +195,7 @@ The project scope is local automation on trusted Windows desktops. It must not b
 ## Requirements
 
 - Windows 10 or Windows 11.
-- Go 1.26 or newer in the 1.26 toolchain line.
+- Go 1.26.5 or newer.
 - Claude Desktop or another stdio MCP client.
 
 ## Installation

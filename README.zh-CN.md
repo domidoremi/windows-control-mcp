@@ -196,7 +196,7 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 ## 环境要求
 
 - Windows 10 或 Windows 11。
-- Go 1.26 或更新的 1.26 toolchain。
+- Go 1.26.5 或更新版本。
 - Claude Desktop 或其他 stdio MCP 客户端。
 
 ## 安装

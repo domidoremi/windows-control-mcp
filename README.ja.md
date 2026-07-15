@@ -196,7 +196,7 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 ## 要件
 
 - Windows 10 または Windows 11。
-- Go 1.26 または 1.26 toolchain の更新版。
+- Go 1.26.5 以降。
 - Claude Desktop または他の stdio MCP クライアント。
 
 ## インストール
