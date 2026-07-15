@@ -349,11 +349,16 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			want:          []string{"track_default_behavior_marker_missing"},
 		},
 		{
-			name:          "missing expected validation script files fail",
+			name: "missing expected validation script files fail",
+			definition: func() ValidationMatrixDefinition {
+				definition := baseDefinition
+				definition.ExpectedScriptFiles = []string{"native/go/internal/devcheck/missing_validation_check.go"}
+				return definition
+			},
 			writeExpected: false,
 			want:          []string{"missing_script_file"},
 			verify: func(t *testing.T, result map[string]any) {
-				firstExpectedPath := baseDefinition.ExpectedScriptFiles[0]
+				firstExpectedPath := "native/go/internal/devcheck/missing_validation_check.go"
 				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
 					return issue["code"] == "missing_script_file" && slices.Contains(validationMatrixStringSlice(issue["paths"]), firstExpectedPath)
 				}) {

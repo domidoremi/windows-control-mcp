@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 )
 
-const ServerName = "windows-control-mcp"
+const ServerName = cliententry.ServerName
 
 var allowedProfiles = map[string]bool{
 	"desktop-auto": true,
@@ -20,27 +21,14 @@ var allowedProfiles = map[string]bool{
 	"dev-auto":     true,
 }
 
-var requiredServerEntryMarkers = []struct {
-	key     string
-	pattern string
-}{
-	{key: "nativeGoDirectory", pattern: `..\native\go`},
-	{key: "nativeGoEntrypoint", pattern: `cmd\windows-control-mcp-native\main.go`},
-}
-
-var alternateServerEntryMarkers = []string{
-	"go run ./cmd/windows-control-mcp-native",
-	"GO_COMMAND",
-	"run ./cmd/windows-control-mcp-native",
-}
-
 type InstallOptions struct {
-	Root       string
-	Apply      bool
-	Profile    string
-	ConfigPath string
-	ServerPath string
-	BackupDir  string
+	Root           string
+	Apply          bool
+	Profile        string
+	ConfigPath     string
+	EntrypointPath string
+	ServerPath     string
+	BackupDir      string
 }
 
 type UninstallOptions struct {
@@ -51,7 +39,11 @@ type UninstallOptions struct {
 }
 
 func Install(options InstallOptions) (map[string]any, error) {
-	paths, err := resolveInstallPaths(options.Root, options.ConfigPath, options.ServerPath, options.BackupDir)
+	entrypointPath := options.EntrypointPath
+	if entrypointPath == "" {
+		entrypointPath = options.ServerPath
+	}
+	paths, err := resolveInstallPaths(options.Root, options.ConfigPath, entrypointPath, options.BackupDir)
 	if err != nil {
 		return nil, err
 	}
@@ -62,31 +54,31 @@ func Install(options InstallOptions) (map[string]any, error) {
 	if !allowedProfiles[profile] {
 		return nil, fmt.Errorf("unsupported automation profile %q", profile)
 	}
-	goCommand, err := exec.LookPath("go")
-	if err != nil {
-		return nil, fmt.Errorf("resolve Go command from PATH: %w", err)
+	goResolution := cliententry.ResolveGoCommand()
+	if goResolution.LookupError != "" {
+		return nil, fmt.Errorf("resolve Go command from PATH: %s", goResolution.LookupError)
 	}
-	goCommand, _ = filepath.Abs(goCommand)
 
 	clientTarget := ClientTarget(paths.configPath)
 	if clientTarget["configFormat"] != "mcpServers-json" {
 		return nil, fmt.Errorf("install-client writes mcpServers JSON only; Codex uses TOML at %s; update [mcp_servers.windows-control-mcp] manually, then restart Codex or start a new Codex session", paths.configPath)
 	}
-	serverEntry := InspectServerEntry(paths.serverPath, goCommand)
+	serverEntry := cliententry.InspectEntrypoint(paths.entrypointPath, goResolution)
 	if serverEntry["exists"] != true {
-		return nil, fmt.Errorf("native Go MCP launcher is missing; restore scripts\\windows-control-mcp-native.cmd")
+		return nil, fmt.Errorf("native Go MCP entrypoint is missing; restore native/go/cmd/windows-control-mcp-native/main.go")
 	}
 	if serverEntry["valid"] != true {
 		missing := strings.Join(anyStringSlice(serverEntry["missingMarkers"]), ", ")
 		if missing == "" {
 			missing = "none"
 		}
-		return nil, fmt.Errorf("native Go MCP launcher is not a runnable stdio server entry; missing markers: %s; restore scripts\\windows-control-mcp-native.cmd", missing)
+		return nil, fmt.Errorf("native Go MCP entrypoint is not a runnable stdio server; missing markers: %s; restore native/go/cmd/windows-control-mcp-native/main.go", missing)
 	}
 
+	args := cliententry.CommandArgs(paths.nativeGoDir)
 	entry := map[string]any{
-		"command": paths.serverPath,
-		"args":    []string{},
+		"command": goResolution.Command,
+		"args":    args,
 		"env": map[string]any{
 			"WINDOWS_CONTROL_MCP_PROFILE": profile,
 		},
@@ -98,13 +90,14 @@ func Install(options InstallOptions) (map[string]any, error) {
 		"ok":           true,
 		"configPath":   paths.configPath,
 		"clientTarget": clientTarget,
-		"serverPath":   paths.serverPath,
-		"entryPath":    paths.serverPath,
+		"serverPath":   paths.entrypointPath,
+		"entryPath":    paths.entrypointPath,
+		"nativeGoDir":  paths.nativeGoDir,
 		"serverEntry":  serverEntry,
 		"runtime":      "native-go",
-		"command":      paths.serverPath,
-		"args":         []string{},
-		"goCommand":    goCommand,
+		"command":      goResolution.Command,
+		"args":         args,
+		"goCommand":    goResolution.Command,
 		"profile":      profile,
 	}
 	if !options.Apply {
@@ -224,100 +217,40 @@ func ClientTarget(configPath string) map[string]any {
 	}
 }
 
-func InspectServerEntry(path string, goCommand string) map[string]any {
-	missing := []string{}
-	for _, marker := range requiredServerEntryMarkers {
-		missing = append(missing, marker.key)
-	}
-	missing = append(missing, "launcherCommand")
-	status := map[string]any{
-		"path":                      path,
-		"runtime":                   "native-go-launcher",
-		"exists":                    false,
-		"isFile":                    false,
-		"sizeBytes":                 nil,
-		"valid":                     false,
-		"missingMarkers":            missing,
-		"readError":                 nil,
-		"goCommand":                 goCommand,
-		"goCommandResolvedFromPath": true,
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return status
-	}
-	status["exists"] = true
-	status["isFile"] = !info.IsDir()
-	if !info.IsDir() {
-		status["sizeBytes"] = info.Size()
-	}
-	if info.IsDir() || info.Size() <= 0 {
-		return status
-	}
-	text, err := os.ReadFile(path)
-	if err != nil {
-		status["readError"] = err.Error()
-		return status
-	}
-	missing = []string{}
-	content := string(text)
-	for _, marker := range requiredServerEntryMarkers {
-		if !strings.Contains(content, marker.pattern) {
-			missing = append(missing, marker.key)
-		}
-	}
-	launcherFound := false
-	for _, marker := range alternateServerEntryMarkers {
-		if strings.Contains(content, marker) {
-			launcherFound = true
-			break
-		}
-	}
-	if !launcherFound {
-		missing = append(missing, "launcherCommand")
-	}
-	status["missingMarkers"] = missing
-	status["valid"] = len(missing) == 0
-	return status
-}
-
 type installPaths struct {
-	root       string
-	configPath string
-	serverPath string
-	backupDir  string
+	root           string
+	configPath     string
+	nativeGoDir    string
+	entrypointPath string
+	backupDir      string
 }
 
-func resolveInstallPaths(root string, configPath string, serverPath string, backupDir string) (installPaths, error) {
-	if root == "" {
-		return installPaths{}, fmt.Errorf("repository root is required")
-	}
-	absoluteRoot, err := filepath.Abs(root)
+func resolveInstallPaths(root string, configPath string, entrypointPath string, backupDir string) (installPaths, error) {
+	entryPaths, err := cliententry.ResolvePaths(root, entrypointPath)
 	if err != nil {
-		return installPaths{}, fmt.Errorf("resolve repository root: %w", err)
+		return installPaths{}, err
 	}
 	if configPath == "" {
 		configPath = filepath.Join(os.Getenv("APPDATA"), "Claude", "claude_desktop_config.json")
 	}
-	if serverPath == "" {
-		serverPath = filepath.Join(absoluteRoot, "scripts", "windows-control-mcp-native.cmd")
-	}
 	if backupDir == "" {
-		backupDir = filepath.Join(absoluteRoot, "docs", "evidence", "client-config-backups")
+		backupDir = filepath.Join(entryPaths.Root, "docs", "evidence", "client-config-backups")
 	}
 	configPath, err = filepath.Abs(configPath)
 	if err != nil {
 		return installPaths{}, fmt.Errorf("resolve config path: %w", err)
 	}
-	serverPath, err = filepath.Abs(serverPath)
-	if err != nil {
-		return installPaths{}, fmt.Errorf("resolve server path: %w", err)
-	}
 	backupDir, err = filepath.Abs(backupDir)
 	if err != nil {
 		return installPaths{}, fmt.Errorf("resolve backup directory: %w", err)
 	}
-	return installPaths{root: filepath.Clean(absoluteRoot), configPath: filepath.Clean(configPath), serverPath: filepath.Clean(serverPath), backupDir: filepath.Clean(backupDir)}, nil
+	return installPaths{
+		root:           entryPaths.Root,
+		configPath:     filepath.Clean(configPath),
+		nativeGoDir:    entryPaths.NativeGoDir,
+		entrypointPath: entryPaths.EntrypointPath,
+		backupDir:      filepath.Clean(backupDir),
+	}, nil
 }
 
 func backupConfig(configPath string, backupDir string, prefix string) (string, error) {

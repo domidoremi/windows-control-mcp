@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 	"github.com/domidoremi/windows-control-mcp/native-go/internal/devcheck"
 	"github.com/domidoremi/windows-control-mcp/native-go/internal/devinstall"
 )
@@ -27,13 +28,19 @@ func RunInstallRollback(root string) (map[string]any, error) {
 	defer os.RemoveAll(runtimeDir)
 
 	configPath := filepath.Join(runtimeDir, "claude_desktop_config.json")
-	serverPath := filepath.Join(root, "scripts", "windows-control-mcp-native.cmd")
+	serverPath := filepath.Join(root, "native", "go", "cmd", "windows-control-mcp-native", "main.go")
+	nativeGoDir := filepath.Join(root, "native", "go")
+	goResolution := cliententry.ResolveGoCommand()
+	if goResolution.LookupError != "" {
+		return nil, fmt.Errorf("resolve Go command: %s", goResolution.LookupError)
+	}
+	expectedArgs := cliententry.CommandArgs(nativeGoDir)
 	backupDir := filepath.Join(runtimeDir, "backups")
 	installOptions := devinstall.InstallOptions{
-		Root:       root,
-		ConfigPath: configPath,
-		ServerPath: serverPath,
-		BackupDir:  backupDir,
+		Root:           root,
+		ConfigPath:     configPath,
+		EntrypointPath: serverPath,
+		BackupDir:      backupDir,
 	}
 
 	installDryRun, err := devinstall.Install(installOptions)
@@ -91,7 +98,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if entry["command"] != serverPath || installRollbackSliceLen(entry["args"]) != 0 {
+	if entry["command"] != goResolution.Command || !installRollbackStringSliceEqual(entry["args"], expectedArgs) {
 		return nil, fmt.Errorf("unexpected installed entry: %#v", entry)
 	}
 	env, err := installRollbackObject(entry, "env")
@@ -103,24 +110,24 @@ func RunInstallRollback(root string) (map[string]any, error) {
 	}
 
 	configured := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{
-		Root:       root,
-		ConfigPath: configPath,
-		ServerPath: serverPath,
-		Strict:     true,
+		Root:           root,
+		ConfigPath:     configPath,
+		EntrypointPath: serverPath,
+		Strict:         true,
 	})
 	if err := installRollbackConfigured(configured, "desktop-auto"); err != nil {
 		return nil, fmt.Errorf("configured JSON diagnostic: %w", err)
 	}
 
 	codexConfigPath := filepath.Join(runtimeDir, "codex_config.toml")
-	if err := os.WriteFile(codexConfigPath, []byte(installRollbackCodexTOML(serverPath, "dev-auto")), 0o600); err != nil {
+	if err := os.WriteFile(codexConfigPath, []byte(installRollbackCodexTOML(goResolution.Command, expectedArgs, "dev-auto")), 0o600); err != nil {
 		return nil, fmt.Errorf("write Codex TOML fixture: %w", err)
 	}
 	codexCheck := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{
 		Root:            root,
 		Client:          "codex",
 		ConfigPath:      codexConfigPath,
-		ServerPath:      serverPath,
+		EntrypointPath:  serverPath,
 		ExpectedProfile: "dev-auto",
 		Strict:          true,
 	})
@@ -140,20 +147,14 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		{
 			"ProcessId":       2101,
 			"ParentProcessId": 2001,
-			"ExecutablePath":  `C:\Program Files\Go\bin\go.exe`,
-			"CommandLine":     "go run ./cmd/windows-control-mcp-native",
+			"ExecutablePath":  goResolution.Command,
+			"CommandLine":     fmt.Sprintf(`%q -C %q run %s`, goResolution.Command, nativeGoDir, cliententry.RunPackage),
 		},
 		{
 			"ProcessId":       2102,
 			"ParentProcessId": 2002,
 			"ExecutablePath":  `C:\Users\user\AppData\Local\Temp\go-build\windows-control-mcp-native.exe`,
 			"CommandLine":     `C:\Users\user\AppData\Local\Temp\go-build\windows-control-mcp-native.exe`,
-		},
-		{
-			"ProcessId":       2001,
-			"ParentProcessId": 1001,
-			"ExecutablePath":  `C:\Windows\System32\cmd.exe`,
-			"CommandLine":     fmt.Sprintf("cmd.exe /d /c %s", serverPath),
 		},
 	}); err != nil {
 		return nil, err
@@ -162,7 +163,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		Root:                root,
 		Client:              "codex",
 		ConfigPath:          codexConfigPath,
-		ServerPath:          serverPath,
+		EntrypointPath:      serverPath,
 		ProcessListPath:     processListPath,
 		ProcessPreviewLimit: 1,
 		Strict:              true,
@@ -181,7 +182,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		"runtimeProcessCount":               2,
 		"processPreviewLimit":               1,
 		"runtimeProcessListTruncated":       true,
-		"launcherProcessCount":              1,
+		"launcherProcessCount":              0,
 		"launcherProcessListTruncated":      false,
 		"currentSessionToolListInspected":   false,
 	}); err != nil {
@@ -215,7 +216,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		Root:               root,
 		Client:             "codex",
 		ConfigPath:         codexConfigPath,
-		ServerPath:         serverPath,
+		EntrypointPath:     serverPath,
 		ProcessListPath:    processListPath,
 		ClientToolListPath: clientToolListPath,
 		Strict:             true,
@@ -241,48 +242,48 @@ func RunInstallRollback(root string) (map[string]any, error) {
 	}
 
 	_, err = devinstall.Install(devinstall.InstallOptions{
-		Root:       root,
-		Apply:      true,
-		ConfigPath: codexConfigPath,
-		ServerPath: serverPath,
-		BackupDir:  backupDir,
+		Root:           root,
+		Apply:          true,
+		ConfigPath:     codexConfigPath,
+		EntrypointPath: serverPath,
+		BackupDir:      backupDir,
 	})
 	if err == nil || !strings.Contains(err.Error(), "writes mcpServers JSON only") {
 		return nil, fmt.Errorf("Codex install refusal error=%v", err)
 	}
 
 	legacyFullAutoPath := filepath.Join(runtimeDir, "legacy_full_auto.json")
-	if err := installRollbackWriteClientConfig(legacyFullAutoPath, serverPath, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "full-auto"}); err != nil {
+	if err := installRollbackWriteClientConfig(legacyFullAutoPath, goResolution.Command, expectedArgs, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "full-auto"}); err != nil {
 		return nil, err
 	}
-	legacyFullAuto := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: legacyFullAutoPath, ServerPath: serverPath, ExpectedProfile: "dev-auto", Strict: true})
+	legacyFullAuto := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: legacyFullAutoPath, EntrypointPath: serverPath, ExpectedProfile: "dev-auto", Strict: true})
 	if err := installRollbackConfigured(legacyFullAuto, "dev-auto"); err != nil || legacyFullAuto["trustedFullAuto"] != true {
 		return nil, fmt.Errorf("legacy full-auto diagnostic: result=%#v err=%v", legacyFullAuto, err)
 	}
 
 	trustedFullAutoPath := filepath.Join(runtimeDir, "trusted_full_auto.json")
-	if err := installRollbackWriteClientConfig(trustedFullAutoPath, serverPath, map[string]any{"WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO": "1"}); err != nil {
+	if err := installRollbackWriteClientConfig(trustedFullAutoPath, goResolution.Command, expectedArgs, map[string]any{"WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO": "1"}); err != nil {
 		return nil, err
 	}
-	trustedFullAuto := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: trustedFullAutoPath, ServerPath: serverPath, ExpectedProfile: "dev-auto", Strict: true})
+	trustedFullAuto := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: trustedFullAutoPath, EntrypointPath: serverPath, ExpectedProfile: "dev-auto", Strict: true})
 	if err := installRollbackConfigured(trustedFullAuto, "dev-auto"); err != nil || trustedFullAuto["trustedFullAuto"] != true {
 		return nil, fmt.Errorf("trusted full-auto diagnostic: result=%#v err=%v", trustedFullAuto, err)
 	}
 
 	if err := installRollbackWithPath(runtimeDir, func() error {
-		result := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath, Strict: true})
+		result := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, EntrypointPath: serverPath, Strict: true})
 		return assertStrictFailure(result, "go-command-unresolved", []string{"go_command_unresolved"}, []string{"fix-go-path"})
 	}); err != nil {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath, ExpectedProfile: "dev-auto", Strict: true}),
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, EntrypointPath: serverPath, ExpectedProfile: "dev-auto", Strict: true}),
 		"entry-invalid", []string{"profile_mismatch"}, []string{"reinstall-client-config"},
 	); err != nil {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: filepath.Join(runtimeDir, "missing", "client.json"), ServerPath: serverPath, Strict: true}),
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: filepath.Join(runtimeDir, "missing", "client.json"), EntrypointPath: serverPath, Strict: true}),
 		"missing-config", []string{"config_missing"}, []string{"install-client-config"},
 	); err != nil {
 		return nil, err
@@ -297,7 +298,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	stale := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: staleConfigPath, ServerPath: serverPath, Strict: true})
+	stale := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: staleConfigPath, EntrypointPath: serverPath, Strict: true})
 	if err := assertStrictFailure(stale, "entry-invalid", []string{"old_client_source_path"}, []string{"reinstall-client-config"}); err != nil || stale["clientConfigHasOldOpenClawPath"] != true {
 		return nil, fmt.Errorf("stale config diagnostic: result=%#v err=%v", stale, err)
 	}
@@ -307,7 +308,7 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: missingEntryPath, ServerPath: serverPath, Strict: true}),
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: missingEntryPath, EntrypointPath: serverPath, Strict: true}),
 		"missing-entry", []string{"entry_missing"}, []string{"install-client-config"},
 	); err != nil {
 		return nil, err
@@ -317,66 +318,78 @@ func RunInstallRollback(root string) (map[string]any, error) {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidConfigPath, ServerPath: serverPath, Strict: true}),
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidConfigPath, EntrypointPath: serverPath, Strict: true}),
 		"parse-error", []string{"config_parse_failed"}, nil,
 	); err != nil {
 		return nil, err
 	}
 
 	invalidProfilePath := filepath.Join(runtimeDir, "invalid_profile.json")
-	if err := installRollbackWriteClientConfig(invalidProfilePath, serverPath, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "manual"}); err != nil {
+	if err := installRollbackWriteClientConfig(invalidProfilePath, goResolution.Command, expectedArgs, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "manual"}); err != nil {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidProfilePath, ServerPath: serverPath, Strict: true}),
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidProfilePath, EntrypointPath: serverPath, Strict: true}),
 		"entry-invalid", []string{"profile_invalid"}, []string{"reinstall-client-config"},
 	); err != nil {
 		return nil, err
 	}
 
-	missingExpectedServerPath := filepath.Join(runtimeDir, "missing-server.cmd")
+	missingExpectedServerPath := filepath.Join(runtimeDir, "missing", "native", "go", "cmd", "windows-control-mcp-native", "main.go")
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: missingExpectedServerPath, Strict: true}),
-		"entry-invalid", []string{"server_missing", "command_mismatch"}, []string{"restore-native-launcher", "reinstall-client-config"},
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: configPath, EntrypointPath: missingExpectedServerPath, Strict: true}),
+		"entry-invalid", []string{"server_missing", "server_path_mismatch"}, []string{"restore-go-entrypoint", "reinstall-client-config"},
 	); err != nil {
 		return nil, err
 	}
+	missingEntryPaths, err := cliententry.ResolvePaths(root, missingExpectedServerPath)
+	if err != nil {
+		return nil, err
+	}
+	missingExpectedArgs := cliententry.CommandArgs(missingEntryPaths.NativeGoDir)
 	missingServerConfigPath := filepath.Join(runtimeDir, "missing_server.json")
-	if err := installRollbackWriteClientConfig(missingServerConfigPath, missingExpectedServerPath, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto"}); err != nil {
+	if err := installRollbackWriteClientConfig(missingServerConfigPath, goResolution.Command, missingExpectedArgs, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto"}); err != nil {
 		return nil, err
 	}
 	if err := assertStrictFailure(
-		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: missingServerConfigPath, ServerPath: missingExpectedServerPath, Strict: true}),
-		"server-missing", []string{"server_missing"}, []string{"restore-native-launcher"},
+		devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: missingServerConfigPath, EntrypointPath: missingExpectedServerPath, Strict: true}),
+		"server-missing", []string{"server_missing"}, []string{"restore-go-entrypoint"},
 	); err != nil {
 		return nil, err
 	}
 
-	invalidServerPath := filepath.Join(runtimeDir, "invalid-server.cmd")
-	if err := os.WriteFile(invalidServerPath, []byte("echo not an MCP stdio server entry\n"), 0o600); err != nil {
+	invalidServerPath := filepath.Join(runtimeDir, "invalid", "native", "go", "cmd", "windows-control-mcp-native", "main.go")
+	if err := os.MkdirAll(filepath.Dir(invalidServerPath), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(invalidServerPath, []byte("package main\n"), 0o600); err != nil {
 		return nil, err
 	}
 	invalidInstallConfigPath := filepath.Join(runtimeDir, "invalid_install.json")
-	_, invalidInstallErr := devinstall.Install(devinstall.InstallOptions{Root: root, Apply: true, ConfigPath: invalidInstallConfigPath, ServerPath: invalidServerPath, BackupDir: backupDir})
-	if invalidInstallErr == nil || !strings.Contains(invalidInstallErr.Error(), "not a runnable stdio server entry") {
-		return nil, fmt.Errorf("invalid launcher install error=%v", invalidInstallErr)
+	_, invalidInstallErr := devinstall.Install(devinstall.InstallOptions{Root: root, Apply: true, ConfigPath: invalidInstallConfigPath, EntrypointPath: invalidServerPath, BackupDir: backupDir})
+	if invalidInstallErr == nil || !strings.Contains(invalidInstallErr.Error(), "not a runnable stdio server") {
+		return nil, fmt.Errorf("invalid entrypoint install error=%v", invalidInstallErr)
 	}
 	if _, statErr := os.Stat(invalidInstallConfigPath); !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("invalid launcher install created config: %v", statErr)
+		return nil, fmt.Errorf("invalid entrypoint install created config: %v", statErr)
 	}
-	invalidServerConfigPath := filepath.Join(runtimeDir, "invalid_server.json")
-	if err := installRollbackWriteClientConfig(invalidServerConfigPath, invalidServerPath, map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto"}); err != nil {
+	invalidEntryPaths, err := cliententry.ResolvePaths(root, invalidServerPath)
+	if err != nil {
 		return nil, err
 	}
-	invalidServer := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidServerConfigPath, ServerPath: invalidServerPath, Strict: true})
-	if err := assertStrictFailure(invalidServer, "server-entry-invalid", []string{"server_entry_invalid"}, []string{"restore-native-launcher"}); err != nil {
+	invalidServerConfigPath := filepath.Join(runtimeDir, "invalid_server.json")
+	if err := installRollbackWriteClientConfig(invalidServerConfigPath, goResolution.Command, cliententry.CommandArgs(invalidEntryPaths.NativeGoDir), map[string]any{"WINDOWS_CONTROL_MCP_PROFILE": "desktop-auto"}); err != nil {
+		return nil, err
+	}
+	invalidServer := devcheck.CheckClientConfig(devcheck.ClientConfigOptions{Root: root, ConfigPath: invalidServerConfigPath, EntrypointPath: invalidServerPath, Strict: true})
+	if err := assertStrictFailure(invalidServer, "server-entry-invalid", []string{"server_entry_invalid"}, []string{"restore-go-entrypoint"}); err != nil {
 		return nil, err
 	}
 	invalidServerEntry, err := installRollbackObject(invalidServer, "serverEntry")
 	if err != nil {
 		return nil, err
 	}
-	if invalidServerEntry["exists"] != true || invalidServerEntry["valid"] != false || !installRollbackStringSliceContains(invalidServerEntry["missingMarkers"], "nativeGoDirectory") {
+	if invalidServerEntry["exists"] != true || invalidServerEntry["valid"] != false || !installRollbackStringSliceContains(invalidServerEntry["missingMarkers"], "mcpStdioServer") {
 		return nil, fmt.Errorf("invalid server entry evidence changed: %#v", invalidServerEntry)
 	}
 
@@ -576,10 +589,10 @@ func installRollbackWriteJSON(path string, value any) error {
 	return nil
 }
 
-func installRollbackWriteClientConfig(path string, command string, env map[string]any) error {
+func installRollbackWriteClientConfig(path string, command string, args []string, env map[string]any) error {
 	return installRollbackWriteClientEntry(path, map[string]any{
 		"command": command,
-		"args":    []string{},
+		"args":    args,
 		"env":     env,
 	})
 }
@@ -590,8 +603,16 @@ func installRollbackWriteClientEntry(path string, entry map[string]any) error {
 	})
 }
 
-func installRollbackCodexTOML(command string, profile string) string {
-	return fmt.Sprintf("[mcp_servers.windows-control-mcp]\ntype = 'stdio'\ncommand = %q\nargs = []\n\n[mcp_servers.windows-control-mcp.env]\nWINDOWS_CONTROL_MCP_PROFILE = %q\n", command, profile)
+func installRollbackCodexTOML(command string, args []string, profile string) string {
+	quotedArgs := make([]string, 0, len(args))
+	for _, arg := range args {
+		quotedArgs = append(quotedArgs, installRollbackTOMLQuote(arg))
+	}
+	return fmt.Sprintf("[mcp_servers.windows-control-mcp]\ntype = 'stdio'\ncommand = %s\nargs = [%s]\n\n[mcp_servers.windows-control-mcp.env]\nWINDOWS_CONTROL_MCP_PROFILE = %s\n", installRollbackTOMLQuote(command), strings.Join(quotedArgs, ", "), installRollbackTOMLQuote(profile))
+}
+
+func installRollbackTOMLQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
 func installRollbackWithPath(path string, run func() error) error {

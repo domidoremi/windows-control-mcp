@@ -40,7 +40,7 @@
     "check:codex-config": "go -C native\\go run ./cmd/windows-control-dev client-config-check --client codex",
     "check:agent-session": "go -C native\\go run ./cmd/windows-control-dev agent-session-check",
     "check:agent-session-self-test": "go -C native\\go test ./internal/devcheck -run TestAgentSessionCheckContract",
-    "check:client-config-parity-self-test": "go -C native\\go test ./internal/devcheck -run TestClientConfigCheckContract",
+    "check:client-config-self-test": "go -C native\\go test ./internal/devcheck -run TestClientConfigCheckContract",
     "check:install-diagnostics-contract": "go -C native\\go run ./cmd/windows-control-dev install-diagnostics-contract-check",
     "check:install-diagnostics-contract-self-test": "go -C native\\go test ./internal/devcheck -run TestInstallDiagnosticsContractCheckContract",
     "check:agent-readiness": "go -C native\\go run ./cmd/windows-control-dev agent-readiness-check",

@@ -6,19 +6,21 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 )
 
 func TestInstallDryRunAndApply(t *testing.T) {
 	root := t.TempDir()
 	configPath := filepath.Join(root, "client", "claude_desktop_config.json")
-	serverPath := writeValidLauncher(t, root)
+	serverPath := writeValidEntrypoint(t, root)
 	backupDir := filepath.Join(root, "backups")
 
 	dryRun, err := Install(InstallOptions{
-		Root:       root,
-		ConfigPath: configPath,
-		ServerPath: serverPath,
-		BackupDir:  backupDir,
+		Root:           root,
+		ConfigPath:     configPath,
+		EntrypointPath: serverPath,
+		BackupDir:      backupDir,
 	})
 	if err != nil {
 		t.Fatalf("Install dry-run: %v", err)
@@ -70,7 +72,7 @@ func TestInstallDryRunAndApply(t *testing.T) {
 		t.Fatalf("existing MCP server was not preserved: %#v", servers)
 	}
 	entry := objectValue(t, servers, ServerName)
-	if entry["command"] != serverPath || len(anySliceValue(t, entry, "args")) != 0 {
+	if entry["command"] != installed["goCommand"] || !stringValuesEqual(anySliceValue(t, entry, "args"), cliententry.CommandArgs(filepath.Join(root, "native", "go"))) {
 		t.Fatalf("unexpected installed entry: %#v", entry)
 	}
 	env := objectValue(t, entry, "env")
@@ -135,11 +137,14 @@ func TestUninstallDryRunApplyAndMissingConfig(t *testing.T) {
 
 func TestInstallRejectsInvalidInputs(t *testing.T) {
 	root := t.TempDir()
-	validServerPath := writeValidLauncher(t, root)
+	validServerPath := writeValidEntrypoint(t, root)
 	tomlPath := filepath.Join(root, "config.toml")
-	invalidServerPath := filepath.Join(root, "invalid.cmd")
-	if err := os.WriteFile(invalidServerPath, []byte("echo invalid\n"), 0o600); err != nil {
-		t.Fatalf("write invalid launcher: %v", err)
+	invalidServerPath := filepath.Join(root, "invalid", "native", "go", "cmd", "windows-control-mcp-native", "main.go")
+	if err := os.MkdirAll(filepath.Dir(invalidServerPath), 0o755); err != nil {
+		t.Fatalf("create invalid entrypoint parent: %v", err)
+	}
+	if err := os.WriteFile(invalidServerPath, []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write invalid entrypoint: %v", err)
 	}
 
 	tests := []struct {
@@ -160,16 +165,16 @@ func TestInstallRejectsInvalidInputs(t *testing.T) {
 			configPath: tomlPath,
 		},
 		{
-			name:       "missing launcher",
-			options:    InstallOptions{Root: root, Apply: true, ConfigPath: filepath.Join(root, "missing-launcher.json"), ServerPath: filepath.Join(root, "missing.cmd")},
-			wantError:  "launcher is missing",
-			configPath: filepath.Join(root, "missing-launcher.json"),
+			name:       "missing entrypoint",
+			options:    InstallOptions{Root: root, Apply: true, ConfigPath: filepath.Join(root, "missing-entrypoint.json"), ServerPath: filepath.Join(root, "missing", "native", "go", "cmd", "windows-control-mcp-native", "main.go")},
+			wantError:  "entrypoint is missing",
+			configPath: filepath.Join(root, "missing-entrypoint.json"),
 		},
 		{
-			name:       "invalid launcher",
-			options:    InstallOptions{Root: root, Apply: true, ConfigPath: filepath.Join(root, "invalid-launcher.json"), ServerPath: invalidServerPath},
-			wantError:  "not a runnable stdio server entry",
-			configPath: filepath.Join(root, "invalid-launcher.json"),
+			name:       "invalid entrypoint",
+			options:    InstallOptions{Root: root, Apply: true, ConfigPath: filepath.Join(root, "invalid-entrypoint.json"), ServerPath: invalidServerPath},
+			wantError:  "not a runnable stdio server",
+			configPath: filepath.Join(root, "invalid-entrypoint.json"),
 		},
 	}
 
@@ -188,14 +193,29 @@ func TestInstallRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
-func writeValidLauncher(t *testing.T, root string) string {
+func writeValidEntrypoint(t *testing.T, root string) string {
 	t.Helper()
-	path := filepath.Join(root, "windows-control-mcp-native.cmd")
-	content := "@echo off\r\ncd /d %~dp0..\\native\\go\r\ngo run ./cmd/windows-control-mcp-native %*\r\nrem cmd\\windows-control-mcp-native\\main.go\r\n"
+	path := filepath.Join(root, "native", "go", "cmd", "windows-control-mcp-native", "main.go")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create entrypoint parent: %v", err)
+	}
+	content := "package main\nfunc main() { server := mcpstdio.New(nil, nil, nil); _ = server.Serve() }\n"
 	if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
-		t.Fatalf("write valid launcher: %v", err)
+		t.Fatalf("write valid entrypoint: %v", err)
 	}
 	return path
+}
+
+func stringValuesEqual(actual []any, expected []string) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	for index, value := range actual {
+		if value != expected[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(t *testing.T, path string, value map[string]any) {

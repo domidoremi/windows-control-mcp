@@ -64,7 +64,7 @@ func runInstallClient(args []string) int {
 	apply := false
 	profile := "desktop-auto"
 	configPath := ""
-	serverPath := ""
+	entrypointPath := ""
 	backupDir := ""
 	flags.BoolVar(&apply, "apply", apply, "write the client config")
 	flags.BoolVar(&apply, "Apply", apply, "apply alias")
@@ -72,8 +72,9 @@ func runInstallClient(args []string) int {
 	flags.StringVar(&profile, "Profile", profile, "profile alias")
 	flags.StringVar(&configPath, "config-path", configPath, "client config path")
 	flags.StringVar(&configPath, "ConfigPath", configPath, "client config path alias")
-	flags.StringVar(&serverPath, "server-path", serverPath, "native Go launcher path")
-	flags.StringVar(&serverPath, "ServerPath", serverPath, "native Go launcher path alias")
+	flags.StringVar(&entrypointPath, "entrypoint-path", entrypointPath, "native Go main.go entrypoint path")
+	flags.StringVar(&entrypointPath, "server-path", entrypointPath, "entrypoint path compatibility alias")
+	flags.StringVar(&entrypointPath, "ServerPath", entrypointPath, "entrypoint path compatibility alias")
 	flags.StringVar(&backupDir, "backup-dir", backupDir, "client config backup directory")
 	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
 		return 2
@@ -83,12 +84,12 @@ func runInstallClient(args []string) int {
 		return 2
 	}
 	result, err := devinstall.Install(devinstall.InstallOptions{
-		Root:       *root,
-		Apply:      apply,
-		Profile:    profile,
-		ConfigPath: configPath,
-		ServerPath: serverPath,
-		BackupDir:  backupDir,
+		Root:           *root,
+		Apply:          apply,
+		Profile:        profile,
+		ConfigPath:     configPath,
+		EntrypointPath: entrypointPath,
+		BackupDir:      backupDir,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "install-client: %v\n", err)
@@ -295,15 +296,16 @@ func runClientConfigCheck(args []string) int {
 	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
 	client := "auto"
 	configPath := ""
-	serverPath := ""
+	entrypointPath := ""
 	expectedProfile := ""
 	strict := false
 	flags.StringVar(&client, "client", client, "client target: auto, codex, or custom JSON config")
 	flags.StringVar(&client, "Client", client, "client target alias")
 	flags.StringVar(&configPath, "config-path", configPath, "client config path")
 	flags.StringVar(&configPath, "ConfigPath", configPath, "client config path alias")
-	flags.StringVar(&serverPath, "server-path", serverPath, "native Go launcher path")
-	flags.StringVar(&serverPath, "ServerPath", serverPath, "native Go launcher path alias")
+	flags.StringVar(&entrypointPath, "entrypoint-path", entrypointPath, "native Go main.go entrypoint path")
+	flags.StringVar(&entrypointPath, "server-path", entrypointPath, "entrypoint path compatibility alias")
+	flags.StringVar(&entrypointPath, "ServerPath", entrypointPath, "entrypoint path compatibility alias")
 	flags.StringVar(&expectedProfile, "expected-profile", expectedProfile, "expected WINDOWS_CONTROL_MCP_PROFILE")
 	flags.StringVar(&expectedProfile, "ExpectedProfile", expectedProfile, "expected profile alias")
 	flags.BoolVar(&strict, "strict", strict, "exit 1 when the client config is not OK")
@@ -315,7 +317,7 @@ func runClientConfigCheck(args []string) int {
 		Root:            *root,
 		Client:          client,
 		ConfigPath:      configPath,
-		ServerPath:      serverPath,
+		EntrypointPath:  entrypointPath,
 		Strict:          strict,
 		ExpectedProfile: expectedProfile,
 	})
@@ -400,7 +402,8 @@ func runAgentSessionCheck(args []string) int {
 	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
 	client := flags.String("client", "codex", "client target to inspect")
 	configPath := flags.String("config-path", "", "client config path")
-	serverPath := flags.String("server-path", "", "expected server launcher path")
+	entrypointPath := flags.String("entrypoint-path", "", "expected native Go main.go entrypoint path")
+	serverPath := flags.String("server-path", "", "entrypoint path compatibility alias")
 	checkerOutputPath := flags.String("checker-output-json", "", "precomputed client-config diagnostic JSON")
 	processListPath := flags.String("process-list-json", "", "process list evidence JSON")
 	clientToolListPath := flags.String("client-tool-list-json", "", "client tool-list evidence JSON")
@@ -414,6 +417,7 @@ func runAgentSessionCheck(args []string) int {
 		Root:                *root,
 		Client:              *client,
 		ConfigPath:          *configPath,
+		EntrypointPath:      *entrypointPath,
 		ServerPath:          *serverPath,
 		CheckerOutputPath:   *checkerOutputPath,
 		ProcessListPath:     *processListPath,
@@ -455,7 +459,7 @@ func runAgentLifecycleSmoke(args []string) int {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  windows-control-dev install-client [--root <repo-root>] [--apply] [--profile <profile>] [--config-path <path>] [--server-path <path>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev install-client [--root <repo-root>] [--apply] [--profile <profile>] [--config-path <path>] [--entrypoint-path <main.go>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev uninstall-client [--root <repo-root>] [--apply] [--config-path <path>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev publication-check [--root <repo-root>]")
@@ -465,9 +469,9 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-diagnostics-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-readiness-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev script-reference-check [--root <repo-root>]")
-	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--server-path <path>] [--expected-profile <profile>] [--strict]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--entrypoint-path <main.go>] [--expected-profile <profile>] [--strict]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev validation-matrix-check [--root <repo-root>] [--phase <phase>] [--run] [--run-all] [--allow-resource <low|medium|high>] [--self-state-path <path>] [--describe]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
-	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--server-path <path>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--entrypoint-path <main.go>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-lifecycle-smoke [--root <repo-root>]")
 }

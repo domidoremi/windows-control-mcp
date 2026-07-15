@@ -169,9 +169,9 @@ var requiredInstallDiagnosticsMarkers = []MarkerRequirement{
 		Requirement: "install rollback smoke must validate server-entry-invalid diagnostics",
 	},
 	{
-		ID:          "restore-native-launcher",
-		Text:        `"restore-native-launcher"`,
-		Requirement: "install rollback smoke must direct native launcher repair instead of TypeScript rebuild",
+		ID:          "restore-go-entrypoint",
+		Text:        `"restore-go-entrypoint"`,
+		Requirement: "install rollback smoke must direct native Go entrypoint repair",
 	},
 	{
 		ID:          "strict-nonzero",

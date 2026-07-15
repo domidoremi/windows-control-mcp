@@ -162,7 +162,7 @@ func RunInstallRollback() {
 	_ = "profile_mismatch"
 	_ = "server-missing"
 	_ = "server-entry-invalid"
-	_ = "restore-native-launcher"
+	_ = "restore-go-entrypoint"
 }`
 
 func setupInstallDiagnosticsContractRepo(t *testing.T, name string, smokeText *string) string {

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 )
 
 func TestClientConfigCheckContract(t *testing.T) {
@@ -21,8 +23,9 @@ func TestClientConfigCheckContract(t *testing.T) {
 			name: "configured claude json client passes",
 			setup: func(t *testing.T, root string, serverPath string) ClientConfigOptions {
 				configPath := filepath.Join(root, "claude_desktop_config.json")
-				writeClientConfigJSON(t, configPath, serverPath, []string{}, "desktop-auto")
-				return ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath, Strict: true}
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigJSON(t, configPath, command, args, "desktop-auto")
+				return ClientConfigOptions{Root: root, ConfigPath: configPath, EntrypointPath: serverPath, Strict: true}
 			},
 			wantOK: true,
 			status: "configured",
@@ -39,7 +42,8 @@ func TestClientConfigCheckContract(t *testing.T) {
 			name: "custom json target keeps custom target metadata",
 			setup: func(t *testing.T, root string, serverPath string) ClientConfigOptions {
 				configPath := filepath.Join(root, "custom", "mcp.json")
-				writeClientConfigJSON(t, configPath, serverPath, []string{}, "system-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigJSON(t, configPath, command, args, "system-auto")
 				return ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath, ExpectedProfile: "system-auto"}
 			},
 			wantOK: true,
@@ -58,7 +62,8 @@ func TestClientConfigCheckContract(t *testing.T) {
 			name: "codex toml client target passes",
 			setup: func(t *testing.T, root string, serverPath string) ClientConfigOptions {
 				configPath := filepath.Join(root, ".codex", "config.toml")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "input-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "input-auto")
 				return ClientConfigOptions{Root: root, Client: "codex", ConfigPath: configPath, ServerPath: serverPath, ExpectedProfile: "input-auto"}
 			},
 			wantOK: true,
@@ -77,7 +82,8 @@ func TestClientConfigCheckContract(t *testing.T) {
 			name: "legacy full-auto profile normalizes to dev-auto",
 			setup: func(t *testing.T, root string, serverPath string) ClientConfigOptions {
 				configPath := filepath.Join(root, "claude_desktop_config.json")
-				writeClientConfigJSON(t, configPath, serverPath, []string{}, "full-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigJSON(t, configPath, command, args, "full-auto")
 				return ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath, ExpectedProfile: "dev-auto"}
 			},
 			wantOK: true,
@@ -102,11 +108,12 @@ func TestClientConfigCheckContract(t *testing.T) {
 			status: "entry-invalid",
 		},
 		{
-			name: "invalid launcher reports server-entry-invalid",
+			name: "invalid Go entrypoint reports server-entry-invalid",
 			setup: func(t *testing.T, root string, serverPath string) ClientConfigOptions {
-				writeText(t, serverPath, "@echo off\n")
+				writeText(t, serverPath, "package main\n")
 				configPath := filepath.Join(root, "claude_desktop_config.json")
-				writeClientConfigJSON(t, configPath, serverPath, []string{}, "desktop-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigJSON(t, configPath, command, args, "desktop-auto")
 				return ClientConfigOptions{Root: root, ConfigPath: configPath, ServerPath: serverPath}
 			},
 			want:   []string{"server_entry_invalid"},
@@ -171,15 +178,25 @@ func setupClientConfigRepo(t *testing.T, name string) (string, string) {
 	root := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	writeText(t, filepath.Join(root, "package.json"), "{}\n")
 	writeText(t, filepath.Join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
-	serverPath := filepath.Join(root, "scripts", "windows-control-mcp-native.cmd")
+	serverPath := filepath.Join(root, "native", "go", "cmd", "windows-control-mcp-native", "main.go")
 	writeText(t, serverPath, strings.Join([]string{
-		"@echo off",
-		`set "NATIVE_GO_DIR=%~dp0..\native\go"`,
-		"rem cmd\\windows-control-mcp-native\\main.go",
-		"go run ./cmd/windows-control-mcp-native %*",
+		"package main",
+		"func main() {",
+		"  server := mcpstdio.New(nil, nil, nil)",
+		"  _ = server.Serve()",
+		"}",
 		"",
 	}, "\n"))
 	return root, serverPath
+}
+
+func expectedClientConfigEntry(t *testing.T, root string) (string, []string) {
+	t.Helper()
+	resolution := cliententry.ResolveGoCommand()
+	if resolution.LookupError != "" {
+		t.Fatalf("resolve Go command: %s", resolution.LookupError)
+	}
+	return resolution.Command, cliententry.CommandArgs(filepath.Join(root, "native", "go"))
 }
 
 func writeClientConfigJSON(t *testing.T, path string, command string, args []string, profile string) {

@@ -2,6 +2,7 @@ package devcheck
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -21,14 +22,15 @@ func TestAgentSessionCheckContract(t *testing.T) {
 			setup: func(t *testing.T, root string, serverPath string) AgentSessionOptions {
 				configPath := filepath.Join(root, "codex-config.toml")
 				processListPath := filepath.Join(root, "processes-running.json")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "dev-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "dev-auto")
 				writeJSON(t, processListPath, []map[string]any{{
 					"ProcessId":       1234,
 					"ParentProcessId": 1000,
-					"ExecutablePath":  `C:\Program Files\Go\bin\go.exe`,
-					"CommandLine":     "go run ./cmd/windows-control-mcp-native",
+					"ExecutablePath":  command,
+					"CommandLine":     directGoCommandLine(command, root),
 				}})
-				return AgentSessionOptions{Root: root, Client: "codex", ConfigPath: configPath, ServerPath: serverPath, ProcessListPath: processListPath, Strict: true}
+				return AgentSessionOptions{Root: root, Client: "codex", ConfigPath: configPath, EntrypointPath: serverPath, ProcessListPath: processListPath, Strict: true}
 			},
 			wantOK:     true,
 			wantStatus: "client-config-ready-runtime-observed",
@@ -54,7 +56,8 @@ func TestAgentSessionCheckContract(t *testing.T) {
 				configPath := filepath.Join(root, "codex-config-client-surface.toml")
 				processListPath := filepath.Join(root, "processes-client-surface.json")
 				clientToolListPath := filepath.Join(root, "client-tools-complete.json")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "dev-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "dev-auto")
 				writeJSON(t, processListPath, []map[string]any{{
 					"ProcessId":       1234,
 					"ParentProcessId": 1000,
@@ -89,12 +92,13 @@ func TestAgentSessionCheckContract(t *testing.T) {
 				configPath := filepath.Join(root, "codex-config-client-surface-missing.toml")
 				processListPath := filepath.Join(root, "processes-client-surface-missing.json")
 				clientToolListPath := filepath.Join(root, "client-tools-missing.json")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "dev-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "dev-auto")
 				writeJSON(t, processListPath, []map[string]any{{
 					"ProcessId":       1234,
 					"ParentProcessId": 1000,
-					"ExecutablePath":  `C:\Program Files\Go\bin\go.exe`,
-					"CommandLine":     "go run ./cmd/windows-control-mcp-native",
+					"ExecutablePath":  command,
+					"CommandLine":     directGoCommandLine(command, root),
 				}})
 				writeJSON(t, clientToolListPath, []string{"health"})
 				return AgentSessionOptions{Root: root, Client: "codex", ConfigPath: configPath, ServerPath: serverPath, ProcessListPath: processListPath, ClientToolListPath: clientToolListPath, Strict: true}
@@ -116,11 +120,11 @@ func TestAgentSessionCheckContract(t *testing.T) {
 			setup: func(t *testing.T, root string, serverPath string) AgentSessionOptions {
 				configPath := filepath.Join(root, "codex-config-multiple-running.toml")
 				processListPath := filepath.Join(root, "processes-multiple-running.json")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "dev-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "dev-auto")
 				writeJSON(t, processListPath, []map[string]any{
-					{"ProcessId": 1234, "ParentProcessId": 1000, "ExecutablePath": `C:\Program Files\Go\bin\go.exe`, "CommandLine": "go run ./cmd/windows-control-mcp-native"},
+					{"ProcessId": 1234, "ParentProcessId": 1000, "ExecutablePath": command, "CommandLine": directGoCommandLine(command, root)},
 					{"ProcessId": 5678, "ParentProcessId": 2000, "ExecutablePath": `C:\Users\barna\AppData\Local\Temp\go-build\windows-control-mcp-native.exe`, "CommandLine": `C:\Users\barna\AppData\Local\Temp\go-build\windows-control-mcp-native.exe`},
-					{"ProcessId": 1000, "ParentProcessId": 42, "ExecutablePath": `C:\Windows\System32\cmd.exe`, "CommandLine": `cmd.exe /d /c ` + serverPath},
 				})
 				return AgentSessionOptions{Root: root, Client: "codex", ConfigPath: configPath, ServerPath: serverPath, ProcessListPath: processListPath, ProcessPreviewLimit: 1, Strict: true}
 			},
@@ -144,7 +148,8 @@ func TestAgentSessionCheckContract(t *testing.T) {
 			setup: func(t *testing.T, root string, serverPath string) AgentSessionOptions {
 				configPath := filepath.Join(root, "codex-config-not-running.toml")
 				processListPath := filepath.Join(root, "processes-empty.json")
-				writeClientConfigTOML(t, configPath, serverPath, []string{}, "dev-auto")
+				command, args := expectedClientConfigEntry(t, root)
+				writeClientConfigTOML(t, configPath, command, args, "dev-auto")
 				writeText(t, processListPath, "[]")
 				return AgentSessionOptions{Root: root, Client: "codex", ConfigPath: configPath, ServerPath: serverPath, ProcessListPath: processListPath, RequireRunning: true}
 			},
@@ -186,6 +191,10 @@ func TestAgentSessionCheckContract(t *testing.T) {
 			}
 		})
 	}
+}
+
+func directGoCommandLine(command string, root string) string {
+	return fmt.Sprintf(`%q -C %q run ./cmd/windows-control-mcp-native`, command, filepath.Join(root, "native", "go"))
 }
 
 func runAgentSessionCheckForTest(t *testing.T, options AgentSessionOptions) map[string]any {

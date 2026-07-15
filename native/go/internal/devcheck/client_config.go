@@ -4,16 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 )
 
 type ClientConfigOptions struct {
 	Root            string
 	Client          string
 	ConfigPath      string
+	EntrypointPath  string
 	ServerPath      string
 	Strict          bool
 	ExpectedProfile string
@@ -24,23 +26,6 @@ var allowedClientConfigProfiles = map[string]struct{}{
 	"input-auto":   {},
 	"system-auto":  {},
 	"dev-auto":     {},
-}
-
-var requiredServerEntryMarkers = []struct {
-	key     string
-	pattern string
-}{
-	{key: "nativeGoDirectory", pattern: `..\native\go`},
-	{key: "nativeGoEntrypoint", pattern: `cmd\windows-control-mcp-native\main.go`},
-}
-
-var alternateServerEntryMarkers = []struct {
-	key     string
-	pattern string
-}{
-	{key: "goRunEntrypoint", pattern: "go run ./cmd/windows-control-mcp-native"},
-	{key: "goCommandLauncher", pattern: "GO_COMMAND"},
-	{key: "goRunLauncher", pattern: "run ./cmd/windows-control-mcp-native"},
 }
 
 func CheckClientConfig(options ClientConfigOptions) map[string]any {
@@ -63,11 +48,17 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 		home = os.Getenv("HOME")
 	}
 	defaultCodexConfigPath := filepath.Join(home, ".codex", "config.toml")
-	defaultNativeLauncherPath := filepath.Join(root, "scripts", "windows-control-mcp-native.cmd")
-	serverPath := options.ServerPath
-	if serverPath == "" {
-		serverPath = defaultNativeLauncherPath
+	entrypointPath := options.EntrypointPath
+	if entrypointPath == "" {
+		entrypointPath = options.ServerPath
 	}
+	entryPaths, entryPathsErr := cliententry.ResolvePaths(root, entrypointPath)
+	if entryPathsErr != nil {
+		entryPaths = cliententry.Paths{Root: root, NativeGoDir: filepath.Join(root, "native", "go"), EntrypointPath: entrypointPath}
+	}
+	serverPath := entryPaths.EntrypointPath
+	nativeGoDir := entryPaths.NativeGoDir
+	expectedArgs := cliententry.CommandArgs(nativeGoDir)
 	configPath := options.ConfigPath
 	if configPath == "" {
 		if client == "codex" {
@@ -95,11 +86,11 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 		nextActions = append(nextActions, Issue{"action": action, "command": command, "reason": reason})
 	}
 
-	goResolution := resolveGoCommand()
-	if goResolution.lookupError != "" {
+	goResolution := cliententry.ResolveGoCommand()
+	if goResolution.LookupError != "" {
 		addIssue("go_command_unresolved", "Go command could not be resolved from PATH.", map[string]any{
-			"fallback": goResolution.command,
-			"error":    goResolution.lookupError,
+			"fallback": goResolution.Command,
+			"error":    goResolution.LookupError,
 		})
 		addNextAction("fix-go-path", "go version", "go_command_unresolved")
 	}
@@ -133,22 +124,24 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 			psQuote(configPath),
 			"--profile",
 			psQuote(profile),
+			"--entrypoint-path",
+			psQuote(serverPath),
 		}, " ")
 	}
 
-	serverEntry := inspectClientConfigServerEntry(serverPath, goResolution)
+	serverEntry := cliententry.InspectEntrypoint(serverPath, goResolution)
 	if serverEntry["exists"] != true {
-		addIssue("server_missing", "Native Go MCP launcher is missing.", map[string]any{"path": serverPath})
-		addNextAction("restore-native-launcher", "git restore -- scripts/windows-control-mcp-native.cmd", "server_missing")
+		addIssue("server_missing", "Native Go MCP entrypoint is missing.", map[string]any{"path": serverPath})
+		addNextAction("restore-go-entrypoint", "git restore -- native/go/cmd/windows-control-mcp-native/main.go", "server_missing")
 	} else if serverEntry["valid"] != true {
-		addIssue("server_entry_invalid", "Native Go MCP launcher is not a runnable stdio server entry.", map[string]any{
+		addIssue("server_entry_invalid", "Native Go MCP entrypoint is not a runnable stdio server.", map[string]any{
 			"path":           serverPath,
 			"isFile":         serverEntry["isFile"],
 			"sizeBytes":      serverEntry["sizeBytes"],
 			"missingMarkers": serverEntry["missingMarkers"],
 			"readError":      nullableMapValue(serverEntry, "readError"),
 		})
-		addNextAction("restore-native-launcher", "git restore -- scripts/windows-control-mcp-native.cmd", "server_entry_invalid")
+		addNextAction("restore-go-entrypoint", "git restore -- native/go/cmd/windows-control-mcp-native/main.go", "server_entry_invalid")
 	}
 
 	configExists := fileExists(configPath)
@@ -217,13 +210,13 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 			addNextAction("reinstall-client-config", installCommand(), "old_client_source_path")
 		}
 		entryArgs := stringSliceAny(entry["args"])
-		argsMatch := len(entryArgs) == 0
 		entryEnv, _ := entry["env"].(map[string]any)
 		normalizedProfile := normalizeAutomationProfileAny(entryEnv)
 		trustedFullAuto = normalizedProfile.trustedFullAuto
 		automationProfile = normalizedProfile.automationProfile
 		command, _ := entry["command"].(string)
-		commandMatches := normalizePathText(command) == normalizePathText(serverPath)
+		commandMatches := goResolution.LookupError != "" || normalizePathText(command) == normalizePathText(goResolution.Command)
+		argsMatch := cliententry.ArgsMatch(entryArgs, expectedArgs)
 		hasWindowsControlMcp = commandMatches && argsMatch
 		observedEntry = map[string]any{
 			"command":           nullableString(command),
@@ -232,14 +225,14 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 			"trustedFullAuto":   trustedFullAuto,
 		}
 		if !commandMatches {
-			addIssue("command_mismatch", "Client command does not point to the native Go launcher.", map[string]any{
-				"expected": serverPath,
+			addIssue("command_mismatch", "Client command does not point to the resolved Go executable.", map[string]any{
+				"expected": goResolution.Command,
 				"actual":   nullableString(command),
 			})
 		}
 		if !argsMatch {
-			addIssue("server_path_mismatch", "Client args must be empty when command points to the native Go launcher.", map[string]any{
-				"expected": []string{},
+			addIssue("server_path_mismatch", "Client args must select the native Go module and stdio entrypoint.", map[string]any{
+				"expected": expectedArgs,
 				"actual":   entryArgs,
 			})
 		}
@@ -282,11 +275,11 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 	}
 	expectedEntry := map[string]any{
 		"runtime":                   "native-go",
-		"command":                   serverPath,
-		"goCommand":                 goResolution.command,
-		"goCommandCandidates":       goResolution.candidates,
-		"goCommandResolvedFromPath": goResolution.lookupError == "",
-		"args":                      []string{},
+		"command":                   goResolution.Command,
+		"goCommand":                 goResolution.Command,
+		"goCommandCandidates":       goResolution.Candidates,
+		"goCommandResolvedFromPath": goResolution.LookupError == "",
+		"args":                      expectedArgs,
 		"env": map[string]any{
 			"WINDOWS_CONTROL_MCP_PROFILE": expectedProfile,
 		},
@@ -298,10 +291,11 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 		"projectRoot":                        root,
 		"serverPath":                         serverPath,
 		"entryPath":                          serverPath,
+		"nativeGoDir":                        nativeGoDir,
 		"runtime":                            "native-go",
-		"command":                            serverPath,
-		"args":                               []string{},
-		"goCommand":                          goResolution.command,
+		"command":                            goResolution.Command,
+		"args":                               expectedArgs,
+		"goCommand":                          goResolution.Command,
 		"configPath":                         configPath,
 		"clientTarget":                       clientTarget,
 		"serverEntry":                        serverEntry,
@@ -322,76 +316,6 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 		"observedEntry":                      observedEntry,
 		"templates":                          expectedEntry,
 	}
-}
-
-type goCommandResolution struct {
-	candidates  []string
-	command     string
-	lookupError string
-}
-
-func resolveGoCommand() goCommandResolution {
-	path, err := exec.LookPath("go")
-	if err != nil {
-		return goCommandResolution{candidates: []string{}, command: "go", lookupError: err.Error()}
-	}
-	return goCommandResolution{candidates: []string{path}, command: path}
-}
-
-func inspectClientConfigServerEntry(path string, goResolution goCommandResolution) map[string]any {
-	missingMarkers := []string{}
-	for _, marker := range requiredServerEntryMarkers {
-		missingMarkers = append(missingMarkers, marker.key)
-	}
-	missingMarkers = append(missingMarkers, "launcherCommand")
-	status := map[string]any{
-		"path":                      path,
-		"runtime":                   "native-go-launcher",
-		"exists":                    false,
-		"isFile":                    false,
-		"sizeBytes":                 nil,
-		"valid":                     false,
-		"missingMarkers":            missingMarkers,
-		"goCommand":                 goResolution.command,
-		"goCommandCandidates":       goResolution.candidates,
-		"goCommandResolvedFromPath": goResolution.lookupError == "",
-	}
-	stat, err := os.Stat(path)
-	if err != nil {
-		return status
-	}
-	status["exists"] = true
-	status["isFile"] = !stat.IsDir()
-	if !stat.IsDir() {
-		status["sizeBytes"] = stat.Size()
-	}
-	if stat.IsDir() || stat.Size() <= 0 {
-		return status
-	}
-	text, err := readText(path)
-	if err != nil {
-		status["readError"] = err.Error()
-		return status
-	}
-	missingMarkers = []string{}
-	for _, marker := range requiredServerEntryMarkers {
-		if !strings.Contains(text, marker.pattern) {
-			missingMarkers = append(missingMarkers, marker.key)
-		}
-	}
-	hasLauncherMarker := false
-	for _, marker := range alternateServerEntryMarkers {
-		if strings.Contains(text, marker.pattern) {
-			hasLauncherMarker = true
-			break
-		}
-	}
-	if !hasLauncherMarker {
-		missingMarkers = append(missingMarkers, "launcherCommand")
-	}
-	status["missingMarkers"] = missingMarkers
-	status["valid"] = len(missingMarkers) == 0
-	return status
 }
 
 func clientTargetForPath(client string, configPath string, defaultClaudeConfigPath string, defaultCodexConfigPath string) map[string]any {

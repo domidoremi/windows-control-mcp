@@ -8,12 +8,15 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/cliententry"
 )
 
 type AgentSessionOptions struct {
 	Root                string
 	Client              string
 	ConfigPath          string
+	EntrypointPath      string
 	ServerPath          string
 	CheckerOutputPath   string
 	ProcessListPath     string
@@ -38,10 +41,15 @@ func CheckAgentSession(options AgentSessionOptions) map[string]any {
 	if client == "" {
 		client = "codex"
 	}
-	serverPath := options.ServerPath
-	if serverPath == "" {
-		serverPath = filepath.Join(root, "scripts", "windows-control-mcp-native.cmd")
+	entrypointPath := options.EntrypointPath
+	if entrypointPath == "" {
+		entrypointPath = options.ServerPath
 	}
+	entryPaths, err := cliententry.ResolvePaths(root, entrypointPath)
+	if err != nil {
+		entryPaths = cliententry.Paths{Root: root, NativeGoDir: filepath.Join(root, "native", "go"), EntrypointPath: entrypointPath}
+	}
+	serverPath := entryPaths.EntrypointPath
 	processPreviewLimit := options.ProcessPreviewLimit
 	if processPreviewLimit < 1 {
 		processPreviewLimit = 8
@@ -218,6 +226,8 @@ func CheckAgentSession(options AgentSessionOptions) map[string]any {
 		"requireRunning": options.RequireRunning,
 		"projectRoot":    root,
 		"serverPath":     serverPath,
+		"entryPath":      serverPath,
+		"nativeGoDir":    entryPaths.NativeGoDir,
 		"clientConfig": map[string]any{
 			"ok":                   clientConfig["ok"] == true,
 			"configStatus":         nullableMapValue(clientConfig, "configStatus"),
@@ -251,11 +261,12 @@ func agentSessionClientConfig(root string, options AgentSessionOptions) map[stri
 		return map[string]any{"ok": false, "configStatus": "checker-output-invalid", "issues": []any{map[string]any{"code": "checker_output_invalid"}}}
 	}
 	result := CheckClientConfig(ClientConfigOptions{
-		Root:       root,
-		Client:     options.Client,
-		ConfigPath: options.ConfigPath,
-		ServerPath: options.ServerPath,
-		Strict:     options.Strict,
+		Root:           root,
+		Client:         options.Client,
+		ConfigPath:     options.ConfigPath,
+		EntrypointPath: options.EntrypointPath,
+		ServerPath:     options.ServerPath,
+		Strict:         options.Strict,
 	})
 	return readmeMapFromValue(result)
 }
@@ -334,7 +345,7 @@ func agentSessionFindServerPathProcesses(processes []agentSessionProcess, server
 	for _, process := range processes {
 		commandLine := normalizePathText(process.CommandLine)
 		if strings.Contains(commandLine, normalizedServerPath) ||
-			strings.Contains(commandLine, "go run ./cmd/windows-control-mcp-native") ||
+			strings.Contains(commandLine, cliententry.RunPackage) ||
 			strings.Contains(commandLine, "windows-control-mcp-native.exe") {
 			result = append(result, process)
 		}
@@ -351,7 +362,7 @@ func agentSessionIsNativeGoRuntimeProcess(process agentSessionProcess) bool {
 			return true
 		}
 	}
-	return strings.Contains(commandLine, "go run ./cmd/windows-control-mcp-native") || strings.Contains(commandLine, "windows-control-mcp-native.exe")
+	return strings.Contains(commandLine, cliententry.RunPackage) || strings.Contains(commandLine, "windows-control-mcp-native.exe")
 }
 
 func agentSessionInspectClientToolList(path string) map[string]any {
