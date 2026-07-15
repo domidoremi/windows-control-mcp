@@ -53,7 +53,7 @@ var readmeBaseRequiredCommands = []string{
 }
 
 var readmeRequiredProseRequirements = []readmeProseRequirement{
-	{ID: "matrix-resource-policy-contract", Markers: []string{"validation-matrix", "summary contract", "resource policy", "resource_state_stale", "package script classification", "unclassified package scripts", "reachable validation coverage", "sufficient resource coverage", "expectedScriptFiles", "packageCheckScriptFileReferences", "untrackedCheckScriptFileReferences", "untracked_check_script_file"}},
+	{ID: "matrix-resource-policy-contract", Markers: []string{"validation-matrix", "summary contract", "resource policy", "resource_state_stale", "direct-process", "shell_operator_not_supported", "package script classification", "unclassified package scripts", "reachable validation coverage", "sufficient resource coverage", "expectedScriptFiles", "packageCheckScriptFileReferences", "untrackedCheckScriptFileReferences", "untracked_check_script_file"}},
 	{ID: "go-native-workspace-contract", Markers: []string{"Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "external Node dependencies"}},
 	{ID: "script-reference-pnpm-cwd-contract", Markers: []string{"pnpm -C/--dir/--dir=", "package scope", "outside-pnpm-dir"}},
 	{ID: "mcp-protocol-smoke-contract", Markers: []string{"check:smoke-contract", "structuredContent", "outputSchema", "annotations", "validation_failed", "internal_error"}},

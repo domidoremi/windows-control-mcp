@@ -217,7 +217,7 @@ func readmeCommandFixtureText(commands []string, prose string) string {
 func readmeCommandFixtureProse() string {
 	return strings.Join([]string{
 		"`check:validation-matrix` returns summary counts, the matrix summary contract, package script classification, unclassified package scripts, reachable validation coverage, sufficient resource coverage, expectedScriptFiles, packageCheckScriptFileReferences, untrackedCheckScriptFileReferences, and untracked_check_script_file.",
-		"`check:validation-matrix --describe` exposes the runnable resource policy and returns `resource_state_stale` for stale evidence.",
+		"`check:validation-matrix --describe` exposes the runnable resource policy, uses direct-process execution, rejects shell operators as shell_operator_not_supported, and returns `resource_state_stale` for stale evidence.",
 		"`check:workspace` validates the Go-native workspace boundary, rejects build:ts aliases, rejects TypeScript toolchain dependencies, rejects root TypeScript config files, keeps archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and rejects root external Node dependencies.",
 		"`check:script-references` validates pnpm -C/--dir/--dir= cwd-selected local script files, package scope invocations, and outside-pnpm-dir failure paths.",
 		"`check:smoke-contract` validates structuredContent parity, outputSchema stability, annotations, validation_failed error-code evidence, and internal_error adapter failure coverage.",

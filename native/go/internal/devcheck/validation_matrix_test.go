@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -397,6 +398,64 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				tt.verify(t, result)
 			}
 		})
+	}
+}
+
+func TestValidationMatrixCheckContractDirectProcess(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	helperCommand := func(mode string) string {
+		return fmt.Sprintf("\"%s\" -test.run=^TestValidationMatrixCommandHelper$ -- %s", executable, mode)
+	}
+
+	tests := []struct {
+		name       string
+		script     string
+		wantStatus int
+		wantError  string
+		wantStdout string
+	}{
+		{name: "success", script: helperCommand("success"), wantStatus: 0, wantStdout: "direct-process-ok"},
+		{name: "exit code", script: helperCommand("failure"), wantStatus: 7, wantError: "exit status 7"},
+		{name: "workspace filter empty", script: helperCommand("no-projects"), wantStatus: 1, wantError: "workspace_filter_matched_no_projects"},
+		{name: "shell operator rejected", script: "go version && go env", wantStatus: 1, wantError: "shell_operator_not_supported: &&"},
+		{name: "attached shell operator rejected", script: "go version&&go env", wantStatus: 1, wantError: "shell_operator_not_supported: &&"},
+		{name: "unterminated quote rejected", script: "go \"version", wantStatus: 1, wantError: "direct_command_parse_failed: unterminated quote"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := validationRunPackageScript(t.TempDir(), map[string]string{"check:test": tt.script}, "check:test")
+			if result["executionMode"] != "direct-process" {
+				t.Fatalf("executionMode = %#v", result["executionMode"])
+			}
+			if validationMatrixInt(result["status"]) != tt.wantStatus {
+				t.Fatalf("status = %#v, want %d; result=%#v", result["status"], tt.wantStatus, result)
+			}
+			if tt.wantError != "" && !strings.Contains(fmt.Sprint(result["error"]), tt.wantError) {
+				t.Fatalf("error = %#v, want substring %q", result["error"], tt.wantError)
+			}
+			if tt.wantStdout != "" && !strings.Contains(fmt.Sprint(result["stdoutPreview"]), tt.wantStdout) {
+				t.Fatalf("stdoutPreview = %#v, want substring %q", result["stdoutPreview"], tt.wantStdout)
+			}
+		})
+	}
+}
+
+func TestValidationMatrixCommandHelper(t *testing.T) {
+	separator := slices.Index(os.Args, "--")
+	if separator < 0 || separator+1 >= len(os.Args) {
+		return
+	}
+	switch os.Args[separator+1] {
+	case "success":
+		fmt.Println("direct-process-ok")
+	case "failure":
+		os.Exit(7)
+	case "no-projects":
+		fmt.Println("No projects matched the filters")
 	}
 }
 

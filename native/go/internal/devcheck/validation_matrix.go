@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -631,12 +630,22 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 		}
 	}
 	script := scripts[command]
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd.exe", "/d", "/s", "/c", script)
-	} else {
-		cmd = exec.Command("sh", "-c", script)
+	fields, parseErr := validationDirectCommandFields(script)
+	if parseErr != nil {
+		return map[string]any{
+			"command":       command,
+			"script":        script,
+			"executionMode": "direct-process",
+			"skipped":       false,
+			"status":        1,
+			"stdoutPreview": "",
+			"stderrPreview": "",
+			"stdoutBytes":   0,
+			"stderrBytes":   0,
+			"error":         parseErr.Error(),
+		}
 	}
+	cmd := exec.Command(fields[0], fields[1:]...)
 	cmd.Dir = root
 	stdoutBuffer := &bytes.Buffer{}
 	stderrBuffer := &bytes.Buffer{}
@@ -663,6 +672,7 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 	return map[string]any{
 		"command":       command,
 		"script":        script,
+		"executionMode": "direct-process",
 		"skipped":       false,
 		"status":        status,
 		"stdoutPreview": validationPreview(stdout),
@@ -671,6 +681,51 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 		"stderrBytes":   len([]byte(stderr)),
 		"error":         errorText,
 	}
+}
+
+func validationDirectCommandFields(script string) ([]string, error) {
+	operator, syntaxErr := validationDirectCommandSyntax(script)
+	if syntaxErr != nil {
+		return nil, syntaxErr
+	}
+	if operator != "" {
+		return nil, fmt.Errorf("shell_operator_not_supported: %s", operator)
+	}
+	fields := shellWords(script)
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("direct_command_empty")
+	}
+	return fields, nil
+}
+
+func validationDirectCommandSyntax(script string) (string, error) {
+	runes := []rune(script)
+	var quote rune
+	for index, char := range runes {
+		if quote != 0 {
+			if char == quote {
+				quote = 0
+			}
+			continue
+		}
+		if char == '\'' || char == '"' {
+			quote = char
+			continue
+		}
+		switch char {
+		case '&', '|', '>', '<':
+			if index+1 < len(runes) && runes[index+1] == char {
+				return string([]rune{char, char}), nil
+			}
+			return string(char), nil
+		case ';':
+			return string(char), nil
+		}
+	}
+	if quote != 0 {
+		return "", fmt.Errorf("direct_command_parse_failed: unterminated quote")
+	}
+	return "", nil
 }
 
 func defaultValidationSelfStatePath() string {
