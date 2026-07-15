@@ -25,6 +25,10 @@ func main() {
 		os.Exit(runMaaProvider(os.Args[2:]))
 	case "optional":
 		os.Exit(runOptional(os.Args[2:]))
+	case "maa-native-win32":
+		os.Exit(runMaaNativeWin32(os.Args[2:]))
+	case "fixture-window":
+		os.Exit(runFixtureWindow(os.Args[2:]))
 	case "echo":
 		fmt.Fprintln(os.Stdout, strings.Join(os.Args[2:], " "))
 		os.Exit(0)
@@ -36,6 +40,50 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runMaaNativeWin32(args []string) int {
+	flags := flag.NewFlagSet("maa-native-win32", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 2*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	fixtureExecutable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	events, err := smoke.RunMaaNativeWin32(ctx, *root, fixtureExecutable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "maa-native-win32: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	for _, event := range events {
+		if err := encoder.Encode(event); err != nil {
+			fmt.Fprintf(os.Stderr, "encode maa-native-win32 event: %v\n", err)
+			return 2
+		}
+	}
+	return 0
+}
+
+func runFixtureWindow(args []string) int {
+	flags := flag.NewFlagSet("fixture-window", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	title := flags.String("title", "Windows Control MCP Smoke", "fixture window title")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if err := smoke.RunFixtureWindow(*title); err != nil {
+		fmt.Fprintf(os.Stderr, "fixture-window: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runOptional(args []string) int {
@@ -136,4 +184,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-health [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-provider [--root <repo-root>] [--timeout <duration>] [win32|action|workflow]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke optional [--root <repo-root>] [--timeout <duration>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke maa-native-win32 [--root <repo-root>] [--timeout <duration>]")
 }

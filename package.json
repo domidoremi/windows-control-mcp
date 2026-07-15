@@ -23,7 +23,7 @@
     "smoke:dom-provider": "node scripts/dom-provider-smoke.mjs",
     "smoke:maa-provider": "go -C native\\go run ./cmd/windows-control-smoke maa-provider",
     "smoke:maa-native-health": "go -C native\\go run ./cmd/windows-control-smoke maa-native-health",
-    "smoke:maa-native-win32": "node scripts/maa-native-win32-smoke.mjs",
+    "smoke:maa-native-win32": "go -C native\\go run ./cmd/windows-control-smoke maa-native-win32",
     "smoke:maa-win32": "go -C native\\go run ./cmd/windows-control-smoke maa-provider win32",
     "smoke:maa-action": "go -C native\\go run ./cmd/windows-control-smoke maa-provider action",
     "smoke:maa-workflow": "go -C native\\go run ./cmd/windows-control-smoke maa-provider workflow",

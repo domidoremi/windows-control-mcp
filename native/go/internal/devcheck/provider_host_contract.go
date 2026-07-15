@@ -309,7 +309,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/maa-native-win32-smoke.mjs",
+		Path: "native/go/internal/smoke/maa_native_win32.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "maa-native-capture",

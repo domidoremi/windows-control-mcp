@@ -169,7 +169,7 @@ func providerHostCompleteFiles() map[string]string {
 			"maa-native-health-ok",
 			"nativeLoaded",
 		}, "\n"),
-		"scripts/maa-native-win32-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/maa_native_win32.go": strings.Join([]string{
 			"maa-native-capture-ok",
 			"maa-native-click-permission-boundary-ok",
 			"maa-native-capture-contained-failure-ok",
