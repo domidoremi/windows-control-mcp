@@ -160,7 +160,7 @@ func providerHostCompleteFiles() map[string]string {
 			"dom-capture-ok",
 			"validation_failed",
 		}, "\n"),
-		"scripts/maa-provider-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/maa_provider.go": strings.Join([]string{
 			"maa-health-ok",
 			"maa-pipeline-risk-block-ok",
 			"WINDOWS_CONTROL_MCP_ENABLE_MAA_LOW_IMPACT_ACTION",
