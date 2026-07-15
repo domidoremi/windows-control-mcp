@@ -35,6 +35,8 @@ func main() {
 		os.Exit(runPerformance(os.Args[2:]))
 	case "dom-provider":
 		os.Exit(runDOMProvider(os.Args[2:]))
+	case "desktop-diagnostics":
+		os.Exit(runDesktopDiagnostics(os.Args[2:]))
 	case "fixture-window":
 		os.Exit(runFixtureWindow(os.Args[2:]))
 	case "echo":
@@ -48,6 +50,36 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runDesktopDiagnostics(args []string) int {
+	flags := flag.NewFlagSet("desktop-diagnostics", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	timeout := flags.Duration("timeout", 3*time.Minute, "overall smoke timeout")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	fixtureExecutable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve smoke executable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	events, err := smoke.RunDesktopDiagnostics(ctx, *root, fixtureExecutable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "desktop-diagnostics: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	for _, event := range events {
+		if err := encoder.Encode(event); err != nil {
+			fmt.Fprintf(os.Stderr, "encode desktop diagnostics event: %v\n", err)
+			return 2
+		}
+	}
+	return 0
 }
 
 func runDOMProvider(args []string) int {
@@ -314,4 +346,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke uia-action [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke performance [--root <repo-root>] [--timeout <duration>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-smoke dom-provider [--root <repo-root>] [--timeout <duration>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-smoke desktop-diagnostics [--root <repo-root>] [--timeout <duration>]")
 }

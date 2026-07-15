@@ -199,7 +199,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/desktop-diagnostics-smoke.mjs",
+		Path: "native/go/internal/smoke/desktop_diagnostics.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "desktop-provider-inprocess",
@@ -213,7 +213,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 			},
 			{
 				ID:          "desktop-windows-host-evidence",
-				Text:        "assertWindowsGoEvidence",
+				Text:        "validateDesktopWindowsGoEvidence",
 				Requirement: "desktop diagnostics smoke must validate Windows Host status evidence",
 			},
 		},

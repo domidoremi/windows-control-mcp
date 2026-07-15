@@ -46,7 +46,7 @@ func TestProviderHostContractCheckContract(t *testing.T) {
 		{
 			name: "missing desktop provider in-process marker fails",
 			mutate: func(files map[string]string) map[string]string {
-				files["scripts/desktop-diagnostics-smoke.mjs"] = strings.ReplaceAll(files["scripts/desktop-diagnostics-smoke.mjs"], "desktop-diagnostics-provider-inprocess-ok", "desktop-provider-ok")
+				files["native/go/internal/smoke/desktop_diagnostics.go"] = strings.ReplaceAll(files["native/go/internal/smoke/desktop_diagnostics.go"], "desktop-diagnostics-provider-inprocess-ok", "desktop-provider-ok")
 				return files
 			},
 			want:       []string{"provider_host_contract_marker_missing"},
@@ -141,10 +141,10 @@ func providerHostCompleteFiles() map[string]string {
 			"provider.health summary failed",
 			"captureReliable, false",
 		}, "\n"),
-		"scripts/desktop-diagnostics-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/desktop_diagnostics.go": strings.Join([]string{
 			"desktop-diagnostics-provider-inprocess-ok",
 			"desktop-diagnostics-provider-health-ok",
-			"assertWindowsGoEvidence",
+			"validateDesktopWindowsGoEvidence",
 		}, "\n"),
 		"native/go/internal/smoke/uia_action.go": strings.Join([]string{
 			"uia-smoke-window-ready",
