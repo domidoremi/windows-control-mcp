@@ -155,7 +155,7 @@ func providerHostCompleteFiles() map[string]string {
 			"minimized-window-focus-preflight-ok",
 			"minimized-window-restore-ok",
 		}, "\n"),
-		"scripts/dom-provider-smoke.mjs": strings.Join([]string{
+		"native/go/internal/smoke/dom_provider.go": strings.Join([]string{
 			"dom-health-ok",
 			"dom-capture-ok",
 			"validation_failed",

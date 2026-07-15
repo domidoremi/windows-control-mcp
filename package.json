@@ -20,7 +20,7 @@
     "smoke:native-go": "node scripts/native-go-smoke.mjs",
     "smoke:desktop-diagnostics": "node scripts/desktop-diagnostics-smoke.mjs",
     "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",
-    "smoke:dom-provider": "node scripts/dom-provider-smoke.mjs",
+    "smoke:dom-provider": "go -C native\\go run ./cmd/windows-control-smoke dom-provider",
     "smoke:maa-provider": "go -C native\\go run ./cmd/windows-control-smoke maa-provider",
     "smoke:maa-native-health": "go -C native\\go run ./cmd/windows-control-smoke maa-native-health",
     "smoke:maa-native-win32": "go -C native\\go run ./cmd/windows-control-smoke maa-native-win32",

@@ -254,7 +254,7 @@ var requiredProviderHostFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/dom-provider-smoke.mjs",
+		Path: "native/go/internal/smoke/dom_provider.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "dom-health",
