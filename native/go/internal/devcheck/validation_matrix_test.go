@@ -18,9 +18,9 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 	tests := []struct {
 		name          string
 		definition    func() ValidationMatrixDefinition
-		mutatePackage func(map[string]any)
+		mutateTasks   func([]TaskDefinition) []TaskDefinition
 		writeExpected bool
-		options       func(root string, packageJSONPath string) ValidationMatrixOptions
+		options       func(root string) ValidationMatrixOptions
 		wantOK        bool
 		want          []string
 		verify        func(t *testing.T, result map[string]any)
@@ -28,8 +28,8 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "describe exposes matrix phase entrypoints and supporting coverage",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Describe: true}
+			options: func(root string) ValidationMatrixOptions {
+				return ValidationMatrixOptions{Root: root, Describe: true}
 			},
 			wantOK: true,
 			verify: func(t *testing.T, result map[string]any) {
@@ -69,10 +69,10 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "bom self-state is accepted",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "state-ok.json")
 				writeValidationMatrixState(t, statePath, "ok", now.Add(-time.Minute))
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, SelfStatePath: statePath, Now: now}
 			},
 			wantOK: true,
 			verify: func(t *testing.T, result map[string]any) {
@@ -88,10 +88,10 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "invalid self-state reports retry attempts without blocking low-resource matrix",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "invalid-state.json")
 				writeText(t, statePath, `{"generatedAt":"2026-06-07T00:00:00.000Z",`)
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, SelfStatePath: statePath, Now: now}
 			},
 			wantOK: true,
 			verify: func(t *testing.T, result map[string]any) {
@@ -110,8 +110,8 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "medium phase requires self-state evidence",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: filepath.Join(root, "missing-state.json"), Now: now}
+			options: func(root string) ValidationMatrixOptions {
+				return ValidationMatrixOptions{Root: root, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: filepath.Join(root, "missing-state.json"), Now: now}
 			},
 			want: []string{"resource_state_missing"},
 			verify: func(t *testing.T, result map[string]any) {
@@ -123,10 +123,10 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "invalid medium self-state carries retry evidence in issue",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "invalid-state.json")
 				writeText(t, statePath, `{"generatedAt":"2026-06-07T00:00:00.000Z",`)
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
 			},
 			want: []string{"resource_state_missing"},
 			verify: func(t *testing.T, result map[string]any) {
@@ -140,30 +140,30 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "stale medium self-state blocks before commands",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "stale-state.json")
 				writeValidationMatrixState(t, statePath, "ok", now.Add(-time.Hour))
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
 			},
 			want: []string{"resource_state_stale"},
 		},
 		{
 			name:          "danger risk blocks non-low phase before commands",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "danger-state.json")
 				writeValidationMatrixState(t, statePath, "danger", now.Add(-time.Minute))
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, Phase: "go-unit", Run: true, AllowResource: "medium", SelfStatePath: statePath, Now: now}
 			},
 			want: []string{"resource_risk_blocks_phase"},
 		},
 		{
 			name:          "high phase requires ok risk before commands",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
+			options: func(root string) ValidationMatrixOptions {
 				statePath := filepath.Join(root, "low-memory-state.json")
 				writeValidationMatrixState(t, statePath, "low-memory", now.Add(-time.Minute))
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "host-provider-smoke", Run: true, AllowResource: "high", SelfStatePath: statePath, Now: now}
+				return ValidationMatrixOptions{Root: root, Phase: "host-provider-smoke", Run: true, AllowResource: "high", SelfStatePath: statePath, Now: now}
 			},
 			want: []string{"resource_risk_blocks_phase"},
 			verify: func(t *testing.T, result map[string]any) {
@@ -177,23 +177,23 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 		{
 			name:          "run-all rejects phase run mode conflicts before commands",
 			writeExpected: true,
-			options: func(root string, packageJSONPath string) ValidationMatrixOptions {
-				return ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Phase: "lightweight", Run: true, RunAll: true, Now: now}
+			options: func(root string) ValidationMatrixOptions {
+				return ValidationMatrixOptions{Root: root, Phase: "lightweight", Run: true, RunAll: true, Now: now}
 			},
 			want: []string{"run_mode_conflict"},
 		},
 		{
-			name: "missing matrix package script fails before phase execution",
-			mutatePackage: func(manifest map[string]any) {
-				delete(manifest["scripts"].(map[string]any), "check:client-config")
+			name: "missing matrix task fails before phase execution",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return validationMatrixRemoveTask(tasks, "check:client-config")
 			},
 			writeExpected: true,
 			want:          []string{"missing_package_script"},
 		},
 		{
-			name: "unclassified package script fails before phase execution",
-			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["smoke:unclassified"] = "go version"
+			name: "unclassified task fails before phase execution",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return append(tasks, TaskDefinition{ID: "smoke:unclassified", Executable: "go", Args: []string{"version"}, ResourceClass: "low"})
 			},
 			writeExpected: true,
 			want:          []string{"unclassified_package_script"},
@@ -206,20 +206,23 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			},
 		},
 		{
-			name: "missing supporting package script fails before phase execution",
-			mutatePackage: func(manifest map[string]any) {
-				delete(manifest["scripts"].(map[string]any), "smoke:performance")
+			name: "missing supporting task fails before phase execution",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return validationMatrixRemoveTask(tasks, "smoke:performance")
 			},
 			writeExpected: true,
 			want:          []string{"missing_supporting_package_script"},
 		},
 		{
-			name: "untracked check script file fails before phase execution",
-			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["check:workspace"] = "node scripts/untracked-check.mjs"
+			name: "non-Go check task fails before phase execution",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return validationMatrixMutateTask(tasks, "check:workspace", func(task *TaskDefinition) {
+					task.Executable = "node"
+					task.Args = []string{"scripts/untracked-check.mjs"}
+				})
 			},
 			writeExpected: true,
-			want:          []string{"untracked_check_script_file"},
+			want:          []string{"invalid_task_definition", "untracked_check_script_file"},
 			verify: func(t *testing.T, result map[string]any) {
 				if !validationMatrixHasIssue(result, func(issue map[string]any) bool {
 					for _, reference := range validationMatrixMapSlice(issue["references"]) {
@@ -276,17 +279,21 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			want:          []string{"supporting_package_script_coverage_resource_class_insufficient"},
 		},
 		{
-			name: "matrix phase package script mismatch fails",
-			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["check:core-smoke"] = "go -C native\\go run ./cmd/windows-control-dev validation-matrix-check --phase lightweight --run --allow-resource medium"
+			name: "matrix phase task mismatch fails",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return validationMatrixMutateTask(tasks, "check:core-smoke", func(task *TaskDefinition) {
+					task.Args = []string{"-C", "native\\go", "run", "./cmd/windows-control-dev", "validation-matrix-check", "--phase", "lightweight", "--run", "--allow-resource", "medium"}
+				})
 			},
 			writeExpected: true,
 			want:          []string{"phase_script_mismatch"},
 		},
 		{
-			name: "matrix aggregate package script mismatch fails",
-			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["check:all"] = "go -C native\\go run ./cmd/windows-control-dev validation-matrix-check --run-all --allow-resource medium"
+			name: "matrix aggregate task mismatch fails",
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return validationMatrixMutateTask(tasks, "check:all", func(task *TaskDefinition) {
+					task.Args = []string{"-C", "native\\go", "run", "./cmd/windows-control-dev", "validation-matrix-check", "--run-all", "--allow-resource", "medium"}
+				})
 			},
 			writeExpected: true,
 			want:          []string{"aggregate_script_mismatch"},
@@ -298,8 +305,8 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 				definition.Tracks[len(definition.Tracks)-1].Acceptance = append(definition.Tracks[len(definition.Tracks)-1].Acceptance, "check:unreachable-acceptance")
 				return definition
 			},
-			mutatePackage: func(manifest map[string]any) {
-				manifest["scripts"].(map[string]any)["check:unreachable-acceptance"] = "go version"
+			mutateTasks: func(tasks []TaskDefinition) []TaskDefinition {
+				return append(tasks, TaskDefinition{ID: "check:unreachable-acceptance", Executable: "go", Args: []string{"version"}, ResourceClass: "low"})
 			},
 			writeExpected: true,
 			want:          []string{"acceptance_command_unreachable"},
@@ -375,11 +382,12 @@ func TestValidationMatrixCheckContract(t *testing.T) {
 			if tt.definition != nil {
 				definition = tt.definition()
 			}
-			root, packageJSONPath := setupValidationMatrixRepo(t, tt.name, definition, tt.mutatePackage, tt.writeExpected)
-			options := ValidationMatrixOptions{Root: root, PackageJSONPath: packageJSONPath, Definition: &definition, Now: now}
+			root, tasks := setupValidationMatrixRepo(t, tt.name, definition, tt.mutateTasks, tt.writeExpected)
+			options := ValidationMatrixOptions{Root: root, Tasks: tasks, Definition: &definition, Now: now}
 			if tt.options != nil {
-				options = tt.options(root, packageJSONPath)
+				options = tt.options(root)
 				options.Definition = &definition
+				options.Tasks = tasks
 				if options.Now.IsZero() {
 					options.Now = now
 				}
@@ -406,28 +414,28 @@ func TestValidationMatrixCheckContractDirectProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve test executable: %v", err)
 	}
-	helperCommand := func(mode string) string {
-		return fmt.Sprintf("\"%s\" -test.run=^TestValidationMatrixCommandHelper$ -- %s", executable, mode)
-	}
 
 	tests := []struct {
 		name       string
-		script     string
+		mode       string
 		wantStatus int
 		wantError  string
 		wantStdout string
 	}{
-		{name: "success", script: helperCommand("success"), wantStatus: 0, wantStdout: "direct-process-ok"},
-		{name: "exit code", script: helperCommand("failure"), wantStatus: 7, wantError: "exit status 7"},
-		{name: "workspace filter empty", script: helperCommand("no-projects"), wantStatus: 1, wantError: "workspace_filter_matched_no_projects"},
-		{name: "shell operator rejected", script: "go version && go env", wantStatus: 1, wantError: "shell_operator_not_supported: &&"},
-		{name: "attached shell operator rejected", script: "go version&&go env", wantStatus: 1, wantError: "shell_operator_not_supported: &&"},
-		{name: "unterminated quote rejected", script: "go \"version", wantStatus: 1, wantError: "direct_command_parse_failed: unterminated quote"},
+		{name: "success", mode: "success", wantStatus: 0, wantStdout: "direct-process-ok"},
+		{name: "exit code", mode: "failure", wantStatus: 7, wantError: "exit status 7"},
+		{name: "workspace filter empty", mode: "no-projects", wantStatus: 1, wantError: "workspace_filter_matched_no_projects"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := validationRunPackageScript(t.TempDir(), map[string]string{"check:test": tt.script}, "check:test")
+			task := TaskDefinition{
+				ID:            "check:test",
+				Executable:    executable,
+				Args:          []string{"-test.run=^TestValidationMatrixCommandHelper$", "--", tt.mode},
+				ResourceClass: "low",
+			}
+			result := validationRunTask(t.TempDir(), map[string]TaskDefinition{task.ID: task}, task.ID)
 			if result["executionMode"] != "direct-process" {
 				t.Fatalf("executionMode = %#v", result["executionMode"])
 			}
@@ -459,50 +467,44 @@ func TestValidationMatrixCommandHelper(t *testing.T) {
 	}
 }
 
-func setupValidationMatrixRepo(t *testing.T, name string, definition ValidationMatrixDefinition, mutatePackage func(map[string]any), writeExpected bool) (string, string) {
+func setupValidationMatrixRepo(t *testing.T, name string, definition ValidationMatrixDefinition, mutateTasks func([]TaskDefinition) []TaskDefinition, writeExpected bool) (string, []TaskDefinition) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), filesystemSafeName(name))
-	manifest := map[string]any{
-		"name":    "validation-matrix-fixture",
-		"private": true,
-		"scripts": validationMatrixFixtureScripts(definition),
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("create validation fixture root: %v", err)
 	}
-	if mutatePackage != nil {
-		mutatePackage(manifest)
+	tasks := DefaultTaskDefinitions()
+	if mutateTasks != nil {
+		tasks = mutateTasks(tasks)
 	}
-	packageJSONPath := filepath.Join(root, "package.json")
-	writeJSON(t, packageJSONPath, manifest)
 	if writeExpected {
 		for _, path := range definition.ExpectedScriptFiles {
 			writeText(t, filepath.Join(root, filepath.FromSlash(path)), "")
 		}
 	}
-	return root, packageJSONPath
+	return root, tasks
 }
 
-func validationMatrixFixtureScripts(definition ValidationMatrixDefinition) map[string]any {
-	scripts := map[string]any{}
-	for _, phase := range definition.ValidationPhases {
-		command := fmt.Sprintf("go -C native\\go run ./cmd/windows-control-dev validation-matrix-check --phase %s --run", phase.ID)
-		if validationResourceClassRanks[phase.ResourceClass] > validationResourceClassRanks["low"] {
-			command += " --allow-resource " + phase.ResourceClass
-		}
-		scripts[phase.Script] = command
-		for _, phaseCommand := range phase.Commands {
-			if _, ok := scripts[phaseCommand]; !ok {
-				scripts[phaseCommand] = "go version"
-			}
+func validationMatrixRemoveTask(tasks []TaskDefinition, id string) []TaskDefinition {
+	result := make([]TaskDefinition, 0, len(tasks))
+	for _, task := range tasks {
+		if task.ID != id {
+			result = append(result, task)
 		}
 	}
-	for _, entrypoint := range definition.AggregateValidationEntrypoint {
-		scripts[entrypoint.Script] = "go -C native\\go run ./cmd/windows-control-dev validation-matrix-check --run-all --allow-resource " + entrypoint.ResourceClass
-	}
-	for _, entry := range definition.SupportingPackageScripts {
-		if _, ok := scripts[entry.Script]; !ok {
-			scripts[entry.Script] = "go version"
+	return result
+}
+
+func validationMatrixMutateTask(tasks []TaskDefinition, id string, mutate func(*TaskDefinition)) []TaskDefinition {
+	result := append([]TaskDefinition{}, tasks...)
+	for index := range result {
+		if result[index].ID == id {
+			result[index].Args = append([]string{}, result[index].Args...)
+			mutate(&result[index])
+			break
 		}
 	}
-	return scripts
+	return result
 }
 
 func writeValidationMatrixState(t *testing.T, path string, risk string, generatedAt time.Time) {

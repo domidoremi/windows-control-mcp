@@ -153,17 +153,21 @@ type readmeCommandFixture struct {
 func newReadmeCommandFixture(t *testing.T, name string) *readmeCommandFixture {
 	t.Helper()
 	definition := DefaultValidationMatrixDefinition()
-	packageScripts := validationMatrixFixtureScripts(definition)
+	tasks := DefaultTaskDefinitions()
+	packageScripts := map[string]any{}
+	for id, command := range validationTaskCommandStrings(validationTaskMap(tasks)) {
+		packageScripts[id] = command
+	}
 	commands := readmeRequiredCommandsForDefinition(definition)
 	prose := readmeCommandFixtureProse()
 	matrixRoot := filepath.Join(t.TempDir(), "matrix")
 	packageJSONPath := filepath.Join(matrixRoot, "package.json")
 	writeJSON(t, packageJSONPath, map[string]any{"name": "matrix-fixture", "private": true, "scripts": packageScripts})
 	matrixDescription := readmeMapFromValue(CheckValidationMatrix(ValidationMatrixOptions{
-		Root:            matrixRoot,
-		PackageJSONPath: packageJSONPath,
-		Describe:        true,
-		Definition:      &definition,
+		Root:       matrixRoot,
+		Tasks:      tasks,
+		Describe:   true,
+		Definition: &definition,
 	}))
 	return &readmeCommandFixture{
 		name:           name,

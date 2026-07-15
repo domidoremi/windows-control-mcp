@@ -225,11 +225,7 @@ func readmeReadMatrixDescription(root string, packageJSONPath string, scripts ma
 	if options.MatrixDescription != nil {
 		matrix = options.MatrixDescription
 	} else {
-		matrixOptions := ValidationMatrixOptions{
-			Root:            root,
-			PackageJSONPath: packageJSONPath,
-			Describe:        true,
-		}
+		matrixOptions := ValidationMatrixOptions{Root: root, Describe: true}
 		if options.MatrixDefinition != nil {
 			matrixOptions.Definition = options.MatrixDefinition
 		}

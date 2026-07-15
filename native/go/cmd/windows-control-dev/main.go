@@ -348,7 +348,6 @@ func runValidationMatrixCheck(args []string) int {
 	flags := flag.NewFlagSet("validation-matrix-check", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
-	packageJSONPath := flags.String("package-json-path", "", "package.json path")
 	phase := flags.String("phase", "", "validation phase to select")
 	allowResource := flags.String("allow-resource", "low", "maximum allowed resource class")
 	selfStatePath := flags.String("self-state-path", "", "Codex self-state JSON path")
@@ -359,14 +358,13 @@ func runValidationMatrixCheck(args []string) int {
 		return 2
 	}
 	result := devcheck.CheckValidationMatrix(devcheck.ValidationMatrixOptions{
-		Root:            *root,
-		PackageJSONPath: *packageJSONPath,
-		Phase:           *phase,
-		Run:             *run,
-		RunAll:          *runAll,
-		Describe:        *describe,
-		AllowResource:   *allowResource,
-		SelfStatePath:   *selfStatePath,
+		Root:          *root,
+		Phase:         *phase,
+		Run:           *run,
+		RunAll:        *runAll,
+		Describe:      *describe,
+		AllowResource: *allowResource,
+		SelfStatePath: *selfStatePath,
 	})
 	encoder := json.NewEncoder(os.Stdout)
 	if err := encoder.Encode(result); err != nil {

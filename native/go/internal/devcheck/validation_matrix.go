@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,16 +12,16 @@ import (
 )
 
 type ValidationMatrixOptions struct {
-	Root            string
-	PackageJSONPath string
-	Phase           string
-	Run             bool
-	RunAll          bool
-	Describe        bool
-	AllowResource   string
-	SelfStatePath   string
-	Now             time.Time
-	Definition      *ValidationMatrixDefinition
+	Root          string
+	Tasks         []TaskDefinition
+	Phase         string
+	Run           bool
+	RunAll        bool
+	Describe      bool
+	AllowResource string
+	SelfStatePath string
+	Now           time.Time
+	Definition    *ValidationMatrixDefinition
 }
 
 type ValidationMatrixDefinition struct {
@@ -87,13 +86,6 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		root = absoluteRoot
 	}
 	root = filepath.Clean(root)
-	packageJSONPath := options.PackageJSONPath
-	if packageJSONPath == "" {
-		packageJSONPath = filepath.Join(root, "package.json")
-	} else if !filepath.IsAbs(packageJSONPath) {
-		packageJSONPath = filepath.Join(root, packageJSONPath)
-	}
-	packageJSONPath = filepath.Clean(packageJSONPath)
 	allowedResourceClass := options.AllowResource
 	if allowedResourceClass == "" {
 		allowedResourceClass = "low"
@@ -120,8 +112,25 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		issues = append(issues, issue)
 	}
 
-	scripts, readIssues := readValidationPackageScripts(packageJSONPath)
-	issues = append(issues, readIssues...)
+	var taskDefinitions []TaskDefinition
+	if options.Tasks == nil {
+		taskDefinitions = DefaultTaskDefinitions()
+	} else {
+		taskDefinitions = append([]TaskDefinition{}, options.Tasks...)
+	}
+	tasks := validationTaskMap(taskDefinitions)
+	scripts := validationTaskCommandStrings(tasks)
+	duplicateTaskIDs := validationDuplicateValues(validationTaskIDs(taskDefinitions))
+	for _, task := range taskDefinitions {
+		if task.ID == "" || (task.Executable != "go" && task.Executable != "git") || len(task.Args) == 0 || validationResourceClassRanks[task.ResourceClass] == 0 {
+			addIssue("invalid_task_definition", "Go task definitions must declare an id, an allowed direct executable, arguments, and a valid resource class.", map[string]any{
+				"task": task,
+			})
+		}
+	}
+	if len(duplicateTaskIDs) > 0 {
+		addIssue("duplicate_task_id", "Go task ids must be unique.", map[string]any{"ids": duplicateTaskIDs})
+	}
 
 	tracks := definition.Tracks
 	validationPhases := definition.ValidationPhases
@@ -189,7 +198,7 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 		return map[string]any{
 			"ok":                                 true,
 			"projectRoot":                        root,
-			"packageJsonPath":                    packageJSONPath,
+			"taskRegistry":                       "go-native",
 			"longTermGoal":                       validationLongTermGoal,
 			"summary":                            validationSummary,
 			"tracks":                             tracks,
@@ -472,7 +481,7 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 	if len(phasesToRun) > 0 && len(issues) == 0 {
 		for _, phase := range phasesToRun {
 			for _, command := range phase.Commands {
-				runResult := validationRunPackageScript(root, scripts, command)
+				runResult := validationRunTask(root, tasks, command)
 				runResult["phase"] = phase.ID
 				runResults = append(runResults, runResult)
 				if runResult["status"] != 0 {
@@ -495,7 +504,7 @@ func CheckValidationMatrix(options ValidationMatrixOptions) map[string]any {
 	result := map[string]any{
 		"ok":                                 len(issues) == 0,
 		"projectRoot":                        root,
-		"packageJsonPath":                    packageJSONPath,
+		"taskRegistry":                       "go-native",
 		"longTermGoal":                       validationLongTermGoal,
 		"summary":                            validationSummary,
 		"tracks":                             tracks,
@@ -586,6 +595,35 @@ func DefaultValidationMatrixDefinition() ValidationMatrixDefinition {
 	}
 }
 
+func validationTaskMap(definitions []TaskDefinition) map[string]TaskDefinition {
+	tasks := map[string]TaskDefinition{}
+	for _, definition := range definitions {
+		tasks[definition.ID] = TaskDefinition{
+			ID:            definition.ID,
+			Executable:    definition.Executable,
+			Args:          append([]string{}, definition.Args...),
+			ResourceClass: definition.ResourceClass,
+		}
+	}
+	return tasks
+}
+
+func validationTaskCommandStrings(tasks map[string]TaskDefinition) map[string]string {
+	commands := map[string]string{}
+	for id, task := range tasks {
+		commands[id] = strings.Join(append([]string{task.Executable}, task.Args...), " ")
+	}
+	return commands
+}
+
+func validationTaskIDs(definitions []TaskDefinition) []string {
+	ids := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		ids = append(ids, definition.ID)
+	}
+	return ids
+}
+
 func readValidationPackageScripts(path string) (map[string]string, []Issue) {
 	issues := []Issue{}
 	text, err := os.ReadFile(path)
@@ -620,7 +658,7 @@ func validationResourcePolicy(allowedResourceClass string) map[string]any {
 	}
 }
 
-func validationRunPackageScript(root string, scripts map[string]string, command string) map[string]any {
+func validationRunTask(root string, tasks map[string]TaskDefinition, command string) map[string]any {
 	if command == "check:validation-matrix" {
 		return map[string]any{
 			"command": command,
@@ -629,12 +667,11 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 			"reason":  "self-check already completed before phase execution",
 		}
 	}
-	script := scripts[command]
-	fields, parseErr := validationDirectCommandFields(script)
-	if parseErr != nil {
+	task, ok := tasks[command]
+	if !ok {
 		return map[string]any{
 			"command":       command,
-			"script":        script,
+			"taskCommand":   nil,
 			"executionMode": "direct-process",
 			"skipped":       false,
 			"status":        1,
@@ -642,25 +679,15 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 			"stderrPreview": "",
 			"stdoutBytes":   0,
 			"stderrBytes":   0,
-			"error":         parseErr.Error(),
+			"error":         "task_not_registered",
 		}
 	}
-	cmd := exec.Command(fields[0], fields[1:]...)
-	cmd.Dir = root
 	stdoutBuffer := &bytes.Buffer{}
 	stderrBuffer := &bytes.Buffer{}
-	cmd.Stdout = stdoutBuffer
-	cmd.Stderr = stderrBuffer
-	err := cmd.Run()
+	runResult, err := RunTaskDefinition(root, task, nil, stdoutBuffer, stderrBuffer)
 	stdout := stdoutBuffer.String()
 	stderr := stderrBuffer.String()
-	status := 0
-	if err != nil {
-		status = 1
-		if exitError, ok := err.(*exec.ExitError); ok {
-			status = exitError.ExitCode()
-		}
-	}
+	status := runResult.Status
 	noProjectsMatched := strings.Contains(stdout+"\n"+stderr, "No projects matched the filters")
 	var errorText any
 	if noProjectsMatched {
@@ -671,7 +698,7 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 	}
 	return map[string]any{
 		"command":       command,
-		"script":        script,
+		"taskCommand":   runResult.Command,
 		"executionMode": "direct-process",
 		"skipped":       false,
 		"status":        status,
@@ -681,51 +708,6 @@ func validationRunPackageScript(root string, scripts map[string]string, command 
 		"stderrBytes":   len([]byte(stderr)),
 		"error":         errorText,
 	}
-}
-
-func validationDirectCommandFields(script string) ([]string, error) {
-	operator, syntaxErr := validationDirectCommandSyntax(script)
-	if syntaxErr != nil {
-		return nil, syntaxErr
-	}
-	if operator != "" {
-		return nil, fmt.Errorf("shell_operator_not_supported: %s", operator)
-	}
-	fields := shellWords(script)
-	if len(fields) == 0 {
-		return nil, fmt.Errorf("direct_command_empty")
-	}
-	return fields, nil
-}
-
-func validationDirectCommandSyntax(script string) (string, error) {
-	runes := []rune(script)
-	var quote rune
-	for index, char := range runes {
-		if quote != 0 {
-			if char == quote {
-				quote = 0
-			}
-			continue
-		}
-		if char == '\'' || char == '"' {
-			quote = char
-			continue
-		}
-		switch char {
-		case '&', '|', '>', '<':
-			if index+1 < len(runes) && runes[index+1] == char {
-				return string([]rune{char, char}), nil
-			}
-			return string(char), nil
-		case ';':
-			return string(char), nil
-		}
-	}
-	if quote != 0 {
-		return "", fmt.Errorf("direct_command_parse_failed: unterminated quote")
-	}
-	return "", nil
 }
 
 func defaultValidationSelfStatePath() string {

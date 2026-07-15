@@ -100,16 +100,20 @@ func RunTask(root string, id string, extraArgs []string, stdout io.Writer, stder
 	if !ok {
 		return TaskRunResult{ID: id, Status: 2}, fmt.Errorf("unknown task: %s", id)
 	}
+	return RunTaskDefinition(root, definition, extraArgs, stdout, stderr)
+}
+
+func RunTaskDefinition(root string, definition TaskDefinition, extraArgs []string, stdout io.Writer, stderr io.Writer) (TaskRunResult, error) {
 	if root == "" {
 		root = DefaultRoot()
 	}
 	absoluteRoot, err := filepath.Abs(root)
 	if err != nil {
-		return TaskRunResult{ID: id, Status: 2}, fmt.Errorf("resolve task root: %w", err)
+		return TaskRunResult{ID: definition.ID, Status: 2}, fmt.Errorf("resolve task root: %w", err)
 	}
 	args := append(append([]string{}, definition.Args...), extraArgs...)
 	result := TaskRunResult{
-		ID:            id,
+		ID:            definition.ID,
 		Command:       append([]string{definition.Executable}, args...),
 		ResourceClass: definition.ResourceClass,
 		Status:        0,
