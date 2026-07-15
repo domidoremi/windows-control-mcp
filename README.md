@@ -29,7 +29,7 @@ The project scope is local automation on trusted Windows desktops. It must not b
 
 - `native/go` is the default local Go control-plane path for MCP stdio initialization, tool catalog publication, response shaping, policy gating, `provider.health`, Go-native window read/foreground/restore, Go-native screenshot capture, clipboard read/write probes, Go-native pointer/keyboard fallback, Go-native UIA-compatible target resolution/click/scroll/value/select actions, optional DOM/CDP provider health, optional Maa mock provider health, Go-native Maa Win32 provider health/window-region/capture/click/scroll routes, `automation.step` dry-run, observe-only preview execution, UIA low-impact action execution, configured DOM target resolution/action/capture routes, Maa mock target resolution/action/capture routes, expected verification, screenshot verification, and `workflow.run` dry-run/execution planning.
 - Native Go `automation.step` execution accepts preview plans, Go Win32/Provider screenshot verification, Go-native UIA click/scroll/setValue/select routes, configured DOM/CDP click, scroll, setValue, select, and screenshot capture routes, Maa mock click/scroll routes when `WINDOWS_CONTROL_MCP_MAA_MOCK=1`, and Go-native Maa Win32 window-region/capture/click/scroll routes. Provider routes that are not ported, including Maa OCR/template semantic adapters and Maa pipeline real execution, must still return explicit native boundary failures.
-- Current local acceptance evidence is `go test ./...`, `corepack pnpm smoke:native-go`, and `corepack pnpm check:all`.
+- Current local acceptance evidence is `go test ./...`, `go -C native\go run ./cmd/windows-control-dev task smoke:native-go`, and `go -C native\go run ./cmd/windows-control-dev task check:all`.
 - Hidden window focus/restore actions and hidden pointer/keyboard intrusive actions are ported through the Go Win32 provider and remain gated by automation profile or explicit env plus acknowledgement evidence. UIA-compatible target resolution, HWND-backed Button `action.click`, HWND-backed `action.scroll`, HWND-backed `action.setValue`, and HWND-backed `action.select` are ported through the Go Win32 provider. DOM/CDP provider actions are ported for configured `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` plus `WINDOWS_CONTROL_MCP_CDP_ENDPOINT`; Maa mock text/image/window-region resolution, mock click/scroll/capture, and `maa.run` pipeline scan/dry-run/mock execution are ported for `WINDOWS_CONTROL_MCP_MAA_MOCK=1`; Maa Win32 window-region resolution, `PrintWindow` background capture, and `PostMessageW` click/scroll are ported through the Go Win32 provider. Maa OCR/template semantic adapters and Maa pipeline real task execution must return explicit native boundary failures from Go until their providers are ported and validated. Generic `not-ported` catalog fallthrough is not an accepted state.
 - Window metadata, window foreground/restore, screenshot capture, pointer/keyboard fallback, clipboard read/write operations, UIA-compatible target resolution, UIA Button click operations, UIA HWND scroll operations, UIA HWND value operations, and UIA HWND selection operations are served by the Go Win32 provider. No non-Go host compatibility surface remains in the runtime path.
 
@@ -205,11 +205,11 @@ The project scope is local automation on trusted Windows desktops. It must not b
 git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 corepack enable
-corepack pnpm install
-corepack pnpm install:dev -- --apply
-corepack pnpm check:client-config --strict
-corepack pnpm check:codex-config
-corepack pnpm check:agent-session
+go version
+go -C native\go run ./cmd/windows-control-dev task install:dev -- --apply
+go -C native\go run ./cmd/windows-control-dev task check:client-config --strict
+go -C native\go run ./cmd/windows-control-dev task check:codex-config
+go -C native\go run ./cmd/windows-control-dev task check:agent-session
 ```
 
 The Go installer writes a JSON `mcpServers` client entry for the current machine. It resolves the target machine's Go executable, validates `native/go/cmd/windows-control-mcp-native/main.go` as the native Go stdio entrypoint, writes the resolved executable as `command`, writes `-C <nativeGoDir> run ./cmd/windows-control-mcp-native` as `args`, returns `serverEntry` and `nativeGoDir` evidence in dry-run and apply output, returns `clientTarget` evidence for the `mcpServers` JSON config path, defaults to the Claude Desktop config path, marks custom `--config-path` targets as `custom-mcpServers-json`, and sets `sessionReloadRequired=true` because an already-running AI/agent session must reload its client configuration before the server becomes available there. It enables `desktop-auto` for the local client. Use `--profile input-auto`, `--profile system-auto`, or `--profile dev-auto` to install a broader automation profile. `windows-control-dev install-client` must not write Codex `config.toml`; Codex uses TOML under `[mcp_servers.windows-control-mcp]`.
@@ -265,40 +265,40 @@ WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
 Baseline validation:
 
 ```powershell
-corepack pnpm check:validation-matrix
-corepack pnpm check:validation-self-test
-corepack pnpm check:diff-whitespace
-corepack pnpm check:workspace
-corepack pnpm check:workspace-self-test
-corepack pnpm check:script-references
-corepack pnpm check:script-references-self-test
-corepack pnpm check:smoke-contract
-corepack pnpm check:smoke-contract-self-test
-corepack pnpm check:workflow-recovery-contract
-corepack pnpm check:workflow-recovery-contract-self-test
-corepack pnpm check:provider-host-contract
-corepack pnpm check:provider-host-contract-self-test
-corepack pnpm check:readme-commands
-corepack pnpm check:readme-commands-self-test
-corepack pnpm check:client-config-self-test
-corepack pnpm check:install-diagnostics-contract
-corepack pnpm check:install-diagnostics-contract-self-test
-corepack pnpm check:agent-readiness
-corepack pnpm check:agent-readiness-self-test
-corepack pnpm check:lightweight
-corepack pnpm check:go-unit
-corepack pnpm check:core-smoke
-corepack pnpm check:host-provider
-corepack pnpm check:all
-corepack pnpm test
-corepack pnpm smoke
-corepack pnpm smoke:optional
-corepack pnpm smoke:install-rollback
-corepack pnpm check:client-config
-corepack pnpm check:codex-config
-corepack pnpm check:agent-session
-corepack pnpm check:agent-session-self-test
-corepack pnpm check:publication-self-test
+go -C native\go run ./cmd/windows-control-dev task check:validation-matrix
+go -C native\go run ./cmd/windows-control-dev task check:validation-self-test
+go -C native\go run ./cmd/windows-control-dev task check:diff-whitespace
+go -C native\go run ./cmd/windows-control-dev task check:workspace
+go -C native\go run ./cmd/windows-control-dev task check:workspace-self-test
+go -C native\go run ./cmd/windows-control-dev task check:script-references
+go -C native\go run ./cmd/windows-control-dev task check:script-references-self-test
+go -C native\go run ./cmd/windows-control-dev task check:smoke-contract
+go -C native\go run ./cmd/windows-control-dev task check:smoke-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:workflow-recovery-contract
+go -C native\go run ./cmd/windows-control-dev task check:workflow-recovery-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:provider-host-contract
+go -C native\go run ./cmd/windows-control-dev task check:provider-host-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:readme-commands
+go -C native\go run ./cmd/windows-control-dev task check:readme-commands-self-test
+go -C native\go run ./cmd/windows-control-dev task check:client-config-self-test
+go -C native\go run ./cmd/windows-control-dev task check:install-diagnostics-contract
+go -C native\go run ./cmd/windows-control-dev task check:install-diagnostics-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:agent-readiness
+go -C native\go run ./cmd/windows-control-dev task check:agent-readiness-self-test
+go -C native\go run ./cmd/windows-control-dev task check:lightweight
+go -C native\go run ./cmd/windows-control-dev task check:go-unit
+go -C native\go run ./cmd/windows-control-dev task check:core-smoke
+go -C native\go run ./cmd/windows-control-dev task check:host-provider
+go -C native\go run ./cmd/windows-control-dev task check:all
+go -C native\go run ./cmd/windows-control-dev task test
+go -C native\go run ./cmd/windows-control-dev task smoke
+go -C native\go run ./cmd/windows-control-dev task smoke:optional
+go -C native\go run ./cmd/windows-control-dev task smoke:install-rollback
+go -C native\go run ./cmd/windows-control-dev task check:client-config
+go -C native\go run ./cmd/windows-control-dev task check:codex-config
+go -C native\go run ./cmd/windows-control-dev task check:agent-session
+go -C native\go run ./cmd/windows-control-dev task check:agent-session-self-test
+go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
 ```
 
 `check:validation-matrix` returns the long-term execution tracks, summary counts, validation phases, aggregate validation entrypoints, phase-reachable commands, package-script coverage, package script classification, unclassified package scripts, phase script mapping, schema uniqueness diagnostics, resource-state read attempts, and matrix issues. It must reference only package scripts that exist, validate unique track ids, unique phase ids, unique phase scripts, and unique commands within each phase, validate that every track acceptance command is reachable through a validation phase, retry transient resource self-state JSON parse failures before reporting `readError`, include `readAttempts`/`readError` in medium/high `resource_state_missing` issues, validate that phase entrypoint package scripts run their declared matrix phase and resource allowance, validate that aggregate entrypoint package scripts run their declared matrix mode and resource allowance, treat workspace filter commands that match no projects as phase failures, and keep lightweight checks separate from provider release validation. `check:validation-self-test` must verify the matrix describe and summary contract, schema duplicate detection, resource gates, run-all resource gates, run-all phase/run mode conflict detection, BOM-tolerant self-state parsing, invalid self-state retry evidence, invalid medium self-state issue evidence, missing package-script detection, unreachable acceptance-command detection, phase-script mismatch detection, aggregate-script mismatch detection, expected validation script-file detection, and no-projects failure normalization. `check:diff-whitespace` must run `git diff --check` so whitespace errors and conflict markers fail the lightweight phase. `check:workspace` must verify the pinned pnpm package manager, root type=module, root Node engine, root lockfile boundary, workspace selector, absence of root external Node dependencies, Go-native root build/test aliases, absence of `build:ts`, absence of TypeScript toolchain dependencies, absence of root TypeScript config files, workspace package version consistency, archived metadata-only workspace package manifests, and absence of package scripts, dependencies, source directory, test directory, dist output, and package tsconfig contracts; `check:workspace-self-test` must verify package-manager, root type=module, Node engine, root external dependency, lockfile, selector, Go-native build command, archived package metadata, forbidden TypeScript toolchain/build/config/source surfaces, package-version, and package boundary failure paths. `check:script-references` must verify that package scripts reference existing local `scripts/*.mjs`, PowerShell script files, PowerShell-command local script files, filtered pnpm-exec local script files, pnpm -C/--dir/--dir= cwd-selected local script files, and invoked package scripts in the root, workspace, or package scope selected by each `pnpm` command while ignoring generated dist outputs and test globs; `check:script-references-self-test` must verify missing Node, filtered pnpm-exec Node, pnpm -C/--dir/--dir= exec Node, PowerShell-command Node, chained Node, chained PowerShell, workspace package Node, PowerShell, package-script, root-scope package-script, pnpm -C/--dir/--dir= package-script, outside-root, and outside-pnpm-dir failure paths. `check:smoke-contract` must verify that `native/go/internal/smoke/core.go` retains default and dev/full-auto MCP stdio client coverage, real agent decision stdio simulation, ToolResult output schema checks, metadata checks, annotations checks, structuredContent parity, unknown-tool validation, argument validation, hidden-tool gating, full-auto exec coverage, and agent lifecycle coverage; `check:smoke-contract-self-test` must verify complete-contract, missing-source, missing-stdio-marker, missing-structuredContent-marker, missing agent-decision marker, and missing-annotations failure paths. `check:agent-readiness` must verify agent integration readiness markers for `capabilities.list`, `provider.health`, `evidenceLevel`, `maxOutputTokens`, `recoverySummary`, dry-run plan gates, `expectedPlanId`, `idempotencyKey`, hidden dangerous tools, risk annotations, summary evidence, real stdio-client smoke coverage, and agent decision stdio simulation for discovery, recovery, provider diagnostics, accepted plan retries, and `idempotencyKey` evidence; `check:agent-readiness-self-test` must verify complete-contract, missing-file, missing response-control, missing discovery-hint, missing MCP output-budget, missing unit-recovery, missing smoke plan-marker, and missing agent-decision smoke-marker failure paths. `check:workflow-recovery-contract` must verify that `workflow.run` retains `expectedPlanId`, `idempotencyKey`, `recoveryPatches`, and `innerRecoveryWorkflowInputPatches` contract markers for plan identity, replay, audit provenance, and recovery-patch handoff. `check:provider-host-contract` must verify that `provider.health`, `windows-host`, DOM, Maa, `captureReliable`, and `fallbackRequired` contract markers remain present in runtime, unit coverage, MCP summary coverage, and provider smoke entrypoints. `check:readme-commands` must verify that localized README `corepack pnpm` command sets stay synchronized, include validation-matrix aggregate entrypoints, phase entrypoints, track acceptance commands, matrix summary contract, and required prose markers for matrix resource policy, Go-native workspace boundary, MCP protocol smoke coverage, agent integration readiness, workflow recovery coverage, provider coverage, install diagnostics coverage, and publication metadata contracts, and reference only package scripts or allowed pnpm builtins; `check:readme-commands-self-test` must verify unknown-command, localized-mismatch, missing-required-command, missing required prose marker, missing matrix aggregate-entrypoint, missing matrix phase-entrypoint, missing matrix acceptance-command, missing matrix describe tracks, missing matrix describe summary, matrix describe summary mismatch, and missing/mismatched matrix resource policy failure paths. `check:client-config-self-test` must verify the Go client-config checker for configured, legacy full-auto, invalid-entry, invalid-server-entry, Codex TOML, and missing-config fixtures, including status and evidence shape. `check:agent-session-self-test` must verify agent session runtime process diagnostics, `currentSessionToolListInspected=false` boundary evidence, require-running failure behavior, and client-config failure handoff. `check:install-diagnostics-contract` must verify lightweight install-diagnostics markers for install, rollback, server-entry detection, `configStatus`, `issues`, `nextActions`, and strict-mode non-zero failure behavior. `check:lightweight` runs the lightweight phase serially and must complete `check:validation-matrix`, `check:validation-self-test`, `check:diff-whitespace`, `check:workspace-self-test`, `check:workspace`, `check:script-references-self-test`, `check:script-references`, `check:smoke-contract-self-test`, `check:smoke-contract`, `check:agent-readiness-self-test`, `check:agent-readiness`, `check:workflow-recovery-contract-self-test`, `check:workflow-recovery-contract`, `check:provider-host-contract-self-test`, `check:provider-host-contract`, `check:readme-commands-self-test`, `check:readme-commands`, `check:client-config-self-test`, `check:agent-session-self-test`, `check:install-diagnostics-contract-self-test`, `check:install-diagnostics-contract`, `check:publication-self-test`, `check:publication`, and `check:client-config` before heavier gates are started. `check:all` runs every validation phase serially through `validation-matrix --run-all --allow-resource high` and requires resource preflight evidence with `risk=ok` before the high host/provider phase runs.
@@ -330,21 +330,21 @@ Phase entrypoints are `check:lightweight`, `check:go-unit`, `check:core-smoke`, 
 Provider-specific validation:
 
 ```powershell
-corepack pnpm smoke:native-go
-corepack pnpm smoke:desktop-diagnostics
-corepack pnpm smoke:uia-action
-corepack pnpm smoke:minimized-window
-corepack pnpm smoke:dom-provider
-corepack pnpm smoke:maa-provider
-corepack pnpm smoke:maa-native-health
-corepack pnpm smoke:maa-native-win32
+go -C native\go run ./cmd/windows-control-dev task smoke:native-go
+go -C native\go run ./cmd/windows-control-dev task smoke:desktop-diagnostics
+go -C native\go run ./cmd/windows-control-dev task smoke:uia-action
+go -C native\go run ./cmd/windows-control-dev task smoke:minimized-window
+go -C native\go run ./cmd/windows-control-dev task smoke:dom-provider
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-provider
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-health
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-win32
 ```
 
 Publication validation:
 
 ```powershell
-corepack pnpm check:publication
-corepack pnpm check:publication-self-test
+go -C native\go run ./cmd/windows-control-dev task check:publication
+go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
 ```
 
 `check:publication` returns machine-readable `trackedDocs`, `trackedInternalPaths`, `ignoredPaths`, `packageManifestBoundary`, and `issues`. It must return only localized README files as tracked Markdown documents and must mark `.env`, `.env.local`, `.codex/config.toml`, `.codex/agents/project-architect.toml`, `AGENTS.md`, `WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`, `docs/evidence/client-config-backups/claude_desktop_config.example.json`, and `docs/evidence/RECOVERY_EVIDENCE.md` as ignored and untracked. The workspace root package must remain `private=true`, declare the validated Node engine range, and declare a git repository metadata source. Every discovered `packages/*` archived private package manifest must explicitly declare `private=true` and must not declare package `scripts`, `dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`, `files`, public entrypoints, or publish metadata, including `main`, `types`, `exports`, `bin`, or `publishConfig`. `check:publication` runs through the Go `windows-control-dev publication-check` CLI; the removed Node publication-check scripts must not be restored. `check:publication-self-test` must verify the allowlisted README-only success case, unexpected tracked docs failure, unignored internal-path failure, unignored Codex context failure, tracked internal-path failure, root package privacy and metadata failures, package private flag failure, archived package forbidden metadata failure, archived private package manifests public-entrypoint failure, archived private package manifests privacy failure, and dynamically discovered package failure in temporary git repositories.

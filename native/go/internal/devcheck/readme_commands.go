@@ -23,9 +23,8 @@ type readmeProseRequirement struct {
 }
 
 var readmeFiles = []string{"README.md", "README.zh-CN.md", "README.ja.md"}
-var readmeAllowedPnpmBuiltins = []string{"install"}
 var readmeBaseRequiredCommands = []string{
-	"install",
+	"install:dev",
 	"check:validation-matrix",
 	"check:validation-self-test",
 	"check:workspace",
@@ -97,16 +96,14 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 		issues = append(issues, issue)
 	}
 
-	packageJSONPath := filepath.Join(root, "package.json")
-	scripts, packageIssues := readValidationPackageScripts(packageJSONPath)
-	issues = append(issues, packageIssues...)
+	tasks := validationTaskMap(DefaultTaskDefinitions())
+	scripts := validationTaskCommandStrings(tasks)
 	scriptNames := validationSortedKeys(scripts)
 	scriptNameSet := validationStringSet(scriptNames)
 
-	matrixDescription := readmeReadMatrixDescription(root, packageJSONPath, scripts, options, addIssue)
+	matrixDescription := readmeReadMatrixDescription(root, scripts, options, addIssue)
 	requiredReadmeCommands := validationUniqueSorted(append(append(append([]string{}, readmeBaseRequiredCommands...), matrixDescription.PhaseScripts...), append(matrixDescription.AggregateScripts, matrixDescription.AcceptanceCommands...)...))
 
-	allowedBuiltinSet := validationStringSet(readmeAllowedPnpmBuiltins)
 	readmes := []map[string]any{}
 	for _, file := range readmeFiles {
 		path := filepath.Join(root, file)
@@ -115,7 +112,7 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 			addIssue("readme_missing", "Localized README file is missing.", map[string]any{"file": file})
 			continue
 		}
-		commands := readmeExtractPnpmCommands(string(bytes.TrimPrefix(text, []byte{0xEF, 0xBB, 0xBF})))
+		commands := readmeExtractTaskCommands(string(bytes.TrimPrefix(text, []byte{0xEF, 0xBB, 0xBF})))
 		missingProse := readmeMissingProseRequirements(string(text))
 		readmes = append(readmes, map[string]any{
 			"file":                     file,
@@ -124,15 +121,12 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 		})
 		unknownCommands := []string{}
 		for _, command := range commands {
-			if _, allowed := allowedBuiltinSet[command]; allowed {
-				continue
-			}
 			if _, ok := scriptNameSet[command]; !ok {
 				unknownCommands = append(unknownCommands, command)
 			}
 		}
 		if len(unknownCommands) > 0 {
-			addIssue("unknown_readme_command", "README references a pnpm command that is not a package script or allowed builtin.", map[string]any{
+			addIssue("unknown_readme_command", "README references a task id that is not registered by the Go task runner.", map[string]any{
 				"file":     file,
 				"commands": unknownCommands,
 			})
@@ -172,7 +166,7 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 		if len(readmes) > 0 {
 			expectedFrom = readmes[0]["file"]
 		}
-		addIssue("readme_command_set_mismatch", "Localized README pnpm command sets must stay synchronized.", map[string]any{
+		addIssue("readme_command_set_mismatch", "Localized README Go task command sets must stay synchronized.", map[string]any{
 			"expectedFrom": expectedFrom,
 			"mismatched":   mismatchedReadmes,
 			"commandSets":  commandSetMap,
@@ -200,7 +194,6 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 	result := map[string]any{
 		"ok":                                       len(issues) == 0,
 		"projectRoot":                              root,
-		"allowedPnpmBuiltins":                      validationUniqueSorted(readmeAllowedPnpmBuiltins),
 		"matrixPhaseScripts":                       matrixDescription.PhaseScripts,
 		"matrixAggregateScripts":                   matrixDescription.AggregateScripts,
 		"matrixAcceptanceCommands":                 matrixDescription.AcceptanceCommands,
@@ -212,14 +205,14 @@ func CheckReadmeCommands(options ReadmeCommandOptions) map[string]any {
 		"requiredReadmeCommands":                   requiredReadmeCommands,
 		"requiredReadmeProseRequirements":          readmeProseRequirementsForOutput(),
 		"readmes":                                  readmes,
-		"packageScriptCount":                       len(scriptNames),
+		"taskCount":                                len(scriptNames),
 		"issueCount":                               len(issues),
 		"issues":                                   issues,
 	}
 	return result
 }
 
-func readmeReadMatrixDescription(root string, packageJSONPath string, scripts map[string]string, options ReadmeCommandOptions, addIssue func(string, string, map[string]any)) readmeMatrixDescription {
+func readmeReadMatrixDescription(root string, scripts map[string]string, options ReadmeCommandOptions, addIssue func(string, string, map[string]any)) readmeMatrixDescription {
 	matrixSource := filepath.Join(root, "native", "go", "internal", "devcheck", "validation_matrix.go")
 	var matrix map[string]any
 	if options.MatrixDescription != nil {
@@ -647,8 +640,8 @@ func readmeProseRequirementsForOutput() []map[string]any {
 	return result
 }
 
-func readmeExtractPnpmCommands(text string) []string {
-	pattern := regexp.MustCompile(`(?m)^\s*corepack\s+pnpm\s+([^\s` + "`" + `]+)`)
+func readmeExtractTaskCommands(text string) []string {
+	pattern := regexp.MustCompile(`(?m)^\s*go\s+-C\s+native[\\/]go\s+run\s+\./cmd/windows-control-dev\s+task\s+([^\s` + "`" + `]+)`)
 	matches := pattern.FindAllStringSubmatch(text, -1)
 	commands := []string{}
 	for _, match := range matches {

@@ -98,11 +98,13 @@ func TestReadmeCommandCheckContract(t *testing.T) {
 			want: []string{"validation_matrix_describe_duplicate_package_script_classification"},
 		},
 		{
-			name: "matrix describe check script file reference mismatch fails",
+			name: "matrix describe unknown task classification fails",
 			mutate: func(fixture *readmeCommandFixture) {
-				fixture.packageScripts["check:workspace"] = "node scripts/workspace-check.mjs"
+				classifications := validationMatrixMapSlice(fixture.matrixDescription["packageScriptClassifications"])
+				classifications[0]["script"] = "missing-task"
+				fixture.matrixDescription["packageScriptClassifications"] = classifications
 			},
-			want: []string{"validation_matrix_describe_check_script_file_references_mismatch"},
+			want: []string{"validation_matrix_describe_unknown_package_script_classification"},
 		},
 		{
 			name: "matrix describe resource policy mismatch fails",
@@ -144,7 +146,6 @@ func TestReadmeCommandCheckContract(t *testing.T) {
 type readmeCommandFixture struct {
 	name              string
 	definition        ValidationMatrixDefinition
-	packageScripts    map[string]any
 	commandsByReadme  map[string][]string
 	proseByReadme     map[string]string
 	matrixDescription map[string]any
@@ -154,15 +155,9 @@ func newReadmeCommandFixture(t *testing.T, name string) *readmeCommandFixture {
 	t.Helper()
 	definition := DefaultValidationMatrixDefinition()
 	tasks := DefaultTaskDefinitions()
-	packageScripts := map[string]any{}
-	for id, command := range validationTaskCommandStrings(validationTaskMap(tasks)) {
-		packageScripts[id] = command
-	}
 	commands := readmeRequiredCommandsForDefinition(definition)
 	prose := readmeCommandFixtureProse()
 	matrixRoot := filepath.Join(t.TempDir(), "matrix")
-	packageJSONPath := filepath.Join(matrixRoot, "package.json")
-	writeJSON(t, packageJSONPath, map[string]any{"name": "matrix-fixture", "private": true, "scripts": packageScripts})
 	matrixDescription := readmeMapFromValue(CheckValidationMatrix(ValidationMatrixOptions{
 		Root:       matrixRoot,
 		Tasks:      tasks,
@@ -170,9 +165,8 @@ func newReadmeCommandFixture(t *testing.T, name string) *readmeCommandFixture {
 		Definition: &definition,
 	}))
 	return &readmeCommandFixture{
-		name:           name,
-		definition:     definition,
-		packageScripts: packageScripts,
+		name:       name,
+		definition: definition,
 		commandsByReadme: map[string][]string{
 			"README.md":       append([]string{}, commands...),
 			"README.zh-CN.md": append([]string{}, commands...),
@@ -190,11 +184,6 @@ func newReadmeCommandFixture(t *testing.T, name string) *readmeCommandFixture {
 func (fixture *readmeCommandFixture) write(t *testing.T) string {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), filesystemSafeName(fixture.name))
-	writeJSON(t, filepath.Join(root, "package.json"), map[string]any{
-		"name":    "readme-command-fixture",
-		"private": true,
-		"scripts": fixture.packageScripts,
-	})
 	for file, commands := range fixture.commandsByReadme {
 		writeText(t, filepath.Join(root, file), readmeCommandFixtureText(commands, fixture.proseByReadme[file]))
 	}
@@ -212,7 +201,7 @@ func readmeRequiredCommandsForDefinition(definition ValidationMatrixDefinition) 
 func readmeCommandFixtureText(commands []string, prose string) string {
 	lines := []string{"# README", "", prose, "", "```powershell"}
 	for _, command := range commands {
-		lines = append(lines, "corepack pnpm "+command)
+		lines = append(lines, "go -C native\\go run ./cmd/windows-control-dev task "+command)
 	}
 	lines = append(lines, "```", "")
 	return strings.Join(lines, "\n")

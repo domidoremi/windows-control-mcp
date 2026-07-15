@@ -29,7 +29,7 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 
 - `native/go` は、MCP stdio initialization、tool catalog publication、result shaping、policy gating、`provider.health`、Go-native window read/foreground/restore、Go-native screenshot capture、clipboard read/write probes、Go-native pointer/keyboard fallback、Go-native UIA-compatible target resolution/click/scroll/value/select actions、任意 DOM/CDP provider health、任意 Maa mock provider health、Go-native Maa Win32 provider health/window-region/capture/click/scroll routes、`automation.step` dry-run、observe-only preview execution、UIA low-impact action execution、configured DOM target resolution/action/capture routes、Maa mock target resolution/action/capture routes、expected verification、screenshot verification、`workflow.run` dry-run/execution planning の既定ローカル Go control-plane path です。
 - Native Go `automation.step` execution は preview plans、Go Win32/Provider screenshot verification、Go-native UIA click/scroll/setValue/select routes、configured DOM/CDP click、scroll、setValue、select、screenshot capture routes、`WINDOWS_CONTROL_MCP_MAA_MOCK=1` の Maa mock click/scroll routes、Go-native Maa Win32 window-region/capture/click/scroll routes を受け付けます。Maa OCR/template semantic adapters と Maa pipeline real execution を含む未 port の Provider routes は、引き続き明示的な native boundary failures を返さなければなりません。
-- 現在のローカル acceptance evidence は `go test ./...`、`corepack pnpm smoke:native-go`、`corepack pnpm check:all` です。
+- 現在のローカル acceptance evidence は `go test ./...`、`go -C native\go run ./cmd/windows-control-dev task smoke:native-go`、`go -C native\go run ./cmd/windows-control-dev task check:all` です。
 - Hidden window focus/restore actions と hidden pointer/keyboard intrusive actions は Go Win32 Provider 経由で port 済みであり、automation profile または explicit env と acknowledgement evidence による gate を維持します。UIA-compatible target resolution、HWND-backed Button `action.click`、HWND-backed `action.scroll`、HWND-backed `action.setValue`、HWND-backed `action.select` は Go Win32 Provider 経由で port 済みです。DOM/CDP provider actions は `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` と `WINDOWS_CONTROL_MCP_CDP_ENDPOINT` が configured の場合に Go に port 済みです。Maa mock text/image/window-region resolution、mock click/scroll/capture、`maa.run` pipeline scan/dry-run/mock execution は `WINDOWS_CONTROL_MCP_MAA_MOCK=1` の場合に Go に port 済みです。Maa Win32 window-region resolution、`PrintWindow` background capture、`PostMessageW` click/scroll は Go Win32 Provider 経由で port 済みです。Maa OCR/template semantic adapters と Maa pipeline real task execution は、Provider が port され検証されるまで、Go から明示的な native boundary failure を返さなければなりません。Generic `not-ported` catalog fallthrough は許容されません。
 - Window metadata、window foreground/restore、screenshot capture、pointer/keyboard fallback、clipboard read/write operations、UIA-compatible target resolution、UIA Button click operations、UIA HWND scroll operations、UIA HWND value operations、UIA HWND selection operations は Go Win32 Provider が提供します。Runtime path に non-Go host compatibility surface は残りません。
 
@@ -206,11 +206,11 @@ Windows Control MCP は、Windows デスクトップ自動化向けのローカ�
 git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 corepack enable
-corepack pnpm install
-corepack pnpm install:dev -- --apply
-corepack pnpm check:client-config --strict
-corepack pnpm check:codex-config
-corepack pnpm check:agent-session
+go version
+go -C native\go run ./cmd/windows-control-dev task install:dev -- --apply
+go -C native\go run ./cmd/windows-control-dev task check:client-config --strict
+go -C native\go run ./cmd/windows-control-dev task check:codex-config
+go -C native\go run ./cmd/windows-control-dev task check:agent-session
 ```
 
 Go installer は現在のマシン用の JSON `mcpServers` クライアントエントリを書き込みます。対象マシンの Go executable を解決し、`native/go/cmd/windows-control-mcp-native/main.go` を native Go stdio entrypoint として検証し、解決済み executable を `command` に、`-C <nativeGoDir> run ./cmd/windows-control-mcp-native` を `args` に書き込み、dry-run と apply output に `serverEntry` と `nativeGoDir` evidence を返し、`mcpServers` JSON config path の `clientTarget` evidence を返し、既定では Claude Desktop config path を対象にし、custom `--config-path` targets を `custom-mcpServers-json` として記録し、既に実行中の AI/agent session は client configuration を reload するまで server を利用できないため `sessionReloadRequired=true` を設定します。ローカルクライアント向けに `desktop-auto` を有効化します。より広い自動化 profile をインストールする場合は `--profile input-auto`、`--profile system-auto`、`--profile dev-auto` を使用します。`windows-control-dev install-client` は Codex `config.toml` に書き込んではなりません。Codex は `[mcp_servers.windows-control-mcp]` TOML config を使用します。
@@ -266,40 +266,40 @@ WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
 基線検証：
 
 ```powershell
-corepack pnpm check:validation-matrix
-corepack pnpm check:validation-self-test
-corepack pnpm check:diff-whitespace
-corepack pnpm check:workspace
-corepack pnpm check:workspace-self-test
-corepack pnpm check:script-references
-corepack pnpm check:script-references-self-test
-corepack pnpm check:smoke-contract
-corepack pnpm check:smoke-contract-self-test
-corepack pnpm check:workflow-recovery-contract
-corepack pnpm check:workflow-recovery-contract-self-test
-corepack pnpm check:provider-host-contract
-corepack pnpm check:provider-host-contract-self-test
-corepack pnpm check:readme-commands
-corepack pnpm check:readme-commands-self-test
-corepack pnpm check:client-config-self-test
-corepack pnpm check:install-diagnostics-contract
-corepack pnpm check:install-diagnostics-contract-self-test
-corepack pnpm check:agent-readiness
-corepack pnpm check:agent-readiness-self-test
-corepack pnpm check:lightweight
-corepack pnpm check:go-unit
-corepack pnpm check:core-smoke
-corepack pnpm check:host-provider
-corepack pnpm check:all
-corepack pnpm test
-corepack pnpm smoke
-corepack pnpm smoke:optional
-corepack pnpm smoke:install-rollback
-corepack pnpm check:client-config
-corepack pnpm check:codex-config
-corepack pnpm check:agent-session
-corepack pnpm check:agent-session-self-test
-corepack pnpm check:publication-self-test
+go -C native\go run ./cmd/windows-control-dev task check:validation-matrix
+go -C native\go run ./cmd/windows-control-dev task check:validation-self-test
+go -C native\go run ./cmd/windows-control-dev task check:diff-whitespace
+go -C native\go run ./cmd/windows-control-dev task check:workspace
+go -C native\go run ./cmd/windows-control-dev task check:workspace-self-test
+go -C native\go run ./cmd/windows-control-dev task check:script-references
+go -C native\go run ./cmd/windows-control-dev task check:script-references-self-test
+go -C native\go run ./cmd/windows-control-dev task check:smoke-contract
+go -C native\go run ./cmd/windows-control-dev task check:smoke-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:workflow-recovery-contract
+go -C native\go run ./cmd/windows-control-dev task check:workflow-recovery-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:provider-host-contract
+go -C native\go run ./cmd/windows-control-dev task check:provider-host-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:readme-commands
+go -C native\go run ./cmd/windows-control-dev task check:readme-commands-self-test
+go -C native\go run ./cmd/windows-control-dev task check:client-config-self-test
+go -C native\go run ./cmd/windows-control-dev task check:install-diagnostics-contract
+go -C native\go run ./cmd/windows-control-dev task check:install-diagnostics-contract-self-test
+go -C native\go run ./cmd/windows-control-dev task check:agent-readiness
+go -C native\go run ./cmd/windows-control-dev task check:agent-readiness-self-test
+go -C native\go run ./cmd/windows-control-dev task check:lightweight
+go -C native\go run ./cmd/windows-control-dev task check:go-unit
+go -C native\go run ./cmd/windows-control-dev task check:core-smoke
+go -C native\go run ./cmd/windows-control-dev task check:host-provider
+go -C native\go run ./cmd/windows-control-dev task check:all
+go -C native\go run ./cmd/windows-control-dev task test
+go -C native\go run ./cmd/windows-control-dev task smoke
+go -C native\go run ./cmd/windows-control-dev task smoke:optional
+go -C native\go run ./cmd/windows-control-dev task smoke:install-rollback
+go -C native\go run ./cmd/windows-control-dev task check:client-config
+go -C native\go run ./cmd/windows-control-dev task check:codex-config
+go -C native\go run ./cmd/windows-control-dev task check:agent-session
+go -C native\go run ./cmd/windows-control-dev task check:agent-session-self-test
+go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
 ```
 
 `check:validation-matrix` は long-term execution tracks、summary counts、validation phases、aggregate validation entrypoints、phase-reachable commands、package script coverage、phase script mapping、schema uniqueness diagnostics、resource-state read attempts、matrix issues を返します。存在する package scripts のみを参照し、track ids、phase ids、phase scripts が unique であり、各 phase 内の commands も unique であることを検証し、すべての track acceptance command が validation phase から到達可能であることを検証し、resource self-state JSON の一時的な parse failure は `readError` を返す前に retry し、medium/high `resource_state_missing` issues に `readAttempts`/`readError` を含め、phase entrypoint package scripts が宣言された matrix phase と resource allowance を実行すること、aggregate entrypoint package scripts が宣言された matrix mode と resource allowance を実行することを検証し、workspace filter が project に一致しない commands を phase failure として扱い、lightweight checks と Provider release validation を分離しなければなりません。`check:validation-self-test` は matrix describe and summary contract、schema duplicate detection、resource gates、run-all resource gates、run-all phase/run mode conflict detection、BOM-tolerant self-state parsing、invalid self-state retry evidence、invalid medium self-state issue evidence、missing package-script detection、unreachable acceptance-command detection、phase-script mismatch detection、aggregate-script mismatch detection、expected validation script-file detection、no-projects failure normalization を検証しなければなりません。`check:diff-whitespace` は `git diff --check` を実行し、whitespace errors と conflict markers を lightweight phase failure にしなければなりません。`check:workspace` は pinned pnpm package manager、root type=module、root Node engine、root lockfile boundary、workspace selector、root external Node dependencies の不在、Go-native root build/test aliases、`build:ts` の不在、TypeScript toolchain dependencies の不在、root TypeScript config files の不在、workspace package version consistency、archived metadata-only workspace package manifests、package scripts、dependencies、source directory、test directory、dist output、package tsconfig contracts の不在を検証しなければなりません。`check:workspace-self-test` は package-manager、root type=module、Node engine、root external dependency、lockfile、selector、Go-native build command、archived package metadata、forbidden TypeScript toolchain/build/config/source surfaces、package-version、package boundary failure paths を検証しなければなりません。`check:script-references` は package scripts が参照する local `scripts/*.mjs`、PowerShell script files、PowerShell-command local script files、filtered pnpm-exec local script files、pnpm -C/--dir cwd-selected local script files と、各 `pnpm` command が選択した root、workspace、package scope で呼び出された package scripts の存在を検証し、generated dist outputs と test globs は無視しなければなりません。`check:script-references-self-test` は missing Node、filtered pnpm-exec Node、pnpm -C/--dir exec Node、PowerShell-command Node、chained Node、chained PowerShell、workspace package Node、PowerShell、package-script、root-scope package-script、pnpm -C package-script、outside-root、outside-pnpm-dir failure paths を検証しなければなりません。`check:smoke-contract` は `native/go/internal/smoke/core.go` が default と dev/full-auto MCP stdio client coverage、ToolResult output schema checks、metadata checks、structuredContent parity、unknown-tool validation、argument validation、hidden-tool gating、full-auto exec coverage、agent lifecycle coverage を保持することを検証しなければなりません。`check:smoke-contract-self-test` は complete-contract、missing-source、missing-stdio-marker、missing-structuredContent-marker failure paths を検証しなければなりません。`check:workflow-recovery-contract` は `workflow.run` の `expectedPlanId`、`idempotencyKey`、`recoveryPatches`、`innerRecoveryWorkflowInputPatches` contract markers を保持し、plan identity、replay、audit provenance、recovery-patch handoff を検証しなければなりません。`check:provider-host-contract` は `provider.health`、`windows-host`、DOM、Maa、`captureReliable`、`fallbackRequired` contract markers が runtime、unit coverage、MCP summary coverage、provider smoke entrypoints に残っていることを検証しなければなりません。`check:readme-commands` は localized README の `corepack pnpm` command sets が同期され、validation-matrix aggregate entrypoints、phase entrypoints、track acceptance commands、matrix summary contract、matrix resource policy、Go-native workspace boundary、workflow recovery coverage、provider coverage、publication metadata contracts の required prose markers を含み、package scripts または許可済み pnpm builtins のみを参照することを検証しなければなりません。`check:readme-commands-self-test` は unknown-command、localized-mismatch、missing-required-command、missing required prose marker、missing matrix aggregate-entrypoint、missing matrix phase-entrypoint、missing matrix acceptance-command、missing matrix describe tracks、missing matrix describe summary、matrix describe summary mismatch、missing/mismatched matrix resource policy failure paths を検証しなければなりません。`check:client-config-self-test` は Go client-config checker の configured、legacy full-auto、invalid-entry、invalid-server-entry、Codex TOML、missing-config fixtures における status と evidence shape を検証しなければなりません。`check:lightweight` は lightweight phase を serial に実行し、より重い gates を開始する前に `check:validation-matrix`、`check:validation-self-test`、`check:diff-whitespace`、`check:workspace-self-test`、`check:workspace`、`check:script-references-self-test`、`check:script-references`、`check:smoke-contract-self-test`、`check:smoke-contract`、`check:workflow-recovery-contract-self-test`、`check:workflow-recovery-contract`、`check:provider-host-contract-self-test`、`check:provider-host-contract`、`check:readme-commands-self-test`、`check:readme-commands`、`check:client-config-self-test`、`check:publication-self-test`、`check:publication`、`check:client-config` を完了しなければなりません。`check:all` は `validation-matrix --run-all --allow-resource high` によりすべての validation phase を serial に実行し、high host/provider phase の前に `risk=ok` の resource preflight evidence を必要とします。
@@ -335,21 +335,21 @@ Phase entrypoints は `check:lightweight`、`check:go-unit`、`check:core-smoke`
 Provider 別検証：
 
 ```powershell
-corepack pnpm smoke:native-go
-corepack pnpm smoke:desktop-diagnostics
-corepack pnpm smoke:uia-action
-corepack pnpm smoke:minimized-window
-corepack pnpm smoke:dom-provider
-corepack pnpm smoke:maa-provider
-corepack pnpm smoke:maa-native-health
-corepack pnpm smoke:maa-native-win32
+go -C native\go run ./cmd/windows-control-dev task smoke:native-go
+go -C native\go run ./cmd/windows-control-dev task smoke:desktop-diagnostics
+go -C native\go run ./cmd/windows-control-dev task smoke:uia-action
+go -C native\go run ./cmd/windows-control-dev task smoke:minimized-window
+go -C native\go run ./cmd/windows-control-dev task smoke:dom-provider
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-provider
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-health
+go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-win32
 ```
 
 公開検証：
 
 ```powershell
-corepack pnpm check:publication
-corepack pnpm check:publication-self-test
+go -C native\go run ./cmd/windows-control-dev task check:publication
+go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
 ```
 
 `check:publication` は machine-readable な `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary`、`issues` を返します。追跡中の Markdown 文書として localized README ファイルのみを返し、`.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json`、`docs/evidence/RECOVERY_EVIDENCE.md` を ignore 対象かつ untracked として示さなければなりません。Workspace root package は `private=true` を維持し、検証済み Node engine range と git repository metadata source を宣言しなければなりません。検出されたすべての `packages/*` archived private package manifest は `private=true` を明示し、package `scripts`、`dependencies`、`devDependencies`、`optionalDependencies`、`peerDependencies`、`files`、public entrypoints、publish metadata を宣言してはなりません。これには `main`、`types`、`exports`、`bin`、`publishConfig` が含まれます。`check:publication` は Go `windows-control-dev publication-check` CLI 経由で実行し、削除済みの Node publication-check scripts を復元してはなりません。`check:publication-self-test` は temporary git repositories で README-only allowlist success、unexpected tracked docs failure、unignored internal-path failure、unignored Codex context failure、tracked internal-path failure、root package privacy and metadata failures、package private flag failure、archived package forbidden metadata failure、archived private package manifests public-entrypoint failure、archived private package manifests privacy failure、dynamically discovered package failure を検証しなければなりません。
