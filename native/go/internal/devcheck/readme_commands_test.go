@@ -29,7 +29,7 @@ func TestReadmeCommandCheckContract(t *testing.T) {
 			},
 		},
 		{
-			name: "unknown README package command fails",
+			name: "unknown README task command fails",
 			mutate: func(fixture *readmeCommandFixture) {
 				fixture.commandsByReadme["README.md"] = append(fixture.commandsByReadme["README.md"], "check:typo")
 			},
@@ -61,7 +61,7 @@ func TestReadmeCommandCheckContract(t *testing.T) {
 		{
 			name: "required README prose marker missing fails",
 			mutate: func(fixture *readmeCommandFixture) {
-				fixture.proseByReadme["README.md"] = strings.ReplaceAll(fixture.proseByReadme["README.md"], "publish metadata", "publish configuration")
+				fixture.proseByReadme["README.md"] = strings.ReplaceAll(fixture.proseByReadme["README.md"], "legacy_workspace_surface_tracked", "legacy_surface_tracked")
 			},
 			want: []string{"missing_required_readme_prose"},
 		},
@@ -199,7 +199,7 @@ func readmeRequiredCommandsForDefinition(definition ValidationMatrixDefinition) 
 }
 
 func readmeCommandFixtureText(commands []string, prose string) string {
-	lines := []string{"# README", "", prose, "", "```powershell"}
+	lines := []string{"# README", "", prose, "", "```console"}
 	for _, command := range commands {
 		lines = append(lines, "go -C native\\go run ./cmd/windows-control-dev task "+command)
 	}
@@ -211,14 +211,13 @@ func readmeCommandFixtureProse() string {
 	return strings.Join([]string{
 		"`check:validation-matrix` returns summary counts, the matrix summary contract, taskRegistry evidence, task classification, unclassified tasks, reachable validation coverage, and sufficient resource coverage.",
 		"`check:validation-matrix --describe` exposes the runnable resource policy, uses direct-process execution, rejects invalid task definitions as invalid_task_definition, and returns `resource_state_stale` for stale evidence.",
-		"`check:workspace` validates the Go-native workspace boundary, rejects build:ts aliases, rejects TypeScript toolchain dependencies, rejects root TypeScript config files, keeps archived metadata-only package manifests free of package scripts, dependencies, and source directory content, and rejects root external Node dependencies.",
-		"`check:script-references` validates pnpm -C/--dir/--dir= cwd-selected local script files, package scope invocations, and outside-pnpm-dir failure paths.",
+		"`check:workspace` validates the Go-only workspace at the native/go/go.mod module boundary and rejects legacy workspace metadata or external script surfaces as legacy_workspace_path_present.",
 		"`check:smoke-contract` validates structuredContent parity, outputSchema stability, annotations, validation_failed error-code evidence, and internal_error adapter failure coverage.",
 		"`smoke:install-rollback` validates clientTarget metadata, sessionReloadRequired diagnostics, codex-toml target diagnostics, runtime process diagnostics from win32-native-process-snapshot, sessionReadinessStatus diagnostics, processPreviewLimit diagnostics, runtimeProcessListTruncated diagnostics, launcherProcessListTruncated diagnostics, warningCount diagnostics, duplicate runtime process diagnostics, currentSessionToolListInspected=false boundary evidence, --client-tool-list-json client-surface-required-tools-observed evidence, currentSessionToolListRequiredTools, currentSessionToolListMissingTools, currentSessionToolListNamespaceObserved, go-command-unresolved diagnostics, restore-go-entrypoint diagnostics, missing-entry diagnostics, server-entry-invalid diagnostics, and strict-mode non-zero failure behavior.",
 		"`check:agent-readiness` validates agent integration readiness markers for agent decision stdio simulation, capabilities.list, provider.health, evidenceLevel, maxOutputTokens, recoverySummary, dry-run plan gates, expectedPlanId, and idempotencyKey.",
 		"`check:workflow-recovery-contract` validates workflow.run expectedPlanId, idempotencyKey, recoveryPatches, and innerRecoveryWorkflowInputPatches contract markers.",
 		"`check:provider-host-contract` validates provider.health, windows-host, DOM, Maa, captureReliable, and fallbackRequired contract markers.",
-		"`check:publication` returns `packageManifestBoundary` and validates private=true for archived private package manifests while rejecting public entrypoints, publish metadata, scripts, dependencies, files, main, types, exports, and bin package surfaces.",
+		"`check:publication` returns trackedDocs, trackedInternalPaths, ignoredPaths, goModuleBoundary, and legacyWorkspacePaths while rejecting legacy_workspace_surface_tracked.",
 	}, "\n")
 }
 

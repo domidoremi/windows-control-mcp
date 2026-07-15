@@ -9,10 +9,8 @@ import (
 )
 
 type workspaceFixture struct {
-	rootPackage     map[string]any
-	packageManifest map[string]any
-	workspaceText   string
-	extraFiles      map[string]string
+	goMod      string
+	extraFiles map[string]string
 }
 
 func TestWorkspaceCheckContract(t *testing.T) {
@@ -24,142 +22,80 @@ func TestWorkspaceCheckContract(t *testing.T) {
 		verify func(t *testing.T, result WorkspaceResult)
 	}{
 		{
-			name:   "complete Go-native workspace contract passes",
+			name:   "complete Go-only workspace contract passes",
 			wantOK: true,
 			verify: func(t *testing.T, result WorkspaceResult) {
-				if result.PackageCount != 1 {
-					t.Fatalf("packageCount = %d, want 1", result.PackageCount)
+				if result.Architecture != "go-only" {
+					t.Fatalf("architecture = %q, want go-only", result.Architecture)
 				}
-				if result.GoNativeWorkspace.BuildTsPresent {
-					t.Fatalf("buildTsPresent = true, want false")
+				if result.GoModule.ModulePath != expectedGoModulePath || result.GoModule.GoVersion != expectedGoVersion {
+					t.Fatalf("unexpected goModule: %#v", result.GoModule)
 				}
 			},
 		},
 		{
-			name: "foreign lockfile fails",
+			name: "missing Go module fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["package-lock.json"] = "{}\n"
+				fixture.goMod = ""
 			},
-			want: []string{"foreign_lockfile_present"},
+			want: []string{"go_module_missing"},
 		},
 		{
-			name: "package manager mismatch fails",
+			name: "malformed Go module fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["packageManager"] = "npm@10.0.0"
+				fixture.goMod = "module " + expectedGoModulePath + "\n"
 			},
-			want: []string{"package_manager_mismatch"},
+			want: []string{"go_module_parse_failed"},
 		},
 		{
-			name: "node engine mismatch fails",
+			name: "Go module path mismatch fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["engines"].(map[string]any)["node"] = ">=20"
+				fixture.goMod = "module example.com/legacy\n\ngo " + expectedGoVersion + "\n"
 			},
-			want: []string{"node_engine_mismatch"},
+			want: []string{"go_module_path_mismatch"},
 		},
 		{
-			name: "workspace selector mismatch fails",
+			name: "Go version mismatch fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.workspaceText = "packages:\n  - \"packages/legacy\"\n"
+				fixture.goMod = "module " + expectedGoModulePath + "\n\ngo 1.25\n"
 			},
-			want: []string{"workspace_pattern_mismatch"},
+			want: []string{"go_version_mismatch"},
 		},
 		{
-			name: "root external dependency fails",
+			name: "Node package manifest fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["devDependencies"] = map[string]any{"left-pad": "1.3.0"}
+				fixture.extraFiles["package.json"] = "{}\n"
 			},
-			want: []string{"root_dependency_present"},
+			want: []string{"legacy_workspace_path_present"},
 		},
 		{
-			name: "root type mismatch fails",
+			name: "pnpm workspace files fail",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["type"] = "commonjs"
+				fixture.extraFiles["pnpm-lock.yaml"] = "lockfileVersion: '9.0'\n"
+				fixture.extraFiles["pnpm-workspace.yaml"] = "packages: []\n"
 			},
-			want: []string{"root_package_type_mismatch"},
+			want: []string{"legacy_workspace_path_present"},
 		},
 		{
-			name: "root TypeScript dependency fails",
+			name: "archived package directory fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["devDependencies"] = map[string]any{"typescript": "5.8.3"}
+				fixture.extraFiles["packages/core/package.json"] = "{}\n"
 			},
-			want: []string{"typescript_toolchain_dependency_present"},
+			want: []string{"legacy_workspace_path_present"},
 		},
 		{
-			name: "root build:ts script fails",
+			name: "external script directory fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["scripts"].(map[string]any)["build:ts"] = "node scripts/legacy-build.mjs"
+				fixture.extraFiles["scripts/legacy.txt"] = "legacy\n"
 			},
-			want: []string{"typescript_build_script_present"},
+			want: []string{"legacy_workspace_path_present"},
 		},
 		{
-			name: "root tsconfig fails",
+			name: "Node modules directory fails",
 			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["tsconfig.base.json"] = "{}\n"
+				fixture.extraFiles["node_modules/.modules.yaml"] = "legacy\n"
 			},
-			want: []string{"typescript_config_present"},
-		},
-		{
-			name: "workspace package version mismatch fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.packageManifest["version"] = "0.2.0"
-			},
-			want: []string{"workspace_package_version_mismatch"},
-		},
-		{
-			name: "workspace package scripts fail",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.packageManifest["scripts"] = map[string]any{"build": "node scripts/package-build.mjs"}
-			},
-			want: []string{"workspace_package_script_present"},
-		},
-		{
-			name: "workspace package dependency fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.packageManifest["dependencies"] = map[string]any{"zod": "4.0.0"}
-			},
-			want: []string{"workspace_package_dependency_present"},
-		},
-		{
-			name: "workspace package TypeScript toolchain dependency fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.packageManifest["devDependencies"] = map[string]any{"@types/node": "24.0.4"}
-			},
-			want: []string{"typescript_toolchain_dependency_present"},
-		},
-		{
-			name: "workspace package tsconfig fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["packages/core/tsconfig.json"] = "{}\n"
-			},
-			want: []string{"workspace_package_tsconfig_present"},
-		},
-		{
-			name: "workspace package test dir fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["packages/core/test/catalog.test.ts"] = "test\n"
-			},
-			want: []string{"workspace_package_test_dir_present"},
-		},
-		{
-			name: "workspace package dist dir fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["packages/core/dist/index.js"] = "export {};\n"
-			},
-			want: []string{"workspace_package_dist_present"},
-		},
-		{
-			name: "workspace package source dir fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.extraFiles["packages/core/src/index.ts"] = "export {};\n"
-			},
-			want: []string{"workspace_package_source_dir_present"},
-		},
-		{
-			name: "root Go build command mismatch fails",
-			mutate: func(fixture *workspaceFixture) {
-				fixture.rootPackage["scripts"].(map[string]any)["build"] = "node scripts/build.mjs"
-			},
-			want: []string{"go_build_script_mismatch"},
+			want: []string{"legacy_workspace_path_present"},
 		},
 	}
 
@@ -183,56 +119,35 @@ func TestWorkspaceCheckContract(t *testing.T) {
 	}
 }
 
+func TestFindRepoRootUsesGoModuleBoundary(t *testing.T) {
+	root := setupWorkspace(t, "root detection", nil)
+	nested := filepath.Join(root, "native", "go", "internal", "devcheck")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir nested root: %v", err)
+	}
+	actual, ok := findRepoRoot(nested)
+	if !ok || actual != root {
+		t.Fatalf("findRepoRoot(%q) = %q, %v; want %q, true", nested, actual, ok, root)
+	}
+}
+
 func setupWorkspace(t *testing.T, name string, mutate func(*workspaceFixture)) string {
 	t.Helper()
 	repoPath := filepath.Join(t.TempDir(), filesystemSafeName(name))
-	fixture := completeFixture()
+	fixture := workspaceFixture{
+		goMod:      "module " + expectedGoModulePath + "\n\ngo " + expectedGoVersion + "\n",
+		extraFiles: map[string]string{},
+	}
 	if mutate != nil {
 		mutate(&fixture)
 	}
-	writeJSON(t, filepath.Join(repoPath, "package.json"), fixture.rootPackage)
-	writeText(t, filepath.Join(repoPath, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
-	writeText(t, filepath.Join(repoPath, "pnpm-workspace.yaml"), fixture.workspaceText)
-	writeJSON(t, filepath.Join(repoPath, "packages", "core", "package.json"), fixture.packageManifest)
+	if fixture.goMod != "" {
+		writeText(t, filepath.Join(repoPath, "native", "go", "go.mod"), fixture.goMod)
+	}
 	for path, text := range fixture.extraFiles {
 		writeText(t, filepath.Join(repoPath, path), text)
 	}
 	return repoPath
-}
-
-func completeFixture() workspaceFixture {
-	return workspaceFixture{
-		rootPackage: map[string]any{
-			"name":           "windows-control-mcp-workspace",
-			"version":        "0.1.0",
-			"private":        true,
-			"type":           "module",
-			"packageManager": "pnpm@10.12.1",
-			"engines": map[string]any{
-				"node": ">=22 <25",
-			},
-			"scripts": map[string]any{
-				"build": `go -C native\go build ./...`,
-				"test":  `go -C native\go test ./...`,
-			},
-		},
-		packageManifest: map[string]any{
-			"name":    "@windows-control-mcp/core",
-			"version": "0.1.0",
-			"private": true,
-			"type":    "module",
-			"engines": map[string]any{
-				"node": ">=22 <25",
-			},
-			"repository": map[string]any{
-				"type":      "git",
-				"url":       "https://github.com/domidoremi/windows-control-mcp.git",
-				"directory": "packages/core",
-			},
-		},
-		workspaceText: "packages:\n  - \"packages/*\"\n",
-		extraFiles:    map[string]string{},
-	}
 }
 
 func runWorkspaceCheck(t *testing.T, repoPath string) WorkspaceResult {

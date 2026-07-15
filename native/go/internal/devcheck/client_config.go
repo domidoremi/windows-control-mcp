@@ -366,23 +366,23 @@ func scanActiveFilesForOldPath(root string, oldPath string) []string {
 			}
 		}
 	}
-	for _, file := range []string{"package.json", "pnpm-workspace.yaml"} {
+	for _, file := range []string{"README.md", "README.zh-CN.md", "README.ja.md"} {
 		checkFile(filepath.Join(root, file))
 	}
-	for _, dir := range []string{"packages", "scripts"} {
+	for _, dir := range []string{filepath.Join("native", "go")} {
 		rootDir := filepath.Join(root, dir)
 		_ = filepath.WalkDir(rootDir, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
 			if entry.IsDir() {
-				if entry.Name() == "dist" || entry.Name() == "node_modules" {
+				if entry.Name() == "vendor" {
 					return filepath.SkipDir
 				}
 				return nil
 			}
 			lower := strings.ToLower(entry.Name())
-			if strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".ps1") || strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
+			if strings.HasSuffix(lower, ".go") || lower == "go.mod" || lower == "go.sum" {
 				checkFile(path)
 			}
 			return nil

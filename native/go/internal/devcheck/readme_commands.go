@@ -29,8 +29,6 @@ var readmeBaseRequiredCommands = []string{
 	"check:validation-self-test",
 	"check:workspace",
 	"check:workspace-self-test",
-	"check:script-references",
-	"check:script-references-self-test",
 	"check:readme-commands",
 	"check:readme-commands-self-test",
 	"check:client-config-self-test",
@@ -53,14 +51,13 @@ var readmeBaseRequiredCommands = []string{
 
 var readmeRequiredProseRequirements = []readmeProseRequirement{
 	{ID: "matrix-resource-policy-contract", Markers: []string{"validation-matrix", "summary contract", "resource policy", "resource_state_stale", "direct-process", "taskRegistry", "invalid_task_definition", "task classification", "unclassified tasks", "reachable validation coverage", "sufficient resource coverage"}},
-	{ID: "go-native-workspace-contract", Markers: []string{"Go-native workspace", "build:ts", "TypeScript toolchain", "root TypeScript config", "archived metadata-only", "package scripts", "dependencies", "source directory", "external Node dependencies"}},
-	{ID: "script-reference-pnpm-cwd-contract", Markers: []string{"pnpm -C/--dir/--dir=", "package scope", "outside-pnpm-dir"}},
+	{ID: "go-only-workspace-contract", Markers: []string{"Go-only workspace", "native/go/go.mod", "module boundary", "legacy_workspace_path_present", "legacy workspace metadata", "external script surfaces"}},
 	{ID: "mcp-protocol-smoke-contract", Markers: []string{"check:smoke-contract", "structuredContent", "outputSchema", "annotations", "validation_failed", "internal_error"}},
 	{ID: "install-diagnostics-contract", Markers: []string{"smoke:install-rollback", "clientTarget", "sessionReloadRequired", "codex-toml", "runtime process", "win32-native-process-snapshot", "sessionReadinessStatus", "processPreviewLimit", "runtimeProcessListTruncated", "launcherProcessListTruncated", "warningCount", "duplicate runtime process", "currentSessionToolListInspected=false", "--client-tool-list-json", "client-surface-required-tools-observed", "currentSessionToolListRequiredTools", "currentSessionToolListMissingTools", "currentSessionToolListNamespaceObserved", "go-command-unresolved", "restore-go-entrypoint", "missing-entry", "server-entry-invalid", "strict-mode non-zero"}},
 	{ID: "agent-integration-readiness-contract", Markers: []string{"check:agent-readiness", "agent integration", "agent decision", "capabilities.list", "provider.health", "evidenceLevel", "maxOutputTokens", "recoverySummary", "dry-run", "expectedPlanId", "idempotencyKey"}},
 	{ID: "workflow-recovery-contract", Markers: []string{"check:workflow-recovery-contract", "workflow.run", "expectedPlanId", "idempotencyKey", "recoveryPatches", "innerRecoveryWorkflowInputPatches"}},
 	{ID: "provider-host-contract", Markers: []string{"check:provider-host-contract", "provider.health", "windows-host", "DOM", "Maa", "captureReliable", "fallbackRequired"}},
-	{ID: "publication-metadata-contract", Markers: []string{"packageManifestBoundary", "private=true", "archived private package manifests", "public entrypoints", "publish metadata", "scripts", "dependencies", "files", "main", "types", "exports", "bin"}},
+	{ID: "publication-metadata-contract", Markers: []string{"goModuleBoundary", "legacyWorkspacePaths", "legacy_workspace_surface_tracked", "trackedDocs", "trackedInternalPaths", "ignoredPaths"}},
 }
 
 type readmeMatrixDescription struct {

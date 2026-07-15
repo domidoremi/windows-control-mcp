@@ -4,8 +4,8 @@ import "testing"
 
 func TestDefaultTaskDefinitionsContract(t *testing.T) {
 	definitions := DefaultTaskDefinitions()
-	if len(definitions) != 55 {
-		t.Fatalf("task count = %d, want 55", len(definitions))
+	if len(definitions) != 53 {
+		t.Fatalf("task count = %d, want 53", len(definitions))
 	}
 	seen := map[string]bool{}
 	for _, definition := range definitions {
@@ -35,6 +35,22 @@ func TestTaskDefinitionByIDUsesStructuredGoCommand(t *testing.T) {
 	want := []string{"-C", "native\\go", "run", "./cmd/windows-control-dev", "provider-host-contract-check"}
 	if len(definition.Args) != len(want) {
 		t.Fatalf("args = %#v, want %#v", definition.Args, want)
+	}
+	for index := range want {
+		if definition.Args[index] != want[index] {
+			t.Fatalf("args = %#v, want %#v", definition.Args, want)
+		}
+	}
+}
+
+func TestSmokeTaskBuildsStableExecutableBeforeRunning(t *testing.T) {
+	definition, ok := TaskDefinitionByID("smoke:uia-action")
+	if !ok {
+		t.Fatal("smoke:uia-action task missing")
+	}
+	want := []string{"-C", "native\\go", "run", "./cmd/windows-control-dev", "smoke-run", "uia-action"}
+	if definition.Executable != "go" || len(definition.Args) != len(want) {
+		t.Fatalf("definition = %#v, want go %#v", definition, want)
 	}
 	for index := range want {
 		if definition.Args[index] != want[index] {

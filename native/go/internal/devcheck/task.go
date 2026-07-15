@@ -63,8 +63,6 @@ func DefaultTaskDefinitions() []TaskDefinition {
 		goTestTask("check:provider-host-contract-self-test", "TestProviderHostContractCheckContract"),
 		devTask("check:workspace", "low", "workspace-check"),
 		goTestTask("check:workspace-self-test", "TestWorkspaceCheckContract"),
-		devTask("check:script-references", "low", "script-reference-check"),
-		goTestTask("check:script-references-self-test", "TestScriptReferenceCheckContract"),
 		devTask("check:smoke-contract", "low", "smoke-contract-check"),
 		goTestTask("check:smoke-contract-self-test", "TestSmokeContractCheckContract"),
 		devTask("check:readme-commands", "low", "readme-command-check"),
@@ -141,7 +139,7 @@ func devTask(id string, resourceClass string, args ...string) TaskDefinition {
 }
 
 func smokeTask(id string, resourceClass string, args ...string) TaskDefinition {
-	return goTask(id, resourceClass, append([]string{"run", "./cmd/windows-control-smoke"}, args...)...)
+	return devTask(id, resourceClass, append([]string{"smoke-run"}, args...)...)
 }
 
 func agentTask(id string, resourceClass string, args ...string) TaskDefinition {

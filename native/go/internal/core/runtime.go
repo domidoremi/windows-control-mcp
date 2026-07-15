@@ -3940,7 +3940,7 @@ func repositoryRoot() string {
 	}
 	dir := wd
 	for {
-		if fileExists(filepath.Join(dir, "package.json")) && fileExists(filepath.Join(dir, "native", "go", "go.mod")) {
+		if fileExists(filepath.Join(dir, "native", "go", "go.mod")) {
 			return dir
 		}
 		parent := filepath.Dir(dir)

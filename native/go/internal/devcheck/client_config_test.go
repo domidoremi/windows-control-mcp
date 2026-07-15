@@ -176,8 +176,7 @@ func TestClientConfigCheckContract(t *testing.T) {
 func setupClientConfigRepo(t *testing.T, name string) (string, string) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), filesystemSafeName(name))
-	writeText(t, filepath.Join(root, "package.json"), "{}\n")
-	writeText(t, filepath.Join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+	writeText(t, filepath.Join(root, "native", "go", "go.mod"), "module "+expectedGoModulePath+"\n\ngo "+expectedGoVersion+"\n")
 	serverPath := filepath.Join(root, "native", "go", "cmd", "windows-control-mcp-native", "main.go")
 	writeText(t, serverPath, strings.Join([]string{
 		"package main",

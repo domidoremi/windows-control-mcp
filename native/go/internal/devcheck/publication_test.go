@@ -19,25 +19,17 @@ func TestPublicationCheckContract(t *testing.T) {
 		verify  func(t *testing.T, result PublicationResult)
 	}{
 		{
-			name:   "allowed localized README docs pass",
+			name:   "allowed localized README and Go module boundary pass",
 			wantOK: true,
 			verify: func(t *testing.T, result PublicationResult) {
-				if len(result.TrackedDocs) != 3 {
-					t.Fatalf("trackedDocs length = %d, want 3: %#v", len(result.TrackedDocs), result.TrackedDocs)
+				if len(result.TrackedDocs) != 3 || len(result.IgnoredPaths) != 8 || len(result.TrackedInternalPaths) != 0 {
+					t.Fatalf("unexpected publication boundary: %#v", result)
 				}
-				if len(result.IgnoredPaths) != 8 {
-					t.Fatalf("ignoredPaths length = %d, want 8: %#v", len(result.IgnoredPaths), result.IgnoredPaths)
+				if result.GoModuleBoundary.ModulePath != expectedGoModulePath || result.GoModuleBoundary.GoVersion != expectedGoVersion {
+					t.Fatalf("unexpected goModuleBoundary: %#v", result.GoModuleBoundary)
 				}
-				if len(result.TrackedInternalPaths) != 0 {
-					t.Fatalf("trackedInternalPaths = %#v, want empty", result.TrackedInternalPaths)
-				}
-				if len(result.PackageManifestBoundary) != 4 {
-					t.Fatalf("packageManifestBoundary length = %d, want 4", len(result.PackageManifestBoundary))
-				}
-				for _, entry := range result.PackageManifestBoundary {
-					if entry.Private != true || entry.MainEntrypoint != nil || entry.TypesEntrypoint != nil || entry.RootExportEntrypoints != nil {
-						t.Fatalf("expected private archived package without public entrypoints: %#v", entry)
-					}
+				if len(result.LegacyWorkspacePaths) != 0 {
+					t.Fatalf("legacyWorkspacePaths = %#v, want empty", result.LegacyWorkspacePaths)
 				}
 			},
 		},
@@ -55,86 +47,39 @@ func TestPublicationCheckContract(t *testing.T) {
 			name:    "unignored internal path fails",
 			options: publicationFixtureOptions{unignoredInternalPath: true},
 			want:    []string{"internal_paths_not_ignored"},
-			verify: func(t *testing.T, result PublicationResult) {
-				if !publicationIssueHasPath(result, "internal_paths_not_ignored", "paths", "docs/evidence/RECOVERY_EVIDENCE.md") {
-					t.Fatalf("expected RECOVERY_EVIDENCE path evidence: %#v", result.Issues)
-				}
-			},
 		},
 		{
-			name:    "unignored codex context path fails",
+			name:    "unignored Codex context path fails",
 			options: publicationFixtureOptions{unignoredCodexPath: true},
 			want:    []string{"internal_paths_not_ignored"},
-			verify: func(t *testing.T, result PublicationResult) {
-				if !publicationIssueHasPath(result, "internal_paths_not_ignored", "paths", ".codex/config.toml") {
-					t.Fatalf("expected .codex/config.toml path evidence: %#v", result.Issues)
-				}
-			},
 		},
 		{
 			name:    "tracked internal path fails even when ignored",
 			options: publicationFixtureOptions{trackedInternalPath: true},
 			want:    []string{"internal_paths_tracked"},
+		},
+		{
+			name:    "untracked Go module fails",
+			options: publicationFixtureOptions{goModuleNotTracked: true},
+			want:    []string{"go_module_not_tracked"},
+		},
+		{
+			name:    "missing Go module fails",
+			options: publicationFixtureOptions{goModuleMissing: true},
+			want:    []string{"go_module_not_tracked", "go_module_missing"},
+		},
+		{
+			name:    "Go module path mismatch fails",
+			options: publicationFixtureOptions{goModulePathMismatch: true},
+			want:    []string{"go_module_path_mismatch"},
+		},
+		{
+			name:    "legacy package metadata fails",
+			options: publicationFixtureOptions{legacyPackageMetadata: true},
+			want:    []string{"legacy_workspace_surface_tracked"},
 			verify: func(t *testing.T, result PublicationResult) {
-				if !publicationIssueHasPath(result, "internal_paths_tracked", "paths", ".env") {
-					t.Fatalf("expected .env tracked evidence: %#v", result.Issues)
-				}
-			},
-		},
-		{
-			name:    "root package must stay private",
-			options: publicationFixtureOptions{rootPackageNotPrivate: true},
-			want:    []string{"root_package_not_private"},
-		},
-		{
-			name:    "root package must declare publication metadata source",
-			options: publicationFixtureOptions{rootPackageRepositoryMissing: true},
-			want:    []string{"root_package_repository_invalid"},
-		},
-		{
-			name:    "root package node engine must match publication policy",
-			options: publicationFixtureOptions{rootPackageNodeEngineMismatch: true},
-			want:    []string{"root_package_node_engine_mismatch"},
-		},
-		{
-			name:    "workspace package private flag is required",
-			options: publicationFixtureOptions{missingPackagePrivate: true},
-			want:    []string{"package_private_flag_missing", "package_private_flag_must_be_true"},
-		},
-		{
-			name:    "workspace package must remain private",
-			options: publicationFixtureOptions{privatePackageNotPrivate: true},
-			want:    []string{"package_private_flag_must_be_true"},
-		},
-		{
-			name:    "archived package must not publish entrypoints",
-			options: publicationFixtureOptions{privatePackageHasPublicEntrypoint: true},
-			want:    []string{"private_package_public_entrypoint_present"},
-			verify: func(t *testing.T, result PublicationResult) {
-				if !publicationIssueHasFields(result, "packages/core/package.json", "exports", "publishConfig") {
-					t.Fatalf("expected public-surface field evidence: %#v", result.Issues)
-				}
-			},
-		},
-		{
-			name:    "archived package must not expose files scripts or dependencies",
-			options: publicationFixtureOptions{archivedPackageForbiddenMetadata: true},
-			want:    []string{"private_package_public_entrypoint_present"},
-			verify: func(t *testing.T, result PublicationResult) {
-				if !publicationIssueHasFields(result, "packages/core/package.json", "files", "scripts", "dependencies") {
-					t.Fatalf("expected forbidden metadata field evidence: %#v", result.Issues)
-				}
-			},
-		},
-		{
-			name:    "new workspace packages are checked dynamically",
-			options: publicationFixtureOptions{extraPackageMissingFiles: true},
-			want:    []string{"package_private_flag_must_be_true", "private_package_public_entrypoint_present"},
-			verify: func(t *testing.T, result PublicationResult) {
-				if !slices.ContainsFunc(result.PackageManifestBoundary, func(entry PackageManifestSummary) bool {
-					return entry.Path == "packages/extra/package.json"
-				}) {
-					t.Fatalf("expected extra package in boundary: %#v", result.PackageManifestBoundary)
+				if !slices.Contains(result.LegacyWorkspacePaths, "package.json") || !slices.Contains(result.LegacyWorkspacePaths, "packages/core/package.json") {
+					t.Fatalf("missing legacy workspace evidence: %#v", result.LegacyWorkspacePaths)
 				}
 			},
 		},
@@ -161,18 +106,14 @@ func TestPublicationCheckContract(t *testing.T) {
 }
 
 type publicationFixtureOptions struct {
-	unexpectedDoc                     bool
-	unignoredInternalPath             bool
-	unignoredCodexPath                bool
-	trackedInternalPath               bool
-	rootPackageNotPrivate             bool
-	rootPackageNodeEngineMismatch     bool
-	rootPackageRepositoryMissing      bool
-	missingPackagePrivate             bool
-	privatePackageNotPrivate          bool
-	privatePackageHasPublicEntrypoint bool
-	archivedPackageForbiddenMetadata  bool
-	extraPackageMissingFiles          bool
+	unexpectedDoc         bool
+	unignoredInternalPath bool
+	unignoredCodexPath    bool
+	trackedInternalPath   bool
+	goModuleNotTracked    bool
+	goModuleMissing       bool
+	goModulePathMismatch  bool
+	legacyPackageMetadata bool
 }
 
 func setupPublicationRepo(t *testing.T, name string, options publicationFixtureOptions) string {
@@ -188,88 +129,28 @@ func setupPublicationRepo(t *testing.T, name string, options publicationFixtureO
 	writeText(t, filepath.Join(repoPath, "README.zh-CN.md"), "# readme\n")
 	writeText(t, filepath.Join(repoPath, "README.ja.md"), "# readme\n")
 
-	rootPackage := map[string]any{
-		"name":    "fixture",
-		"private": true,
-		"engines": map[string]any{
-			"node": ">=22 <25",
-		},
-		"repository": map[string]any{
-			"type": "git",
-			"url":  "https://github.com/domidoremi/windows-control-mcp.git",
-		},
-	}
-	if options.rootPackageNotPrivate {
-		rootPackage["private"] = false
-	}
-	if options.rootPackageNodeEngineMismatch {
-		rootPackage["engines"].(map[string]any)["node"] = ">=20"
-	}
-	if options.rootPackageRepositoryMissing {
-		delete(rootPackage, "repository")
-	}
-	writeJSON(t, filepath.Join(repoPath, "package.json"), rootPackage)
-
-	for _, packageName := range []string{"agent", "core", "maa-provider", "mcp"} {
-		manifest := archivedPackageManifest(packageName)
-		if options.missingPackagePrivate && packageName == "core" {
-			delete(manifest, "private")
+	filesToAdd := []string{".gitignore", "README.md", "README.zh-CN.md", "README.ja.md"}
+	if !options.goModuleMissing {
+		modulePath := expectedGoModulePath
+		if options.goModulePathMismatch {
+			modulePath = "example.com/legacy"
 		}
-		if options.privatePackageNotPrivate && packageName == "mcp" {
-			manifest["private"] = false
+		writeText(t, filepath.Join(repoPath, "native", "go", "go.mod"), "module "+modulePath+"\n\ngo "+expectedGoVersion+"\n")
+		if !options.goModuleNotTracked {
+			filesToAdd = append(filesToAdd, "native/go/go.mod")
 		}
-		if options.privatePackageHasPublicEntrypoint && packageName == "core" {
-			manifest["main"] = "./dist/src/index.js"
-			manifest["types"] = "./dist/src/index.d.ts"
-			manifest["exports"] = map[string]any{
-				".": map[string]any{
-					"types":  "./dist/src/index.d.ts",
-					"import": "./dist/src/index.js",
-				},
-			}
-			manifest["bin"] = map[string]any{
-				"windows-control-core": "./dist/src/index.js",
-			}
-			manifest["publishConfig"] = map[string]any{"access": "public"}
-		}
-		if options.archivedPackageForbiddenMetadata && packageName == "core" {
-			manifest["files"] = []any{"dist/"}
-			manifest["scripts"] = map[string]any{"build": "node scripts/build.mjs"}
-			manifest["dependencies"] = map[string]any{"zod": "4.0.0"}
-		}
-		writeJSON(t, filepath.Join(repoPath, "packages", packageName, "package.json"), manifest)
 	}
-	if options.extraPackageMissingFiles {
-		writeJSON(t, filepath.Join(repoPath, "packages", "extra", "package.json"), map[string]any{
-			"name":    "@windows-control-mcp/extra",
-			"version": "0.1.0",
-			"private": false,
-			"main":    "./dist/src/index.js",
-		})
+	if options.legacyPackageMetadata {
+		writeText(t, filepath.Join(repoPath, "package.json"), "{}\n")
+		writeText(t, filepath.Join(repoPath, "packages", "core", "package.json"), "{}\n")
+		filesToAdd = append(filesToAdd, "package.json", "packages/core/package.json")
 	}
 	if options.unexpectedDoc {
-		writeText(t, filepath.Join(repoPath, "docs", "public.md"), "# internal\n")
+		writeText(t, filepath.Join(repoPath, "docs", "public.md"), "# public\n")
+		filesToAdd = append(filesToAdd, "docs/public.md")
 	}
 	if options.trackedInternalPath {
 		writeText(t, filepath.Join(repoPath, ".env"), "SECRET=local-only\n")
-	}
-
-	filesToAdd := []string{
-		".gitignore",
-		"README.md",
-		"README.zh-CN.md",
-		"README.ja.md",
-		"package.json",
-		"packages/agent/package.json",
-		"packages/core/package.json",
-		"packages/maa-provider/package.json",
-		"packages/mcp/package.json",
-	}
-	if options.extraPackageMissingFiles {
-		filesToAdd = append(filesToAdd, "packages/extra/package.json")
-	}
-	if options.unexpectedDoc {
-		filesToAdd = append(filesToAdd, "docs/public.md")
 	}
 	runGitForTest(t, repoPath, append([]string{"add", "--"}, filesToAdd...)...)
 	if options.trackedInternalPath {
@@ -293,24 +174,7 @@ func publicationGitignore(options publicationFixtureOptions) string {
 	if options.unignoredCodexPath {
 		lines = slices.DeleteFunc(lines, func(line string) bool { return line == "/.codex/" })
 	}
-	return stringsJoinLines(lines)
-}
-
-func archivedPackageManifest(packageName string) map[string]any {
-	return map[string]any{
-		"name":    "@windows-control-mcp/" + packageName,
-		"version": "0.1.0",
-		"private": true,
-		"type":    "module",
-		"engines": map[string]any{
-			"node": ">=22 <25",
-		},
-		"repository": map[string]any{
-			"type":      "git",
-			"url":       "https://github.com/domidoremi/windows-control-mcp.git",
-			"directory": "packages/" + packageName,
-		},
-	}
+	return strings.Join(append(lines, ""), "\n")
 }
 
 func runPublicationCheck(t *testing.T, repoPath string) PublicationResult {
@@ -361,34 +225,4 @@ func publicationIssueHasPath(result PublicationResult, code string, field string
 		}
 	}
 	return false
-}
-
-func publicationIssueHasFields(result PublicationResult, manifestPath string, required ...string) bool {
-	for _, issue := range result.Issues {
-		if issue["path"] != manifestPath {
-			continue
-		}
-		values, ok := issue["fields"].([]any)
-		if !ok {
-			continue
-		}
-		fieldSet := map[string]struct{}{}
-		for _, value := range values {
-			if text, ok := value.(string); ok {
-				fieldSet[text] = struct{}{}
-			}
-		}
-		if slices.ContainsFunc(required, func(field string) bool {
-			_, ok := fieldSet[field]
-			return !ok
-		}) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func stringsJoinLines(lines []string) string {
-	return strings.Join(append(lines, ""), "\n")
 }

@@ -35,8 +35,6 @@ func main() {
 		os.Exit(runInstallDiagnosticsContractCheck(os.Args[2:]))
 	case "agent-readiness-check":
 		os.Exit(runAgentReadinessCheck(os.Args[2:]))
-	case "script-reference-check":
-		os.Exit(runScriptReferenceCheck(os.Args[2:]))
 	case "client-config-check":
 		os.Exit(runClientConfigCheck(os.Args[2:]))
 	case "validation-matrix-check":
@@ -47,6 +45,8 @@ func main() {
 		os.Exit(runAgentSessionCheck(os.Args[2:]))
 	case "agent-lifecycle-smoke":
 		os.Exit(runAgentLifecycleSmoke(os.Args[2:]))
+	case "smoke-run":
+		os.Exit(runSmoke(os.Args[2:]))
 	case "task":
 		os.Exit(runTask(os.Args[2:]))
 	case "-h", "--help", "help":
@@ -273,25 +273,6 @@ func runAgentReadinessCheck(args []string) int {
 	return 0
 }
 
-func runScriptReferenceCheck(args []string) int {
-	flags := flag.NewFlagSet("script-reference-check", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
-	if err := flags.Parse(args); err != nil {
-		return 2
-	}
-	result := devcheck.CheckScriptReferences(*root)
-	encoder := json.NewEncoder(os.Stdout)
-	if err := encoder.Encode(result); err != nil {
-		fmt.Fprintf(os.Stderr, "encode script-reference-check result: %v\n", err)
-		return 2
-	}
-	if !result.OK {
-		return 1
-	}
-	return 0
-}
-
 func runClientConfigCheck(args []string) int {
 	flags := flag.NewFlagSet("client-config-check", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -487,6 +468,20 @@ func runTask(args []string) int {
 	return result.Status
 }
 
+func runSmoke(args []string) int {
+	flags := flag.NewFlagSet("smoke-run", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	status, err := devcheck.RunSmokeCommand(*root, flags.Args(), os.Stdout, os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "smoke-run: %v\n", err)
+	}
+	return status
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-client [--root <repo-root>] [--apply] [--profile <profile>] [--config-path <path>] [--entrypoint-path <main.go>]")
@@ -498,12 +493,12 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev provider-host-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev install-diagnostics-contract-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-readiness-check [--root <repo-root>]")
-	fmt.Fprintln(os.Stderr, "  windows-control-dev script-reference-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--entrypoint-path <main.go>] [--expected-profile <profile>] [--strict]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev validation-matrix-check [--root <repo-root>] [--phase <phase>] [--run] [--run-all] [--allow-resource <low|medium|high>] [--self-state-path <path>] [--describe]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--entrypoint-path <main.go>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-lifecycle-smoke [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev smoke-run [--root <repo-root>] <smoke-command> [<smoke-args>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev task [--root <repo-root>] <task-id> [-- <task-args>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev task --list")
 }

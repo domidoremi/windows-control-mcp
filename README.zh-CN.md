@@ -19,10 +19,10 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 - `native/go` 实现默认本地 stdio MCP control-plane 入口。
 - `native/go/internal/core` 实现正式工具目录、能力门控、结果模型、Provider 路由、观测会话、目标缓存、`automation.step` 和工作流运行时。
 - `native/go/internal/core/maa_provider.go` 实现 Go runtime 可用的正式可选 Maa mock 与 Win32 Provider 边界。
-- `packages/mcp`、`packages/core`、`packages/agent` 和 `packages/maa-provider` 仅保留为 archived private metadata-only package manifests。它们不得保留 package source directories、generated outputs、TypeScript configs、package scripts、dependencies、public entrypoints、publish metadata、`main`、`types`、`exports` 或 `bin` surfaces。
+- `native/go/go.mod` 是唯一 workspace module boundary；源码树仅包含 Go commands 与 packages。
 - Windows 窗口、截图、剪贴板、指针、键盘和 UIA provider 路由均在 `native/go/internal/core` 中用 Go 实现；不再需要外部 host 进程。
 - `native/go/internal/devinstall`、`native/go/internal/devcheck` 和 Go command entrypoints 实现安装、回滚、客户端配置与 smoke 验证。
-- MCP 客户端直接调用解析后的 Go 可执行文件，并传入 `-C <repo>\native\go run ./cmd/windows-control-mcp-native`；不再需要 CMD launcher 或客户端 working-directory 设置。
+- MCP 客户端直接调用解析后的 Go 可执行文件，并传入 `-C <repo>\native\go run ./cmd/windows-control-mcp-native`；不需要 wrapper launcher 或客户端 working-directory 设置。
 - 原生 Go smoke 覆盖必须保持默认工具顺序、metadata、annotations、`structuredContent` 一致性、响应预算 metadata、隐藏工具失败行为、Go 原生窗口读取/前台/恢复 probe、Go 原生截图 probe、Go 原生剪贴板读写 probe、Go 原生指针/键盘回退 probe、Go 原生 UIA-compatible resolve/click/scroll/value/select probe，以及 Go 进程内 Windows Host diagnostic provider visibility。
 
 ### 原生重写状态
@@ -196,16 +196,14 @@ Windows Control MCP 是面向 Windows 桌面自动化的本地 stdio MCP 服务�
 ## 环境要求
 
 - Windows 10 或 Windows 11。
-- Node.js `>=22 <25`。
-- Corepack。
+- Go 1.26 或更新的 1.26 toolchain。
 - Claude Desktop 或其他 stdio MCP 客户端。
 
 ## 安装
 
-```powershell
+```console
 git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
-corepack enable
 go version
 go -C native\go run ./cmd/windows-control-dev task install:dev -- --apply
 go -C native\go run ./cmd/windows-control-dev task check:client-config --strict
@@ -219,7 +217,7 @@ Go 安装器会为当前机器写入 JSON `mcpServers` 客户端入口。它会�
 
 `check:agent-session` 返回客户端配置诊断和当前机器 runtime process evidence。未提供客户端界面证据时，它报告 `currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、有边界的 `runtimeProcesses`、`launcherProcessCount`、有边界的 `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings` 和 `currentSessionToolListInspected=false`。Duplicate runtime process evidence 和未观测到 runtime evidence 默认作为 warnings 报告，不作为成功阻断。该脚本可以检查配置文件和系统进程，但不得声明当前运行中的 AI/agent 对话工具列表已经包含该 MCP server；客户端重启后必须从客户端界面验证活动工具命名空间。调用方提供 `--client-tool-list-json <path>` 时，脚本会检查调用方提供的工具列表证据，并通过 `client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved` 和 `client_surface_required_tools_missing` 报告必需入口工具是否存在。
 
-Windows 实时进程 evidence 必须使用 Go/Win32 `win32-native-process-snapshot` backend。它不得调用 PowerShell；无权访问的进程必须保留有边界的 PID、parent PID 与 executable-name evidence。
+Windows 实时进程 evidence 必须使用直接的 Go/Win32 `win32-native-process-snapshot` backend；无权访问的进程必须保留有边界的 PID、parent PID 与 executable-name evidence。
 
 不支持复制另一台机器的 `claude_desktop_config.json`。每台目标机器都必须单独运行本地安装。
 
@@ -265,14 +263,12 @@ WINDOWS_CONTROL_MCP_PROFILE = "dev-auto"
 
 基线验收：
 
-```powershell
+```console
 go -C native\go run ./cmd/windows-control-dev task check:validation-matrix
 go -C native\go run ./cmd/windows-control-dev task check:validation-self-test
 go -C native\go run ./cmd/windows-control-dev task check:diff-whitespace
 go -C native\go run ./cmd/windows-control-dev task check:workspace
 go -C native\go run ./cmd/windows-control-dev task check:workspace-self-test
-go -C native\go run ./cmd/windows-control-dev task check:script-references
-go -C native\go run ./cmd/windows-control-dev task check:script-references-self-test
 go -C native\go run ./cmd/windows-control-dev task check:smoke-contract
 go -C native\go run ./cmd/windows-control-dev task check:smoke-contract-self-test
 go -C native\go run ./cmd/windows-control-dev task check:workflow-recovery-contract
@@ -295,46 +291,6 @@ go -C native\go run ./cmd/windows-control-dev task test
 go -C native\go run ./cmd/windows-control-dev task smoke
 go -C native\go run ./cmd/windows-control-dev task smoke:optional
 go -C native\go run ./cmd/windows-control-dev task smoke:install-rollback
-go -C native\go run ./cmd/windows-control-dev task check:client-config
-go -C native\go run ./cmd/windows-control-dev task check:codex-config
-go -C native\go run ./cmd/windows-control-dev task check:agent-session
-go -C native\go run ./cmd/windows-control-dev task check:agent-session-self-test
-go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
-```
-
-`check:validation-matrix` 返回长期执行 tracks、summary counts、验证 phases、aggregate validation entrypoints、phase-reachable commands、task 覆盖、task classification、unclassified tasks、phase task mapping、schema uniqueness diagnostics、resource-state read attempts 和矩阵 issues。它必须使用 taskRegistry=go-native，只引用已注册 tasks，必须验证 track ids 唯一、phase ids 唯一、phase tasks 唯一、且每个 phase 内 commands 唯一，必须验证每个 track acceptance command 都能通过某个 validation phase 到达，必须在报告 `readError` 前重试短暂的 resource self-state JSON 解析失败，必须在 medium/high `resource_state_missing` issues 中包含 `readAttempts`/`readError`，必须验证 phase entrypoint tasks 会运行其声明的 matrix phase 和 resource allowance，必须验证 aggregate entrypoint tasks 会运行其声明的 matrix mode 和 resource allowance，必须将 workspace filter 空匹配视为 phase 失败，并必须将轻量检查与 Provider 发布验证分开。`check:validation-self-test` 必须验证矩阵 describe 与 summary contract、schema duplicate detection、资源门禁、run-all 资源门禁、run-all phase/run mode conflict detection、BOM-tolerant self-state 解析、invalid self-state retry evidence、invalid medium self-state issue evidence、missing-task detection、unreachable acceptance-command detection、phase-task mismatch detection、aggregate-task mismatch detection 和 no-projects 失败规范化。`check:diff-whitespace` 必须运行 `git diff --check`，使 whitespace errors 和 conflict markers 在 lightweight phase 中失败。`check:workspace` 必须验证 pinned pnpm package manager、root type=module、root Node engine、root lockfile boundary、workspace selector、root external Node dependencies 不存在、Go-native root build/test aliases、禁止 `build:ts`、禁止 TypeScript toolchain dependencies、禁止 root TypeScript config files、workspace package version consistency、archived metadata-only workspace package manifests，以及 package scripts、dependencies、source directory、test directory、dist output、package tsconfig contracts 均不存在；`check:workspace-self-test` 必须验证 package-manager、root type=module、Node engine、root external dependency、lockfile、selector、Go-native build command、archived package metadata、forbidden TypeScript toolchain/build/config/source surfaces、package-version 和 package boundary 失败路径。`check:script-references` 必须验证 package scripts 引用的本地 `scripts/*.mjs`、PowerShell script files、PowerShell-command local script files、filtered pnpm-exec local script files、pnpm -C/--dir cwd-selected local script files，以及被每个 `pnpm` 命令按 root、workspace 或 package scope 调用的 package scripts 存在，并忽略 generated dist outputs 和 test globs；`check:script-references-self-test` 必须验证 missing Node、filtered pnpm-exec Node、pnpm -C/--dir exec Node、PowerShell-command Node、chained Node、chained PowerShell、workspace package Node、PowerShell、package-script、root-scope package-script、pnpm -C package-script、outside-root 和 outside-pnpm-dir 失败路径。`check:smoke-contract` 必须验证 `native/go/internal/smoke/core.go` 保留 default 与 dev/full-auto MCP stdio client 覆盖、ToolResult output schema 检查、metadata 检查、structuredContent parity、unknown-tool validation、argument validation、hidden-tool gating、full-auto exec 覆盖和 agent lifecycle 覆盖；`check:smoke-contract-self-test` 必须验证 complete-contract、missing-source、missing-stdio-marker 和 missing-structuredContent-marker 失败路径。`check:workflow-recovery-contract` 必须验证 `workflow.run` 保留 `expectedPlanId`、`idempotencyKey`、`recoveryPatches` 和 `innerRecoveryWorkflowInputPatches` contract markers，覆盖 plan identity、replay、audit provenance 和 recovery-patch handoff。`check:provider-host-contract` 必须验证 `provider.health`、`windows-host`、DOM、Maa、`captureReliable` 和 `fallbackRequired` contract markers 保留在 runtime、unit 覆盖、MCP summary 覆盖以及 provider smoke entrypoints 中。`check:readme-commands` 必须验证本地化 README 的 Go task 命令集合保持同步、包含 validation-matrix aggregate entrypoints、phase entrypoints、track acceptance commands、matrix summary contract，以及 matrix resource policy、Go-native workspace boundary、workflow recovery coverage、provider coverage 和 publication metadata contracts 的 required prose markers，且只引用已注册 Go tasks；`check:readme-commands-self-test` 必须验证 unknown-command、本地化 mismatch、missing-required-command、missing required prose marker、missing matrix aggregate-entrypoint、missing matrix phase-entrypoint、missing matrix acceptance-command、missing matrix describe tracks、missing matrix describe summary、matrix describe summary mismatch 和 missing/mismatched matrix resource policy 失败路径。`check:client-config-self-test` 必须验证 Go client-config checker 在 configured、legacy full-auto、invalid-entry、invalid-server-entry、Codex TOML 和 missing-config fixtures 上的 status 与 evidence shape。`check:lightweight` 串行运行 lightweight phase，并必须在启动更重门禁前完成 `check:validation-matrix`、`check:validation-self-test`、`check:diff-whitespace`、`check:workspace-self-test`、`check:workspace`、`check:script-references-self-test`、`check:script-references`、`check:smoke-contract-self-test`、`check:smoke-contract`、`check:workflow-recovery-contract-self-test`、`check:workflow-recovery-contract`、`check:provider-host-contract-self-test`、`check:provider-host-contract`、`check:readme-commands-self-test`、`check:readme-commands`、`check:client-config-self-test`、`check:publication-self-test`、`check:publication` 和 `check:client-config`。`check:all` 通过 `validation-matrix --run-all --allow-resource high` 串行运行全部验证 phase，且必须在 high host/provider phase 运行前具备 `risk=ok` 的资源预检证据。
-
-验证 phase tasks 必须以 `executionMode=direct-process` 运行。空或格式错误的 task definitions（包括 shell-control arguments）必须以 `invalid_task_definition` 失败。Runner 必须直接执行注册的 binary。
-
-`check:smoke-contract` 还必须通过 MCP catalog unit coverage 验证 `internal_error` adapter failure coverage 和 `server.onerror` reporting。它必须通过 Go `windows-control-dev smoke-contract-check` CLI 运行；不得恢复已移除的 Node smoke-contract check scripts。
-
-`check:workflow-recovery-contract` 必须验证 `workflow.run` 保留 `expectedPlanId`、`idempotencyKey`、`recoveryPatches` 和 `innerRecoveryWorkflowInputPatches` contract markers，覆盖 plan identity、replay、audit provenance 和 recovery-patch handoff。它必须通过 Go `windows-control-dev workflow-recovery-contract-check` CLI 运行；不得恢复已移除的 Node workflow-recovery check scripts。
-
-`check:provider-host-contract` 必须验证 `provider.health`、`windows-host`、DOM、Maa、`captureReliable` 和 `fallbackRequired` contract markers 保留在 runtime、unit 覆盖、MCP summary 覆盖以及 provider smoke entrypoints 中。它必须通过 Go `windows-control-dev provider-host-contract-check` CLI 运行；不得恢复已移除的 Node provider-host check scripts。
-
-`check:agent-readiness` 必须验证 agent integration readiness markers，覆盖 agent decision stdio simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId`、`idempotencyKey`、危险工具默认隐藏、risk annotations、summary evidence、真实 stdio-client smoke coverage、discovery recovery、provider diagnostics、accepted plan retries 和 `idempotencyKey` evidence。`check:agent-readiness-self-test` 必须验证 complete-contract、missing-file、missing response-control、missing discovery-hint、missing MCP output-budget、missing unit-recovery、missing smoke plan-marker 和 missing agent-decision smoke-marker 失败路径。它必须通过 Go `windows-control-dev agent-readiness-check` CLI 运行；不得恢复已移除的 Node agent-readiness check scripts。
-
-`check:script-references` 必须验证 root、workspace、package、chained、PowerShell-command、filtered `pnpm exec` 和 `pnpm -C/--dir/--dir=` command surfaces 的本地 script-file references 与 package-script invocations。它必须通过 Go `windows-control-dev script-reference-check` CLI 运行；不得恢复已移除的 Node script-reference check scripts。
-
-`check:validation-matrix --describe` 必须暴露 `taskRegistry=go-native`、task classification、unclassified tasks，以及每个 supporting/manual task 的 reachable validation coverage 和 sufficient resource coverage。缺失或格式错误的 registry entry 必须以 `invalid_task_definition` 失败。
-
-`check:script-references` 对 cwd-selected pnpm 语法必须同时覆盖 `pnpm -C/--dir/--dir=`，并将这些命令的本地文件引用和 package scope 调用按选定目录解析。
-
-`check:workspace` 还必须验证 Go-native workspace boundary，拒绝 `build:ts` aliases，拒绝 TypeScript toolchain dependencies，拒绝 root TypeScript config files，并确保 archived metadata-only package manifests 不含 package scripts、dependencies 和 source directory content，并拒绝 root external Node dependencies。它必须通过 Go `windows-control-dev workspace-check` CLI 运行；不得恢复已移除的 Node workspace-check scripts。
-
-`check:validation-matrix --describe` 必须暴露可运行的资源策略：默认 low-resource allowance、串行执行、medium self-state requirement、600 秒 self-state max age、high `risk=ok` requirement，以及 danger-risk 对 non-low phases 的阻断。当 self-state evidence 早于策略限制时，medium 和 high phases 必须在运行命令前返回 `resource_state_stale`。`check:readme-commands` 必须在该 describe resource policy 缺失或不匹配时失败。
-
-阶段入口为 `check:lightweight`、`check:go-unit`、`check:core-smoke` 和 `check:host-provider`；aggregate entrypoint 为 `check:all`。Medium 和 high resource phases 必须只在资源预检允许后运行。
-
-`smoke:install-rollback` 必须验证 Go 安装器、回滚、Go client-config checker、已配置状态诊断、`clientTarget` metadata、`sessionReloadRequired` 诊断、`codex-toml` 目标诊断、runtime process 诊断、`sessionReadinessStatus` 诊断、`processPreviewLimit` 诊断、`runtimeProcessListTruncated` 诊断、`launcherProcessListTruncated` 诊断、`warningCount` 诊断、duplicate runtime process 诊断、`currentSessionToolListInspected=false` 边界证据、`--client-tool-list-json` client-surface 诊断、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、go-command-unresolved 诊断、restore-go-entrypoint 诊断、缺配置诊断、missing-entry 诊断、parse-error 诊断、旧路径诊断、无效 profile 诊断、expected profile mismatch 诊断、server-missing 诊断、server-entry-invalid 诊断和 strict-mode non-zero 失败行为。`check:install-diagnostics-contract` 必须在 lightweight validation 中保留这些诊断 marker。它必须通过 Go `windows-control-dev install-diagnostics-contract-check` CLI 运行；不得恢复已移除的 Node install-diagnostics check scripts。
-
-`check:lightweight` 必须在 README command guard 前运行 `check:workflow-recovery-contract-self-test` 和 `check:workflow-recovery-contract`，并必须在发布边界检查前运行 `check:install-diagnostics-contract-self-test` 和 `check:install-diagnostics-contract`。
-
-`check:provider-host-contract` 必须在 high-resource Provider smoke 运行前保留 provider.health、windows-host status evidence、DOM/CDP Provider 覆盖、Maa Provider 覆盖、captureReliable/fallbackRequired 可靠性字段、最小化窗口策略和 provider smoke entrypoints 的低资源静态覆盖。
-
-Provider 专项验收：
-
-```powershell
 go -C native\go run ./cmd/windows-control-dev task smoke:native-go
 go -C native\go run ./cmd/windows-control-dev task smoke:desktop-diagnostics
 go -C native\go run ./cmd/windows-control-dev task smoke:uia-action
@@ -343,16 +299,27 @@ go -C native\go run ./cmd/windows-control-dev task smoke:dom-provider
 go -C native\go run ./cmd/windows-control-dev task smoke:maa-provider
 go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-health
 go -C native\go run ./cmd/windows-control-dev task smoke:maa-native-win32
-```
-
-发布验收：
-
-```powershell
+go -C native\go run ./cmd/windows-control-dev task check:client-config
+go -C native\go run ./cmd/windows-control-dev task check:codex-config
+go -C native\go run ./cmd/windows-control-dev task check:agent-session
+go -C native\go run ./cmd/windows-control-dev task check:agent-session-self-test
 go -C native\go run ./cmd/windows-control-dev task check:publication
 go -C native\go run ./cmd/windows-control-dev task check:publication-self-test
 ```
 
-`check:publication` 返回机器可读的 `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`packageManifestBoundary` 和 `issues`。它必须只返回本地化 README 文件作为被跟踪的 Markdown 文档，并必须将 `.env`、`.env.local`、`.codex/config.toml`、`.codex/agents/project-architect.toml`、`AGENTS.md`、`WINDOWS_CONTROL_MCP_FUNCTION_SPEC.md`、`docs/evidence/client-config-backups/claude_desktop_config.example.json` 和 `docs/evidence/RECOVERY_EVIDENCE.md` 标记为已忽略且未被跟踪。Workspace root package 必须保持 `private=true`，声明已验证的 Node engine range，并声明 git repository metadata source。每个发现到的 `packages/*` archived private package manifest 都必须显式声明 `private=true`，且不得声明 package `scripts`、`dependencies`、`devDependencies`、`optionalDependencies`、`peerDependencies`、`files`、public entrypoints 或 publish metadata，包括 `main`、`types`、`exports`、`bin` 或 `publishConfig`。`check:publication` 必须通过 Go `windows-control-dev publication-check` CLI 运行；不得恢复已移除的 Node publication-check scripts。`check:publication-self-test` 必须在临时 git 仓库中验证 README-only allowlist 成功路径、意外 tracked docs 失败路径、内部路径未忽略失败路径、Codex 本地上下文未忽略失败路径、内部路径被跟踪失败路径、root package privacy 和 metadata 失败路径、package private flag 失败路径、archived package forbidden metadata failure、archived private package manifests public-entrypoint failure、archived private package manifests privacy failure 和 dynamically discovered package 失败路径。
+`check:validation-matrix` 返回 tracks、summary contract、task classification、unclassified tasks、reachable validation coverage、sufficient resource coverage、`taskRegistry=go-native` 和可运行的 resource policy。Validation phase tasks 使用 `executionMode=direct-process`；格式错误的 definitions 以 `invalid_task_definition` 失败。资源证据超过策略时限时，medium/high phases 返回 `resource_state_stale`。
+
+`check:workspace` 验证位于 `native/go/go.mod` module boundary 的 Go-only workspace。Legacy workspace metadata 或 external script surfaces 必须以 `legacy_workspace_path_present` 失败；`check:workspace-self-test` 覆盖缺失、格式错误、不匹配和遗留 surface 失败行为。
+
+`check:smoke-contract` 保持 MCP `structuredContent`、`outputSchema`、annotations、`validation_failed` 和 `internal_error` 行为。`check:agent-readiness` 保持 agent integration、agent decision simulation、`capabilities.list`、`provider.health`、`evidenceLevel`、`maxOutputTokens`、`recoverySummary`、dry-run plan gates、`expectedPlanId` 和 `idempotencyKey`。
+
+`check:workflow-recovery-contract` 保持 `workflow.run`、`recoveryPatches` 和 `innerRecoveryWorkflowInputPatches`。`check:provider-host-contract` 保持 `windows-host`、DOM、Maa、`captureReliable` 和 `fallbackRequired` 行为。
+
+`smoke:install-rollback`、`check:client-config`、`check:agent-session-self-test` 和 `check:install-diagnostics-contract` 保持 `clientTarget`、`sessionReloadRequired`、`codex-toml`、runtime process evidence、`win32-native-process-snapshot`、`sessionReadinessStatus`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`warningCount`、duplicate runtime process diagnostics、`currentSessionToolListInspected=false`、`--client-tool-list-json`、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、`go-command-unresolved`、`restore-go-entrypoint`、`missing-entry`、`server-entry-invalid` 和 strict-mode non-zero 行为。
+
+`check:readme-commands` 保持本地化 Go task 命令集合、validation entrypoints、acceptance commands 和 required contract markers 同步。Phase entrypoints 是 `check:lightweight`、`check:go-unit`、`check:core-smoke` 和 `check:host-provider`；`check:all` 在资源预检允许 high-resource 工作后串行运行全部 phases。
+
+`check:publication` 返回 `trackedDocs`、`trackedInternalPaths`、`ignoredPaths`、`goModuleBoundary`、`legacyWorkspacePaths` 和 `issues`。它只允许三份本地化 README 作为被跟踪 Markdown，要求内部路径保持 ignored 且 untracked，并将被跟踪 legacy workspace metadata 以 `legacy_workspace_surface_tracked` 失败。`check:publication-self-test` 在临时 Git 仓库中验证这些边界。
 
 ## 贡献边界
 

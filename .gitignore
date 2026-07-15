@@ -1,25 +1,10 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
-# Build output
-dist/
-lib/
-build/
-out/
+# Go build and runtime output
 bin/
-obj/
-host/**/bin/
-host/**/obj/
 WindowsControlMcp/
-*.tsbuildinfo
 
 # Test and coverage output
 coverage/
-.nyc_output/
 TestResults/
-playwright-report/
-test-results/
 junit*.xml
 
 # Runtime logs and temporary files
@@ -38,18 +23,10 @@ temp/
 !.env.sample
 *.local
 
-# Package manager caches
-.turbo/
-.cache/
-.vite/
-
 # Editor and OS files
 .vscode/
 .idea/
-*.suo
 *.user
-*.userosscache
-*.sln.docstates
 .DS_Store
 Thumbs.db
 Desktop.ini
