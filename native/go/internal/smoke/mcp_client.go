@@ -143,23 +143,30 @@ func (client *MCPClient) CallTool(name string, arguments map[string]any) (MCPToo
 }
 
 func (client *MCPClient) ListToolNames() ([]string, error) {
+	tools, err := client.ListTools()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+func (client *MCPClient) ListTools() ([]map[string]any, error) {
 	result, err := client.request("tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
 	}
 	var payload struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
+		Tools []map[string]any `json:"tools"`
 	}
 	if err := json.Unmarshal(result, &payload); err != nil {
 		return nil, fmt.Errorf("decode tools/list result: %w", err)
 	}
-	names := make([]string, 0, len(payload.Tools))
-	for _, tool := range payload.Tools {
-		names = append(names, tool.Name)
-	}
-	return names, nil
+	return payload.Tools, nil
 }
 
 func (client *MCPClient) PID() (int, error) {

@@ -85,7 +85,7 @@ func TestAgentReadinessCheckContract(t *testing.T) {
 		{
 			name: "missing smoke plan marker fails",
 			mutate: func(files map[string]string) map[string]string {
-				files["scripts/smoke.mjs"] = strings.ReplaceAll(files["scripts/smoke.mjs"], "dryRun: true", "dryRun: false")
+				files["native/go/internal/smoke/core.go"] = strings.ReplaceAll(files["native/go/internal/smoke/core.go"], `plannedArguments["dryRun"] = true`, `plannedArguments["dryRun"] = false`)
 				return files
 			},
 			want:       []string{"agent_readiness_marker_missing"},
@@ -94,7 +94,7 @@ func TestAgentReadinessCheckContract(t *testing.T) {
 		{
 			name: "missing agent decision smoke marker fails",
 			mutate: func(files map[string]string) map[string]string {
-				files["scripts/smoke.mjs"] = strings.ReplaceAll(files["scripts/smoke.mjs"], "mcpAgentDecisionSmoke", "mcpClientSmoke")
+				files["native/go/internal/smoke/core.go"] = strings.ReplaceAll(files["native/go/internal/smoke/core.go"], "runMCPAgentDecisionSmoke", "runMCPClientSmoke")
 				return files
 			},
 			want:       []string{"agent_readiness_marker_missing"},
@@ -180,15 +180,15 @@ func agentReadinessCompleteFiles() map[string]string {
 			"expectedPlanId",
 			"idempotencyKey",
 		}, "\n"),
-		"scripts/smoke.mjs": strings.Join([]string{
-			"StdioClientTransport",
-			"async function mcpAgentDecisionSmoke()",
+		"native/go/internal/smoke/core.go": strings.Join([]string{
+			"StartMCPClient",
+			"func runMCPAgentDecisionSmoke(",
 			"mcp-agent-decision-smoke-ok",
 			"outputBudget",
 			"maxOutputTokens",
 			"agentAutoStart",
-			"dryRun: true",
-			`idempotencyKey: "agent-decision-preview"`,
+			`plannedArguments["dryRun"] = true`,
+			`acceptedArguments["idempotencyKey"] = "agent-decision-preview"`,
 			"env.WINDOWS_CONTROL_MCP_ENABLE_EXEC",
 		}, "\n"),
 	}

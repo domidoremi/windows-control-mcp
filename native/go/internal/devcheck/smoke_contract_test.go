@@ -8,24 +8,24 @@ import (
 	"testing"
 )
 
-const completeSmokeContractText = `import { Client, StdioClientTransport } from './mcp-stdio-client.mjs';
+const completeSmokeContractText = `func StartMCPClient() {}
 function assertToolResultOutputSchema() {}
-async function mcpStdioSmoke() {
+func runMCPStdioSmoke() {
   console.log('windows-control-mcp/capability');
   console.log('readOnlyHint');
-  console.log('structuredContent');
+  callSmokeTool();
   console.log('missing.tool');
   console.log('validationReason');
   console.log('capability_disabled');
 }
-async function mcpAgentDecisionSmoke() {
+func runMCPAgentDecisionSmoke() {
   console.log('mcp-agent-decision-smoke-ok');
-  console.log('idempotencyKey: "agent-decision-preview"');
+  acceptedArguments["idempotencyKey"] = "agent-decision-preview";
 }
-async function mcpStdioFullAutoSmoke() {
+func runMCPStdioFullAutoSmoke() {
   console.log('mcp-full-auto');
 }
-async function agentLifecycleSmoke() {}
+func RunAgentLifecycleSmoke() {}
 `
 
 const completeCatalogTestContractText = `func TestDefaultToolListMatchesContract(t *testing.T) {}
@@ -62,28 +62,28 @@ func TestSmokeContractCheckContract(t *testing.T) {
 			},
 		},
 		{
-			name:        "missing smoke script fails",
+			name:        "missing smoke source fails",
 			smokeText:   nil,
 			catalogText: stringPointer(completeCatalogTestContractText),
-			want:        []string{"smoke_script_missing"},
+			want:        []string{"smoke_source_missing"},
 		},
 		{
 			name:        "missing stdio marker fails",
-			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "StdioClientTransport", "ClientTransport")),
+			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "StartMCPClient", "StartClient")),
 			catalogText: stringPointer(completeCatalogTestContractText),
 			want:        []string{"smoke_contract_marker_missing"},
 			wantMarker:  "stdio-client-transport",
 		},
 		{
 			name:        "missing structured content marker fails",
-			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "structuredContent", "textOnly")),
+			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "callSmokeTool", "callTextTool")),
 			catalogText: stringPointer(completeCatalogTestContractText),
 			want:        []string{"smoke_contract_marker_missing"},
 			wantMarker:  "structured-content-parity",
 		},
 		{
 			name:        "missing agent decision smoke marker fails",
-			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "mcpAgentDecisionSmoke", "mcpClientSmoke")),
+			smokeText:   stringPointer(strings.ReplaceAll(completeSmokeContractText, "runMCPAgentDecisionSmoke", "runMCPClientSmoke")),
 			catalogText: stringPointer(completeCatalogTestContractText),
 			want:        []string{"smoke_contract_marker_missing"},
 			wantMarker:  "agent-decision-stdio-smoke",
@@ -158,7 +158,7 @@ func setupSmokeContractRepo(t *testing.T, name string, smokeText *string, catalo
 	t.Helper()
 	repoPath := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	if smokeText != nil {
-		writeText(t, filepath.Join(repoPath, "scripts", "smoke.mjs"), *smokeText)
+		writeText(t, filepath.Join(repoPath, "native", "go", "internal", "smoke", "core.go"), *smokeText)
 	}
 	if catalogText != nil {
 		writeText(t, filepath.Join(repoPath, "native", "go", "internal", "core", "runtime_test.go"), *catalogText)

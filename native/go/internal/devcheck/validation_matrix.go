@@ -588,7 +588,6 @@ func DefaultValidationMatrixDefinition() ValidationMatrixDefinition {
 			"scripts/check-client-config-parity-self-test.mjs",
 			"scripts/contract-output-shape.mjs",
 			"scripts/install-rollback-smoke.mjs",
-			"scripts/smoke.mjs",
 		},
 	}
 }

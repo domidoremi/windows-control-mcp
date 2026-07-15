@@ -34,22 +34,22 @@ type SmokeContractResult struct {
 var requiredSmokeMarkers = []MarkerRequirement{
 	{
 		ID:          "stdio-client-transport",
-		Text:        "StdioClientTransport",
+		Text:        "StartMCPClient",
 		Requirement: "smoke must exercise the built MCP stdio server through the local stdio client",
 	},
 	{
 		ID:          "default-stdio-smoke",
-		Text:        "async function mcpStdioSmoke()",
+		Text:        "func runMCPStdioSmoke(",
 		Requirement: "smoke must keep a default-profile stdio client flow",
 	},
 	{
 		ID:          "full-auto-stdio-smoke",
-		Text:        "async function mcpStdioFullAutoSmoke()",
+		Text:        "func runMCPStdioFullAutoSmoke(",
 		Requirement: "smoke must keep a dev/full-auto stdio client flow",
 	},
 	{
 		ID:          "agent-decision-stdio-smoke",
-		Text:        "async function mcpAgentDecisionSmoke()",
+		Text:        "func runMCPAgentDecisionSmoke(",
 		Requirement: "smoke must keep a real stdio agent decision flow",
 	},
 	{
@@ -59,7 +59,7 @@ var requiredSmokeMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "agent-decision-plan-retry",
-		Text:        "idempotencyKey: \"agent-decision-preview\"",
+		Text:        "\"idempotencyKey\"] = \"agent-decision-preview\"",
 		Requirement: "agent decision smoke must retry a dry-run plan with expectedPlanId and idempotencyKey",
 	},
 	{
@@ -79,7 +79,7 @@ var requiredSmokeMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "structured-content-parity",
-		Text:        "structuredContent",
+		Text:        "callSmokeTool",
 		Requirement: "tools/call smoke must validate text and structuredContent parity",
 	},
 	{
@@ -104,7 +104,7 @@ var requiredSmokeMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "agent-lifecycle",
-		Text:        "agentLifecycleSmoke",
+		Text:        "RunAgentLifecycleSmoke",
 		Requirement: "smoke must keep agent lifecycle coverage",
 	},
 }
@@ -153,17 +153,17 @@ func CheckSmokeContract(root string) SmokeContractResult {
 }
 
 func (checker *smokeContractChecker) check() SmokeContractResult {
-	smokePath := filepath.Join(checker.root, "scripts", "smoke.mjs")
+	smokePath := filepath.Join(checker.root, "native", "go", "internal", "smoke", "core.go")
 	catalogTestPath := filepath.Join(checker.root, "native", "go", "internal", "core", "runtime_test.go")
 	smokeText, smokePresent := readOptionalUTF8(smokePath)
 	catalogTestText, catalogTestPresent := readOptionalUTF8(catalogTestPath)
 
 	if !smokePresent {
-		checker.addIssue("smoke_script_missing", "Core smoke script is missing.", map[string]any{
+		checker.addIssue("smoke_source_missing", "Go core smoke source is missing.", map[string]any{
 			"path": smokePath,
 		})
 	} else {
-		checker.validateMarkers(smokeText, requiredSmokeMarkers, "smoke_contract_marker_missing", "Core smoke script is missing required MCP delivery coverage.")
+		checker.validateMarkers(smokeText, requiredSmokeMarkers, "smoke_contract_marker_missing", "Go core smoke source is missing required MCP delivery coverage.")
 	}
 
 	if !catalogTestPresent {

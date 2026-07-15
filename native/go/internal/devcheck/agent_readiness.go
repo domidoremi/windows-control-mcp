@@ -189,16 +189,16 @@ var requiredAgentReadinessFiles = []FileMarkerRequirement{
 		},
 	},
 	{
-		Path: "scripts/smoke.mjs",
+		Path: "native/go/internal/smoke/core.go",
 		Markers: []MarkerRequirement{
 			{
 				ID:          "smoke-stdio-agent-client",
-				Text:        "StdioClientTransport",
+				Text:        "StartMCPClient",
 				Requirement: "smoke must exercise the built MCP server through a real stdio client",
 			},
 			{
 				ID:          "smoke-agent-decision-flow",
-				Text:        "async function mcpAgentDecisionSmoke()",
+				Text:        "func runMCPAgentDecisionSmoke(",
 				Requirement: "smoke must validate a real agent-style discovery, recovery, diagnostic, and plan-retry flow",
 			},
 			{
@@ -223,12 +223,12 @@ var requiredAgentReadinessFiles = []FileMarkerRequirement{
 			},
 			{
 				ID:          "smoke-plan-first-action",
-				Text:        "dryRun: true",
+				Text:        "plannedArguments[\"dryRun\"] = true",
 				Requirement: "smoke must validate plan-first action flow",
 			},
 			{
 				ID:          "smoke-plan-retry-idempotency",
-				Text:        `idempotencyKey: "agent-decision-preview"`,
+				Text:        `acceptedArguments["idempotencyKey"] = "agent-decision-preview"`,
 				Requirement: "smoke must validate a plan retry carrying expectedPlanId and idempotencyKey",
 			},
 			{
