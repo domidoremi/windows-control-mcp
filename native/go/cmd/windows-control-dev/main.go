@@ -36,6 +36,8 @@ func main() {
 		os.Exit(runClientConfigCheck(os.Args[2:]))
 	case "validation-matrix-check":
 		os.Exit(runValidationMatrixCheck(os.Args[2:]))
+	case "readme-command-check":
+		os.Exit(runReadmeCommandCheck(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -284,6 +286,25 @@ func runValidationMatrixCheck(args []string) int {
 	return 0
 }
 
+func runReadmeCommandCheck(args []string) int {
+	flags := flag.NewFlagSet("readme-command-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	result := devcheck.CheckReadmeCommands(devcheck.ReadmeCommandOptions{Root: *root})
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode readme-command-check result: %v\n", err)
+		return 2
+	}
+	if result["ok"] != true {
+		return 1
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
@@ -296,4 +317,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev script-reference-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--server-path <path>] [--expected-profile <profile>] [--strict]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev validation-matrix-check [--root <repo-root>] [--phase <phase>] [--run] [--run-all] [--allow-resource <low|medium|high>] [--self-state-path <path>] [--describe]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
 }
