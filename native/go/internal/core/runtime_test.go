@@ -731,20 +731,40 @@ func TestProviderHealthExposesIssueCountsAndActionHints(t *testing.T) {
 	}
 
 	var windowsHost JSONObject
+	var win32Probe JSONObject
+	expectedProviders := map[string]bool{
+		"core":         true,
+		"win32-probe":  true,
+		"agent":        true,
+		"windows-host": true,
+		"maa":          true,
+		"dom":          true,
+	}
 	for _, provider := range providers {
-		if provider["provider"] == "windows-host" {
+		providerName, _ := provider["provider"].(string)
+		if !expectedProviders[providerName] {
+			t.Fatalf("unexpected provider leaked from Go runtime: %#v", provider)
+		}
+		switch providerName {
+		case "windows-host":
 			windowsHost = provider
-			break
+		case "win32-probe":
+			win32Probe = provider
 		}
 	}
 	if windowsHost == nil {
 		t.Fatalf("windows-host provider missing: %#v", providers)
 	}
+	if win32Probe == nil {
+		t.Fatalf("win32-probe provider missing: %#v", providers)
+	}
 	expectedWindowsStatus := "unsupported"
 	expectedStatus := "warning"
+	expectedProbeStatus := "unavailable"
 	if runtimeGOOS() == "windows" {
 		expectedWindowsStatus = "available"
 		expectedStatus = "available"
+		expectedProbeStatus = "available"
 	}
 	if windowsHost["status"] != expectedStatus {
 		t.Fatalf("windows-host status = %v, want %v: %#v", windowsHost["status"], expectedStatus, windowsHost)
@@ -755,6 +775,13 @@ func TestProviderHealthExposesIssueCountsAndActionHints(t *testing.T) {
 	evidence := windowsHost["evidence"].(JSONObject)
 	if evidence["hostTransport"] != "in-process" || evidence["nativeRuntime"] != "go" {
 		t.Fatalf("windows-host evidence should describe Go in-process provider: %#v", evidence)
+	}
+	if win32Probe["status"] != expectedProbeStatus {
+		t.Fatalf("win32-probe status = %v, want %v: %#v", win32Probe["status"], expectedProbeStatus, win32Probe)
+	}
+	probeEvidence := win32Probe["evidence"].(JSONObject)
+	if probeEvidence["platform"] != runtimeGOOS() || probeEvidence["nativeRuntime"] != "go" {
+		t.Fatalf("win32-probe evidence should describe Go platform support: %#v", probeEvidence)
 	}
 
 	foundHint := false

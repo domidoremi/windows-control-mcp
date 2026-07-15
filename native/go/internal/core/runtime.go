@@ -3976,11 +3976,14 @@ func (runtime *Runtime) providerHealthStatuses() []JSONObject {
 			},
 		},
 		{
-			"provider":  "powershell-probe",
+			"provider":  "win32-probe",
 			"status":    map[bool]string{true: "available", false: "unavailable"}[hostSupported],
 			"latencyMs": 0,
-			"warnings":  map[bool][]string{true: []string{}, false: []string{"PowerShell Windows probes require win32 platform."}}[hostSupported],
-			"evidence":  JSONObject{"platform": runtimeGOOS()},
+			"warnings":  map[bool][]string{true: []string{}, false: []string{"Go Win32 probes require Windows."}}[hostSupported],
+			"evidence": JSONObject{
+				"platform":      runtimeGOOS(),
+				"nativeRuntime": "go",
+			},
 		},
 		{
 			"provider":  "agent",
@@ -4070,7 +4073,7 @@ func providerActionHint(status JSONObject, env RuntimeEnv) JSONObject {
 			"inputValue": runtimeGOOS(),
 			"feasible":   false,
 		}
-	case "powershell-probe":
+	case "win32-probe":
 		return JSONObject{
 			"provider":   provider,
 			"action":     "run-on-windows",
