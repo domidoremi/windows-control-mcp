@@ -12,9 +12,9 @@
     "url": "https://github.com/domidoremi/windows-control-mcp.git"
   },
   "scripts": {
-    "build": "scripts\\go-build-native.cmd",
-    "test": "scripts\\go-test-native.cmd",
-    "test:unit": "scripts\\go-test-native.cmd",
+    "build": "go -C native\\go build ./...",
+    "test": "go -C native\\go test ./...",
+    "test:unit": "go -C native\\go test ./...",
     "smoke": "node scripts/smoke.mjs",
     "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
     "smoke:native-go": "node scripts/native-go-smoke.mjs",

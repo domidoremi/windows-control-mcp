@@ -20,8 +20,8 @@ func TestScriptReferenceCheckContract(t *testing.T) {
 			name:   "valid package script references pass",
 			wantOK: true,
 			verify: func(t *testing.T, result ScriptReferenceResult) {
-				if result.CheckedReferenceCount != 24 {
-					t.Fatalf("checkedReferenceCount = %d, want 24; references=%#v", result.CheckedReferenceCount, result.CheckedReferences)
+				if result.CheckedReferenceCount != 23 {
+					t.Fatalf("checkedReferenceCount = %d, want 23; references=%#v", result.CheckedReferenceCount, result.CheckedReferences)
 				}
 				for _, expectation := range []struct {
 					script string
@@ -36,7 +36,6 @@ func TestScriptReferenceCheckContract(t *testing.T) {
 					{"exec:dir-inline", "packages/core/scripts/package-dir-inline-exec.mjs"},
 					{"ps-command:node", "scripts/powershell-command.mjs"},
 					{"ps-command:file", "scripts/command-install.ps1"},
-					{"test", "scripts/go-test-native.cmd"},
 					{"start:agent", "scripts/windows-control-agent-native.cmd"},
 					{"packages/core:package-check", "packages/core/scripts/package-check.mjs"},
 					{"packages/core:build", "packages/core/scripts/package-build.mjs"},
@@ -310,7 +309,7 @@ func newScriptReferenceFixture() *scriptReferenceFixture {
 				"run:dir-inline":      "corepack pnpm --dir=packages/core run package-check",
 				"ps-command:node":     `powershell -NoProfile -Command "node scripts/powershell-command.mjs"`,
 				"ps-command:file":     `pwsh -NoProfile -Command "& scripts/command-install.ps1"`,
-				"test":                `scripts\go-test-native.cmd`,
+				"test":                `go -C native\go test ./...`,
 				"start:agent":         `scripts\windows-control-agent-native.cmd start`,
 			},
 		},
@@ -318,7 +317,6 @@ func newScriptReferenceFixture() *scriptReferenceFixture {
 			"scripts/smoke.mjs":                                  true,
 			"scripts/chained.mjs":                                true,
 			"scripts/exec-check.mjs":                             true,
-			"scripts/go-test-native.cmd":                         true,
 			"scripts/powershell-command.mjs":                     true,
 			"scripts/check-client-config.mjs":                    true,
 			"scripts/install-dev.ps1":                            true,

@@ -13,7 +13,7 @@ import (
 const (
 	requiredPackageManager = "pnpm@10.12.1"
 	requiredNodeEngine     = ">=22 <25"
-	expectedBuildScript    = `scripts\go-build-native.cmd`
+	expectedBuildScript    = `go -C native\go build ./...`
 )
 
 var (
@@ -189,7 +189,7 @@ func (checker *workspaceChecker) check() WorkspaceResult {
 
 	buildScript := scriptValue(rootPackage, "build")
 	if buildScript != expectedBuildScript {
-		checker.addIssue("go_build_script_mismatch", "Root build script must use the native Go build wrapper.", map[string]any{
+		checker.addIssue("go_build_script_mismatch", "Root build script must run the native Go build directly.", map[string]any{
 			"expected": expectedBuildScript,
 			"actual":   valueOrNil(buildScript),
 		})

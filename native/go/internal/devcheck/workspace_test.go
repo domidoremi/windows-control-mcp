@@ -155,7 +155,7 @@ func TestWorkspaceCheckContract(t *testing.T) {
 			want: []string{"workspace_package_source_dir_present"},
 		},
 		{
-			name: "root Go build wrapper mismatch fails",
+			name: "root Go build command mismatch fails",
 			mutate: func(fixture *workspaceFixture) {
 				fixture.rootPackage["scripts"].(map[string]any)["build"] = "node scripts/build.mjs"
 			},
@@ -212,8 +212,8 @@ func completeFixture() workspaceFixture {
 				"node": ">=22 <25",
 			},
 			"scripts": map[string]any{
-				"build": `scripts\go-build-native.cmd`,
-				"test":  `scripts\go-test-native.cmd`,
+				"build": `go -C native\go build ./...`,
+				"test":  `go -C native\go test ./...`,
 			},
 		},
 		packageManifest: map[string]any{
