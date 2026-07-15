@@ -14,33 +14,33 @@ type InstallDiagnosticsContractResult struct {
 
 var requiredInstallDiagnosticsMarkers = []MarkerRequirement{
 	{
+		ID:          "install-dry-run",
+		Text:        "installDryRun",
+		Requirement: "install rollback smoke must exercise the Go installer dry-run",
+	},
+	{
 		ID:          "install-apply",
-		Text:        "install-dev.ps1",
-		Requirement: "install rollback smoke must exercise the local install script",
+		Text:        "installed",
+		Requirement: "install rollback smoke must exercise the Go installer apply path",
 	},
 	{
 		ID:          "rollback-apply",
-		Text:        "uninstall-dev.ps1",
-		Requirement: "install rollback smoke must exercise rollback through the uninstall script",
+		Text:        "devinstall.Uninstall(",
+		Requirement: "install rollback smoke must exercise rollback through the Go uninstaller",
 	},
 	{
-		ID:          "powershell-client-config",
-		Text:        "check-client-config.ps1",
-		Requirement: "install rollback smoke must validate the PowerShell client-config checker",
-	},
-	{
-		ID:          "node-client-config",
-		Text:        "check-client-config.mjs",
-		Requirement: "install rollback smoke must validate the Node client-config checker",
+		ID:          "go-client-config",
+		Text:        "devcheck.CheckClientConfig(",
+		Requirement: "install rollback smoke must validate the Go client-config checker",
 	},
 	{
 		ID:          "agent-session-diagnostics",
-		Text:        "agent-session-check",
+		Text:        "devcheck.CheckAgentSession(",
 		Requirement: "install rollback smoke must validate agent-session diagnostics",
 	},
 	{
 		ID:          "configured-status",
-		Text:        `configStatus, "configured"`,
+		Text:        "installRollbackConfigured",
 		Requirement: "install rollback smoke must validate configured-state diagnostics",
 	},
 	{
@@ -100,7 +100,7 @@ var requiredInstallDiagnosticsMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "client-tool-list-input",
-		Text:        "--client-tool-list-json",
+		Text:        "ClientToolListPath:",
 		Requirement: "agent session diagnostics must accept caller-supplied client tool-list evidence",
 	},
 	{
@@ -175,7 +175,7 @@ var requiredInstallDiagnosticsMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "strict-nonzero",
-		Text:        "assert.notEqual(result.code, 0)",
+		Text:        "assertStrictFailure",
 		Requirement: "install rollback smoke must validate strict-mode non-zero checker failures",
 	},
 }
@@ -201,7 +201,7 @@ func CheckInstallDiagnosticsContract(root string) InstallDiagnosticsContractResu
 }
 
 func (checker *installDiagnosticsContractChecker) check() InstallDiagnosticsContractResult {
-	smokePath := filepath.Join(checker.root, "scripts", "install-rollback-smoke.mjs")
+	smokePath := filepath.Join(checker.root, "native", "go", "internal", "smoke", "install_rollback.go")
 	text, present := readOptionalUTF8(smokePath)
 	if !present {
 		checker.addIssue("install_rollback_smoke_missing", "Install rollback smoke script is missing.", map[string]any{

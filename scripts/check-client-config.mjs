@@ -108,16 +108,16 @@ function installCommand() {
     return `Update ${configPath} with [mcp_servers.windows-control-mcp], then restart Codex or start a new Codex session.`;
   }
   return [
-    "powershell",
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-File",
-    "scripts/install-dev.ps1",
-    "-Apply",
-    "-ConfigPath",
+    "go",
+    "-C",
+    "native\\go",
+    "run",
+    "./cmd/windows-control-dev",
+    "install-client",
+    "--apply",
+    "--config-path",
     psQuote(configPath),
-    "-Profile",
+    "--profile",
     psQuote(expectedProfile ?? "desktop-auto")
   ].join(" ");
 }

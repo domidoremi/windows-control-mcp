@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/domidoremi/windows-control-mcp/native-go/internal/devcheck"
+	"github.com/domidoremi/windows-control-mcp/native-go/internal/devinstall"
 )
 
 func main() {
@@ -16,6 +17,10 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "install-client":
+		os.Exit(runInstallClient(os.Args[2:]))
+	case "uninstall-client":
+		os.Exit(runUninstallClient(os.Args[2:]))
 	case "workspace-check":
 		os.Exit(runWorkspaceCheck(os.Args[2:]))
 	case "publication-check":
@@ -50,6 +55,86 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+func runInstallClient(args []string) int {
+	flags := flag.NewFlagSet("install-client", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root")
+	apply := false
+	profile := "desktop-auto"
+	configPath := ""
+	serverPath := ""
+	backupDir := ""
+	flags.BoolVar(&apply, "apply", apply, "write the client config")
+	flags.BoolVar(&apply, "Apply", apply, "apply alias")
+	flags.StringVar(&profile, "profile", profile, "automation profile")
+	flags.StringVar(&profile, "Profile", profile, "profile alias")
+	flags.StringVar(&configPath, "config-path", configPath, "client config path")
+	flags.StringVar(&configPath, "ConfigPath", configPath, "client config path alias")
+	flags.StringVar(&serverPath, "server-path", serverPath, "native Go launcher path")
+	flags.StringVar(&serverPath, "ServerPath", serverPath, "native Go launcher path alias")
+	flags.StringVar(&backupDir, "backup-dir", backupDir, "client config backup directory")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "install-client does not accept positional arguments")
+		return 2
+	}
+	result, err := devinstall.Install(devinstall.InstallOptions{
+		Root:       *root,
+		Apply:      apply,
+		Profile:    profile,
+		ConfigPath: configPath,
+		ServerPath: serverPath,
+		BackupDir:  backupDir,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "install-client: %v\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode install-client result: %v\n", err)
+		return 2
+	}
+	return 0
+}
+
+func runUninstallClient(args []string) int {
+	flags := flag.NewFlagSet("uninstall-client", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root")
+	apply := false
+	configPath := ""
+	backupDir := ""
+	flags.BoolVar(&apply, "apply", apply, "write the client config")
+	flags.BoolVar(&apply, "Apply", apply, "apply alias")
+	flags.StringVar(&configPath, "config-path", configPath, "client config path")
+	flags.StringVar(&configPath, "ConfigPath", configPath, "client config path alias")
+	flags.StringVar(&backupDir, "backup-dir", backupDir, "client config backup directory")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "uninstall-client does not accept positional arguments")
+		return 2
+	}
+	result, err := devinstall.Uninstall(devinstall.UninstallOptions{
+		Root:       *root,
+		Apply:      apply,
+		ConfigPath: configPath,
+		BackupDir:  backupDir,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "uninstall-client: %v\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode uninstall-client result: %v\n", err)
+		return 2
+	}
+	return 0
 }
 
 func runWorkspaceCheck(args []string) int {
@@ -370,6 +455,8 @@ func runAgentLifecycleSmoke(args []string) int {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev install-client [--root <repo-root>] [--apply] [--profile <profile>] [--config-path <path>] [--server-path <path>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev uninstall-client [--root <repo-root>] [--apply] [--config-path <path>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev publication-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev smoke-contract-check [--root <repo-root>]")

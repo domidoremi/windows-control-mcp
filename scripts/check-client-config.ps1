@@ -96,16 +96,16 @@ function Get-InstallClientConfigCommand {
 
   $profile = if ([string]::IsNullOrWhiteSpace($ExpectedProfile)) { "desktop-auto" } else { $ExpectedProfile }
   return @(
-    "powershell",
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-File",
-    "scripts/install-dev.ps1",
-    "-Apply",
-    "-ConfigPath",
+    "go",
+    "-C",
+    "native\go",
+    "run",
+    "./cmd/windows-control-dev",
+    "install-client",
+    "--apply",
+    "--config-path",
     (Quote-PowerShellArgument $ConfigPath),
-    "-Profile",
+    "--profile",
     (Quote-PowerShellArgument $profile)
   ) -join " "
 }

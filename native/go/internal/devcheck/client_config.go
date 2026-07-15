@@ -122,16 +122,16 @@ func CheckClientConfig(options ClientConfigOptions) map[string]any {
 			profile = "desktop-auto"
 		}
 		return strings.Join([]string{
-			"powershell",
-			"-NoProfile",
-			"-ExecutionPolicy",
-			"Bypass",
-			"-File",
-			"scripts/install-dev.ps1",
-			"-Apply",
-			"-ConfigPath",
+			"go",
+			"-C",
+			`native\go`,
+			"run",
+			"./cmd/windows-control-dev",
+			"install-client",
+			"--apply",
+			"--config-path",
 			psQuote(configPath),
-			"-Profile",
+			"--profile",
 			psQuote(profile),
 		}, " ")
 	}

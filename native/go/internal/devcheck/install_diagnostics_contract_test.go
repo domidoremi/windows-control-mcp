@@ -51,7 +51,7 @@ func TestInstallDiagnosticsContractCheckContract(t *testing.T) {
 		},
 		{
 			name:       "missing agent session diagnostics marker fails",
-			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "agent-session-check", "client-session-check")),
+			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "devcheck.CheckAgentSession(", "devcheck.CheckClientSession(")),
 			want:       []string{"install_diagnostics_marker_missing"},
 			wantMarker: "agent-session-diagnostics",
 		},
@@ -93,13 +93,13 @@ func TestInstallDiagnosticsContractCheckContract(t *testing.T) {
 		},
 		{
 			name:       "missing client surface tool-list marker fails",
-			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "--client-tool-list-json", "--client-tools-json")),
+			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "ClientToolListPath:", "ClientToolsPath:")),
 			want:       []string{"install_diagnostics_marker_missing"},
 			wantMarker: "client-tool-list-input",
 		},
 		{
 			name:       "missing strict nonzero marker fails",
-			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "assert.notEqual(result.code, 0);", "assert.equal(result.code, 0);")),
+			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "assertStrictFailure", "assertDiagnosticResult")),
 			want:       []string{"install_diagnostics_marker_missing"},
 			wantMarker: "strict-nonzero",
 		},
@@ -128,46 +128,48 @@ func TestInstallDiagnosticsContractCheckContract(t *testing.T) {
 	}
 }
 
-const completeInstallDiagnosticsSmokeText = `const check = { configStatus: "configured" };
-console.log('install-dev.ps1');
-console.log('uninstall-dev.ps1');
-console.log('check-client-config.ps1');
-console.log('check-client-config.mjs');
-console.log('agent-session-check');
-console.log('clientTarget');
-console.log('sessionReloadRequired');
-console.log('codex-toml');
-console.log('runtimeProcessStatus');
-console.log('sessionReadinessStatus');
-console.log('processPreviewLimit');
-console.log('runtimeProcessListTruncated');
-console.log('launcherProcessListTruncated');
-console.log('warningCount');
-console.log('duplicate_runtime_processes_observed');
-console.log('currentSessionToolListInspected');
-console.log('--client-tool-list-json');
-console.log('client-surface-required-tools-observed');
-console.log('currentSessionToolListRequiredTools');
-console.log('currentSessionToolListMissingTools');
-console.log('currentSessionToolListNamespaceObserved');
-assert.equal(check.configStatus, "configured");
-assert.notEqual(result.code, 0);
-console.log('"go-command-unresolved"');
-console.log('"missing-config"');
-console.log('"missing-entry"');
-console.log('"parse-error"');
-console.log('"old_client_source_path"');
-console.log('"profile_invalid"');
-console.log('"profile_mismatch"');
-console.log('"server-missing"');
-console.log('"server-entry-invalid"');
-console.log('"restore-native-launcher"');`
+const completeInstallDiagnosticsSmokeText = `package smoke
+func RunInstallRollback() {
+	installDryRun, installed := devinstall.Install(), devinstall.Install()
+	_ = installDryRun
+	_ = installed
+	devinstall.Uninstall()
+	devcheck.CheckClientConfig()
+	devcheck.CheckAgentSession()
+	installRollbackConfigured()
+	_ = "clientTarget"
+	_ = "sessionReloadRequired"
+	_ = "codex-toml"
+	_ = "runtimeProcessStatus"
+	_ = "sessionReadinessStatus"
+	_ = "processPreviewLimit"
+	_ = "runtimeProcessListTruncated"
+	_ = "launcherProcessListTruncated"
+	_ = "warningCount"
+	_ = "duplicate_runtime_processes_observed"
+	_ = "currentSessionToolListInspected"
+	_ = AgentSessionOptions{ClientToolListPath: "fixture"}
+	_ = "client-surface-required-tools-observed"
+	_ = "currentSessionToolListRequiredTools"
+	_ = "currentSessionToolListMissingTools"
+	_ = "currentSessionToolListNamespaceObserved"
+	assertStrictFailure("go-command-unresolved")
+	_ = "missing-config"
+	_ = "missing-entry"
+	_ = "parse-error"
+	_ = "old_client_source_path"
+	_ = "profile_invalid"
+	_ = "profile_mismatch"
+	_ = "server-missing"
+	_ = "server-entry-invalid"
+	_ = "restore-native-launcher"
+}`
 
 func setupInstallDiagnosticsContractRepo(t *testing.T, name string, smokeText *string) string {
 	t.Helper()
 	repoPath := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	if smokeText != nil {
-		writeText(t, filepath.Join(repoPath, "scripts", "install-rollback-smoke.mjs"), *smokeText)
+		writeText(t, filepath.Join(repoPath, "native", "go", "internal", "smoke", "install_rollback.go"), *smokeText)
 	}
 	return repoPath
 }
