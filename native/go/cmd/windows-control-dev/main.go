@@ -40,6 +40,8 @@ func main() {
 		os.Exit(runReadmeCommandCheck(os.Args[2:]))
 	case "agent-session-check":
 		os.Exit(runAgentSessionCheck(os.Args[2:]))
+	case "agent-lifecycle-smoke":
+		os.Exit(runAgentLifecycleSmoke(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -346,6 +348,26 @@ func runAgentSessionCheck(args []string) int {
 	return 0
 }
 
+func runAgentLifecycleSmoke(args []string) int {
+	flags := flag.NewFlagSet("agent-lifecycle-smoke", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root containing native/go")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	result, err := devcheck.RunAgentLifecycleSmoke(devcheck.AgentLifecycleSmokeOptions{Root: *root})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-lifecycle-smoke: %v\n", err)
+		return 1
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode agent-lifecycle-smoke result: %v\n", err)
+		return 2
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
@@ -360,4 +382,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev validation-matrix-check [--root <repo-root>] [--phase <phase>] [--run] [--run-all] [--allow-resource <low|medium|high>] [--self-state-path <path>] [--describe]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--server-path <path>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-lifecycle-smoke [--root <repo-root>]")
 }

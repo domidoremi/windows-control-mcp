@@ -16,7 +16,7 @@
     "test": "go -C native\\go test ./...",
     "test:unit": "go -C native\\go test ./...",
     "smoke": "node scripts/smoke.mjs",
-    "smoke:agent-lifecycle": "node scripts/agent-lifecycle-smoke.mjs",
+    "smoke:agent-lifecycle": "go -C native\\go run ./cmd/windows-control-dev agent-lifecycle-smoke",
     "smoke:native-go": "node scripts/native-go-smoke.mjs",
     "smoke:desktop-diagnostics": "node scripts/desktop-diagnostics-smoke.mjs",
     "smoke:install-rollback": "node scripts/install-rollback-smoke.mjs",
