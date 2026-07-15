@@ -203,12 +203,23 @@ func TestNativeRuntimeHasExplicitHandlersForCatalogTools(t *testing.T) {
 			t.Fatalf("missing coverage args for %s", name)
 		}
 		result := runtime.RunTool(name, args)
-		if evidence, ok := result["evidence"].(JSONObject); ok && evidence["nativeStatus"] == "not-ported" {
-			t.Fatalf("%s returned generic not-ported evidence: %#v", name, result)
+		if evidence, ok := result["evidence"].(JSONObject); ok && evidence["nativeStatus"] == "handler-missing" {
+			t.Fatalf("%s is missing its native Go handler: %#v", name, result)
 		}
-		if errorObject, ok := result["error"].(JSONObject); ok && strings.Contains(stringValue(errorObject["message"], ""), "No native Go handler registered") {
-			t.Fatalf("%s fell through to default handler: %#v", name, result)
+		if errorObject, ok := result["error"].(JSONObject); ok && strings.Contains(stringValue(errorObject["message"], ""), "Catalog-to-handler invariant failed") {
+			t.Fatalf("%s failed the catalog-to-handler invariant: %#v", name, result)
 		}
+	}
+}
+
+func TestToolCatalogNativeHandlerRegistryIsComplete(t *testing.T) {
+	missing := MissingNativeToolHandlerNames()
+	unexpected := UnexpectedNativeToolHandlerNames()
+	if len(missing) > 0 || len(unexpected) > 0 {
+		t.Fatalf("native handler registry mismatch: missing=%v unexpected=%v", missing, unexpected)
+	}
+	if len(NativeToolHandlerNames()) != len(ToolCatalog) {
+		t.Fatalf("native handler count = %d, catalog count = %d", len(NativeToolHandlerNames()), len(ToolCatalog))
 	}
 }
 
@@ -541,8 +552,8 @@ func TestHiddenOptionalProviderHandlersReturnExplicitNativeBoundary(t *testing.T
 			t.Fatalf("%s unexpected error: %#v", name, errorObject)
 		}
 		evidence := result["evidence"].(JSONObject)
-		if evidence["nativeStatus"] == nil || evidence["nativeStatus"] == "not-ported" {
-			t.Fatalf("%s missing explicit nativeStatus: %#v", name, evidence)
+		if evidence["nativeStatus"] != "unsupported-capability" || evidence["capability"] == nil {
+			t.Fatalf("%s missing unsupported capability evidence: %#v", name, evidence)
 		}
 	}
 }
@@ -1158,7 +1169,7 @@ func TestMaaSemanticRoutesReturnExplicitGoAdapterBoundary(t *testing.T) {
 		t.Fatalf("Maa text without adapter should fail explicitly: %#v", text)
 	}
 	textEvidence := text["evidence"].(JSONObject)
-	if textEvidence["binding"] != "go-maa-semantic-adapter" || textEvidence["nativeStatus"] != "maa-ocr-adapter-not-ported" {
+	if textEvidence["binding"] != "go-maa-semantic-provider" || textEvidence["capability"] != "maa-ocr" || textEvidence["nativeStatus"] != "unsupported-capability" {
 		t.Fatalf("unexpected Maa text boundary evidence: %#v", textEvidence)
 	}
 
@@ -1170,7 +1181,7 @@ func TestMaaSemanticRoutesReturnExplicitGoAdapterBoundary(t *testing.T) {
 		t.Fatalf("Maa image without adapter should fail explicitly: %#v", image)
 	}
 	imageEvidence := image["evidence"].(JSONObject)
-	if imageEvidence["binding"] != "go-maa-semantic-adapter" || imageEvidence["nativeStatus"] != "maa-template-adapter-not-ported" {
+	if imageEvidence["binding"] != "go-maa-semantic-provider" || imageEvidence["capability"] != "maa-template-match" || imageEvidence["nativeStatus"] != "unsupported-capability" {
 		t.Fatalf("unexpected Maa image boundary evidence: %#v", imageEvidence)
 	}
 
@@ -1184,7 +1195,8 @@ func TestMaaSemanticRoutesReturnExplicitGoAdapterBoundary(t *testing.T) {
 	if execute["ok"] != false || execute["error"].(JSONObject)["code"] != "provider_unavailable" {
 		t.Fatalf("Maa execute without task adapter should fail explicitly: %#v", execute)
 	}
-	if execute["evidence"].(JSONObject)["nativeStatus"] != "maa-pipeline-execution-not-ported" {
+	executeEvidence := execute["evidence"].(JSONObject)
+	if executeEvidence["binding"] != "go-maa-controller-provider" || executeEvidence["capability"] != "maa-pipeline-execution" || executeEvidence["nativeStatus"] != "unsupported-capability" {
 		t.Fatalf("unexpected Maa execute boundary evidence: %#v", execute["evidence"])
 	}
 }

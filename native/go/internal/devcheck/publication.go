@@ -30,22 +30,29 @@ var (
 		"yarn.lock":           {},
 		"bun.lock":            {},
 		"bun.lockb":           {},
+		"go.work":             {},
+		"go.work.sum":         {},
 	}
 	gitIgnoreLinePattern = regexp.MustCompile(`^(.*):(\d+):(.*)$`)
 )
 
 type PublicationResult struct {
-	OK                   bool            `json:"ok"`
-	ProjectRoot          string          `json:"projectRoot"`
-	TrackedDocs          []string        `json:"trackedDocs"`
-	ExpectedTrackedDocs  []string        `json:"expectedTrackedDocs"`
-	TrackedInternalPaths []string        `json:"trackedInternalPaths"`
-	IgnoredPaths         []IgnoreEntry   `json:"ignoredPaths"`
-	RequiredIgnoredPaths []string        `json:"requiredIgnoredPaths"`
-	GoModuleBoundary     GoModuleSummary `json:"goModuleBoundary"`
-	LegacyWorkspacePaths []string        `json:"legacyWorkspacePaths"`
-	IssueCount           int             `json:"issueCount"`
-	Issues               []Issue         `json:"issues"`
+	OK                      bool                    `json:"ok"`
+	ProjectRoot             string                  `json:"projectRoot"`
+	TrackedDocs             []string                `json:"trackedDocs"`
+	ExpectedTrackedDocs     []string                `json:"expectedTrackedDocs"`
+	TrackedInternalPaths    []string                `json:"trackedInternalPaths"`
+	IgnoredPaths            []IgnoreEntry           `json:"ignoredPaths"`
+	RequiredIgnoredPaths    []string                `json:"requiredIgnoredPaths"`
+	GoModuleBoundary        GoModuleSummary         `json:"goModuleBoundary"`
+	GoModulePaths           []string                `json:"goModulePaths"`
+	NonGoSourcePaths        []string                `json:"nonGoSourcePaths"`
+	RuntimeMigrationMarkers []string                `json:"runtimeMigrationMarkers"`
+	NativeHandlers          NativeHandlerSummary    `json:"nativeHandlers"`
+	ClientEntrypoint        NativeEntrypointSummary `json:"clientEntrypoint"`
+	LegacyWorkspacePaths    []string                `json:"legacyWorkspacePaths"`
+	IssueCount              int                     `json:"issueCount"`
+	Issues                  []Issue                 `json:"issues"`
 }
 
 type IgnoreEntry struct {
@@ -112,25 +119,62 @@ func (checker *publicationChecker) check() PublicationResult {
 	if len(legacyWorkspacePaths) > 0 {
 		checker.addIssue("legacy_workspace_surface_tracked", "Go-only publication boundary must not track legacy workspace metadata.", map[string]any{"paths": legacyWorkspacePaths})
 	}
+	goModulePaths := filterGoModulePaths(trackedPaths)
+	if len(goModulePaths) != 1 || goModulePaths[0] != expectedGoModuleRelativePath {
+		checker.addIssue("go_module_boundary_mismatch", "Go-only publication must track exactly one Go module boundary.", map[string]any{
+			"expected": []string{expectedGoModuleRelativePath},
+			"actual":   goModulePaths,
+		})
+	}
+	nonGoSourcePaths := filterForbiddenNonGoSourcePaths(trackedPaths)
+	if len(nonGoSourcePaths) > 0 {
+		checker.addIssue("non_go_source_tracked", "Go-only publication must not track non-Go implementation or script source.", map[string]any{"paths": nonGoSourcePaths})
+	}
+	runtimeMigrationMarkers := scanRuntimeMigrationMarkers(checker.root, trackedPaths)
+	if len(runtimeMigrationMarkers) > 0 {
+		checker.addIssue("runtime_migration_status_tracked", "Published runtime code must not emit migration-incomplete status markers.", map[string]any{"locations": runtimeMigrationMarkers})
+	}
+	nativeHandlers := inspectNativeHandlers()
+	if len(nativeHandlers.MissingHandlers) > 0 || len(nativeHandlers.UnexpectedHandlers) > 0 {
+		checker.addIssue("catalog_handler_mismatch", "Every published catalog tool must map to exactly one native Go handler.", map[string]any{
+			"missing":    nativeHandlers.MissingHandlers,
+			"unexpected": nativeHandlers.UnexpectedHandlers,
+		})
+	}
+	clientEntrypoint := inspectNativeEntrypoint(checker.root)
+	if !containsString(trackedPaths, clientEntrypoint.Path) {
+		checker.addIssue("client_entrypoint_not_tracked", "The native Go MCP client entrypoint must be tracked by git.", map[string]any{"path": clientEntrypoint.Path})
+	}
+	if !clientEntrypoint.Valid {
+		checker.addIssue("client_entrypoint_invalid", "The published MCP client entrypoint must be a runnable native Go stdio server.", map[string]any{
+			"path":   clientEntrypoint.Path,
+			"exists": clientEntrypoint.Exists,
+		})
+	}
 
 	goModuleBoundary := checker.validateGoModuleBoundary(trackedPaths)
 	return PublicationResult{
-		OK:                   len(checker.issues) == 0,
-		ProjectRoot:          checker.root,
-		TrackedDocs:          trackedDocs,
-		ExpectedTrackedDocs:  expectedDocs,
-		TrackedInternalPaths: trackedInternalPaths,
-		IgnoredPaths:         ignoredPaths,
-		RequiredIgnoredPaths: append([]string{}, requiredIgnoredPaths...),
-		GoModuleBoundary:     goModuleBoundary,
-		LegacyWorkspacePaths: legacyWorkspacePaths,
-		IssueCount:           len(checker.issues),
-		Issues:               checker.issues,
+		OK:                      len(checker.issues) == 0,
+		ProjectRoot:             checker.root,
+		TrackedDocs:             trackedDocs,
+		ExpectedTrackedDocs:     expectedDocs,
+		TrackedInternalPaths:    trackedInternalPaths,
+		IgnoredPaths:            ignoredPaths,
+		RequiredIgnoredPaths:    append([]string{}, requiredIgnoredPaths...),
+		GoModuleBoundary:        goModuleBoundary,
+		GoModulePaths:           goModulePaths,
+		NonGoSourcePaths:        nonGoSourcePaths,
+		RuntimeMigrationMarkers: runtimeMigrationMarkers,
+		NativeHandlers:          nativeHandlers,
+		ClientEntrypoint:        clientEntrypoint,
+		LegacyWorkspacePaths:    legacyWorkspacePaths,
+		IssueCount:              len(checker.issues),
+		Issues:                  checker.issues,
 	}
 }
 
 func (checker *publicationChecker) validateGoModuleBoundary(trackedPaths []string) GoModuleSummary {
-	summary := GoModuleSummary{Path: "native/go/go.mod", ModulePath: nil, GoVersion: nil}
+	summary := GoModuleSummary{Path: expectedGoModuleRelativePath, ModulePath: nil, GoVersion: nil}
 	if !containsString(trackedPaths, summary.Path) {
 		checker.addIssue("go_module_not_tracked", "Go module manifest must be tracked by git.", map[string]any{"path": summary.Path})
 	}
@@ -219,7 +263,7 @@ func filterLegacyWorkspacePaths(paths []string) []string {
 	legacy := []string{}
 	for _, path := range paths {
 		_, rootLegacy := legacyWorkspaceRootPaths[path]
-		if rootLegacy || strings.HasPrefix(path, "packages/") || strings.HasPrefix(path, "scripts/") {
+		if rootLegacy || strings.HasPrefix(path, "packages/") || strings.HasPrefix(path, "scripts/") || strings.HasPrefix(path, "native/host/") || strings.HasPrefix(path, "native/dotnet/") {
 			legacy = append(legacy, path)
 		}
 	}

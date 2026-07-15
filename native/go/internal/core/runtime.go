@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,108 @@ var nativeUiaInvokeProvider = nativeUiaInvoke
 var nativeUiaScrollProvider = nativeUiaScroll
 var nativeUiaSetValueProvider = nativeUiaSetValue
 var nativeUiaSelectProvider = nativeUiaSelect
+
+type nativeToolHandler func(*Runtime, ToolDefinition, int64, JSONObject) JSONObject
+
+var nativeToolHandlers map[string]nativeToolHandler
+
+func init() {
+	nativeToolHandlers = map[string]nativeToolHandler{
+		"health": func(runtime *Runtime, tool ToolDefinition, startedAt int64, _ JSONObject) JSONObject {
+			return runtime.health(tool, startedAt)
+		},
+		"capabilities.list": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.capabilities(tool, startedAt, args)
+		},
+		"provider.health": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.providerHealth(tool, startedAt, args)
+		},
+		"observe.start": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.observeStart(tool, startedAt, args)
+		},
+		"observe.snapshot": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.observeSnapshot(tool, startedAt, args)
+		},
+		"observe.events": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.observeEvents(tool, startedAt, args)
+		},
+		"observe.stop": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.observeStop(tool, startedAt, args)
+		},
+		"automation.step": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.automationStep(tool, startedAt, args)
+		},
+		"workflow.run": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.workflowRun(tool, startedAt, args)
+		},
+		"audit.query": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.auditQuery(tool, startedAt, args)
+		},
+		"admin.request": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.adminRequest(tool, startedAt, args)
+		},
+		"exec.run": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.execRun(tool, startedAt, args)
+		},
+		"target.resolve": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.targetResolve(tool, startedAt, args)
+		},
+		"target.preview": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.targetPreview(tool, startedAt, args)
+		},
+		"action.click": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.actionClick(tool, startedAt, args)
+		},
+		"action.scroll": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.actionScroll(tool, startedAt, args)
+		},
+		"screenshot.capture": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.screenshotCapture(tool, startedAt, args)
+		},
+		"window.list": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.windowList(tool, startedAt, args)
+		},
+		"window.active": func(runtime *Runtime, tool ToolDefinition, startedAt int64, _ JSONObject) JSONObject {
+			return runtime.windowActive(tool, startedAt)
+		},
+		"clipboard.get": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.clipboardGet(tool, startedAt, args)
+		},
+		"clipboard.set": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.clipboardSet(tool, startedAt, args)
+		},
+		"window.focus": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.windowFocus(tool, startedAt, args)
+		},
+		"window.restore": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.windowRestore(tool, startedAt, args)
+		},
+		"input.type": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.inputType(tool, startedAt, args)
+		},
+		"input.key": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.inputKey(tool, startedAt, args)
+		},
+		"pointer.move": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.pointerMove(tool, startedAt, args)
+		},
+		"pointer.click": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.pointerClick(tool, startedAt, args)
+		},
+		"maa.run": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.maaRun(tool, startedAt, args)
+		},
+		"dom.find": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.domFind(tool, startedAt, args)
+		},
+		"action.setValue": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.actionSetValue(tool, startedAt, args)
+		},
+		"action.select": func(runtime *Runtime, tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
+			return runtime.actionSelect(tool, startedAt, args)
+		},
+	}
+}
 
 const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
@@ -76,6 +179,37 @@ func NewRuntime(env RuntimeEnv) *Runtime {
 	return &Runtime{env: env, targets: map[string]JSONObject{}, sessions: map[string]ObservationSession{}, completedIdempotencyKeys: map[string]completedIdempotencyRecord{}}
 }
 
+func NativeToolHandlerNames() []string {
+	names := make([]string, 0, len(nativeToolHandlers))
+	for name := range nativeToolHandlers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func MissingNativeToolHandlerNames() []string {
+	missing := []string{}
+	for _, tool := range ToolCatalog {
+		if _, ok := nativeToolHandlers[tool.Name]; !ok {
+			missing = append(missing, tool.Name)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+func UnexpectedNativeToolHandlerNames() []string {
+	unexpected := []string{}
+	for name := range nativeToolHandlers {
+		if _, ok := ToolByName[name]; !ok {
+			unexpected = append(unexpected, name)
+		}
+	}
+	sort.Strings(unexpected)
+	return unexpected
+}
+
 func RuntimeEnvFromOS() RuntimeEnv {
 	env := RuntimeEnv{}
 	for _, item := range os.Environ() {
@@ -123,72 +257,11 @@ func (runtime *Runtime) RunTool(name string, rawArgs any) JSONObject {
 		}, true)
 	}
 
-	switch name {
-	case "health":
-		return runtime.health(tool, startedAt)
-	case "capabilities.list":
-		return runtime.capabilities(tool, startedAt, args)
-	case "provider.health":
-		return runtime.providerHealth(tool, startedAt, args)
-	case "observe.start":
-		return runtime.observeStart(tool, startedAt, args)
-	case "observe.snapshot":
-		return runtime.observeSnapshot(tool, startedAt, args)
-	case "observe.events":
-		return runtime.observeEvents(tool, startedAt, args)
-	case "observe.stop":
-		return runtime.observeStop(tool, startedAt, args)
-	case "automation.step":
-		return runtime.automationStep(tool, startedAt, args)
-	case "workflow.run":
-		return runtime.workflowRun(tool, startedAt, args)
-	case "audit.query":
-		return runtime.auditQuery(tool, startedAt, args)
-	case "admin.request":
-		return runtime.adminRequest(tool, startedAt, args)
-	case "exec.run":
-		return runtime.execRun(tool, startedAt, args)
-	case "target.resolve":
-		return runtime.targetResolve(tool, startedAt, args)
-	case "target.preview":
-		return runtime.targetPreview(tool, startedAt, args)
-	case "action.click":
-		return runtime.actionClick(tool, startedAt, args)
-	case "action.scroll":
-		return runtime.actionScroll(tool, startedAt, args)
-	case "screenshot.capture":
-		return runtime.screenshotCapture(tool, startedAt, args)
-	case "window.list":
-		return runtime.windowList(tool, startedAt, args)
-	case "window.active":
-		return runtime.windowActive(tool, startedAt)
-	case "clipboard.get":
-		return runtime.clipboardGet(tool, startedAt, args)
-	case "clipboard.set":
-		return runtime.clipboardSet(tool, startedAt, args)
-	case "window.focus":
-		return runtime.windowFocus(tool, startedAt, args)
-	case "window.restore":
-		return runtime.windowRestore(tool, startedAt, args)
-	case "input.type":
-		return runtime.inputType(tool, startedAt, args)
-	case "input.key":
-		return runtime.inputKey(tool, startedAt, args)
-	case "pointer.move":
-		return runtime.pointerMove(tool, startedAt, args)
-	case "pointer.click":
-		return runtime.pointerClick(tool, startedAt, args)
-	case "maa.run":
-		return runtime.maaRun(tool, startedAt, args)
-	case "dom.find":
-		return runtime.domFind(tool, startedAt, args)
-	case "action.setValue":
-		return runtime.actionSetValue(tool, startedAt, args)
-	case "action.select":
-		return runtime.actionSelect(tool, startedAt, args)
-	default:
-		return Failure(tool, startedAt, "validation_failed", "No native Go handler registered for "+name+".", "Port and validate a native Go handler before enabling this tool.", JSONObject{"name": name, "nativeStatus": "not-ported"}, false)
+	handler, ok := nativeToolHandlers[name]
+	if !ok {
+		return Failure(tool, startedAt, "internal_error", "Catalog-to-handler invariant failed for "+name+".", "Repair the Go handler registry and run the Go-only validation suite.", JSONObject{"name": name, "nativeStatus": "handler-missing"}, false)
 	}
+	return handler(runtime, tool, startedAt, args)
 }
 
 func (runtime *Runtime) health(tool ToolDefinition, startedAt int64) JSONObject {
@@ -1564,7 +1637,7 @@ func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, arg
 	if strings.HasPrefix(targetID, "uia:") {
 		return runtime.uiaSetValueAction(tool, startedAt, args, targetID, value)
 	}
-	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "setValue")
+	return runtime.semanticActionUnavailable(tool, startedAt, targetID, value, "setValue")
 }
 
 func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
@@ -1618,7 +1691,7 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 	if strings.HasPrefix(targetID, "uia:") {
 		return runtime.uiaSelectAction(tool, startedAt, args, targetID, value)
 	}
-	return runtime.semanticActionNotPorted(tool, startedAt, targetID, value, "select")
+	return runtime.semanticActionUnavailable(tool, startedAt, targetID, value, "select")
 }
 
 func (runtime *Runtime) uiaSelectAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string) JSONObject {
@@ -1743,7 +1816,7 @@ func (runtime *Runtime) uiaSetValueAction(tool ToolDefinition, startedAt int64, 
 	})
 }
 
-func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt int64, targetID string, value string, actionName string) JSONObject {
+func (runtime *Runtime) semanticActionUnavailable(tool ToolDefinition, startedAt int64, targetID string, value string, actionName string) JSONObject {
 	if strings.HasPrefix(targetID, "point:") || strings.HasPrefix(targetID, "region:") {
 		return Failure(tool, startedAt, "intrusive_fallback_required", "No low-impact "+actionName+" provider is available for this target.", "Resolve a UIA or DOM semantic target, or explicitly enable intrusive input fallback in a trusted profile.", JSONObject{
 			"provider":          "action-router",
@@ -1762,14 +1835,15 @@ func (runtime *Runtime) semanticActionNotPorted(tool ToolDefinition, startedAt i
 	} else if strings.HasPrefix(targetID, "uia:") {
 		provider = "windows-go"
 	}
-	return Failure(tool, startedAt, "provider_unavailable", "Native Go "+tool.Name+" does not yet include the "+provider+" provider action.", "Port and validate the native Go "+provider+" provider action before executing this semantic action.", JSONObject{
+	return Failure(tool, startedAt, "provider_unavailable", "No low-impact "+actionName+" capability is available for this "+provider+" target.", "Resolve a UIA or configured DOM target that supports "+actionName+".", JSONObject{
 		"provider":          provider,
+		"capability":        actionName,
 		"targetId":          targetID,
 		"valueLength":       len(value),
 		"pointerMoved":      false,
 		"keyboardInput":     false,
 		"foregroundChanged": false,
-		"nativeStatus":      "provider-action-not-ported",
+		"nativeStatus":      "unsupported-capability",
 		"nativeRuntime":     "go",
 	}, true)
 }

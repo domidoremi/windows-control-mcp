@@ -5,6 +5,7 @@ package smoke
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -89,6 +90,9 @@ type fixtureMessage struct {
 }
 
 func RunFixtureWindow(options WindowFixtureOptions) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	title := options.Title
 	className, err := syscall.UTF16PtrFromString(fmt.Sprintf("WindowsControlMcpSmoke_%d", os.Getpid()))
 	if err != nil {

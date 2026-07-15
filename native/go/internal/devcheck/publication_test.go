@@ -31,6 +31,12 @@ func TestPublicationCheckContract(t *testing.T) {
 				if len(result.LegacyWorkspacePaths) != 0 {
 					t.Fatalf("legacyWorkspacePaths = %#v, want empty", result.LegacyWorkspacePaths)
 				}
+				if len(result.GoModulePaths) != 1 || len(result.NonGoSourcePaths) != 0 || len(result.RuntimeMigrationMarkers) != 0 {
+					t.Fatalf("unexpected Go-only publication source boundary: %#v", result)
+				}
+				if !result.ClientEntrypoint.Valid || result.NativeHandlers.CatalogToolCount != result.NativeHandlers.HandlerCount {
+					t.Fatalf("unexpected native Go publication runtime boundary: %#v", result)
+				}
 			},
 		},
 		{
@@ -83,6 +89,31 @@ func TestPublicationCheckContract(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:    "nested Go module fails",
+			options: publicationFixtureOptions{nestedGoModule: true},
+			want:    []string{"go_module_boundary_mismatch"},
+		},
+		{
+			name:    "tracked non-Go implementation source fails",
+			options: publicationFixtureOptions{nonGoSource: true},
+			want:    []string{"non_go_source_tracked"},
+		},
+		{
+			name:    "tracked runtime migration marker fails",
+			options: publicationFixtureOptions{runtimeMigrationMarker: true},
+			want:    []string{"runtime_migration_status_tracked"},
+		},
+		{
+			name:    "untracked native Go client entrypoint fails",
+			options: publicationFixtureOptions{clientEntrypointNotTracked: true},
+			want:    []string{"client_entrypoint_not_tracked"},
+		},
+		{
+			name:    "invalid native Go client entrypoint fails",
+			options: publicationFixtureOptions{clientEntrypointInvalid: true},
+			want:    []string{"client_entrypoint_invalid"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -106,14 +137,19 @@ func TestPublicationCheckContract(t *testing.T) {
 }
 
 type publicationFixtureOptions struct {
-	unexpectedDoc         bool
-	unignoredInternalPath bool
-	unignoredCodexPath    bool
-	trackedInternalPath   bool
-	goModuleNotTracked    bool
-	goModuleMissing       bool
-	goModulePathMismatch  bool
-	legacyPackageMetadata bool
+	unexpectedDoc              bool
+	unignoredInternalPath      bool
+	unignoredCodexPath         bool
+	trackedInternalPath        bool
+	goModuleNotTracked         bool
+	goModuleMissing            bool
+	goModulePathMismatch       bool
+	legacyPackageMetadata      bool
+	nestedGoModule             bool
+	nonGoSource                bool
+	runtimeMigrationMarker     bool
+	clientEntrypointNotTracked bool
+	clientEntrypointInvalid    bool
 }
 
 func setupPublicationRepo(t *testing.T, name string, options publicationFixtureOptions) string {
@@ -129,7 +165,15 @@ func setupPublicationRepo(t *testing.T, name string, options publicationFixtureO
 	writeText(t, filepath.Join(repoPath, "README.zh-CN.md"), "# readme\n")
 	writeText(t, filepath.Join(repoPath, "README.ja.md"), "# readme\n")
 
+	entrypoint := "package main\nfunc main() { server := mcpstdio.New(nil, nil, nil); _ = server.Serve() }\n"
+	if options.clientEntrypointInvalid {
+		entrypoint = "package main\nfunc main() {}\n"
+	}
+	writeText(t, filepath.Join(repoPath, filepath.FromSlash(expectedClientEntrypointPath)), entrypoint)
 	filesToAdd := []string{".gitignore", "README.md", "README.zh-CN.md", "README.ja.md"}
+	if !options.clientEntrypointNotTracked {
+		filesToAdd = append(filesToAdd, expectedClientEntrypointPath)
+	}
 	if !options.goModuleMissing {
 		modulePath := expectedGoModulePath
 		if options.goModulePathMismatch {
@@ -144,6 +188,18 @@ func setupPublicationRepo(t *testing.T, name string, options publicationFixtureO
 		writeText(t, filepath.Join(repoPath, "package.json"), "{}\n")
 		writeText(t, filepath.Join(repoPath, "packages", "core", "package.json"), "{}\n")
 		filesToAdd = append(filesToAdd, "package.json", "packages/core/package.json")
+	}
+	if options.nestedGoModule {
+		writeText(t, filepath.Join(repoPath, "tools", "legacy", "go.mod"), "module example.com/legacy\n\ngo "+expectedGoVersion+"\n")
+		filesToAdd = append(filesToAdd, "tools/legacy/go.mod")
+	}
+	if options.nonGoSource {
+		writeText(t, filepath.Join(repoPath, "native", "go", "internal", "core", "legacy.ts"), "export const legacy = true;\n")
+		filesToAdd = append(filesToAdd, "native/go/internal/core/legacy.ts")
+	}
+	if options.runtimeMigrationMarker {
+		writeText(t, filepath.Join(repoPath, "native", "go", "internal", "core", "runtime.go"), "package core\nvar runtimeStatus = \"not-ported\"\n")
+		filesToAdd = append(filesToAdd, "native/go/internal/core/runtime.go")
 	}
 	if options.unexpectedDoc {
 		writeText(t, filepath.Join(repoPath, "docs", "public.md"), "# public\n")

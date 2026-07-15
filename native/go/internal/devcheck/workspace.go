@@ -23,9 +23,13 @@ var forbiddenLegacyWorkspacePaths = []string{
 	"yarn.lock",
 	"bun.lock",
 	"bun.lockb",
+	"go.work",
+	"go.work.sum",
 	"tsconfig.base.json",
 	"tsconfig.json",
 	"node_modules",
+	"native/dotnet",
+	"native/host",
 	"packages",
 	"scripts",
 }
@@ -39,14 +43,19 @@ type GoModuleSummary struct {
 }
 
 type WorkspaceResult struct {
-	OK                   bool            `json:"ok"`
-	ProjectRoot          string          `json:"projectRoot"`
-	Architecture         string          `json:"architecture"`
-	GoModule             GoModuleSummary `json:"goModule"`
-	ForbiddenLegacyPaths []string        `json:"forbiddenLegacyPaths"`
-	LegacyPathsPresent   []string        `json:"legacyPathsPresent"`
-	IssueCount           int             `json:"issueCount"`
-	Issues               []Issue         `json:"issues"`
+	OK                      bool                    `json:"ok"`
+	ProjectRoot             string                  `json:"projectRoot"`
+	Architecture            string                  `json:"architecture"`
+	GoModule                GoModuleSummary         `json:"goModule"`
+	GoModulePaths           []string                `json:"goModulePaths"`
+	NonGoSourcePaths        []string                `json:"nonGoSourcePaths"`
+	RuntimeMigrationMarkers []string                `json:"runtimeMigrationMarkers"`
+	NativeHandlers          NativeHandlerSummary    `json:"nativeHandlers"`
+	ClientEntrypoint        NativeEntrypointSummary `json:"clientEntrypoint"`
+	ForbiddenLegacyPaths    []string                `json:"forbiddenLegacyPaths"`
+	LegacyPathsPresent      []string                `json:"legacyPathsPresent"`
+	IssueCount              int                     `json:"issueCount"`
+	Issues                  []Issue                 `json:"issues"`
 }
 
 type workspaceChecker struct {
@@ -95,7 +104,7 @@ func CheckWorkspace(root string) WorkspaceResult {
 
 func (checker *workspaceChecker) check() WorkspaceResult {
 	modulePath := filepath.Join(checker.root, "native", "go", "go.mod")
-	module := GoModuleSummary{Path: "native/go/go.mod", ModulePath: nil, GoVersion: nil}
+	module := GoModuleSummary{Path: expectedGoModuleRelativePath, ModulePath: nil, GoVersion: nil}
 	if !fileExists(modulePath) {
 		checker.addIssue("go_module_missing", "Go module manifest is missing.", map[string]any{"path": module.Path})
 	} else {
@@ -130,15 +139,54 @@ func (checker *workspaceChecker) check() WorkspaceResult {
 		})
 	}
 
+	workspacePaths, scanErr := collectWorkspaceFiles(checker.root)
+	if scanErr != nil {
+		checker.addIssue("workspace_scan_failed", "Go-only workspace source scan failed.", map[string]any{"error": scanErr.Error()})
+	}
+	goModulePaths := filterGoModulePaths(workspacePaths)
+	if len(goModulePaths) != 1 || goModulePaths[0] != expectedGoModuleRelativePath {
+		checker.addIssue("go_module_boundary_mismatch", "Go-only workspace must contain exactly one Go module boundary.", map[string]any{
+			"expected": []string{expectedGoModuleRelativePath},
+			"actual":   goModulePaths,
+		})
+	}
+	nonGoSourcePaths := filterForbiddenNonGoSourcePaths(workspacePaths)
+	if len(nonGoSourcePaths) > 0 {
+		checker.addIssue("non_go_source_present", "Go-only workspace must not contain non-Go implementation or script source.", map[string]any{"paths": nonGoSourcePaths})
+	}
+	runtimeMigrationMarkers := scanRuntimeMigrationMarkers(checker.root, workspacePaths)
+	if len(runtimeMigrationMarkers) > 0 {
+		checker.addIssue("runtime_migration_status_present", "Runtime production code must not emit migration-incomplete status markers.", map[string]any{"locations": runtimeMigrationMarkers})
+	}
+	nativeHandlers := inspectNativeHandlers()
+	if len(nativeHandlers.MissingHandlers) > 0 || len(nativeHandlers.UnexpectedHandlers) > 0 {
+		checker.addIssue("catalog_handler_mismatch", "Every catalog tool must map to exactly one native Go handler.", map[string]any{
+			"missing":    nativeHandlers.MissingHandlers,
+			"unexpected": nativeHandlers.UnexpectedHandlers,
+		})
+	}
+	clientEntrypoint := inspectNativeEntrypoint(checker.root)
+	if !clientEntrypoint.Valid {
+		checker.addIssue("client_entrypoint_invalid", "The MCP client entrypoint must be a runnable native Go stdio server.", map[string]any{
+			"path":   clientEntrypoint.Path,
+			"exists": clientEntrypoint.Exists,
+		})
+	}
+
 	return WorkspaceResult{
-		OK:                   len(checker.issues) == 0,
-		ProjectRoot:          checker.root,
-		Architecture:         "go-only",
-		GoModule:             module,
-		ForbiddenLegacyPaths: append([]string{}, forbiddenLegacyWorkspacePaths...),
-		LegacyPathsPresent:   legacyPathsPresent,
-		IssueCount:           len(checker.issues),
-		Issues:               checker.issues,
+		OK:                      len(checker.issues) == 0,
+		ProjectRoot:             checker.root,
+		Architecture:            "go-only",
+		GoModule:                module,
+		GoModulePaths:           goModulePaths,
+		NonGoSourcePaths:        nonGoSourcePaths,
+		RuntimeMigrationMarkers: runtimeMigrationMarkers,
+		NativeHandlers:          nativeHandlers,
+		ClientEntrypoint:        clientEntrypoint,
+		ForbiddenLegacyPaths:    append([]string{}, forbiddenLegacyWorkspacePaths...),
+		LegacyPathsPresent:      legacyPathsPresent,
+		IssueCount:              len(checker.issues),
+		Issues:                  checker.issues,
 	}
 }
 

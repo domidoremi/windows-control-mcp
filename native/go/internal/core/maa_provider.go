@@ -90,7 +90,7 @@ func maaHealth(env RuntimeEnv) JSONObject {
 			"warnings":  []string{"Maa provider is running in mock mode for smoke validation."},
 			"evidence": JSONObject{
 				"mode":          "mock",
-				"binding":       "@maaxyz/maa-node",
+				"binding":       "go-maa-mock",
 				"nativeLoaded":  false,
 				"nativeRuntime": "go",
 			},
@@ -169,12 +169,13 @@ func maaResolveText(query JSONObject, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
 		return nil, &maaProviderError{
 			code:    "provider_unavailable",
-			message: "Native Maa OCR adapter requires a configured Go Maa semantic adapter.",
+			message: "This build does not include a Maa OCR semantic provider.",
 			evidence: JSONObject{
-				"binding":              "go-maa-semantic-adapter",
+				"binding":              "go-maa-semantic-provider",
+				"capability":           "maa-ocr",
 				"mode":                 "unavailable",
 				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "maa-ocr-adapter-not-ported",
+				"nativeStatus":         "unsupported-capability",
 			},
 		}
 	}
@@ -188,12 +189,13 @@ func maaResolveImage(query JSONObject, env RuntimeEnv) (JSONObject, error) {
 	if !maaMockEnabled(env) {
 		return nil, &maaProviderError{
 			code:    "provider_unavailable",
-			message: "Native Maa TemplateMatch adapter requires a configured Go Maa semantic adapter.",
+			message: "This build does not include a Maa TemplateMatch semantic provider.",
 			evidence: JSONObject{
-				"binding":              "go-maa-semantic-adapter",
+				"binding":              "go-maa-semantic-provider",
+				"capability":           "maa-template-match",
 				"mode":                 "unavailable",
 				"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-				"nativeStatus":         "maa-template-adapter-not-ported",
+				"nativeStatus":         "unsupported-capability",
 			},
 		}
 	}
@@ -290,10 +292,12 @@ func maaRunPipeline(args JSONObject, env RuntimeEnv) (JSONObject, error) {
 		mode = "mock"
 	}
 	if execute && !maaMockEnabled(env) {
-		return nil, &maaProviderError{code: "provider_unavailable", message: "Native Maa pipeline execution requires a configured Maa controller profile.", evidence: JSONObject{
+		return nil, &maaProviderError{code: "provider_unavailable", message: "This build validates Maa pipelines but does not include a real Maa task execution provider.", evidence: JSONObject{
+			"binding":              "go-maa-controller-provider",
+			"capability":           "maa-pipeline-execution",
 			"mode":                 "unavailable",
 			"controllerConfigured": env["WINDOWS_CONTROL_MCP_MAA_CONTROLLER"] != "",
-			"nativeStatus":         "maa-pipeline-execution-not-ported",
+			"nativeStatus":         "unsupported-capability",
 		}}
 	}
 	return JSONObject{

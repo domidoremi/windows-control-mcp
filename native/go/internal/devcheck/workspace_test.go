@@ -10,6 +10,7 @@ import (
 
 type workspaceFixture struct {
 	goMod      string
+	entrypoint string
 	extraFiles map[string]string
 }
 
@@ -30,6 +31,12 @@ func TestWorkspaceCheckContract(t *testing.T) {
 				}
 				if result.GoModule.ModulePath != expectedGoModulePath || result.GoModule.GoVersion != expectedGoVersion {
 					t.Fatalf("unexpected goModule: %#v", result.GoModule)
+				}
+				if len(result.GoModulePaths) != 1 || result.GoModulePaths[0] != expectedGoModuleRelativePath || len(result.NonGoSourcePaths) != 0 || len(result.RuntimeMigrationMarkers) != 0 {
+					t.Fatalf("unexpected Go-only source boundary: %#v", result)
+				}
+				if !result.ClientEntrypoint.Valid || result.NativeHandlers.CatalogToolCount != result.NativeHandlers.HandlerCount {
+					t.Fatalf("unexpected Go runtime boundary: %#v", result)
 				}
 			},
 		},
@@ -97,6 +104,34 @@ func TestWorkspaceCheckContract(t *testing.T) {
 			},
 			want: []string{"legacy_workspace_path_present"},
 		},
+		{
+			name: "nested Go module fails",
+			mutate: func(fixture *workspaceFixture) {
+				fixture.extraFiles["tools/legacy/go.mod"] = "module example.com/legacy\n\ngo " + expectedGoVersion + "\n"
+			},
+			want: []string{"go_module_boundary_mismatch"},
+		},
+		{
+			name: "non-Go implementation source fails",
+			mutate: func(fixture *workspaceFixture) {
+				fixture.extraFiles["native/go/internal/core/legacy.ts"] = "export const legacy = true;\n"
+			},
+			want: []string{"non_go_source_present"},
+		},
+		{
+			name: "runtime migration marker fails",
+			mutate: func(fixture *workspaceFixture) {
+				fixture.extraFiles["native/go/internal/core/runtime.go"] = "package core\nvar runtimeStatus = \"not-ported\"\n"
+			},
+			want: []string{"runtime_migration_status_present"},
+		},
+		{
+			name: "missing native Go client entrypoint fails",
+			mutate: func(fixture *workspaceFixture) {
+				fixture.entrypoint = ""
+			},
+			want: []string{"client_entrypoint_invalid"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -136,6 +171,7 @@ func setupWorkspace(t *testing.T, name string, mutate func(*workspaceFixture)) s
 	repoPath := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	fixture := workspaceFixture{
 		goMod:      "module " + expectedGoModulePath + "\n\ngo " + expectedGoVersion + "\n",
+		entrypoint: "package main\nfunc main() { server := mcpstdio.New(nil, nil, nil); _ = server.Serve() }\n",
 		extraFiles: map[string]string{},
 	}
 	if mutate != nil {
@@ -143,6 +179,9 @@ func setupWorkspace(t *testing.T, name string, mutate func(*workspaceFixture)) s
 	}
 	if fixture.goMod != "" {
 		writeText(t, filepath.Join(repoPath, "native", "go", "go.mod"), fixture.goMod)
+	}
+	if fixture.entrypoint != "" {
+		writeText(t, filepath.Join(repoPath, filepath.FromSlash(expectedClientEntrypointPath)), fixture.entrypoint)
 	}
 	for path, text := range fixture.extraFiles {
 		writeText(t, filepath.Join(repoPath, path), text)

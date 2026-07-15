@@ -540,7 +540,7 @@ func validateNativeBoundaryCase(payload map[string]any, item nativeBoundaryCase)
 		return err
 	}
 	message, _ := errorObject["message"].(string)
-	if strings.Contains(message, "No native Go handler registered") || errorObject["code"] != item.errorCode ||
+	if strings.Contains(message, "Catalog-to-handler invariant failed") || errorObject["code"] != item.errorCode ||
 		evidence["provider"] != item.provider || evidence["nativeRuntime"] != "go" {
 		return fmt.Errorf("unexpected %s boundary: error=%#v evidence=%#v", item.name, errorObject, evidence)
 	}
