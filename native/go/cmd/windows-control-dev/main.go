@@ -38,6 +38,8 @@ func main() {
 		os.Exit(runValidationMatrixCheck(os.Args[2:]))
 	case "readme-command-check":
 		os.Exit(runReadmeCommandCheck(os.Args[2:]))
+	case "agent-session-check":
+		os.Exit(runAgentSessionCheck(os.Args[2:]))
 	case "-h", "--help", "help":
 		printUsage()
 		os.Exit(0)
@@ -305,6 +307,45 @@ func runReadmeCommandCheck(args []string) int {
 	return 0
 }
 
+func runAgentSessionCheck(args []string) int {
+	flags := flag.NewFlagSet("agent-session-check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	root := flags.String("root", devcheck.DefaultRoot(), "repository root to validate")
+	client := flags.String("client", "codex", "client target to inspect")
+	configPath := flags.String("config-path", "", "client config path")
+	serverPath := flags.String("server-path", "", "expected server launcher path")
+	checkerOutputPath := flags.String("checker-output-json", "", "precomputed client-config diagnostic JSON")
+	processListPath := flags.String("process-list-json", "", "process list evidence JSON")
+	clientToolListPath := flags.String("client-tool-list-json", "", "client tool-list evidence JSON")
+	processPreviewLimit := flags.Int("process-preview-limit", 8, "maximum process previews to include")
+	strict := flags.Bool("strict", false, "return non-zero when diagnostics are not ok")
+	requireRunning := flags.Bool("require-running", false, "require an observed runtime process")
+	if err := flags.Parse(discardArgumentSeparators(args)); err != nil {
+		return 2
+	}
+	result := devcheck.CheckAgentSession(devcheck.AgentSessionOptions{
+		Root:                *root,
+		Client:              *client,
+		ConfigPath:          *configPath,
+		ServerPath:          *serverPath,
+		CheckerOutputPath:   *checkerOutputPath,
+		ProcessListPath:     *processListPath,
+		ClientToolListPath:  *clientToolListPath,
+		ProcessPreviewLimit: *processPreviewLimit,
+		Strict:              *strict,
+		RequireRunning:      *requireRunning,
+	})
+	encoder := json.NewEncoder(os.Stdout)
+	if err := encoder.Encode(result); err != nil {
+		fmt.Fprintf(os.Stderr, "encode agent-session-check result: %v\n", err)
+		return 2
+	}
+	if result["ok"] != true && (*strict || *requireRunning) {
+		return 1
+	}
+	return 0
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev workspace-check [--root <repo-root>]")
@@ -318,4 +359,5 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  windows-control-dev client-config-check [--root <repo-root>] [--client <auto|codex>] [--config-path <path>] [--server-path <path>] [--expected-profile <profile>] [--strict]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev validation-matrix-check [--root <repo-root>] [--phase <phase>] [--run] [--run-all] [--allow-resource <low|medium|high>] [--self-state-path <path>] [--describe]")
 	fmt.Fprintln(os.Stderr, "  windows-control-dev readme-command-check [--root <repo-root>]")
+	fmt.Fprintln(os.Stderr, "  windows-control-dev agent-session-check [--root <repo-root>] [--client <client>] [--config-path <path>] [--server-path <path>] [--checker-output-json <path>] [--process-list-json <path>] [--client-tool-list-json <path>] [--process-preview-limit <n>] [--strict] [--require-running]")
 }

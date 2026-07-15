@@ -35,7 +35,7 @@ var requiredInstallDiagnosticsMarkers = []MarkerRequirement{
 	},
 	{
 		ID:          "agent-session-diagnostics",
-		Text:        "agent-session-diagnostics.mjs",
+		Text:        "agent-session-check",
 		Requirement: "install rollback smoke must validate agent-session diagnostics",
 	},
 	{

@@ -584,8 +584,6 @@ func DefaultValidationMatrixDefinition() ValidationMatrixDefinition {
 		SupportingPackageScripts:      supporting,
 		RequiredTrackBehaviorMarkers:  requirements,
 		ExpectedScriptFiles: []string{
-			"scripts/agent-session-diagnostics.mjs",
-			"scripts/agent-session-diagnostics-self-test.mjs",
 			"scripts/check-client-config.mjs",
 			"scripts/check-client-config-parity-self-test.mjs",
 			"scripts/contract-output-shape.mjs",

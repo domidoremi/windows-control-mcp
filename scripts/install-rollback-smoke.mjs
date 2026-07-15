@@ -97,6 +97,33 @@ async function runNode(script, args, options = {}) {
   }
 }
 
+async function runGoDev(args, options = {}) {
+  try {
+    const { stdout } = await execFileAsync("go", [
+      "-C",
+      join(root, "native", "go"),
+      "run",
+      "./cmd/windows-control-dev",
+      ...args
+    ], {
+      cwd: root,
+      windowsHide: true,
+      env: withEnv(options.env),
+      timeout: 15000,
+      maxBuffer: 1024 * 1024
+    });
+    return { code: 0, payload: JSON.parse(stdout.trim()) };
+  } catch (error) {
+    if (typeof error?.stdout === "string" && error.stdout.trim().startsWith("{")) {
+      return {
+        code: typeof error.code === "number" ? error.code : 1,
+        payload: JSON.parse(error.stdout.trim())
+      };
+    }
+    throw error;
+  }
+}
+
 async function readJson(path) {
   const text = await readFile(path, "utf8");
   return JSON.parse(text.replace(/^\uFEFF/, ""));
@@ -281,7 +308,8 @@ try {
       CommandLine: `cmd.exe /d /c ${serverPath}`
     }
   ]), "utf8");
-  const agentSession = (await runNode(join(root, "scripts", "agent-session-diagnostics.mjs"), [
+  const agentSession = (await runGoDev([
+    "agent-session-check",
     "--client",
     "codex",
     "--config-path",
@@ -318,7 +346,8 @@ try {
       { name: "mcp__windows_control_mcp__provider_health" }
     ]
   }), "utf8");
-  const agentSessionWithClientSurface = (await runNode(join(root, "scripts", "agent-session-diagnostics.mjs"), [
+  const agentSessionWithClientSurface = (await runGoDev([
+    "agent-session-check",
     "--client",
     "codex",
     "--config-path",

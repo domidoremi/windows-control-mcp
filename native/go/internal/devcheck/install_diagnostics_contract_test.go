@@ -51,7 +51,7 @@ func TestInstallDiagnosticsContractCheckContract(t *testing.T) {
 		},
 		{
 			name:       "missing agent session diagnostics marker fails",
-			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "agent-session-diagnostics.mjs", "client-session-diagnostics.mjs")),
+			smokeText:  stringPointer(strings.ReplaceAll(completeInstallDiagnosticsSmokeText, "agent-session-check", "client-session-check")),
 			want:       []string{"install_diagnostics_marker_missing"},
 			wantMarker: "agent-session-diagnostics",
 		},
@@ -133,7 +133,7 @@ console.log('install-dev.ps1');
 console.log('uninstall-dev.ps1');
 console.log('check-client-config.ps1');
 console.log('check-client-config.mjs');
-console.log('agent-session-diagnostics.mjs');
+console.log('agent-session-check');
 console.log('clientTarget');
 console.log('sessionReloadRequired');
 console.log('codex-toml');
