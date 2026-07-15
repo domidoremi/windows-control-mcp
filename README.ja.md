@@ -219,6 +219,8 @@ Go installer は現在のマシン用の JSON `mcpServers` クライアントエ
 
 `check:agent-session` は client config diagnostic と現在のマシンの runtime process evidence を返します。Client-surface evidence が渡されない場合、`currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、bounded `runtimeProcesses`、`launcherProcessCount`、bounded `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings`、`currentSessionToolListInspected=false` を報告します。Duplicate runtime process evidence と missing runtime evidence は既定では success blocker ではなく warnings として報告されます。この script は config files と OS processes を検査できますが、現在実行中の AI/agent conversation の tool list が MCP server を既に含むとは主張してはなりません。Client restart 後、active tool namespace は client surface で検証しなければなりません。Caller が `--client-tool-list-json <path>` を指定すると、script は caller-supplied tool-list evidence を検査し、`client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved`、`client_surface_required_tools_missing` で必須 entry tool の有無を報告します。
 
+Windows live process evidence は Go/Win32 `win32-native-process-snapshot` backend を使用しなければなりません。PowerShell を呼び出してはならず、access できない process も bounded PID、parent PID、executable-name evidence を保持しなければなりません。
+
 別マシンの `claude_desktop_config.json` をコピーすることはサポートされません。各対象マシンでローカルインストールを実行しなければなりません。
 
 ## クライアント設定

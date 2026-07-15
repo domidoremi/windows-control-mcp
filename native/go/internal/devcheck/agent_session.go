@@ -1,11 +1,8 @@
 package devcheck
 
 import (
-	"bytes"
 	"encoding/json"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -92,7 +89,7 @@ func CheckAgentSession(options AgentSessionOptions) map[string]any {
 		})
 	}
 
-	processList := agentSessionReadProcessList(root, options.ProcessListPath)
+	processList := agentSessionReadProcessList(options.ProcessListPath)
 	if processList["inspected"] != true {
 		addIssue("runtime_process_inspection_failed", "Runtime process list could not be inspected.", map[string]any{
 			"source": processList["source"],
@@ -271,7 +268,7 @@ func agentSessionClientConfig(root string, options AgentSessionOptions) map[stri
 	return readmeMapFromValue(result)
 }
 
-func agentSessionReadProcessList(root string, path string) map[string]any {
+func agentSessionReadProcessList(path string) map[string]any {
 	if path != "" {
 		parsed, _, err := validationParseJSONFileWithRetry(path, 1, 0)
 		if err != nil {
@@ -282,33 +279,15 @@ func agentSessionReadProcessList(root string, path string) map[string]any {
 		}
 		return map[string]any{"inspected": true, "source": path, "processes": []any{parsed}}
 	}
-	if runtime.GOOS != "windows" {
-		return map[string]any{"inspected": false, "source": nil, "error": "process_inspection_unsupported_on_non_windows", "processes": []any{}}
-	}
-	command := strings.Join([]string{
-		"$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::UTF8;",
-		"Get-CimInstance Win32_Process |",
-		"Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine |",
-		"ConvertTo-Json -Compress -Depth 3",
-	}, " ")
-	cmd := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command)
-	cmd.Dir = root
-	output, err := cmd.Output()
+	processes, source, err := agentSessionNativeProcessList()
 	if err != nil {
-		return map[string]any{"inspected": false, "source": "Win32_Process", "error": err.Error(), "processes": []any{}}
+		return map[string]any{"inspected": false, "source": nullableString(source), "error": err.Error(), "processes": []any{}}
 	}
-	output = bytes.TrimSpace(bytes.TrimPrefix(output, []byte{0xEF, 0xBB, 0xBF}))
-	if len(output) == 0 {
-		return map[string]any{"inspected": true, "source": "Win32_Process", "processes": []any{}}
+	items := make([]any, 0, len(processes))
+	for _, process := range processes {
+		items = append(items, process)
 	}
-	var parsed any
-	if err := json.Unmarshal(output, &parsed); err != nil {
-		return map[string]any{"inspected": false, "source": "Win32_Process", "error": err.Error(), "processes": []any{}}
-	}
-	if items, ok := parsed.([]any); ok {
-		return map[string]any{"inspected": true, "source": "Win32_Process", "processes": items}
-	}
-	return map[string]any{"inspected": true, "source": "Win32_Process", "processes": []any{parsed}}
+	return map[string]any{"inspected": true, "source": source, "processes": items}
 }
 
 type agentSessionProcess struct {

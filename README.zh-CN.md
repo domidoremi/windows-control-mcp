@@ -219,6 +219,8 @@ Go 安装器会为当前机器写入 JSON `mcpServers` 客户端入口。它会�
 
 `check:agent-session` 返回客户端配置诊断和当前机器 runtime process evidence。未提供客户端界面证据时，它报告 `currentSession.sessionReadinessStatus`、`sessionReadinessSummary`、`clientSurfaceVerificationRequired`、`runtimeProcessStatus`、`runtimeProcessCount`、有边界的 `runtimeProcesses`、`launcherProcessCount`、有边界的 `launcherProcesses`、`processPreviewLimit`、`runtimeProcessListTruncated`、`launcherProcessListTruncated`、`duplicateRuntimeProcessRisk`、`sessionReloadRequired`、`warningCount`、`warnings` 和 `currentSessionToolListInspected=false`。Duplicate runtime process evidence 和未观测到 runtime evidence 默认作为 warnings 报告，不作为成功阻断。该脚本可以检查配置文件和系统进程，但不得声明当前运行中的 AI/agent 对话工具列表已经包含该 MCP server；客户端重启后必须从客户端界面验证活动工具命名空间。调用方提供 `--client-tool-list-json <path>` 时，脚本会检查调用方提供的工具列表证据，并通过 `client-surface-required-tools-observed`、`currentSessionToolListRequiredTools`、`currentSessionToolListMissingTools`、`currentSessionToolListNamespaceObserved` 和 `client_surface_required_tools_missing` 报告必需入口工具是否存在。
 
+Windows 实时进程 evidence 必须使用 Go/Win32 `win32-native-process-snapshot` backend。它不得调用 PowerShell；无权访问的进程必须保留有边界的 PID、parent PID 与 executable-name evidence。
+
 不支持复制另一台机器的 `claude_desktop_config.json`。每台目标机器都必须单独运行本地安装。
 
 ## 客户端配置
