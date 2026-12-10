@@ -413,4 +413,31 @@ mod tests {
         assert_eq!(issue.path, "$.k");
         assert_eq!(issue.reason, "type");
     }
+
+    #[test]
+    fn interaction_schema_exposes_wake_and_visual_observation_controls_on_correct_tool() {
+        let interact = wcm_core::tool_by_name("action.interact").unwrap();
+        let args = json!({
+            "action": "click", "executionMode": "background", "windowHandleHash": "fixture",
+            "x": -20, "y": 40, "minimizedStrategy": "background_wake",
+            "verifyVisualChange": true, "verifyDelayMs": 20, "verifyMinChangeRatio": 0.0001
+        });
+        assert!(validate_mcp_tool_arguments(&interact, &args).is_none());
+        for (field, value) in [
+            ("minimizedStrategy", json!("activate")), ("verifyDelayMs", json!(19)),
+            ("verifyDelayMs", json!(20.5)), ("verifyMinChangeRatio", json!(0.0)),
+            ("x", json!(2147483648_i64)), ("x", json!(1.5)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            let issue = validate_mcp_tool_arguments(&interact, &invalid).unwrap();
+            assert_eq!(issue.path, format!("$.{field}"));
+        }
+        let click = wcm_core::tool_by_name("action.click").unwrap();
+        let issue = validate_mcp_tool_arguments(&click, &json!({
+            "targetId": "fixture", "verifyVisualChange": true
+        })).unwrap();
+        assert_eq!(issue.path, "$.verifyVisualChange");
+        assert_eq!(issue.reason, "additionalProperties");
+    }
 }

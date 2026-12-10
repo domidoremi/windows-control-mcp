@@ -224,30 +224,44 @@ impl Runtime {
         let now = now_ms();
         let session_id = format!("obs_{}", trace_id());
         let expires_at = now.saturating_add(ttl_ms);
-        let initial_windows = if include_window_summary {
-            collect_lightweight_window_summary(64)
+        let initial_summary = if include_window_summary {
+            match collect_lightweight_window_summary(64) {
+                Ok(summary) => summary,
+                Err(error) => return self.windows_provider_failure(
+                    tool, started_at, &error,
+                    "Inspect the window enumeration diagnostics; no observation session was created.",
+                ),
+            }
         } else {
-            Vec::new()
+            WindowSummary { windows: Vec::new(), complete: false }
         };
         let active_hash = current_active_window_hash();
+        let observed_at = Instant::now();
+        let sampled_at = now_ms();
+        let initial_windows = initial_summary.windows;
         let mut session = ObservationSession {
             id: session_id.clone(),
             created_at: now,
-            last_refreshed_at: now,
+            last_refreshed_at: sampled_at,
             expires_at,
             cursor: 0,
             dropped_events: 0,
             events: Vec::new(),
             hints,
             window_summary: initial_windows.clone(),
+            window_summary_complete: initial_summary.complete,
+            last_window_observed_at: include_window_summary.then_some(observed_at),
             active_window_hash: active_hash.clone(),
             last_frame_hash: None,
+            last_frame_window_hash: None,
+            last_frame_observed_at: None,
             screenshots_started: 0,
         };
         let mut start_ev = JsonObject::new();
         start_ev.insert("type".to_string(), json!("session_started"));
         start_ev.insert("timestampMs".to_string(), json!(now));
         start_ev.insert("windowCount".to_string(), json!(initial_windows.len()));
+        start_ev.insert("windowSummaryComplete".to_string(), json!(initial_summary.complete));
         if let Some(ref ah) = active_hash {
             start_ev.insert("activeWindowHash".to_string(), json!(ah));
         }
@@ -259,13 +273,14 @@ impl Runtime {
         data.insert("ttlMs".to_string(), json!(ttl_ms));
         data.insert("expiresAt".to_string(), json!(expires_at));
         data.insert("providerState".to_string(), json!("lightweight"));
+        data.insert("lastRefreshedAt".to_string(), json!(sampled_at));
+        data.insert("windowSummaryComplete".to_string(), json!(initial_summary.complete));
+        data.insert("enumerationScope".to_string(), json!("visible_titled_top_level"));
         data.insert(
             "initialWindowSummary".to_string(),
             Value::Array(initial_windows.into_iter().map(Value::Object).collect()),
         );
-        if let Some(ah) = active_hash {
-            data.insert("activeWindowHash".to_string(), json!(ah));
-        }
+        attach_active_window_observation(&mut data, active_hash.as_deref());
         data.insert(
             "budget".to_string(),
             json!({
@@ -284,11 +299,30 @@ impl Runtime {
             "includeWindowSummary".to_string(),
             json!(include_window_summary),
         );
+        evidence.insert("windowSummaryComplete".to_string(), json!(initial_summary.complete));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, evidence)
     }
 
     pub(super) fn observe_snapshot(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let before = window::SessionSnapshot::capture();
+        let mut result = self.observe_snapshot_dispatch(tool, started_at, args);
+        let observation = window::SessionSnapshot::capture().observation_since(before);
+        for key in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+                observation.attach(payload, route_safe);
+            }
+        }
+        result
+    }
+
+    fn observe_snapshot_dispatch(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
@@ -310,61 +344,65 @@ impl Runtime {
             .map(ToString::to_string);
 
         let mut delta_events: Vec<JsonObject> = Vec::new();
+        let mut prepared_frame = None;
+        let mut frame_report = None;
+        let mut window_refresh_applied = false;
         let session = if refresh || include_frame_diff {
-            let curr_windows = collect_lightweight_window_summary(64);
+            let Some(previous) = self.live_session(session_id) else {
+                return self.missing_observation_session(tool, started_at);
+            };
+            let watch_hash = if include_frame_diff {
+                let watch_hash = explicit_watch_hash.or_else(|| previous.hints
+                    .get("windowHandleHash").and_then(Value::as_str)
+                    .filter(|hash| !hash.trim().is_empty()).map(|hash| hash.trim().to_string()));
+                let Some(watch_hash) = watch_hash else {
+                    return self.validation_failure(
+                        tool, started_at, "includeFrameDiff requires windowHandleHash or a session window hint.",
+                    );
+                };
+                Some(watch_hash)
+            } else {
+                None
+            };
+            let curr_windows = match collect_lightweight_window_summary(64) {
+                Ok(summary) => summary,
+                Err(error) => return self.windows_provider_failure(
+                    tool, started_at, &error,
+                    "Window enumeration failed; the cached window summary and frame baseline were not changed.",
+                ),
+            };
             let curr_active = current_active_window_hash();
-            let now = now_ms();
+            let observed_at = Instant::now();
+            let sampled_at = now_ms();
+            if let Some(watch_hash) = watch_hash {
+                // Capture and hash before acquiring the runtime state write lock.
+                prepared_frame = Some(prepare_frame_observation(&watch_hash));
+            }
             let Some(updated) = self.update_session(session_id, |s| {
-                let mut emitted = diff_window_summaries(
-                    &s.window_summary,
-                    &curr_windows,
-                    s.active_window_hash.as_deref(),
-                    curr_active.as_deref(),
-                    now,
+                let (mut emitted, applied) = refresh_window_summary(
+                    s, curr_windows, curr_active, sampled_at, observed_at,
                 );
-                s.window_summary = curr_windows;
-                s.active_window_hash = curr_active;
-                s.last_refreshed_at = now;
+                window_refresh_applied = applied;
 
-                if include_frame_diff {
-                    let watch_hash = explicit_watch_hash.clone().or_else(|| {
-                        s.hints
-                            .get("windowHandleHash")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                    });
-                    #[cfg(windows)]
-                    if let Some(ref wh) = watch_hash
-                        && let Ok(frame) = screenshot::capture_window_rgba(wh)
-                    {
-                        s.screenshots_started = s.screenshots_started.saturating_add(1);
-                        let frame_hash = hash_rgba_frame(&frame.rgba, frame.width, frame.height);
-                        if let Some(ref prev_hash) = s.last_frame_hash
-                            && prev_hash != &frame_hash
-                        {
-                            let mut ev = JsonObject::new();
-                            ev.insert("type".to_string(), json!("frame_changed"));
-                            ev.insert("timestampMs".to_string(), json!(now));
-                            ev.insert("windowHandleHash".to_string(), json!(wh));
-                            ev.insert("captureRoute".to_string(), json!(frame.route));
-                            ev.insert("width".to_string(), json!(frame.width));
-                            ev.insert("height".to_string(), json!(frame.height));
-                            ev.insert("frameHash".to_string(), json!(frame_hash));
-                            emitted.push(ev);
-                        }
-                        s.last_frame_hash = Some(frame_hash);
+                if let Some(prepared) = &prepared_frame {
+                    let (report, event) = apply_frame_observation(s, prepared);
+                    frame_report = Some(report);
+                    if let Some(event) = event {
+                        emitted.push(event);
                     }
-                    #[cfg(not(windows))]
-                    let _ = watch_hash;
                 }
 
-                for ev in &emitted {
+                for ev in &mut emitted {
+                    ev.insert("seq".to_string(), json!(s.cursor));
                     s.push_event(ev.clone());
                 }
                 delta_events = emitted;
             }) else {
                 let mut ev = JsonObject::new();
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                if let Some(prepared) = &prepared_frame {
+                    ev.insert("frameObservation".to_string(), json!(prepared.evidence));
+                }
                 return failure(
                     tool,
                     started_at,
@@ -398,13 +436,13 @@ impl Runtime {
         data.insert("createdAt".to_string(), json!(session.created_at));
         data.insert("lastRefreshedAt".to_string(), json!(session.last_refreshed_at));
         data.insert("expiresAt".to_string(), json!(session.expires_at));
+        data.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
+        data.insert("enumerationScope".to_string(), json!("visible_titled_top_level"));
         data.insert(
             "knownWindows".to_string(),
             Value::Array(session.window_summary.into_iter().map(Value::Object).collect()),
         );
-        if let Some(ah) = session.active_window_hash {
-            data.insert("activeWindowHash".to_string(), json!(ah));
-        }
+        attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
         data.insert("eventCursor".to_string(), json!(session.cursor));
         if refresh || include_frame_diff {
             data.insert("deltaEventCount".to_string(), json!(delta_events.len()));
@@ -426,12 +464,42 @@ impl Runtime {
         let mut evidence = JsonObject::new();
         evidence.insert("cacheOnly".to_string(), json!(!(refresh || include_frame_diff)));
         evidence.insert("refreshed".to_string(), json!(refresh || include_frame_diff));
+        evidence.insert("windowRefreshApplied".to_string(), json!(window_refresh_applied));
+        evidence.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
         evidence.insert(
             "stalenessMs".to_string(),
             json!(now_ms().saturating_sub(session.last_refreshed_at)),
         );
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        if let Some(report) = frame_report {
+            copy_observation_evidence(&report, &mut data);
+            copy_observation_evidence(&report, &mut evidence);
+            data.insert("frameObservation".to_string(), json!(report));
+            data.insert("verified".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+        }
+        if let Some(prepared) = prepared_frame
+            && let Err(error) = prepared.outcome
+        {
+            evidence.extend(error.payload);
+            let mut result = failure(
+                tool, started_at, &error.code, error.message,
+                "Inspect the target and capture diagnostics; window metadata was refreshed but the requested frame observation failed.",
+                evidence, true,
+            );
+            result.insert("data".to_string(), json!(data));
+            return result;
+        }
         success(tool, started_at, data, evidence)
+    }
+
+    fn missing_observation_session(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
+        let mut evidence = JsonObject::new();
+        evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        failure(
+            tool, started_at, "target_not_found", "Observation session was not found or expired.",
+            "Call observe.start to create a fresh session.", evidence, false,
+        )
     }
 
     pub(super) fn observe_events(
@@ -445,21 +513,24 @@ impl Runtime {
             .get("refresh")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut refresh_applied = false;
         let session = if refresh {
-            let curr_windows = collect_lightweight_window_summary(64);
+            if self.live_session(session_id).is_none() {
+                return self.missing_observation_session(tool, started_at);
+            }
+            let curr_windows = match collect_lightweight_window_summary(64) {
+                Ok(summary) => summary,
+                Err(error) => return self.windows_provider_failure(
+                    tool, started_at, &error,
+                    "Window enumeration failed; the cached summary and event buffer were not changed.",
+                ),
+            };
             let curr_active = current_active_window_hash();
+            let observed_at = Instant::now();
             let now = now_ms();
             let Some(updated) = self.update_session(session_id, |s| {
-                let emitted = diff_window_summaries(
-                    &s.window_summary,
-                    &curr_windows,
-                    s.active_window_hash.as_deref(),
-                    curr_active.as_deref(),
-                    now,
-                );
-                s.window_summary = curr_windows;
-                s.active_window_hash = curr_active;
-                s.last_refreshed_at = now;
+                let (emitted, applied) = refresh_window_summary(s, curr_windows, curr_active, now, observed_at);
+                refresh_applied = applied;
                 for ev in emitted {
                     s.push_event(ev);
                 }
@@ -521,10 +592,13 @@ impl Runtime {
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
         data.insert("events".to_string(), Value::Array(events));
         data.insert("bounded".to_string(), json!(true));
+        data.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
+        attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
 
         let mut evidence = JsonObject::new();
         evidence.insert("bufferSize".to_string(), json!(session.events.len()));
         evidence.insert("refreshed".to_string(), json!(refresh));
+        evidence.insert("windowRefreshApplied".to_string(), json!(refresh_applied));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, evidence)
     }
@@ -542,6 +616,27 @@ impl Runtime {
     }
 
     pub(super) fn observe_wait_for(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let before = window::SessionSnapshot::capture();
+        let mut result = self.observe_wait_for_dispatch(tool, started_at, args);
+        let observation = window::SessionSnapshot::capture().observation_since(before);
+        for key in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+                observation.attach(payload, route_safe);
+                payload.entry("condition".to_string()).or_insert_with(|| {
+                    args.get("condition").cloned().unwrap_or(Value::Null)
+                });
+            }
+        }
+        result
+    }
+
+    fn observe_wait_for_dispatch(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
@@ -614,6 +709,7 @@ impl Runtime {
         let start_inst = Instant::now();
         let deadline = start_inst + Duration::from_millis(timeout_ms);
         let mut attempts: u64 = 0;
+        let mut last_observation = None;
 
         if condition == "frame_changed" {
             if window_hash.is_empty() {
@@ -628,14 +724,17 @@ impl Runtime {
                 let baseline = match screenshot::capture_window_rgba(&window_hash) {
                     Ok(frame) => frame,
                     Err(err) => {
-                        return self.windows_provider_failure(
-                            tool,
-                            started_at,
-                            &err,
-                            "Ensure windowHandleHash refers to a live, non-minimized window.",
+                        return self.wait_for_provider_failure(
+                            tool, started_at, err, attempts, start_inst, last_observation,
                         );
                     }
                 };
+                let mut baseline_observation = JsonObject::new();
+                baseline_observation.insert("route".to_string(), json!("frame-diff"));
+                baseline_observation.insert("observationStatus".to_string(), json!("baseline_captured"));
+                baseline_observation.insert("beforeCapture".to_string(), json!(baseline.capture_evidence()));
+                baseline.attach_capture_evidence(&mut baseline_observation);
+                last_observation = Some(baseline_observation);
                 loop {
                     let now = Instant::now();
                     if now >= deadline {
@@ -643,66 +742,30 @@ impl Runtime {
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     attempts += 1;
                     let current = match screenshot::capture_window_rgba(&window_hash) {
                         Ok(frame) => frame,
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Target window became unavailable while waiting for frame change.",
+                        Err(mut err) => {
+                            err.payload.insert("beforeCapture".to_string(), json!(baseline.capture_evidence()));
+                            return self.wait_for_provider_failure(
+                                tool, started_at, err, attempts, start_inst, last_observation,
                             );
                         }
                     };
-                    let resized = current.width != baseline.width || current.height != baseline.height;
-                    let diff = if resized {
-                        vision::FrameDiff {
-                            changed_pixels: (current.width as u64) * (current.height as u64),
-                            sampled_pixels: (current.width as u64) * (current.height as u64),
-                            changed_ratio: 1.0,
-                            mean_abs_diff: 255.0,
-                            changed_bounds: Some((0, 0, current.width, current.height)),
-                        }
-                    } else {
-                        vision::compute_frame_diff(
-                            &baseline.rgba,
-                            &current.rgba,
-                            current.width,
-                            current.height,
-                            channel_threshold,
-                        )
-                    };
-                    if resized || diff.changed_ratio >= min_change_ratio {
-                        let mut data = JsonObject::new();
-                        data.insert("condition".to_string(), json!(condition));
-                        data.insert("matched".to_string(), json!(true));
-                        data.insert("attempts".to_string(), json!(attempts));
-                        data.insert("elapsedMs".to_string(), json!(start_inst.elapsed().as_millis() as u64));
-                        data.insert("resized".to_string(), json!(resized));
-                        data.insert("captureRoute".to_string(), json!(current.route));
-                        let mut diff_obj = JsonObject::new();
-                        diff_obj.insert("changedPixels".to_string(), json!(diff.changed_pixels));
-                        diff_obj.insert("sampledPixels".to_string(), json!(diff.sampled_pixels));
-                        diff_obj.insert("changedRatio".to_string(), json!(diff.changed_ratio));
-                        diff_obj.insert("meanAbsDiff".to_string(), json!(diff.mean_abs_diff));
-                        if let Some((bx, by, bw, bh)) = diff.changed_bounds {
-                            diff_obj.insert(
-                                "changedBounds".to_string(),
-                                Value::Object(bounds_object(
-                                    bx as i32,
-                                    by as i32,
-                                    (bx + bw) as i32,
-                                    (by + bh) as i32,
-                                )),
-                            );
-                        }
-                        data.insert("diff".to_string(), Value::Object(diff_obj));
-                        let mut ev = JsonObject::new();
-                        ev.insert("backgroundSafe".to_string(), json!(true));
-                        ev.insert("captureRoute".to_string(), json!(current.route));
-                        ev.insert("nativeRuntime".to_string(), json!("rust"));
-                        return success(tool, started_at, data, ev);
+                    let (changed, payload) = frame_condition_observation(
+                        &baseline, &current, min_change_ratio, channel_threshold,
+                    );
+                    last_observation = Some(payload.clone());
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if changed {
+                        return self.wait_for_matched(
+                            tool, started_at, condition, attempts, start_inst, payload,
+                        );
                     }
                 }
             }
@@ -723,128 +786,28 @@ impl Runtime {
         } else {
             loop {
                 attempts += 1;
-                let matched_payload: Option<JsonObject> = match condition {
-                    "text_present" => match ocr::ocr_find_in_window(&query) {
-                        Ok(p) => Some(p),
-                        Err(err) if err.code == "target_not_found" => None,
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify windowHandleHash and query.text for text_present.",
-                            );
-                        }
-                    },
-                    "text_absent" => match ocr::ocr_find_in_window(&query) {
-                        Ok(_) => None,
-                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify windowHandleHash and query.text for text_absent.",
-                            );
-                        }
-                    },
-                    "image_present" => match vision::image_find_in_window(&query) {
-                        Ok(p) => Some(p),
-                        Err(err) if err.code == "target_not_found" => None,
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify windowHandleHash and template query for image_present.",
-                            );
-                        }
-                    },
-                    "image_absent" => match vision::image_find_in_window(&query) {
-                        Ok(_) => None,
-                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify windowHandleHash and template query for image_absent.",
-                            );
-                        }
-                    },
-                    "uia_present" => match uia::uia_find(&query, interval_ms.min(800)) {
-                        Ok(p) => Some(p),
-                        Err(err) if err.code == "target_not_found" => None,
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify UIA query for uia_present.",
-                            );
-                        }
-                    },
-                    "uia_absent" => match uia::uia_find(&query, interval_ms.min(800)) {
-                        Ok(_) => None,
-                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
-                        Err(err) => {
-                            return self.windows_provider_failure(
-                                tool,
-                                started_at,
-                                &err,
-                                "Verify UIA query for uia_absent.",
-                            );
-                        }
-                    },
-                    "window_present" | "window_absent" => {
-                        let found_win = find_matching_window(&query);
-                        match (condition, found_win) {
-                            ("window_present", Some(win)) => {
-                                let mut p = JsonObject::new();
-                                p.insert("window".to_string(), Value::Object(win));
-                                Some(p)
-                            }
-                            ("window_absent", None) => Some(JsonObject::new()),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
+                let observation = match condition {
+                    "text_present" | "text_absent" => ocr::ocr_find_in_window(&query),
+                    "image_present" | "image_absent" => vision::image_find_in_window(&query),
+                    "uia_present" | "uia_absent" => uia::uia_find(&query, interval_ms.min(800)),
+                    "window_present" | "window_absent" => find_matching_window(&query),
+                    _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
                 };
-
-                if let Some(payload) = matched_payload {
-                    let mut data = JsonObject::new();
-                    data.insert("condition".to_string(), json!(condition));
-                    data.insert("matched".to_string(), json!(true));
-                    data.insert("attempts".to_string(), json!(attempts));
-                    data.insert(
-                        "elapsedMs".to_string(),
-                        json!(start_inst.elapsed().as_millis() as u64),
-                    );
-                    if let Some(target) = payload.get("target").and_then(Value::as_object).cloned() {
-                        if let Some(tid) = target.get("targetId").and_then(Value::as_str) {
-                            self.set_target(tid.to_string(), target.clone());
-                            data.insert("targetId".to_string(), json!(tid));
-                        }
-                        data.insert("target".to_string(), Value::Object(target));
-                    }
-                    if let Some(win) = payload.get("window") {
-                        data.insert("window".to_string(), win.clone());
-                    }
-                    if let Some(score) = payload.get("score") {
-                        data.insert("score".to_string(), score.clone());
-                    }
-                    if let Some(cr) = payload.get("captureRoute") {
-                        data.insert("captureRoute".to_string(), cr.clone());
-                    }
-                    let mut ev = JsonObject::new();
-                    ev.insert("backgroundSafe".to_string(), json!(true));
-                    ev.insert("nativeRuntime".to_string(), json!("rust"));
-                    return success(tool, started_at, data, ev);
-                }
-
+                let (matched, payload) = match evaluate_presence_observation(condition, observation) {
+                    Ok(evaluated) => evaluated,
+                    Err(err) => return self.wait_for_provider_failure(
+                        tool, started_at, err, attempts, start_inst, last_observation,
+                    ),
+                };
+                last_observation = Some(payload.clone());
                 let now = Instant::now();
                 if now >= deadline {
                     break;
+                }
+                if matched {
+                    return self.wait_for_matched(
+                        tool, started_at, condition, attempts, start_inst, payload,
+                    );
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
@@ -858,7 +821,14 @@ impl Runtime {
             "elapsedMs".to_string(),
             json!(start_inst.elapsed().as_millis() as u64),
         );
-        ev.insert("backgroundSafe".to_string(), json!(true));
+        ev.insert("matched".to_string(), json!(false));
+        ev.insert("conditionVerified".to_string(), json!(false));
+        ev.insert("verified".to_string(), json!(false));
+        if let Some(observation) = last_observation {
+            copy_observation_evidence(&observation, &mut ev);
+            ev.insert("lastObservation".to_string(), json!(observation));
+        }
+        ev.insert("observationStatus".to_string(), json!("timed_out"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
             tool,
@@ -868,6 +838,57 @@ impl Runtime {
             "Increase timeoutMs, adjust query/minChangeRatio, or inspect the target window.",
             ev,
             true,
+        )
+    }
+
+    fn wait_for_matched(
+        &self, tool: &ToolDefinition, started_at: i64, condition: &str,
+        attempts: u64, start: Instant, payload: JsonObject,
+    ) -> JsonObject {
+        let mut data = JsonObject::new();
+        let mut evidence = JsonObject::new();
+        for destination in [&mut data, &mut evidence] {
+            copy_observation_evidence(&payload, destination);
+            destination.insert("condition".to_string(), json!(condition));
+            destination.insert("matched".to_string(), json!(true));
+            destination.insert("conditionVerified".to_string(), json!(true));
+            destination.insert("verified".to_string(), json!(false));
+            destination.insert("observationStatus".to_string(), json!("condition_met"));
+            destination.insert("attempts".to_string(), json!(attempts));
+            destination.insert("elapsedMs".to_string(), json!(start.elapsed().as_millis() as u64));
+        }
+        if let Some(target) = payload.get("target").and_then(Value::as_object).cloned() {
+            if let Some(tid) = target.get("targetId").and_then(Value::as_str) {
+                self.set_target(tid.to_string(), target.clone());
+                data.insert("targetId".to_string(), json!(tid));
+            }
+            data.insert("target".to_string(), json!(target));
+        }
+        for key in ["window", "score", "resized", "diff", "visualChangeObserved"] {
+            if let Some(value) = payload.get(key) {
+                data.insert(key.to_string(), value.clone());
+            }
+        }
+        data.insert("lastObservation".to_string(), json!(payload));
+        evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        success(tool, started_at, data, evidence)
+    }
+
+    fn wait_for_provider_failure(
+        &self, tool: &ToolDefinition, started_at: i64, mut err: crate::providers::ProviderError,
+        attempts: u64, start: Instant, last: Option<JsonObject>,
+    ) -> JsonObject {
+        err.payload.insert("matched".to_string(), json!(false));
+        err.payload.insert("conditionVerified".to_string(), json!(false));
+        err.payload.insert("verified".to_string(), json!(false));
+        err.payload.insert("attempts".to_string(), json!(attempts));
+        err.payload.insert("elapsedMs".to_string(), json!(start.elapsed().as_millis() as u64));
+        if let Some(last) = last {
+            err.payload.insert("lastObservation".to_string(), json!(last));
+        }
+        self.windows_provider_failure(
+            tool, started_at, &err,
+            "Inspect the provider and target state; an unavailable target or incomplete observation does not establish content absence.",
         )
     }
 
@@ -1003,10 +1024,185 @@ impl Runtime {
     }
 }
 
-fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
-    let list = window::window_list(200, true).ok()?;
-    let windows = list.get("windows").and_then(Value::as_array)?;
-    let target_hash = query.get("windowHandleHash").and_then(Value::as_str);
+struct FrameObservation {
+    window_hash: String,
+    observed_at: Instant,
+    evidence: JsonObject,
+    outcome: Result<String, crate::providers::ProviderError>,
+}
+
+#[cfg(windows)]
+fn frame_condition_observation(
+    baseline: &screenshot::InMemoryFrame, current: &screenshot::InMemoryFrame,
+    min_change_ratio: f64, channel_threshold: u8,
+) -> (bool, JsonObject) {
+    let resized = current.width != baseline.width || current.height != baseline.height;
+    let diff = (!resized).then(|| vision::compute_frame_diff(
+        &baseline.rgba, &current.rgba, current.width, current.height, channel_threshold,
+    ));
+    let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_change_ratio);
+    let before = baseline.capture_evidence();
+    let after = current.capture_evidence();
+    let mut payload = JsonObject::new();
+    payload.insert("route".to_string(), json!("frame-diff"));
+    current.attach_capture_evidence(&mut payload);
+    payload.insert("backgroundSafe".to_string(), json!(
+        before["backgroundSafe"] == json!(true) && after["backgroundSafe"] == json!(true)
+    ));
+    payload.insert("beforeCapture".to_string(), json!(before));
+    payload.insert("afterCapture".to_string(), json!(after));
+    payload.insert("observationCompleted".to_string(), json!(true));
+    payload.insert("observationStatus".to_string(), json!(
+        if changed { "change_observed" } else { "no_change_observed" }
+    ));
+    payload.insert("visualChangeObserved".to_string(), json!(changed));
+    payload.insert("verified".to_string(), json!(false));
+    payload.insert("resized".to_string(), json!(resized));
+    let diff = diff.map(|diff| {
+        let mut object = JsonObject::new();
+        object.insert("changedPixels".to_string(), json!(diff.changed_pixels));
+        object.insert("sampledPixels".to_string(), json!(diff.sampled_pixels));
+        object.insert("changedRatio".to_string(), json!(diff.changed_ratio));
+        object.insert("meanAbsDiff".to_string(), json!(diff.mean_abs_diff));
+        if let Some((x, y, width, height)) = diff.changed_bounds {
+            object.insert("changedBounds".to_string(), Value::Object(bounds_object(
+                x as i32, y as i32, (x + width) as i32, (y + height) as i32,
+            )));
+        }
+        object
+    });
+    payload.insert("diff".to_string(), json!(diff));
+    (changed, payload)
+}
+
+fn prepare_frame_observation(window_hash: &str) -> FrameObservation {
+    #[cfg(windows)]
+    let captured = screenshot::capture_window_rgba(window_hash);
+    let observed_at = Instant::now();
+    #[cfg(windows)]
+    let frame = captured.map(|frame| {
+        let mut evidence = JsonObject::new();
+        frame.attach_capture_evidence(&mut evidence);
+        evidence.insert("route".to_string(), json!(frame.route));
+        evidence.insert("width".to_string(), json!(frame.width));
+        evidence.insert("height".to_string(), json!(frame.height));
+        let hash = hash_rgba_frame(&frame.rgba, frame.width, frame.height);
+        evidence.insert("frameHash".to_string(), json!(hash));
+        (evidence, hash)
+    });
+    #[cfg(not(windows))]
+    let frame: Result<(JsonObject, String), crate::providers::ProviderError> = Err(
+        crate::providers::ProviderError::unavailable("Frame observation requires Windows."),
+    );
+    let (mut evidence, outcome) = match frame {
+        Ok((evidence, hash)) => (evidence, Ok(hash)),
+        Err(err) => {
+            let mut evidence = err.payload.clone();
+            evidence.insert("captureReliable".to_string(), json!(false));
+            evidence.insert("observationCompleted".to_string(), json!(false));
+            evidence.insert("observationStatus".to_string(), json!("unavailable"));
+            evidence.insert("error".to_string(), json!({ "code": err.code, "message": err.message }));
+            (evidence, Err(err))
+        }
+    };
+    evidence.insert("windowHandleHash".to_string(), json!(window_hash));
+    evidence.insert("timestampMs".to_string(), json!(now_ms()));
+    evidence.insert("verified".to_string(), json!(false));
+    FrameObservation { window_hash: window_hash.to_string(), observed_at, evidence, outcome }
+}
+
+fn apply_frame_observation(
+    session: &mut ObservationSession, prepared: &FrameObservation,
+) -> (JsonObject, Option<JsonObject>) {
+    session.screenshots_started = session.screenshots_started.saturating_add(1);
+    let mut report = prepared.evidence.clone();
+    if session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
+        report.insert("observationStatus".to_string(), json!("stale_observation"));
+        report.insert("observationCompleted".to_string(), json!(false));
+        report.insert("baselineUnchanged".to_string(), json!(true));
+        report.insert("visualChangeObserved".to_string(), Value::Null);
+        report.insert("discardedReason".to_string(), json!("newer_frame_observation_already_applied"));
+        let mut event = report.clone();
+        event.insert("type".to_string(), json!("frame_observation_discarded"));
+        return (report, Some(event));
+    }
+    session.last_frame_observed_at = Some(prepared.observed_at);
+    let (status, event_type, changed) = match &prepared.outcome {
+        Err(_) => {
+            let reset = session.last_frame_hash.take().is_some();
+            session.last_frame_window_hash = None;
+            report.insert("baselineReset".to_string(), json!(reset));
+            ("unavailable", Some("frame_capture_failed"), None)
+        }
+        Ok(hash) => {
+            let same_window = session.last_frame_window_hash.as_deref() == Some(prepared.window_hash.as_str());
+            let has_baseline = same_window && session.last_frame_hash.is_some();
+            let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
+            session.last_frame_window_hash = Some(prepared.window_hash.clone());
+            session.last_frame_hash = Some(hash.clone());
+            if !has_baseline {
+                ("baseline_established", Some("frame_baseline_established"), None)
+            } else if changed {
+                ("change_observed", Some("frame_changed"), Some(true))
+            } else {
+                ("no_change_observed", None, Some(false))
+            }
+        }
+    };
+    report.insert("observationStatus".to_string(), json!(status));
+    report.insert("observationCompleted".to_string(), json!(prepared.outcome.is_ok()));
+    report.insert("visualChangeObserved".to_string(), json!(changed));
+    let event = event_type.map(|event_type| {
+        let mut event = report.clone();
+        event.insert("type".to_string(), json!(event_type));
+        event
+    });
+    (report, event)
+}
+
+fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) {
+    screenshot::copy_capture_evidence(source, destination);
+    for key in [
+        "route", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
+        "truncationReason", "providerReadError", "enumerationScope",
+        "beforeCapture", "afterCapture", "visualChangeObserved", "resized",
+    ] {
+        if let Some(value) = source.get(key) {
+            destination.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+fn evaluate_presence_observation(
+    condition: &str, observation: Result<JsonObject, crate::providers::ProviderError>,
+) -> Result<(bool, JsonObject), crate::providers::ProviderError> {
+    let wants_presence = condition.ends_with("_present");
+    match observation {
+        Ok(payload) => Ok((wants_presence, payload)),
+        Err(err) if err.code == "target_not_found"
+            && err.payload.get("observationCompleted").and_then(Value::as_bool) == Some(true)
+            && err.payload.get("observationStatus").and_then(Value::as_str) == Some("not_found") =>
+        {
+            Ok((!wants_presence, err.payload))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
+    let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
+    if !selector_keys.iter().any(|key| query.contains_key(*key))
+        || selector_keys.iter().any(|key| query.get(*key).is_some_and(|value|
+            value.as_str().is_none_or(|value| value.trim().is_empty())))
+    {
+        return Err(crate::providers::ProviderError::new(
+            "validation_failed", "Window conditions require a non-empty window selector.", JsonObject::new(),
+        ));
+    }
+    let list = window::window_list(200, true)?;
+    let windows = list.get("windows").and_then(Value::as_array).ok_or_else(||
+        crate::providers::ProviderError::unavailable("Window list did not contain an array of windows."))?;
+    let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
     let title_contains = query
         .get("titleContains")
         .and_then(Value::as_str)
@@ -1017,16 +1213,17 @@ fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
         .and_then(Value::as_str)
         .map(|s| s.to_ascii_lowercase());
 
+    let mut matched = None;
     for item in windows {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        if let Some(h) = target_hash
+        if let Some(ref h) = target_hash
             && obj
                 .get("windowHandleHash")
                 .or_else(|| obj.get("handleHash"))
                 .and_then(Value::as_str)
-                != Some(h)
+                != Some(h.as_str())
         {
             continue;
         }
@@ -1055,29 +1252,56 @@ fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
                 continue;
             }
         }
-        return Some(obj.clone());
+        matched = Some(obj.clone());
+        break;
     }
-    None
+    let complete = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
+    let mut payload = JsonObject::new();
+    payload.insert("route".to_string(), json!("win32-window-list"));
+    for key in ["count", "truncated", "enumerationScope"] {
+        if let Some(value) = list.get(key) {
+            payload.insert(key.to_string(), value.clone());
+        }
+    }
+    payload.insert("searchComplete".to_string(), json!(complete));
+    payload.insert("observationCompleted".to_string(), json!(matched.is_some() || complete));
+    if let Some(window) = matched {
+        payload.insert("window".to_string(), json!(window));
+        payload.insert("observationStatus".to_string(), json!("found"));
+        Ok(payload)
+    } else {
+        payload.insert("observationStatus".to_string(), json!(if complete { "not_found" } else { "incomplete" }));
+        Err(crate::providers::ProviderError::new(
+            if complete { "target_not_found" } else { "provider_unavailable" },
+            if complete { "No visible top-level window matched the query." }
+                else { "Window enumeration reached its limit before absence could be established." },
+            payload,
+        ))
+    }
 }
 
-fn collect_lightweight_window_summary(limit: usize) -> Vec<JsonObject> {
-    let Ok(list) = window::window_list(limit, false) else {
-        return Vec::new();
-    };
-    let Some(windows) = list.get("windows").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    windows
+struct WindowSummary {
+    windows: Vec<JsonObject>,
+    complete: bool,
+}
+
+fn collect_lightweight_window_summary(limit: usize) -> Result<WindowSummary, crate::providers::ProviderError> {
+    summarize_window_list(&window::window_list(limit, false)?)
+}
+
+fn summarize_window_list(list: &JsonObject) -> Result<WindowSummary, crate::providers::ProviderError> {
+    let windows = list.get("windows").and_then(Value::as_array).ok_or_else(||
+        crate::providers::ProviderError::unavailable("Window list did not contain an array of windows."))?;
+    let summaries = windows
         .iter()
-        .filter_map(Value::as_object)
-        .map(|w| {
+        .map(|window| {
+            let w = window.as_object().ok_or_else(||
+                crate::providers::ProviderError::unavailable("Window list contained a non-object entry."))?;
+            let hash = w.get("windowHandleHash").or_else(|| w.get("handleHash"))
+                .and_then(Value::as_str).filter(|hash| !hash.is_empty()).ok_or_else(||
+                    crate::providers::ProviderError::unavailable("Window list entry did not contain a handle hash."))?;
             let mut summary = JsonObject::new();
-            if let Some(h) = w
-                .get("windowHandleHash")
-                .or_else(|| w.get("handleHash"))
-            {
-                summary.insert("windowHandleHash".to_string(), h.clone());
-            }
+            summary.insert("windowHandleHash".to_string(), json!(hash));
             for key in [
                 "title",
                 "processName",
@@ -1090,15 +1314,55 @@ fn collect_lightweight_window_summary(limit: usize) -> Vec<JsonObject> {
                     summary.insert(key.to_string(), v.clone());
                 }
             }
-            summary
+            Ok(summary)
         })
-        .collect()
+        .collect::<Result<Vec<_>, crate::providers::ProviderError>>()?;
+    Ok(WindowSummary {
+        windows: summaries,
+        complete: list.get("observationCompleted").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+fn refresh_window_summary(
+    session: &mut ObservationSession, current: WindowSummary, active: Option<String>, sampled_at: i64,
+    observed_at: Instant,
+) -> (Vec<JsonObject>, bool) {
+    if session.last_window_observed_at.is_some_and(|latest| observed_at < latest) {
+        let mut event = JsonObject::new();
+        event.insert("type".to_string(), json!("window_observation_discarded"));
+        event.insert("timestampMs".to_string(), json!(sampled_at));
+        event.insert("discardedReason".to_string(), json!("newer_window_summary_already_applied"));
+        event.insert("windowSummaryComplete".to_string(), json!(current.complete));
+        event.insert("verified".to_string(), json!(false));
+        return (vec![event], false);
+    }
+    let events = diff_window_summaries(
+        &session.window_summary, &current.windows,
+        session.window_summary_complete, current.complete,
+        session.active_window_hash.as_deref(), active.as_deref(), sampled_at,
+    );
+    session.window_summary = current.windows;
+    session.window_summary_complete = current.complete;
+    session.active_window_hash = active;
+    session.last_refreshed_at = sampled_at;
+    session.last_window_observed_at = Some(observed_at);
+    (events, true)
+}
+
+fn attach_active_window_observation(payload: &mut JsonObject, active_hash: Option<&str>) {
+    payload.insert("activeWindowHash".to_string(), json!(active_hash));
+    payload.insert("activeWindowObservationStatus".to_string(), json!(
+        if active_hash.is_some() { "observed" } else { "unavailable" }
+    ));
 }
 
 fn current_active_window_hash() -> Option<String> {
-    let active = window::window_active().ok()?;
+    active_window_hash(&window::window_active().ok()?)
+}
+
+fn active_window_hash(active: &JsonObject) -> Option<String> {
     active
-        .get("window")
+        .get("active")
         .and_then(Value::as_object)
         .and_then(|w| w.get("windowHandleHash").or_else(|| w.get("handleHash")))
         .and_then(Value::as_str)
@@ -1123,15 +1387,23 @@ fn hash_rgba_frame(rgba: &[u8], width: u32, height: u32) -> String {
 pub(crate) fn diff_window_summaries(
     prev: &[JsonObject],
     curr: &[JsonObject],
+    prev_complete: bool,
+    curr_complete: bool,
     prev_active: Option<&str>,
     curr_active: Option<&str>,
     now: i64,
 ) -> Vec<JsonObject> {
     let mut events = Vec::new();
 
-    if prev_active != curr_active {
+    let active_event = match (prev_active, curr_active) {
+        (Some(previous), Some(current)) if previous != current => Some("active_window_changed"),
+        (None, Some(_)) => Some("active_window_observed"),
+        (Some(_), None) => Some("active_window_unavailable"),
+        _ => None,
+    };
+    if let Some(event_type) = active_event {
         let mut ev = JsonObject::new();
-        ev.insert("type".to_string(), json!("active_window_changed"));
+        ev.insert("type".to_string(), json!(event_type));
         ev.insert("timestampMs".to_string(), json!(now));
         ev.insert("previousWindowHandleHash".to_string(), json!(prev_active));
         ev.insert("windowHandleHash".to_string(), json!(curr_active));
@@ -1159,7 +1431,7 @@ pub(crate) fn diff_window_summaries(
         match prev_map.get(hash) {
             None => {
                 let mut ev = JsonObject::new();
-                ev.insert("type".to_string(), json!("window_opened"));
+                ev.insert("type".to_string(), json!(if prev_complete { "window_opened" } else { "window_observed" }));
                 ev.insert("timestampMs".to_string(), json!(now));
                 ev.insert("windowHandleHash".to_string(), json!(hash));
                 if let Some(t) = curr_w.get("title") {
@@ -1201,7 +1473,7 @@ pub(crate) fn diff_window_summaries(
     }
 
     for (hash, prev_w) in &prev_map {
-        if !curr_map.contains_key(hash) {
+        if curr_complete && !curr_map.contains_key(hash) {
             let mut ev = JsonObject::new();
             ev.insert("type".to_string(), json!("window_closed"));
             ev.insert("timestampMs".to_string(), json!(now));
@@ -1213,6 +1485,11 @@ pub(crate) fn diff_window_summaries(
         }
     }
 
+    for event in &mut events {
+        event.insert("verified".to_string(), json!(false));
+        event.insert("enumerationScope".to_string(), json!("visible_titled_top_level"));
+        event.insert("changeBasis".to_string(), json!("window_summary_comparison"));
+    }
     events
 }
 
@@ -1242,7 +1519,7 @@ mod tests {
             win("h1", "Editor - b.rs", true, 40),
             win("h3", "New Window", false, 100),
         ];
-        let events = diff_window_summaries(&prev, &curr, Some("h1"), Some("h3"), 12345);
+        let events = diff_window_summaries(&prev, &curr, true, true, Some("h1"), Some("h3"), 12345);
         let types: HashSet<&str> = events
             .iter()
             .filter_map(|e| e.get("type").and_then(Value::as_str))
@@ -1253,5 +1530,283 @@ mod tests {
         assert!(types.contains("window_title_changed"));
         assert!(types.contains("window_minimized_changed"));
         assert!(types.contains("window_bounds_changed"));
+        assert!(events.iter().all(|event| event.get("verified") == Some(&json!(false))));
+    }
+
+    #[test]
+    fn partial_window_summaries_do_not_invent_open_close_or_focus_changes() {
+        let prev = vec![win("old", "Old", false, 10)];
+        let curr = vec![win("new", "New", false, 20)];
+        let events = diff_window_summaries(&prev, &curr, false, false, Some("old"), None, 1);
+        let types: HashSet<&str> = events.iter()
+            .filter_map(|event| event.get("type").and_then(Value::as_str)).collect();
+        assert!(types.contains("window_observed"));
+        assert!(types.contains("active_window_unavailable"));
+        assert!(!types.contains("window_opened"));
+        assert!(!types.contains("window_closed"));
+        assert!(!types.contains("active_window_changed"));
+
+        let recovered = diff_window_summaries(&curr, &curr, false, true, None, Some("new"), 2);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["type"], json!("active_window_observed"));
+    }
+
+    #[test]
+    fn window_summary_retains_completeness_and_rejects_invalid_provider_output() {
+        let summary = summarize_window_list(&json!({
+            "windows": [win("one", "One", false, 0)],
+            "observationCompleted": false,
+        }).as_object().unwrap().clone()).unwrap();
+        assert_eq!(summary.windows.len(), 1);
+        assert!(!summary.complete);
+        for invalid in [json!({}), json!({"windows": [null]}), json!({"windows": [{}]})] {
+            assert!(summarize_window_list(invalid.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn active_window_hash_uses_the_native_active_payload_and_reports_missing_samples() {
+        let active = json!({"active": {"windowHandleHash": "native"}, "window": {"windowHandleHash": "wrong"}});
+        assert_eq!(active_window_hash(active.as_object().unwrap()).as_deref(), Some("native"));
+        assert_eq!(active_window_hash(json!({"active": null}).as_object().unwrap()), None);
+        let mut payload = JsonObject::new();
+        attach_active_window_observation(&mut payload, None);
+        assert_eq!(payload["activeWindowHash"], Value::Null);
+        assert_eq!(payload["activeWindowObservationStatus"], json!("unavailable"));
+    }
+
+    fn session() -> ObservationSession {
+        ObservationSession {
+            id: "test".to_string(), created_at: 1, last_refreshed_at: 1, expires_at: i64::MAX,
+            cursor: 0, dropped_events: 0, events: Vec::new(), hints: JsonObject::new(),
+            window_summary: Vec::new(), window_summary_complete: false, active_window_hash: None,
+            last_window_observed_at: None,
+            last_frame_hash: None, last_frame_window_hash: None, screenshots_started: 0,
+            last_frame_observed_at: None,
+        }
+    }
+
+    fn frame_observation(window: &str, hash: &str) -> FrameObservation {
+        FrameObservation {
+            window_hash: window.to_string(),
+            observed_at: Instant::now(),
+            evidence: json!({
+                "verified": false, "windowHandleHash": window, "frameHash": hash,
+                "captureReliable": true, "captureRoute": "test-frame",
+            }).as_object().unwrap().clone(),
+            outcome: Ok(hash.to_string()),
+        }
+    }
+
+    #[test]
+    fn incremental_frame_baselines_are_per_window_and_reset_after_failures() {
+        let mut session = session();
+        let (first, event) = apply_frame_observation(&mut session, &frame_observation("a", "one"));
+        assert_eq!(first["observationStatus"], json!("baseline_established"));
+        assert_eq!(first["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], json!("frame_baseline_established"));
+
+        let (same, event) = apply_frame_observation(&mut session, &frame_observation("a", "one"));
+        assert_eq!(same["visualChangeObserved"], json!(false));
+        assert!(event.is_none());
+
+        let (changed, event) = apply_frame_observation(&mut session, &frame_observation("a", "two"));
+        assert_eq!(changed["visualChangeObserved"], json!(true));
+        assert_eq!(event.unwrap()["verified"], json!(false));
+
+        let (switched, _) = apply_frame_observation(&mut session, &frame_observation("b", "three"));
+        assert_eq!(switched["observationStatus"], json!("baseline_established"));
+        assert_eq!(switched["visualChangeObserved"], Value::Null);
+
+        let mut failed = frame_observation("b", "unused");
+        failed.outcome = Err(crate::providers::ProviderError::unavailable("No reliable frame."));
+        let (report, event) = apply_frame_observation(&mut session, &failed);
+        assert_eq!(report["observationCompleted"], json!(false));
+        assert_eq!(report["baselineReset"], json!(true));
+        assert_eq!(report["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], json!("frame_capture_failed"));
+        assert!(session.last_frame_hash.is_none());
+        assert!(session.last_frame_window_hash.is_none());
+
+        let (recovered, _) = apply_frame_observation(&mut session, &frame_observation("b", "four"));
+        assert_eq!(recovered["observationStatus"], json!("baseline_established"));
+        assert_eq!(session.screenshots_started, 6);
+    }
+
+    #[test]
+    fn delayed_frame_observations_cannot_replace_a_newer_baseline() {
+        let mut session = session();
+        let older = frame_observation("a", "old");
+        let mut newer = frame_observation("a", "new");
+        newer.observed_at = older.observed_at + Duration::from_millis(1);
+        apply_frame_observation(&mut session, &newer);
+        let (report, event) = apply_frame_observation(&mut session, &older);
+        assert_eq!(report["observationStatus"], json!("stale_observation"));
+        assert_eq!(report["baselineUnchanged"], json!(true));
+        assert_eq!(event.unwrap()["type"], json!("frame_observation_discarded"));
+        assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+        assert_eq!(session.screenshots_started, 2);
+
+        let mut failed = older;
+        failed.outcome = Err(crate::providers::ProviderError::unavailable("Old failure."));
+        apply_frame_observation(&mut session, &failed);
+        assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn delayed_window_summaries_do_not_regress_state_or_emit_reverse_changes() {
+        let mut session = session();
+        session.last_refreshed_at = 100;
+        session.window_summary = vec![win("new", "New", false, 0)];
+        session.window_summary_complete = true;
+        session.active_window_hash = Some("new".to_string());
+        let older = Instant::now();
+        session.last_window_observed_at = Some(older + Duration::from_millis(1));
+        let (events, applied) = refresh_window_summary(
+            &mut session, WindowSummary { windows: vec![win("old", "Old", false, 0)], complete: true },
+            Some("old".to_string()), 50, older,
+        );
+        assert!(!applied);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], json!("window_observation_discarded"));
+        assert_eq!(session.last_refreshed_at, 100);
+        assert_eq!(session.window_summary[0]["windowHandleHash"], json!("new"));
+        assert_eq!(session.active_window_hash.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn presence_conditions_require_completed_negative_observations() {
+        let not_found = crate::providers::ProviderError::new(
+            "target_not_found", "No matching content.",
+            json!({
+                "route": "test", "observationCompleted": true, "observationStatus": "not_found",
+            }).as_object().unwrap().clone(),
+        );
+        assert!(evaluate_presence_observation("text_absent", Err(not_found.clone())).unwrap().0);
+        assert!(!evaluate_presence_observation("text_present", Err(not_found.clone())).unwrap().0);
+        for (completed, status) in [
+            (None, None), (Some(false), Some("not_found")), (Some(true), Some("incomplete")),
+        ] {
+            let mut error = not_found.clone();
+            error.payload.insert("observationCompleted".to_string(), json!(completed));
+            error.payload.insert("observationStatus".to_string(), json!(status));
+            assert!(evaluate_presence_observation("text_absent", Err(error)).is_err());
+        }
+        assert!(!evaluate_presence_observation("text_absent", Ok(JsonObject::new())).unwrap().0);
+    }
+
+    #[test]
+    fn wait_for_provider_failure_preserves_the_last_observation_and_timeout_context() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let previous = json!({"observationCompleted": true, "observationStatus": "not_found"});
+        let result = runtime.wait_for_provider_failure(
+            &tool, now_ms(), crate::providers::ProviderError::unavailable("Provider read failed."),
+            3, Instant::now(), Some(previous.as_object().unwrap().clone()),
+        );
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["evidence"]["attempts"], json!(3));
+        assert_eq!(result["evidence"]["lastObservation"], previous);
+        assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+        assert_eq!(result["evidence"]["verified"], json!(false));
+    }
+
+    #[test]
+    fn wait_for_conditions_do_not_verify_the_cause_of_an_observed_result() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let result = runtime.wait_for_matched(
+            &tool, now_ms(), "text_absent", 1, Instant::now(),
+            json!({"observationCompleted": true, "observationStatus": "not_found"})
+                .as_object().unwrap().clone(),
+        );
+        assert_eq!(result["data"]["conditionVerified"], json!(true));
+        assert_eq!(result["data"]["verified"], json!(false));
+        assert_eq!(result["data"]["lastObservation"]["observationStatus"], json!("not_found"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn requested_frame_failure_is_returned_and_buffered_without_cached_retries() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
+        assert_eq!(start["ok"], json!(true));
+        let session_id = start["data"]["sessionId"].as_str().unwrap();
+        let snapshot = runtime.run_tool("observe.snapshot", &json!({
+            "sessionId": session_id, "includeFrameDiff": true,
+            "windowHandleHash": "nonexistent-frame-target",
+        }));
+        assert_eq!(snapshot["ok"], json!(false));
+        assert_eq!(snapshot["error"]["code"], json!("target_not_found"));
+        assert_eq!(snapshot["data"]["frameObservation"]["observationCompleted"], json!(false));
+        assert_eq!(snapshot["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
+        let deltas = snapshot["data"]["deltaEvents"].as_array().unwrap();
+        let frame_event = deltas.iter().find(|event| event["type"] == "frame_capture_failed").unwrap();
+        assert_eq!(frame_event["verified"], json!(false));
+        assert!(frame_event["seq"].is_u64());
+
+        let events = runtime.run_tool("observe.events", &json!({"sessionId": session_id, "limit": 100}));
+        assert_eq!(events["ok"], json!(true));
+        assert!(events["data"]["events"].as_array().unwrap().contains(frame_event));
+        let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
+        assert_eq!(cached["ok"], json!(true));
+        assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
+    }
+
+    #[test]
+    fn requested_frame_requires_an_explicit_or_session_window_selector() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
+        let session_id = start["data"]["sessionId"].as_str().unwrap();
+        let snapshot = runtime.run_tool("observe.snapshot", &json!({
+            "sessionId": session_id, "includeFrameDiff": true,
+        }));
+        assert_eq!(snapshot["error"]["code"], json!("validation_failed"));
+        assert_eq!(runtime.live_session(session_id).unwrap().screenshots_started, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_resize_reports_geometry_change_without_fabricating_pixel_diff() {
+        let baseline = screenshot::InMemoryFrame {
+            route: "test-frame", degraded_reason: Some("test-fallback"), wgc_error: Some("test WGC error".to_string()),
+            wgc_runtime_lifetime: None,
+            width: 1, height: 1, left: 0, top: 0, rgba: vec![255; 4], all_black: false,
+            session_observation: window::SessionObservation::default(),
+            window_minimized_before: Some(false), window_minimized_after: Some(false),
+        };
+        let mut current = baseline.clone();
+        current.width = 2;
+        current.rgba = vec![255; 8];
+        let (changed, report) = frame_condition_observation(&baseline, &current, 0.01, 16);
+        assert!(changed);
+        assert_eq!(report["resized"], json!(true));
+        assert_eq!(report["diff"], Value::Null);
+        assert_eq!(report["verified"], json!(false));
+        assert_eq!(report["backgroundSafe"], json!(false));
+        assert_eq!(report["beforeCapture"]["wgcError"], json!("test WGC error"));
+
+        let (changed, unchanged) = frame_condition_observation(&baseline, &baseline, 0.01, 16);
+        assert!(!changed);
+        assert_eq!(unchanged["diff"]["changedRatio"], json!(0.0));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unavailable_window_enumeration_preserves_session_state_and_returns_failure() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
+        let session_id = start["data"]["sessionId"].as_str().unwrap();
+        let before = runtime.live_session(session_id).unwrap();
+        for name in ["observe.snapshot", "observe.events"] {
+            let result = runtime.run_tool(name, &json!({"sessionId": session_id, "refresh": true}));
+            assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+            let after = runtime.live_session(session_id).unwrap();
+            assert_eq!(after.cursor, before.cursor);
+            assert_eq!(after.last_refreshed_at, before.last_refreshed_at);
+            assert_eq!(after.window_summary, before.window_summary);
+        }
+        let start = runtime.run_tool("observe.start", &json!({}));
+        assert_eq!(start["error"]["code"], json!("provider_unavailable"));
     }
 }

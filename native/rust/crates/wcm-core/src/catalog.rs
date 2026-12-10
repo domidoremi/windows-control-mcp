@@ -176,7 +176,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.start",
             title: "Start Observation",
-            description: "Create a bounded in-memory observation session without screenshot, OCR, or full UIA scan.",
+            description: "Create a bounded in-memory observation session without screenshot, OCR, or full UIA scan. Requested window enumeration failures are returned; partial summaries are marked.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -194,7 +194,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh incremental observation state for a session.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Requested frame failures return diagnostics and buffered events; frame changes do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -213,7 +213,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded incremental observation events from a cursor.",
+            description: "Read bounded request-driven observation events from a cursor. Truncated or failed enumeration must not establish window closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -246,7 +246,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Wait for a background-safe UI, visual, frame-diff, or window condition without stealing focus.",
+            description: "Observe a UI, visual, frame-diff, or visible-window condition without activating a window. Absence requires a completed negative observation; provider failures are returned. conditionVerified does not verify an earlier action or its cause.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -380,14 +380,6 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "targetId": { "type": "string" },
                     "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
-                    "minimizedStrategy": {
-                        "type": "string",
-                        "enum": ["report_only", "background_wake"],
-                        "default": "report_only"
-                    },
-                    "verifyVisualChange": { "type": "boolean", "default": false },
-                    "verifyDelayMs": { "type": "number", "minimum": 20, "maximum": 1000, "default": 80 },
-                    "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -420,7 +412,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.interact",
             title: "Background-First Human Interaction",
-            description: "Execute human-like mouse and keyboard actions (click, doubleClick, rightClick, longPress, drag, hover, scroll, typeText, pressKey, hotkey) through background-first routes (UIA/CDP/Win32 background messages) without moving the physical cursor or stealing foreground focus.",
+            description: "Dispatch mouse and keyboard actions through UIA/CDP; compatible Win32 messages require explicit background mode. Reports route, session observations and dispatch status. Visual changes are observations, not proof of the intended outcome. System input requires intrusive authorization.",
             capability: "action.interact",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -450,10 +442,10 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": { "type": "string" },
                     "targetId": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "toX": { "type": "number" },
-                    "toY": { "type": "number" },
+                    "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
+                    "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
+                    "toX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
+                    "toY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "coordSpace": {
                         "type": "string",
                         "enum": ["screen", "client"],
@@ -464,10 +456,10 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "enum": ["left", "right", "middle"],
                         "default": "left"
                     },
-                    "durationMs": { "type": "number", "minimum": 0, "maximum": 10000 },
-                    "steps": { "type": "number", "minimum": 1, "maximum": 200, "default": 10 },
-                    "deltaX": { "type": "number", "default": 0 },
-                    "deltaY": { "type": "number", "default": -120 },
+                    "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
+                    "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "default": 0 },
+                    "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "default": -120 },
                     "text": { "type": "string" },
                     "key": { "type": "string" },
                     "keys": {
@@ -476,6 +468,15 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "combo": { "type": "string" },
                     "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "minimizedStrategy": {
+                        "type": "string",
+                        "enum": ["report_only", "background_wake"],
+                        "default": "report_only",
+                        "description": "Applies to explicit background messages. background_wake can restore the target without activation and records the state change."
+                    },
+                    "verifyVisualChange": { "type": "boolean", "default": false, "description": "Observe before/after window frames for explicit background messages; never marks the intended action verified." },
+                    "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
+                    "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -486,7 +487,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "screenshot.capture",
             title: "Capture Screenshot",
-            description: "Capture screenshot evidence through the Rust Win32, DOM, or Maa provider routes with reliability metadata.",
+            description: "Capture an explicitly selected window or DOM page with reliability, wake and session observations. Does not fall back to the active foreground window.",
             capability: "screenshot.capture",
             provider: "capture-router",
             risk: ToolRisk::Observe,

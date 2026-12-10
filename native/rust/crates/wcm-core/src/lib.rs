@@ -111,6 +111,7 @@ mod tests {
                 "action.interact",
                 &json!({
                     "action": "typeText",
+                    "executionMode": "background",
                     "windowHandleHash": "0000000000000000",
                     "text": "hello"
                 }),
@@ -118,6 +119,17 @@ mod tests {
             assert_eq!(not_found.get("ok"), Some(&json!(false)));
             assert_eq!(not_found["error"]["code"], json!("target_not_found"));
         }
+    }
+
+    #[test]
+    fn screenshot_requires_an_explicit_target_and_does_not_capture_the_foreground_as_fallback() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let missing = runtime.run_tool("screenshot.capture", &json!({}));
+        assert_eq!(missing["ok"], json!(false));
+        assert_eq!(missing["error"]["code"], json!("validation_failed"));
+        let stale = runtime.run_tool("screenshot.capture", &json!({ "targetId": "missing-target" }));
+        assert_eq!(stale["ok"], json!(false));
+        assert_eq!(stale["error"]["code"], json!("target_not_found"));
     }
 
     #[test]
@@ -145,7 +157,7 @@ mod tests {
         for i in 0..8 {
             let rt = Arc::clone(&runtime);
             handles.push(thread::spawn(move || {
-                let start = rt.run_tool("observe.start", &json!({ "ttlMs": 5000 }));
+                let start = rt.run_tool("observe.start", &json!({ "ttlMs": 5000, "includeWindowSummary": false }));
                 assert_eq!(start.get("ok"), Some(&json!(true)));
                 let sid = start
                     .get("data")
@@ -383,7 +395,7 @@ mod tests {
             &json!({
                 "steps": [
                     { "tool": "health", "arguments": {} },
-                    { "tool": "observe.start", "arguments": { "ttlMs": 5000 } }
+                    { "tool": "observe.start", "arguments": { "ttlMs": 5000, "includeWindowSummary": false } }
                 ],
                 "idempotencyKey": "wf-1"
             }),
@@ -428,9 +440,16 @@ mod tests {
                 "intervalMs": 50
             }),
         );
-        assert_eq!(absent.get("ok"), Some(&json!(true)));
-        assert_eq!(absent["data"]["matched"], json!(true));
-        assert_eq!(absent["evidence"]["backgroundSafe"], json!(true));
+        if cfg!(windows) {
+            assert_eq!(absent.get("ok"), Some(&json!(true)));
+            assert_eq!(absent["data"]["matched"], json!(true));
+            assert_eq!(absent["data"]["conditionVerified"], json!(true));
+            assert_eq!(absent["data"]["verified"], json!(false));
+            assert_eq!(absent["data"]["lastObservation"]["observationStatus"], json!("not_found"));
+        } else {
+            assert_eq!(absent["ok"], json!(false));
+            assert_eq!(absent["error"]["code"], json!("provider_unavailable"));
+        }
 
         let img_missing = runtime.run_tool(
             "target.resolve",
@@ -441,6 +460,43 @@ mod tests {
         );
         assert_eq!(img_missing.get("ok"), Some(&json!(false)));
         assert_eq!(img_missing["error"]["code"], json!("validation_failed"));
+    }
+
+    #[test]
+    fn missing_windows_do_not_satisfy_content_absence_conditions() {
+        use base64::Engine as _;
+
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 255, 255, 255]).unwrap();
+        }
+        let template = base64::engine::general_purpose::STANDARD.encode(png);
+        let runtime = Runtime::new(RuntimeEnv::new());
+        for (condition, query) in [
+            ("text_absent", json!({"text": "Missing text"})),
+            ("uia_absent", json!({"name": "Missing control"})),
+            ("image_absent", json!({"templateBase64": template})),
+        ] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition": condition, "query": query,
+                "windowHandleHash": "nonexistent-content-window",
+                "timeoutMs": 100, "intervalMs": 50,
+            }));
+            assert_eq!(result["ok"], json!(false), "{condition}: {result:?}");
+            assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            if cfg!(windows) {
+                assert_eq!(result["error"]["code"], json!("target_not_found"));
+                assert_eq!(result["evidence"]["observationCompleted"], json!(false));
+                assert_eq!(result["evidence"]["observationStatus"], json!("unavailable"));
+            } else {
+                assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+            }
+        }
     }
 
     #[test]
@@ -489,7 +545,11 @@ mod tests {
                     "observe.snapshot",
                     &json!({ "sessionId": sid, "refresh": true }),
                 );
-                assert_eq!(snap.get("ok"), Some(&json!(true)));
+                if cfg!(windows) {
+                    assert_eq!(snap.get("ok"), Some(&json!(true)));
+                } else {
+                    assert_eq!(snap["error"]["code"], json!("provider_unavailable"));
+                }
 
                 let events = rt.run_tool(
                     "observe.events",

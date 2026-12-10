@@ -35,8 +35,12 @@ pub struct ObservationSession {
     pub events: Vec<JsonObject>,
     pub hints: JsonObject,
     pub window_summary: Vec<JsonObject>,
+    pub window_summary_complete: bool,
+    pub last_window_observed_at: Option<std::time::Instant>,
     pub active_window_hash: Option<String>,
     pub last_frame_hash: Option<String>,
+    pub last_frame_window_hash: Option<String>,
+    pub last_frame_observed_at: Option<std::time::Instant>,
     pub screenshots_started: u64,
 }
 
@@ -735,8 +739,12 @@ mod tests {
             events: Vec::new(),
             hints: JsonObject::new(),
             window_summary: Vec::new(),
+            window_summary_complete: false,
+            last_window_observed_at: None,
             active_window_hash: None,
             last_frame_hash: None,
+            last_frame_window_hash: None,
+            last_frame_observed_at: None,
             screenshots_started: 0,
         });
         for i in 0..(MAX_SESSIONS + 5) {
@@ -750,8 +758,12 @@ mod tests {
                 events: Vec::new(),
                 hints: JsonObject::new(),
                 window_summary: Vec::new(),
+                window_summary_complete: false,
+                last_window_observed_at: None,
                 active_window_hash: None,
                 last_frame_hash: None,
+                last_frame_window_hash: None,
+                last_frame_observed_at: None,
                 screenshots_started: 0,
             });
         }
