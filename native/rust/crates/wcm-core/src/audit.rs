@@ -21,6 +21,50 @@ pub fn audit_log_path(env: &RuntimeEnv) -> PathBuf {
     runtime_dir(env).join("audit.jsonl")
 }
 
+fn is_sensitive_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "authorization"
+            | "bearer"
+            | "cookie"
+            | "setcookie"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "clientsecret"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "apikey"
+            | "privatekey"
+            | "credential"
+            | "credentials"
+    )
+}
+
+pub fn redact_sensitive_value(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = JsonObject::new();
+            for (k, v) in map {
+                if is_sensitive_key(&k) {
+                    out.insert(k, json!("[REDACTED]"));
+                } else {
+                    out.insert(k, redact_sensitive_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_sensitive_value).collect()),
+        other => other,
+    }
+}
+
 pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<JsonObject, String> {
     let path = audit_log_path(env);
     if let Some(parent) = path.parent() {
@@ -32,15 +76,20 @@ pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<Js
     if !record.contains_key("outcome") {
         record.insert("outcome".to_string(), json!("success"));
     }
+    let sanitized = match redact_sensitive_value(Value::Object(record)) {
+        Value::Object(obj) => obj,
+        _ => JsonObject::new(),
+    };
 
-    let line = serde_json::to_string(&record).map_err(|e| format!("serialize audit failed: {e}"))?;
+    let line =
+        serde_json::to_string(&sanitized).map_err(|e| format!("serialize audit failed: {e}"))?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("open audit log failed: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("write audit log failed: {e}"))?;
-    Ok(record)
+    Ok(sanitized)
 }
 
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
@@ -131,4 +180,57 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
     data.insert("scanned".to_string(), json!(scanned));
     data.insert("records".to_string(), Value::Array(matched));
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_and_query_audit_redacts_secrets_and_filters_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "wcm-audit-unit-{}",
+            trace_id()
+        ));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+
+        let mut rec1 = JsonObject::new();
+        rec1.insert("action".to_string(), json!("workflow.run"));
+        rec1.insert("planId".to_string(), json!("plan_abc"));
+        rec1.insert("idempotencyKey".to_string(), json!("idem_1"));
+        rec1.insert("maxOutputTokens".to_string(), json!(512));
+        rec1.insert("authorization".to_string(), json!("Bearer super-secret"));
+        rec1.insert(
+            "summary".to_string(),
+            json!({ "api_key": "k-123", "nested": [{ "password": "pw", "safe": "ok" }] }),
+        );
+        let written = write_audit_record(&env, rec1).unwrap();
+        assert_eq!(written["authorization"], json!("[REDACTED]"));
+        assert_eq!(written["idempotencyKey"], json!("idem_1"));
+        assert_eq!(written["maxOutputTokens"], json!(512));
+        assert_eq!(written["summary"]["api_key"], json!("[REDACTED]"));
+        assert_eq!(written["summary"]["nested"][0]["password"], json!("[REDACTED]"));
+        assert_eq!(written["summary"]["nested"][0]["safe"], json!("ok"));
+
+        let mut q = JsonObject::new();
+        q.insert("planId".to_string(), json!("plan_abc"));
+        q.insert("includeSummary".to_string(), json!(false));
+        let res_no_sum = query_audit_records(&env, &q);
+        assert_eq!(res_no_sum["count"], json!(1));
+        assert!(res_no_sum["records"][0].get("summary").is_none());
+
+        q.insert("includeSummary".to_string(), json!(true));
+        let res_with_sum = query_audit_records(&env, &q);
+        assert_eq!(res_with_sum["count"], json!(1));
+        assert_eq!(
+            res_with_sum["records"][0]["summary"]["api_key"],
+            json!("[REDACTED]")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

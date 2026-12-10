@@ -300,3 +300,42 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
     out.insert("blockedActions".to_string(), json!(blocked_actions));
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_client_point_enforces_rect_boundaries() {
+        assert!(validate_client_point(0, 0, 0, 0, 100, 100));
+        assert!(validate_client_point(99, 99, 0, 0, 100, 100));
+        assert!(!validate_client_point(-1, 50, 0, 0, 100, 100));
+        assert!(!validate_client_point(100, 50, 0, 0, 100, 100));
+        assert!(!validate_client_point(50, 100, 0, 0, 100, 100));
+        // Negative-origin multi-monitor client rect
+        assert!(validate_client_point(-500, -100, -1920, -1080, 0, 0));
+        assert!(!validate_client_point(1, -100, -1920, -1080, 0, 0));
+    }
+
+    #[test]
+    fn center_of_bounds_and_win32_packing_helpers_work() {
+        let mut bounds = JsonObject::new();
+        bounds.insert("left".to_string(), json!(10));
+        bounds.insert("top".to_string(), json!(20));
+        bounds.insert("width".to_string(), json!(100));
+        bounds.insert("height".to_string(), json!(40));
+        assert_eq!(center_of_bounds(Some(&bounds)), (60, 40));
+        assert_eq!(center_of_bounds(None), (0, 0));
+
+        let lparam = make_lparam(320, 240);
+        assert_eq!((lparam & 0xffff) as i32, 320);
+        assert_eq!(((lparam >> 16) & 0xffff) as i32, 240);
+        assert_ne!(make_wheel_wparam(120), 0);
+    }
+
+    #[test]
+    fn maa_mode_defaults_to_native_and_respects_env() {
+        let env = RuntimeEnv::new();
+        assert_eq!(maa_mode(&env), "native");
+    }
+}

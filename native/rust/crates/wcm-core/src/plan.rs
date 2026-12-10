@@ -363,3 +363,70 @@ pub fn build_workflow_plan(args: &JsonObject) -> Result<WorkflowPlan, String> {
         applied_patch_count,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_json_and_plan_id_are_key_order_independent() {
+        let a = json!({ "b": 1, "a": { "z": true, "m": [1, 2] } });
+        let b = json!({ "a": { "m": [1, 2], "z": true }, "b": 1 });
+        assert_eq!(stable_json(&a), stable_json(&b));
+        assert_eq!(plan_id(&a), plan_id(&b));
+    }
+
+    #[test]
+    fn plan_diff_builds_structured_mismatch_and_match_evidence() {
+        let tools = vec!["observe.snapshot".to_string()];
+        let fields = vec!["steps".to_string()];
+        let mismatch = plan_diff(
+            "changed",
+            "workflow.run",
+            "plan_curr",
+            "plan_old",
+            "idem_1",
+            &tools,
+            &fields,
+            "plan changed",
+            "expectedPlanId",
+            json!("plan_curr"),
+            true,
+        );
+        assert_eq!(mismatch["status"], json!("changed"));
+        assert_eq!(mismatch["changed"], json!(true));
+        assert_eq!(mismatch["currentPlanId"], json!("plan_curr"));
+        assert_eq!(mismatch["expectedPlanId"], json!("plan_old"));
+        assert_eq!(mismatch["idempotencyBindingAffected"], json!(true));
+        assert_eq!(mismatch["nextInputFeasible"], json!(true));
+
+        let matched = plan_diff(
+            "matched",
+            "workflow.run",
+            "plan_curr",
+            "plan_curr",
+            "idem_1",
+            &tools,
+            &fields,
+            "matched",
+            "",
+            Value::Null,
+            false,
+        );
+        assert_eq!(matched["status"], json!("matched"));
+        assert_eq!(matched["changed"], json!(false));
+    }
+
+    #[test]
+    fn workflow_allowlist_and_empty_steps_validation() {
+        assert!(is_workflow_allowlisted("observe.snapshot"));
+        assert!(is_workflow_allowlisted("exec.run"));
+        assert!(is_workflow_allowlisted("automation.step"));
+        assert!(!is_workflow_allowlisted("workflow.run"));
+        assert!(!is_workflow_allowlisted("nonexistent.tool"));
+        let mut args = JsonObject::new();
+        args.insert("steps".to_string(), json!([]));
+        let err = build_workflow_plan(&args).unwrap_err();
+        assert!(!err.is_empty());
+    }
+}

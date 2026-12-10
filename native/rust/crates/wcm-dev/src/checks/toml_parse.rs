@@ -195,3 +195,39 @@ fn parse_toml_table_path(raw: &str) -> Result<Vec<String>, String> {
     }
     Ok(parts)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_codex_toml_entry_handles_comments_quotes_and_missing_section() {
+        let missing = "[mcp_servers.other]\ncommand = \"foo\"\n";
+        assert!(parse_codex_toml_entry(missing).unwrap().is_none());
+
+        let with_comments = r#"
+# Leading comment
+[mcp_servers.windows-control-mcp]
+command = "C:\\tools\\windows-control-mcp.exe" # trailing comment
+args = ["--stdio", "--flag=a#b"]
+[mcp_servers.windows-control-mcp.env]
+WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
+"#;
+        let entry = parse_codex_toml_entry(with_comments).unwrap().unwrap();
+        assert_eq!(
+            entry.get("command").and_then(Value::as_str),
+            Some("C:\\tools\\windows-control-mcp.exe")
+        );
+        let args = entry.get("args").and_then(Value::as_array).unwrap();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].as_str(), Some("--flag=a#b"));
+        assert_eq!(
+            entry
+                .get("env")
+                .and_then(Value::as_object)
+                .and_then(|e| e.get("WINDOWS_CONTROL_MCP_PROFILE"))
+                .and_then(Value::as_str),
+            Some("desktop-auto")
+        );
+    }
+}
