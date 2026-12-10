@@ -2,8 +2,8 @@
 //!
 //! Dispatches mouse actions (click, right-click, middle-click, double-click, long-press,
 //! smooth drag, hover, vertical/horizontal scroll) and keyboard/Unicode text input directly
-//! to a target window or child control `HWND` via Win32 messages without moving the physical
-//! mouse cursor or stealing foreground focus.
+//! to a target window or child control `HWND` via Win32 messages, without global input or
+//! cursor APIs. Application acceptance and observed session effects require validation.
 
 use serde_json::json;
 
@@ -295,6 +295,8 @@ mod imp {
             payload.insert("provider".to_string(), json!("windows-rust"));
             payload.insert("mode".to_string(), json!("rust-win32-bg"));
             payload.insert("code".to_string(), json!("permission_boundary"));
+            payload.insert("dispatched".to_string(), serde_json::Value::Null);
+            payload.insert("partialDispatchPossible".to_string(), json!(true));
             payload.insert(
                 "message".to_string(),
                 json!(format!("PostMessageW(0x{msg:04x}) rejected: {e}")),
@@ -406,13 +408,13 @@ mod imp {
         window_handle_hash: &str,
         target_hwnd: HWND,
         before_fg: HWND,
-        _before_cursor: Option<POINT>,
+        before_cursor: Option<POINT>,
     ) -> JsonObject {
-        let after_fg = unsafe { GetForegroundWindow() };
-        // Only flag foregroundChanged if our target window itself stole focus; user-driven
-        // mouse movement or window switches during a background drag/long-press are expected.
-        let foreground_changed = after_fg == target_hwnd && before_fg != target_hwnd;
-        let background_safe = !foreground_changed;
+        let before = crate::providers::window::SessionSnapshot {
+            foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
+            cursor: before_cursor.map(|point| (point.x, point.y)),
+        };
+        let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -423,10 +425,13 @@ mod imp {
             "resolvedChildHash".to_string(),
             json!(hash_handle_from_hwnd(target_hwnd)),
         );
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(foreground_changed));
+        out.insert("pointerMoved".to_string(), json!(observation.cursor_preserved.map(|preserved| !preserved)));
+        out.insert("foregroundChanged".to_string(), json!(observation.foreground_preserved.map(|preserved| !preserved)));
+        out.insert("dispatched".to_string(), json!(true));
+        out.insert("verified".to_string(), json!(false));
         out.insert("keyboardInput".to_string(), json!(false));
-        attach_bg_observability(&mut out, "win32-bg-message", background_safe, None, false);
+        attach_bg_observability(&mut out, "win32-bg-message", true, None, false);
+        observation.attach(&mut out, true);
         out
     }
 
@@ -926,6 +931,69 @@ pub use imp::{
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    struct TestWindow(windows::Win32::Foundation::HWND);
+
+    #[cfg(windows)]
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
+    #[cfg(windows)]
+    struct LiveTestResources {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        files: Vec<std::path::PathBuf>,
+    }
+
+    #[cfg(windows)]
+    impl LiveTestResources {
+        fn temp_image(&mut self, label: &str) -> std::path::PathBuf {
+            let path = std::env::temp_dir().join(format!("wcm-{label}-{}.png", crate::result::trace_id()));
+            self.files.push(path.clone());
+            path
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for LiveTestResources {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            for path in &self.files {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_live_session_preserved(
+        before: crate::providers::window::SessionSnapshot,
+        payload: &crate::types::JsonObject,
+    ) {
+        let after = crate::providers::window::SessionSnapshot::capture();
+        assert!(before.foreground.is_some(), "desktop foreground sample unavailable");
+        assert!(before.cursor.is_some(), "desktop cursor sample unavailable");
+        assert_eq!(after, before, "user session changed during live check: payload={payload:?}");
+        assert_eq!(payload.get("foregroundPreserved"), Some(&json!(true)), "{payload:?}");
+        assert_eq!(payload.get("cursorPreserved"), Some(&json!(true)), "{payload:?}");
+        assert_eq!(payload.get("backgroundSafe"), Some(&json!(true)), "{payload:?}");
+    }
+
+    #[cfg(windows)]
+    fn last_input_tick() -> Option<u32> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    }
+
     #[test]
     fn pack_lparam_xy_handles_positive_and_negative_coords() {
         let pos = pack_lparam_xy(320, 240);
@@ -996,7 +1064,7 @@ mod tests {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows::Win32::Graphics::Gdi::{COLOR_ACTIVECAPTION, HBRUSH};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DispatchMessageW,
             GetCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
             RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -1036,7 +1104,7 @@ mod tests {
         let before_fg = unsafe { GetForegroundWindow() };
         let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
         let mut before_cursor = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut before_cursor) };
+        unsafe { GetCursorPos(&mut before_cursor) }.unwrap();
 
         let (tx, rx) = mpsc::channel::<isize>();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1075,6 +1143,7 @@ mod tests {
                 let _ = tx.send(0);
                 return;
             };
+            let _window_guard = TestWindow(hwnd);
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             let _ = unsafe {
                 SetWindowPos(
@@ -1096,8 +1165,8 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            let _ = unsafe { DestroyWindow(hwnd) };
         });
+        let mut resources = LiveTestResources { stop, worker: Some(handle), files: Vec::new() };
 
         let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(raw, 0, "failed to create background test window");
@@ -1125,11 +1194,17 @@ mod tests {
 
         // Also verify background screenshot capture (WGC + D3D11 or PrintWindow fallback)
         // does not steal focus.
-        let tmp = std::env::temp_dir().join(format!("wcm-bg-live-{}.png", std::process::id()));
+        let tmp = resources.temp_image("bg-live");
+        let before_shot = crate::providers::window::SessionSnapshot::capture();
+        let input_before = last_input_tick();
         let shot = crate::providers::screenshot::screenshot_capture(&hash, &tmp).unwrap();
+        let after_shot = crate::providers::window::SessionSnapshot::capture();
+        let input_after = last_input_tick();
+        assert_eq!(after_shot, before_shot,
+            "session changed during screenshot; last input ticks: {input_before:?} -> {input_after:?}");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(shot.get("ok"), Some(&json!(true)));
-        assert_eq!(shot.get("backgroundSafe"), Some(&json!(true)));
+        assert_live_session_preserved(before_shot, &shot);
 
         thread::sleep(Duration::from_millis(60));
 
@@ -1138,11 +1213,15 @@ mod tests {
             after_fg, hwnd,
             "background test window must never become the foreground window"
         );
-        let _ = (before_fg, before_cursor);
+        assert_eq!(after_fg, before_fg, "foreground changed during background input suite");
+        let mut after_cursor = POINT::default();
+        unsafe { GetCursorPos(&mut after_cursor) }.unwrap();
+        assert_eq!((after_cursor.x, after_cursor.y), (before_cursor.x, before_cursor.y));
+        assert_eq!(shot.get("foregroundPreserved"), Some(&json!(true)));
+        assert_eq!(shot.get("cursorPreserved"), Some(&json!(true)));
 
         let recorded = log.lock().unwrap().clone();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = handle.join();
+        drop(resources);
 
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONDOWN));
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONUP));
@@ -1168,12 +1247,12 @@ mod tests {
             PAINTSTRUCT,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
             GetForegroundWindow, HWND_BOTTOM, HWND_TOP, MSG, PM_REMOVE, PeekMessageW,
-            RegisterClassW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-            WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-            WS_VISIBLE, GWLP_USERDATA, GetWindowLongPtrW,
+            WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WS_EX_NOACTIVATE, GWLP_USERDATA, GetWindowLongPtrW, IsIconic,
         };
         use windows::core::PCWSTR;
 
@@ -1262,10 +1341,10 @@ mod tests {
 
             let target_hwnd = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
+                    WS_EX_NOACTIVATE,
                     PCWSTR(class_name.as_ptr()),
                     PCWSTR(target_title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    WS_OVERLAPPEDWINDOW,
                     140,
                     140,
                     320,
@@ -1275,14 +1354,15 @@ mod tests {
                     Some(hinst),
                     None,
                 )
-                .unwrap_or_default()
+                .expect("create target test window")
             };
+            let _target_guard = TestWindow(target_hwnd);
             let occluder_hwnd = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
+                    WS_EX_NOACTIVATE,
                     PCWSTR(class_name.as_ptr()),
                     PCWSTR(occluder_title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    WS_OVERLAPPEDWINDOW,
                     140,
                     140,
                     320,
@@ -1292,8 +1372,9 @@ mod tests {
                     Some(hinst),
                     None,
                 )
-                .unwrap_or_default()
+                .expect("create occluder test window")
             };
+            let _occluder_guard = TestWindow(occluder_hwnd);
 
             unsafe {
                 SetWindowLongPtrW(
@@ -1339,9 +1420,8 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            let _ = unsafe { DestroyWindow(occluder_hwnd) };
-            let _ = unsafe { DestroyWindow(target_hwnd) };
         });
+        let mut resources = LiveTestResources { stop, worker: Some(handle), files: Vec::new() };
 
         let (target_raw, occluder_raw) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(target_raw, 0);
@@ -1351,15 +1431,21 @@ mod tests {
         thread::sleep(Duration::from_millis(120));
 
         // Acceptance Criterion 1: Occluded window capture returns target (GREEN), not occluder (RED).
-        let tmp1 = std::env::temp_dir().join(format!("wcm-accept-1-{}.png", std::process::id()));
+        let tmp1 = resources.temp_image("accept-1");
+        let before_capture = crate::providers::window::SessionSnapshot::capture();
+        let input_before = last_input_tick();
         let cap1 = screenshot_capture_with_options(&target_hash, &tmp1, CaptureOptions::default())
             .expect("occluded capture");
+        let after_capture = crate::providers::window::SessionSnapshot::capture();
+        let input_after = last_input_tick();
+        assert_eq!(after_capture, before_capture,
+            "session changed during occluded capture; last input ticks: {input_before:?} -> {input_after:?}");
         assert_eq!(cap1.get("ok"), Some(&json!(true)));
         assert_eq!(cap1.get("captureReliable"), Some(&json!(true)), "cap1={cap1:?}");
         assert_eq!(cap1.get("backgroundSafe"), Some(&json!(true)), "cap1={cap1:?}");
         assert_eq!(cap1.get("windowStateChanged"), Some(&json!(false)), "cap1={cap1:?}");
-        assert!(cap1.get("foregroundPreserved").and_then(serde_json::Value::as_bool).is_some());
-        assert!(cap1.get("cursorPreserved").and_then(serde_json::Value::as_bool).is_some());
+        assert_live_session_preserved(before_capture, &cap1);
+        assert_eq!(cap1.get("route"), Some(&json!("wgc-d3d11")));
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
 
         let img1 = decode_png_bytes(&std::fs::read(&tmp1).unwrap()).unwrap();
@@ -1372,9 +1458,10 @@ mod tests {
             cap1.get("route")
         );
 
-        // Acceptance Criterion 1 + 4: Background click on occluded window with visual verification.
+        // Frame changes are observations; independently check the intended click and target pixels.
         let runtime = Runtime::new(RuntimeEnv::new());
-        let verified_click = runtime.run_tool(
+        let before_click = crate::providers::window::SessionSnapshot::capture();
+        let observed_click = runtime.run_tool(
             "action.interact",
             &json!({
                 "action": "click",
@@ -1387,13 +1474,19 @@ mod tests {
                 "verifyDelayMs": 100
             }),
         );
-        assert_eq!(verified_click.get("ok"), Some(&json!(true)));
-        assert_eq!(verified_click["data"]["dispatched"], json!(true));
-        assert_eq!(verified_click["data"]["verified"], json!(true));
+        assert_eq!(observed_click.get("ok"), Some(&json!(true)));
+        assert_eq!(observed_click["data"]["dispatched"], json!(true));
+        assert_eq!(observed_click["data"]["verified"], json!(false));
+        assert_eq!(observed_click["data"]["visualChangeObserved"], json!(true));
+        assert_live_session_preserved(before_click, observed_click["data"].as_object().unwrap());
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 1);
+        let clicked_frame = crate::providers::screenshot::capture_window_rgba(&target_hash).unwrap();
+        let center = (((clicked_frame.height / 2) * clicked_frame.width + clicked_frame.width / 2) * 4) as usize;
+        assert!(clicked_frame.rgba[center + 2] > 150 && clicked_frame.rgba[center] < 80, "expected BLUE target after click");
 
         // Acceptance Criterion 4: Without verifyVisualChange, dispatched=true and verified=false.
+        let before_click = crate::providers::window::SessionSnapshot::capture();
         let unverified_click = runtime.run_tool(
             "action.interact",
             &json!({
@@ -1409,14 +1502,16 @@ mod tests {
         assert_eq!(unverified_click["data"]["dispatched"], json!(true));
         assert_eq!(unverified_click["data"]["verified"], json!(false));
         assert_eq!(unverified_click["data"]["verificationMethod"], json!("none"));
+        assert_live_session_preserved(before_click, unverified_click["data"].as_object().unwrap());
         thread::sleep(Duration::from_millis(50));
         assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 2);
 
         // Acceptance Criterion 2: Minimized window governance (report_only vs background_wake).
-        let _ = unsafe { ShowWindow(target_hwnd, SW_MINIMIZE) };
+        let _ = unsafe { ShowWindow(target_hwnd, SW_SHOWMINNOACTIVE) };
         thread::sleep(Duration::from_millis(80));
 
-        let tmp2 = std::env::temp_dir().join(format!("wcm-accept-2-{}.png", std::process::id()));
+        let tmp2 = resources.temp_image("accept-2");
+        let before_report = crate::providers::window::SessionSnapshot::capture();
         let min_report = screenshot_capture_with_options(
             &target_hash,
             &tmp2,
@@ -1430,7 +1525,9 @@ mod tests {
         assert_eq!(min_report.get("captureReliable"), Some(&json!(false)));
         assert_eq!(min_report.get("degradedReason"), Some(&json!("minimized_no_frame")));
         assert_eq!(min_report.get("windowStateChanged"), Some(&json!(false)));
+        assert_live_session_preserved(before_report, &min_report);
 
+        let before_blocked = crate::providers::window::SessionSnapshot::capture();
         let blocked_min_click = runtime.run_tool(
             "action.interact",
             &json!({
@@ -1446,8 +1543,22 @@ mod tests {
         assert_eq!(blocked_min_click.get("ok"), Some(&json!(false)));
         assert_eq!(blocked_min_click["evidence"]["degradedReason"], json!("minimized_no_frame"));
         assert_eq!(blocked_min_click["evidence"]["windowStateChanged"], json!(false));
+        assert_eq!(blocked_min_click["evidence"]["dispatched"], json!(false));
+        assert_live_session_preserved(before_blocked, blocked_min_click["evidence"].as_object().unwrap());
 
-        let tmp3 = std::env::temp_dir().join(format!("wcm-accept-3-{}.png", std::process::id()));
+        let invalid_min_click = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click", "executionMode": "background",
+                "windowHandleHash": target_hash, "minimizedStrategy": "background_wake"
+            }),
+        );
+        assert_eq!(invalid_min_click["error"]["code"], json!("validation_failed"));
+        assert_eq!(invalid_min_click["evidence"]["minimizedWakeAttempted"], json!(false));
+        assert!(unsafe { IsIconic(target_hwnd) }.as_bool(), "invalid arguments must not wake the target");
+
+        let tmp3 = resources.temp_image("accept-3");
+        let before_wake = crate::providers::window::SessionSnapshot::capture();
         let woken_cap = screenshot_capture_with_options(
             &target_hash,
             &tmp3,
@@ -1462,6 +1573,8 @@ mod tests {
         assert_eq!(woken_cap.get("windowStateChanged"), Some(&json!(true)));
         assert_eq!(woken_cap.get("captureReliable"), Some(&json!(true)));
         assert_eq!(woken_cap.get("backgroundSafe"), Some(&json!(true)));
+        assert_live_session_preserved(before_wake, &woken_cap);
+        assert_eq!(woken_cap.get("route"), Some(&json!("wgc-d3d11")));
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         let img3 = decode_png_bytes(&std::fs::read(&tmp3).unwrap()).unwrap();
         let _ = std::fs::remove_file(&tmp3);
@@ -1473,7 +1586,8 @@ mod tests {
             woken_cap.get("route")
         );
 
-        // Post-wake verified click flips GREEN -> BLUE without stealing focus or cursor.
+        // Post-wake click observes GREEN -> BLUE; intended application state is checked independently.
+        let before_click = crate::providers::window::SessionSnapshot::capture();
         let post_wake_click = runtime.run_tool(
             "action.interact",
             &json!({
@@ -1489,16 +1603,35 @@ mod tests {
         );
         assert_eq!(post_wake_click.get("ok"), Some(&json!(true)));
         assert_eq!(post_wake_click["data"]["dispatched"], json!(true));
-        assert_eq!(post_wake_click["data"]["verified"], json!(true));
+        assert_eq!(post_wake_click["data"]["verified"], json!(false));
+        assert_eq!(post_wake_click["data"]["visualChangeObserved"], json!(true));
+        assert_live_session_preserved(before_click, post_wake_click["data"].as_object().unwrap());
+        assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 3);
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         eprintln!(
-            "[acceptance] occluded_route={:?} woke_route={:?} verified_click_route={:?}",
+            "[acceptance] occluded_route={:?} woke_route={:?} observed_click_route={:?} foreground_preserved=true cursor_preserved=true intended_click_count=3",
             cap1.get("route"),
             woken_cap.get("route"),
             post_wake_click["data"]["verification"]["captureRoute"]
         );
 
-        stop.store(true, AtomicOrdering::Relaxed);
-        let _ = handle.join();
+        // A restore must remain reported when PNG output subsequently fails.
+        let blocked_parent = resources.temp_image("accept-output-blocker");
+        std::fs::write(&blocked_parent, []).unwrap();
+        let _ = unsafe { ShowWindow(target_hwnd, SW_SHOWMINNOACTIVE) };
+        thread::sleep(Duration::from_millis(80));
+        let before_failed_capture = crate::providers::window::SessionSnapshot::capture();
+        let failed_capture = screenshot_capture_with_options(
+            &target_hash, &blocked_parent.join("capture.png"),
+            CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+        ).unwrap_err();
+        assert_eq!(failed_capture.payload["route"], json!("wgc-d3d11"));
+        assert_eq!(failed_capture.payload["captureReliable"], json!(false));
+        assert_eq!(failed_capture.payload["windowStateChanged"], json!(true));
+        assert_eq!(failed_capture.payload["wokeFromMinimized"], json!(true));
+        assert_eq!(failed_capture.payload["captureStage"], json!("output_write"));
+        assert_live_session_preserved(before_failed_capture, &failed_capture.payload);
+        assert!(!unsafe { IsIconic(target_hwnd) }.as_bool());
+        drop(resources);
     }
 }

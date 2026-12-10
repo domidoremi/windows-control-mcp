@@ -16,6 +16,8 @@ pub mod uia;
 pub mod vision;
 pub mod wgc;
 pub mod window;
+#[cfg(windows)]
+mod winrt;
 
 #[derive(Debug, Clone)]
 pub struct ProviderError {

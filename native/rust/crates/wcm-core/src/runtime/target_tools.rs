@@ -58,6 +58,14 @@ impl Runtime {
                         ev.insert("hostTransport".to_string(), json!("in-process"));
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         ev.insert("nativeHostRoute".to_string(), json!(true));
+                        screenshot::copy_capture_evidence(&payload, &mut data);
+                        screenshot::copy_capture_evidence(&payload, &mut ev);
+                        for key in ["searchComplete", "visitedNodes", "maxDepthReached", "truncated", "truncationReason", "providerReadError"] {
+                            if let Some(value) = payload.get(key) {
+                                data.insert(key.to_string(), value.clone());
+                                ev.insert(key.to_string(), value.clone());
+                            }
+                        }
                         success(tool, started_at, data, ev)
                     }
                     Err(err) => self.windows_provider_failure(
@@ -105,11 +113,12 @@ impl Runtime {
                                 data.insert(key.to_string(), v.clone());
                             }
                         }
+                        screenshot::copy_capture_evidence(&payload, &mut data);
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("windows-rust"));
                         ev.insert("mode".to_string(), json!("rust-winrt-ocr"));
                         ev.insert("route".to_string(), json!("winrt-ocr"));
-                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        screenshot::copy_capture_evidence(&payload, &mut ev);
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         if let Some(cr) = payload.get("captureRoute") {
                             ev.insert("captureRoute".to_string(), cr.clone());
@@ -153,11 +162,12 @@ impl Runtime {
                                 data.insert(key.to_string(), v.clone());
                             }
                         }
+                        screenshot::copy_capture_evidence(&payload, &mut data);
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("windows-rust"));
                         ev.insert("mode".to_string(), json!("rust-image-template"));
                         ev.insert("route".to_string(), json!("image-template"));
-                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        screenshot::copy_capture_evidence(&payload, &mut ev);
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         if let Some(cr) = payload.get("captureRoute") {
                             ev.insert("captureRoute".to_string(), cr.clone());
@@ -537,6 +547,68 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        let before_session = window::SessionSnapshot::capture();
+        #[cfg(windows)]
+        let window_hash = args.get("windowHandleHash").and_then(Value::as_str)
+            .filter(|hash| !hash.trim().is_empty()).map(|hash| hash.trim().to_string())
+            .or_else(|| args.get("targetId").and_then(Value::as_str)
+                .and_then(|id| self.get_target(id.trim()))
+                .and_then(|target| target.get("windowHandleHash").and_then(Value::as_str).map(str::to_string)));
+        #[cfg(windows)]
+        let minimized_before = window_hash.as_deref().and_then(window::is_window_minimized);
+        #[cfg(not(windows))]
+        let minimized_before: Option<bool> = None;
+        let mut wake = None;
+        let mut result = self.action_interact_dispatch(tool, started_at, args, &mut wake);
+        #[cfg(windows)]
+        let minimized_after = window_hash.as_deref().and_then(window::is_window_minimized);
+        #[cfg(not(windows))]
+        let minimized_after: Option<bool> = None;
+        let observation = window::SessionSnapshot::capture().observation_since(before_session);
+        let intrusive = args.get("executionMode").and_then(Value::as_str).map(str::trim) == Some("intrusive");
+        let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
+        for key in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                payload.entry("route".to_string()).or_insert(json!("none"));
+                payload.entry("dispatched".to_string()).or_insert(json!(ok));
+                payload.entry("verified".to_string()).or_insert(json!(false));
+                payload.entry("verificationMethod".to_string()).or_insert(json!("none"));
+                payload.entry("captureReliable".to_string()).or_insert(Value::Null);
+                payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
+                if args.get("verifyVisualChange").and_then(Value::as_bool) == Some(true)
+                    && !payload.contains_key("verification")
+                {
+                    payload.insert("verification".to_string(), json!({
+                        "method": "frame-diff-observation", "status": "not_performed",
+                        "verified": false, "visualChangeObserved": null,
+                        "reason": "visual_check_requires_successful_explicit_background_message_dispatch"
+                    }));
+                }
+                payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
+                payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
+                payload.insert("windowStateChanged".to_string(), json!(minimized_before.zip(minimized_after).map(|(a, b)| a != b)));
+                payload.insert("wokeFromMinimized".to_string(), json!(minimized_before == Some(true) && minimized_after == Some(false)));
+                payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+                if let Some(ref wake) = wake {
+                    wake.attach(payload);
+                }
+                let route_safe = !intrusive && payload.get("backgroundSafe")
+                    .and_then(Value::as_bool).unwrap_or(true);
+                observation.attach(payload, route_safe);
+                payload.insert("foregroundChanged".to_string(), json!(observation.foreground_preserved.map(|preserved| !preserved)));
+                payload.insert("pointerMoved".to_string(), json!(observation.cursor_preserved.map(|preserved| !preserved)));
+            }
+        }
+        result
+    }
+
+    fn action_interact_dispatch(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        wake_outcome: &mut Option<window::BackgroundWakeOutcome>,
+    ) -> JsonObject {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -547,6 +619,9 @@ impl Runtime {
             .and_then(Value::as_str)
             .unwrap_or("auto")
             .trim();
+        if !matches!(execution_mode, "auto" | "background" | "semantic" | "intrusive") {
+            return self.validation_failure(tool, started_at, "Unsupported action.interact executionMode.");
+        }
         let timeout_ms = args
             .get("timeoutMs")
             .and_then(Value::as_u64)
@@ -578,7 +653,7 @@ impl Runtime {
             return self.action_interact_intrusive(tool, started_at, action, args, target.as_ref());
         }
 
-        // 2. DOM / CDP route (background-safe for all human-like actions via CDP Input.*).
+        // 2. DOM / CDP route. A protocol acknowledgement is not an outcome assertion.
         if target_route == "dom"
             && let Some(ref t) = target
         {
@@ -594,14 +669,13 @@ impl Runtime {
                     ev.insert("backgroundSafe".to_string(), json!(true));
                     ev.insert("dispatched".to_string(), json!(true));
                     ev.insert("verified".to_string(), json!(false));
+                    ev.insert("verificationMethod".to_string(), json!("cdp_ack_only"));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
-                    tool,
-                    started_at,
-                    &err,
-                    "Verify CDP page connection and target selector, then retry.",
+                Err(err) => self.interaction_provider_failure(
+                    tool, started_at, &err, "cdp-input",
+                    "Inspect CDP state before retrying; the failed request may have partially executed.",
                 ),
             };
         }
@@ -640,61 +714,71 @@ impl Runtime {
                 }
                 _ => None,
             };
-            if let Some(Ok(mut payload)) = semantic_res {
-                payload.insert("route".to_string(), json!("uia-semantic"));
-                payload.insert("backgroundSafe".to_string(), json!(true));
-                payload.insert("dispatched".to_string(), json!(true));
-                payload.insert("verified".to_string(), json!(false));
-                payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
-                payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+            if let Some(semantic_res) = semantic_res {
+                return match semantic_res {
+                    Ok(mut payload) => {
+                        payload.insert("route".to_string(), json!("uia-semantic"));
+                        payload.insert("backgroundSafe".to_string(), json!(true));
+                        payload.insert("dispatched".to_string(), json!(true));
+                        payload.insert("verified".to_string(), json!(false));
+                        payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
+                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        let mut ev = JsonObject::new();
+                        ev.insert("provider".to_string(), json!("windows-rust"));
+                        ev.insert("route".to_string(), json!("uia-semantic"));
+                        ev.insert("executionMode".to_string(), json!(execution_mode));
+                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        ev.insert("dispatched".to_string(), json!(true));
+                        ev.insert("verified".to_string(), json!(false));
+                        ev.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        success(tool, started_at, payload, ev)
+                    }
+                    Err(err) => self.interaction_provider_failure(
+                        tool, started_at, &err, "uia-semantic",
+                        "Inspect UIA state before retrying; no message or system-input fallback was attempted.",
+                    ),
+                };
+            } else {
                 let mut ev = JsonObject::new();
-                ev.insert("provider".to_string(), json!("windows-rust"));
                 ev.insert("route".to_string(), json!("uia-semantic"));
                 ev.insert("executionMode".to_string(), json!(execution_mode));
-                ev.insert("backgroundSafe".to_string(), json!(true));
-                ev.insert("dispatched".to_string(), json!(true));
-                ev.insert("verified".to_string(), json!(false));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return success(tool, started_at, payload, ev);
-            }
-            if execution_mode == "semantic" {
-                let mut ev = JsonObject::new();
-                ev.insert("route".to_string(), json!("uia-semantic"));
-                ev.insert("executionMode".to_string(), json!("semantic"));
+                ev.insert("degradedReason".to_string(), json!("semantic_action_unsupported"));
                 ev.insert("backgroundSafe".to_string(), json!(true));
                 ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 return failure(
                     tool,
                     started_at,
-                    "intrusive_fallback_required",
+                    "provider_unavailable",
                     format!("Semantic UIA route does not support action '{action}' on this target."),
-                    "Retry with executionMode='background' or 'auto' to use Win32 background messages.",
+                    "Select an application-specific route; use explicit background messages only for a compatible application and action.",
                     ev,
                     true,
                 );
             }
         }
 
-        if execution_mode == "semantic" {
+        if execution_mode == "semantic" || execution_mode == "auto" {
             let mut ev = JsonObject::new();
             ev.insert("route".to_string(), json!("none"));
-            ev.insert("executionMode".to_string(), json!("semantic"));
+            ev.insert("executionMode".to_string(), json!(execution_mode));
+            ev.insert("degradedReason".to_string(), json!("semantic_route_unavailable"));
             ev.insert("backgroundSafe".to_string(), json!(true));
             ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
                 started_at,
-                "intrusive_fallback_required",
-                "executionMode='semantic' requires a UIA or DOM targetId.",
-                "Resolve a UIA/DOM target or use executionMode='background' with windowHandleHash.",
+                "provider_unavailable",
+                "No supported semantic route was selected; background messages require explicit executionMode='background'.",
+                "Resolve a UIA/DOM target or select a tested application-specific background route.",
                 ev,
                 true,
             );
         }
 
-        // 4. Background Win32 message route (auto / background).
+        // 4. Explicit background Win32 message route for compatible applications.
         let window_hash = args
             .get("windowHandleHash")
             .and_then(Value::as_str)
@@ -718,6 +802,10 @@ impl Runtime {
 
         #[cfg(windows)]
         {
+            let prepared = match BackgroundAction::parse(action, args, target.as_ref()) {
+                Ok(prepared) => prepared,
+                Err(message) => return self.validation_failure(tool, started_at, &message),
+            };
             let minimized_strategy = args
                 .get("minimizedStrategy")
                 .and_then(Value::as_str)
@@ -738,31 +826,23 @@ impl Runtime {
                 .unwrap_or(0.001)
                 .clamp(0.0001, 1.0);
 
-            let before_cursor = window::cursor_pos();
-            let before_fg = window::foreground_hwnd_raw();
-            let mut woke_from_minimized = false;
-            let mut wake_fg_preserved = true;
-
             if window::is_window_minimized(window_hash) == Some(true) {
                 if minimized_strategy == "background_wake" {
-                    if let Some(wake) = window::wake_window_by_hash_background(window_hash) {
-                        woke_from_minimized = wake.applied;
-                        wake_fg_preserved = wake.foreground_preserved;
-                        if wake.applied {
+                    let safe = if let Some(wake) = window::wake_window_by_hash_background(window_hash) {
+                        let safe = wake.safe_to_continue();
+                        *wake_outcome = Some(wake);
+                        if safe {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
-                    }
-                    if window::is_window_minimized(window_hash) == Some(true) {
+                        safe
+                    } else {
+                        false
+                    };
+                    if !safe || window::is_window_minimized(window_hash) != Some(false) {
                         let mut ev = JsonObject::new();
                         ev.insert("route".to_string(), json!("none"));
                         ev.insert("degradedReason".to_string(), json!("minimized_wake_failed"));
-                        ev.insert("windowStateChanged".to_string(), json!(false));
-                        ev.insert("wokeFromMinimized".to_string(), json!(false));
-                        ev.insert("foregroundPreserved".to_string(), json!(wake_fg_preserved));
-                        ev.insert(
-                            "cursorPreserved".to_string(),
-                            json!(before_cursor == window::cursor_pos()),
-                        );
+                        ev.insert("backgroundSafe".to_string(), json!(false));
                         ev.insert("dispatched".to_string(), json!(false));
                         ev.insert("verified".to_string(), json!(false));
                         ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
@@ -771,7 +851,7 @@ impl Runtime {
                             tool,
                             started_at,
                             "provider_unavailable",
-                            "Background wake did not restore the minimized target window.",
+                            "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
                             "Verify window state or use an application-specific API or isolated session.",
                             ev,
                             true,
@@ -781,10 +861,6 @@ impl Runtime {
                     let mut ev = JsonObject::new();
                     ev.insert("route".to_string(), json!("none"));
                     ev.insert("degradedReason".to_string(), json!("minimized_no_frame"));
-                    ev.insert("windowStateChanged".to_string(), json!(false));
-                    ev.insert("wokeFromMinimized".to_string(), json!(false));
-                    ev.insert("foregroundPreserved".to_string(), json!(true));
-                    ev.insert("cursorPreserved".to_string(), json!(true));
                     ev.insert("dispatched".to_string(), json!(false));
                     ev.insert("verified".to_string(), json!(false));
                     ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
@@ -801,225 +877,51 @@ impl Runtime {
                 }
             }
 
-            let baseline_frame = if verify_visual {
-                screenshot::capture_window_rgba(window_hash).ok()
-            } else {
-                None
-            };
+            let baseline_frame = verify_visual.then(|| screenshot::capture_window_rgba(window_hash));
 
             let coord_space = bg_input::CoordSpace::parse(
                 args.get("coordSpace").and_then(Value::as_str),
             );
-            let button = if action == "rightClick" {
-                bg_input::MouseButton::Right
-            } else {
-                bg_input::MouseButton::parse(args.get("button").and_then(Value::as_str))
-            };
-            let point = extract_point_from_args_or_target(args, target.as_ref());
-
-            let bg_result = match action {
-                "click" | "rightClick" => {
-                    let Some((x, y)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(click) requires x/y or a targetId with bounds.",
-                        );
-                    };
-                    bg_input::bg_click(window_hash, x, y, coord_space, button)
-                }
-                "doubleClick" => {
-                    let Some((x, y)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(doubleClick) requires x/y or a targetId with bounds.",
-                        );
-                    };
-                    bg_input::bg_double_click(window_hash, x, y, coord_space, button)
-                }
-                "longPress" => {
-                    let Some((x, y)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(longPress) requires x/y or a targetId with bounds.",
-                        );
-                    };
-                    let duration_ms = args
-                        .get("durationMs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(500);
-                    bg_input::bg_long_press(window_hash, x, y, coord_space, button, duration_ms)
-                }
-                "hover" => {
-                    let Some((x, y)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(hover) requires x/y or a targetId with bounds.",
-                        );
-                    };
-                    bg_input::bg_hover(window_hash, x, y, coord_space)
-                }
-                "drag" => {
-                    let Some((fx, fy)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(drag) requires start x/y or a targetId with bounds.",
-                        );
-                    };
-                    let Some((tx, ty)) = args
-                        .get("toX")
-                        .and_then(Value::as_i64)
-                        .zip(args.get("toY").and_then(Value::as_i64))
-                        .map(|(x, y)| (x as i32, y as i32))
-                    else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(drag) requires numeric toX and toY.",
-                        );
-                    };
-                    let duration_ms = args
-                        .get("durationMs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(150);
-                    let steps = args
-                        .get("steps")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(10) as usize;
-                    bg_input::bg_drag(
-                        window_hash,
-                        fx,
-                        fy,
-                        tx,
-                        ty,
-                        coord_space,
-                        button,
-                        duration_ms,
-                        steps,
-                    )
-                }
-                "scroll" => {
-                    let Some((x, y)) = point else {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(scroll) requires x/y or a targetId with bounds.",
-                        );
-                    };
-                    let dx = args.get("deltaX").and_then(Value::as_i64).unwrap_or(0) as i32;
-                    let dy = args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120) as i32;
-                    bg_input::bg_scroll(window_hash, x, y, coord_space, dx, dy)
-                }
-                "typeText" => {
-                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                    if text.is_empty() {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(typeText) requires non-empty text.",
-                        );
-                    }
-                    bg_input::bg_type_text(window_hash, text)
-                }
-                "pressKey" => {
-                    let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
-                    if key.is_empty() {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(pressKey) requires non-empty key.",
-                        );
-                    }
-                    let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
-                    bg_input::bg_press_key(window_hash, key, hold_ms)
-                }
-                "hotkey" => {
-                    let keys = extract_hotkey_args(args);
-                    if keys.is_empty() {
-                        return self.validation_failure(
-                            tool,
-                            started_at,
-                            "action.interact(hotkey) requires keys array or combo string.",
-                        );
-                    }
-                    bg_input::bg_hotkey(window_hash, &keys)
-                }
-                other => {
-                    return self.validation_failure(
-                        tool,
-                        started_at,
-                        &format!("Unsupported action.interact action: {other}"),
-                    );
-                }
-            };
+            let bg_result = prepared.dispatch(window_hash, coord_space);
 
             match bg_result {
                 Ok(mut payload) => {
-                    let mut verified = false;
                     let mut verification_method = "none";
                     if let Some(baseline) = baseline_frame {
-                        std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
-                        if let Ok(after) = screenshot::capture_window_rgba(window_hash) {
-                            let resized =
-                                after.width != baseline.width || after.height != baseline.height;
-                            let diff = if resized {
-                                vision::FrameDiff {
-                                    changed_pixels: (after.width as u64) * (after.height as u64),
-                                    sampled_pixels: (after.width as u64) * (after.height as u64),
-                                    changed_ratio: 1.0,
-                                    mean_abs_diff: 255.0,
-                                    changed_bounds: Some((0, 0, after.width, after.height)),
+                        let visual_observation = match baseline {
+                            Err(err) => failed_visual_observation("before", &err),
+                            Ok(baseline) => {
+                                std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
+                                match screenshot::capture_window_rgba(window_hash) {
+                                    Ok(after) => frame_diff_observation(&baseline, &after, verify_min_ratio),
+                                    Err(err) => {
+                                        let mut failed = failed_visual_observation("after", &err);
+                                        failed.insert("beforeCapture".to_string(), json!(frame_capture_evidence(&baseline)));
+                                        failed
+                                    }
                                 }
-                            } else {
-                                vision::compute_frame_diff(
-                                    &baseline.rgba,
-                                    &after.rgba,
-                                    after.width,
-                                    after.height,
-                                    16,
-                                )
-                            };
-                            verified = resized || diff.changed_ratio >= verify_min_ratio;
-                            verification_method = "frame-diff";
-                            payload.insert(
-                                "verification".to_string(),
-                                json!({
-                                    "method": "frame-diff",
-                                    "verified": verified,
-                                    "resized": resized,
-                                    "changedRatio": diff.changed_ratio,
-                                    "changedPixels": diff.changed_pixels,
-                                    "captureRoute": after.route,
-                                }),
-                            );
+                            }
+                        };
+                        verification_method = "frame-diff-observation";
+                        payload.insert("captureReliable".to_string(), visual_observation["captureReliable"].clone());
+                        payload.insert("visualChangeObserved".to_string(), visual_observation["visualChangeObserved"].clone());
+                        if visual_observation.get("status").and_then(Value::as_str) == Some("unavailable") {
+                            payload.insert("degradedReason".to_string(), json!("visual_observation_unavailable"));
                         }
+                        payload.insert("verification".to_string(), json!(visual_observation));
                     }
 
-                    let foreground_preserved =
-                        wake_fg_preserved && before_fg == window::foreground_hwnd_raw();
-                    let cursor_preserved = before_cursor == window::cursor_pos();
                     payload.insert("dispatched".to_string(), json!(true));
-                    payload.insert("verified".to_string(), json!(verified));
+                    payload.insert("verified".to_string(), json!(false));
                     payload.insert("verificationMethod".to_string(), json!(verification_method));
-                    payload.insert("windowStateChanged".to_string(), json!(woke_from_minimized));
-                    payload.insert("wokeFromMinimized".to_string(), json!(woke_from_minimized));
-                    payload.insert("foregroundPreserved".to_string(), json!(foreground_preserved));
-                    payload.insert("cursorPreserved".to_string(), json!(cursor_preserved));
+                    payload.entry("degradedReason".to_string()).or_insert(json!("background_message_acceptance_unverified"));
 
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
                     ev.insert("dispatched".to_string(), json!(true));
-                    ev.insert("verified".to_string(), json!(verified));
+                    ev.insert("verified".to_string(), json!(false));
                     ev.insert("verificationMethod".to_string(), json!(verification_method));
-                    ev.insert("windowStateChanged".to_string(), json!(woke_from_minimized));
-                    ev.insert("wokeFromMinimized".to_string(), json!(woke_from_minimized));
-                    ev.insert("foregroundPreserved".to_string(), json!(foreground_preserved));
-                    ev.insert("cursorPreserved".to_string(), json!(cursor_preserved));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     for key in [
                         "route",
@@ -1028,6 +930,9 @@ impl Runtime {
                         "intrusiveFallbackRequired",
                         "pointerMoved",
                         "foregroundChanged",
+                        "captureReliable",
+                        "visualChangeObserved",
+                        "verification",
                     ] {
                         if let Some(v) = payload.get(key) {
                             ev.insert(key.to_string(), v.clone());
@@ -1035,18 +940,34 @@ impl Runtime {
                     }
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
-                    tool,
-                    started_at,
-                    &err,
-                    "Verify windowHandleHash with window.list; if blocked by UIPI, run with matching privilege or explicit intrusive mode.",
-                ),
+                Err(err) => {
+                    let mut result = self.interaction_provider_failure(
+                        tool, started_at, &err, "win32-bg-message",
+                        "Inspect target state before retrying: some messages may already be queued. Use an application-specific API or an isolated session if this route is incompatible.",
+                    );
+                    if let Some(baseline) = baseline_frame
+                        && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+                    {
+                        let verification = match baseline {
+                            Err(err) => failed_visual_observation("before", &err),
+                            Ok(baseline) => {
+                                let mut verification = JsonObject::new();
+                                verification.insert("status".to_string(), json!("not_performed"));
+                                verification.insert("reason".to_string(), json!("action_dispatch_failed"));
+                                verification.insert("beforeCapture".to_string(), json!(frame_capture_evidence(&baseline)));
+                                verification
+                            }
+                        };
+                        evidence.insert("verification".to_string(), json!(verification));
+                    }
+                    result
+                },
             }
         }
 
         #[cfg(not(windows))]
         {
-            let _ = (action, window_hash);
+            let _ = (action, window_hash, wake_outcome);
             let mut ev = JsonObject::new();
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             failure(
@@ -1059,6 +980,24 @@ impl Runtime {
                 false,
             )
         }
+    }
+
+    fn interaction_provider_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        err: &crate::providers::ProviderError,
+        route: &str,
+        next_action: &str,
+    ) -> JsonObject {
+        let mut err = err.clone();
+        err.payload.insert("route".to_string(), json!(route));
+        err.payload.entry("degradedReason".to_string()).or_insert(json!("provider_action_failed"));
+        err.payload.entry("dispatched".to_string()).or_insert(Value::Null);
+        err.payload.insert("partialDispatchPossible".to_string(), json!(true));
+        err.payload.insert("verified".to_string(), json!(false));
+        err.payload.insert("fallbackAttempted".to_string(), json!(false));
+        self.windows_provider_failure(tool, started_at, &err, next_action)
     }
 
     fn action_interact_intrusive(
@@ -1131,21 +1070,27 @@ fn extract_point_from_args_or_target(
     args: &JsonObject,
     target: Option<&JsonObject>,
 ) -> Option<(i32, i32)> {
-    if let (Some(x), Some(y)) = (
-        args.get("x").and_then(Value::as_i64),
-        args.get("y").and_then(Value::as_i64),
-    ) {
-        return Some((x as i32, y as i32));
+    if args.contains_key("x") || args.contains_key("y") {
+        return Some((
+            i32::try_from(args.get("x")?.as_i64()?).ok()?,
+            i32::try_from(args.get("y")?.as_i64()?).ok()?,
+        ));
     }
     if let Some(bounds) = target
         .and_then(|t| t.get("bounds"))
         .and_then(Value::as_object)
     {
-        let left = bounds.get("left").and_then(Value::as_i64).unwrap_or(0);
-        let top = bounds.get("top").and_then(Value::as_i64).unwrap_or(0);
-        let width = bounds.get("width").and_then(Value::as_i64).unwrap_or(0);
-        let height = bounds.get("height").and_then(Value::as_i64).unwrap_or(0);
-        return Some(((left + width / 2) as i32, (top + height / 2) as i32));
+        let left = bounds.get("left")?.as_i64()?;
+        let top = bounds.get("top")?.as_i64()?;
+        let width = bounds.get("width")?.as_i64()?;
+        let height = bounds.get("height")?.as_i64()?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        return Some((
+            i32::try_from(left.checked_add(width / 2)?).ok()?,
+            i32::try_from(top.checked_add(height / 2)?).ok()?,
+        ));
     }
     None
 }
@@ -1164,4 +1109,225 @@ fn extract_hotkey_args(args: &JsonObject) -> Vec<String> {
         return bg_input::parse_hotkey_combo(combo);
     }
     Vec::new()
+}
+
+#[cfg(windows)]
+enum BackgroundAction<'a> {
+    Click(i32, i32, bg_input::MouseButton, bool),
+    LongPress(i32, i32, bg_input::MouseButton, u64),
+    Hover(i32, i32),
+    Drag((i32, i32), (i32, i32), bg_input::MouseButton, u64, usize),
+    Scroll(i32, i32, i32, i32),
+    TypeText(&'a str),
+    PressKey(&'a str, u64),
+    Hotkey(Vec<String>),
+}
+
+#[cfg(windows)]
+impl<'a> BackgroundAction<'a> {
+    /// Prepare inputs before any wake or dispatch changes the target window.
+    fn parse(action: &str, args: &'a JsonObject, target: Option<&JsonObject>) -> Result<Self, String> {
+        let point = || extract_point_from_args_or_target(args, target).ok_or_else(|| {
+            format!("action.interact({action}) requires i32 x/y or non-empty target bounds.")
+        });
+        let button = if action == "rightClick" {
+            bg_input::MouseButton::Right
+        } else {
+            bg_input::MouseButton::parse(args.get("button").and_then(Value::as_str))
+        };
+        let duration = |default| args.get("durationMs").and_then(Value::as_u64).unwrap_or(default);
+        match action {
+            "click" | "rightClick" | "doubleClick" => {
+                let (x, y) = point()?;
+                Ok(Self::Click(x, y, button, action == "doubleClick"))
+            }
+            "longPress" => {
+                let (x, y) = point()?;
+                Ok(Self::LongPress(x, y, button, duration(500)))
+            }
+            "hover" => {
+                let (x, y) = point()?;
+                Ok(Self::Hover(x, y))
+            }
+            "drag" => {
+                let start = point()?;
+                let end = args.get("toX").and_then(Value::as_i64)
+                    .zip(args.get("toY").and_then(Value::as_i64))
+                    .and_then(|(x, y)| i32::try_from(x).ok().zip(i32::try_from(y).ok()))
+                    .ok_or("action.interact(drag) requires i32 toX and toY.")?;
+                let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(10).clamp(1, 200) as usize;
+                Ok(Self::Drag(start, end, button, duration(150), steps))
+            }
+            "scroll" => {
+                let (x, y) = point()?;
+                let dx = i32::try_from(args.get("deltaX").and_then(Value::as_i64).unwrap_or(0))
+                    .map_err(|_| "deltaX must fit i32.")?;
+                let dy = i32::try_from(args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120))
+                    .map_err(|_| "deltaY must fit i32.")?;
+                Ok(Self::Scroll(x, y, dx, dy))
+            }
+            "typeText" => {
+                let text = args.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())
+                    .ok_or("action.interact(typeText) requires non-empty text.")?;
+                Ok(Self::TypeText(text))
+            }
+            "pressKey" => {
+                let key = args.get("key").and_then(Value::as_str).map(str::trim)
+                    .filter(|key| bg_input::parse_virtual_key(key).is_some())
+                    .ok_or("action.interact(pressKey) requires a supported key.")?;
+                Ok(Self::PressKey(key, duration(0)))
+            }
+            "hotkey" => {
+                let keys = extract_hotkey_args(args);
+                if keys.is_empty() || keys.iter().any(|key| bg_input::parse_virtual_key(key).is_none()) {
+                    return Err("action.interact(hotkey) requires supported keys or a combo string.".to_string());
+                }
+                Ok(Self::Hotkey(keys))
+            }
+            _ => Err(format!("Unsupported action.interact action: {action}")),
+        }
+    }
+
+    fn dispatch(self, hash: &str, space: bg_input::CoordSpace) -> Result<JsonObject, crate::providers::ProviderError> {
+        match self {
+            Self::Click(x, y, button, false) => bg_input::bg_click(hash, x, y, space, button),
+            Self::Click(x, y, button, true) => bg_input::bg_double_click(hash, x, y, space, button),
+            Self::LongPress(x, y, button, ms) => bg_input::bg_long_press(hash, x, y, space, button, ms),
+            Self::Hover(x, y) => bg_input::bg_hover(hash, x, y, space),
+            Self::Drag((x, y), (tx, ty), button, ms, steps) => bg_input::bg_drag(hash, x, y, tx, ty, space, button, ms, steps),
+            Self::Scroll(x, y, dx, dy) => bg_input::bg_scroll(hash, x, y, space, dx, dy),
+            Self::TypeText(text) => bg_input::bg_type_text(hash, text),
+            Self::PressKey(key, ms) => bg_input::bg_press_key(hash, key, ms),
+            Self::Hotkey(keys) => bg_input::bg_hotkey(hash, &keys),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn frame_capture_evidence(frame: &screenshot::InMemoryFrame) -> JsonObject {
+    frame.capture_evidence()
+}
+
+#[cfg(windows)]
+fn failed_visual_observation(stage: &str, err: &crate::providers::ProviderError) -> JsonObject {
+    json!({
+        "method": "frame-diff-observation",
+        "status": "unavailable",
+        "stage": stage,
+        "verified": false,
+        "captureReliable": false,
+        "visualChangeObserved": null,
+        "error": { "code": err.code, "message": err.message, "evidence": err.payload }
+    }).as_object().cloned().unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot::InMemoryFrame, min_ratio: f64) -> JsonObject {
+    let resized = before.width != after.width || before.height != after.height;
+    let reliable = !before.all_black && !after.all_black;
+    let diff = (!resized).then(|| vision::compute_frame_diff(&before.rgba, &after.rgba, after.width, after.height, 16));
+    let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_ratio);
+    json!({
+        "method": "frame-diff-observation",
+        "status": if !reliable { "unavailable" } else if changed { "change_observed" } else { "no_change_observed" },
+        "verified": false,
+        "reason": "frame_change_does_not_verify_intended_outcome",
+        "captureReliable": reliable,
+        "visualChangeObserved": reliable.then_some(changed),
+        "resized": resized,
+        "changedRatio": diff.as_ref().map(|diff| diff.changed_ratio),
+        "changedPixels": diff.as_ref().map(|diff| diff.changed_pixels),
+        "captureRoute": after.route,
+        "beforeCapture": frame_capture_evidence(before),
+        "afterCapture": frame_capture_evidence(after)
+    }).as_object().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_mode_does_not_fall_back_to_unselected_window_messages() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let result = runtime.run_tool("action.interact", &json!({
+            "action": "click", "windowHandleHash": "not-a-window", "x": 1, "y": 1
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["evidence"]["route"], json!("none"));
+        assert_eq!(result["evidence"]["dispatched"], json!(false));
+        assert_eq!(result["evidence"]["degradedReason"], json!("semantic_route_unavailable"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_uia_route_retains_error_and_does_not_dispatch_messages() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.set_target("missing-uia", json!({
+            "route": "uia", "windowHandleHash": "not-a-window", "automationId": "synthetic-missing"
+        }).as_object().cloned().unwrap());
+        let result = runtime.run_tool("action.interact", &json!({
+            "action": "click", "targetId": "missing-uia", "executionMode": "auto", "timeoutMs": 50
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["evidence"]["route"], json!("uia-semantic"));
+        assert_eq!(result["evidence"]["fallbackAttempted"], json!(false));
+        assert_eq!(result["evidence"]["dispatched"], Value::Null);
+        assert!(result["error"]["message"].as_str().is_some_and(|message| !message.is_empty()));
+    }
+
+    #[cfg(windows)]
+    fn frame(width: u32, height: u32, color: [u8; 4]) -> screenshot::InMemoryFrame {
+        screenshot::InMemoryFrame {
+            route: "wgc-d3d11", degraded_reason: None, wgc_error: None,
+            wgc_runtime_lifetime: None,
+            width, height, left: 0, top: 0, rgba: color.repeat((width * height) as usize),
+            all_black: false,
+            session_observation: window::SessionObservation::default(),
+            window_minimized_before: Some(false), window_minimized_after: Some(false),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_changes_and_resizes_do_not_verify_intended_actions() {
+        let before = frame(4, 4, [20, 200, 20, 255]);
+        let same = frame_diff_observation(&before, &before, 0.001);
+        assert_eq!(same["visualChangeObserved"], json!(false));
+        assert_eq!(same["verified"], json!(false));
+        let after = frame(4, 4, [20, 20, 240, 255]);
+        let changed = frame_diff_observation(&before, &after, 0.001);
+        assert_eq!(changed["visualChangeObserved"], json!(true));
+        assert_eq!(changed["verified"], json!(false));
+        let resized = frame_diff_observation(&before, &frame(5, 5, [20, 200, 20, 255]), 0.001);
+        assert_eq!(resized["resized"], json!(true));
+        assert_eq!(resized["visualChangeObserved"], json!(true));
+        assert_eq!(resized["verified"], json!(false));
+        assert_eq!(resized["changedRatio"], Value::Null);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_visual_observation_retains_provider_diagnostics() {
+        let mut error = crate::providers::ProviderError::unavailable("synthetic capture failure");
+        error.payload.insert("wgcError".to_string(), json!("synthetic WGC timeout"));
+        let observation = failed_visual_observation("after", &error);
+        assert_eq!(observation["status"], json!("unavailable"));
+        assert_eq!(observation["visualChangeObserved"], Value::Null);
+        assert_eq!(observation["verified"], json!(false));
+        assert_eq!(observation["error"]["message"], json!("synthetic capture failure"));
+        assert_eq!(observation["error"]["evidence"]["wgcError"], json!("synthetic WGC timeout"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_action_is_validated_before_waking_target() {
+        for args in [
+            json!({ "x": 1 }), json!({ "x": 1.5, "y": 2 }), json!({ "x": 2147483648_i64, "y": 2 })
+        ] {
+            assert!(BackgroundAction::parse("click", args.as_object().unwrap(), None).is_err());
+        }
+        assert!(BackgroundAction::parse("pressKey", json!({ "key": "unsupported" }).as_object().unwrap(), None).is_err());
+        assert!(BackgroundAction::parse("click", json!({ "x": -1, "y": 2 }).as_object().unwrap(), None).is_ok());
+    }
 }

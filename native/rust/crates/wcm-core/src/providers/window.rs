@@ -1,3 +1,101 @@
+use serde_json::json;
+
+use crate::types::JsonObject;
+
+/// Endpoint observations of the user's session. Missing samples are not proof of preservation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionSnapshot {
+    pub foreground: Option<isize>,
+    pub cursor: Option<(i32, i32)>,
+}
+
+impl SessionSnapshot {
+    pub fn capture() -> Self {
+        #[cfg(windows)]
+        {
+            let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
+            let foreground = foreground_hwnd_raw();
+            Self {
+                foreground: (foreground != 0).then_some(foreground),
+                cursor: cursor_pos(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::default()
+        }
+    }
+
+    pub fn observation_since(self, before: Self) -> SessionObservation {
+        SessionObservation {
+            foreground_preserved: before.foreground.zip(self.foreground).map(|(a, b)| a == b),
+            cursor_preserved: before.cursor.zip(self.cursor).map(|(a, b)| a == b),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionObservation {
+    pub foreground_preserved: Option<bool>,
+    pub cursor_preserved: Option<bool>,
+}
+
+impl SessionObservation {
+    pub fn attach(self, payload: &mut JsonObject, route_safe: bool) {
+        payload.insert("foregroundPreserved".to_string(), json!(self.foreground_preserved));
+        payload.insert("cursorPreserved".to_string(), json!(self.cursor_preserved));
+        payload.insert(
+            "backgroundSafe".to_string(),
+            json!(route_safe
+                && self.foreground_preserved == Some(true)
+                && self.cursor_preserved == Some(true)),
+        );
+        let reason = if self.foreground_preserved == Some(false) || self.cursor_preserved == Some(false) {
+            Some("user_session_changed_during_operation")
+        } else if self.foreground_preserved.is_none() || self.cursor_preserved.is_none() {
+            Some("user_session_observation_unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            // Endpoint changes do not establish whether the provider or the user caused them.
+            payload.insert("sessionObservationReason".to_string(), json!(reason));
+            payload.entry("degradedReason".to_string()).or_insert_with(|| json!(reason));
+        }
+    }
+}
+
+/// Observed result of a background wake, including failure after the restore has already occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundWakeOutcome {
+    pub was_minimized: bool,
+    pub still_minimized: bool,
+    pub foreground_preserved: Option<bool>,
+    pub applied: bool,
+    pub z_order_lowered: bool,
+    pub error: Option<String>,
+}
+
+impl BackgroundWakeOutcome {
+    pub(crate) fn attach(&self, payload: &mut JsonObject) {
+        payload.insert("minimizedWakeAttempted".to_string(), json!(self.was_minimized));
+        payload.insert("minimizedWakeApplied".to_string(), json!(self.applied));
+        payload.insert("wokeFromMinimized".to_string(), json!(self.applied));
+        payload.insert("windowStateChanged".to_string(), json!(self.applied));
+        payload.insert("zOrderLowered".to_string(), json!(self.z_order_lowered));
+        payload.insert("wakeForegroundPreserved".to_string(), json!(self.foreground_preserved));
+        if let Some(error) = &self.error {
+            payload.insert("wakeError".to_string(), json!(error));
+        }
+    }
+
+    pub(crate) fn safe_to_continue(&self) -> bool {
+        !self.still_minimized
+            && self.foreground_preserved == Some(true)
+            && (!self.was_minimized || self.z_order_lowered)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::path::Path;
@@ -21,9 +119,12 @@ mod imp {
     use crate::providers::{dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
+    use super::BackgroundWakeOutcome;
 
     struct EnumContext<'a> {
         callback: &'a mut dyn FnMut(HWND) -> bool,
+        stopped: bool,
+        callback_failed: bool,
     }
 
     unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -34,16 +135,32 @@ mod imp {
         let ctx = unsafe { &mut *ptr };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.callback)(hwnd))) {
             Ok(true) => BOOL(1),
-            Ok(false) | Err(_) => BOOL(0),
+            Ok(false) => {
+                ctx.stopped = true;
+                BOOL(0)
+            }
+            Err(_) => {
+                ctx.callback_failed = true;
+                BOOL(0)
+            }
         }
     }
 
-    pub fn enum_top_windows<F: FnMut(HWND) -> bool>(mut callback: F) {
+    pub fn enum_top_windows<F: FnMut(HWND) -> bool>(mut callback: F) -> Result<(), ProviderError> {
         let mut ctx = EnumContext {
             callback: &mut callback,
+            stopped: false,
+            callback_failed: false,
         };
         let lparam = LPARAM((&raw mut ctx) as isize);
-        let _ = unsafe { EnumWindows(Some(enum_windows_proc), lparam) };
+        let result = unsafe { EnumWindows(Some(enum_windows_proc), lparam) };
+        if ctx.callback_failed {
+            Err(ProviderError::unavailable("Window enumeration callback failed."))
+        } else if ctx.stopped {
+            Ok(())
+        } else {
+            result.map_err(|err| ProviderError::unavailable(format!("EnumWindows failed: {err}")))
+        }
     }
 
     pub fn hwnd_raw(hwnd: HWND) -> isize {
@@ -195,15 +312,6 @@ mod imp {
         Some(obj)
     }
 
-    /// Result of attempting a non-intrusive background wake on a minimized window.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct BackgroundWakeOutcome {
-        pub was_minimized: bool,
-        pub still_minimized: bool,
-        pub foreground_preserved: bool,
-        pub applied: bool,
-    }
-
     /// Wake a minimized window without activating or stealing foreground focus by
     /// showing it with `SW_SHOWNOACTIVATE` and placing it at the bottom of the Z-order.
     pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
@@ -213,12 +321,14 @@ mod imp {
             return BackgroundWakeOutcome {
                 was_minimized: false,
                 still_minimized: false,
-                foreground_preserved: true,
+                foreground_preserved: (!before_fg.is_invalid()).then_some(true),
                 applied: false,
+                z_order_lowered: false,
+                error: None,
             };
         }
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-        let _ = unsafe {
+        let lowered = unsafe {
             SetWindowPos(
                 hwnd,
                 Some(HWND_BOTTOM),
@@ -234,8 +344,12 @@ mod imp {
         BackgroundWakeOutcome {
             was_minimized: true,
             still_minimized,
-            foreground_preserved: before_fg == after_fg,
+            foreground_preserved: (!before_fg.is_invalid()).then_some(before_fg)
+                .zip((!after_fg.is_invalid()).then_some(after_fg))
+                .map(|(before, after)| before == after),
             applied: !still_minimized,
+            z_order_lowered: lowered.is_ok(),
+            error: lowered.err().map(|err| format!("SetWindowPos(HWND_BOTTOM) failed: {err}")),
         }
     }
 
@@ -258,7 +372,7 @@ mod imp {
                 return false;
             }
             true
-        });
+        }).ok()?;
         matched
     }
 
@@ -305,26 +419,34 @@ mod imp {
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
         let safe_limit = limit.clamp(1, 200);
         let mut windows: Vec<Value> = Vec::new();
+        let mut truncated = false;
         enum_top_windows(|hwnd| {
-            if windows.len() >= safe_limit {
-                return false;
-            }
             if let Some(info) = window_info(hwnd) {
                 let title = info.get("title").and_then(Value::as_str).unwrap_or("");
                 if !include_untitled && title.trim().is_empty() {
                     return true;
                 }
+                if windows.len() >= safe_limit {
+                    truncated = true;
+                    return false;
+                }
                 windows.push(Value::Object(info));
             }
             true
-        });
+        })?;
         let count = windows.len();
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
+        out.insert("route".to_string(), json!("win32-window-list"));
         out.insert("windows".to_string(), Value::Array(windows));
         out.insert("count".to_string(), json!(count));
+        out.insert("truncated".to_string(), json!(truncated));
+        out.insert("observationCompleted".to_string(), json!(!truncated));
+        out.insert("enumerationScope".to_string(), json!(
+            if include_untitled { "visible_top_level" } else { "visible_titled_top_level" }
+        ));
         Ok(out)
     }
 
@@ -544,7 +666,7 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    BackgroundWakeOutcome, cursor_pos, find_window_by_hash, foreground_hwnd_raw,
+    cursor_pos, find_window_by_hash, foreground_hwnd_raw,
     hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
     wake_window_by_hash_background, window_active, window_focus, window_info,
     window_isolation_inspect, window_list, window_move_to_virtual_desktop, window_rect,
@@ -603,4 +725,64 @@ pub fn window_move_to_virtual_desktop(
     Err(crate::providers::ProviderError::unavailable(
         "Virtual desktop window migration is only available on Windows.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_observations_require_samples_and_preserve_changed_state() {
+        let before = SessionSnapshot { foreground: Some(1), cursor: Some((20, 30)) };
+        let mut payload = JsonObject::new();
+        before.observation_since(before).attach(&mut payload, true);
+        assert_eq!(payload["backgroundSafe"], json!(true));
+        assert_eq!(payload["foregroundPreserved"], json!(true));
+        assert_eq!(payload["cursorPreserved"], json!(true));
+
+        let after = SessionSnapshot { foreground: Some(2), cursor: Some((20, 40)) };
+        after.observation_since(before).attach(&mut payload, true);
+        assert_eq!(payload["backgroundSafe"], json!(false));
+        assert_eq!(payload["foregroundPreserved"], json!(false));
+        assert_eq!(payload["cursorPreserved"], json!(false));
+        assert_eq!(payload["sessionObservationReason"], json!("user_session_changed_during_operation"));
+
+        let mut unknown = JsonObject::new();
+        SessionSnapshot::default().observation_since(SessionSnapshot::default()).attach(&mut unknown, true);
+        assert_eq!(unknown["foregroundPreserved"], serde_json::Value::Null);
+        assert_eq!(unknown["cursorPreserved"], serde_json::Value::Null);
+        assert_eq!(unknown["backgroundSafe"], json!(false));
+    }
+
+    #[test]
+    fn wake_failure_retains_already_changed_window_state() {
+        let wake = BackgroundWakeOutcome {
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
+            applied: true, z_order_lowered: false, error: Some("Z-order failure".to_string()),
+        };
+        assert!(!wake.safe_to_continue());
+        let mut payload = JsonObject::new();
+        wake.attach(&mut payload);
+        assert_eq!(payload["windowStateChanged"], json!(true));
+        assert_eq!(payload["wokeFromMinimized"], json!(true));
+        assert_eq!(payload["zOrderLowered"], json!(false));
+        assert_eq!(payload["wakeError"], json!("Z-order failure"));
+    }
+
+    #[test]
+    fn wake_requires_observed_foreground_preservation() {
+        let mut wake = BackgroundWakeOutcome {
+            was_minimized: true, still_minimized: false, foreground_preserved: None,
+            applied: true, z_order_lowered: true, error: None,
+        };
+        assert!(!wake.safe_to_continue());
+        let mut payload = JsonObject::new();
+        wake.attach(&mut payload);
+        assert_eq!(payload["wakeForegroundPreserved"], serde_json::Value::Null);
+        assert_eq!(payload["wokeFromMinimized"], json!(true));
+        wake.foreground_preserved = Some(false);
+        assert!(!wake.safe_to_continue());
+        wake.foreground_preserved = Some(true);
+        assert!(wake.safe_to_continue());
+    }
 }

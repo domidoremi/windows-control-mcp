@@ -1,7 +1,7 @@
-//! Windows 11 isolated background execution plane:
+//! Windows 11 virtual-desktop metadata and unvalidated routing hints:
 //! - Virtual Desktop query and migration via `IVirtualDesktopManager`
 //! - UI framework classification (Win32, WPF, WinUI 3, UWP, Electron/Chromium, WebView2, Qt, DirectX)
-//! - Structured per-framework background control capability matrix
+//! - An independent input desktop/session execution plane is not implemented here
 
 use serde_json::{Value, json};
 
@@ -116,121 +116,70 @@ pub fn classify_ui_framework(class_name: &str, process_name: &str) -> UiFramewor
     UiFramework::Win32Native
 }
 
-/// Return the structured background-control capability profile for a UI framework.
+/// Return routing candidates, not application-specific compatibility measurements.
 pub fn framework_capabilities(framework: UiFramework) -> JsonObject {
-    let (
-        bg_capture,
-        print_window_fallback,
-        routes,
-        uia_support,
-        bg_message_reliability,
-        cdp_supported,
-        vd_isolation,
-        notes,
-    ) = match framework {
+    let (routes, cdp_candidate, notes) = match framework {
         UiFramework::Win32Native => (
-            "wgc-d3d11",
-            "reliable",
-            vec!["uia", "bg-win32-message", "ocr-visual", "image-template"],
-            "full",
-            "high",
+            vec!["uia", "application-api", "bg-win32-message"],
             false,
-            "supported",
-            "Standard Win32 message loop and UIA tree work reliably in background without focus.",
+            "Inspect UIA patterns; message acceptance must be validated per application and operation.",
         ),
         UiFramework::Wpf => (
-            "wgc-d3d11",
-            "reliable",
-            vec!["uia", "bg-win32-message", "ocr-visual", "image-template"],
-            "full",
-            "medium",
+            vec!["uia", "application-api", "bg-win32-message"],
             false,
-            "supported",
-            "UIA AutomationPeers are primary; WGC captures DirectX-backed WPF composition cleanly.",
+            "Inspect AutomationPeers and rendering behavior; framework classification does not validate capture or input.",
         ),
         UiFramework::WinUI3 => (
-            "wgc-d3d11",
-            "partial",
-            vec!["uia", "bg-win32-message", "ocr-visual", "image-template"],
-            "full",
-            "medium",
+            vec!["uia", "application-api", "bg-win32-message"],
             false,
-            "supported",
-            "WGC + D3D11 is required for reliable visual capture; prefer UIA patterns over raw messages.",
+            "Query exposed UIA patterns and validate target-window WGC capture.",
         ),
         UiFramework::Uwp => (
-            "wgc-d3d11",
-            "partial",
-            vec!["uia", "ocr-visual", "bg-win32-message", "image-template"],
-            "full",
-            "low",
+            vec!["uia", "application-api"],
             false,
-            "supported",
-            "ApplicationFrameHost may suspend background UWP apps; UIA and WGC are primary.",
+            "Report suspension or missing frames; do not assume a minimized application continues rendering.",
         ),
         UiFramework::ElectronChromium => (
-            "wgc-d3d11",
-            "partial",
-            vec!["cdp-dom", "uia", "bg-win32-message", "ocr-visual"],
-            "partial",
-            "medium",
+            vec!["cdp-dom", "uia", "application-api", "bg-win32-message"],
             true,
-            "supported",
-            "Loopback CDP Input.* and DOM selectors provide true zero-focus background control; WGC captures GPU-composited frames.",
+            "CDP requires an exposed loopback endpoint and a selected page; neither CDP availability nor message acceptance follows from the class name.",
         ),
         UiFramework::WebView2 => (
-            "wgc-d3d11",
-            "partial",
-            vec!["cdp-dom", "uia", "bg-win32-message", "ocr-visual"],
-            "partial",
-            "medium",
+            vec!["cdp-dom", "uia", "application-api", "bg-win32-message"],
             true,
-            "supported",
-            "Attach via loopback CDP when remote debugging port is exposed; fallback to UIA/WGC.",
+            "Attach only to an exposed loopback CDP endpoint; inspect the host's UIA support independently.",
         ),
         UiFramework::Qt => (
-            "wgc-d3d11",
-            "reliable",
-            vec!["uia", "bg-win32-message", "ocr-visual", "image-template"],
-            "partial",
-            "medium",
+            vec!["uia", "application-api", "bg-win32-message"],
             false,
-            "supported",
-            "Qt accessibility bridge exposes UIA when enabled; Win32 child messages work for most widgets.",
+            "Inspect the accessibility bridge and validate individual widget actions.",
         ),
         UiFramework::DirectXGame => (
-            "wgc-d3d11",
-            "unreliable",
-            vec![
-                "wgc-d3d11",
-                "image-template",
-                "ocr-visual",
-                "bg-win32-message",
-                "intrusive-sendinput",
-            ],
-            "limited",
-            "low",
+            vec!["application-api", "isolated-session"],
             false,
-            "limited",
-            "DirectX/RawInput titles ignore PostMessage; WGC + template matching is reliable for observation, while intrusive fallback may be required for input.",
+            "Validate capture and input separately. No general RawInput-compatible private message route or isolated execution session is implemented.",
         ),
     };
 
     let mut obj = JsonObject::new();
     obj.insert("framework".to_string(), json!(framework.as_str()));
-    obj.insert("backgroundCapturePrimary".to_string(), json!(bg_capture));
-    obj.insert(
-        "printWindowFallback".to_string(),
-        json!(print_window_fallback),
-    );
+    obj.insert("classificationMethod".to_string(), json!("class-and-process-name-heuristic"));
+    obj.insert("validationStatus".to_string(), json!("unvalidated"));
+    obj.insert("backgroundCapturePrimary".to_string(), json!("wgc-d3d11"));
+    obj.insert("printWindowFallback".to_string(), json!("application-dependent-unvalidated"));
     obj.insert("recommendedControlRoutes".to_string(), json!(routes));
-    obj.insert("uiaSupport".to_string(), json!(uia_support));
-    obj.insert(
-        "bgMessageInputReliability".to_string(),
-        json!(bg_message_reliability),
-    );
-    obj.insert("cdpAttachSupported".to_string(), json!(cdp_supported));
-    obj.insert("virtualDesktopIsolation".to_string(), json!(vd_isolation));
+    obj.insert("recommendedObservationRoutes".to_string(), json!(["wgc-d3d11", "ocr-visual", "image-template"]));
+    obj.insert("uiaSupport".to_string(), json!("requires-pattern-query"));
+    obj.insert("bgMessageInputReliability".to_string(), json!("unvalidated"));
+    obj.insert("cdpAttachSupported".to_string(), Value::Null);
+    obj.insert("cdpAttachCandidate".to_string(), json!(cdp_candidate));
+    obj.insert("virtualDesktopIsolation".to_string(), json!("membership-query-and-move-only"));
+    obj.insert("isolatedExecutionPlane".to_string(), json!("not_implemented"));
+    obj.insert("windowStateSupport".to_string(), json!({
+        "occludedCapture": "requires-target-window-capture-validation",
+        "minimizedCapture": "requires-explicit-background-wake-and-new-frame-validation",
+        "messageInput": "requires-application-operation-validation"
+    }));
     obj.insert("notes".to_string(), json!(notes));
     obj
 }
@@ -473,12 +422,18 @@ mod tests {
             .get("electron-chromium")
             .and_then(Value::as_object)
             .expect("electron entry");
-        assert_eq!(electron.get("cdpAttachSupported"), Some(&json!(true)));
+        assert_eq!(electron.get("cdpAttachCandidate"), Some(&json!(true)));
+        assert_eq!(electron.get("cdpAttachSupported"), Some(&Value::Null));
         let dx = matrix
             .get("directx-game")
             .and_then(Value::as_object)
             .expect("directx entry");
-        assert_eq!(dx.get("printWindowFallback"), Some(&json!("unreliable")));
+        assert_eq!(dx.get("printWindowFallback"), Some(&json!("application-dependent-unvalidated")));
+        for profile in matrix.values().filter_map(Value::as_object) {
+            assert_eq!(profile.get("validationStatus"), Some(&json!("unvalidated")));
+            assert_eq!(profile.get("bgMessageInputReliability"), Some(&json!("unvalidated")));
+            assert_eq!(profile.get("isolatedExecutionPlane"), Some(&json!("not_implemented")));
+        }
     }
 
     #[test]

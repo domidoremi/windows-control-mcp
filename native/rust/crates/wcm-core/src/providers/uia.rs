@@ -33,7 +33,7 @@ mod imp {
         UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    use windows::core::BSTR;
+    use windows::core::{BSTR, Interface};
 
     use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
     use crate::providers::{ProviderError, bounds_object, hash_text_16};
@@ -133,30 +133,29 @@ mod imp {
         }
     }
 
-    fn element_runtime_id_hash(el: &IUIAutomationElement) -> String {
-        let Ok(raw_sa) = (unsafe { el.GetRuntimeId() }) else {
-            return hash_text_16("uia:unknown");
-        };
+    fn element_runtime_id_hash(el: &IUIAutomationElement) -> Result<String, ProviderError> {
+        let raw_sa = unsafe { el.GetRuntimeId() }
+            .map_err(|err| ProviderError::unavailable(format!("GetRuntimeId failed: {err}")))?;
         if raw_sa.is_null() {
-            return hash_text_16("uia:empty");
+            return Err(ProviderError::unavailable("GetRuntimeId returned no runtime ID."));
         }
         let guard = SafeArrayGuard(raw_sa);
-        let Ok(lbound) = (unsafe { SafeArrayGetLBound(guard.0, 1) }) else {
-            return hash_text_16("uia:lbound");
-        };
-        let Ok(ubound) = (unsafe { SafeArrayGetUBound(guard.0, 1) }) else {
-            return hash_text_16("uia:ubound");
-        };
+        let lbound = unsafe { SafeArrayGetLBound(guard.0, 1) }
+            .map_err(|err| ProviderError::unavailable(format!("Runtime ID lower bound failed: {err}")))?;
+        let ubound = unsafe { SafeArrayGetUBound(guard.0, 1) }
+            .map_err(|err| ProviderError::unavailable(format!("Runtime ID upper bound failed: {err}")))?;
         let span = i64::from(ubound) - i64::from(lbound) + 1;
         if span <= 0 || span > 1024 {
-            return hash_text_16("uia:bounds");
+            return Err(ProviderError::unavailable("Runtime ID array dimensions are invalid."));
         }
         let count = span as usize;
         let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        if unsafe { SafeArrayAccessData(guard.0, &mut data_ptr) }.is_err() || data_ptr.is_null() {
-            return hash_text_16("uia:access");
-        }
+        unsafe { SafeArrayAccessData(guard.0, &mut data_ptr) }
+            .map_err(|err| ProviderError::unavailable(format!("Runtime ID array access failed: {err}")))?;
         let _access_guard = SafeArrayAccessGuard(guard.0);
+        if data_ptr.is_null() {
+            return Err(ProviderError::unavailable("Runtime ID array returned a null data pointer."));
+        }
         let slice = unsafe { std::slice::from_raw_parts(data_ptr.cast::<i32>(), count) };
         let mut joined = String::new();
         for (idx, part) in slice.iter().enumerate() {
@@ -165,7 +164,7 @@ mod imp {
             }
             joined.push_str(&part.to_string());
         }
-        hash_text_16(&format!("uia:{joined}"))
+        Ok(hash_text_16(&format!("uia:{joined}")))
     }
 
     fn supported_patterns(el: &IUIAutomationElement) -> Vec<&'static str> {
@@ -213,7 +212,7 @@ mod imp {
         el: &IUIAutomationElement,
         window_handle_hash: Option<&str>,
         root_scope: &str,
-    ) -> JsonObject {
+    ) -> Result<JsonObject, ProviderError> {
         let name = unsafe { el.CurrentName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
@@ -229,7 +228,7 @@ mod imp {
         let rect = unsafe { el.CurrentBoundingRectangle() }.unwrap_or_default();
         let is_enabled = unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool());
         let is_offscreen = unsafe { el.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool());
-        let runtime_id_hash = element_runtime_id_hash(el);
+        let runtime_id_hash = element_runtime_id_hash(el)?;
         let patterns = supported_patterns(el);
 
         let mut target = JsonObject::new();
@@ -258,7 +257,7 @@ mod imp {
         target.insert("isEnabled".to_string(), json!(is_enabled));
         target.insert("isOffscreen".to_string(), json!(is_offscreen));
         target.insert("supportedPatterns".to_string(), json!(patterns));
-        target
+        Ok(target)
     }
 
     struct UiaQuery<'a> {
@@ -303,48 +302,48 @@ mod imp {
                 || self.runtime_id_hash.is_some()
         }
 
-        fn matches(&self, el: &IUIAutomationElement) -> bool {
+        fn matches(&self, el: &IUIAutomationElement) -> Result<bool, ProviderError> {
             if let Some(expected_rid) = self.runtime_id_hash
-                && !element_runtime_id_hash(el).eq_ignore_ascii_case(expected_rid)
+                && !element_runtime_id_hash(el)?.eq_ignore_ascii_case(expected_rid)
             {
-                return false;
+                return Ok(false);
             }
             if let Some(expected_aid) = self.automation_id {
                 let actual = unsafe { el.CurrentAutomationId() }
                     .map(|b| b.to_string())
-                    .unwrap_or_default();
+                    .map_err(|err| ProviderError::unavailable(format!("UIA AutomationId read failed: {err}")))?;
                 if !actual.eq_ignore_ascii_case(expected_aid) {
-                    return false;
+                    return Ok(false);
                 }
             }
             if let Some(expected_ct) = self.control_type {
                 let actual = unsafe { el.CurrentControlType() }
                     .map(control_type_name)
-                    .unwrap_or("Control");
+                    .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}")))?;
                 if !actual.eq_ignore_ascii_case(expected_ct) {
-                    return false;
+                    return Ok(false);
                 }
             }
             if let Some(expected_cls) = self.class_name {
                 let actual = unsafe { el.CurrentClassName() }
                     .map(|b| b.to_string())
-                    .unwrap_or_default();
+                    .map_err(|err| ProviderError::unavailable(format!("UIA ClassName read failed: {err}")))?;
                 if !actual.eq_ignore_ascii_case(expected_cls) {
-                    return false;
+                    return Ok(false);
                 }
             }
             if let Some(expected_name) = self.name {
                 let actual = unsafe { el.CurrentName() }
                     .map(|b| b.to_string())
-                    .unwrap_or_default();
+                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}")))?;
                 if !actual
                     .to_ascii_lowercase()
                     .contains(&expected_name.to_ascii_lowercase())
                 {
-                    return false;
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
         }
     }
 
@@ -384,6 +383,7 @@ mod imp {
         truncated_by_nodes: bool,
         truncated_by_depth: bool,
         truncated_by_timeout: bool,
+        read_error: Option<ProviderError>,
     }
 
     impl WalkOutcome {
@@ -407,10 +407,49 @@ mod imp {
             obj.insert("visitedNodes".to_string(), json!(self.visited_nodes));
             obj.insert("maxDepthReached".to_string(), json!(self.max_depth_reached));
             obj.insert("truncated".to_string(), json!(self.is_truncated()));
+            obj.insert("searchComplete".to_string(), json!(!self.is_truncated() && self.read_error.is_none()));
+            if let Some(error) = &self.read_error {
+                obj.insert("providerReadError".to_string(), json!({
+                    "code": error.code, "message": error.message,
+                }));
+            }
             if let Some(reason) = self.truncation_reason() {
                 obj.insert("truncationReason".to_string(), json!(reason));
             }
         }
+    }
+
+    enum WalkStep {
+        FirstChild,
+        NextSibling,
+    }
+
+    // The COM contract returns S_OK + null at the end of a branch. Keep that distinct
+    // from provider errors; the non-optional generated projection cannot do so.
+    fn walk_element(
+        walker: &IUIAutomationTreeWalker, node: &IUIAutomationElement, step: WalkStep,
+    ) -> Result<Option<IUIAutomationElement>, ProviderError> {
+        let mut raw = std::ptr::null_mut();
+        let hr = unsafe {
+            let vtable = Interface::vtable(walker);
+            let method = match step {
+                WalkStep::FirstChild => vtable.GetFirstChildElement,
+                WalkStep::NextSibling => vtable.GetNextSiblingElement,
+            };
+            method(Interface::as_raw(walker), Interface::as_raw(node), &mut raw)
+        };
+        // SAFETY: successful UIA calls transfer an owned element reference or null.
+        unsafe { element_from_walk_result(hr, raw) }
+            .map_err(|err| ProviderError::unavailable(format!("UIA tree navigation failed: {err}")))
+    }
+
+    unsafe fn element_from_walk_result(
+        hr: windows::core::HRESULT, raw: *mut std::ffi::c_void,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        hr.ok()?;
+        Ok(if raw.is_null() { None } else {
+            Some(unsafe { IUIAutomationElement::from_raw(raw) })
+        })
     }
 
     fn walk_and_find(
@@ -427,8 +466,9 @@ mod imp {
         let mut truncated_by_nodes = false;
         let mut truncated_by_depth = false;
         let mut truncated_by_timeout = false;
+        let mut read_error = None;
 
-        while let Some((node, depth)) = queue.pop_front() {
+        'walk: while let Some((node, depth)) = queue.pop_front() {
             if Instant::now() >= deadline {
                 truncated_by_timeout = true;
                 break;
@@ -440,7 +480,14 @@ mod imp {
             visited += 1;
             max_depth_reached = max_depth_reached.max(depth);
 
-            if query.matches(&node) {
+            let matched = match query.matches(&node) {
+                Ok(matched) => matched,
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            };
+            if matched {
                 if matches_seen == query.index {
                     return WalkOutcome {
                         found: Some(node),
@@ -449,6 +496,7 @@ mod imp {
                         truncated_by_nodes,
                         truncated_by_depth,
                         truncated_by_timeout,
+                        read_error,
                     };
                 }
                 matches_seen += 1;
@@ -458,19 +506,32 @@ mod imp {
                 truncated_by_depth = true;
                 continue;
             }
-            let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&node) }) else {
-                continue;
+            let mut child = match walk_element(walker, &node, WalkStep::FirstChild) {
+                Ok(Some(child)) => child,
+                Ok(None) => continue,
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
             };
             loop {
-                let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+                if Instant::now() >= deadline {
+                    truncated_by_timeout = true;
+                    break 'walk;
+                }
                 if visited.saturating_add(queue.len()) < MAX_TRAVERSAL_QUEUE {
-                    queue.push_back((child, depth + 1));
+                    queue.push_back((child.clone(), depth + 1));
                 } else {
                     truncated_by_nodes = true;
+                    break;
                 }
-                match next {
-                    Some(sib) => child = sib,
-                    None => break,
+                match walk_element(walker, &child, WalkStep::NextSibling) {
+                    Ok(Some(sib)) => child = sib,
+                    Ok(None) => break,
+                    Err(err) => {
+                        read_error = Some(err);
+                        break 'walk;
+                    }
                 }
             }
         }
@@ -481,6 +542,7 @@ mod imp {
             truncated_by_nodes,
             truncated_by_depth,
             truncated_by_timeout,
+            read_error,
         }
     }
 
@@ -503,6 +565,13 @@ mod imp {
             .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
         let deadline = started + Duration::from_millis(timeout_ms.clamp(50, 5000));
         let mut outcome = walk_and_find(&walker, root, &query, deadline);
+        if let Some(error) = &outcome.read_error {
+            let mut error = error.clone();
+            outcome.insert_evidence(&mut error.payload);
+            error.payload.insert("observationCompleted".to_string(), json!(false));
+            error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+            return Err(error);
+        }
         let Some(found) = outcome.found.take() else {
             let mut err = uia_error(
                 "target_not_found",
@@ -510,9 +579,13 @@ mod imp {
                 "find",
             );
             outcome.insert_evidence(&mut err.payload);
+            err.payload.insert("observationCompleted".to_string(), json!(!outcome.is_truncated()));
+            err.payload.insert("observationStatus".to_string(), json!(
+                if outcome.is_truncated() { "incomplete" } else { "not_found" }
+            ));
             return Err(err);
         };
-        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope);
+        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope)?;
         let latency_ms = started.elapsed().as_millis() as u64;
         Ok((found, target, latency_ms, outcome))
     }
@@ -586,6 +659,22 @@ mod imp {
     }
 
     pub fn uia_find(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+        let before = crate::providers::window::SessionSnapshot::capture();
+        let mut result = uia_find_dispatch(query, timeout_ms);
+        let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
+        match &mut result {
+            Ok(payload) => observation.attach(payload, true),
+            Err(err) => {
+                err.payload.entry("route".to_string()).or_insert(json!("uia"));
+                err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
+                err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
+                observation.attach(&mut err.payload, true);
+            }
+        }
+        result
+    }
+
+    fn uia_find_dispatch(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
         let (_el, target, latency_ms, outcome) = find_element(&automation, query, timeout_ms)?;
@@ -596,6 +685,8 @@ mod imp {
         out.insert("route".to_string(), json!("uia"));
         out.insert("target".to_string(), Value::Object(target));
         out.insert("latencyMs".to_string(), json!(latency_ms));
+        out.insert("observationCompleted".to_string(), json!(true));
+        out.insert("observationStatus".to_string(), json!("found"));
         outcome.insert_evidence(&mut out);
         Ok(out)
     }
@@ -898,6 +989,40 @@ mod imp {
             q.insert("name".to_string(), json!("Submit"));
             let err = uia_find(&q, 100).unwrap_err();
             assert_eq!(err.code, "target_not_found");
+            assert_eq!(err.payload["observationCompleted"], json!(false));
+            assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+        }
+
+        #[test]
+        fn tree_navigation_distinguishes_successful_null_from_provider_failure() {
+            let end = unsafe { element_from_walk_result(S_OK, std::ptr::null_mut()) }.unwrap();
+            assert!(end.is_none());
+            assert!(unsafe {
+                element_from_walk_result(
+                    windows::Win32::Foundation::E_FAIL, std::ptr::null_mut(),
+                )
+            }.is_err());
+        }
+
+        #[test]
+        fn uia_search_completeness_requires_no_truncation_or_read_error() {
+            let mut outcome = WalkOutcome {
+                found: None, visited_nodes: 1, max_depth_reached: 0,
+                truncated_by_nodes: false, truncated_by_depth: false, truncated_by_timeout: false,
+                read_error: None,
+            };
+            let mut evidence = JsonObject::new();
+            outcome.insert_evidence(&mut evidence);
+            assert_eq!(evidence["searchComplete"], json!(true));
+            outcome.read_error = Some(ProviderError::unavailable("Tree read failed."));
+            outcome.insert_evidence(&mut evidence);
+            assert_eq!(evidence["searchComplete"], json!(false));
+            assert_eq!(evidence["providerReadError"]["code"], json!("provider_unavailable"));
+            outcome.read_error = None;
+            outcome.truncated_by_timeout = true;
+            outcome.insert_evidence(&mut evidence);
+            assert_eq!(evidence["searchComplete"], json!(false));
+            assert_eq!(evidence["truncationReason"], json!("timeout"));
         }
 
         #[test]

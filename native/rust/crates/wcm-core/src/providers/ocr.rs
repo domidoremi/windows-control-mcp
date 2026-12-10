@@ -200,7 +200,6 @@ mod imp {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::core::HSTRING;
 
     use super::{
@@ -209,21 +208,9 @@ mod imp {
     };
     use crate::providers::ProviderError;
     use crate::providers::screenshot::capture_window_rgba;
+    use crate::providers::winrt::{WinRtApartmentGuard, WinRtCloseGuard};
     use crate::result::trace_id;
     use crate::types::JsonObject;
-
-    thread_local! {
-        static WINRT_MTA_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    fn ensure_winrt_mta() {
-        WINRT_MTA_INIT.with(|init| {
-            if !init.get() {
-                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-                init.set(true);
-            }
-        });
-    }
 
     fn create_ocr_engine(language_tag: Option<&str>) -> Result<(OcrEngine, String), ProviderError> {
         if let Some(tag) = language_tag.map(str::trim).filter(|s| !s.is_empty()) {
@@ -281,12 +268,14 @@ mod imp {
         if width == 0 || height == 0 || rgba.len() < (width as usize).saturating_mul(height as usize).saturating_mul(4) {
             return Err(ProviderError::unavailable("Invalid RGBA frame buffer for OCR."));
         }
-        ensure_winrt_mta();
+        let _apartment = WinRtApartmentGuard::initialize_mta()
+            .map_err(|e| ProviderError::unavailable(format!("OCR RoInitialize(MTA) failed: {e}")))?;
         let (engine, lang_name) = create_ocr_engine(language_tag)?;
 
         let bgra = rgba_to_bgra(rgba);
         let writer = DataWriter::new()
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::new failed: {e}")))?;
+        let writer = WinRtCloseGuard::new(writer, DataWriter::Close);
         writer
             .WriteBytes(&bgra)
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::WriteBytes failed: {e}")))?;
@@ -301,39 +290,46 @@ mod imp {
             height as i32,
         )
         .map_err(|e| ProviderError::unavailable(format!("SoftwareBitmap creation failed: {e}")))?;
+        let bitmap = WinRtCloseGuard::new(bitmap, SoftwareBitmap::Close);
 
         let op = engine
-            .RecognizeAsync(&bitmap)
+            .RecognizeAsync(&*bitmap)
             .map_err(|e| ProviderError::unavailable(format!("OcrEngine::RecognizeAsync failed: {e}")))?;
         let res = op
             .get()
             .map_err(|e| ProviderError::unavailable(format!("OcrEngine recognition wait failed: {e}")))?;
-        let _ = bitmap.Close();
 
-        let full_text = res.Text().map(|s| s.to_string()).unwrap_or_default();
+        let full_text = res.Text()
+            .map(|s| s.to_string())
+            .map_err(|error| ProviderError::unavailable(format!("OCR result text read failed: {error}")))?;
         let mut lines = Vec::new();
-        if let Ok(line_vec) = res.Lines() {
-            let line_count = line_vec.Size().unwrap_or(0);
+        {
+            let line_vec = res.Lines()
+                .map_err(|error| ProviderError::unavailable(format!("OCR result lines read failed: {error}")))?;
+            let line_count = line_vec.Size()
+                .map_err(|error| ProviderError::unavailable(format!("OCR line count read failed: {error}")))?;
             for i in 0..line_count {
-                let Ok(line) = line_vec.GetAt(i) else {
-                    continue;
-                };
-                let line_text = line.Text().map(|s| s.to_string()).unwrap_or_default();
+                let line = line_vec.GetAt(i)
+                    .map_err(|error| ProviderError::unavailable(format!("OCR line {i} read failed: {error}")))?;
+                let line_text = line.Text().map(|s| s.to_string())
+                    .map_err(|error| ProviderError::unavailable(format!("OCR line {i} text read failed: {error}")))?;
                 let mut words = Vec::new();
                 let mut min_x = i32::MAX;
                 let mut min_y = i32::MAX;
                 let mut max_x = i32::MIN;
                 let mut max_y = i32::MIN;
-                if let Ok(word_vec) = line.Words() {
-                    let word_count = word_vec.Size().unwrap_or(0);
+                {
+                    let word_vec = line.Words()
+                        .map_err(|error| ProviderError::unavailable(format!("OCR line {i} words read failed: {error}")))?;
+                    let word_count = word_vec.Size()
+                        .map_err(|error| ProviderError::unavailable(format!("OCR line {i} word count read failed: {error}")))?;
                     for j in 0..word_count {
-                        let Ok(word) = word_vec.GetAt(j) else {
-                            continue;
-                        };
-                        let wtext = word.Text().map(|s| s.to_string()).unwrap_or_default();
-                        let Ok(rect) = word.BoundingRect() else {
-                            continue;
-                        };
+                        let word = word_vec.GetAt(j)
+                            .map_err(|error| ProviderError::unavailable(format!("OCR word {i}:{j} read failed: {error}")))?;
+                        let wtext = word.Text().map(|s| s.to_string())
+                            .map_err(|error| ProviderError::unavailable(format!("OCR word {i}:{j} text read failed: {error}")))?;
+                        let rect = word.BoundingRect()
+                            .map_err(|error| ProviderError::unavailable(format!("OCR word {i}:{j} bounds read failed: {error}")))?;
                         let left = rect.X.floor() as i32;
                         let top = rect.Y.floor() as i32;
                         let w = rect.Width.ceil().max(1.0) as i32;
@@ -385,6 +381,27 @@ mod imp {
 
     /// Capture a background window in-memory and locate text via Windows 11 native WinRT OCR.
     pub fn ocr_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
+        let before = crate::providers::window::SessionSnapshot::capture();
+        let mut result = ocr_find_in_window_dispatch(query);
+        let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
+        let payload = match &mut result {
+            Ok(payload) => payload,
+            Err(err) => {
+                err.payload.entry("route".to_string()).or_insert(json!("winrt-ocr"));
+                err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
+                err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
+                &mut err.payload
+            }
+        };
+        let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+        observation.attach(payload, route_safe);
+        if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
+            observation.attach(target, route_safe);
+        }
+        result
+    }
+
+    fn ocr_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, ProviderError> {
         let started = Instant::now();
         let window_hash = query
             .get("windowHandleHash")
@@ -424,14 +441,20 @@ mod imp {
             .unwrap_or(0) as usize;
 
         let frame = capture_window_rgba(window_hash)?;
-        let ocr = recognize_rgba_buffer(&frame.rgba, frame.width, frame.height, language)?;
+        let ocr = recognize_rgba_buffer(&frame.rgba, frame.width, frame.height, language)
+            .map_err(|mut err| {
+                frame.attach_capture_evidence(&mut err.payload);
+                err
+            })?;
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
         let Some(chosen) = matches.get(occurrence) else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
-            payload.insert("captureRoute".to_string(), json!(frame.route));
+            frame.attach_capture_evidence(&mut payload);
+            payload.insert("observationCompleted".to_string(), json!(true));
+            payload.insert("observationStatus".to_string(), json!("not_found"));
             payload.insert("language".to_string(), json!(ocr.language));
             payload.insert("matchCount".to_string(), json!(matches.len()));
             payload.insert(
@@ -460,7 +483,7 @@ mod imp {
         target.insert("granularity".to_string(), json!(chosen.granularity));
         target.insert("score".to_string(), json!(chosen.score));
         target.insert("language".to_string(), json!(ocr.language));
-        target.insert("captureRoute".to_string(), json!(frame.route));
+        frame.attach_capture_evidence(&mut target);
         target.insert("bounds".to_string(), Value::Object(screen_rect.to_bounds_object()));
         target.insert(
             "frameBounds".to_string(),
@@ -471,8 +494,9 @@ mod imp {
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("route".to_string(), json!("winrt-ocr"));
-        out.insert("captureRoute".to_string(), json!(frame.route));
-        out.insert("backgroundSafe".to_string(), json!(true));
+        frame.attach_capture_evidence(&mut out);
+        out.insert("observationCompleted".to_string(), json!(true));
+        out.insert("observationStatus".to_string(), json!("found"));
         out.insert("language".to_string(), json!(ocr.language));
         out.insert("matchCount".to_string(), json!(matches.len()));
         out.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
@@ -616,6 +640,26 @@ mod tests {
         };
         use windows::core::PCWSTR;
 
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        struct TestResources {
+            stop: Arc<std::sync::atomic::AtomicBool>,
+            worker: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for TestResources {
+            fn drop(&mut self) {
+                self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+
         unsafe extern "system" fn ocr_wnd_proc(
             hwnd: HWND,
             msg: u32,
@@ -701,6 +745,7 @@ mod tests {
                 let _ = tx.send(0);
                 return;
             };
+            let _window_guard = TestWindow(hwnd);
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             let _ = unsafe {
                 SetWindowPos(
@@ -722,8 +767,8 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            let _ = unsafe { DestroyWindow(hwnd) };
         });
+        let mut resources = TestResources { stop, worker: Some(handle) };
 
         let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(raw, 0);
@@ -737,12 +782,12 @@ mod tests {
         let found = ocr_find_in_window(&q).unwrap();
         assert_eq!(found.get("ok"), Some(&serde_json::json!(true)));
         assert_eq!(found.get("route"), Some(&serde_json::json!("winrt-ocr")));
-        assert_eq!(found.get("backgroundSafe"), Some(&serde_json::json!(true)));
+        assert_eq!(found.get("backgroundSafe"), Some(&serde_json::json!(true)), "{found:?}");
         let bounds = found["target"]["bounds"].as_object().unwrap();
         assert!(bounds["width"].as_i64().unwrap_or(0) > 10);
         assert!(bounds["height"].as_i64().unwrap_or(0) > 10);
 
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = handle.join();
+        resources.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        resources.worker.take().unwrap().join().unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! Windows 11 `Windows.Graphics.Capture` (WGC) + Direct3D 11 background window capture engine.
 //!
-//! Captures occluded, DWM-composited, WinUI 3, WPF, Electron, Chromium, and GPU-accelerated
-//! windows without stealing foreground focus or moving the physical mouse cursor.
+//! Captures the target window through WGC without global input or cursor APIs.
+//! Rendering support and observed session effects require per-application validation.
 
 /// Captured RGBA frame buffer produced by the WGC + D3D11 pipeline.
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub struct CapturedFrame {
     pub border_disabled: bool,
     pub cursor_disabled: bool,
     pub driver_kind: &'static str,
+    pub runtime_lifetime: &'static str,
 }
 
 /// Convert a row-pitched BGRA surface buffer (such as a D3D11 staging texture) into a tightly
@@ -56,66 +57,134 @@ mod imp {
 
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+        GraphicsCaptureSession,
     };
-    use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-    use windows::Win32::Foundation::HWND;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND};
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
         ID3D11Texture2D,
     };
-    use windows::Win32::Graphics::Dxgi::{
-        DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
-    };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+        LOAD_LIBRARY_SEARCH_SYSTEM32, GetModuleFileNameW, GetModuleHandleExW, LoadLibraryExW,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::core::{IInspectable, Interface};
 
     use super::{CapturedFrame, copy_bgra_pitched_to_rgba};
+    use crate::providers::winrt::{WinRtApartmentGuard, WinRtCloseGuard};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
-
-    thread_local! {
-        static WINRT_MTA_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// Initialize WinRT MTA once per thread without tearing down the apartment while
-    /// process-wide WinRT/D3D11 singletons remain cached in `D3D_POOL`.
-    fn ensure_winrt_mta() {
-        WINRT_MTA_INIT.with(|init| {
-            if !init.get() {
-                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-                init.set(true);
-            }
-        });
-    }
 
     struct SharedD3DContext {
         d3d_device: ID3D11Device,
         d3d_context: ID3D11DeviceContext,
-        winrt_device: IDirect3DDevice,
         driver_kind: &'static str,
     }
 
-    // SAFETY: D3D11 device + WinRT IDirect3DDevice are agile/thread-safe when access to
-    // the immediate context is serialized behind the enclosing Mutex.
-    unsafe impl Send for SharedD3DContext {}
-
+    // Only native D3D objects are cached. WinRT wrappers are closed before caller teardown.
     static D3D_POOL: OnceLock<Mutex<Option<SharedD3DContext>>> = OnceLock::new();
     static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    static CAPTURE_RUNTIME_PIN: OnceLock<Result<(), String>> = OnceLock::new();
 
-    fn is_wgc_supported() -> bool {
-        *WGC_SUPPORTED.get_or_init(|| GraphicsCaptureSession::IsSupported().unwrap_or(false))
+    fn system_capture_module_path() -> Result<Vec<u16>, String> {
+        let mut directory = vec![0u16; 260];
+        let mut len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+        if len >= directory.len() && len < 32_768 {
+            directory.resize(len + 1, 0);
+            len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+        }
+        if len == 0 {
+            return Err(format!("GetSystemDirectoryW failed: {}", windows::core::Error::from_win32()));
+        }
+        if len >= directory.len() {
+            return Err("GetSystemDirectoryW returned an incomplete system directory".to_string());
+        }
+        directory.truncate(len);
+        directory.extend("\\GraphicsCapture.dll\0".encode_utf16());
+        Ok(directory)
+    }
+
+    fn loaded_module_path(module: HMODULE) -> Result<Vec<u16>, String> {
+        let mut path = vec![0u16; 260];
+        loop {
+            let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+            if len == 0 {
+                return Err(format!("GetModuleFileNameW failed: {}", windows::core::Error::from_win32()));
+            }
+            if len < path.len() {
+                path.truncate(len);
+                return Ok(path);
+            }
+            if path.len() >= 32_768 {
+                return Err("GetModuleFileNameW returned an incomplete module path".to_string());
+            }
+            path.resize((path.len() * 2).min(32_768), 0);
+        }
+    }
+
+    fn validate_system_module_path(expected: &[u16], actual: &[u16]) -> Result<(), String> {
+        if unsafe { CompareStringOrdinal(expected, actual, true) } != CSTR_EQUAL {
+            return Err(format!(
+                "GraphicsCapture.dll system module path mismatch: expected={} actual={}",
+                String::from_utf16_lossy(expected), String::from_utf16_lossy(actual),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_capture_runtime_pinned() -> Result<(), String> {
+        CAPTURE_RUNTIME_PIN.get_or_init(|| {
+            let path = system_capture_module_path()?;
+            let module = unsafe {
+                LoadLibraryExW(
+                    windows::core::PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }.map_err(|error| format!("Load system GraphicsCapture.dll failed: {error}"))?;
+            // WGC Close can leave native callbacks pending after apartment teardown.
+            // Keep their implementation loaded until process exit; do not retain capture sessions.
+            let pin = (|| {
+                validate_system_module_path(&path[..path.len() - 1], &loaded_module_path(module)?)?;
+                let mut pinned = HMODULE::default();
+                unsafe {
+                    GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                        windows::core::PCWSTR(module.0.cast()), &mut pinned,
+                    )
+                }.map_err(|error| format!("Pin system GraphicsCapture.dll failed: {error}"))
+            })();
+            // Also release the load reference if path validation or PIN failed.
+            let release = unsafe { FreeLibrary(module) };
+            pin?;
+            release.map_err(|error| format!("Release initial GraphicsCapture.dll load reference failed: {error}"))?;
+            Ok(())
+        }).clone()
+    }
+
+    fn is_wgc_supported() -> Result<bool, String> {
+        if let Some(supported) = WGC_SUPPORTED.get() {
+            return Ok(*supported);
+        }
+        let supported = GraphicsCaptureSession::IsSupported()
+            .map_err(|e| format!("GraphicsCaptureSession::IsSupported failed: {e}"))?;
+        let _ = WGC_SUPPORTED.set(supported);
+        Ok(supported)
     }
 
     fn create_d3d11_for_driver(
@@ -139,44 +208,66 @@ mod imp {
         }
         .map_err(|e| format!("D3D11CreateDevice({driver_kind}) failed: {e}"))?;
 
-        let d3d_device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+        let d3d_device =
+            device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
         let d3d_context =
             context.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
         // Required by WGC CreateFreeThreaded: DWM renders into textures on background threads
         // while we read back on the caller thread.
-        if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
-            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        let mt = d3d_context
+            .cast::<ID3D11Multithread>()
+            .map_err(|e| format!("cast immediate context ID3D11Multithread failed: {e}"))?;
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
+        if !unsafe { mt.GetMultithreadProtected() }.as_bool() {
+            return Err(
+                "D3D11 immediate context multithread protection was not enabled".to_string(),
+            );
         }
-        let dxgi_device: IDXGIDevice = d3d_device
-            .cast()
-            .map_err(|e| format!("cast IDXGIDevice failed: {e}"))?;
-        let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
-            .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
-        let winrt_device: IDirect3DDevice = inspectable
-            .cast()
-            .map_err(|e| format!("cast IDirect3DDevice failed: {e}"))?;
         Ok(SharedD3DContext {
             d3d_device,
             d3d_context,
-            winrt_device,
             driver_kind,
         })
     }
 
+    fn create_winrt_device(d3d_device: &ID3D11Device) -> Result<IDirect3DDevice, String> {
+        let dxgi_device: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("cast IDXGIDevice failed: {e}"))?;
+        let inspectable: IInspectable =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
+        inspectable
+            .cast()
+            .map_err(|e| format!("cast IDirect3DDevice failed: {e}"))
+    }
+
     fn create_shared_d3d_context() -> Result<SharedD3DContext, String> {
-        create_d3d11_for_driver(D3D_DRIVER_TYPE_HARDWARE, "hardware")
-            .or_else(|_| create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp"))
+        create_d3d11_for_driver(D3D_DRIVER_TYPE_HARDWARE, "hardware").or_else(|hardware_error| {
+            create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp")
+                .map_err(|warp_error| format!("{hardware_error}; {warp_error}"))
+        })
     }
 
-    struct SessionGuard {
-        session: GraphicsCaptureSession,
-        frame_pool: Direct3D11CaptureFramePool,
+    struct FrameArrivedGuard<'a> {
+        frame_pool: &'a Direct3D11CaptureFramePool,
+        token: i64,
     }
 
-    impl Drop for SessionGuard {
+    impl Drop for FrameArrivedGuard<'_> {
         fn drop(&mut self) {
-            let _ = self.session.Close();
-            let _ = self.frame_pool.Close();
+            let _ = self.frame_pool.RemoveFrameArrived(self.token);
+        }
+    }
+
+    struct MappedTextureGuard<'a> {
+        context: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Resource,
+    }
+
+    impl Drop for MappedTextureGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.context.Unmap(self.resource, 0) };
         }
     }
 
@@ -187,19 +278,36 @@ mod imp {
             .map_err(|e| format!("CreateForWindow failed: {e}"))
     }
 
+    fn validate_frame_content_size(
+        content: SizeInt32, surface_width: u32, surface_height: u32,
+    ) -> Result<(u32, u32), String> {
+        if content.Width <= 0 || content.Height <= 0 {
+            return Err(format!(
+                "WGC frame ContentSize reported non-positive dimensions: {}x{}",
+                content.Width, content.Height,
+            ));
+        }
+        let (width, height) = (content.Width as u32, content.Height as u32);
+        if width > surface_width || height > surface_height {
+            return Err(format!(
+                "WGC frame_content_size_exceeds_surface: content={width}x{height} surface={surface_width}x{surface_height}",
+            ));
+        }
+        Ok((width, height))
+    }
+
     fn readback_texture_to_rgba(
         d3d_device: &ID3D11Device,
         d3d_context: &ID3D11DeviceContext,
         source_texture: &ID3D11Texture2D,
+        content_size: SizeInt32,
     ) -> Result<(u32, u32, Vec<u8>), String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source_texture.GetDesc(&mut desc) };
-        if desc.Width == 0 || desc.Height == 0 {
-            return Err("WGC surface has empty dimensions".to_string());
-        }
+        let (width, height) = validate_frame_content_size(content_size, desc.Width, desc.Height)?;
         let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: desc.Width,
-            Height: desc.Height,
+            Width: width,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -215,7 +323,8 @@ mod imp {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { d3d_device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
             .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
-        let staging = staging.ok_or_else(|| "CreateTexture2D returned null staging texture".to_string())?;
+        let staging =
+            staging.ok_or_else(|| "CreateTexture2D returned null staging texture".to_string())?;
 
         let src_res: ID3D11Resource = source_texture
             .cast()
@@ -223,34 +332,41 @@ mod imp {
         let dst_res: ID3D11Resource = staging
             .cast()
             .map_err(|e| format!("cast staging ID3D11Resource failed: {e}"))?;
-        unsafe { d3d_context.CopyResource(&dst_res, &src_res) };
+        let content_box = D3D11_BOX {
+            left: 0, top: 0, front: 0, right: width, bottom: height, back: 1,
+        };
+        unsafe { d3d_context.CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&content_box)) };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { d3d_context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
             .map_err(|e| format!("ID3D11DeviceContext::Map failed: {e}"))?;
-
-        let total_bytes = (mapped.RowPitch as usize).saturating_mul(desc.Height as usize);
-        let rgba_result = if mapped.pData.is_null() || total_bytes == 0 {
-            Err("Mapped staging texture returned null pointer".to_string())
-        } else {
-            let slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes) };
-            copy_bgra_pitched_to_rgba(slice, desc.Width, desc.Height, mapped.RowPitch as usize)
-                .ok_or_else(|| "Failed to convert BGRA staging buffer to RGBA".to_string())
+        let _mapped_guard = MappedTextureGuard {
+            context: d3d_context,
+            resource: &dst_res,
         };
-        unsafe { d3d_context.Unmap(&dst_res, 0) };
-        let rgba = rgba_result?;
-        Ok((desc.Width, desc.Height, rgba))
+
+        let total_bytes = (mapped.RowPitch as usize)
+            .checked_mul(height as usize)
+            .filter(|bytes| *bytes > 0 && *bytes <= isize::MAX as usize)
+            .ok_or_else(|| "Mapped staging texture byte length is invalid".to_string())?;
+        if mapped.pData.is_null() {
+            return Err("Mapped staging texture returned null pointer".to_string());
+        }
+        let slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes) };
+        let rgba =
+            copy_bgra_pitched_to_rgba(slice, width, height, mapped.RowPitch as usize)
+                .ok_or_else(|| "Failed to convert BGRA staging buffer to RGBA".to_string())?;
+        Ok((width, height, rgba))
     }
 
     /// Capture a single frame from `hwnd` using Windows 11 `Windows.Graphics.Capture` + D3D11.
     /// Reuses a process-wide D3D11 device pool and disables the capture border/cursor by default.
-    pub fn capture_window_frame(
-        hwnd: HWND,
-        capture_cursor: bool,
-    ) -> Result<CapturedFrame, String> {
-        ensure_winrt_mta();
+    pub fn capture_window_frame(hwnd: HWND, capture_cursor: bool) -> Result<CapturedFrame, String> {
+        let _apartment = WinRtApartmentGuard::initialize_mta()
+            .map_err(|e| format!("WGC RoInitialize(MTA) failed: {e}"))?;
+        ensure_capture_runtime_pinned()?;
 
-        if !is_wgc_supported() {
+        if !is_wgc_supported()? {
             return Err("Windows.Graphics.Capture is not supported on this OS session".to_string());
         }
 
@@ -259,10 +375,9 @@ mod imp {
             .lock()
             .map_err(|_| "WGC D3D11 device pool lock poisoned".to_string())?;
 
-        if let Some(ctx) = guard.as_ref()
-            && let Err(err) = unsafe { ctx.d3d_device.GetDeviceRemovedReason() }
-            && (err.code() == DXGI_ERROR_DEVICE_REMOVED || err.code() == DXGI_ERROR_DEVICE_RESET)
-        {
+        if guard.as_ref().is_some_and(|ctx| unsafe {
+            ctx.d3d_device.GetDeviceRemovedReason()
+        }.is_err()) {
             *guard = None;
         }
         if guard.is_none() {
@@ -271,6 +386,10 @@ mod imp {
         let ctx = guard
             .as_ref()
             .ok_or_else(|| "WGC D3D11 context unavailable".to_string())?;
+        let winrt_device = WinRtCloseGuard::new(
+            create_winrt_device(&ctx.d3d_device)?,
+            IDirect3DDevice::Close,
+        );
 
         let item = create_capture_item_for_window(hwnd)?;
         let size = item
@@ -281,16 +400,18 @@ mod imp {
         }
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &ctx.winrt_device,
+            &*winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             1,
             size,
         )
         .map_err(|e| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"))?;
+        let frame_pool = WinRtCloseGuard::new(frame_pool, Direct3D11CaptureFramePool::Close);
 
         let session = frame_pool
             .CreateCaptureSession(&item)
             .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+        let session = WinRtCloseGuard::new(session, GraphicsCaptureSession::Close);
 
         // Disable the yellow capture border on Windows 11 (best-effort; ignored on older builds).
         let border_disabled = session.SetIsBorderRequired(false).is_ok();
@@ -317,9 +438,9 @@ mod imp {
             .FrameArrived(&handler)
             .map_err(|e| format!("FrameArrived registration failed: {e}"))?;
 
-        let _session_guard = SessionGuard {
-            session: session.clone(),
-            frame_pool: frame_pool.clone(),
+        let _event_guard = FrameArrivedGuard {
+            frame_pool: &frame_pool,
+            token,
         };
 
         session
@@ -327,12 +448,14 @@ mod imp {
             .map_err(|e| format!("GraphicsCaptureSession::StartCapture failed: {e}"))?;
 
         let arrived = rx.recv_timeout(FRAME_WAIT_TIMEOUT);
-        let _ = frame_pool.RemoveFrameArrived(token);
         arrived.map_err(|_| "Timed out waiting for WGC frame arrival".to_string())?;
 
         let frame = frame_pool
             .TryGetNextFrame()
             .map_err(|e| format!("TryGetNextFrame failed: {e}"))?;
+        let frame = WinRtCloseGuard::new(frame, Direct3D11CaptureFrame::Close);
+        let content_size = frame.ContentSize()
+            .map_err(|e| format!("Direct3D11CaptureFrame::ContentSize failed: {e}"))?;
         let surface = frame
             .Surface()
             .map_err(|e| format!("Direct3D11CaptureFrame::Surface failed: {e}"))?;
@@ -342,8 +465,7 @@ mod imp {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
             .map_err(|e| format!("IDirect3DDxgiInterfaceAccess::GetInterface failed: {e}"))?;
 
-        let readback = readback_texture_to_rgba(&ctx.d3d_device, &ctx.d3d_context, &texture);
-        let _ = frame.Close();
+        let readback = readback_texture_to_rgba(&ctx.d3d_device, &ctx.d3d_context, &texture, content_size);
 
         let (width, height, rgba) = match readback {
             Ok(v) => v,
@@ -363,7 +485,157 @@ mod imp {
             border_disabled,
             cursor_disabled,
             driver_kind: ctx.driver_kind,
+            runtime_lifetime: "process_pinned_system_module",
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn system_module_path_validation_requires_the_expected_directory_and_filename() {
+            let expected: Vec<u16> = "C:\\Windows\\System32\\GraphicsCapture.dll".encode_utf16().collect();
+            let same: Vec<u16> = "c:\\WINDOWS\\system32\\GRAPHICSCAPTURE.DLL".encode_utf16().collect();
+            validate_system_module_path(&expected, &same).unwrap();
+            for other in [
+                "C:\\Other\\GraphicsCapture.dll",
+                "C:\\Windows\\System32\\Other.dll",
+                "C:\\Windows\\System32\\GraphicsCapture.dll.extra",
+            ] {
+                assert!(validate_system_module_path(&expected, &other.encode_utf16().collect::<Vec<_>>()).is_err());
+            }
+        }
+
+        #[test]
+        fn pinned_capture_runtime_is_the_resolved_system_module() {
+            ensure_capture_runtime_pinned().unwrap();
+            let path = system_capture_module_path().unwrap();
+            let module = unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::PCWSTR(path.as_ptr()))
+            }.unwrap();
+            validate_system_module_path(&path[..path.len() - 1], &loaded_module_path(module).unwrap()).unwrap();
+        }
+
+        #[test]
+        fn frame_content_size_excludes_unused_surface_regions_and_rejects_clipping() {
+            assert_eq!(validate_frame_content_size(SizeInt32 { Width: 4, Height: 3 }, 4, 3).unwrap(), (4, 3));
+            assert_eq!(validate_frame_content_size(SizeInt32 { Width: 2, Height: 1 }, 4, 3).unwrap(), (2, 1));
+            for (width, height) in [(0, 1), (1, 0), (-1, 1), (1, -1), (5, 3), (4, 4)] {
+                assert!(validate_frame_content_size(SizeInt32 { Width: width, Height: height }, 4, 3).is_err());
+            }
+        }
+
+        #[test]
+        fn d3d11_readback_copies_only_the_valid_content_rectangle() {
+            use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT};
+
+            let ctx = create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp").unwrap();
+            let pixels: Vec<u8> = (0u8..3).flat_map(|y| (0u8..4).flat_map(move |x| [x + 1, y + 5, x + y + 10, 0])).collect();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 4, Height: 3, MipLevels: 1, ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                ..Default::default()
+            };
+            let initial = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(), SysMemPitch: 16, SysMemSlicePitch: 0,
+            };
+            let mut texture = None;
+            unsafe { ctx.d3d_device.CreateTexture2D(&desc, Some(&initial), Some(&mut texture)) }.unwrap();
+            let texture = texture.unwrap();
+            let (width, height, rgba) = readback_texture_to_rgba(
+                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 2, Height: 2 },
+            ).unwrap();
+            assert_eq!((width, height), (2, 2));
+            assert_eq!(rgba, vec![
+                10, 5, 1, 255, 11, 5, 2, 255,
+                11, 6, 1, 255, 12, 6, 2, 255,
+            ]);
+            let clipped = readback_texture_to_rgba(
+                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 5, Height: 3 },
+            ).unwrap_err();
+            assert!(clipped.contains("frame_content_size_exceeds_surface"), "{clipped}");
+            unsafe { ctx.d3d_device.GetDeviceRemovedReason() }.unwrap();
+        }
+
+        #[test]
+        fn d3d11_immediate_context_enables_multithread_protection() {
+            let ctx = create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp").unwrap();
+            let mt = ctx.d3d_context.cast::<ID3D11Multithread>().unwrap();
+            assert!(unsafe { mt.GetMultithreadProtected() }.as_bool());
+        }
+
+        #[test]
+        fn native_device_can_be_rewrapped_after_winrt_apartment_teardown() {
+            let ctx = {
+                let _apartment = WinRtApartmentGuard::initialize_mta().unwrap();
+                let ctx = create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp").unwrap();
+                let wrapper = WinRtCloseGuard::new(
+                    create_winrt_device(&ctx.d3d_device).unwrap(),
+                    IDirect3DDevice::Close,
+                );
+                wrapper.Trim().unwrap();
+                ctx
+            };
+            let _apartment = WinRtApartmentGuard::initialize_mta().unwrap();
+            let wrapper = WinRtCloseGuard::new(
+                create_winrt_device(&ctx.d3d_device).unwrap(),
+                IDirect3DDevice::Close,
+            );
+            wrapper.Trim().unwrap();
+            unsafe { ctx.d3d_device.GetDeviceRemovedReason() }.unwrap();
+        }
+
+        #[test]
+        fn wgc_frame_teardown_preserves_ocr_runtime_on_another_thread() {
+            use windows::Win32::Graphics::Gdi::UpdateWindow;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, HWND_BOTTOM, SW_SHOWNOACTIVATE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+                WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+            };
+            use windows::core::w;
+
+            struct TestWindow(HWND);
+            impl Drop for TestWindow {
+                fn drop(&mut self) {
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            let window = TestWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE, w!("STATIC"), w!("WCM runtime lifetime test"),
+                    WS_OVERLAPPEDWINDOW, 40, 40, 240, 160, None, None, None, None,
+                )
+            }.unwrap());
+            let _ = unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+            unsafe {
+                SetWindowPos(
+                    window.0, Some(HWND_BOTTOM), 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                )
+            }.unwrap();
+            let _ = unsafe { UpdateWindow(window.0) };
+            let raw = window.0.0 as isize;
+            let frame = std::thread::spawn(move || {
+                capture_window_frame(HWND(raw as *mut std::ffi::c_void), false)
+            }).join().unwrap().unwrap();
+            assert!(frame.width > 0 && frame.height > 0);
+            assert_eq!(frame.runtime_lifetime, "process_pinned_system_module");
+            // The capture worker has exited, including RoUninitialize; late callbacks retain code.
+            assert!(unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("GraphicsCapture.dll"))
+            }.is_ok());
+            drop(window);
+            std::thread::spawn(|| {
+                let white = vec![255; 160 * 60 * 4];
+                let result = crate::providers::ocr::recognize_rgba_buffer(&white, 160, 60, None).unwrap();
+                assert!(result.full_text.trim().is_empty());
+            }).join().unwrap();
+        }
     }
 }
 

@@ -369,15 +369,22 @@ impl Runtime {
             .to_string();
         if window_hash.is_empty()
             && let Some(target_id) = args.get("targetId").and_then(Value::as_str)
-            && let Some(target) = self.get_target(target_id)
         {
+            let Some(target) = self.get_target(target_id.trim()) else {
+                return self.missing_target_failure(tool, started_at, target_id);
+            };
             if target.get("route").and_then(Value::as_str) == Some("dom") {
                 let runtime_dir = crate::audit::runtime_dir(&self.env);
                 let out_path = runtime_dir
                     .join("screenshots")
                     .join(format!("dom_{}.png", trace_id()));
+                let before_session = window::SessionSnapshot::capture();
                 return match dom::dom_screenshot(&target, &out_path) {
                     Ok(mut payload) => {
+                        window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
+                        payload.insert("windowStateChanged".to_string(), Value::Null);
+                        payload.insert("wokeFromMinimized".to_string(), json!(false));
+                        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         self.set_last_screenshot_timestamp(now_ms());
                         if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
                             payload.insert(
@@ -387,44 +394,41 @@ impl Runtime {
                         }
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("dom"));
+                        ev.insert("route".to_string(), json!("dom"));
+                        for key in ["captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
+                            "sessionObservationReason", "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted"] {
+                            if let Some(value) = payload.get(key) {
+                                ev.insert(key.to_string(), value.clone());
+                            }
+                        }
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         success(tool, started_at, payload, ev)
                     }
-                    Err(err) => self.windows_provider_failure(
-                        tool,
-                        started_at,
-                        &err,
-                        "Verify CDP page connection and retry.",
-                    ),
+                    Err(mut err) => {
+                        err.payload.insert("route".to_string(), json!("dom"));
+                        err.payload.insert("captureReliable".to_string(), json!(false));
+                        err.payload.insert("windowStateChanged".to_string(), Value::Null);
+                        err.payload.insert("wokeFromMinimized".to_string(), json!(false));
+                        err.payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+                        window::SessionSnapshot::capture().observation_since(before_session).attach(&mut err.payload, true);
+                        self.windows_provider_failure(tool, started_at, &err,
+                            "Verify CDP page connection and retry.")
+                    },
                 };
             }
             if let Some(h) = target.get("windowHandleHash").and_then(Value::as_str) {
                 window_hash = h.to_string();
             }
         }
-        if window_hash.is_empty()
-            && let Ok(active) = window::window_active()
-            && let Some(h) = active
-                .get("active")
-                .and_then(|a| a.get("handleHash"))
-                .and_then(Value::as_str)
-        {
-            window_hash = h.to_string();
-        }
         if window_hash.is_empty() {
             return self.validation_failure(
                 tool,
                 started_at,
-                "screenshot.capture requires windowHandleHash, targetId, or an active foreground window.",
+                "screenshot.capture requires an explicit windowHandleHash or targetId with a supported capture route.",
             );
         }
 
-        let runtime_dir = self
-            .env
-            .get("WINDOWS_CONTROL_MCP_RUNTIME_DIR")
-            .cloned()
-            .unwrap_or_else(|| std::env::temp_dir().join("windows-control-mcp").display().to_string());
-        let out_path = std::path::PathBuf::from(runtime_dir)
+        let out_path = crate::audit::runtime_dir(&self.env)
             .join("screenshots")
             .join(format!("shot_{}.png", trace_id()));
 
@@ -457,6 +461,19 @@ impl Runtime {
                     "backgroundSafe",
                     "degradedReason",
                     "intrusiveFallbackRequired",
+                    "foregroundPreserved",
+                    "cursorPreserved",
+                    "sessionObservationReason",
+                    "windowStateChanged",
+                    "wokeFromMinimized",
+                    "minimizedWakeAttempted",
+                    "minimizedWakeApplied",
+                    "zOrderLowered",
+                    "wakeForegroundPreserved",
+                    "wakeError",
+                    "captureStage",
+                    "wgcError",
+                    "wgcRuntimeLifetime",
                 ] {
                     if let Some(v) = payload.get(key) {
                         ev.insert(key.to_string(), v.clone());

@@ -437,6 +437,28 @@ fn validation_error(message: impl Into<String>) -> ProviderError {
 
 #[cfg(windows)]
 pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
+    let before = crate::providers::window::SessionSnapshot::capture();
+    let mut result = image_find_in_window_dispatch(query);
+    let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
+    let payload = match &mut result {
+        Ok(payload) => payload,
+        Err(err) => {
+            err.payload.entry("route".to_string()).or_insert(json!("image-template"));
+            err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
+            err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
+            &mut err.payload
+        }
+    };
+    let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+    observation.attach(payload, route_safe);
+    if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
+        observation.attach(target, route_safe);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, ProviderError> {
     let started = Instant::now();
     let Some(window_handle_hash) = query
         .get("windowHandleHash")
@@ -470,7 +492,10 @@ pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderEr
         let mut payload = JsonObject::new();
         payload.insert("ok".to_string(), json!(false));
         payload.insert("code".to_string(), json!("target_not_found"));
-        payload.insert("captureRoute".to_string(), json!(frame.route));
+        payload.insert("route".to_string(), json!("image-template"));
+        frame.attach_capture_evidence(&mut payload);
+        payload.insert("observationCompleted".to_string(), json!(true));
+        payload.insert("observationStatus".to_string(), json!("not_found"));
         payload.insert("minScore".to_string(), json!(min_score));
         payload.insert(
             "message".to_string(),
@@ -513,14 +538,16 @@ pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderEr
         )),
     );
     target.insert("score".to_string(), json!(matched.score));
-    target.insert("captureRoute".to_string(), json!(frame.route));
-    target.insert("backgroundSafe".to_string(), json!(true));
+    frame.attach_capture_evidence(&mut target);
 
     let mut payload = JsonObject::new();
     payload.insert("ok".to_string(), json!(true));
     payload.insert("target".to_string(), Value::Object(target));
     payload.insert("score".to_string(), json!(matched.score));
-    payload.insert("captureRoute".to_string(), json!(frame.route));
+    payload.insert("route".to_string(), json!("image-template"));
+    frame.attach_capture_evidence(&mut payload);
+    payload.insert("observationCompleted".to_string(), json!(true));
+    payload.insert("observationStatus".to_string(), json!("found"));
     payload.insert(
         "latencyMs".to_string(),
         json!(started.elapsed().as_millis() as u64),
