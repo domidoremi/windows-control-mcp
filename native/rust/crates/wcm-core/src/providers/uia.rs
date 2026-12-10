@@ -14,21 +14,23 @@ mod imp {
         SafeArrayUnaccessData,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+        CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_NoAmount,
         ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ButtonControlTypeId,
         UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-        UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-        UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-        UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
-        UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_ScrollPatternId,
-        UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TabControlTypeId,
-        UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-        UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
-        UIA_ValuePatternId, UIA_WindowControlTypeId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+        UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+        UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+        UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+        UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+        UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::BSTR;
@@ -39,6 +41,7 @@ mod imp {
 
     const MAX_TRAVERSAL_NODES: usize = 2_000;
     const MAX_TRAVERSAL_DEPTH: usize = 24;
+    const MAX_TRAVERSAL_QUEUE: usize = 4_000;
 
     struct ComGuard {
         should_uninit: bool,
@@ -77,6 +80,16 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 let _ = unsafe { SafeArrayDestroy(self.0) };
+            }
+        }
+    }
+
+    struct SafeArrayAccessGuard(*mut SAFEARRAY);
+
+    impl Drop for SafeArrayAccessGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                let _ = unsafe { SafeArrayUnaccessData(self.0) };
             }
         }
     }
@@ -134,11 +147,16 @@ mod imp {
         let Ok(ubound) = (unsafe { SafeArrayGetUBound(guard.0, 1) }) else {
             return hash_text_16("uia:ubound");
         };
-        let count = (ubound - lbound + 1).max(0) as usize;
+        let span = i64::from(ubound) - i64::from(lbound) + 1;
+        if span <= 0 || span > 1024 {
+            return hash_text_16("uia:bounds");
+        }
+        let count = span as usize;
         let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         if unsafe { SafeArrayAccessData(guard.0, &mut data_ptr) }.is_err() || data_ptr.is_null() {
             return hash_text_16("uia:access");
         }
+        let _access_guard = SafeArrayAccessGuard(guard.0);
         let slice = unsafe { std::slice::from_raw_parts(data_ptr.cast::<i32>(), count) };
         let mut joined = String::new();
         for (idx, part) in slice.iter().enumerate() {
@@ -147,7 +165,6 @@ mod imp {
             }
             joined.push_str(&part.to_string());
         }
-        let _ = unsafe { SafeArrayUnaccessData(guard.0) };
         hash_text_16(&format!("uia:{joined}"))
     }
 
@@ -179,6 +196,15 @@ mod imp {
             .is_ok()
         {
             patterns.push("Toggle");
+        }
+        if unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        }
+        .is_ok()
+        {
+            patterns.push("ExpandCollapse");
         }
         patterns
     }
@@ -351,31 +377,85 @@ mod imp {
         Ok((root, None, "desktop"))
     }
 
+    struct WalkOutcome {
+        found: Option<IUIAutomationElement>,
+        visited_nodes: usize,
+        max_depth_reached: usize,
+        truncated_by_nodes: bool,
+        truncated_by_depth: bool,
+        truncated_by_timeout: bool,
+    }
+
+    impl WalkOutcome {
+        fn is_truncated(&self) -> bool {
+            self.truncated_by_nodes || self.truncated_by_depth || self.truncated_by_timeout
+        }
+
+        fn truncation_reason(&self) -> Option<&'static str> {
+            if self.truncated_by_timeout {
+                Some("timeout")
+            } else if self.truncated_by_nodes {
+                Some("node_limit")
+            } else if self.truncated_by_depth {
+                Some("depth_limit")
+            } else {
+                None
+            }
+        }
+
+        fn insert_evidence(&self, obj: &mut JsonObject) {
+            obj.insert("visitedNodes".to_string(), json!(self.visited_nodes));
+            obj.insert("maxDepthReached".to_string(), json!(self.max_depth_reached));
+            obj.insert("truncated".to_string(), json!(self.is_truncated()));
+            if let Some(reason) = self.truncation_reason() {
+                obj.insert("truncationReason".to_string(), json!(reason));
+            }
+        }
+    }
+
     fn walk_and_find(
         walker: &IUIAutomationTreeWalker,
         root: IUIAutomationElement,
         query: &UiaQuery<'_>,
         deadline: Instant,
-    ) -> Option<IUIAutomationElement> {
+    ) -> WalkOutcome {
         let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
         queue.push_back((root, 0));
         let mut visited = 0usize;
+        let mut max_depth_reached = 0usize;
         let mut matches_seen = 0usize;
+        let mut truncated_by_nodes = false;
+        let mut truncated_by_depth = false;
+        let mut truncated_by_timeout = false;
 
         while let Some((node, depth)) = queue.pop_front() {
-            if visited >= MAX_TRAVERSAL_NODES || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
+                truncated_by_timeout = true;
+                break;
+            }
+            if visited >= MAX_TRAVERSAL_NODES {
+                truncated_by_nodes = true;
                 break;
             }
             visited += 1;
+            max_depth_reached = max_depth_reached.max(depth);
 
             if query.matches(&node) {
                 if matches_seen == query.index {
-                    return Some(node);
+                    return WalkOutcome {
+                        found: Some(node),
+                        visited_nodes: visited,
+                        max_depth_reached,
+                        truncated_by_nodes,
+                        truncated_by_depth,
+                        truncated_by_timeout,
+                    };
                 }
                 matches_seen += 1;
             }
 
             if depth >= MAX_TRAVERSAL_DEPTH {
+                truncated_by_depth = true;
                 continue;
             }
             let Ok(mut child) = (unsafe { walker.GetFirstChildElement(&node) }) else {
@@ -383,21 +463,32 @@ mod imp {
             };
             loop {
                 let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-                queue.push_back((child, depth + 1));
+                if visited.saturating_add(queue.len()) < MAX_TRAVERSAL_QUEUE {
+                    queue.push_back((child, depth + 1));
+                } else {
+                    truncated_by_nodes = true;
+                }
                 match next {
                     Some(sib) => child = sib,
                     None => break,
                 }
             }
         }
-        None
+        WalkOutcome {
+            found: None,
+            visited_nodes: visited,
+            max_depth_reached,
+            truncated_by_nodes,
+            truncated_by_depth,
+            truncated_by_timeout,
+        }
     }
 
     fn find_element(
         automation: &IUIAutomation,
         query_obj: &JsonObject,
         timeout_ms: u64,
-    ) -> Result<(IUIAutomationElement, JsonObject, u64), ProviderError> {
+    ) -> Result<(IUIAutomationElement, JsonObject, u64, WalkOutcome), ProviderError> {
         let started = Instant::now();
         let query = UiaQuery::from_object(query_obj);
         if !query.has_filter() && query.window_handle_hash.is_none() {
@@ -411,16 +502,19 @@ mod imp {
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
         let deadline = started + Duration::from_millis(timeout_ms.clamp(50, 5000));
-        let Some(found) = walk_and_find(&walker, root, &query, deadline) else {
-            return Err(uia_error(
+        let mut outcome = walk_and_find(&walker, root, &query, deadline);
+        let Some(found) = outcome.found.take() else {
+            let mut err = uia_error(
                 "target_not_found",
                 "No UI Automation element matched the requested query within the bounded timeout.",
                 "find",
-            ));
+            );
+            outcome.insert_evidence(&mut err.payload);
+            return Err(err);
         };
         let target = element_to_target(&found, resolved_hash.as_deref(), root_scope);
         let latency_ms = started.elapsed().as_millis() as u64;
-        Ok((found, target, latency_ms))
+        Ok((found, target, latency_ms, outcome))
     }
 
     fn target_to_action_query(target: &JsonObject) -> JsonObject {
@@ -449,7 +543,7 @@ mod imp {
         timeout_ms: u64,
     ) -> Result<(IUIAutomationElement, JsonObject), ProviderError> {
         let query = target_to_action_query(target);
-        let (el, fresh_target, _) = match find_element(automation, &query, timeout_ms) {
+        let (el, fresh_target, _, _) = match find_element(automation, &query, timeout_ms) {
             Ok(found) => found,
             Err(err) if err.code == "target_not_found" => {
                 return Err(uia_error(
@@ -494,7 +588,7 @@ mod imp {
     pub fn uia_find(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
-        let (_el, target, latency_ms) = find_element(&automation, query, timeout_ms)?;
+        let (_el, target, latency_ms, outcome) = find_element(&automation, query, timeout_ms)?;
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -502,6 +596,7 @@ mod imp {
         out.insert("route".to_string(), json!("uia"));
         out.insert("target".to_string(), Value::Object(target));
         out.insert("latencyMs".to_string(), json!(latency_ms));
+        outcome.insert_evidence(&mut out);
         Ok(out)
     }
 
@@ -543,10 +638,37 @@ mod imp {
                 )
             })?;
             "SelectionItemPattern"
+        } else if let Ok(ec) = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        } {
+            let state = unsafe { ec.CurrentExpandCollapseState() };
+            match state {
+                Ok(s) if s == ExpandCollapseState_Expanded => {
+                    unsafe { ec.Collapse() }.map_err(|e| {
+                        uia_error(
+                            "intrusive_fallback_required",
+                            format!("ExpandCollapsePattern.Collapse failed: {e}"),
+                            "invoke",
+                        )
+                    })?;
+                }
+                _ => {
+                    unsafe { ec.Expand() }.map_err(|e| {
+                        uia_error(
+                            "intrusive_fallback_required",
+                            format!("ExpandCollapsePattern.Expand failed: {e}"),
+                            "invoke",
+                        )
+                    })?;
+                }
+            }
+            "ExpandCollapsePattern"
         } else {
             return Err(uia_error(
                 "intrusive_fallback_required",
-                "UIA target does not expose InvokePattern, TogglePattern, or SelectionItemPattern.",
+                "UIA target does not expose InvokePattern, TogglePattern, SelectionItemPattern, or ExpandCollapsePattern.",
                 "invoke",
             ));
         };
@@ -570,9 +692,6 @@ mod imp {
         amount: usize,
         timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        let _com = ComGuard::init()?;
-        let automation = create_automation()?;
-        let (el, fresh_target) = refind_or_stale(&automation, target, "scroll", timeout_ms)?;
         let (h_amt, v_amt) = match direction {
             "up" => (ScrollAmount_NoAmount, ScrollAmount_SmallDecrement),
             "down" => (ScrollAmount_NoAmount, ScrollAmount_SmallIncrement),
@@ -586,6 +705,9 @@ mod imp {
                 ));
             }
         };
+        let _com = ComGuard::init()?;
+        let automation = create_automation()?;
+        let (el, fresh_target) = refind_or_stale(&automation, target, "scroll", timeout_ms)?;
         let scroll = unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
             .map_err(|_| {
                 uia_error(
@@ -686,6 +808,17 @@ mod imp {
                 )
             })?;
         } else {
+            // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
+            if let Ok(ec) = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+            } && let Ok(state) = unsafe { ec.CurrentExpandCollapseState() }
+                && (state == ExpandCollapseState_Collapsed
+                    || state == ExpandCollapseState_PartiallyExpanded)
+            {
+                let _ = unsafe { ec.Expand() };
+            }
             // Search child items by name for ComboBox/List containers.
             let walker = unsafe { automation.ControlViewWalker() }
                 .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
@@ -693,12 +826,15 @@ mod imp {
             child_query.insert("name".to_string(), json!(value));
             let q = UiaQuery::from_object(&child_query);
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5000));
-            let Some(item_el) = walk_and_find(&walker, el, &q, deadline) else {
-                return Err(uia_error(
+            let mut outcome = walk_and_find(&walker, el, &q, deadline);
+            let Some(item_el) = outcome.found.take() else {
+                let mut err = uia_error(
                     "target_not_found",
                     format!("No selectable child item matched '{value}'."),
                     "select",
-                ));
+                );
+                outcome.insert_evidence(&mut err.payload);
+                return Err(err);
             };
             let sel = unsafe {
                 item_el
@@ -732,6 +868,82 @@ mod imp {
         out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use serde_json::json;
+
+        use super::*;
+
+        #[test]
+        fn com_guard_supports_nested_initialization_safely() {
+            let g1 = ComGuard::init().unwrap();
+            let g2 = ComGuard::init().unwrap();
+            drop(g2);
+            drop(g1);
+        }
+
+        #[test]
+        fn uia_find_rejects_empty_query_with_validation_failed() {
+            let q = JsonObject::new();
+            let err = uia_find(&q, 100).unwrap_err();
+            assert_eq!(err.code, "validation_failed");
+        }
+
+        #[test]
+        fn uia_find_unknown_window_returns_target_not_found() {
+            let mut q = JsonObject::new();
+            q.insert("windowHandleHash".to_string(), json!("nonexistent-hwnd-hash"));
+            q.insert("name".to_string(), json!("Submit"));
+            let err = uia_find(&q, 100).unwrap_err();
+            assert_eq!(err.code, "target_not_found");
+        }
+
+        #[test]
+        fn uia_actions_return_stale_target_for_missing_window() {
+            let mut target = JsonObject::new();
+            target.insert("windowHandleHash".to_string(), json!("missing-window-123"));
+            target.insert("name".to_string(), json!("OK"));
+
+            assert_eq!(uia_invoke(&target, 100).unwrap_err().code, "stale_target");
+            assert_eq!(
+                uia_scroll(&target, "down", 1, 100).unwrap_err().code,
+                "stale_target"
+            );
+            assert_eq!(
+                uia_set_value(&target, "hello", 100).unwrap_err().code,
+                "stale_target"
+            );
+            assert_eq!(
+                uia_select(&target, "Item1", 100).unwrap_err().code,
+                "stale_target"
+            );
+        }
+
+        #[test]
+        fn uia_scroll_rejects_invalid_direction_before_lookup() {
+            let target = JsonObject::new();
+            let err = uia_scroll(&target, "diagonal", 1, 100).unwrap_err();
+            assert_eq!(err.code, "validation_failed");
+        }
+
+        #[test]
+        fn target_to_action_query_extracts_non_null_selectors() {
+            let mut target = JsonObject::new();
+            target.insert("windowHandleHash".to_string(), json!("h1"));
+            target.insert("runtimeIdHash".to_string(), json!("r1"));
+            target.insert("automationId".to_string(), Value::Null);
+            target.insert("name".to_string(), json!("Save"));
+            target.insert("ignoredField".to_string(), json!("x"));
+
+            let q = target_to_action_query(&target);
+            assert_eq!(q.get("windowHandleHash"), Some(&json!("h1")));
+            assert_eq!(q.get("runtimeIdHash"), Some(&json!("r1")));
+            assert_eq!(q.get("name"), Some(&json!("Save")));
+            assert!(!q.contains_key("automationId"));
+            assert!(!q.contains_key("ignoredField"));
+        }
     }
 }
 

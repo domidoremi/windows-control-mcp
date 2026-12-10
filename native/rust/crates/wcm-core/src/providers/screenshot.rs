@@ -12,13 +12,14 @@ mod imp {
         HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
     use crate::providers::ProviderError;
     use crate::providers::window::{find_window_by_hash, window_rect};
     use crate::types::JsonObject;
 
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+    const MAX_CAPTURE_DIM: u32 = 16_384;
 
     struct ScreenDcGuard(HDC);
     impl Drop for ScreenDcGuard {
@@ -59,6 +60,86 @@ mod imp {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct NormalizedBounds {
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        negative_origin: bool,
+        empty: bool,
+    }
+
+    fn normalize_capture_bounds(left: i32, top: i32, right: i32, bottom: i32) -> NormalizedBounds {
+        let w = (i64::from(right) - i64::from(left)).clamp(0, i64::from(MAX_CAPTURE_DIM)) as u32;
+        let h = (i64::from(bottom) - i64::from(top)).clamp(0, i64::from(MAX_CAPTURE_DIM)) as u32;
+        NormalizedBounds {
+            left,
+            top,
+            width: w,
+            height: h,
+            negative_origin: left < 0 || top < 0,
+            empty: w == 0 || h == 0,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct FrameAnalysis {
+        all_black: bool,
+        uniform_color: bool,
+        sampled_pixels: usize,
+        non_black_pixels: usize,
+    }
+
+    fn analyze_frame_reliability(rgba: &[u8], width: u32, height: u32) -> FrameAnalysis {
+        let total_pixels = (width as usize).saturating_mul(height as usize);
+        if total_pixels == 0 || rgba.len() < total_pixels.saturating_mul(4) {
+            return FrameAnalysis {
+                all_black: true,
+                uniform_color: true,
+                sampled_pixels: 0,
+                non_black_pixels: 0,
+            };
+        }
+        let step = (total_pixels / 16_384).max(1);
+        let first = (rgba[0], rgba[1], rgba[2]);
+        let mut sampled = 0usize;
+        let mut non_black = 0usize;
+        let mut uniform = true;
+        let mut idx = 0usize;
+        while idx < total_pixels {
+            let off = idx * 4;
+            let rgb = (rgba[off], rgba[off + 1], rgba[off + 2]);
+            sampled += 1;
+            if rgb != (0, 0, 0) {
+                non_black += 1;
+            }
+            if rgb != first {
+                uniform = false;
+            }
+            idx = idx.saturating_add(step);
+        }
+        FrameAnalysis {
+            all_black: non_black == 0,
+            uniform_color: uniform,
+            sampled_pixels: sampled,
+            non_black_pixels: non_black,
+        }
+    }
+
+    fn bgra_to_rgba(bgra: &[u8], pixel_count: usize) -> Vec<u8> {
+        let count = pixel_count.min(bgra.len() / 4);
+        let mut rgba = vec![0u8; count * 4];
+        for i in 0..count {
+            let idx = i * 4;
+            rgba[idx] = bgra[idx + 2];
+            rgba[idx + 1] = bgra[idx + 1];
+            rgba[idx + 2] = bgra[idx];
+            rgba[idx + 3] = 0xff;
+        }
+        rgba
+    }
+
     fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), ProviderError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -79,6 +160,13 @@ mod imp {
         Ok(())
     }
 
+    struct CaptureOutcome {
+        method: &'static str,
+        reliable: bool,
+        warning: Option<&'static str>,
+        all_black: bool,
+    }
+
     fn capture_window_or_screen(
         hwnd: HWND,
         left: i32,
@@ -86,7 +174,7 @@ mod imp {
         width: u32,
         height: u32,
         output_path: &Path,
-    ) -> Result<(&'static str, bool), ProviderError> {
+    ) -> Result<CaptureOutcome, ProviderError> {
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
             return Err(ProviderError::unavailable("GetDC failed"));
@@ -136,41 +224,61 @@ mod imp {
             prev,
         };
 
-        // Prefer PrintWindow(PW_RENDERFULLCONTENT) for occluded/modern windows, fall back to BitBlt.
-        let (method, reliable) =
-            if unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
-                ("print-window-render-full-content", true)
-            } else {
-                unsafe {
-                    BitBlt(
-                        mem_dc.0,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        Some(screen_dc.0),
-                        left,
-                        top,
-                        SRCCOPY | CAPTUREBLT,
-                    )
-                }
-                .map_err(|e| ProviderError::unavailable(format!("BitBlt failed: {e}")))?;
-                ("desktop-copy-from-screen-target-visible", false)
-            };
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+
+        // Prefer PrintWindow(PW_RENDERFULLCONTENT) for occluded/modern windows.
+        let mut used_print_window = false;
+        if unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
+            let _ = unsafe { GdiFlush() };
+            let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
+            let rgba = bgra_to_rgba(src, pixel_count);
+            let analysis = analyze_frame_reliability(&rgba, width, height);
+            if !analysis.all_black || (width <= 1 && height <= 1) {
+                write_rgba_png(output_path, width, height, &rgba)?;
+                return Ok(CaptureOutcome {
+                    method: "print-window-render-full-content",
+                    reliable: true,
+                    warning: None,
+                    all_black: analysis.all_black,
+                });
+            }
+            used_print_window = true;
+        }
+
+        // Fall back to virtual-desktop BitBlt (supports negative multi-monitor coordinates).
+        unsafe {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(screen_dc.0),
+                left,
+                top,
+                SRCCOPY | CAPTUREBLT,
+            )
+        }
+        .map_err(|e| ProviderError::unavailable(format!("BitBlt failed: {e}")))?;
         let _ = unsafe { GdiFlush() };
 
-        let pixel_count = (width as usize).saturating_mul(height as usize);
         let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
-        let mut rgba = vec![0u8; pixel_count * 4];
-        for i in 0..pixel_count {
-            let idx = i * 4;
-            rgba[idx] = src[idx + 2];
-            rgba[idx + 1] = src[idx + 1];
-            rgba[idx + 2] = src[idx];
-            rgba[idx + 3] = 0xff;
-        }
+        let rgba = bgra_to_rgba(src, pixel_count);
+        let analysis = analyze_frame_reliability(&rgba, width, height);
         write_rgba_png(output_path, width, height, &rgba)?;
-        Ok((method, reliable))
+        let warning = if analysis.all_black {
+            Some("blank_or_black_frame_detected")
+        } else if used_print_window {
+            Some("print_window_returned_black_frame_used_bitblt_fallback")
+        } else {
+            None
+        };
+        Ok(CaptureOutcome {
+            method: "desktop-copy-from-screen-target-visible",
+            reliable: false,
+            warning,
+            all_black: analysis.all_black,
+        })
     }
 
     pub fn screenshot_capture(
@@ -202,21 +310,53 @@ mod imp {
         let rect = window_rect(hwnd)
             .ok_or_else(|| ProviderError::unavailable("GetWindowRect failed"))?;
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        let left = rect.left;
-        let top = rect.top;
-        let width = (rect.right - rect.left).max(0) as u32;
-        let height = (rect.bottom - rect.top).max(0) as u32;
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let bounds = normalize_capture_bounds(rect.left, rect.top, rect.right, rect.bottom);
 
-        let (capture_method, capture_reliable, window_state, cap_w, cap_h) = if minimized {
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
-            ("minimized-window-metadata-only", false, "minimized", width, height)
-        } else {
-            let cw = width.max(1);
-            let ch = height.max(1);
-            let (method, reliable) =
-                capture_window_or_screen(hwnd, left, top, cw, ch, output_path)?;
-            (method, reliable, "visible", cw, ch)
-        };
+        let (capture_method, capture_reliable, window_state, cap_w, cap_h, warning, all_black) =
+            if minimized {
+                write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+                (
+                    "minimized-window-metadata-only",
+                    false,
+                    "minimized",
+                    bounds.width,
+                    bounds.height,
+                    Some("window_is_minimized"),
+                    true,
+                )
+            } else if bounds.empty {
+                write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+                (
+                    "empty-window-bounds",
+                    false,
+                    if visible { "visible" } else { "hidden" },
+                    0,
+                    0,
+                    Some("window_has_empty_bounds"),
+                    true,
+                )
+            } else {
+                let outcome = capture_window_or_screen(
+                    hwnd,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width,
+                    bounds.height,
+                    output_path,
+                )?;
+                let state = if visible { "visible" } else { "hidden" };
+                let reliable = outcome.reliable && visible && !outcome.all_black;
+                (
+                    outcome.method,
+                    reliable,
+                    state,
+                    bounds.width,
+                    bounds.height,
+                    outcome.warning,
+                    outcome.all_black,
+                )
+            };
 
         let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
         let mut out = JsonObject::new();
@@ -227,8 +367,13 @@ mod imp {
         out.insert("bytes".to_string(), json!(bytes));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
-        out.insert("left".to_string(), json!(left));
-        out.insert("top".to_string(), json!(top));
+        out.insert("left".to_string(), json!(bounds.left));
+        out.insert("top".to_string(), json!(bounds.top));
+        out.insert("negativeOrigin".to_string(), json!(bounds.negative_origin));
+        out.insert("allBlackFrame".to_string(), json!(all_black));
+        if let Some(warn) = warning {
+            out.insert("captureWarning".to_string(), json!(warn));
+        }
         out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
         out.insert("fallbackRequired".to_string(), json!(!capture_reliable));
@@ -236,6 +381,75 @@ mod imp {
         out.insert("windowHandleHash".to_string(), json!(window_handle_hash));
         out.insert("windowsStatus".to_string(), json!("available"));
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn normalize_capture_bounds_handles_negative_multimonitor_and_empty_rects() {
+            let neg = normalize_capture_bounds(-1920, -200, -640, 880);
+            assert_eq!(neg.left, -1920);
+            assert_eq!(neg.top, -200);
+            assert_eq!(neg.width, 1280);
+            assert_eq!(neg.height, 1080);
+            assert!(neg.negative_origin);
+            assert!(!neg.empty);
+
+            let empty = normalize_capture_bounds(100, 100, 100, 50);
+            assert!(empty.empty);
+            assert_eq!(empty.width, 0);
+            assert_eq!(empty.height, 0);
+        }
+
+        #[test]
+        fn bgra_to_rgba_swaps_red_and_blue_channels() {
+            let bgra = [10u8, 20, 30, 0, 1, 2, 3, 4];
+            let rgba = bgra_to_rgba(&bgra, 2);
+            assert_eq!(rgba, vec![30, 20, 10, 255, 3, 2, 1, 255]);
+        }
+
+        #[test]
+        fn analyze_frame_reliability_detects_all_black_and_real_content() {
+            let black = vec![0u8; 4 * 4 * 4];
+            let res_black = analyze_frame_reliability(&black, 4, 4);
+            assert!(res_black.all_black);
+            assert!(res_black.uniform_color);
+            assert_eq!(res_black.non_black_pixels, 0);
+
+            let mut mixed = black;
+            mixed[8] = 200;
+            mixed[9] = 150;
+            mixed[10] = 100;
+            let res_mixed = analyze_frame_reliability(&mixed, 4, 4);
+            assert!(!res_mixed.all_black);
+            assert!(!res_mixed.uniform_color);
+            assert_eq!(res_mixed.non_black_pixels, 1);
+        }
+
+        #[test]
+        fn write_rgba_png_writes_valid_png_file() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wcm-shot-unit-{}.png",
+                std::process::id()
+            ));
+            let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+            write_rgba_png(&tmp, 2, 2, &rgba).unwrap();
+            let bytes = fs::read(&tmp).unwrap();
+            let _ = fs::remove_file(&tmp);
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(bytes.len() > 24);
+        }
+
+        #[test]
+        fn screenshot_capture_returns_target_not_found_for_unknown_hash() {
+            let tmp = std::env::temp_dir().join("wcm-shot-missing.png");
+            let err = screenshot_capture("nonexistent-window-hash", &tmp).unwrap_err();
+            assert_eq!(err.code, "target_not_found");
+            assert_eq!(err.payload.get("captureReliable"), Some(&json!(false)));
+            assert_eq!(err.payload.get("fallbackRequired"), Some(&json!(true)));
+        }
     }
 }
 
