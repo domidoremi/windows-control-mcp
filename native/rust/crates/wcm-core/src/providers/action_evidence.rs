@@ -12,6 +12,7 @@ pub(crate) struct DispatchProgress {
     acknowledgements: usize,
     unconfirmed: bool,
     last_primitive: Option<&'static str>,
+    message_sequence_completed: bool,
 }
 
 impl DispatchProgress {
@@ -23,6 +24,7 @@ impl DispatchProgress {
     ) -> Result<T, ProviderError> {
         self.attempts += 1;
         self.last_primitive = Some(primitive);
+        self.message_sequence_completed = false;
         match operation() {
             Ok(value) => {
                 self.acknowledgements += 1;
@@ -39,7 +41,12 @@ impl DispatchProgress {
         }
     }
 
+    pub(crate) fn mark_message_sequence_completed(&mut self) {
+        self.message_sequence_completed = true;
+    }
+
     fn attach(&self, payload: &mut JsonObject, completed: bool, method: &str) {
+        let completed = completed || self.message_sequence_completed;
         let dispatched = if completed && self.acknowledgements > 0 && !self.unconfirmed {
             Some(true)
         } else if self.acknowledgements == 0 && !self.unconfirmed {
@@ -90,7 +97,8 @@ pub(crate) fn attach_session(
     minimized_after: Option<bool>,
 ) {
     let observation = after.observation_since(before);
-    observation.attach(payload, true);
+    let route_safe = payload.get("dpiContextRestored") != Some(&json!(false));
+    observation.attach(payload, route_safe);
     payload.insert(
         "foregroundChanged".to_string(),
         json!(observation.foreground_preserved.map(|preserved| !preserved)),
@@ -185,6 +193,8 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "noOp", "noOpReason", "resolvedChildHash", "win32Message", "win32Error",
         "failedPrimitivePostAttempted", "messagePoint", "messageCoordSpace", "messageCoordinateRange",
         "targetIdentityMatched", "targetIdentityCheckPhase", "targetIdentityScope",
+        "messageCoordinateUnits", "messageDpiAwareness", "dpiContextRestored",
+        "messageSequenceCompleted", "dpiContextError",
         "desktopId", "moved", "desktopChanged", "expectedDesktopObserved",
         "virtualDesktopBefore", "virtualDesktop", "operation", "hresult",
     ] {
@@ -232,6 +242,20 @@ mod tests {
         assert_eq!(complete["partialDispatchPossible"], json!(false));
         assert_eq!(complete["verified"], json!(false));
         assert_eq!(complete["visualChangeObserved"], Value::Null);
+    }
+
+    #[test]
+    fn message_completion_is_owned_by_progress_and_resets_before_a_new_primitive() {
+        let mut progress = DispatchProgress::default();
+        progress.call("down", false, || Ok(())).unwrap();
+        let mut payload = json!({ "messageSequenceCompleted": true }).as_object().cloned().unwrap();
+        progress.attach(&mut payload, false, "test_ack_only");
+        assert_eq!(payload["dispatched"], Value::Null);
+        progress.mark_message_sequence_completed();
+        assert_eq!(evidence(&progress, false)["dispatched"], json!(true));
+        let _ = progress.call::<()>("next", false, || Err(ProviderError::unavailable("rejected")));
+        assert_eq!(evidence(&progress, false)["dispatched"], Value::Null);
+        assert_eq!(evidence(&progress, false)["verified"], json!(false));
     }
 
     #[test]

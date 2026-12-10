@@ -60,10 +60,9 @@ fn scroll_delta(direction: &str, amount: usize) -> Option<(i32, i32)> {
 #[cfg(windows)]
 mod imp {
     use serde_json::{Value, json};
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     };
 
     use super::{center_of_bounds, make_wheel_wparam, scroll_delta, validate_client_point};
@@ -73,6 +72,7 @@ mod imp {
     };
     use crate::providers::window::find_window_by_hash;
     use crate::providers::{ProviderError, bounds_object};
+    use crate::providers::dpi;
     use crate::types::JsonObject;
 
     const MK_LBUTTON: usize = 0x0001;
@@ -89,6 +89,7 @@ mod imp {
         payload.insert("adapter".to_string(), json!("maa"));
         payload.insert("mode".to_string(), json!("native"));
         payload.insert("action".to_string(), json!(action));
+        payload.insert("messageCoordinateUnits".to_string(), json!("physical_pixels"));
         attach_message_cleanup_defaults(payload);
         result
     }
@@ -124,21 +125,28 @@ mod imp {
         };
         let receiver = WindowMessageTarget::new(hwnd)?;
         let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
-        let mut pt = POINT { x: sx, y: sy };
-        if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
-            return Err(ProviderError::unavailable(
-                "ScreenToClient failed for Maa native click target",
-            ));
-        }
-        let mut client_rect = RECT::default();
-        unsafe { GetClientRect(hwnd, &mut client_rect) }.map_err(|e| {
-            ProviderError::unavailable(format!(
-                "GetClientRect failed for Maa native click target: {e}"
-            ))
+        let (cx, cy) = physical_maa_client_point(hwnd, sx, sy)?;
+        let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
+        // Preserve the legacy top-level receiver and two-message click contract.
+        let mut out = receiver.post_messages(dispatch, &[
+            (WM_LBUTTONDOWN, MK_LBUTTON, lparam), (WM_LBUTTONUP, 0, lparam),
+        ])?;
+        out.insert("win32Message".to_string(), json!("PostMessageW"));
+        out.insert("point".to_string(), json!({ "x": sx, "y": sy }));
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        Ok(out)
+    }
+
+    fn physical_maa_client_point(hwnd: HWND, sx: i32, sy: i32) -> Result<(i32, i32), ProviderError> {
+        let client_rect = dpi::client_rect_in_screen(hwnd).ok_or_else(|| {
+            ProviderError::unavailable("Physical client bounds query failed for Maa native click target")
+        })?;
+        let (cx, cy) = dpi::screen_to_client_point(hwnd, sx, sy).ok_or_else(|| {
+            ProviderError::unavailable("Physical ScreenToClient query failed for Maa native click target")
         })?;
         if !validate_client_point(
-            pt.x,
-            pt.y,
+            sx,
+            sy,
             client_rect.left,
             client_rect.top,
             client_rect.right,
@@ -148,14 +156,14 @@ mod imp {
             ev.insert("mode".to_string(), json!("native"));
             ev.insert("action".to_string(), json!("click"));
             ev.insert("point".to_string(), json!({ "x": sx, "y": sy }));
-            ev.insert("clientPoint".to_string(), json!({ "x": pt.x, "y": pt.y }));
+            ev.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
             ev.insert(
                 "clientBounds".to_string(),
                 Value::Object(bounds_object(
-                    client_rect.left,
-                    client_rect.top,
-                    client_rect.right,
-                    client_rect.bottom,
+                    0,
+                    0,
+                    client_rect.right.saturating_sub(client_rect.left),
+                    client_rect.bottom.saturating_sub(client_rect.top),
                 )),
             );
             return Err(ProviderError::new(
@@ -165,15 +173,7 @@ mod imp {
             ));
         }
 
-        let lparam = checked_message_lparam(pt.x, pt.y, CoordSpace::Client)?;
-        // Preserve the legacy top-level receiver and two-message click contract.
-        let mut out = receiver.post_messages(dispatch, &[
-            (WM_LBUTTONDOWN, MK_LBUTTON, lparam), (WM_LBUTTONUP, 0, lparam),
-        ])?;
-        out.insert("win32Message".to_string(), json!("PostMessageW"));
-        out.insert("point".to_string(), json!({ "x": sx, "y": sy }));
-        out.insert("clientPoint".to_string(), json!({ "x": pt.x, "y": pt.y }));
-        Ok(out)
+        Ok((cx, cy))
     }
 
     pub fn native_maa_scroll(
@@ -229,6 +229,75 @@ mod imp {
         out.insert("win32Message".to_string(), json!("PostMessageW"));
         out.insert("wheelDelta".to_string(), json!({ "dx": dx, "dy": dy }));
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod dpi_tests {
+        use super::*;
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+            GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowInfo, WINDOWINFO, WS_EX_NOACTIVATE,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        struct Host(DPI_AWARENESS_CONTEXT);
+        impl Drop for Host {
+            fn drop(&mut self) {
+                let _ = unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        #[test]
+        fn physical_maa_boundary_accepts_the_last_client_row_for_mixed_dpi_hosts() {
+            let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+            assert!(!previous.0.is_null());
+            let _host = Host(previous);
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE, w!("STATIC"), w!("WCM hidden Maa geometry"),
+                    WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, None, None, None, None,
+                )
+            }.unwrap();
+            let _window = Window(hwnd);
+            let previous = unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+            assert!(!previous.0.is_null());
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32, ..Default::default()
+            };
+            unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+            assert!(!unsafe { SetThreadDpiAwarenessContext(previous) }.0.is_null());
+            let client = info.rcClient;
+            let last = (client.left + 5, client.bottom - 1);
+            assert_eq!(physical_maa_client_point(hwnd, last.0, last.1).unwrap(),
+                (5, client.bottom - client.top - 1));
+            let outside = physical_maa_client_point(hwnd, last.0, client.bottom).unwrap_err();
+            assert_eq!(outside.code, "validation_failed");
+            assert_eq!(outside.payload["clientPoint"]["y"], json!(client.bottom - client.top));
+            assert_eq!(outside.payload["clientBounds"]["height"], json!(client.bottom - client.top));
+            assert!(unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_UNAWARE,
+                )
+            }.as_bool());
+            eprintln!(
+                "Maa DPI boundary fixture: physicalClient={client:?}, lastRowAccepted={last:?}; \
+                 outsideRowRejected=true; hostContextRestored=true; hidden=true; dispatched=false; \
+                 realApplicationAcceptancePerformed=false",
+            );
+        }
     }
 }
 

@@ -1770,6 +1770,9 @@ fn summarize_window_list(list: &JsonObject) -> Result<WindowSummary, crate::prov
                 "uiFramework",
                 "minimized",
                 "bounds",
+                "geometryComplete",
+                "geometryErrors",
+                "geometryCoordinateSpace",
             ] {
                 if let Some(v) = w.get(key) {
                     summary.insert(key.to_string(), v.clone());
@@ -1921,12 +1924,25 @@ pub(crate) fn diff_window_summaries(
                     ev.insert("minimized".to_string(), curr_w.get("minimized").cloned().unwrap_or(Value::Null));
                     events.push(ev);
                 }
-                if prev_w.get("bounds") != curr_w.get("bounds") {
+                let previous_bounds = prev_w.get("bounds").filter(|bounds| bounds.is_object());
+                let current_bounds = curr_w.get("bounds").filter(|bounds| bounds.is_object());
+                let bounds_event = match (previous_bounds, current_bounds) {
+                    (Some(previous), Some(current)) if previous != current => Some("window_bounds_changed"),
+                    (None, Some(_)) => Some("window_bounds_observed"),
+                    (Some(_), None) => Some("window_bounds_unavailable"),
+                    _ => None,
+                };
+                if let Some(event_type) = bounds_event {
                     let mut ev = JsonObject::new();
-                    ev.insert("type".to_string(), json!("window_bounds_changed"));
+                    ev.insert("type".to_string(), json!(event_type));
                     ev.insert("timestampMs".to_string(), json!(now));
                     ev.insert("windowHandleHash".to_string(), json!(hash));
-                    ev.insert("bounds".to_string(), curr_w.get("bounds").cloned().unwrap_or(Value::Null));
+                    ev.insert("bounds".to_string(), current_bounds.cloned().unwrap_or(Value::Null));
+                    for key in ["geometryComplete", "geometryErrors", "geometryCoordinateSpace"] {
+                        if let Some(value) = curr_w.get(key) {
+                            ev.insert(key.to_string(), value.clone());
+                        }
+                    }
                     events.push(ev);
                 }
             }
@@ -2225,6 +2241,43 @@ mod tests {
         let recovered = diff_window_summaries(&curr, &curr, false, true, None, Some("new"), 2);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0]["type"], json!("active_window_observed"));
+    }
+
+    #[test]
+    fn missing_and_recovered_geometry_do_not_verify_a_window_bounds_change() {
+        let known = win("one", "One", false, 10);
+        let mut missing = known.clone();
+        missing.remove("bounds");
+        missing.insert("geometryComplete".to_string(), json!(false));
+        missing.insert("geometryErrors".to_string(), json!(["capture_bounds_unavailable"]));
+        missing.insert("geometryCoordinateSpace".to_string(), json!("physical_screen"));
+        let lost = diff_window_summaries(
+            std::slice::from_ref(&known), std::slice::from_ref(&missing),
+            true, true, None, None, 1,
+        );
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0]["type"], json!("window_bounds_unavailable"));
+        assert_eq!(lost[0]["bounds"], Value::Null);
+        assert_eq!(lost[0]["geometryErrors"], json!(["capture_bounds_unavailable"]));
+        assert_eq!(lost[0]["verified"], json!(false));
+        let recovered = diff_window_summaries(
+            std::slice::from_ref(&missing), &[win("one", "One", false, 20)],
+            true, true, None, None, 2,
+        );
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["type"], json!("window_bounds_observed"));
+        assert_eq!(recovered[0]["verified"], json!(false));
+        assert!(diff_window_summaries(
+            std::slice::from_ref(&missing), std::slice::from_ref(&missing),
+            true, true, None, None, 3,
+        ).is_empty());
+        let summary = summarize_window_list(&json!({
+            "windows": [missing], "observationCompleted": true,
+        }).as_object().unwrap().clone()).unwrap();
+        assert!(summary.complete, "membership completeness is separate from geometry availability");
+        assert_eq!(summary.windows[0]["geometryComplete"], json!(false));
+        assert_eq!(summary.windows[0]["geometryErrors"], json!(["capture_bounds_unavailable"]));
+        assert_eq!(summary.windows[0]["geometryCoordinateSpace"], json!("physical_screen"));
     }
 
     #[test]

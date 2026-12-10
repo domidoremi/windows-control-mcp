@@ -109,7 +109,7 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow, GetWindowRect,
+        EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
         IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -194,8 +194,9 @@ mod imp {
     }
 
     pub fn window_rect(hwnd: HWND) -> Option<RECT> {
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut rect) }.ok().map(|()| rect)
+        dpi::window_rect_in_screen(hwnd).map(|rect| RECT {
+            left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+        })
     }
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
@@ -258,16 +259,17 @@ mod imp {
     }
 
     pub fn window_info(hwnd: HWND) -> Option<JsonObject> {
-        let awareness = dpi::ensure_per_monitor_v2_dpi_awareness();
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return None;
         }
         let mut process_id: u32 = 0;
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
         let title = window_title(hwnd);
-        let rect = window_rect(hwnd).unwrap_or_default();
+        let rect = window_rect(hwnd);
         let dwm_rect = dpi::dwm_extended_frame_bounds(hwnd)
-            .unwrap_or_else(|| dpi::ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom));
+            .or_else(|| rect.map(|rect| {
+                dpi::ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom)
+            }));
         let client_rect = dpi::client_rect_in_screen(hwnd);
         let dpi_val = dpi::window_dpi(hwnd);
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
@@ -292,20 +294,31 @@ mod imp {
         );
         let vd = isolation::query_window_virtual_desktop(hwnd);
         obj.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
-        obj.insert(
-            "bounds".to_string(),
-            Value::Object(dwm_rect.to_bounds_object()),
-        );
-        obj.insert(
-            "windowRect".to_string(),
-            Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
-        );
+        if let Some(bounds) = dwm_rect {
+            obj.insert("bounds".to_string(), Value::Object(bounds.to_bounds_object()));
+        }
+        if let Some(rect) = rect {
+            obj.insert(
+                "windowRect".to_string(),
+                Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
+            );
+        }
         if let Some(client) = client_rect {
             obj.insert("clientBounds".to_string(), Value::Object(client.to_bounds_object()));
         }
         obj.insert("dpi".to_string(), json!(dpi_val));
         obj.insert("dpiScale".to_string(), json!(dpi::dpi_scale(dpi_val)));
-        obj.insert("dpiAwareness".to_string(), json!(awareness));
+        obj.insert("dpiAwareness".to_string(), json!("per_monitor_v2_scoped"));
+        obj.insert("geometryCoordinateSpace".to_string(), json!("physical_screen"));
+        let missing_geometry: Vec<&str> = [
+            (rect.is_none(), "window_rect_unavailable"),
+            (dwm_rect.is_none(), "capture_bounds_unavailable"),
+            (client_rect.is_none(), "client_bounds_unavailable"),
+        ].into_iter().filter_map(|(missing, reason)| missing.then_some(reason)).collect();
+        obj.insert("geometryComplete".to_string(), json!(missing_geometry.is_empty()));
+        if !missing_geometry.is_empty() {
+            obj.insert("geometryErrors".to_string(), json!(missing_geometry));
+        }
         obj.insert("windowState".to_string(), json!(state));
         obj.insert("minimized".to_string(), json!(minimized));
         obj.insert("maximized".to_string(), json!(maximized));
@@ -390,12 +403,18 @@ mod imp {
         json!(age)
     }
 
-    fn state_snapshot(rect: RECT, minimized: bool) -> JsonObject {
+    fn state_snapshot(rect: Option<RECT>, minimized: bool) -> JsonObject {
         let mut obj = JsonObject::new();
-        obj.insert(
-            "bounds".to_string(),
-            Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
-        );
+        if let Some(rect) = rect {
+            obj.insert(
+                "bounds".to_string(),
+                Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
+            );
+        } else {
+            obj.insert("geometryErrors".to_string(), json!(["window_rect_unavailable"]));
+        }
+        obj.insert("geometryComplete".to_string(), json!(rect.is_some()));
+        obj.insert("geometryCoordinateSpace".to_string(), json!("physical_screen"));
         obj.insert(
             "windowState".to_string(),
             json!(if minimized { "minimized" } else { "visible" }),
@@ -515,7 +534,7 @@ mod imp {
         let before_fg = unsafe { GetForegroundWindow() };
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
         if minimized {
-            let rect = window_rect(hwnd).unwrap_or_default();
+            let rect = window_rect(hwnd);
             let mut payload = action_payload("focus", window_handle_hash);
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("intrusive_fallback_required"));
@@ -595,12 +614,9 @@ mod imp {
         let restore_applied = restore_recommended && !after_minimized;
         let after_rect = window_rect(hwnd);
         let after_fg = unsafe { GetForegroundWindow() };
-        let bounds_changed = match (before_rect, after_rect) {
-            (Some(b), Some(a)) => {
-                b.left != a.left || b.top != a.top || b.right != a.right || b.bottom != a.bottom
-            }
-            _ => false,
-        };
+        let bounds_changed = before_rect.zip(after_rect).map(|(b, a)| {
+            b.left != a.left || b.top != a.top || b.right != a.right || b.bottom != a.bottom
+        });
 
         let mut payload = action_payload("restore", window_handle_hash);
         payload.insert("restoreRecommended".to_string(), json!(restore_recommended));
@@ -612,10 +628,10 @@ mod imp {
         payload.insert("boundsChanged".to_string(), json!(bounds_changed));
         payload.insert(
             "before".to_string(),
-            Value::Object(state_snapshot(before_rect.unwrap_or_default(), was_minimized)),
+            Value::Object(state_snapshot(before_rect, was_minimized)),
         );
         let after_val = window_info(hwnd)
-            .unwrap_or_else(|| state_snapshot(after_rect.unwrap_or_default(), after_minimized));
+            .unwrap_or_else(|| state_snapshot(after_rect, after_minimized));
         payload.insert("after".to_string(), Value::Object(after_val));
         Ok(payload)
     }
@@ -699,6 +715,27 @@ mod imp {
         payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
         payload.entry("desktopId".to_string()).or_insert(json!(desktop_id));
         isolation::finish_desktop_move(result)
+    }
+
+    #[cfg(test)]
+    mod geometry_evidence_tests {
+        use super::*;
+
+        #[test]
+        fn missing_window_bounds_preserve_state_without_fabricating_a_zero_rectangle() {
+            let missing = state_snapshot(None, true);
+            assert!(missing.get("bounds").is_none());
+            assert_eq!(missing["geometryComplete"], json!(false));
+            assert_eq!(missing["geometryErrors"], json!(["window_rect_unavailable"]));
+            assert_eq!(missing["windowState"], json!("minimized"));
+            let known = state_snapshot(Some(RECT {
+                left: -200, top: -100, right: 120, bottom: 140,
+            }), false);
+            assert_eq!(known["geometryComplete"], json!(true));
+            assert_eq!(known["bounds"]["left"], json!(-200));
+            assert_eq!(known["geometryCoordinateSpace"], json!("physical_screen"));
+            assert!(known.get("geometryErrors").is_none());
+        }
     }
 }
 

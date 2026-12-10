@@ -453,7 +453,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "coordSpace": {
                         "type": "string",
                         "enum": ["screen", "client"],
-                        "default": "screen"
+                        "default": "screen",
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates."
                     },
                     "button": {
                         "type": "string",

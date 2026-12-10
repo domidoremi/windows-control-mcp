@@ -1032,13 +1032,9 @@ impl Runtime {
                     {
                         let verification = match baseline {
                             Err(err) => failed_visual_observation("before", &err),
-                            Ok(baseline) => {
-                                let mut verification = JsonObject::new();
-                                verification.insert("status".to_string(), json!("not_performed"));
-                                verification.insert("reason".to_string(), json!("action_dispatch_failed"));
-                                verification.insert("beforeCapture".to_string(), json!(frame_capture_evidence(&baseline)));
-                                verification
-                            }
+                            Ok(baseline) => skipped_visual_observation(
+                                &baseline, err.payload.get("dispatched").and_then(Value::as_bool),
+                            ),
                         };
                         evidence.insert("verification".to_string(), json!(verification));
                     }
@@ -1320,6 +1316,24 @@ fn failed_visual_observation(stage: &str, err: &crate::providers::ProviderError)
 }
 
 #[cfg(windows)]
+fn skipped_visual_observation(
+    before: &screenshot::InMemoryFrame, dispatched: Option<bool>,
+) -> JsonObject {
+    json!({
+        "method": "frame-diff-observation",
+        "status": "not_performed",
+        "reason": if dispatched == Some(true) {
+            "provider_failed_after_dispatch"
+        } else {
+            "action_dispatch_failed"
+        },
+        "verified": false,
+        "visualChangeObserved": null,
+        "beforeCapture": frame_capture_evidence(before),
+    }).as_object().cloned().unwrap_or_default()
+}
+
+#[cfg(windows)]
 fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot::InMemoryFrame, min_ratio: f64) -> JsonObject {
     let resized = before.width != after.width || before.height != after.height;
     let reliable = !before.all_black && !after.all_black;
@@ -1469,6 +1483,25 @@ mod tests {
         assert_eq!(observation["verified"], json!(false));
         assert_eq!(observation["error"]["message"], json!("synthetic capture failure"));
         assert_eq!(observation["error"]["evidence"]["wgcError"], json!("synthetic WGC timeout"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skipped_visual_observation_distinguishes_post_dispatch_provider_failure() {
+        let baseline = frame(4, 4, [20, 200, 20, 255]);
+        for (dispatched, reason) in [
+            (Some(true), "provider_failed_after_dispatch"),
+            (Some(false), "action_dispatch_failed"),
+            (None, "action_dispatch_failed"),
+        ] {
+            let observation = skipped_visual_observation(&baseline, dispatched);
+            assert_eq!(observation["status"], json!("not_performed"));
+            assert_eq!(observation["reason"], json!(reason));
+            assert_eq!(observation["verified"], json!(false));
+            assert_eq!(observation["visualChangeObserved"], Value::Null);
+            assert_eq!(observation["beforeCapture"]["route"], json!(baseline.route));
+            assert!(observation.get("afterCapture").is_none());
+        }
     }
 
     #[cfg(windows)]

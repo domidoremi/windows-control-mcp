@@ -40,7 +40,7 @@ pub enum CoordSpace {
     /// Physical screen coordinates (automatically mapped via hit-test to child client coords).
     #[default]
     Screen,
-    /// Coordinates relative to the top-level target window's client area.
+    /// Physical pixels relative to the top-level target window's client area.
     Client,
 }
 
@@ -80,6 +80,7 @@ pub(crate) fn checked_message_lparam(
                 CoordSpace::Client => "client",
                 CoordSpace::Screen => "screen",
             })),
+            ("messageCoordinateUnits".to_string(), json!("physical_pixels")),
             ("messageCoordinateRange".to_string(), json!({
                 "min": i16::MIN, "max": i16::MAX,
             })),
@@ -291,7 +292,7 @@ mod imp {
 
     use serde_json::json;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, POINT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
@@ -430,6 +431,8 @@ mod imp {
         acknowledgements: usize,
         pending: usize,
         errors: Vec<JsonObject>,
+        dpi_context_restored: Option<bool>,
+        message_sequence_completed: Option<bool>,
     }
 
     impl ReleaseReport {
@@ -442,6 +445,13 @@ mod imp {
             ));
             payload.insert("pendingReleaseCount".to_string(), json!(self.pending));
             payload.insert("inputStateVerified".to_string(), json!(false));
+            if let Some(restored) = self.dpi_context_restored {
+                payload.insert("messageDpiAwareness".to_string(), json!("per_monitor_v2"));
+                payload.insert("dpiContextRestored".to_string(), json!(restored));
+            }
+            if let Some(completed) = self.message_sequence_completed {
+                payload.insert("messageSequenceCompleted".to_string(), json!(completed));
+            }
             if !self.errors.is_empty() {
                 payload.insert("cleanupErrors".to_string(), json!(self.errors));
             }
@@ -539,6 +549,53 @@ mod imp {
         }
     }
 
+    fn finish_message_dpi_scope(
+        scoped: Option<(Result<ReleaseReport, ProviderError>, bool)>,
+        progress: &mut DispatchProgress,
+    ) -> Result<ReleaseReport, ProviderError> {
+        let Some((result, restored)) = scoped else {
+            let mut error = ProviderError::unavailable(
+                "Background messages require an established PMv2 sender context.",
+            );
+            error.payload.insert("degradedReason".to_string(), json!("message_dpi_context_unavailable"));
+            error.payload.insert("messageDpiAwareness".to_string(), serde_json::Value::Null);
+            error.payload.insert("dpiContextRestored".to_string(), serde_json::Value::Null);
+            error.payload.insert("messageSequenceCompleted".to_string(), json!(false));
+            error.payload.insert("failedPrimitivePostAttempted".to_string(), json!(false));
+            return Err(error);
+        };
+        match result {
+            Ok(mut report) => {
+                // Typed progress, not output metadata, owns this acknowledgement.
+                progress.mark_message_sequence_completed();
+                report.dpi_context_restored = Some(restored);
+                report.message_sequence_completed = Some(true);
+                if restored {
+                    Ok(report)
+                } else {
+                    let mut error = ProviderError::unavailable(
+                        "Background messages were acknowledged, but the sender's host DPI context was not restored.",
+                    );
+                    error.payload.insert("degradedReason".to_string(), json!("message_dpi_context_restore_failed"));
+                    report.attach(&mut error.payload);
+                    Err(error)
+                }
+            }
+            Err(mut error) => {
+                error.payload.insert("messageDpiAwareness".to_string(), json!("per_monitor_v2"));
+                error.payload.insert("dpiContextRestored".to_string(), json!(restored));
+                error.payload.insert("messageSequenceCompleted".to_string(), json!(false));
+                if !restored {
+                    error.payload.insert("dpiContextError".to_string(), json!({
+                        "code": "message_dpi_context_restore_failed",
+                        "message": "The original message error is retained; sender host-context restoration also failed.",
+                    }));
+                }
+                Err(error)
+            }
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct TargetIdentity {
         thread: u32,
@@ -620,7 +677,13 @@ mod imp {
                     || post_msg(self.target, message.kind, message.wparam, message.lparam),
                 )
             };
-            let mut result = run_message_sequence(progress, &mut sender, operation);
+            // PostMessage applies DPI translation from the sender to the receiver.
+            // Encode physical pixels and send in PMv2; do not pre-scale into target units.
+            // Keep original/cleanup results if restoring the host context fails.
+            let scoped = dpi::with_per_monitor_v2_observed(|| {
+                run_message_sequence(progress, &mut sender, operation)
+            });
+            let mut result = finish_message_dpi_scope(scoped, progress);
             if let Err(err) = &mut result {
                 err.payload.insert(
                     "resolvedChildHash".to_string(), json!(hash_handle_from_hwnd(self.target)),
@@ -693,19 +756,20 @@ mod imp {
         let payload = match &mut result { Ok(payload) => payload, Err(err) => &mut err.payload };
         payload.insert("action".to_string(), json!(action));
         payload.insert("windowHandleHash".to_string(), json!(hash));
+        payload.insert("messageCoordinateUnits".to_string(), json!("physical_pixels"));
         attach_message_cleanup_defaults(payload);
         result
     }
 
     fn screen_point(top: HWND, x: i32, y: i32, coord_space: CoordSpace) -> Result<POINT, ProviderError> {
-        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
-        let mut point = POINT { x, y };
-        if coord_space == CoordSpace::Client
-            && !unsafe { ClientToScreen(top, &mut point) }.as_bool()
-        {
-            return Err(ProviderError::unavailable("ClientToScreen failed for target window"));
+        if coord_space == CoordSpace::Client {
+            let (x, y) = dpi::client_to_screen_point(top, x, y).ok_or_else(|| {
+                ProviderError::unavailable("Physical ClientToScreen query failed for target window")
+            })?;
+            Ok(POINT { x, y })
+        } else {
+            Ok(POINT { x, y })
         }
-        Ok(point)
     }
 
     /// Resolve the deepest child control `HWND` under `(screen_x, screen_y)` inside `top_hwnd`,
@@ -716,46 +780,50 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<(HWND, i32, i32, i32, i32), ProviderError> {
-        let point = screen_point(top_hwnd, x, y, coord_space)?;
-        let (screen_x, screen_y) = (point.x, point.y);
+        dpi::with_per_monitor_v2(|| {
+            let point = screen_point(top_hwnd, x, y, coord_space)?;
+            let (screen_x, screen_y) = (point.x, point.y);
 
-        let mut current = top_hwnd;
-        for _ in 0..MAX_HIT_TEST_DEPTH {
-            let mut pt = POINT {
+            let mut current = top_hwnd;
+            for _ in 0..MAX_HIT_TEST_DEPTH {
+                let mut pt = POINT {
+                    x: screen_x,
+                    y: screen_y,
+                };
+                if !unsafe { ScreenToClient(current, &mut pt) }.as_bool() {
+                    break;
+                }
+                let child = unsafe {
+                    let real = RealChildWindowFromPoint(current, pt);
+                    if !real.0.is_null() && real != current {
+                        real
+                    } else {
+                        ChildWindowFromPointEx(
+                            current,
+                            pt,
+                            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                        )
+                    }
+                };
+                if child.0.is_null() || child == current {
+                    return Ok((current, pt.x, pt.y, screen_x, screen_y));
+                }
+                current = child;
+            }
+
+            let mut final_pt = POINT {
                 x: screen_x,
                 y: screen_y,
             };
-            if !unsafe { ScreenToClient(current, &mut pt) }.as_bool() {
-                break;
+            if !unsafe { ScreenToClient(current, &mut final_pt) }.as_bool() {
+                return Err(ProviderError::unavailable(
+                    "ScreenToClient failed for resolved target window",
+                ));
             }
-            let child = unsafe {
-                let real = RealChildWindowFromPoint(current, pt);
-                if !real.0.is_null() && real != current {
-                    real
-                } else {
-                    ChildWindowFromPointEx(
-                        current,
-                        pt,
-                        CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
-                    )
-                }
-            };
-            if child.0.is_null() || child == current {
-                return Ok((current, pt.x, pt.y, screen_x, screen_y));
-            }
-            current = child;
-        }
-
-        let mut final_pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        if !unsafe { ScreenToClient(current, &mut final_pt) }.as_bool() {
-            return Err(ProviderError::unavailable(
-                "ScreenToClient failed for resolved target window",
-            ));
-        }
-        Ok((current, final_pt.x, final_pt.y, screen_x, screen_y))
+            Ok((current, final_pt.x, final_pt.y, screen_x, screen_y))
+        }).ok_or_else(|| {
+            ProviderError::unavailable("Physical child hit-test DPI context could not be established or restored")
+        })?
     }
 
     fn resolve_top_window(window_handle_hash: &str) -> Result<HWND, ProviderError> {
@@ -1049,12 +1117,11 @@ mod imp {
     ) -> Result<JsonObject, ProviderError> {
         let (target, from_cx, from_cy, from_sx, from_sy) =
             resolve_child_target(ctx.top, from_x, from_y, coord_space)?;
-        let mut end_point = screen_point(ctx.top, to_x, to_y, coord_space)?;
+        let end_point = screen_point(ctx.top, to_x, to_y, coord_space)?;
         let (to_sx, to_sy) = (end_point.x, end_point.y);
-        if !unsafe { ScreenToClient(target, &mut end_point) }.as_bool() {
-            return Err(ProviderError::unavailable("ScreenToClient failed for drag receiver"));
-        }
-        let (to_cx, to_cy) = (end_point.x, end_point.y);
+        let (to_cx, to_cy) = dpi::screen_to_client_point(target, to_sx, to_sy).ok_or_else(|| {
+            ProviderError::unavailable("Physical ScreenToClient query failed for drag receiver")
+        })?;
         // Both endpoints use the start receiver's client space and must fit before DOWN.
         let start_lparam = checked_message_lparam(from_cx, from_cy, CoordSpace::Client)?;
         let end_lparam = checked_message_lparam(to_cx, to_cy, CoordSpace::Client)?;
@@ -1424,6 +1491,91 @@ mod imp {
         }
 
         #[test]
+        fn dpi_scope_entry_failure_never_starts_a_message_sequence() {
+            let error = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    let report = finish_message_dpi_scope(None, progress)?;
+                    let mut payload = JsonObject::new();
+                    report.attach(&mut payload);
+                    Ok(payload)
+                },
+            ).unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["degradedReason"], json!("message_dpi_context_unavailable"));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["messageSequenceCompleted"], json!(false));
+            assert_eq!(error.payload["dpiContextRestored"], serde_json::Value::Null);
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+
+        #[test]
+        fn completed_message_acknowledgements_survive_host_dpi_restore_failure() {
+            let mut sender = Sender::default();
+            let error = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    let mut send = |message, cleanup| sender.send(message, cleanup);
+                    let result = run_message_sequence(progress, &mut send, |sequence| {
+                        sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, pack_lparam_xy(40, 60))?;
+                        sequence.post(WM_LBUTTONUP, 0, pack_lparam_xy(40, 60))
+                    });
+                    let report = finish_message_dpi_scope(Some((result, false)), progress)?;
+                    let mut payload = JsonObject::new();
+                    report.attach(&mut payload);
+                    Ok(payload)
+                },
+            ).unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["degradedReason"], json!("message_dpi_context_restore_failed"));
+            assert_eq!(error.payload["dispatched"], json!(true));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(error.payload["messageSequenceCompleted"], json!(true));
+            assert_eq!(error.payload["dpiContextRestored"], json!(false));
+            assert_eq!(error.payload["backgroundSafe"], json!(false));
+            assert_eq!(error.payload["cleanupAttempted"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+            let mut copied = JsonObject::new();
+            crate::providers::action_evidence::copy_action_evidence(&error.payload, &mut copied);
+            assert_eq!(copied["dpiContextRestored"], json!(false));
+            assert_eq!(copied["messageSequenceCompleted"], json!(true));
+        }
+
+        #[test]
+        fn dispatch_and_cleanup_failures_survive_a_second_host_dpi_restore_failure() {
+            let mut sender = Sender { rejected: vec![2, 3], ..Default::default() };
+            let error = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    let mut send = |message, cleanup| sender.send(message, cleanup);
+                    let result = run_message_sequence(progress, &mut send, |sequence| {
+                        sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, 0)?;
+                        sequence.post(WM_LBUTTONUP, 0, 0)
+                    });
+                    let report = finish_message_dpi_scope(Some((result, false)), progress)?;
+                    let mut payload = JsonObject::new();
+                    report.attach(&mut payload);
+                    Ok(payload)
+                },
+            ).unwrap_err();
+            assert_eq!(error.code, "provider_action_failed");
+            assert_eq!(error.payload["win32Error"], json!("test_queue_rejected"));
+            assert_eq!(error.payload["dispatched"], serde_json::Value::Null);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(2));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["messageSequenceCompleted"], json!(false));
+            assert_eq!(error.payload["dpiContextRestored"], json!(false));
+            assert_eq!(error.payload["backgroundSafe"], json!(false));
+            assert_eq!(error.payload["dpiContextError"]["code"], json!("message_dpi_context_restore_failed"));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+            assert_eq!(error.payload["cleanupErrors"][0]["win32Error"], json!("test_queue_rejected"));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+
+        #[test]
         fn unavailable_preparation_identity_has_no_primitive_or_post_attempt() {
             let error = observe_action(
                 &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
@@ -1693,6 +1845,10 @@ pub use imp::{
 
 #[cfg(windows)]
 pub(crate) use imp::{WindowMessageTarget, attach_message_cleanup_defaults};
+
+#[cfg(all(windows, test))]
+#[path = "bg_input_dpi_tests.rs"]
+mod dpi_tests;
 
 #[cfg(test)]
 mod tests {

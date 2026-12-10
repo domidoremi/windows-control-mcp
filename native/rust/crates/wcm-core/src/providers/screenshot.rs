@@ -386,7 +386,6 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
-        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
@@ -706,7 +705,7 @@ mod imp {
         wake_outcome: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<JsonObject, ProviderError> {
         let minimized_strategy = options.minimized_strategy;
-        let dpi_awareness = dpi::ensure_per_monitor_v2_dpi_awareness();
+        let dpi_awareness = "per_monitor_v2_scoped";
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));

@@ -126,14 +126,14 @@ mod imp {
         DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
         SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, GetWindowRect, WINDOWINFO};
 
     use super::{BASELINE_DPI, ScreenRect};
 
     static DPI_AWARENESS_INIT: OnceLock<&'static str> = OnceLock::new();
 
-    /// Ensure the current process declares `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    /// Safe to call repeatedly; executes once per process via `OnceLock`.
+    /// Declare the native executable's process default once at startup.
+    /// Embedded providers must scope their calling thread instead of changing their host.
     pub fn ensure_per_monitor_v2_dpi_awareness() -> &'static str {
         DPI_AWARENESS_INIT.get_or_init(|| {
             let res = unsafe {
@@ -180,10 +180,20 @@ mod imp {
         }
     }
 
-    pub(crate) fn with_per_monitor_v2<T>(operation: impl FnOnce() -> T) -> Option<T> {
+    /// Retain the operation result even when explicit host-context restoration fails.
+    /// `None` means entry failed and the operation was not called.
+    pub(crate) fn with_per_monitor_v2_observed<T>(
+        operation: impl FnOnce() -> T,
+    ) -> Option<(T, bool)> {
         let scope = ThreadDpiScope::enter()?;
         let value = operation();
-        scope.restore().then_some(value)
+        Some((value, scope.restore()))
+    }
+
+    /// Read-only queries reject an unestablished/restored coordinate context.
+    pub(crate) fn with_per_monitor_v2<T>(operation: impl FnOnce() -> T) -> Option<T> {
+        let (value, restored) = with_per_monitor_v2_observed(operation)?;
+        restored.then_some(value)
     }
 
     /// Query the effective DPI for `hwnd`, defaulting to 96 if unavailable.
@@ -192,10 +202,18 @@ mod imp {
         if dpi == 0 { BASELINE_DPI } else { dpi }
     }
 
+    /// Query physical outer bounds without changing the host process default.
+    pub fn window_rect_in_screen(hwnd: HWND) -> Option<ScreenRect> {
+        with_per_monitor_v2(|| {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+            Some(ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom))
+        }).flatten()
+    }
+
     /// Query the DWM extended frame bounds (true visible window bounds without invisible
     /// Windows 10/11 drop-shadow borders). Falls back to `GetWindowRect` if DWM fails.
     pub fn dwm_extended_frame_bounds(hwnd: HWND) -> Option<ScreenRect> {
-        let _ = ensure_per_monitor_v2_dpi_awareness();
         let mut rect = RECT::default();
         let hr = unsafe {
             DwmGetWindowAttribute(
@@ -208,58 +226,37 @@ mod imp {
         if hr.is_ok() && (rect.right > rect.left) && (rect.bottom > rect.top) {
             return Some(ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom));
         }
-        let mut fallback = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut fallback) }
-            .ok()
-            .map(|()| ScreenRect::new(fallback.left, fallback.top, fallback.right, fallback.bottom))
+        window_rect_in_screen(hwnd)
     }
 
     /// Query the window's client rectangle mapped into physical screen coordinates.
     pub fn client_rect_in_screen(hwnd: HWND) -> Option<ScreenRect> {
-        let _ = ensure_per_monitor_v2_dpi_awareness();
-        let mut client = RECT::default();
-        unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
-        let mut tl = POINT {
-            x: client.left,
-            y: client.top,
-        };
-        let mut br = POINT {
-            x: client.right,
-            y: client.bottom,
-        };
-        if !unsafe { ClientToScreen(hwnd, &mut tl) }.as_bool() {
-            return None;
-        }
-        if !unsafe { ClientToScreen(hwnd, &mut br) }.as_bool() {
-            return None;
-        }
-        Some(ScreenRect::new(tl.x, tl.y, br.x, br.y))
+        with_per_monitor_v2(|| {
+            // Mapping an already DPI-virtualized GetClientRect back into screen
+            // space can round the final row/column twice for unaware targets.
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32, ..Default::default()
+            };
+            unsafe { GetWindowInfo(hwnd, &mut info) }.ok()?;
+            let client = info.rcClient;
+            Some(ScreenRect::new(client.left, client.top, client.right, client.bottom))
+        }).flatten()
     }
 
-    /// Convert a physical screen point to client coordinates for `hwnd`.
+    /// Convert physical screen pixels to physical client pixels, not receiver-native units.
     pub fn screen_to_client_point(hwnd: HWND, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
-        let mut pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        with_per_monitor_v2(|| {
+            let mut pt = POINT { x: screen_x, y: screen_y };
+            unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool().then_some((pt.x, pt.y))
+        }).flatten()
     }
 
-    /// Convert a client point for `hwnd` to physical screen coordinates.
+    /// Convert physical client pixels to physical screen pixels.
     pub fn client_to_screen_point(hwnd: HWND, client_x: i32, client_y: i32) -> Option<(i32, i32)> {
-        let mut pt = POINT {
-            x: client_x,
-            y: client_y,
-        };
-        if unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool() {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        with_per_monitor_v2(|| {
+            let mut pt = POINT { x: client_x, y: client_y };
+            unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool().then_some((pt.x, pt.y))
+        }).flatten()
     }
 
     #[cfg(test)]
@@ -267,6 +264,7 @@ mod imp {
         use super::*;
         use windows::Win32::UI::HiDpi::{
             AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE, GetThreadDpiAwarenessContext,
+            LogicalToPhysicalPointForPerMonitorDPI,
         };
 
         fn is_unaware() -> bool {
@@ -311,17 +309,115 @@ mod imp {
                 AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), before)
             }.as_bool());
         }
+
+        #[test]
+        fn geometry_queries_use_physical_pixels_for_mixed_dpi_hosts_and_targets() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetClientRect, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+            };
+            use windows::core::w;
+
+            struct Window(HWND);
+            impl Drop for Window {
+                fn drop(&mut self) {
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+            for target_context in [
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+            ] {
+                let previous = unsafe { SetThreadDpiAwarenessContext(target_context) };
+                assert!(!previous.0.is_null());
+                let target_scope = ThreadDpiScope { previous, restore_pending: true };
+                // The fixture stays hidden and never activates or receives system input.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE, w!("STATIC"), w!("WCM hidden DPI geometry"),
+                        WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, None, None, None, None,
+                    )
+                }.unwrap();
+                let _window = Window(hwnd);
+                let mut native_rect = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut native_rect) }.unwrap();
+                let project_native_client = |x, y| {
+                    let mut point = POINT { x, y };
+                    assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+                    assert!(unsafe {
+                        LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut point)
+                    }.as_bool());
+                    (point.x, point.y)
+                };
+                let origin = project_native_client(native_rect.left, native_rect.top);
+                let corner = project_native_client(native_rect.right, native_rect.bottom);
+                let expected_point = project_native_client(32, 48);
+                let expected_client = (expected_point.0 - origin.0, expected_point.1 - origin.1);
+                let expected_outer = with_per_monitor_v2(|| {
+                    let mut rect = RECT::default();
+                    unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+                    ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom)
+                }).unwrap();
+                let mut visible = RECT::default();
+                let visible_query = unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut visible).cast(),
+                        std::mem::size_of::<RECT>() as u32,
+                    )
+                };
+                // DWM excludes invisible resize borders; it need not match the outer rectangle.
+                let expected_visible = if visible_query.is_ok()
+                    && visible.right > visible.left && visible.bottom > visible.top
+                {
+                    ScreenRect::new(visible.left, visible.top, visible.right, visible.bottom)
+                } else {
+                    expected_outer
+                };
+                assert!(target_scope.restore());
+
+                for host_context in [
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+                ] {
+                    let previous = unsafe { SetThreadDpiAwarenessContext(host_context) };
+                    assert!(!previous.0.is_null());
+                    let host_scope = ThreadDpiScope { previous, restore_pending: true };
+                    assert_eq!(window_rect_in_screen(hwnd), Some(expected_outer));
+                    assert_eq!(dwm_extended_frame_bounds(hwnd), Some(expected_visible));
+                    assert_eq!(client_rect_in_screen(hwnd), Some(ScreenRect::new(
+                        origin.0, origin.1, corner.0, corner.1,
+                    )));
+                    assert_eq!(screen_to_client_point(hwnd, expected_point.0, expected_point.1),
+                        Some(expected_client));
+                    assert_eq!(client_to_screen_point(hwnd, expected_client.0, expected_client.1),
+                        Some(expected_point));
+                    let invalid = HWND::default();
+                    assert!(window_rect_in_screen(invalid).is_none());
+                    assert!(client_rect_in_screen(invalid).is_none());
+                    assert!(screen_to_client_point(invalid, 0, 0).is_none());
+                    assert!(client_to_screen_point(invalid, 0, 0).is_none());
+                    assert!(unsafe {
+                        AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), host_context)
+                    }.as_bool());
+                    eprintln!(
+                        "DPI geometry fixture: target={target_context:?}, host={host_context:?}, \
+                         targetDpi={}, physicalOuter={expected_outer:?}, physicalClient={expected_client:?}, \
+                         physicalPoint={expected_point:?}, hostContextRestored=true; hidden=true; \
+                         realApplicationAcceptancePerformed=false",
+                        window_dpi(hwnd),
+                    );
+                    assert!(host_scope.restore());
+                }
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 pub use imp::{
     client_rect_in_screen, client_to_screen_point, dwm_extended_frame_bounds,
-    ensure_per_monitor_v2_dpi_awareness, screen_to_client_point, window_dpi,
+    ensure_per_monitor_v2_dpi_awareness, screen_to_client_point, window_dpi, window_rect_in_screen,
 };
 
 #[cfg(windows)]
-pub(crate) use imp::with_per_monitor_v2;
+pub(crate) use imp::{with_per_monitor_v2, with_per_monitor_v2_observed};
 
 #[cfg(not(windows))]
 pub fn ensure_per_monitor_v2_dpi_awareness() -> &'static str {
