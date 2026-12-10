@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unsafe"
 )
 
@@ -111,10 +110,10 @@ func nativeMaaFindWindow(query JSONObject) (JSONObject, error) {
 
 	candidateCount := 0
 	var matched uintptr
-	callback := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+	if err := nativeEnumWindows(func(hwnd uintptr) bool {
 		window, ok := nativeWindowInfo(hwnd)
 		if !ok {
-			return 1
+			return true
 		}
 		candidateCount++
 		windowTitle := stringValue(window["title"], "")
@@ -123,11 +122,22 @@ func nativeMaaFindWindow(query JSONObject) (JSONObject, error) {
 		classMatches := className == "" || strings.EqualFold(windowClass, className)
 		if titleMatches && classMatches {
 			matched = hwnd
-			return 0
+			return false
 		}
-		return 1
-	})
-	procEnumWindows.Call(callback, 0)
+		return true
+	}); err != nil {
+		return nil, &maaProviderError{
+			code:    "provider_unavailable",
+			message: err.Error(),
+			evidence: JSONObject{
+				"binding":           "go-win32",
+				"mode":              "native",
+				"title":             title,
+				"className":         className,
+				"rawHandleRedacted": true,
+			},
+		}
+	}
 	if matched == 0 {
 		return nil, nativeMaaTargetNotFound(title, className, candidateCount)
 	}
