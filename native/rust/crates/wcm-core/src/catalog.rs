@@ -383,6 +383,11 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "windowHandleHash": { "type": "string" },
                     "targetId": { "type": "string" },
                     "includePixels": { "type": "boolean", "default": false },
+                    "minimizedStrategy": {
+                        "type": "string",
+                        "enum": ["report_only", "background_wake"],
+                        "default": "report_only"
+                    },
                     "reason": { "type": "string" }
                 }),
                 &[],

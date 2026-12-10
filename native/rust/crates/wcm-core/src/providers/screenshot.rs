@@ -1,8 +1,35 @@
+/// Policy for handling minimized windows during background screenshot capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinimizedStrategy {
+    /// Never alter window state; report `minimized_no_frame` cleanly.
+    #[default]
+    ReportOnly,
+    /// Attempt non-intrusive `SW_SHOWNOACTIVATE` + bottom Z-order wake so DWM resumes composition.
+    BackgroundWake,
+}
+
+impl MinimizedStrategy {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("background_wake") => Self::BackgroundWake,
+            _ => Self::ReportOnly,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportOnly => "report_only",
+            Self::BackgroundWake => "background_wake",
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::fs::{self, File};
     use std::io::BufWriter;
     use std::path::Path;
+    use std::time::Duration;
 
     use serde_json::json;
     use windows::Win32::Foundation::HWND;
@@ -14,8 +41,12 @@ mod imp {
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
+    use super::MinimizedStrategy;
     use crate::providers::ProviderError;
-    use crate::providers::window::{find_window_by_hash, window_rect};
+    use crate::providers::dpi;
+    use crate::providers::window::{
+        find_window_by_hash, wake_minimized_window_background, window_rect,
+    };
     use crate::types::JsonObject;
 
     const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -161,9 +192,13 @@ mod imp {
     }
 
     struct CaptureOutcome {
+        route: &'static str,
         method: &'static str,
         reliable: bool,
+        background_safe: bool,
         warning: Option<&'static str>,
+        degraded_reason: Option<&'static str>,
+        intrusive_fallback_required: bool,
         all_black: bool,
     }
 
@@ -236,9 +271,13 @@ mod imp {
             if !analysis.all_black || (width <= 1 && height <= 1) {
                 write_rgba_png(output_path, width, height, &rgba)?;
                 return Ok(CaptureOutcome {
+                    route: "print-window",
                     method: "print-window-render-full-content",
                     reliable: true,
+                    background_safe: true,
                     warning: None,
+                    degraded_reason: None,
+                    intrusive_fallback_required: false,
                     all_black: analysis.all_black,
                 });
             }
@@ -273,10 +312,21 @@ mod imp {
         } else {
             None
         };
+        let degraded_reason = if analysis.all_black {
+            Some("black_frame_detected")
+        } else if used_print_window {
+            Some("print_window_black_frame_bitblt_fallback")
+        } else {
+            Some("gdi_bitblt_screen_fallback")
+        };
         Ok(CaptureOutcome {
+            route: "gdi-bitblt-fallback",
             method: "desktop-copy-from-screen-target-visible",
             reliable: false,
+            background_safe: false,
             warning,
+            degraded_reason,
+            intrusive_fallback_required: analysis.all_black,
             all_black: analysis.all_black,
         })
     }
@@ -285,11 +335,21 @@ mod imp {
         window_handle_hash: &str,
         output_path: &Path,
     ) -> Result<JsonObject, ProviderError> {
+        screenshot_capture_with_options(window_handle_hash, output_path, MinimizedStrategy::ReportOnly)
+    }
+
+    pub fn screenshot_capture_with_options(
+        window_handle_hash: &str,
+        output_path: &Path,
+        minimized_strategy: MinimizedStrategy,
+    ) -> Result<JsonObject, ProviderError> {
+        let dpi_awareness = dpi::ensure_per_monitor_v2_dpi_awareness();
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("provider".to_string(), json!("windows-rust"));
             payload.insert("mode".to_string(), json!("rust-win32"));
+            payload.insert("route".to_string(), json!("none"));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert(
                 "message".to_string(),
@@ -297,6 +357,9 @@ mod imp {
             );
             payload.insert("captureMethod".to_string(), json!("none"));
             payload.insert("captureReliable".to_string(), json!(false));
+            payload.insert("backgroundSafe".to_string(), json!(true));
+            payload.insert("degradedReason".to_string(), json!("target_not_found"));
+            payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
             payload.insert("fallbackRequired".to_string(), json!(true));
             payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
             payload.insert("windowsStatus".to_string(), json!("available"));
@@ -307,62 +370,107 @@ mod imp {
             ));
         };
 
-        let rect = window_rect(hwnd)
-            .ok_or_else(|| ProviderError::unavailable("GetWindowRect failed"))?;
-        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-        let bounds = normalize_capture_bounds(rect.left, rect.top, rect.right, rect.bottom);
+        let mut minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let mut minimized_wake_applied = false;
+        let mut wake_foreground_preserved = true;
+        if minimized && minimized_strategy == MinimizedStrategy::BackgroundWake {
+            let wake = wake_minimized_window_background(hwnd);
+            minimized_wake_applied = wake.applied;
+            wake_foreground_preserved = wake.foreground_preserved;
+            if wake.applied {
+                // Allow DWM one composition interval to produce a valid frame.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        }
 
-        let (capture_method, capture_reliable, window_state, cap_w, cap_h, warning, all_black) =
-            if minimized {
-                write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
-                (
-                    "minimized-window-metadata-only",
-                    false,
-                    "minimized",
-                    bounds.width,
-                    bounds.height,
-                    Some("window_is_minimized"),
-                    true,
-                )
-            } else if bounds.empty {
-                write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
-                (
-                    "empty-window-bounds",
-                    false,
-                    if visible { "visible" } else { "hidden" },
-                    0,
-                    0,
-                    Some("window_has_empty_bounds"),
-                    true,
-                )
-            } else {
-                let outcome = capture_window_or_screen(
-                    hwnd,
-                    bounds.left,
-                    bounds.top,
-                    bounds.width,
-                    bounds.height,
-                    output_path,
-                )?;
-                let state = if visible { "visible" } else { "hidden" };
-                let reliable = outcome.reliable && visible && !outcome.all_black;
-                (
-                    outcome.method,
-                    reliable,
-                    state,
-                    bounds.width,
-                    bounds.height,
-                    outcome.warning,
-                    outcome.all_black,
-                )
-            };
+        let screen_rect = dpi::dwm_extended_frame_bounds(hwnd).or_else(|| {
+            window_rect(hwnd)
+                .map(|r| dpi::ScreenRect::new(r.left, r.top, r.right, r.bottom))
+        }).ok_or_else(|| ProviderError::unavailable("GetWindowRect failed"))?;
+        let window_dpi = dpi::window_dpi(hwnd);
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let bounds = normalize_capture_bounds(
+            screen_rect.left,
+            screen_rect.top,
+            screen_rect.right,
+            screen_rect.bottom,
+        );
+
+        let (
+            route,
+            capture_method,
+            capture_reliable,
+            background_safe,
+            window_state,
+            cap_w,
+            cap_h,
+            warning,
+            degraded_reason,
+            intrusive_fallback_required,
+            all_black,
+        ) = if minimized {
+            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+            (
+                "none",
+                "minimized-window-metadata-only",
+                false,
+                wake_foreground_preserved,
+                "minimized",
+                bounds.width,
+                bounds.height,
+                Some("window_is_minimized"),
+                Some("minimized_no_frame"),
+                false,
+                true,
+            )
+        } else if bounds.empty {
+            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+            (
+                "none",
+                "empty-window-bounds",
+                false,
+                wake_foreground_preserved,
+                if visible { "visible" } else { "hidden" },
+                0,
+                0,
+                Some("window_has_empty_bounds"),
+                Some("empty_window_bounds"),
+                false,
+                true,
+            )
+        } else {
+            let outcome = capture_window_or_screen(
+                hwnd,
+                bounds.left,
+                bounds.top,
+                bounds.width,
+                bounds.height,
+                output_path,
+            )?;
+            let state = if visible { "visible" } else { "hidden" };
+            let reliable = outcome.reliable && visible && !outcome.all_black;
+            (
+                outcome.route,
+                outcome.method,
+                reliable,
+                outcome.background_safe && wake_foreground_preserved,
+                state,
+                bounds.width,
+                bounds.height,
+                outcome.warning,
+                outcome.degraded_reason,
+                outcome.intrusive_fallback_required,
+                outcome.all_black,
+            )
+        };
 
         let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
+        out.insert("route".to_string(), json!(route));
         out.insert("path".to_string(), json!(output_path.display().to_string()));
         out.insert("bytes".to_string(), json!(bytes));
         out.insert("width".to_string(), json!(cap_w));
@@ -370,13 +478,31 @@ mod imp {
         out.insert("left".to_string(), json!(bounds.left));
         out.insert("top".to_string(), json!(bounds.top));
         out.insert("negativeOrigin".to_string(), json!(bounds.negative_origin));
+        out.insert("dpi".to_string(), json!(window_dpi));
+        out.insert("dpiScale".to_string(), json!(dpi::dpi_scale(window_dpi)));
+        out.insert("dpiAwareness".to_string(), json!(dpi_awareness));
         out.insert("allBlackFrame".to_string(), json!(all_black));
         if let Some(warn) = warning {
             out.insert("captureWarning".to_string(), json!(warn));
         }
+        if let Some(reason) = degraded_reason {
+            out.insert("degradedReason".to_string(), json!(reason));
+        }
         out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
+        out.insert("backgroundSafe".to_string(), json!(background_safe));
+        out.insert(
+            "intrusiveFallbackRequired".to_string(),
+            json!(intrusive_fallback_required),
+        );
         out.insert("fallbackRequired".to_string(), json!(!capture_reliable));
+        out.insert(
+            "minimizedStrategy".to_string(),
+            json!(minimized_strategy.as_str()),
+        );
+        if minimized_wake_applied {
+            out.insert("minimizedWakeApplied".to_string(), json!(true));
+        }
         out.insert("windowState".to_string(), json!(window_state));
         out.insert("windowHandleHash".to_string(), json!(window_handle_hash));
         out.insert("windowsStatus".to_string(), json!("available"));
@@ -448,18 +574,34 @@ mod imp {
             let err = screenshot_capture("nonexistent-window-hash", &tmp).unwrap_err();
             assert_eq!(err.code, "target_not_found");
             assert_eq!(err.payload.get("captureReliable"), Some(&json!(false)));
+            assert_eq!(err.payload.get("backgroundSafe"), Some(&json!(true)));
+            assert_eq!(
+                err.payload.get("degradedReason"),
+                Some(&json!("target_not_found"))
+            );
             assert_eq!(err.payload.get("fallbackRequired"), Some(&json!(true)));
         }
     }
 }
 
 #[cfg(windows)]
-pub use imp::screenshot_capture;
+pub use imp::{screenshot_capture, screenshot_capture_with_options};
 
 #[cfg(not(windows))]
 pub fn screenshot_capture(
     _window_handle_hash: &str,
     _output_path: &std::path::Path,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "Win32 screenshot provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn screenshot_capture_with_options(
+    _window_handle_hash: &str,
+    _output_path: &std::path::Path,
+    _minimized_strategy: MinimizedStrategy,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 screenshot provider is only available on Windows.",

@@ -354,6 +354,9 @@ impl Runtime {
             .get("includePixels")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let minimized_strategy = screenshot::MinimizedStrategy::parse(
+            args.get("minimizedStrategy").and_then(Value::as_str),
+        );
         let mut window_hash = args
             .get("windowHandleHash")
             .and_then(Value::as_str)
@@ -421,7 +424,11 @@ impl Runtime {
             .join("screenshots")
             .join(format!("shot_{}.png", trace_id()));
 
-        match screenshot::screenshot_capture(&window_hash, &out_path) {
+        match screenshot::screenshot_capture_with_options(
+            &window_hash,
+            &out_path,
+            minimized_strategy,
+        ) {
             Ok(mut payload) => {
                 self.set_last_screenshot_timestamp(now_ms());
                 if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
@@ -436,11 +443,17 @@ impl Runtime {
                 ev.insert("hostTransport".to_string(), json!("in-process"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 ev.insert("nativeHostRoute".to_string(), json!(true));
-                if let Some(m) = payload.get("captureMethod") {
-                    ev.insert("captureMethod".to_string(), m.clone());
-                }
-                if let Some(r) = payload.get("captureReliable") {
-                    ev.insert("captureReliable".to_string(), r.clone());
+                for key in [
+                    "route",
+                    "captureMethod",
+                    "captureReliable",
+                    "backgroundSafe",
+                    "degradedReason",
+                    "intrusiveFallbackRequired",
+                ] {
+                    if let Some(v) = payload.get(key) {
+                        ev.insert(key.to_string(), v.clone());
+                    }
                 }
                 success(tool, started_at, payload, ev)
             }

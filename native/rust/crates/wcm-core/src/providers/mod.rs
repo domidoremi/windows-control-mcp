@@ -5,6 +5,7 @@ use crate::types::JsonObject;
 
 pub mod clipboard;
 pub mod dom;
+pub mod dpi;
 pub mod input;
 pub mod maa;
 pub mod screenshot;

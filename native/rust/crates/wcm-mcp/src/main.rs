@@ -3,6 +3,7 @@
 use std::io;
 
 fn main() {
+    let _ = wcm_core::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
     let runtime = wcm_core::Runtime::from_os_env();
     let server = wcm_mcp::Server::new(&runtime);
     let stdin = io::stdin();

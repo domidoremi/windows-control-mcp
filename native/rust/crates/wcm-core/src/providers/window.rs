@@ -12,11 +12,13 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE,
-        SetForegroundWindow, ShowWindow,
+        GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, IsZoomed,
+        SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
     };
     use windows::core::{BOOL, PWSTR};
 
+    use crate::providers::dpi;
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
 
@@ -103,6 +105,7 @@ mod imp {
     }
 
     pub fn window_info(hwnd: HWND) -> Option<JsonObject> {
+        let awareness = dpi::ensure_per_monitor_v2_dpi_awareness();
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return None;
         }
@@ -110,6 +113,10 @@ mod imp {
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
         let title = window_title(hwnd);
         let rect = window_rect(hwnd).unwrap_or_default();
+        let dwm_rect = dpi::dwm_extended_frame_bounds(hwnd)
+            .unwrap_or_else(|| dpi::ScreenRect::new(rect.left, rect.top, rect.right, rect.bottom));
+        let client_rect = dpi::client_rect_in_screen(hwnd);
+        let dpi_val = dpi::window_dpi(hwnd);
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
         let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
         let state = if minimized { "minimized" } else { "visible" };
@@ -121,13 +128,67 @@ mod imp {
         obj.insert("handleHash".to_string(), json!(hash_handle(hwnd_raw(hwnd))));
         obj.insert(
             "bounds".to_string(),
+            Value::Object(dwm_rect.to_bounds_object()),
+        );
+        obj.insert(
+            "windowRect".to_string(),
             Value::Object(bounds_object(rect.left, rect.top, rect.right, rect.bottom)),
         );
+        if let Some(client) = client_rect {
+            obj.insert("clientBounds".to_string(), Value::Object(client.to_bounds_object()));
+        }
+        obj.insert("dpi".to_string(), json!(dpi_val));
+        obj.insert("dpiScale".to_string(), json!(dpi::dpi_scale(dpi_val)));
+        obj.insert("dpiAwareness".to_string(), json!(awareness));
         obj.insert("windowState".to_string(), json!(state));
         obj.insert("minimized".to_string(), json!(minimized));
         obj.insert("maximized".to_string(), json!(maximized));
         obj.insert("integrityHint".to_string(), json!("unknown"));
         Some(obj)
+    }
+
+    /// Result of attempting a non-intrusive background wake on a minimized window.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct BackgroundWakeOutcome {
+        pub was_minimized: bool,
+        pub still_minimized: bool,
+        pub foreground_preserved: bool,
+        pub applied: bool,
+    }
+
+    /// Wake a minimized window without activating or stealing foreground focus by
+    /// showing it with `SW_SHOWNOACTIVATE` and placing it at the bottom of the Z-order.
+    pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let was_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        if !was_minimized {
+            return BackgroundWakeOutcome {
+                was_minimized: false,
+                still_minimized: false,
+                foreground_preserved: true,
+                applied: false,
+            };
+        }
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        };
+        let still_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let after_fg = unsafe { GetForegroundWindow() };
+        BackgroundWakeOutcome {
+            was_minimized: true,
+            still_minimized,
+            foreground_preserved: before_fg == after_fg,
+            applied: !still_minimized,
+        }
     }
 
     pub fn find_window_by_hash(window_handle_hash: &str) -> Option<HWND> {
@@ -363,8 +424,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    find_window_by_hash, hash_handle_from_hwnd, hwnd_raw, window_active, window_focus, window_info,
-    window_list, window_rect, window_restore, window_title,
+    BackgroundWakeOutcome, find_window_by_hash, hash_handle_from_hwnd, hwnd_raw,
+    wake_minimized_window_background, window_active, window_focus, window_info, window_list,
+    window_rect, window_restore, window_title,
 };
 
 #[cfg(not(windows))]
