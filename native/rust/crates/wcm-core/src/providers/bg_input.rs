@@ -1,0 +1,1159 @@
+//! Background non-intrusive Win32 mouse and keyboard interaction engine.
+//!
+//! Dispatches mouse actions (click, right-click, middle-click, double-click, long-press,
+//! smooth drag, hover, vertical/horizontal scroll) and keyboard/Unicode text input directly
+//! to a target window or child control `HWND` via Win32 messages without moving the physical
+//! mouse cursor or stealing foreground focus.
+
+use serde_json::json;
+
+/// Mouse button for background pointer actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("right") => Self::Right,
+            Some("middle") => Self::Middle,
+            _ => Self::Left,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+/// Coordinate space for point-based background actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoordSpace {
+    /// Physical screen coordinates (automatically mapped via hit-test to child client coords).
+    #[default]
+    Screen,
+    /// Coordinates relative to the top-level target window's client area.
+    Client,
+}
+
+impl CoordSpace {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("client") => Self::Client,
+            _ => Self::Screen,
+        }
+    }
+}
+
+/// Pack client/screen `(x, y)` into Win32 `LPARAM` (`MAKELPARAM(x, y)`).
+pub fn pack_lparam_xy(x: i32, y: i32) -> isize {
+    let lo = (x as i16 as u16) as usize;
+    let hi = ((y as i16 as u16) as usize) << 16;
+    (lo | hi) as isize
+}
+
+/// Pack wheel delta and modifier key flags into Win32 `WPARAM` (`MAKEWPARAM(key_state, delta)`).
+pub fn pack_wheel_wparam(delta: i16, key_state: u16) -> usize {
+    let lo = key_state as usize;
+    let hi = ((delta as u16) as usize) << 16;
+    lo | hi
+}
+
+/// Build the Win32 `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYSKEYDOWN` / `WM_SYSKEYUP` `lParam`.
+///
+/// Bit layout:
+/// - bits 0..15: repeat count
+/// - bits 16..23: OEM scan code
+/// - bit 24: extended key flag
+/// - bit 29: context code (1 when Alt is down / system key)
+/// - bit 30: previous key state (1 for key-up)
+/// - bit 31: transition state (0 for key-down, 1 for key-up)
+pub fn build_key_lparam(
+    scan_code: u8,
+    extended: bool,
+    is_up: bool,
+    repeat_count: u16,
+    alt_down: bool,
+) -> isize {
+    let mut value: u32 = u32::from(repeat_count.max(1));
+    value |= u32::from(scan_code) << 16;
+    if extended {
+        value |= 1 << 24;
+    }
+    if alt_down {
+        value |= 1 << 29;
+    }
+    if is_up {
+        value |= 1 << 30;
+        value |= 1 << 31;
+    }
+    value as isize
+}
+
+/// Interpolate `steps` intermediate points from `(from_x, from_y)` to `(to_x, to_y)`,
+/// always ending at `(to_x, to_y)`.
+pub fn interpolate_drag_points(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    steps: usize,
+) -> Vec<(i32, i32)> {
+    let count = steps.clamp(1, 200);
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        let t = i as f64 / count as f64;
+        let x = (f64::from(from_x) + (f64::from(to_x) - f64::from(from_x)) * t).round() as i32;
+        let y = (f64::from(from_y) + (f64::from(to_y) - f64::from(from_y)) * t).round() as i32;
+        out.push((x, y));
+    }
+    out
+}
+
+/// Virtual key specification `(vk_code, is_extended, optional_printable_char)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualKeySpec {
+    pub vk: u16,
+    pub extended: bool,
+    pub is_modifier: bool,
+    pub is_alt: bool,
+}
+
+/// Parse a key name (e.g., `"Enter"`, `"Ctrl"`, `"A"`, `"F5"`, `"ArrowDown"`) into a Windows
+/// virtual-key specification.
+pub fn parse_virtual_key(raw: &str) -> Option<VirtualKeySpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let spec = match lower.as_str() {
+        "enter" | "return" => (0x0D, false, false, false),
+        "escape" | "esc" => (0x1B, false, false, false),
+        "tab" => (0x09, false, false, false),
+        "backspace" | "bksp" => (0x08, false, false, false),
+        "space" | "spacebar" => (0x20, false, false, false),
+        "delete" | "del" => (0x2E, true, false, false),
+        "insert" | "ins" => (0x2D, true, false, false),
+        "home" => (0x24, true, false, false),
+        "end" => (0x23, true, false, false),
+        "pageup" | "page-up" | "pgup" => (0x21, true, false, false),
+        "pagedown" | "page-down" | "pgdn" => (0x22, true, false, false),
+        "arrowup" | "up" => (0x26, true, false, false),
+        "arrowdown" | "down" => (0x28, true, false, false),
+        "arrowleft" | "left" => (0x25, true, false, false),
+        "arrowright" | "right" => (0x27, true, false, false),
+        "ctrl" | "control" | "lctrl" => (0x11, false, true, false),
+        "rctrl" => (0xA3, true, true, false),
+        "shift" | "lshift" => (0x10, false, true, false),
+        "rshift" => (0xA1, true, true, false),
+        "alt" | "menu" | "lalt" => (0x12, false, true, true),
+        "ralt" => (0xA5, true, true, true),
+        "win" | "meta" | "super" | "lwin" => (0x5B, true, true, false),
+        "rwin" => (0x5C, true, true, false),
+        "capslock" => (0x14, false, false, false),
+        "printscreen" | "prtsc" => (0x2C, true, false, false),
+        "pause" => (0x13, false, false, false),
+        _ => {
+            // Function keys F1..F24
+            if let Some(rest) = lower.strip_prefix('f')
+                && let Ok(num) = rest.parse::<u16>()
+                && (1..=24).contains(&num)
+            {
+                return Some(VirtualKeySpec {
+                    vk: 0x70 + (num - 1),
+                    extended: false,
+                    is_modifier: false,
+                    is_alt: false,
+                });
+            }
+            // Single ASCII alphanumeric or common punctuation
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let vk = match ch {
+                    'a'..='z' => ch.to_ascii_uppercase() as u16,
+                    'A'..='Z' | '0'..='9' => ch as u16,
+                    '-' => 0xBD,
+                    '=' => 0xBB,
+                    '[' => 0xDB,
+                    ']' => 0xDD,
+                    '\\' => 0xDC,
+                    ';' => 0xBA,
+                    '\'' => 0xDE,
+                    ',' => 0xBC,
+                    '.' => 0xBE,
+                    '/' => 0xBF,
+                    '`' => 0xC0,
+                    _ => return None,
+                };
+                return Some(VirtualKeySpec {
+                    vk,
+                    extended: false,
+                    is_modifier: false,
+                    is_alt: false,
+                });
+            }
+            return None;
+        }
+    };
+    Some(VirtualKeySpec {
+        vk: spec.0,
+        extended: spec.1,
+        is_modifier: spec.2,
+        is_alt: spec.3,
+    })
+}
+
+/// Parse a hotkey combo string like `"Ctrl+Shift+S"` or `"Ctrl+A"` into individual key tokens.
+pub fn parse_hotkey_combo(combo: &str) -> Vec<String> {
+    combo
+        .split('+')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Helper to attach standard background observability fields to a JSON payload.
+pub fn attach_bg_observability(
+    obj: &mut crate::types::JsonObject,
+    route: &str,
+    background_safe: bool,
+    degraded_reason: Option<&str>,
+    intrusive_fallback_required: bool,
+) {
+    obj.insert("route".to_string(), json!(route));
+    obj.insert("backgroundSafe".to_string(), json!(background_safe));
+    obj.insert(
+        "intrusiveFallbackRequired".to_string(),
+        json!(intrusive_fallback_required),
+    );
+    if let Some(reason) = degraded_reason {
+        obj.insert("degradedReason".to_string(), json!(reason));
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::thread;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+        GetCursorPos, GetForegroundWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR,
+    };
+
+    use super::{
+        CoordSpace, MouseButton, attach_bg_observability, build_key_lparam,
+        interpolate_drag_points, pack_lparam_xy, pack_wheel_wparam, parse_virtual_key,
+    };
+    use crate::providers::ProviderError;
+    use crate::providers::dpi;
+    use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
+    use crate::types::JsonObject;
+
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_MBUTTON: usize = 0x0010;
+    const WM_MOUSEHOVER: u32 = 0x02A1;
+    const MAX_LONG_PRESS_MS: u64 = 10_000;
+    const MAX_DRAG_DURATION_MS: u64 = 10_000;
+    const MAX_HIT_TEST_DEPTH: usize = 16;
+
+    fn button_messages(button: MouseButton) -> (u32, u32, u32, usize) {
+        match button {
+            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON),
+            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON),
+            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
+        }
+    }
+
+    fn cursor_pos() -> Option<POINT> {
+        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| pt)
+    }
+
+    fn post_msg(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), ProviderError> {
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(|e| {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("provider".to_string(), json!("windows-rust"));
+            payload.insert("mode".to_string(), json!("rust-win32-bg"));
+            payload.insert("code".to_string(), json!("permission_boundary"));
+            payload.insert(
+                "message".to_string(),
+                json!(format!("PostMessageW(0x{msg:04x}) rejected: {e}")),
+            );
+            attach_bg_observability(
+                &mut payload,
+                "win32-bg-message",
+                true,
+                Some("uipi_or_message_rejected"),
+                true,
+            );
+            ProviderError::new(
+                "permission_boundary",
+                format!("PostMessageW(0x{msg:04x}) rejected: {e}"),
+                payload,
+            )
+        })
+    }
+
+    /// Resolve the deepest child control `HWND` under `(screen_x, screen_y)` inside `top_hwnd`,
+    /// returning `(target_hwnd, client_x, client_y, screen_x, screen_y)`.
+    pub fn resolve_child_target(
+        top_hwnd: HWND,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+    ) -> Result<(HWND, i32, i32, i32, i32), ProviderError> {
+        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
+        let (screen_x, screen_y) = match coord_space {
+            CoordSpace::Screen => (x, y),
+            CoordSpace::Client => {
+                let mut pt = POINT { x, y };
+                if !unsafe { ClientToScreen(top_hwnd, &mut pt) }.as_bool() {
+                    return Err(ProviderError::unavailable(
+                        "ClientToScreen failed for target window",
+                    ));
+                }
+                (pt.x, pt.y)
+            }
+        };
+
+        let mut current = top_hwnd;
+        for _ in 0..MAX_HIT_TEST_DEPTH {
+            let mut pt = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            if !unsafe { ScreenToClient(current, &mut pt) }.as_bool() {
+                break;
+            }
+            let child = unsafe {
+                let real = RealChildWindowFromPoint(current, pt);
+                if !real.0.is_null() && real != current {
+                    real
+                } else {
+                    ChildWindowFromPointEx(
+                        current,
+                        pt,
+                        CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                    )
+                }
+            };
+            if child.0.is_null() || child == current {
+                return Ok((current, pt.x, pt.y, screen_x, screen_y));
+            }
+            current = child;
+        }
+
+        let mut final_pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if !unsafe { ScreenToClient(current, &mut final_pt) }.as_bool() {
+            return Err(ProviderError::unavailable(
+                "ScreenToClient failed for resolved target window",
+            ));
+        }
+        Ok((current, final_pt.x, final_pt.y, screen_x, screen_y))
+    }
+
+    fn resolve_top_window(window_handle_hash: &str) -> Result<HWND, ProviderError> {
+        find_window_by_hash(window_handle_hash).ok_or_else(|| {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("provider".to_string(), json!("windows-rust"));
+            payload.insert("mode".to_string(), json!("rust-win32-bg"));
+            payload.insert("code".to_string(), json!("target_not_found"));
+            payload.insert(
+                "message".to_string(),
+                json!("windowHandleHash did not match a current top-level window."),
+            );
+            attach_bg_observability(
+                &mut payload,
+                "win32-bg-message",
+                true,
+                Some("target_not_found"),
+                false,
+            );
+            ProviderError::new(
+                "target_not_found",
+                "windowHandleHash did not match a current top-level window.",
+                payload,
+            )
+        })
+    }
+
+    fn build_bg_result(
+        action: &str,
+        window_handle_hash: &str,
+        target_hwnd: HWND,
+        before_fg: HWND,
+        before_cursor: Option<POINT>,
+    ) -> JsonObject {
+        let after_fg = unsafe { GetForegroundWindow() };
+        let after_cursor = cursor_pos();
+        let foreground_changed = before_fg != after_fg;
+        let pointer_moved = match (before_cursor, after_cursor) {
+            (Some(b), Some(a)) => b.x != a.x || b.y != a.y,
+            _ => false,
+        };
+        let background_safe = !foreground_changed && !pointer_moved;
+        let mut out = JsonObject::new();
+        out.insert("ok".to_string(), json!(true));
+        out.insert("provider".to_string(), json!("windows-rust"));
+        out.insert("mode".to_string(), json!("rust-win32-bg"));
+        out.insert("action".to_string(), json!(action));
+        out.insert("windowHandleHash".to_string(), json!(window_handle_hash));
+        out.insert(
+            "resolvedChildHash".to_string(),
+            json!(hash_handle_from_hwnd(target_hwnd)),
+        );
+        out.insert("pointerMoved".to_string(), json!(pointer_moved));
+        out.insert("foregroundChanged".to_string(), json!(foreground_changed));
+        out.insert("keyboardInput".to_string(), json!(false));
+        attach_bg_observability(&mut out, "win32-bg-message", background_safe, None, false);
+        out
+    }
+
+    /// Background click (left, right, or middle) at `(x, y)` without moving the physical cursor.
+    pub fn bg_click(
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_click_hwnd(top, window_handle_hash, x, y, coord_space, button)
+    }
+
+    pub fn bg_click_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        let lparam = pack_lparam_xy(cx, cy);
+        let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
+
+        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
+        post_msg(target, down_msg, mk_flag, lparam)?;
+        post_msg(target, up_msg, 0, lparam)?;
+
+        let mut out = build_bg_result("click", window_handle_hash, target, before_fg, before_cursor);
+        out.insert("button".to_string(), json!(button.as_str()));
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
+        Ok(out)
+    }
+
+    /// Background double-click at `(x, y)`.
+    pub fn bg_double_click(
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_double_click_hwnd(top, window_handle_hash, x, y, coord_space, button)
+    }
+
+    pub fn bg_double_click_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        let lparam = pack_lparam_xy(cx, cy);
+        let (down_msg, up_msg, dbl_msg, mk_flag) = button_messages(button);
+
+        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
+        post_msg(target, down_msg, mk_flag, lparam)?;
+        post_msg(target, up_msg, 0, lparam)?;
+        post_msg(target, dbl_msg, mk_flag, lparam)?;
+        post_msg(target, up_msg, 0, lparam)?;
+
+        let mut out = build_bg_result(
+            "doubleClick",
+            window_handle_hash,
+            target,
+            before_fg,
+            before_cursor,
+        );
+        out.insert("button".to_string(), json!(button.as_str()));
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
+        Ok(out)
+    }
+
+    /// Background long-press at `(x, y)` holding the button for `duration_ms`.
+    pub fn bg_long_press(
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_long_press_hwnd(top, window_handle_hash, x, y, coord_space, button, duration_ms)
+    }
+
+    pub fn bg_long_press_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        let lparam = pack_lparam_xy(cx, cy);
+        let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
+        let clamped_ms = duration_ms.clamp(10, MAX_LONG_PRESS_MS);
+
+        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
+        post_msg(target, down_msg, mk_flag, lparam)?;
+        thread::sleep(Duration::from_millis(clamped_ms));
+        post_msg(target, up_msg, 0, lparam)?;
+
+        let mut out = build_bg_result(
+            "longPress",
+            window_handle_hash,
+            target,
+            before_fg,
+            before_cursor,
+        );
+        out.insert("button".to_string(), json!(button.as_str()));
+        out.insert("durationMs".to_string(), json!(clamped_ms));
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
+        Ok(out)
+    }
+
+    /// Background hover at `(x, y)` via `WM_MOUSEMOVE` + `WM_MOUSEHOVER`.
+    pub fn bg_hover(
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_hover_hwnd(top, window_handle_hash, x, y, coord_space)
+    }
+
+    pub fn bg_hover_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        let lparam = pack_lparam_xy(cx, cy);
+
+        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
+        post_msg(target, WM_MOUSEHOVER, 0, lparam)?;
+
+        let mut out = build_bg_result("hover", window_handle_hash, target, before_fg, before_cursor);
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
+        Ok(out)
+    }
+
+    /// Background smooth drag from `(from_x, from_y)` to `(to_x, to_y)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bg_drag(
+        window_handle_hash: &str,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+        steps: usize,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_drag_hwnd(
+            top,
+            window_handle_hash,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            coord_space,
+            button,
+            duration_ms,
+            steps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bg_drag_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+        steps: usize,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, from_cx, from_cy, from_sx, from_sy) =
+            resolve_child_target(top, from_x, from_y, coord_space)?;
+        let (_end_target, to_cx, to_cy, to_sx, to_sy) =
+            resolve_child_target(top, to_x, to_y, coord_space)?;
+        let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
+
+        let clamped_steps = steps.clamp(1, 200);
+        let clamped_duration = duration_ms.min(MAX_DRAG_DURATION_MS);
+        let step_delay_ms = clamped_duration / clamped_steps as u64;
+        let path = interpolate_drag_points(from_cx, from_cy, to_cx, to_cy, clamped_steps);
+
+        let start_lparam = pack_lparam_xy(from_cx, from_cy);
+        post_msg(target, WM_MOUSEMOVE, 0, start_lparam)?;
+        post_msg(target, down_msg, mk_flag, start_lparam)?;
+        for (px, py) in &path {
+            if step_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(step_delay_ms));
+            }
+            post_msg(target, WM_MOUSEMOVE, mk_flag, pack_lparam_xy(*px, *py))?;
+        }
+        let end_lparam = pack_lparam_xy(to_cx, to_cy);
+        post_msg(target, up_msg, 0, end_lparam)?;
+
+        let mut out = build_bg_result("drag", window_handle_hash, target, before_fg, before_cursor);
+        out.insert("button".to_string(), json!(button.as_str()));
+        out.insert("steps".to_string(), json!(clamped_steps));
+        out.insert("durationMs".to_string(), json!(clamped_duration));
+        out.insert("fromClient".to_string(), json!({ "x": from_cx, "y": from_cy }));
+        out.insert("toClient".to_string(), json!({ "x": to_cx, "y": to_cy }));
+        out.insert("fromScreen".to_string(), json!({ "x": from_sx, "y": from_sy }));
+        out.insert("toScreen".to_string(), json!({ "x": to_sx, "y": to_sy }));
+        Ok(out)
+    }
+
+    /// Background vertical (`delta_y`) and/or horizontal (`delta_x`) wheel scroll at `(x, y)`.
+    /// Positive `delta_y` scrolls up (`+120` = 1 notch); negative scrolls down (`-120`).
+    /// Note: Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` take **screen** coordinates in `lParam`.
+    pub fn bg_scroll(
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_scroll_hwnd(top, window_handle_hash, x, y, coord_space, delta_x, delta_y)
+    }
+
+    pub fn bg_scroll_hwnd(
+        top: HWND,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        let screen_lparam = pack_lparam_xy(sx, sy);
+
+        if delta_y != 0 {
+            let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            post_msg(target, WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+        }
+        if delta_x != 0 {
+            let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            post_msg(target, WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+        }
+
+        let mut out = build_bg_result("scroll", window_handle_hash, target, before_fg, before_cursor);
+        out.insert("deltaX".to_string(), json!(delta_x));
+        out.insert("deltaY".to_string(), json!(delta_y));
+        out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
+        out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
+        Ok(out)
+    }
+
+    fn scan_code_for_vk(vk: u16) -> u8 {
+        (unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } & 0xff) as u8
+    }
+
+    /// Background Unicode text input to `window_handle_hash` (supports ASCII, CJK, newlines).
+    pub fn bg_type_text(window_handle_hash: &str, text: &str) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_type_text_hwnd(top, window_handle_hash, text)
+    }
+
+    pub fn bg_type_text_hwnd(
+        target: HWND,
+        window_handle_hash: &str,
+        text: &str,
+    ) -> Result<JsonObject, ProviderError> {
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let enter_scan = scan_code_for_vk(0x0D);
+
+        for ch in normalized.chars() {
+            if ch == '\n' {
+                post_msg(
+                    target,
+                    WM_KEYDOWN,
+                    0x0D,
+                    build_key_lparam(enter_scan, false, false, 1, false),
+                )?;
+                post_msg(
+                    target,
+                    WM_CHAR,
+                    0x0D,
+                    build_key_lparam(enter_scan, false, false, 1, false),
+                )?;
+                post_msg(
+                    target,
+                    WM_KEYUP,
+                    0x0D,
+                    build_key_lparam(enter_scan, false, true, 1, false),
+                )?;
+            } else if (ch as u32) <= 0xFFFF {
+                post_msg(target, WM_CHAR, ch as usize, 1)?;
+            } else {
+                post_msg(target, WM_UNICHAR, ch as usize, 1)?;
+            }
+        }
+
+        let mut out = build_bg_result(
+            "typeText",
+            window_handle_hash,
+            target,
+            before_fg,
+            before_cursor,
+        );
+        out.insert("keyboardInput".to_string(), json!(true));
+        out.insert("textLength".to_string(), json!(text.chars().count()));
+        Ok(out)
+    }
+
+    /// Background key press (with optional hold duration for long-pressing a key).
+    pub fn bg_press_key(
+        window_handle_hash: &str,
+        key: &str,
+        hold_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_press_key_hwnd(top, window_handle_hash, key, hold_ms)
+    }
+
+    pub fn bg_press_key_hwnd(
+        target: HWND,
+        window_handle_hash: &str,
+        key: &str,
+        hold_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let Some(spec) = parse_virtual_key(key) else {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("validation_failed"));
+            payload.insert("message".to_string(), json!(format!("Unsupported key: {key}")));
+            return Err(ProviderError::new(
+                "validation_failed",
+                format!("Unsupported key: {key}"),
+                payload,
+            ));
+        };
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let scan = scan_code_for_vk(spec.vk);
+        let down_msg = if spec.is_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        let up_msg = if spec.is_alt { WM_SYSKEYUP } else { WM_KEYUP };
+        let clamped_hold = hold_ms.min(MAX_LONG_PRESS_MS);
+
+        post_msg(
+            target,
+            down_msg,
+            usize::from(spec.vk),
+            build_key_lparam(scan, spec.extended, false, 1, spec.is_alt),
+        )?;
+        if clamped_hold > 0 {
+            thread::sleep(Duration::from_millis(clamped_hold));
+        }
+        post_msg(
+            target,
+            up_msg,
+            usize::from(spec.vk),
+            build_key_lparam(scan, spec.extended, true, 1, spec.is_alt),
+        )?;
+
+        let mut out = build_bg_result(
+            "pressKey",
+            window_handle_hash,
+            target,
+            before_fg,
+            before_cursor,
+        );
+        out.insert("keyboardInput".to_string(), json!(true));
+        out.insert("key".to_string(), json!(key));
+        out.insert("holdMs".to_string(), json!(clamped_hold));
+        Ok(out)
+    }
+
+    /// Background hotkey combination (e.g. `["Ctrl", "A"]`, `["Alt", "F4"]`).
+    pub fn bg_hotkey(
+        window_handle_hash: &str,
+        keys: &[String],
+    ) -> Result<JsonObject, ProviderError> {
+        let top = resolve_top_window(window_handle_hash)?;
+        bg_hotkey_hwnd(top, window_handle_hash, keys)
+    }
+
+    pub fn bg_hotkey_hwnd(
+        target: HWND,
+        window_handle_hash: &str,
+        keys: &[String],
+    ) -> Result<JsonObject, ProviderError> {
+        if keys.is_empty() {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("validation_failed"));
+            payload.insert("message".to_string(), json!("hotkey requires at least one key."));
+            return Err(ProviderError::new(
+                "validation_failed",
+                "hotkey requires at least one key.",
+                payload,
+            ));
+        }
+        let mut specs = Vec::with_capacity(keys.len());
+        for k in keys {
+            let Some(spec) = parse_virtual_key(k) else {
+                let mut payload = JsonObject::new();
+                payload.insert("ok".to_string(), json!(false));
+                payload.insert("code".to_string(), json!("validation_failed"));
+                payload.insert("message".to_string(), json!(format!("Unsupported hotkey token: {k}")));
+                return Err(ProviderError::new(
+                    "validation_failed",
+                    format!("Unsupported hotkey token: {k}"),
+                    payload,
+                ));
+            };
+            specs.push(spec);
+        }
+
+        let before_fg = unsafe { GetForegroundWindow() };
+        let before_cursor = cursor_pos();
+        let alt_active = specs.iter().any(|s| s.is_alt);
+
+        // Press all keys in order.
+        for spec in &specs {
+            let scan = scan_code_for_vk(spec.vk);
+            let use_sys = alt_active && !specs.iter().any(|s| s.vk == 0x11 || s.vk == 0xA3);
+            let down_msg = if use_sys { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+            post_msg(
+                target,
+                down_msg,
+                usize::from(spec.vk),
+                build_key_lparam(scan, spec.extended, false, 1, alt_active),
+            )?;
+        }
+        // Release all keys in reverse order.
+        for spec in specs.iter().rev() {
+            let scan = scan_code_for_vk(spec.vk);
+            let use_sys = alt_active && !specs.iter().any(|s| s.vk == 0x11 || s.vk == 0xA3);
+            let up_msg = if use_sys { WM_SYSKEYUP } else { WM_KEYUP };
+            post_msg(
+                target,
+                up_msg,
+                usize::from(spec.vk),
+                build_key_lparam(scan, spec.extended, true, 1, alt_active),
+            )?;
+        }
+
+        let mut out = build_bg_result("hotkey", window_handle_hash, target, before_fg, before_cursor);
+        out.insert("keyboardInput".to_string(), json!(true));
+        out.insert("keys".to_string(), json!(keys));
+        Ok(out)
+    }
+}
+
+#[cfg(windows)]
+pub use imp::{
+    bg_click, bg_click_hwnd, bg_double_click, bg_double_click_hwnd, bg_drag, bg_drag_hwnd,
+    bg_hotkey, bg_hotkey_hwnd, bg_hover, bg_hover_hwnd, bg_long_press, bg_long_press_hwnd,
+    bg_press_key, bg_press_key_hwnd, bg_scroll, bg_scroll_hwnd, bg_type_text, bg_type_text_hwnd,
+    resolve_child_target,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_lparam_xy_handles_positive_and_negative_coords() {
+        let pos = pack_lparam_xy(320, 240);
+        assert_eq!((pos & 0xffff) as i16, 320);
+        assert_eq!(((pos >> 16) & 0xffff) as i16, 240);
+
+        let neg = pack_lparam_xy(-120, -45);
+        assert_eq!((neg & 0xffff) as i16, -120);
+        assert_eq!(((neg >> 16) & 0xffff) as i16, -45);
+    }
+
+    #[test]
+    fn pack_wheel_wparam_encodes_signed_delta_and_modifiers() {
+        let up = pack_wheel_wparam(120, 0x0008);
+        assert_eq!((up & 0xffff) as u16, 0x0008);
+        assert_eq!(((up >> 16) & 0xffff) as i16, 120);
+
+        let down = pack_wheel_wparam(-120, 0);
+        assert_eq!(((down >> 16) & 0xffff) as i16, -120);
+    }
+
+    #[test]
+    fn build_key_lparam_sets_scan_extended_context_and_transition_bits() {
+        let down = build_key_lparam(0x1C, false, false, 1, false) as u32;
+        assert_eq!(down & 0xffff, 1);
+        assert_eq!((down >> 16) & 0xff, 0x1C);
+        assert_eq!((down >> 24) & 1, 0);
+        assert_eq!((down >> 30) & 1, 0);
+        assert_eq!((down >> 31) & 1, 0);
+
+        let up_ext_alt = build_key_lparam(0x53, true, true, 1, true) as u32;
+        assert_eq!((up_ext_alt >> 16) & 0xff, 0x53);
+        assert_eq!((up_ext_alt >> 24) & 1, 1);
+        assert_eq!((up_ext_alt >> 29) & 1, 1);
+        assert_eq!((up_ext_alt >> 30) & 1, 1);
+        assert_eq!((up_ext_alt >> 31) & 1, 1);
+    }
+
+    #[test]
+    fn interpolate_drag_points_reaches_exact_destination() {
+        let pts = interpolate_drag_points(10, 20, 110, 220, 5);
+        assert_eq!(pts.len(), 5);
+        assert_eq!(pts[0], (30, 60));
+        assert_eq!(pts[4], (110, 220));
+    }
+
+    #[test]
+    fn parse_virtual_key_and_hotkey_combo_cover_common_keys() {
+        assert_eq!(parse_virtual_key("Enter").map(|k| k.vk), Some(0x0D));
+        assert_eq!(parse_virtual_key("ctrl").map(|k| k.vk), Some(0x11));
+        assert_eq!(parse_virtual_key("a").map(|k| k.vk), Some(0x41));
+        assert_eq!(parse_virtual_key("F12").map(|k| k.vk), Some(0x7B));
+        assert_eq!(parse_virtual_key("ArrowRight").map(|k| k.extended), Some(true));
+        assert!(parse_virtual_key("UnknownKeyName").is_none());
+
+        assert_eq!(
+            parse_hotkey_combo("Ctrl + Shift + S"),
+            vec!["Ctrl".to_string(), "Shift".to_string(), "S".to_string()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::thread;
+        use std::time::Duration;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{COLOR_ACTIVECAPTION, HBRUSH};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            GetCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
+            RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::PCWSTR;
+
+        static EVENTS: std::sync::OnceLock<Mutex<Vec<(u32, usize, isize)>>> =
+            std::sync::OnceLock::new();
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
+                | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR => {
+                    if let Some(lock) = EVENTS.get()
+                        && let Ok(mut guard) = lock.lock()
+                    {
+                        guard.push((msg, wparam.0, lparam.0));
+                    }
+                }
+                _ => {}
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let log = EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut g) = log.lock() {
+            g.clear();
+        }
+
+        let before_fg = unsafe { GetForegroundWindow() };
+        let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
+        let mut before_cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut before_cursor) };
+
+        let (tx, rx) = mpsc::channel::<isize>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let class_name: Vec<u16> = format!("WcmBgTestWnd_{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let title: Vec<u16> = "WCM Background Test\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(test_wnd_proc),
+                hbrBackground: HBRUSH((COLOR_ACTIVECAPTION.0 + 1) as *mut std::ffi::c_void),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = unsafe { RegisterClassW(&wc) };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    40,
+                    40,
+                    320,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let Ok(hwnd) = hwnd else {
+                let _ = tx.send(0);
+                return;
+            };
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            let _ = tx.send(hwnd.0 as isize);
+            let mut msg = MSG::default();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(raw, 0, "failed to create background test window");
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
+        thread::sleep(Duration::from_millis(60));
+
+        // Execute full background interaction suite on the non-activated window.
+        let click = bg_click_hwnd(hwnd, &hash, 50, 50, CoordSpace::Client, MouseButton::Left).unwrap();
+        assert_eq!(click.get("backgroundSafe"), Some(&json!(true)));
+        let rclick = bg_click_hwnd(hwnd, &hash, 60, 60, CoordSpace::Client, MouseButton::Right).unwrap();
+        assert_eq!(rclick.get("backgroundSafe"), Some(&json!(true)));
+        let dbl = bg_double_click_hwnd(hwnd, &hash, 70, 70, CoordSpace::Client, MouseButton::Left).unwrap();
+        assert_eq!(dbl.get("backgroundSafe"), Some(&json!(true)));
+        let lp = bg_long_press_hwnd(hwnd, &hash, 80, 80, CoordSpace::Client, MouseButton::Left, 25).unwrap();
+        assert_eq!(lp.get("backgroundSafe"), Some(&json!(true)));
+        let drag = bg_drag_hwnd(hwnd, &hash, 20, 20, 120, 120, CoordSpace::Client, MouseButton::Left, 20, 4).unwrap();
+        assert_eq!(drag.get("backgroundSafe"), Some(&json!(true)));
+        let scroll = bg_scroll_hwnd(hwnd, &hash, 50, 50, CoordSpace::Client, 0, -120).unwrap();
+        assert_eq!(scroll.get("backgroundSafe"), Some(&json!(true)));
+        let typed = bg_type_text_hwnd(hwnd, &hash, "你好A").unwrap();
+        assert_eq!(typed.get("backgroundSafe"), Some(&json!(true)));
+        let hk = bg_hotkey_hwnd(hwnd, &hash, &["Ctrl".to_string(), "A".to_string()]).unwrap();
+        assert_eq!(hk.get("backgroundSafe"), Some(&json!(true)));
+
+        // Also verify background screenshot capture (WGC + D3D11 or PrintWindow fallback)
+        // does not steal focus.
+        let tmp = std::env::temp_dir().join(format!("wcm-bg-live-{}.png", std::process::id()));
+        let shot = crate::providers::screenshot::screenshot_capture(&hash, &tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(shot.get("ok"), Some(&json!(true)));
+        assert_eq!(shot.get("backgroundSafe"), Some(&json!(true)));
+
+        thread::sleep(Duration::from_millis(60));
+
+        let after_fg = unsafe { GetForegroundWindow() };
+        assert_ne!(
+            after_fg, hwnd,
+            "background test window must never become the foreground window"
+        );
+        let _ = (before_fg, before_cursor);
+
+        let recorded = log.lock().unwrap().clone();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONDOWN));
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONUP));
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONDBLCLK));
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_RBUTTONDOWN));
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_MOUSEWHEEL));
+        assert!(recorded.iter().any(|(m, _, _)| *m == WM_KEYDOWN));
+        assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '你' as usize));
+        assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '好' as usize));
+    }
+}
