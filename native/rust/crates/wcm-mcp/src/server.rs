@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Value, json};
 use wcm_core::{
@@ -8,18 +8,55 @@ use wcm_core::{
 
 use crate::schema_validation::{validate_mcp_tool_arguments, validation_failure_evidence};
 
+pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 pub struct Server<'a> {
     runtime: &'a Runtime,
+    max_line_bytes: usize,
 }
 
 impl<'a> Server<'a> {
     pub fn new(runtime: &'a Runtime) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            max_line_bytes: DEFAULT_MAX_STDIO_LINE_BYTES,
+        }
     }
 
-    pub fn serve<R: BufRead, W: Write>(&self, reader: R, mut writer: W) -> io::Result<()> {
-        for line_result in reader.lines() {
-            let line = line_result?;
+    pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes.max(128);
+        self
+    }
+
+    pub fn serve<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
+        loop {
+            let line = match read_bounded_stdio_line(&mut reader, self.max_line_bytes)? {
+                StdioLine::Eof => break,
+                StdioLine::TooLong => {
+                    let resp = error_response(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request",
+                        json!(format!(
+                            "JSON-RPC request line exceeds maximum allowed size ({} bytes).",
+                            self.max_line_bytes
+                        )),
+                    );
+                    write_json_line(&mut writer, &resp)?;
+                    continue;
+                }
+                StdioLine::InvalidUtf8 => {
+                    let resp = error_response(
+                        Value::Null,
+                        -32700,
+                        "Parse error",
+                        json!("Invalid UTF-8 in JSON-RPC request line."),
+                    );
+                    write_json_line(&mut writer, &resp)?;
+                    continue;
+                }
+                StdioLine::Line(line) => line,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -28,9 +65,7 @@ impl<'a> Server<'a> {
                 Ok(val) => val,
                 Err(err) => {
                     let resp = error_response(Value::Null, -32700, "Parse error", json!(err.to_string()));
-                    serde_json::to_writer(&mut writer, &resp)?;
-                    writer.write_all(b"\n")?;
-                    writer.flush()?;
+                    write_json_line(&mut writer, &resp)?;
                     continue;
                 }
             };
@@ -47,9 +82,7 @@ impl<'a> Server<'a> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let response = self.handle(id, method, &params);
-            serde_json::to_writer(&mut writer, &response)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
+            write_json_line(&mut writer, &response)?;
         }
         Ok(())
     }
@@ -91,11 +124,10 @@ impl<'a> Server<'a> {
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        let arguments = params
-            .get("arguments")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let arguments = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(val) => val.clone(),
+        };
         let evidence_level = arguments.get("evidenceLevel").and_then(Value::as_str);
         let max_output_tokens = arguments.get("maxOutputTokens");
 
@@ -293,4 +325,50 @@ fn error_response(id: Value, code: i64, message: &str, data: Value) -> Value {
             "data": data
         }
     })
+}
+
+enum StdioLine {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_bounded_stdio_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<StdioLine> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(StdioLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        if !buf.ends_with(b"\n") {
+            // Drain remaining bytes of the oversized line without growing memory.
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    break;
+                }
+                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = available.len();
+                reader.consume(len);
+            }
+        }
+        return Ok(StdioLine::TooLong);
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(StdioLine::Line(line)),
+        Err(_) => Ok(StdioLine::InvalidUtf8),
+    }
+}
+
+fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }

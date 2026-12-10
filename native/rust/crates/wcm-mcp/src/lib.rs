@@ -80,4 +80,52 @@ mod tests {
             json!("validation_failed")
         );
     }
+
+    #[test]
+    fn stdio_handles_notifications_invalid_json_oversized_lines_and_non_object_args() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime).with_max_line_bytes(160);
+
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{{\"pad\":\"{}\"}}}}\n",
+            "x".repeat(300)
+        );
+        let input = format!(
+            "{}{}{}{}{}{}",
+            // Notification (no id) -> no response
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            // Malformed JSON -> -32700 Parse error
+            "{not-valid-json\n",
+            // Oversized line -> -32600 Invalid Request, must drain and recover!
+            oversized,
+            // Unknown method -> -32601 Method not found
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"unknown/op\"}\n",
+            // Non-object arguments -> validation_failed
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"health\",\"arguments\":\"bad\"}}\n",
+            // Recovery ping -> ok
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ping\"}\n",
+        );
+
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["error"]["code"], json!(-32700));
+        assert_eq!(lines[1]["error"]["code"], json!(-32600));
+        assert_eq!(lines[2]["id"], json!(10));
+        assert_eq!(lines[2]["error"]["code"], json!(-32601));
+        assert_eq!(lines[3]["id"], json!(11));
+        assert_eq!(lines[3]["result"]["isError"], json!(true));
+        assert_eq!(
+            lines[3]["result"]["structuredContent"]["error"]["code"],
+            json!("validation_failed")
+        );
+        assert_eq!(lines[4]["id"], json!(12));
+        assert_eq!(lines[4]["result"], json!({}));
+    }
 }

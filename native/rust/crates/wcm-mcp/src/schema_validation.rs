@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 use wcm_core::{JsonObject, ToolDefinition, with_mcp_response_control_properties};
 
+const MAX_SCHEMA_DEPTH: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct SchemaValidationIssue {
     pub path: String,
@@ -46,6 +48,23 @@ pub fn validate_against_schema(
     schema: &JsonObject,
     path: &str,
 ) -> Option<SchemaValidationIssue> {
+    validate_against_schema_depth(value, schema, path, 0)
+}
+
+fn validate_against_schema_depth(
+    value: &Value,
+    schema: &JsonObject,
+    path: &str,
+    depth: usize,
+) -> Option<SchemaValidationIssue> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Some(SchemaValidationIssue {
+            path: path.to_string(),
+            reason: "maxDepth".to_string(),
+            expected: json!(MAX_SCHEMA_DEPTH),
+            actual: depth.to_string(),
+        });
+    }
     let types = schema_types(schema);
     if !types.is_empty() && !matches_any_type(value, &types) {
         let expected = if types.len() == 1 {
@@ -104,6 +123,50 @@ pub fn validate_against_schema(
                 actual: num.to_string(),
             });
         }
+        if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
+            && num <= ex_min
+        {
+            return Some(SchemaValidationIssue {
+                path: path.to_string(),
+                reason: "exclusiveMinimum".to_string(),
+                expected: json!(ex_min),
+                actual: num.to_string(),
+            });
+        }
+        if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(Value::as_f64)
+            && num >= ex_max
+        {
+            return Some(SchemaValidationIssue {
+                path: path.to_string(),
+                reason: "exclusiveMaximum".to_string(),
+                expected: json!(ex_max),
+                actual: num.to_string(),
+            });
+        }
+    }
+
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count();
+        if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64)
+            && (char_len as u64) < min_len
+        {
+            return Some(SchemaValidationIssue {
+                path: path.to_string(),
+                reason: "minLength".to_string(),
+                expected: json!(min_len),
+                actual: char_len.to_string(),
+            });
+        }
+        if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64)
+            && (char_len as u64) > max_len
+        {
+            return Some(SchemaValidationIssue {
+                path: path.to_string(),
+                reason: "maxLength".to_string(),
+                expected: json!(max_len),
+                actual: char_len.to_string(),
+            });
+        }
     }
 
     if let Some(items) = value.as_array() {
@@ -130,7 +193,9 @@ pub fn validate_against_schema(
         if let Some(item_schema) = schema.get("items").and_then(Value::as_object) {
             for (idx, item) in items.iter().enumerate() {
                 let item_path = format!("{path}[{idx}]");
-                if let Some(issue) = validate_against_schema(item, item_schema, &item_path) {
+                if let Some(issue) =
+                    validate_against_schema_depth(item, item_schema, &item_path, depth + 1)
+                {
                     return Some(issue);
                 }
             }
@@ -167,6 +232,21 @@ pub fn validate_against_schema(
                     });
                 }
             }
+        } else if let Some(add_schema) = schema
+            .get("additionalProperties")
+            .and_then(Value::as_object)
+        {
+            for (key, val) in object {
+                let defined = properties.is_some_and(|props| props.contains_key(key));
+                if !defined {
+                    let prop_path = format!("{path}.{key}");
+                    if let Some(issue) =
+                        validate_against_schema_depth(val, add_schema, &prop_path, depth + 1)
+                    {
+                        return Some(issue);
+                    }
+                }
+            }
         }
 
         if let Some(props) = properties {
@@ -175,7 +255,8 @@ pub fn validate_against_schema(
                     && let Some(actual_val) = object.get(key)
                 {
                     let prop_path = format!("{path}.{key}");
-                    if let Some(issue) = validate_against_schema(actual_val, prop_schema, &prop_path)
+                    if let Some(issue) =
+                        validate_against_schema_depth(actual_val, prop_schema, &prop_path, depth + 1)
                     {
                         return Some(issue);
                     }
@@ -200,6 +281,11 @@ fn matches_any_type(value: &Value, types: &[&str]) -> bool {
         "object" => value.is_object(),
         "array" => value.is_array(),
         "number" => value.is_number(),
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || value.as_f64().is_some_and(|n| n.is_finite() && n.fract() == 0.0)
+        }
         "null" => value.is_null(),
         "string" => value.is_string(),
         "boolean" => value.is_boolean(),
@@ -215,5 +301,116 @@ fn value_type(value: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn schema_obj(v: Value) -> JsonObject {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn validates_nested_objects_arrays_enums_and_numeric_bounds() {
+        let schema = schema_obj(json!({
+            "type": "object",
+            "required": ["mode", "items"],
+            "additionalProperties": false,
+            "properties": {
+                "mode": { "type": "string", "enum": ["fast", "safe"] },
+                "count": { "type": "integer", "minimum": 1, "maximum": 10 },
+                "label": { "type": "string", "minLength": 2, "maxLength": 5 },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "items": {
+                        "type": "object",
+                        "required": ["id"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "id": { "type": "string" },
+                            "weight": { "type": "number", "exclusiveMinimum": 0 }
+                        }
+                    }
+                }
+            }
+        }));
+
+        assert!(validate_against_schema(
+            &json!({ "mode": "safe", "count": 3, "label": "ok", "items": [{ "id": "a", "weight": 0.5 }] }),
+            &schema,
+            "$"
+        ).is_none());
+
+        // Enum violation
+        let issue = validate_against_schema(
+            &json!({ "mode": "turbo", "items": [{ "id": "a" }] }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.mode");
+        assert_eq!(issue.reason, "enum");
+
+        // Integer type violation on float
+        let issue = validate_against_schema(
+            &json!({ "mode": "fast", "count": 2.5, "items": [{ "id": "a" }] }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.count");
+        assert_eq!(issue.reason, "type");
+
+        // Bounds violation
+        let issue = validate_against_schema(
+            &json!({ "mode": "fast", "count": 11, "items": [{ "id": "a" }] }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.count");
+        assert_eq!(issue.reason, "maximum");
+
+        // String length violation
+        let issue = validate_against_schema(
+            &json!({ "mode": "fast", "label": "x", "items": [{ "id": "a" }] }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.label");
+        assert_eq!(issue.reason, "minLength");
+
+        // Nested array item validation
+        let issue = validate_against_schema(
+            &json!({ "mode": "fast", "items": [{ "id": "a" }, { "id": "b", "weight": 0 }] }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.items[1].weight");
+        assert_eq!(issue.reason, "exclusiveMinimum");
+
+        // Additional properties rejected
+        let issue = validate_against_schema(
+            &json!({ "mode": "fast", "items": [{ "id": "a" }], "extra": true }),
+            &schema,
+            "$"
+        ).unwrap();
+        assert_eq!(issue.path, "$.extra");
+        assert_eq!(issue.reason, "additionalProperties");
+    }
+
+    #[test]
+    fn validates_additional_properties_schema_object() {
+        let schema = schema_obj(json!({
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+        }));
+        assert!(validate_against_schema(&json!({ "k": "v" }), &schema, "$").is_none());
+        let issue = validate_against_schema(&json!({ "k": 42 }), &schema, "$").unwrap();
+        assert_eq!(issue.path, "$.k");
+        assert_eq!(issue.reason, "type");
     }
 }
