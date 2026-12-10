@@ -10,6 +10,7 @@ pub mod input;
 pub mod maa;
 pub mod screenshot;
 pub mod uia;
+pub mod wgc;
 pub mod window;
 
 #[derive(Debug, Clone)]

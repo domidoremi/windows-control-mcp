@@ -354,6 +354,10 @@ impl Runtime {
             .get("includePixels")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let capture_cursor = args
+            .get("captureCursor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let minimized_strategy = screenshot::MinimizedStrategy::parse(
             args.get("minimizedStrategy").and_then(Value::as_str),
         );
@@ -427,7 +431,10 @@ impl Runtime {
         match screenshot::screenshot_capture_with_options(
             &window_hash,
             &out_path,
-            minimized_strategy,
+            screenshot::CaptureOptions {
+                minimized_strategy,
+                capture_cursor,
+            },
         ) {
             Ok(mut payload) => {
                 self.set_last_screenshot_timestamp(now_ms());

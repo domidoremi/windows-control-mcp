@@ -24,6 +24,13 @@ impl MinimizedStrategy {
     }
 }
 
+/// Options controlling background window screenshot capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureOptions {
+    pub minimized_strategy: MinimizedStrategy,
+    pub capture_cursor: bool,
+}
+
 #[cfg(windows)]
 mod imp {
     use std::fs::{self, File};
@@ -34,16 +41,17 @@ mod imp {
     use serde_json::json;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC,
-        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+        SelectObject,
     };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
-    use super::MinimizedStrategy;
+    use super::{CaptureOptions, MinimizedStrategy};
     use crate::providers::ProviderError;
     use crate::providers::dpi;
+    use crate::providers::wgc;
     use crate::providers::window::{
         find_window_by_hash, wake_minimized_window_background, window_rect,
     };
@@ -196,20 +204,24 @@ mod imp {
         method: &'static str,
         reliable: bool,
         background_safe: bool,
+        width: u32,
+        height: u32,
         warning: Option<&'static str>,
         degraded_reason: Option<&'static str>,
         intrusive_fallback_required: bool,
         all_black: bool,
+        border_disabled: Option<bool>,
+        cursor_disabled: Option<bool>,
+        d3d_driver: Option<&'static str>,
+        wgc_error: Option<String>,
     }
 
-    fn capture_window_or_screen(
+    fn capture_via_print_window(
         hwnd: HWND,
-        left: i32,
-        top: i32,
         width: u32,
         height: u32,
         output_path: &Path,
-    ) -> Result<CaptureOutcome, ProviderError> {
+    ) -> Result<(bool, bool), ProviderError> {
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
             return Err(ProviderError::unavailable("GetDC failed"));
@@ -261,73 +273,101 @@ mod imp {
 
         let pixel_count = (width as usize).saturating_mul(height as usize);
 
-        // Prefer PrintWindow(PW_RENDERFULLCONTENT) for occluded/modern windows.
-        let mut used_print_window = false;
-        if unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
-            let _ = unsafe { GdiFlush() };
-            let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
-            let rgba = bgra_to_rgba(src, pixel_count);
-            let analysis = analyze_frame_reliability(&rgba, width, height);
-            if !analysis.all_black || (width <= 1 && height <= 1) {
-                write_rgba_png(output_path, width, height, &rgba)?;
-                return Ok(CaptureOutcome {
-                    route: "print-window",
-                    method: "print-window-render-full-content",
-                    reliable: true,
-                    background_safe: true,
-                    warning: None,
-                    degraded_reason: None,
-                    intrusive_fallback_required: false,
-                    all_black: analysis.all_black,
-                });
-            }
-            used_print_window = true;
+        if !unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
+            return Ok((false, true));
         }
-
-        // Fall back to virtual-desktop BitBlt (supports negative multi-monitor coordinates).
-        unsafe {
-            BitBlt(
-                mem_dc.0,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                Some(screen_dc.0),
-                left,
-                top,
-                SRCCOPY | CAPTUREBLT,
-            )
-        }
-        .map_err(|e| ProviderError::unavailable(format!("BitBlt failed: {e}")))?;
         let _ = unsafe { GdiFlush() };
-
         let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
         let rgba = bgra_to_rgba(src, pixel_count);
         let analysis = analyze_frame_reliability(&rgba, width, height);
         write_rgba_png(output_path, width, height, &rgba)?;
-        let warning = if analysis.all_black {
-            Some("blank_or_black_frame_detected")
-        } else if used_print_window {
-            Some("print_window_returned_black_frame_used_bitblt_fallback")
-        } else {
-            None
-        };
-        let degraded_reason = if analysis.all_black {
-            Some("black_frame_detected")
-        } else if used_print_window {
-            Some("print_window_black_frame_bitblt_fallback")
-        } else {
-            Some("gdi_bitblt_screen_fallback")
-        };
+        Ok((true, analysis.all_black))
+    }
+
+    fn capture_window_background(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        capture_cursor: bool,
+        output_path: &Path,
+    ) -> Result<CaptureOutcome, ProviderError> {
+        // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
+        let mut wgc_error: Option<String> = None;
+        let mut wgc_returned_black = false;
+        match wgc::capture_window_frame(hwnd, capture_cursor) {
+            Ok(frame) => {
+                let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
+                if !analysis.all_black || (frame.width <= 1 && frame.height <= 1) {
+                    write_rgba_png(output_path, frame.width, frame.height, &frame.rgba)?;
+                    return Ok(CaptureOutcome {
+                        route: "wgc-d3d11",
+                        method: "wgc-d3d11-capture",
+                        reliable: true,
+                        background_safe: true,
+                        width: frame.width,
+                        height: frame.height,
+                        warning: None,
+                        degraded_reason: None,
+                        intrusive_fallback_required: false,
+                        all_black: analysis.all_black,
+                        border_disabled: Some(frame.border_disabled),
+                        cursor_disabled: Some(frame.cursor_disabled),
+                        d3d_driver: Some(frame.driver_kind),
+                        wgc_error: None,
+                    });
+                }
+                wgc_returned_black = true;
+            }
+            Err(err) => {
+                wgc_error = Some(err);
+            }
+        }
+
+        // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
+        // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
+        let (pw_ok, pw_black) = capture_via_print_window(hwnd, width, height, output_path)?;
+        if pw_ok && (!pw_black || (width <= 1 && height <= 1)) {
+            let degraded = if wgc_returned_black {
+                Some("wgc_black_frame_used_print_window")
+            } else {
+                Some("wgc_unavailable_used_print_window")
+            };
+            return Ok(CaptureOutcome {
+                route: "print-window",
+                method: "print-window-render-full-content",
+                reliable: true,
+                background_safe: true,
+                width,
+                height,
+                warning: degraded,
+                degraded_reason: degraded,
+                intrusive_fallback_required: false,
+                all_black: pw_black,
+                border_disabled: None,
+                cursor_disabled: None,
+                d3d_driver: None,
+                wgc_error,
+            });
+        }
+
+        if !pw_ok {
+            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+        }
         Ok(CaptureOutcome {
-            route: "gdi-bitblt-fallback",
-            method: "desktop-copy-from-screen-target-visible",
+            route: "none",
+            method: "background-capture-failed",
             reliable: false,
-            background_safe: false,
-            warning,
-            degraded_reason,
-            intrusive_fallback_required: analysis.all_black,
-            all_black: analysis.all_black,
+            background_safe: true,
+            width,
+            height,
+            warning: Some("blank_or_black_frame_detected"),
+            degraded_reason: Some("background_capture_unavailable_or_black"),
+            intrusive_fallback_required: true,
+            all_black: true,
+            border_disabled: None,
+            cursor_disabled: None,
+            d3d_driver: None,
+            wgc_error,
         })
     }
 
@@ -335,14 +375,15 @@ mod imp {
         window_handle_hash: &str,
         output_path: &Path,
     ) -> Result<JsonObject, ProviderError> {
-        screenshot_capture_with_options(window_handle_hash, output_path, MinimizedStrategy::ReportOnly)
+        screenshot_capture_with_options(window_handle_hash, output_path, CaptureOptions::default())
     }
 
     pub fn screenshot_capture_with_options(
         window_handle_hash: &str,
         output_path: &Path,
-        minimized_strategy: MinimizedStrategy,
+        options: CaptureOptions,
     ) -> Result<JsonObject, ProviderError> {
+        let minimized_strategy = options.minimized_strategy;
         let dpi_awareness = dpi::ensure_per_monitor_v2_dpi_awareness();
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
@@ -397,6 +438,11 @@ mod imp {
             screen_rect.bottom,
         );
 
+        let mut border_disabled: Option<bool> = None;
+        let mut cursor_disabled: Option<bool> = None;
+        let mut d3d_driver: Option<&'static str> = None;
+        let mut wgc_error: Option<String> = None;
+
         let (
             route,
             capture_method,
@@ -440,24 +486,27 @@ mod imp {
                 true,
             )
         } else {
-            let outcome = capture_window_or_screen(
+            let outcome = capture_window_background(
                 hwnd,
-                bounds.left,
-                bounds.top,
                 bounds.width,
                 bounds.height,
+                options.capture_cursor,
                 output_path,
             )?;
             let state = if visible { "visible" } else { "hidden" };
             let reliable = outcome.reliable && visible && !outcome.all_black;
+            border_disabled = outcome.border_disabled;
+            cursor_disabled = outcome.cursor_disabled;
+            d3d_driver = outcome.d3d_driver;
+            wgc_error = outcome.wgc_error;
             (
                 outcome.route,
                 outcome.method,
                 reliable,
                 outcome.background_safe && wake_foreground_preserved,
                 state,
-                bounds.width,
-                bounds.height,
+                outcome.width,
+                outcome.height,
                 outcome.warning,
                 outcome.degraded_reason,
                 outcome.intrusive_fallback_required,
@@ -487,6 +536,18 @@ mod imp {
         }
         if let Some(reason) = degraded_reason {
             out.insert("degradedReason".to_string(), json!(reason));
+        }
+        if let Some(disabled) = border_disabled {
+            out.insert("wgcBorderDisabled".to_string(), json!(disabled));
+        }
+        if let Some(disabled) = cursor_disabled {
+            out.insert("wgcCursorDisabled".to_string(), json!(disabled));
+        }
+        if let Some(driver) = d3d_driver {
+            out.insert("d3dDriver".to_string(), json!(driver));
+        }
+        if let Some(err) = wgc_error {
+            out.insert("wgcError".to_string(), json!(err));
         }
         out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
@@ -601,7 +662,7 @@ pub fn screenshot_capture(
 pub fn screenshot_capture_with_options(
     _window_handle_hash: &str,
     _output_path: &std::path::Path,
-    _minimized_strategy: MinimizedStrategy,
+    _options: CaptureOptions,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 screenshot provider is only available on Windows.",
