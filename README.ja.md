@@ -42,6 +42,10 @@ Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバ�
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
+- 明示的バックグラウンドメッセージエンジンも元の原語試行/確認数とエラー時のセッション観測を保持します。最初の拒否は `dispatched=false`、後続の失敗は `dispatched=null` と元のエラーを返します。`win32Message` / `win32Error` はキュー拒否を識別し、アクセス拒否、無効対象、その他の Provider エラーを別のコードで報告します。null/ブロードキャスト対象は送信前に拒否します。
+- メッセージ列が失敗すると、down 確認済みかつ up 未確認の入力に、逆順で最大一回の追加対象ウィンドウ解放を試行します。元の対象スレッド/プロセスを確認し、システム入力も対象のアクティブ化も行いません。`cleanupPrimitiveAttempts` / `cleanupPrimitiveAcknowledgements` は元の送信数と別です。未実施時は `cleanupDispatchAcknowledged=null`、`pendingReleaseCount` は未確認の解放数であり実測したアプリ入力状態ではありません。エラーは `cleanupErrors` に残り、解放成功で元の失敗を消去したり `inputStateVerified=true` / `verified=true` にしたりしてはなりません。スレッド/プロセス識別は HWND 世代を証明しません。
+- ドラッグの終点が別の子ウィンドウ上でも座標は開始受信先のクライアント座標に統一します。失敗時は最後に確認されたマウス位置で解放します。通常の `WM_KEYDOWN` / `WM_KEYUP` の context ビットは Ctrl+Alt を含めて 0 です。互換性とアプリ受理はアプリ単位で検証します。
+- ゼロ増分スクロールは成功した無操作として `noOp=true`、`noOpReason="zero_scroll_delta"`、`dispatched=false`、元の原語呼び出し数 0 を返します。最小化対象の復帰も検証フレーム取得も行いません。視覚チェック要求は `verification.status="not_performed"` / `reason="action_not_dispatched"` を返します。
 - `verifyVisualChange=true` は成功した明示的バックグラウンドメッセージ処理でのみ前後フレームを観測します。`verifyDelayMs`（20–1000、既定 80）と `verifyMinChangeRatio`（0.0001–1、既定 0.001）が比較を制御します。`visualChangeObserved` と `verification.method="frame-diff-observation"` は `verified=true` を設定してはなりません。アニメーションやサイズ変更は要求した操作とは独立して発生し、取得エラーとフォールバック経路を `verification` に保持します。
 - `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
 - `action.interact` の Provider 観測区間と外側ルーターの端点比較が異なる場合、`providerObservation` は元のセッション/ウィンドウ状態を保持します。外側の端点維持によって内部で観測した変化を消去してはなりません。
@@ -133,11 +137,11 @@ native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
 
-実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
+実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、子ウィンドウ間ドラッグの受信座標、Ctrl+Alt の context、最小化中の無操作、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。制御された送信器回帰は最初/後続の拒否、逆順解放、解放エラー、unwind、独立した送信/解放数を確認し、実アプリ受理を証明しません。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
 
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
-| 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only` と明示的 `background_wake` | メッセージ、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
+| 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 公開ループバック CDP エンドポイントが必要。実アプリ互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API または別途提供する分離セッション。汎用私有入力/分離実行プレーンは未実装 |

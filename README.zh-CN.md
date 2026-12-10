@@ -42,6 +42,10 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
+- 显式后台消息引擎同样保留原动作的原语尝试／确认数及错误路径会话观测。首条消息被拒绝返回 `dispatched=false`；后续消息失败保留 `dispatched=null` 和原始错误。`win32Message` / `win32Error` 标识队列拒绝；权限拒绝、无效目标和其他 Provider 错误使用不同代码。空／广播目标在派发前被阻止。
+- 消息序列失败时，对已确认按下但未确认松开的输入，按逆序至多追加一次目标窗口释放尝试。清理检查原目标线程／进程，不使用系统输入、不激活目标。`cleanupPrimitiveAttempts` / `cleanupPrimitiveAcknowledgements` 与原动作计数分开；未执行清理时 `cleanupDispatchAcknowledged=null`。`pendingReleaseCount` 统计仍未确认的释放，不表示测得的应用键／按钮状态。清理错误保留在 `cleanupErrors`；清理成功不得清除原错误，也不得设置 `inputStateVerified=true` / `verified=true`。线程／进程身份不证明 HWND 代际。
+- 拖拽坐标始终使用起点接收窗口的客户区，即使终点位于另一子控件之上。失败时使用最后确认的鼠标位置释放。普通 `WM_KEYDOWN` / `WM_KEYUP` 的 context 位为 0，包括 Ctrl+Alt 组合；兼容性和应用接受状态仍须按应用验证。
+- 零滚轮增量是成功的无操作：`noOp=true`、`noOpReason="zero_scroll_delta"`、`dispatched=false`，原动作原语调用数为 0。它不唤醒最小化目标，也不采集验证帧；请求视觉检查时返回 `verification.status="not_performed"` / `reason="action_not_dispatched"`。
 - `verifyVisualChange=true` 仅对成功的显式后台消息操作执行帧观测。`verifyDelayMs`（20–1000，默认 80）和 `verifyMinChangeRatio`（0.0001–1，默认 0.001）控制前后帧比较。`visualChangeObserved` 和 `verification.method="frame-diff-observation"` 不得使 `verified=true`；动画或尺寸变化可以独立于请求动作发生。采集错误与回退路由保留在 `verification` 中。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
@@ -133,11 +137,11 @@ native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
 
-实机 Win32 夹具断言目标像素、消息驱动的状态变化、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
+实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控投递器回归断言首次／后续拒绝、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
-| 合成 Win32 夹具 | WGC 目标像素回归 | `report_only` 与显式 `background_wake` 夹具 | 消息原语、点击计数及重绘检查；实机会话验收要求受控输入 |
+| 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API 或另行提供的隔离会话；尚未实现通用私有输入及隔离执行平面 |
