@@ -35,6 +35,8 @@ Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバ�
 ## デフォルト動作
 
 - ランタイム生成物は既定で `%LOCALAPPDATA%\WindowsControlMcp` に保存されます。
+- カーソル端点は呼び出し単位の PMv2 スレッドコンテキストで `GetPhysicalCursorPos` を読み、元のホストコンテキストを復元します。セッション採取はホストプロセスの既定 DPI awareness を設定してはなりません。開始、読み取り、明示的な復元の失敗は欠落サンプルを返し、未宣言の座標系へ切り替えません。unwind 時も復元を試みます。欠落サンプルはカーソル保持やバックグラウンド安全性を証明しません。
+- `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。COM manager 作成失敗は不明メタデータと元のエラーを返します。`queryComplete=true` は問い合わせ呼び出しがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。`verified=false` を維持します。
 - WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に閉じます。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
