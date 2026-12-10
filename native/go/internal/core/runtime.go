@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -135,6 +136,7 @@ const automationStepReplayPrefix = "automation.step:"
 const workflowRunReplayPrefix = "workflow.run:"
 
 type Runtime struct {
+	mu                        sync.RWMutex
 	env                       RuntimeEnv
 	targets                   map[string]JSONObject
 	sessions                  map[string]ObservationSession
@@ -175,8 +177,73 @@ func (err *WindowsProviderError) Error() string {
 func NewRuntime(env RuntimeEnv) *Runtime {
 	if env == nil {
 		env = RuntimeEnvFromOS()
+	} else {
+		cloned := make(RuntimeEnv, len(env))
+		for key, value := range env {
+			cloned[key] = value
+		}
+		env = cloned
 	}
 	return &Runtime{env: env, targets: map[string]JSONObject{}, sessions: map[string]ObservationSession{}, completedIdempotencyKeys: map[string]completedIdempotencyRecord{}}
+}
+
+func (runtime *Runtime) getTarget(targetID string) (JSONObject, bool) {
+	runtime.mu.RLock()
+	defer runtime.mu.RUnlock()
+	target, ok := runtime.targets[targetID]
+	if !ok {
+		return nil, false
+	}
+	return cloneObject(target), true
+}
+
+func (runtime *Runtime) setTarget(targetID string, target JSONObject) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.targets == nil {
+		runtime.targets = map[string]JSONObject{}
+	}
+	runtime.targets[targetID] = cloneObject(target)
+}
+
+func (runtime *Runtime) storeSession(sessionID string, session ObservationSession) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.sessions == nil {
+		runtime.sessions = map[string]ObservationSession{}
+	}
+	runtime.sessions[sessionID] = session
+}
+
+func (runtime *Runtime) deleteSession(sessionID string) bool {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	_, existed := runtime.sessions[sessionID]
+	delete(runtime.sessions, sessionID)
+	return existed
+}
+
+func (runtime *Runtime) lastScreenshotTimestamp() int64 {
+	runtime.mu.RLock()
+	defer runtime.mu.RUnlock()
+	return runtime.lastScreenshotAt
+}
+
+func (runtime *Runtime) setLastScreenshotTimestamp(timestamp int64) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	runtime.lastScreenshotAt = timestamp
+}
+
+func (runtime *Runtime) getCompletedIdempotencyRecord(replayKey string) (completedIdempotencyRecord, bool) {
+	runtime.mu.RLock()
+	defer runtime.mu.RUnlock()
+	record, ok := runtime.completedIdempotencyKeys[replayKey]
+	if !ok {
+		return completedIdempotencyRecord{}, false
+	}
+	record.data = cloneObject(record.data)
+	return record, true
 }
 
 func NativeToolHandlerNames() []string {
@@ -354,7 +421,7 @@ func (runtime *Runtime) observeStart(tool ToolDefinition, startedAt int64, args 
 	if !includeWindowSummary {
 		session.WindowSummary = []JSONObject{}
 	}
-	runtime.sessions[sessionID] = session
+	runtime.storeSession(sessionID, session)
 	return Success(tool, startedAt, JSONObject{
 		"sessionId":            sessionID,
 		"ttlMs":                ttlMs,
@@ -423,8 +490,7 @@ func (runtime *Runtime) observeEvents(tool ToolDefinition, startedAt int64, args
 
 func (runtime *Runtime) observeStop(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	sessionID := stringValue(args["sessionId"], "")
-	_, existed := runtime.sessions[sessionID]
-	delete(runtime.sessions, sessionID)
+	existed := runtime.deleteSession(sessionID)
 	return Success(tool, startedAt, JSONObject{
 		"sessionId": sessionID,
 		"stopped":   existed,
@@ -435,6 +501,8 @@ func (runtime *Runtime) observeStop(tool ToolDefinition, startedAt int64, args J
 }
 
 func (runtime *Runtime) liveSession(sessionID string) (ObservationSession, bool) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
 	session, ok := runtime.sessions[sessionID]
 	if !ok {
 		return ObservationSession{}, false
@@ -628,7 +696,7 @@ func uiaClickEligible(target JSONObject) bool {
 
 func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, args JSONObject) JSONObject {
 	targetID := stringValue(args["targetId"], "")
-	rememberedTarget, hasRememberedTarget := runtime.targets[targetID]
+	rememberedTarget, hasRememberedTarget := runtime.getTarget(targetID)
 	windowHandleHash := stringValue(args["windowHandleHash"], "")
 	if windowHandleHash == "" && hasRememberedTarget {
 		windowHandleHash = stringValue(rememberedTarget["windowHandleHash"], "")
@@ -678,8 +746,9 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 	}
 
 	now := NowMS()
-	elapsed := now - runtime.lastScreenshotAt
-	if runtime.lastScreenshotAt > 0 && elapsed < screenshotMinIntervalMS {
+	lastScreenshotAt := runtime.lastScreenshotTimestamp()
+	elapsed := now - lastScreenshotAt
+	if lastScreenshotAt > 0 && elapsed < screenshotMinIntervalMS {
 		return Failure(tool, startedAt, "budget_exceeded", "Screenshot capture is throttled to at least 1000 ms between captures.", "Wait before retrying, or reuse the previous artifact.", JSONObject{
 			"minIntervalMs":   screenshotMinIntervalMS,
 			"elapsedMs":       elapsed,
@@ -719,7 +788,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			addObjectFields(evidence, domErrorEvidence(err))
 			return Failure(tool, startedAt, domErrorCode(err, "provider_unavailable"), err.Error(), "Start the DOM/CDP provider, re-resolve the target, or refine page constraints.", evidence, true)
 		}
-		runtime.lastScreenshotAt = now
+		runtime.setLastScreenshotTimestamp(now)
 		fileInfo, statErr := os.Stat(artifactPath)
 		bytes := numberValue(payload["bytes"], 0)
 		if statErr == nil {
@@ -774,7 +843,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 			addObjectFields(evidence, maaErrorEvidence(err))
 			return Failure(tool, startedAt, maaErrorCode(err, "provider_unavailable"), err.Error(), "Check Maa provider health, enable WINDOWS_CONTROL_MCP_MAA_MOCK=1 for smoke, or configure a native Maa controller after the Go binding is ported.", evidence, true)
 		}
-		runtime.lastScreenshotAt = now
+		runtime.setLastScreenshotTimestamp(now)
 		fileInfo, statErr := os.Stat(artifactPath)
 		bytes := numberValue(payload["bytes"], 0)
 		if statErr == nil {
@@ -838,7 +907,7 @@ func (runtime *Runtime) screenshotCapture(tool ToolDefinition, startedAt int64, 
 		}, true)
 	}
 
-	runtime.lastScreenshotAt = now
+	runtime.setLastScreenshotTimestamp(now)
 	fileInfo, statErr := os.Stat(artifactPath)
 	bytes := numberValue(payload["bytes"], 0)
 	if statErr == nil {
@@ -931,7 +1000,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 				"reason":           "Coordinate targets require intrusive pointer capability for action.",
 			},
 		}
-		runtime.targets[targetID] = data
+		runtime.setTarget(targetID, data)
 		return Success(tool, startedAt, data, JSONObject{
 			"provider":      "point-guard",
 			"guardBounds":   guard,
@@ -992,7 +1061,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 					"windowHandleHash": nullableString(stringValue(target["windowHandleHash"], "")),
 				},
 			}
-			runtime.targets[targetID] = data
+			runtime.setTarget(targetID, data)
 			return Success(tool, startedAt, data, JSONObject{
 				"provider":          "maa",
 				"route":             target["route"],
@@ -1017,7 +1086,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 				"reason":           "Region targets are preview-only unless a semantic provider revalidates them.",
 			},
 		}
-		runtime.targets[targetID] = data
+		runtime.setTarget(targetID, data)
 		return Success(tool, startedAt, data, JSONObject{
 			"provider":      "region-guard",
 			"bounds":        bounds,
@@ -1057,7 +1126,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 		data["actionEligible"] = true
 		data["targetWindowEvidence"] = JSONObject{"captureReliable": true, "provider": "dom", "page": nullable(target["page"])}
 		data["dom"] = cloneObject(target)
-		runtime.targets[targetID] = data
+		runtime.setTarget(targetID, data)
 		return Success(tool, startedAt, data, JSONObject{
 			"provider":           "dom",
 			"query":              query,
@@ -1134,7 +1203,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			"runtimeIdHash":          nullableString(stringValue(target["runtimeIdHash"], "")),
 			"supportedPatternsCount": len(stringSlice(target["supportedPatterns"])),
 		}
-		runtime.targets[targetID] = data
+		runtime.setTarget(targetID, data)
 		return Success(tool, startedAt, data, JSONObject{
 			"provider":        "windows-go",
 			"route":           "uia",
@@ -1181,7 +1250,7 @@ func (runtime *Runtime) targetResolve(tool ToolDefinition, startedAt int64, args
 			},
 			"maa": target,
 		}
-		runtime.targets[targetID] = data
+		runtime.setTarget(targetID, data)
 		return Success(tool, startedAt, data, JSONObject{
 			"provider":      "maa",
 			"route":         target["route"],
@@ -1209,7 +1278,7 @@ func (runtime *Runtime) targetPreview(tool ToolDefinition, startedAt int64, args
 	if targetID == "" {
 		return Failure(tool, startedAt, "target_not_found", "Target preview requires a current resolved target id.", "Call target.resolve immediately before target.preview.", JSONObject{"nativeRuntime": "go"}, false)
 	}
-	target, ok := runtime.targets[targetID]
+	target, ok := runtime.getTarget(targetID)
 	if !ok {
 		if strings.HasPrefix(targetID, "dom:") {
 			return Failure(tool, startedAt, "stale_target", "DOM target preview requires a current resolved target id.", "Call target.resolve kind=dom immediately before target.preview.", JSONObject{
@@ -1289,7 +1358,7 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 		return Failure(tool, startedAt, "validation_failed", "action.click requires targetId.", "Resolve a target first, then pass targetId.", JSONObject{"nativeRuntime": "go"}, false)
 	}
 	if strings.HasPrefix(targetID, "maa:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "Maa click target was not found in the runtime cache.", "Call target.resolve kind=text or kind=image immediately before action.click.", JSONObject{
 				"provider":      "maa",
@@ -1334,7 +1403,7 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 		}, true)
 	}
 	if strings.HasPrefix(targetID, "dom:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "DOM click target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.click.", JSONObject{
 				"provider":      "dom",
@@ -1362,7 +1431,7 @@ func (runtime *Runtime) actionClick(tool ToolDefinition, startedAt int64, args J
 		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "UIA click target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.click.", JSONObject{
 				"provider":        "windows-go",
@@ -1431,7 +1500,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 	direction := stringValue(args["direction"], "down")
 	amount := boundedInt(args["amount"], 3, 1, 20)
 	if strings.HasPrefix(targetID, "maa:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "Maa scroll target was not found in the runtime cache.", "Call target.resolve kind=text or kind=image immediately before action.scroll.", JSONObject{
 				"provider":      "maa",
@@ -1481,7 +1550,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		}, true)
 	}
 	if strings.HasPrefix(targetID, "dom:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "DOM scroll target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.scroll.", JSONObject{
 				"provider":      "dom",
@@ -1514,7 +1583,7 @@ func (runtime *Runtime) actionScroll(tool ToolDefinition, startedAt int64, args 
 		})
 	}
 	if strings.HasPrefix(targetID, "uia:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "UIA scroll target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.scroll.", JSONObject{
 				"provider":        "windows-go",
@@ -1604,7 +1673,7 @@ func (runtime *Runtime) actionSetValue(tool ToolDefinition, startedAt int64, arg
 		}, false)
 	}
 	if strings.HasPrefix(targetID, "dom:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "DOM setValue target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.setValue.", JSONObject{
 				"provider":      "dom",
@@ -1658,7 +1727,7 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 		}, false)
 	}
 	if strings.HasPrefix(targetID, "dom:") {
-		target, ok := runtime.targets[targetID]
+		target, ok := runtime.getTarget(targetID)
 		if !ok {
 			return Failure(tool, startedAt, "stale_target", "DOM select target was not found in the runtime cache.", "Call target.resolve kind=dom immediately before action.select.", JSONObject{
 				"provider":      "dom",
@@ -1695,7 +1764,7 @@ func (runtime *Runtime) actionSelect(tool ToolDefinition, startedAt int64, args 
 }
 
 func (runtime *Runtime) uiaSelectAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string) JSONObject {
-	target, ok := runtime.targets[targetID]
+	target, ok := runtime.getTarget(targetID)
 	if !ok {
 		return Failure(tool, startedAt, "stale_target", "UIA select target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.select.", JSONObject{
 			"provider":        "windows-go",
@@ -1756,7 +1825,7 @@ func (runtime *Runtime) uiaSelectAction(tool ToolDefinition, startedAt int64, ar
 }
 
 func (runtime *Runtime) uiaSetValueAction(tool ToolDefinition, startedAt int64, args JSONObject, targetID string, value string) JSONObject {
-	target, ok := runtime.targets[targetID]
+	target, ok := runtime.getTarget(targetID)
 	if !ok {
 		return Failure(tool, startedAt, "stale_target", "UIA setValue target was not found in the runtime cache.", "Call target.resolve kind=uia immediately before action.setValue.", JSONObject{
 			"provider":        "windows-go",
@@ -1875,7 +1944,7 @@ func (runtime *Runtime) domFind(tool ToolDefinition, startedAt int64, args JSONO
 	targetID := stringValue(target["targetId"], "")
 	target["actionEligible"] = true
 	target["targetWindowEvidence"] = JSONObject{"captureReliable": true, "provider": "dom", "page": nullable(target["page"])}
-	runtime.targets[targetID] = target
+	runtime.setTarget(targetID, target)
 	return Success(tool, startedAt, JSONObject{
 		"target": target,
 	}, JSONObject{
@@ -2444,7 +2513,7 @@ func (runtime *Runtime) automationStep(tool ToolDefinition, startedAt int64, arg
 	recoverySummary := automationRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
 	if !dryRun && idempotencyKey != "" {
 		replayKey := automationStepReplayPrefix + idempotencyKey
-		if replay, ok := runtime.completedIdempotencyKeys[replayKey]; ok {
+		if replay, ok := runtime.getCompletedIdempotencyRecord(replayKey); ok {
 			if replay.planID != plan.currentPlanID {
 				blockedPlanSummary := automationPlanSummary(plan.basePlanSummary, "plan-blocked", false, false, "idempotencyKey", "change-idempotency-key")
 				auditSummary := automationAuditSummary(plan.auditRequired, "skipped-plan-blocked", "idempotencyKey")
@@ -3520,7 +3589,7 @@ func (runtime *Runtime) workflowRun(tool ToolDefinition, startedAt int64, args J
 	recoverySummary := workflowRecoverySummary(map[bool]string{true: "submit-plan", false: "none"}[dryRun], map[bool]any{true: "dryRun", false: nil}[dryRun], false, map[bool]any{true: "expectedPlanId", false: nil}[dryRun], map[bool]any{true: plan.currentPlanID, false: nil}[dryRun], dryRun, map[bool]string{true: "plan-refresh", false: "none"}[dryRun])
 	if !dryRun && idempotencyKey != "" {
 		replayKey := workflowRunReplayPrefix + idempotencyKey
-		if replay, ok := runtime.completedIdempotencyKeys[replayKey]; ok {
+		if replay, ok := runtime.getCompletedIdempotencyRecord(replayKey); ok {
 			if replay.planID != plan.currentPlanID {
 				blockedPlanSummary := workflowPlanSummary(plan, "plan-blocked", false, false, "idempotencyKey", "change-idempotency-key")
 				auditSummary := workflowAuditSummary("skipped-plan-blocked", "idempotencyKey")
@@ -3754,12 +3823,15 @@ func (runtime *Runtime) workflowExecute(tool ToolDefinition, startedAt int64, ar
 }
 
 func (runtime *Runtime) rememberCompletedIdempotencyRecord(replayKey string, record completedIdempotencyRecord) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
 	if runtime.completedIdempotencyKeys == nil {
 		runtime.completedIdempotencyKeys = map[string]completedIdempotencyRecord{}
 	}
 	if _, exists := runtime.completedIdempotencyKeys[replayKey]; !exists {
 		runtime.completedIdempotencyOrder = append(runtime.completedIdempotencyOrder, replayKey)
 	}
+	record.data = cloneObject(record.data)
 	runtime.completedIdempotencyKeys[replayKey] = record
 	replayPrefix := ""
 	if index := strings.Index(replayKey, ":"); index >= 0 {
