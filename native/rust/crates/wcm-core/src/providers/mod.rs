@@ -9,6 +9,7 @@ pub mod dom;
 pub mod dpi;
 pub mod input;
 pub mod maa;
+pub mod ocr;
 pub mod screenshot;
 pub mod uia;
 pub mod wgc;

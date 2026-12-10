@@ -67,7 +67,8 @@ mod imp {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+        ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
@@ -77,35 +78,26 @@ mod imp {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::core::{IInspectable, Interface};
 
     use super::{CapturedFrame, copy_bgra_pitched_to_rgba};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 
-    struct WinRtGuard {
-        should_uninit: bool,
+    thread_local! {
+        static WINRT_MTA_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    impl WinRtGuard {
-        fn init_mta() -> Self {
-            // S_OK (0) and S_FALSE (1) both require a matching RoUninitialize call;
-            // RPC_E_CHANGED_MODE (0x80010106) means the thread is already initialized as STA
-            // and must not be uninitialized by us.
-            let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-            Self {
-                should_uninit: hr.is_ok(),
+    /// Initialize WinRT MTA once per thread without tearing down the apartment while
+    /// process-wide WinRT/D3D11 singletons remain cached in `D3D_POOL`.
+    fn ensure_winrt_mta() {
+        WINRT_MTA_INIT.with(|init| {
+            if !init.get() {
+                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                init.set(true);
             }
-        }
-    }
-
-    impl Drop for WinRtGuard {
-        fn drop(&mut self) {
-            if self.should_uninit {
-                unsafe { RoUninitialize() };
-            }
-        }
+        });
     }
 
     struct SharedD3DContext {
@@ -120,6 +112,11 @@ mod imp {
     unsafe impl Send for SharedD3DContext {}
 
     static D3D_POOL: OnceLock<Mutex<Option<SharedD3DContext>>> = OnceLock::new();
+    static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+    fn is_wgc_supported() -> bool {
+        *WGC_SUPPORTED.get_or_init(|| GraphicsCaptureSession::IsSupported().unwrap_or(false))
+    }
 
     fn create_d3d11_for_driver(
         driver: D3D_DRIVER_TYPE,
@@ -145,6 +142,11 @@ mod imp {
         let d3d_device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
         let d3d_context =
             context.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
+        // Required by WGC CreateFreeThreaded: DWM renders into textures on background threads
+        // while we read back on the caller thread.
+        if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        }
         let dxgi_device: IDXGIDevice = d3d_device
             .cast()
             .map_err(|e| format!("cast IDXGIDevice failed: {e}"))?;
@@ -246,9 +248,9 @@ mod imp {
         hwnd: HWND,
         capture_cursor: bool,
     ) -> Result<CapturedFrame, String> {
-        let _winrt = WinRtGuard::init_mta();
+        ensure_winrt_mta();
 
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+        if !is_wgc_supported() {
             return Err("Windows.Graphics.Capture is not supported on this OS session".to_string());
         }
 

@@ -216,6 +216,162 @@ mod imp {
         wgc_error: Option<String>,
     }
 
+    /// In-memory RGBA frame captured from a background window via WGC+D3D11 or PrintWindow.
+    #[derive(Debug, Clone)]
+    pub struct InMemoryFrame {
+        pub route: &'static str,
+        pub width: u32,
+        pub height: u32,
+        pub left: i32,
+        pub top: i32,
+        pub rgba: Vec<u8>,
+        pub all_black: bool,
+    }
+
+    fn capture_via_print_window_rgba(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<(Vec<u8>, bool)>, ProviderError> {
+        let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+        if screen_dc.0.is_invalid() {
+            return Err(ProviderError::unavailable("GetDC failed"));
+        }
+        let mem_dc = CompatDcGuard(unsafe { CreateCompatibleDC(Some(screen_dc.0)) });
+        if mem_dc.0.is_invalid() {
+            return Err(ProviderError::unavailable("CreateCompatibleDC failed"));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: width.saturating_mul(height).saturating_mul(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = BitmapGuard(
+            unsafe {
+                CreateDIBSection(
+                    Some(mem_dc.0),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+            }
+            .map_err(|e| ProviderError::unavailable(format!("CreateDIBSection failed: {e}")))?,
+        );
+        if bits.is_null() {
+            return Err(ProviderError::unavailable("CreateDIBSection returned null bits"));
+        }
+        let prev = unsafe { SelectObject(mem_dc.0, HGDIOBJ(bitmap.0.0)) };
+        if prev.is_invalid() {
+            return Err(ProviderError::unavailable("SelectObject failed"));
+        }
+        let _select_guard = SelectGuard {
+            dc: mem_dc.0,
+            prev,
+        };
+
+        if !unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
+            return Ok(None);
+        }
+        let _ = unsafe { GdiFlush() };
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+        let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
+        let rgba = bgra_to_rgba(src, pixel_count);
+        let analysis = analyze_frame_reliability(&rgba, width, height);
+        Ok(Some((rgba, analysis.all_black)))
+    }
+
+    /// Capture an in-memory RGBA frame from a background window without writing a PNG file.
+    /// Prefers WGC + D3D11 and falls back to `PrintWindow(PW_RENDERFULLCONTENT)`.
+    pub fn capture_window_rgba(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
+        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
+        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("target_not_found"));
+            payload.insert(
+                "message".to_string(),
+                json!("windowHandleHash did not match a current top-level window."),
+            );
+            return Err(ProviderError::new(
+                "target_not_found",
+                "windowHandleHash did not match a current top-level window.",
+                payload,
+            ));
+        };
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("provider_unavailable"));
+            payload.insert("degradedReason".to_string(), json!("minimized_no_frame"));
+            return Err(ProviderError::new(
+                "provider_unavailable",
+                "Window is minimized and has no active DWM frame.",
+                payload,
+            ));
+        }
+        let screen_rect = dpi::dwm_extended_frame_bounds(hwnd)
+            .or_else(|| {
+                window_rect(hwnd)
+                    .map(|r| dpi::ScreenRect::new(r.left, r.top, r.right, r.bottom))
+            })
+            .ok_or_else(|| ProviderError::unavailable("GetWindowRect failed"))?;
+        let bounds = normalize_capture_bounds(
+            screen_rect.left,
+            screen_rect.top,
+            screen_rect.right,
+            screen_rect.bottom,
+        );
+        if bounds.empty {
+            return Err(ProviderError::unavailable("Window has empty bounds"));
+        }
+
+        if let Ok(frame) = wgc::capture_window_frame(hwnd, false) {
+            let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
+            if !analysis.all_black || (frame.width <= 1 && frame.height <= 1) {
+                return Ok(InMemoryFrame {
+                    route: "wgc-d3d11",
+                    width: frame.width,
+                    height: frame.height,
+                    left: bounds.left,
+                    top: bounds.top,
+                    rgba: frame.rgba,
+                    all_black: analysis.all_black,
+                });
+            }
+        }
+
+        if let Some((rgba, all_black)) =
+            capture_via_print_window_rgba(hwnd, bounds.width, bounds.height)?
+        {
+            return Ok(InMemoryFrame {
+                route: "print-window",
+                width: bounds.width,
+                height: bounds.height,
+                left: bounds.left,
+                top: bounds.top,
+                rgba,
+                all_black,
+            });
+        }
+
+        Err(ProviderError::unavailable(
+            "Background capture failed via both WGC and PrintWindow.",
+        ))
+    }
+
     fn capture_via_print_window(
         hwnd: HWND,
         width: u32,
@@ -646,7 +802,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{screenshot_capture, screenshot_capture_with_options};
+pub use imp::{InMemoryFrame, capture_window_rgba, screenshot_capture, screenshot_capture_with_options};
 
 #[cfg(not(windows))]
 pub fn screenshot_capture(

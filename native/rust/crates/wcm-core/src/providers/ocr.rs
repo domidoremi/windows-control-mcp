@@ -1,0 +1,748 @@
+//! Windows 11 native WinRT OCR (`Windows.Media.Ocr`) provider for background visual text
+//! localization directly over in-memory WGC/PrintWindow RGBA frames.
+
+use crate::types::JsonObject;
+
+/// Bounding rectangle in local frame pixels (or physical screen pixels after offset).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OcrRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl OcrRect {
+    pub fn offset(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    pub fn to_bounds_object(self) -> JsonObject {
+        crate::providers::bounds_object(
+            self.left,
+            self.top,
+            self.left.saturating_add(self.width),
+            self.top.saturating_add(self.height),
+        )
+    }
+}
+
+/// Single recognized OCR word with its frame-relative bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrWordBox {
+    pub text: String,
+    pub rect: OcrRect,
+}
+
+/// Single recognized OCR line with combined text and union bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLineBox {
+    pub text: String,
+    pub rect: OcrRect,
+    pub words: Vec<OcrWordBox>,
+}
+
+/// Complete recognized text output from an RGBA frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrFrameResult {
+    pub language: String,
+    pub full_text: String,
+    pub lines: Vec<OcrLineBox>,
+}
+
+/// Match mode for text search over OCR output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrMatchMode {
+    #[default]
+    Contains,
+    Exact,
+}
+
+impl OcrMatchMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("exact") => Self::Exact,
+            _ => Self::Contains,
+        }
+    }
+}
+
+/// Matched OCR item with precision level (`word` vs `line`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrMatch {
+    pub text: String,
+    pub rect: OcrRect,
+    pub granularity: &'static str,
+    pub score: f64,
+}
+
+/// Convert RGBA8 bytes into premultiplied BGRA8 bytes for `Windows.Graphics.Imaging.SoftwareBitmap`.
+pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let pixel_count = rgba.len() / 4;
+    let mut bgra = vec![0u8; pixel_count * 4];
+    for i in 0..pixel_count {
+        let off = i * 4;
+        bgra[off] = rgba[off + 2];
+        bgra[off + 1] = rgba[off + 1];
+        bgra[off + 2] = rgba[off];
+        bgra[off + 3] = rgba[off + 3];
+    }
+    bgra
+}
+
+/// Find all matches for `needle` across recognized OCR words and lines, ordered by match quality:
+/// exact word -> exact line -> substring word -> substring line.
+pub fn find_ocr_matches(
+    result: &OcrFrameResult,
+    needle: &str,
+    mode: OcrMatchMode,
+    case_sensitive: bool,
+) -> Vec<OcrMatch> {
+    let query = needle.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let norm_query = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+
+    let mut exact_words = Vec::new();
+    let mut exact_lines = Vec::new();
+    let mut contains_words = Vec::new();
+    let mut contains_lines = Vec::new();
+    let mut compact_lines = Vec::new();
+    let compact_query: String = norm_query.chars().filter(|c| !c.is_whitespace()).collect();
+
+    for line in &result.lines {
+        let line_cmp = if case_sensitive {
+            line.text.trim().to_string()
+        } else {
+            line.text.trim().to_lowercase()
+        };
+        if line_cmp == norm_query {
+            exact_lines.push(OcrMatch {
+                text: line.text.clone(),
+                rect: line.rect,
+                granularity: "line",
+                score: 0.98,
+            });
+        } else if mode == OcrMatchMode::Contains && line_cmp.contains(&norm_query) {
+            contains_lines.push(OcrMatch {
+                text: line.text.clone(),
+                rect: line.rect,
+                granularity: "line",
+                score: 0.85,
+            });
+        } else if !compact_query.is_empty() {
+            // WinRT CJK OCR (e.g. zh-Hans-CN) inserts spaces between characters/tokens
+            // such as "确 定" or "H ELLO"; compare whitespace-collapsed text as a fallback.
+            let compact_line: String = line_cmp.chars().filter(|c| !c.is_whitespace()).collect();
+            let matched = match mode {
+                OcrMatchMode::Exact => compact_line == compact_query,
+                OcrMatchMode::Contains => compact_line.contains(&compact_query),
+            };
+            if matched {
+                compact_lines.push(OcrMatch {
+                    text: line.text.clone(),
+                    rect: line.rect,
+                    granularity: "line",
+                    score: 0.80,
+                });
+            }
+        }
+
+        for word in &line.words {
+            let word_cmp = if case_sensitive {
+                word.text.trim().to_string()
+            } else {
+                word.text.trim().to_lowercase()
+            };
+            if word_cmp == norm_query {
+                exact_words.push(OcrMatch {
+                    text: word.text.clone(),
+                    rect: word.rect,
+                    granularity: "word",
+                    score: 1.0,
+                });
+            } else if mode == OcrMatchMode::Contains && word_cmp.contains(&norm_query) {
+                contains_words.push(OcrMatch {
+                    text: word.text.clone(),
+                    rect: word.rect,
+                    granularity: "word",
+                    score: 0.90,
+                });
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    matches.extend(exact_words);
+    matches.extend(exact_lines);
+    matches.extend(contains_words);
+    matches.extend(contains_lines);
+    matches.extend(compact_lines);
+    matches
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::HSTRING;
+
+    use super::{
+        OcrFrameResult, OcrLineBox, OcrMatchMode, OcrRect, OcrWordBox, find_ocr_matches,
+        rgba_to_bgra,
+    };
+    use crate::providers::ProviderError;
+    use crate::providers::screenshot::capture_window_rgba;
+    use crate::result::trace_id;
+    use crate::types::JsonObject;
+
+    thread_local! {
+        static WINRT_MTA_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn ensure_winrt_mta() {
+        WINRT_MTA_INIT.with(|init| {
+            if !init.get() {
+                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                init.set(true);
+            }
+        });
+    }
+
+    fn create_ocr_engine(language_tag: Option<&str>) -> Result<(OcrEngine, String), ProviderError> {
+        if let Some(tag) = language_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            let lang = Language::CreateLanguage(&HSTRING::from(tag))
+                .map_err(|e| ProviderError::unavailable(format!("Invalid OCR language '{tag}': {e}")))?;
+            let engine = OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| {
+                ProviderError::unavailable(format!(
+                    "Windows.Media.Ocr does not have language pack '{tag}' installed: {e}"
+                ))
+            })?;
+            let resolved = engine
+                .RecognizerLanguage()
+                .and_then(|l| l.LanguageTag())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| tag.to_string());
+            return Ok((engine, resolved));
+        }
+
+        if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
+            let resolved = engine
+                .RecognizerLanguage()
+                .and_then(|l| l.LanguageTag())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "user-profile".to_string());
+            return Ok((engine, resolved));
+        }
+
+        let langs = OcrEngine::AvailableRecognizerLanguages()
+            .map_err(|e| ProviderError::unavailable(format!("Failed querying OCR languages: {e}")))?;
+        let count = langs.Size().unwrap_or(0);
+        if count == 0 {
+            return Err(ProviderError::unavailable(
+                "No Windows.Media.Ocr language packs are installed on this system.",
+            ));
+        }
+        let first = langs
+            .GetAt(0)
+            .map_err(|e| ProviderError::unavailable(format!("Failed reading OCR language: {e}")))?;
+        let tag = first
+            .LanguageTag()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| "default".to_string());
+        let engine = OcrEngine::TryCreateFromLanguage(&first)
+            .map_err(|e| ProviderError::unavailable(format!("Failed creating OCR engine: {e}")))?;
+        Ok((engine, tag))
+    }
+
+    /// Run native Windows 11 WinRT OCR on an in-memory RGBA8 buffer.
+    pub fn recognize_rgba_buffer(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        language_tag: Option<&str>,
+    ) -> Result<OcrFrameResult, ProviderError> {
+        if width == 0 || height == 0 || rgba.len() < (width as usize).saturating_mul(height as usize).saturating_mul(4) {
+            return Err(ProviderError::unavailable("Invalid RGBA frame buffer for OCR."));
+        }
+        ensure_winrt_mta();
+        let (engine, lang_name) = create_ocr_engine(language_tag)?;
+
+        let bgra = rgba_to_bgra(rgba);
+        let writer = DataWriter::new()
+            .map_err(|e| ProviderError::unavailable(format!("DataWriter::new failed: {e}")))?;
+        writer
+            .WriteBytes(&bgra)
+            .map_err(|e| ProviderError::unavailable(format!("DataWriter::WriteBytes failed: {e}")))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|e| ProviderError::unavailable(format!("DataWriter::DetachBuffer failed: {e}")))?;
+
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            width as i32,
+            height as i32,
+        )
+        .map_err(|e| ProviderError::unavailable(format!("SoftwareBitmap creation failed: {e}")))?;
+
+        let op = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| ProviderError::unavailable(format!("OcrEngine::RecognizeAsync failed: {e}")))?;
+        let res = op
+            .get()
+            .map_err(|e| ProviderError::unavailable(format!("OcrEngine recognition wait failed: {e}")))?;
+        let _ = bitmap.Close();
+
+        let full_text = res.Text().map(|s| s.to_string()).unwrap_or_default();
+        let mut lines = Vec::new();
+        if let Ok(line_vec) = res.Lines() {
+            let line_count = line_vec.Size().unwrap_or(0);
+            for i in 0..line_count {
+                let Ok(line) = line_vec.GetAt(i) else {
+                    continue;
+                };
+                let line_text = line.Text().map(|s| s.to_string()).unwrap_or_default();
+                let mut words = Vec::new();
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                if let Ok(word_vec) = line.Words() {
+                    let word_count = word_vec.Size().unwrap_or(0);
+                    for j in 0..word_count {
+                        let Ok(word) = word_vec.GetAt(j) else {
+                            continue;
+                        };
+                        let wtext = word.Text().map(|s| s.to_string()).unwrap_or_default();
+                        let Ok(rect) = word.BoundingRect() else {
+                            continue;
+                        };
+                        let left = rect.X.floor() as i32;
+                        let top = rect.Y.floor() as i32;
+                        let w = rect.Width.ceil().max(1.0) as i32;
+                        let h = rect.Height.ceil().max(1.0) as i32;
+                        min_x = min_x.min(left);
+                        min_y = min_y.min(top);
+                        max_x = max_x.max(left.saturating_add(w));
+                        max_y = max_y.max(top.saturating_add(h));
+                        words.push(OcrWordBox {
+                            text: wtext,
+                            rect: OcrRect {
+                                left,
+                                top,
+                                width: w,
+                                height: h,
+                            },
+                        });
+                    }
+                }
+                let line_rect = if min_x <= max_x && min_y <= max_y {
+                    OcrRect {
+                        left: min_x,
+                        top: min_y,
+                        width: max_x.saturating_sub(min_x),
+                        height: max_y.saturating_sub(min_y),
+                    }
+                } else {
+                    OcrRect {
+                        left: 0,
+                        top: 0,
+                        width: 0,
+                        height: 0,
+                    }
+                };
+                lines.push(OcrLineBox {
+                    text: line_text,
+                    rect: line_rect,
+                    words,
+                });
+            }
+        }
+
+        Ok(OcrFrameResult {
+            language: lang_name,
+            full_text,
+            lines,
+        })
+    }
+
+    /// Capture a background window in-memory and locate text via Windows 11 native WinRT OCR.
+    pub fn ocr_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
+        let started = Instant::now();
+        let window_hash = query
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let text = query
+            .get("text")
+            .or_else(|| query.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if window_hash.is_empty() || text.is_empty() {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("validation_failed"));
+            payload.insert(
+                "message".to_string(),
+                json!("OCR target.resolve requires query.windowHandleHash and query.text."),
+            );
+            return Err(ProviderError::new(
+                "validation_failed",
+                "OCR target.resolve requires query.windowHandleHash and query.text.",
+                payload,
+            ));
+        }
+
+        let language = query.get("language").and_then(Value::as_str);
+        let mode = OcrMatchMode::parse(query.get("matchMode").and_then(Value::as_str));
+        let case_sensitive = query
+            .get("caseSensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let occurrence = query
+            .get("occurrence")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+
+        let frame = capture_window_rgba(window_hash)?;
+        let ocr = recognize_rgba_buffer(&frame.rgba, frame.width, frame.height, language)?;
+        let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
+        let Some(chosen) = matches.get(occurrence) else {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("target_not_found"));
+            payload.insert("route".to_string(), json!("winrt-ocr"));
+            payload.insert("captureRoute".to_string(), json!(frame.route));
+            payload.insert("language".to_string(), json!(ocr.language));
+            payload.insert("matchCount".to_string(), json!(matches.len()));
+            payload.insert(
+                "recognizedLines".to_string(),
+                json!(ocr.lines.iter().take(20).map(|l| l.text.as_str()).collect::<Vec<_>>()),
+            );
+            payload.insert(
+                "message".to_string(),
+                json!(format!("OCR did not find text '{text}' in target window.")),
+            );
+            return Err(ProviderError::new(
+                "target_not_found",
+                format!("OCR did not find text '{text}' in target window."),
+                payload,
+            ));
+        };
+
+        let screen_rect = chosen.rect.offset(frame.left, frame.top);
+        let target_id = format!("ocr:{}", trace_id());
+        let mut target = JsonObject::new();
+        target.insert("targetId".to_string(), json!(target_id));
+        target.insert("kind".to_string(), json!("ocr"));
+        target.insert("route".to_string(), json!("ocr"));
+        target.insert("windowHandleHash".to_string(), json!(window_hash));
+        target.insert("text".to_string(), json!(chosen.text));
+        target.insert("granularity".to_string(), json!(chosen.granularity));
+        target.insert("score".to_string(), json!(chosen.score));
+        target.insert("language".to_string(), json!(ocr.language));
+        target.insert("captureRoute".to_string(), json!(frame.route));
+        target.insert("bounds".to_string(), Value::Object(screen_rect.to_bounds_object()));
+        target.insert(
+            "frameBounds".to_string(),
+            Value::Object(chosen.rect.to_bounds_object()),
+        );
+
+        let mut out = JsonObject::new();
+        out.insert("ok".to_string(), json!(true));
+        out.insert("provider".to_string(), json!("windows-rust"));
+        out.insert("route".to_string(), json!("winrt-ocr"));
+        out.insert("captureRoute".to_string(), json!(frame.route));
+        out.insert("backgroundSafe".to_string(), json!(true));
+        out.insert("language".to_string(), json!(ocr.language));
+        out.insert("matchCount".to_string(), json!(matches.len()));
+        out.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
+        out.insert("target".to_string(), Value::Object(target));
+        Ok(out)
+    }
+}
+
+#[cfg(windows)]
+pub use imp::{ocr_find_in_window, recognize_rgba_buffer};
+
+#[cfg(not(windows))]
+pub fn ocr_find_in_window(
+    _query: &JsonObject,
+) -> Result<JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "WinRT OCR provider is only available on Windows.",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_to_bgra_swaps_red_and_blue_preserving_alpha() {
+        let rgba = [10u8, 20, 30, 128, 255, 0, 64, 255];
+        assert_eq!(rgba_to_bgra(&rgba), vec![30, 20, 10, 128, 64, 0, 255, 255]);
+    }
+
+    #[test]
+    fn find_ocr_matches_ranks_exact_word_before_line_and_substring() {
+        let sample = OcrFrameResult {
+            language: "en-US".to_string(),
+            full_text: "Save Draft\nSave".to_string(),
+            lines: vec![
+                OcrLineBox {
+                    text: "Save Draft".to_string(),
+                    rect: OcrRect {
+                        left: 10,
+                        top: 10,
+                        width: 100,
+                        height: 20,
+                    },
+                    words: vec![
+                        OcrWordBox {
+                            text: "Save".to_string(),
+                            rect: OcrRect {
+                                left: 10,
+                                top: 10,
+                                width: 40,
+                                height: 20,
+                            },
+                        },
+                        OcrWordBox {
+                            text: "Draft".to_string(),
+                            rect: OcrRect {
+                                left: 55,
+                                top: 10,
+                                width: 55,
+                                height: 20,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let matches = find_ocr_matches(&sample, "save", OcrMatchMode::Contains, false);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].granularity, "word");
+        assert_eq!(matches[0].rect.width, 40);
+        assert_eq!(matches[1].granularity, "line");
+
+        let exact_only = find_ocr_matches(&sample, "Save", OcrMatchMode::Exact, true);
+        assert_eq!(exact_only.len(), 1);
+        assert_eq!(exact_only[0].granularity, "word");
+
+        // CJK WinRT OCR space-separated output ("确 定" / "H ELLO") matches cleanly.
+        let cjk = OcrFrameResult {
+            language: "zh-Hans-CN".to_string(),
+            full_text: "确 定\nH ELLO".to_string(),
+            lines: vec![
+                OcrLineBox {
+                    text: "确 定".to_string(),
+                    rect: OcrRect {
+                        left: 10,
+                        top: 10,
+                        width: 60,
+                        height: 24,
+                    },
+                    words: vec![],
+                },
+                OcrLineBox {
+                    text: "H ELLO".to_string(),
+                    rect: OcrRect {
+                        left: 10,
+                        top: 40,
+                        width: 80,
+                        height: 24,
+                    },
+                    words: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            find_ocr_matches(&cjk, "确定", OcrMatchMode::Exact, false).len(),
+            1
+        );
+        assert_eq!(
+            find_ocr_matches(&cjk, "HELLO", OcrMatchMode::Contains, false).len(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winrt_ocr_initializes_and_recognizes_blank_and_drawn_window_text() {
+        // Verify WinRT OCR initializes cleanly on an empty white RGBA image without crashing.
+        let white = vec![255u8; 160 * 60 * 4];
+        let blank = recognize_rgba_buffer(&white, 160, 60, None).unwrap();
+        assert!(!blank.language.is_empty());
+        assert!(blank.full_text.trim().is_empty());
+
+        // Render clear text into a real non-activated background Win32 window and run live OCR!
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::Duration;
+        use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+            EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+            FillRect, GetStockObject, HBRUSH, HGDIOBJ, PAINTSTRUCT, SelectObject, SetBkColor,
+            SetTextColor, WHITE_BRUSH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_BOTTOM, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, WM_PAINT,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::PCWSTR;
+
+        unsafe extern "system" fn ocr_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 360,
+                    bottom: 140,
+                };
+                let brush = HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0);
+                let _ = unsafe { FillRect(hdc, &rc, brush) };
+                let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                let font = unsafe {
+                    CreateFontW(
+                        48,
+                        0,
+                        0,
+                        0,
+                        700,
+                        0,
+                        0,
+                        0,
+                        FONT_CHARSET(0),
+                        FONT_OUTPUT_PRECISION(0),
+                        FONT_CLIP_PRECISION(0),
+                        FONT_QUALITY(0),
+                        0,
+                        PCWSTR(font_name.as_ptr()),
+                    )
+                };
+                let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+                let _ = unsafe { SetTextColor(hdc, COLORREF(0x0000_0000)) };
+                let _ = unsafe { SetBkColor(hdc, COLORREF(0x00FF_FFFF)) };
+                let mut label: Vec<u16> = "HELLO".encode_utf16().collect();
+                let _ = unsafe {
+                    DrawTextW(hdc, &mut label, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                };
+                let _ = unsafe { SelectObject(hdc, prev) };
+                let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+                let _ = unsafe { EndPaint(hwnd, &ps) };
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let (tx, rx) = mpsc::channel::<isize>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let class_name: Vec<u16> = format!("WcmOcrTestWnd_{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let title: Vec<u16> = "WCM OCR Test\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(ocr_wnd_proc),
+                hbrBackground: HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = unsafe { RegisterClassW(&wc) };
+            let Ok(hwnd) = (unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    80,
+                    80,
+                    360,
+                    160,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }) else {
+                let _ = tx.send(0);
+                return;
+            };
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            let _ = tx.send(hwnd.0 as isize);
+            let mut msg = MSG::default();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+        });
+
+        let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(raw, 0);
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
+        thread::sleep(Duration::from_millis(120));
+
+        let mut q = JsonObject::new();
+        q.insert("windowHandleHash".to_string(), serde_json::json!(hash));
+        q.insert("text".to_string(), serde_json::json!("HELLO"));
+        let found = ocr_find_in_window(&q).unwrap();
+        assert_eq!(found.get("ok"), Some(&serde_json::json!(true)));
+        assert_eq!(found.get("route"), Some(&serde_json::json!("winrt-ocr")));
+        assert_eq!(found.get("backgroundSafe"), Some(&serde_json::json!(true)));
+        let bounds = found["target"]["bounds"].as_object().unwrap();
+        assert!(bounds["width"].as_i64().unwrap_or(0) > 10);
+        assert!(bounds["height"].as_i64().unwrap_or(0) > 10);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+    }
+}

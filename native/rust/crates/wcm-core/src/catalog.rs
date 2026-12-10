@@ -301,7 +301,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "kind": { "type": "string", "enum": ["uia", "dom", "text", "image", "window-region", "point"] },
+                    "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
                     "query": { "type": "object", "additionalProperties": true },
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
