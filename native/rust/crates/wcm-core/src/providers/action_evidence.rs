@@ -183,6 +183,8 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "cleanupAttempted", "cleanupPrimitiveAttempts", "cleanupPrimitiveAcknowledgements",
         "cleanupDispatchAcknowledged", "pendingReleaseCount", "inputStateVerified", "cleanupErrors",
         "noOp", "noOpReason", "resolvedChildHash", "win32Message", "win32Error",
+        "failedPrimitivePostAttempted", "messagePoint", "messageCoordSpace", "messageCoordinateRange",
+        "targetIdentityMatched", "targetIdentityCheckPhase", "targetIdentityScope",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -311,5 +313,21 @@ mod tests {
         attach_session(&mut unchanged, before, before, Some(false), Some(false));
         retain_provider_observation(&mut unchanged, outer, Some(false), Some(false));
         assert!(!unchanged.contains_key("providerObservation"));
+    }
+
+    #[test]
+    fn message_validation_and_identity_diagnostics_reach_action_evidence() {
+        let source = json!({
+            "failedPrimitivePostAttempted": false,
+            "messagePoint": { "x": 40000, "y": -40000 },
+            "messageCoordSpace": "screen",
+            "messageCoordinateRange": { "min": -32768, "max": 32767 },
+            "targetIdentityMatched": false,
+            "targetIdentityCheckPhase": "cleanup",
+            "targetIdentityScope": "thread_process",
+        }).as_object().cloned().unwrap();
+        let mut evidence = JsonObject::new();
+        copy_action_evidence(&source, &mut evidence);
+        assert_eq!(evidence, source);
     }
 }

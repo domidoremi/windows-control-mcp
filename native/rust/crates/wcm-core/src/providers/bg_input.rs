@@ -53,11 +53,55 @@ impl CoordSpace {
     }
 }
 
-/// Pack client/screen `(x, y)` into Win32 `LPARAM` (`MAKELPARAM(x, y)`).
+/// Pack already validated signed 16-bit client/screen coordinates into Win32 `LPARAM`.
 pub fn pack_lparam_xy(x: i32, y: i32) -> isize {
     let lo = (x as i16 as u16) as usize;
     let hi = ((y as i16 as u16) as usize) << 16;
     (lo | hi) as isize
+}
+
+/// Validate message coordinates before a provider starts posting its sequence.
+#[cfg(any(windows, test))]
+pub(crate) fn checked_message_lparam(
+    x: i32,
+    y: i32,
+    message_space: CoordSpace,
+) -> Result<isize, crate::providers::ProviderError> {
+    let (Ok(message_x), Ok(message_y)) = (i16::try_from(x), i16::try_from(y)) else {
+        let message = "Win32 message coordinates must fit signed 16-bit values.";
+        let payload = crate::types::JsonObject::from_iter([
+            ("ok".to_string(), json!(false)),
+            ("code".to_string(), json!("validation_failed")),
+            ("message".to_string(), json!(message)),
+            ("route".to_string(), json!("win32-bg-message")),
+            ("degradedReason".to_string(), json!("message_coordinate_out_of_range")),
+            ("messagePoint".to_string(), json!({ "x": x, "y": y })),
+            ("messageCoordSpace".to_string(), json!(match message_space {
+                CoordSpace::Client => "client",
+                CoordSpace::Screen => "screen",
+            })),
+            ("messageCoordinateRange".to_string(), json!({
+                "min": i16::MIN, "max": i16::MAX,
+            })),
+            ("dispatched".to_string(), json!(false)),
+            ("dispatchStage".to_string(), json!("before_dispatch")),
+            ("dispatchPrimitiveAttempts".to_string(), json!(0)),
+            ("dispatchPrimitiveAcknowledgements".to_string(), json!(0)),
+            ("partialDispatchPossible".to_string(), json!(false)),
+            ("failedPrimitivePostAttempted".to_string(), json!(false)),
+            ("cleanupAttempted".to_string(), json!(false)),
+            ("cleanupPrimitiveAttempts".to_string(), json!(0)),
+            ("cleanupPrimitiveAcknowledgements".to_string(), json!(0)),
+            ("cleanupDispatchAcknowledged".to_string(), serde_json::Value::Null),
+            ("pendingReleaseCount".to_string(), json!(0)),
+            ("inputStateVerified".to_string(), json!(false)),
+            ("verified".to_string(), json!(false)),
+            ("fallbackAttempted".to_string(), json!(false)),
+            ("intrusiveFallbackRequired".to_string(), json!(false)),
+        ]);
+        return Err(crate::providers::ProviderError::new("validation_failed", message, payload));
+    };
+    Ok(pack_lparam_xy(i32::from(message_x), i32::from(message_y)))
 }
 
 /// Pack wheel delta and modifier key flags into Win32 `WPARAM` (`MAKEWPARAM(key_state, delta)`).
@@ -258,7 +302,7 @@ mod imp {
     };
 
     use super::{
-        CoordSpace, MouseButton, build_key_lparam,
+        CoordSpace, MouseButton, build_key_lparam, checked_message_lparam,
         interpolate_drag_points, pack_lparam_xy, pack_wheel_wparam, parse_virtual_key,
     };
     use crate::providers::ProviderError;
@@ -293,6 +337,7 @@ mod imp {
             payload.insert("code".to_string(), json!(code));
             payload.insert("dispatched".to_string(), json!(false));
             payload.insert("partialDispatchPossible".to_string(), json!(false));
+            payload.insert("failedPrimitivePostAttempted".to_string(), json!(true));
             payload.insert("win32Message".to_string(), json!(message_name(msg)));
             payload.insert("win32Error".to_string(), json!(format!("{:?}", e.code())));
             payload.insert("degradedReason".to_string(), json!("window_message_rejected"));
@@ -446,8 +491,13 @@ mod imp {
                         failure.insert("primitive".to_string(), json!(message_name(message.kind)));
                         failure.insert("code".to_string(), json!(err.code));
                         failure.insert("message".to_string(), json!(err.message));
-                        if let Some(code) = err.payload.get("win32Error") {
-                            failure.insert("win32Error".to_string(), code.clone());
+                        for key in [
+                            "win32Error", "degradedReason", "failedPrimitivePostAttempted",
+                            "targetIdentityMatched", "targetIdentityCheckPhase", "targetIdentityScope",
+                        ] {
+                            if let Some(value) = err.payload.get(key) {
+                                failure.insert(key.to_string(), value.clone());
+                            }
                         }
                         report.errors.push(failure);
                     }
@@ -503,6 +553,106 @@ mod imp {
         }
     }
 
+    fn identity_failure(phase: &str, message: Option<QueuedMessage>) -> ProviderError {
+        let mut payload = JsonObject::new();
+        payload.insert("dispatched".to_string(), json!(false));
+        payload.insert("partialDispatchPossible".to_string(), json!(false));
+        payload.insert("failedPrimitivePostAttempted".to_string(), json!(false));
+        payload.insert("targetIdentityMatched".to_string(), json!(false));
+        payload.insert("targetIdentityCheckPhase".to_string(), json!(phase));
+        payload.insert("targetIdentityScope".to_string(), json!("thread_process"));
+        payload.insert("degradedReason".to_string(), json!(if phase == "prepare" {
+            "message_target_identity_unavailable"
+        } else {
+            "message_target_identity_changed"
+        }));
+        if let Some(message) = message {
+            payload.insert("win32Message".to_string(), json!(message_name(message.kind)));
+        }
+        ProviderError::new(
+            "target_not_found",
+            "Window message blocked because the target thread/process is unavailable or changed.",
+            payload,
+        )
+    }
+
+    fn post_with_identity(
+        expected: TargetIdentity,
+        observed: Option<TargetIdentity>,
+        message: QueuedMessage,
+        cleanup: bool,
+        post: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
+        let phase = if cleanup { "cleanup" } else { "dispatch" };
+        if observed != Some(expected) {
+            return Err(identity_failure(phase, Some(message)));
+        }
+        post().map_err(|mut err| {
+            err.payload.insert("targetIdentityMatched".to_string(), json!(true));
+            err.payload.insert("targetIdentityCheckPhase".to_string(), json!(phase));
+            err.payload.insert("targetIdentityScope".to_string(), json!("thread_process"));
+            err
+        })
+    }
+
+    /// Borrows a receiver and samples its thread/process before each original or cleanup post.
+    /// This is not an atomic check-and-post or a proof of HWND generation.
+    pub(crate) struct WindowMessageTarget {
+        target: HWND,
+        identity: TargetIdentity,
+    }
+
+    impl WindowMessageTarget {
+        pub(crate) fn new(target: HWND) -> Result<Self, ProviderError> {
+            let identity = TargetIdentity::capture(target)
+                .ok_or_else(|| identity_failure("prepare", None))?;
+            Ok(Self { target, identity })
+        }
+
+        fn sequence(
+            &self,
+            progress: &mut DispatchProgress,
+            operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
+        ) -> Result<ReleaseReport, ProviderError> {
+            let mut sender = |message: QueuedMessage, cleanup: bool| {
+                post_with_identity(
+                    self.identity, TargetIdentity::capture(self.target), message, cleanup,
+                    || post_msg(self.target, message.kind, message.wparam, message.lparam),
+                )
+            };
+            let mut result = run_message_sequence(progress, &mut sender, operation);
+            if let Err(err) = &mut result {
+                err.payload.insert(
+                    "resolvedChildHash".to_string(), json!(hash_handle_from_hwnd(self.target)),
+                );
+            }
+            result
+        }
+
+        pub(crate) fn post_messages(
+            &self,
+            progress: &mut DispatchProgress,
+            messages: &[(u32, usize, isize)],
+        ) -> Result<JsonObject, ProviderError> {
+            let releases = self.sequence(progress, |sequence| {
+                for &(kind, wparam, lparam) in messages {
+                    sequence.post(kind, wparam, lparam)?;
+                }
+                Ok(())
+            })?;
+            let mut payload = JsonObject::new();
+            releases.attach(&mut payload);
+            payload.insert("targetIdentityScope".to_string(), json!("thread_process"));
+            Ok(payload)
+        }
+    }
+
+    pub(crate) fn attach_message_cleanup_defaults(payload: &mut JsonObject) {
+        if !payload.contains_key("cleanupAttempted") {
+            ReleaseReport::default().attach(payload);
+        }
+    }
+
     struct BackgroundContext<'a> {
         top: HWND,
         hash: &'a str,
@@ -515,26 +665,7 @@ mod imp {
             target: HWND,
             operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
         ) -> Result<ReleaseReport, ProviderError> {
-            let identity = TargetIdentity::capture(target).ok_or_else(|| ProviderError::new(
-                "target_not_found",
-                "Background message target is no longer a current window.",
-                JsonObject::new(),
-            ))?;
-            let mut sender = |message: QueuedMessage, cleanup: bool| {
-                if cleanup && TargetIdentity::capture(target) != Some(identity) {
-                    return Err(ProviderError::new(
-                        "target_not_found",
-                        "Release message blocked because the target thread/process changed.",
-                        JsonObject::new(),
-                    ));
-                }
-                post_msg(target, message.kind, message.wparam, message.lparam)
-            };
-            let mut result = run_message_sequence(self.progress, &mut sender, operation);
-            if let Err(err) = &mut result {
-                err.payload.insert("resolvedChildHash".to_string(), json!(hash_handle_from_hwnd(target)));
-            }
-            result
+            WindowMessageTarget::new(target)?.sequence(self.progress, operation)
         }
     }
 
@@ -562,9 +693,7 @@ mod imp {
         let payload = match &mut result { Ok(payload) => payload, Err(err) => &mut err.payload };
         payload.insert("action".to_string(), json!(action));
         payload.insert("windowHandleHash".to_string(), json!(hash));
-        if !payload.contains_key("cleanupAttempted") {
-            ReleaseReport::default().attach(payload);
-        }
+        attach_message_cleanup_defaults(payload);
         result
     }
 
@@ -663,6 +792,7 @@ mod imp {
             json!(hash_handle_from_hwnd(target_hwnd)),
         );
         out.insert("keyboardInput".to_string(), json!(false));
+        out.insert("targetIdentityScope".to_string(), json!("thread_process"));
         releases.attach(&mut out);
         out
     }
@@ -701,7 +831,7 @@ mod imp {
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
-        let lparam = pack_lparam_xy(cx, cy);
+        let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
 
         let releases = ctx.sequence(target, |sequence| {
@@ -751,7 +881,7 @@ mod imp {
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
-        let lparam = pack_lparam_xy(cx, cy);
+        let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
         let (down_msg, up_msg, dbl_msg, mk_flag) = button_messages(button);
 
         let releases = ctx.sequence(target, |sequence| {
@@ -806,7 +936,7 @@ mod imp {
         duration_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
-        let lparam = pack_lparam_xy(cx, cy);
+        let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
         let clamped_ms = duration_ms.clamp(10, MAX_LONG_PRESS_MS);
 
@@ -856,7 +986,7 @@ mod imp {
         coord_space: CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
-        let lparam = pack_lparam_xy(cx, cy);
+        let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
 
         let releases = ctx.sequence(target, |sequence| {
             sequence.post(WM_MOUSEMOVE, 0, lparam)?;
@@ -925,6 +1055,9 @@ mod imp {
             return Err(ProviderError::unavailable("ScreenToClient failed for drag receiver"));
         }
         let (to_cx, to_cy) = (end_point.x, end_point.y);
+        // Both endpoints use the start receiver's client space and must fit before DOWN.
+        let start_lparam = checked_message_lparam(from_cx, from_cy, CoordSpace::Client)?;
+        let end_lparam = checked_message_lparam(to_cx, to_cy, CoordSpace::Client)?;
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
 
         let clamped_steps = steps.clamp(1, 200);
@@ -932,7 +1065,6 @@ mod imp {
         let step_delay_ms = clamped_duration / clamped_steps as u64;
         let path = interpolate_drag_points(from_cx, from_cy, to_cx, to_cy, clamped_steps);
 
-        let start_lparam = pack_lparam_xy(from_cx, from_cy);
         let releases = ctx.sequence(target, |sequence| {
             sequence.post(WM_MOUSEMOVE, 0, start_lparam)?;
             sequence.post(down_msg, mk_flag, start_lparam)?;
@@ -940,9 +1072,10 @@ mod imp {
                 if step_delay_ms > 0 {
                     thread::sleep(Duration::from_millis(step_delay_ms));
                 }
+                // Interpolation between validated endpoints stays in signed 16-bit range.
                 sequence.post(WM_MOUSEMOVE, mk_flag, pack_lparam_xy(*px, *py))?;
             }
-            sequence.post(up_msg, 0, pack_lparam_xy(to_cx, to_cy))
+            sequence.post(up_msg, 0, end_lparam)
         })?;
 
         let mut out = build_bg_result(ctx.hash, target, releases);
@@ -995,19 +1128,23 @@ mod imp {
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
-        let screen_lparam = pack_lparam_xy(sx, sy);
-
-        let releases = ctx.sequence(target, |sequence| {
-            if delta_y != 0 {
-                let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                sequence.post(WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
-            }
-            if delta_x != 0 {
-                let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                sequence.post(WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
-            }
-            Ok(())
-        })?;
+        let releases = if delta_x == 0 && delta_y == 0 {
+            // No message is encoded or posted for a zero-delta action.
+            ReleaseReport::default()
+        } else {
+            let screen_lparam = checked_message_lparam(sx, sy, CoordSpace::Screen)?;
+            ctx.sequence(target, |sequence| {
+                if delta_y != 0 {
+                    let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    sequence.post(WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+                }
+                if delta_x != 0 {
+                    let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    sequence.post(WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+                }
+                Ok(())
+            })?
+        };
 
         let mut out = build_bg_result(ctx.hash, target, releases);
         if delta_x == 0 && delta_y == 0 {
@@ -1238,7 +1375,10 @@ mod imp {
                     Err(ProviderError::new(
                         "provider_action_failed",
                         format!("queue rejected at attempt {}", self.calls.len()),
-                        json!({ "dispatched": false, "win32Error": "test_queue_rejected" })
+                        json!({
+                            "dispatched": false, "win32Error": "test_queue_rejected",
+                            "failedPrimitivePostAttempted": true,
+                        })
                             .as_object().cloned().unwrap(),
                     ))
                 } else {
@@ -1258,6 +1398,111 @@ mod imp {
                 report.attach(&mut payload);
                 Ok(payload)
             })
+        }
+
+        fn run_with_identity(
+            sender: &mut Sender,
+            expected: TargetIdentity,
+            observations: &[Option<TargetIdentity>],
+            operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
+        ) -> Result<JsonObject, ProviderError> {
+            let mut observations = observations.iter().copied();
+            let result = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    let mut send = |message, cleanup| {
+                        post_with_identity(expected, observations.next().unwrap(), message, cleanup,
+                            || sender.send(message, cleanup))
+                    };
+                    let report = run_message_sequence(progress, &mut send, operation)?;
+                    let mut payload = JsonObject::new();
+                    report.attach(&mut payload);
+                    Ok(payload)
+                },
+            );
+            assert!(observations.next().is_none(), "each planned identity sample must be consumed");
+            result
+        }
+
+        #[test]
+        fn unavailable_preparation_identity_has_no_primitive_or_post_attempt() {
+            let error = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    WindowMessageTarget::new(HWND::default())?
+                        .post_messages(progress, &[(WM_LBUTTONDOWN, MK_LBUTTON, 0)])
+                },
+            ).unwrap_err();
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["targetIdentityCheckPhase"], json!("prepare"));
+        }
+
+        #[test]
+        fn first_identity_mismatch_never_calls_the_post_sender() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            for observed in [
+                None,
+                Some(TargetIdentity { thread: 33, process: 22 }),
+                Some(TargetIdentity { thread: 11, process: 44 }),
+            ] {
+                let mut sender = Sender::default();
+                let error = run_with_identity(&mut sender, expected, &[observed],
+                    |sequence| sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, 0)).unwrap_err();
+                assert!(sender.calls.is_empty());
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(error.payload["dispatched"], json!(false));
+                assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+                assert_eq!(error.payload["targetIdentityMatched"], json!(false));
+                assert_eq!(error.payload["targetIdentityCheckPhase"], json!("dispatch"));
+                assert_eq!(error.payload["targetIdentityScope"], json!("thread_process"));
+                assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+                assert_eq!(error.payload["verified"], json!(false));
+            }
+        }
+
+        #[test]
+        fn identity_change_after_down_blocks_original_and_single_cleanup_release() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            let changed = Some(TargetIdentity { thread: 33, process: 44 });
+            let mut sender = Sender::default();
+            let error = run_with_identity(&mut sender, expected, &[Some(expected), changed, changed],
+                |sequence| {
+                    sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, pack_lparam_xy(4, 5))?;
+                    sequence.post(WM_LBUTTONUP, 0, pack_lparam_xy(4, 5))
+                }).unwrap_err();
+            assert_eq!(sender.calls.len(), 1, "neither release may reach the changed receiver");
+            assert_eq!(sender.calls[0].0.kind, WM_LBUTTONDOWN);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(2));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["dispatched"], json!(null));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["targetIdentityCheckPhase"], json!("dispatch"));
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityMatched"], json!(false));
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityCheckPhase"], json!("cleanup"));
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityScope"], json!("thread_process"));
+            assert_eq!(error.payload["cleanupErrors"][0]["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+        }
+
+        #[test]
+        fn matched_identity_with_queue_rejection_records_an_actual_post_attempt() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            let mut sender = Sender { rejected: vec![1], ..Default::default() };
+            let error = run_with_identity(&mut sender, expected, &[Some(expected)],
+                |sequence| sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, 0)).unwrap_err();
+            assert_eq!(sender.calls.len(), 1);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(true));
+            assert_eq!(error.payload["targetIdentityMatched"], json!(true));
+            assert_eq!(error.payload["targetIdentityCheckPhase"], json!("dispatch"));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
         }
 
         #[test]
@@ -1446,6 +1691,9 @@ pub use imp::{
     resolve_child_target,
 };
 
+#[cfg(windows)]
+pub(crate) use imp::{WindowMessageTarget, attach_message_cleanup_defaults};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,6 +1770,62 @@ mod tests {
         let neg = pack_lparam_xy(-120, -45);
         assert_eq!((neg & 0xffff) as i16, -120);
         assert_eq!(((neg >> 16) & 0xffff) as i16, -45);
+    }
+
+    #[test]
+    fn checked_message_coordinates_preserve_signed_boundaries_and_negative_origins() {
+        for x in [i32::from(i16::MIN), -1920, 0, i32::from(i16::MAX)] {
+            for y in [i32::from(i16::MIN), -1080, 0, i32::from(i16::MAX)] {
+                for space in [CoordSpace::Client, CoordSpace::Screen] {
+                    let packed = checked_message_lparam(x, y, space).unwrap();
+                    assert_eq!(i32::from(packed as u16 as i16), x);
+                    assert_eq!(i32::from((packed >> 16) as u16 as i16), y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_range_message_coordinates_retain_original_values_without_dispatch() {
+        for value in [-32769, 32768, 40000, 65536, i32::MIN, i32::MAX] {
+            for (x, y) in [(value, 1), (1, value)] {
+                for space in [CoordSpace::Client, CoordSpace::Screen] {
+                    let error = checked_message_lparam(x, y, space).unwrap_err();
+                    assert_eq!(error.code, "validation_failed");
+                    assert_eq!(error.payload["degradedReason"], json!("message_coordinate_out_of_range"));
+                    assert_eq!(error.payload["messagePoint"], json!({ "x": x, "y": y }));
+                    assert_eq!(error.payload["messageCoordSpace"], json!(if space == CoordSpace::Client {
+                        "client"
+                    } else { "screen" }));
+                    assert_eq!(error.payload["messageCoordinateRange"], json!({ "min": -32768, "max": 32767 }));
+                    assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+                    assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+                    assert_eq!(error.payload["dispatched"], json!(false));
+                    assert_eq!(error.payload["dispatchStage"], json!("before_dispatch"));
+                    assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+                    assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+                    assert_eq!(error.payload["inputStateVerified"], json!(false));
+                    assert_eq!(error.payload["verified"], json!(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_interpolation_between_validated_extremes_stays_encodable() {
+        for steps in [1, 2, 17, 200] {
+            for (from_x, from_y, to_x, to_y) in [
+                (-32768, -32768, 32767, 32767),
+                (32767, -32768, -32768, 32767),
+                (-1920, -1080, 0, 0),
+            ] {
+                let points = interpolate_drag_points(from_x, from_y, to_x, to_y, steps);
+                assert_eq!(points.last(), Some(&(to_x, to_y)));
+                for (x, y) in points {
+                    assert!(checked_message_lparam(x, y, CoordSpace::Client).is_ok());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1742,6 +2046,25 @@ mod tests {
         let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
         thread::sleep(Duration::from_millis(60));
 
+        // Reject actual receiver-space overflow before posting MOVE or DOWN.
+        for error in [
+            bg_click_hwnd(hwnd, &hash, 40000, 50, CoordSpace::Client, MouseButton::Left).unwrap_err(),
+            bg_drag_hwnd(hwnd, &hash, 20, 20, 40000, 50, CoordSpace::Client, MouseButton::Left, 0, 2).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["degradedReason"], json!("message_coordinate_out_of_range"));
+            assert_eq!(error.payload["messagePoint"]["x"], json!(40000));
+            assert_eq!(error.payload["messageCoordSpace"], json!("client"));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+            assert_live_session_preserved(crate::providers::window::SessionSnapshot {
+                foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
+                cursor: Some((before_cursor.x, before_cursor.y)),
+            }, &error.payload);
+        }
+
         // Execute full background interaction suite on the non-activated window.
         let click = bg_click_hwnd(hwnd, &hash, 50, 50, CoordSpace::Client, MouseButton::Left).unwrap();
         assert_eq!(click.get("backgroundSafe"), Some(&json!(true)), "{click:?}");
@@ -1787,6 +2110,25 @@ mod tests {
         let mut screen_point = POINT { x: 135, y: 55 };
         assert!(unsafe { ClientToScreen(hwnd, &mut screen_point) }.as_bool());
         let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.set_target("invalid-maa-scroll", json!({
+            "route": "maa", "windowHandleHash": hash,
+            "bounds": { "left": 39990, "top": 30, "width": 20, "height": 20 }
+        }).as_object().cloned().unwrap());
+        let invalid_maa_scroll = runtime.run_tool("action.scroll", &json!({
+            "targetId": "invalid-maa-scroll", "direction": "right", "amount": 1,
+        }));
+        assert_eq!(invalid_maa_scroll["ok"], json!(false), "{invalid_maa_scroll:?}");
+        assert_eq!(invalid_maa_scroll["error"]["code"], json!("validation_failed"));
+        assert_eq!(invalid_maa_scroll["evidence"]["adapter"], json!("maa"));
+        assert_eq!(invalid_maa_scroll["evidence"]["messagePoint"], json!({ "x": 40000, "y": 40 }));
+        assert_eq!(invalid_maa_scroll["evidence"]["messageCoordSpace"], json!("screen"));
+        assert_eq!(invalid_maa_scroll["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(invalid_maa_scroll["evidence"]["dispatched"], json!(false));
+        assert_eq!(invalid_maa_scroll["evidence"]["cleanupPrimitiveAttempts"], json!(0));
+        assert_live_session_preserved(crate::providers::window::SessionSnapshot {
+            foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
+            cursor: Some((before_cursor.x, before_cursor.y)),
+        }, invalid_maa_scroll["evidence"].as_object().unwrap());
         runtime.set_target("legacy-maa", json!({
             "route": "maa", "windowHandleHash": hash,
             "bounds": { "left": screen_point.x - 10, "top": screen_point.y - 10, "width": 20, "height": 20 }
@@ -1800,6 +2142,8 @@ mod tests {
             assert_eq!(legacy_click[section]["adapter"], json!("maa"));
             assert_eq!(legacy_click[section]["dispatched"], json!(true));
             assert_eq!(legacy_click[section]["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(legacy_click[section]["cleanupPrimitiveAttempts"], json!(0));
+            assert_eq!(legacy_click[section]["targetIdentityScope"], json!("thread_process"));
             assert_eq!(legacy_click[section]["verified"], json!(false));
             assert_eq!(legacy_click[section]["backgroundSafe"], json!(true),
                 "legacy click session observation; input ticks: {legacy_input_before:?} -> {legacy_input_after:?}; {legacy_click:?}");
@@ -2183,6 +2527,41 @@ mod tests {
             assert_live_session_preserved(before_no_op, no_op["data"].as_object().unwrap());
             assert!(unsafe { IsIconic(target_hwnd) }.as_bool(), "no-op must not restore target");
         }
+
+        // Screen wheel overflow is known before wake/baseline; zero delta still remains a no-op.
+        let before_range_check = crate::providers::window::SessionSnapshot::capture();
+        let invalid_screen_scroll = runtime.run_tool("action.interact", &json!({
+            "action": "scroll", "executionMode": "background", "windowHandleHash": target_hash,
+            "coordSpace": "screen", "x": 40000, "y": -40000, "deltaY": -120,
+            "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+        }));
+        assert_eq!(invalid_screen_scroll["ok"], json!(false), "{invalid_screen_scroll:?}");
+        assert_eq!(invalid_screen_scroll["error"]["code"], json!("validation_failed"));
+        assert_eq!(invalid_screen_scroll["evidence"]["messagePoint"], json!({ "x": 40000, "y": -40000 }));
+        assert_eq!(invalid_screen_scroll["evidence"]["messageCoordSpace"], json!("screen"));
+        assert_eq!(invalid_screen_scroll["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(invalid_screen_scroll["evidence"]["minimizedWakeAttempted"], json!(false));
+        assert_eq!(invalid_screen_scroll["evidence"]["windowStateChanged"], json!(false));
+        assert!(invalid_screen_scroll["evidence"]["verification"].get("beforeCapture").is_none());
+        assert_live_session_preserved(before_range_check, invalid_screen_scroll["evidence"].as_object().unwrap());
+        assert!(unsafe { IsIconic(target_hwnd) }.as_bool());
+        let out_of_range_no_op = runtime.run_tool("action.interact", &json!({
+            "action": "scroll", "executionMode": "background", "windowHandleHash": target_hash,
+            "coordSpace": "screen", "x": 40000, "y": -40000, "deltaX": 0, "deltaY": 0,
+            "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+        }));
+        assert_eq!(out_of_range_no_op["ok"], json!(true), "{out_of_range_no_op:?}");
+        for section in ["data", "evidence"] {
+            assert_eq!(out_of_range_no_op[section]["noOp"], json!(true));
+            assert_eq!(out_of_range_no_op[section]["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(out_of_range_no_op[section]["dispatched"], json!(false));
+            assert_eq!(out_of_range_no_op[section]["minimizedWakeAttempted"], json!(false));
+            assert_eq!(out_of_range_no_op[section]["windowStateChanged"], json!(false));
+            assert_eq!(out_of_range_no_op[section]["verification"]["status"], json!("not_performed"));
+            assert!(out_of_range_no_op[section]["verification"].get("beforeCapture").is_none());
+        }
+        assert_live_session_preserved(before_range_check, out_of_range_no_op["data"].as_object().unwrap());
+        assert!(unsafe { IsIconic(target_hwnd) }.as_bool());
 
         let tmp2 = resources.temp_image("accept-2");
         let before_report = crate::providers::window::SessionSnapshot::capture();

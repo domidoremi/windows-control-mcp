@@ -881,6 +881,15 @@ impl Runtime {
                 Ok(prepared) => prepared,
                 Err(message) => return self.validation_failure(tool, started_at, &message),
             };
+            let coord_space = bg_input::CoordSpace::parse(
+                args.get("coordSpace").and_then(Value::as_str),
+            );
+            if let Err(err) = prepared.validate_before_wake(coord_space) {
+                return self.interaction_provider_failure(
+                    tool, started_at, &err, "win32-bg-message",
+                    "Use screen coordinates within the Win32 message range or select a semantic route.",
+                );
+            }
             let no_op = prepared.is_no_op();
             let minimized_strategy = args
                 .get("minimizedStrategy")
@@ -956,9 +965,6 @@ impl Runtime {
             let baseline_frame = (verify_visual && !no_op)
                 .then(|| screenshot::capture_window_rgba(window_hash));
 
-            let coord_space = bg_input::CoordSpace::parse(
-                args.get("coordSpace").and_then(Value::as_str),
-            );
             let bg_result = prepared.dispatch(window_hash, coord_space);
 
             match bg_result {
@@ -1203,6 +1209,18 @@ enum BackgroundAction<'a> {
 impl<'a> BackgroundAction<'a> {
     fn is_no_op(&self) -> bool {
         matches!(self, Self::Scroll(_, _, 0, 0))
+    }
+
+    fn validate_before_wake(&self, space: bg_input::CoordSpace) -> Result<(), crate::providers::ProviderError> {
+        // Only screen-space wheel inputs already equal the final message coordinates.
+        // Client/child conversion requires a current window and is validated by the provider.
+        if space == bg_input::CoordSpace::Screen
+            && let Self::Scroll(x, y, dx, dy) = self
+            && (*dx != 0 || *dy != 0)
+        {
+            bg_input::checked_message_lparam(*x, *y, space)?;
+        }
+        Ok(())
     }
 
     /// Prepare inputs before any wake or dispatch changes the target window.
@@ -1467,5 +1485,22 @@ mod tests {
         assert!(BackgroundAction::parse("scroll", zero_scroll.as_object().unwrap(), None).unwrap().is_no_op());
         let default_scroll = json!({ "x": 1, "y": 2 });
         assert!(!BackgroundAction::parse("scroll", default_scroll.as_object().unwrap(), None).unwrap().is_no_op());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn screen_scroll_range_validation_precedes_wake_except_for_zero_delta() {
+        let invalid_scroll = json!({ "x": 40000, "y": -40000, "deltaX": 0, "deltaY": -120 });
+        let action = BackgroundAction::parse("scroll", invalid_scroll.as_object().unwrap(), None).unwrap();
+        let error = action.validate_before_wake(bg_input::CoordSpace::Screen).unwrap_err();
+        assert_eq!(error.payload["messagePoint"], json!({ "x": 40000, "y": -40000 }));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(error.payload["dispatched"], json!(false));
+        // Client-space scroll still needs conversion to its final screen point.
+        assert!(action.validate_before_wake(bg_input::CoordSpace::Client).is_ok());
+        let zero_scroll = json!({ "x": 40000, "y": -40000, "deltaX": 0, "deltaY": 0 });
+        let no_op = BackgroundAction::parse("scroll", zero_scroll.as_object().unwrap(), None).unwrap();
+        assert!(no_op.is_no_op());
+        assert!(no_op.validate_before_wake(bg_input::CoordSpace::Screen).is_ok());
     }
 }

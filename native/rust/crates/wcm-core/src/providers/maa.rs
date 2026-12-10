@@ -35,10 +35,9 @@ pub fn center_of_bounds(bounds: Option<&JsonObject>) -> (i32, i32) {
     )
 }
 
+/// Pack already validated signed 16-bit message coordinates.
 pub fn make_lparam(x: i32, y: i32) -> isize {
-    let low = (x as i16 as u16) as u32;
-    let high = ((y as i16 as u16) as u32) << 16;
-    (low | high) as isize
+    super::bg_input::pack_lparam_xy(x, y)
 }
 
 pub fn make_wheel_wparam(delta: i32) -> usize {
@@ -61,22 +60,41 @@ fn scroll_delta(direction: &str, amount: usize) -> Option<(i32, i32)> {
 #[cfg(windows)]
 mod imp {
     use serde_json::{Value, json};
-    use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+        GetClientRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     };
 
-    use super::{center_of_bounds, make_lparam, make_wheel_wparam, scroll_delta, validate_client_point};
+    use super::{center_of_bounds, make_wheel_wparam, scroll_delta, validate_client_point};
     use crate::providers::action_evidence::{DispatchProgress, observe_action};
+    use crate::providers::bg_input::{
+        CoordSpace, WindowMessageTarget, attach_message_cleanup_defaults, checked_message_lparam,
+    };
     use crate::providers::window::find_window_by_hash;
     use crate::providers::{ProviderError, bounds_object};
     use crate::types::JsonObject;
 
     const MK_LBUTTON: usize = 0x0001;
 
+    fn observe_maa(
+        target: &JsonObject,
+        action: &str,
+        operation: impl FnOnce(&mut DispatchProgress) -> Result<JsonObject, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let mut result = observe_action(
+            target, "win32-bg-message", "postmessage_queue_ack_only", operation,
+        );
+        let payload = match &mut result { Ok(payload) => payload, Err(err) => &mut err.payload };
+        payload.insert("adapter".to_string(), json!("maa"));
+        payload.insert("mode".to_string(), json!("native"));
+        payload.insert("action".to_string(), json!(action));
+        attach_message_cleanup_defaults(payload);
+        result
+    }
+
     pub fn native_maa_click(target: &JsonObject) -> Result<JsonObject, ProviderError> {
-        observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |dispatch| {
+        observe_maa(target, "click", |dispatch| {
             native_maa_click_dispatch(target, dispatch)
         })
     }
@@ -104,6 +122,7 @@ mod imp {
                 JsonObject::new(),
             ));
         };
+        let receiver = WindowMessageTarget::new(hwnd)?;
         let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
         let mut pt = POINT { x: sx, y: sy };
         if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
@@ -146,25 +165,11 @@ mod imp {
             ));
         }
 
-        let lparam = LPARAM(make_lparam(pt.x, pt.y));
-        for (message, wparam, primitive) in [
-            (WM_LBUTTONDOWN, MK_LBUTTON, "PostMessageW.WM_LBUTTONDOWN"),
-            (WM_LBUTTONUP, 0, "PostMessageW.WM_LBUTTONUP"),
-        ] {
-            dispatch.call(primitive, false, || {
-                unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), lparam) }
-                    .map_err(|e| ProviderError::new(
-                        "permission_boundary",
-                        format!("Maa native {primitive} was rejected by the target window: {e}"),
-                        JsonObject::new(),
-                    ))
-            })?;
-        }
-
-        let mut out = JsonObject::new();
-        out.insert("adapter".to_string(), json!("maa"));
-        out.insert("mode".to_string(), json!("native"));
-        out.insert("action".to_string(), json!("click"));
+        let lparam = checked_message_lparam(pt.x, pt.y, CoordSpace::Client)?;
+        // Preserve the legacy top-level receiver and two-message click contract.
+        let mut out = receiver.post_messages(dispatch, &[
+            (WM_LBUTTONDOWN, MK_LBUTTON, lparam), (WM_LBUTTONUP, 0, lparam),
+        ])?;
         out.insert("win32Message".to_string(), json!("PostMessageW"));
         out.insert("point".to_string(), json!({ "x": sx, "y": sy }));
         out.insert("clientPoint".to_string(), json!({ "x": pt.x, "y": pt.y }));
@@ -176,7 +181,7 @@ mod imp {
         direction: &str,
         amount: usize,
     ) -> Result<JsonObject, ProviderError> {
-        observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |dispatch| {
+        observe_maa(target, "scroll", |dispatch| {
             native_maa_scroll_dispatch(target, direction, amount, dispatch)
         })
     }
@@ -206,6 +211,7 @@ mod imp {
                 JsonObject::new(),
             ));
         };
+        let receiver = WindowMessageTarget::new(hwnd)?;
         let steps = amount.clamp(1, 20) as i32;
         let (dx, dy) = scroll_delta(direction, amount).ok_or_else(|| ProviderError::new(
             "validation_failed",
@@ -216,31 +222,8 @@ mod imp {
         let delta = if msg == WM_MOUSEHWHEEL { dx } else { dy };
         // WM_MOUSEWHEEL / WM_MOUSEHWHEEL keep screen coordinates in lParam!
         let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
-        let primitive = if msg == WM_MOUSEHWHEEL {
-            "PostMessageW.WM_MOUSEHWHEEL"
-        } else {
-            "PostMessageW.WM_MOUSEWHEEL"
-        };
-        dispatch.call(primitive, false, || unsafe {
-            PostMessageW(
-                Some(hwnd),
-                msg,
-                WPARAM(make_wheel_wparam(delta)),
-                LPARAM(make_lparam(sx, sy)),
-            )
-        }
-        .map_err(|e| {
-            ProviderError::new(
-                "permission_boundary",
-                format!("Maa native {primitive} was rejected by the target window: {e}"),
-                JsonObject::new(),
-            )
-        }))?;
-
-        let mut out = JsonObject::new();
-        out.insert("adapter".to_string(), json!("maa"));
-        out.insert("mode".to_string(), json!("native"));
-        out.insert("action".to_string(), json!("scroll"));
+        let lparam = checked_message_lparam(sx, sy, CoordSpace::Screen)?;
+        let mut out = receiver.post_messages(dispatch, &[(msg, make_wheel_wparam(delta), lparam)])?;
         out.insert("direction".to_string(), json!(direction));
         out.insert("amount".to_string(), json!(steps));
         out.insert("win32Message".to_string(), json!("PostMessageW"));
