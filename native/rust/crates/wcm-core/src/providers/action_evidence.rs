@@ -1,0 +1,312 @@
+use serde_json::{Value, json};
+
+use crate::types::JsonObject;
+
+use super::ProviderError;
+use super::window::{SessionObservation, SessionSnapshot};
+
+/// Tracks primitive acknowledgements, not application-level outcomes.
+#[derive(Default)]
+pub(crate) struct DispatchProgress {
+    attempts: usize,
+    acknowledgements: usize,
+    unconfirmed: bool,
+    last_primitive: Option<&'static str>,
+}
+
+impl DispatchProgress {
+    pub(crate) fn call<T>(
+        &mut self,
+        primitive: &'static str,
+        failure_may_dispatch: bool,
+        operation: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        self.attempts += 1;
+        self.last_primitive = Some(primitive);
+        match operation() {
+            Ok(value) => {
+                self.acknowledgements += 1;
+                Ok(value)
+            }
+            Err(err) => {
+                // CDP failures before the command write and explicit pre-mutation
+                // responses establish that this primitive did not dispatch.
+                self.unconfirmed |= failure_may_dispatch
+                    && err.payload.get("cdpRequestWriteAttempted") != Some(&json!(false))
+                    && err.payload.get("dispatched") != Some(&json!(false));
+                Err(err)
+            }
+        }
+    }
+
+    fn attach(&self, payload: &mut JsonObject, completed: bool, method: &str) {
+        let dispatched = if completed && self.acknowledgements > 0 && !self.unconfirmed {
+            Some(true)
+        } else if self.acknowledgements == 0 && !self.unconfirmed {
+            Some(false)
+        } else {
+            None
+        };
+        let stage = match dispatched {
+            Some(true) => "acknowledged",
+            Some(false) if self.attempts == 0 => "before_dispatch",
+            Some(false) => "not_dispatched",
+            None => "partial_or_unconfirmed",
+        };
+        payload.insert("dispatched".to_string(), json!(dispatched));
+        payload.insert("dispatchStage".to_string(), json!(stage));
+        payload.insert("dispatchPrimitiveAttempts".to_string(), json!(self.attempts));
+        payload.insert(
+            "dispatchPrimitiveAcknowledgements".to_string(),
+            json!(self.acknowledgements),
+        );
+        payload.insert("lastDispatchPrimitive".to_string(), json!(self.last_primitive));
+        payload.insert("partialDispatchPossible".to_string(), json!(dispatched.is_none()));
+        payload.insert("verified".to_string(), json!(false));
+        payload.insert("visualChangeObserved".to_string(), Value::Null);
+        payload.insert("verificationMethod".to_string(), json!(method));
+        payload.insert("fallbackAttempted".to_string(), json!(false));
+        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+    }
+}
+
+pub(crate) fn minimized_state(hash: Option<&str>) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        hash.and_then(super::window::is_window_minimized)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hash;
+        None
+    }
+}
+
+pub(crate) fn attach_session(
+    payload: &mut JsonObject,
+    before: SessionSnapshot,
+    after: SessionSnapshot,
+    minimized_before: Option<bool>,
+    minimized_after: Option<bool>,
+) {
+    let observation = after.observation_since(before);
+    observation.attach(payload, true);
+    payload.insert(
+        "foregroundChanged".to_string(),
+        json!(observation.foreground_preserved.map(|preserved| !preserved)),
+    );
+    payload.insert(
+        "pointerMoved".to_string(),
+        json!(observation.cursor_preserved.map(|preserved| !preserved)),
+    );
+    payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
+    payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
+    payload.insert(
+        "windowStateChanged".to_string(),
+        json!(minimized_before.zip(minimized_after).map(|(a, b)| a != b)),
+    );
+    payload.insert(
+        "wokeFromMinimized".to_string(),
+        json!(minimized_before.zip(minimized_after).map(|(a, b)| a && !b)),
+    );
+    // Semantic and legacy compatibility providers do not request a background wake.
+    payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+}
+
+/// Keep a provider's narrower sampling interval when the router's endpoints differ.
+pub(crate) fn retain_provider_observation(
+    payload: &mut JsonObject,
+    outer: SessionObservation,
+    minimized_before: Option<bool>,
+    minimized_after: Option<bool>,
+) {
+    let expected = [
+        ("foregroundPreserved", json!(outer.foreground_preserved)),
+        ("cursorPreserved", json!(outer.cursor_preserved)),
+        ("foregroundChanged", json!(outer.foreground_preserved.map(|preserved| !preserved))),
+        ("pointerMoved", json!(outer.cursor_preserved.map(|preserved| !preserved))),
+        ("windowMinimizedBefore", json!(minimized_before)),
+        ("windowMinimizedAfter", json!(minimized_after)),
+    ];
+    if !expected.iter().any(|(key, value)| payload.get(*key).is_some_and(|actual| actual != value)) {
+        return;
+    }
+    let mut provider = JsonObject::new();
+    for key in [
+        "foregroundPreserved", "cursorPreserved", "foregroundChanged", "pointerMoved",
+        "backgroundSafe", "sessionObservationReason", "windowMinimizedBefore",
+        "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
+    ] {
+        if let Some(value) = payload.get(key) {
+            provider.insert(key.to_string(), value.clone());
+        }
+    }
+    payload.insert("providerObservation".to_string(), Value::Object(provider));
+}
+
+pub(crate) fn observe_action(
+    target: &JsonObject,
+    route: &str,
+    method: &str,
+    operation: impl FnOnce(&mut DispatchProgress) -> Result<JsonObject, ProviderError>,
+) -> Result<JsonObject, ProviderError> {
+    let hash = target.get("windowHandleHash").and_then(Value::as_str);
+    let before = SessionSnapshot::capture();
+    let minimized_before = minimized_state(hash);
+    let mut progress = DispatchProgress::default();
+    let mut result = operation(&mut progress);
+    let minimized_after = minimized_state(hash);
+    let after = SessionSnapshot::capture();
+    let completed = result.is_ok();
+    let payload = match &mut result {
+        Ok(payload) => payload,
+        Err(err) => {
+            err.payload.entry("degradedReason".to_string()).or_insert_with(|| json!(err.code));
+            &mut err.payload
+        }
+    };
+    payload.insert("route".to_string(), json!(route));
+    progress.attach(payload, completed, method);
+    attach_session(payload, before, after, minimized_before, minimized_after);
+    result
+}
+
+pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonObject) {
+    for key in [
+        "route", "adapter", "dispatched", "dispatchStage", "dispatchPrimitiveAttempts",
+        "dispatchPrimitiveAcknowledgements", "lastDispatchPrimitive", "partialDispatchPossible",
+        "verified", "visualChangeObserved", "verificationMethod", "fallbackAttempted",
+        "intrusiveFallbackRequired", "foregroundPreserved", "cursorPreserved", "foregroundChanged",
+        "pointerMoved", "backgroundSafe", "sessionObservationReason", "degradedReason",
+        "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
+        "minimizedWakeAttempted", "cdpRequestWriteAttempted", "providerObservation",
+    ] {
+        if let Some(value) = source.get(key) {
+            destination.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(progress: &DispatchProgress, completed: bool) -> JsonObject {
+        let mut payload = JsonObject::new();
+        progress.attach(&mut payload, completed, "test_ack_only");
+        payload
+    }
+
+    #[test]
+    fn pre_dispatch_failure_and_rejected_primitive_are_not_partial() {
+        let mut progress = DispatchProgress::default();
+        let before = evidence(&progress, false);
+        assert_eq!(before["dispatched"], json!(false));
+        assert_eq!(before["dispatchStage"], json!("before_dispatch"));
+        assert_eq!(before["partialDispatchPossible"], json!(false));
+        let _ = progress.call::<()>("PostMessageW", false, || {
+            Err(ProviderError::unavailable("queue rejected"))
+        });
+        let rejected = evidence(&progress, false);
+        assert_eq!(rejected["dispatched"], json!(false));
+        assert_eq!(rejected["dispatchStage"], json!("not_dispatched"));
+        assert_eq!(rejected["dispatchPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(rejected["partialDispatchPossible"], json!(false));
+    }
+
+    #[test]
+    fn acknowledgements_do_not_verify_the_intended_result() {
+        let mut progress = DispatchProgress::default();
+        progress.call("down", false, || Ok(())).unwrap();
+        progress.call("up", false, || Ok(())).unwrap();
+        let complete = evidence(&progress, true);
+        assert_eq!(complete["dispatched"], json!(true));
+        assert_eq!(complete["dispatchPrimitiveAcknowledgements"], json!(2));
+        assert_eq!(complete["partialDispatchPossible"], json!(false));
+        assert_eq!(complete["verified"], json!(false));
+        assert_eq!(complete["visualChangeObserved"], Value::Null);
+    }
+
+    #[test]
+    fn later_rejection_or_read_failure_retains_prior_acknowledgements() {
+        let mut progress = DispatchProgress::default();
+        progress.call("expand", true, || Ok(())).unwrap();
+        let after_read_failure = evidence(&progress, false);
+        assert_eq!(after_read_failure["dispatched"], Value::Null);
+        assert_eq!(after_read_failure["partialDispatchPossible"], json!(true));
+        let _ = progress.call::<()>("select", false, || {
+            Err(ProviderError::unavailable("select rejected"))
+        });
+        let partial = evidence(&progress, false);
+        assert_eq!(partial["dispatchPrimitiveAttempts"], json!(2));
+        assert_eq!(partial["dispatchPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(partial["lastDispatchPrimitive"], json!("select"));
+        assert_eq!(partial["dispatched"], Value::Null);
+    }
+
+    #[test]
+    fn uncertain_failure_and_known_cdp_pre_write_failure_differ() {
+        let mut progress = DispatchProgress::default();
+        let _ = progress.call::<()>("Invoke", true, || {
+            Err(ProviderError::unavailable("call failed after possible mutation"))
+        });
+        assert_eq!(evidence(&progress, false)["dispatched"], Value::Null);
+
+        for field in ["cdpRequestWriteAttempted", "dispatched"] {
+            let mut progress = DispatchProgress::default();
+            let _ = progress.call::<()>("Runtime.evaluate", true, || {
+                let mut err = ProviderError::unavailable("command not dispatched");
+                err.payload.insert(field.to_string(), json!(false));
+                Err(err)
+            });
+            assert_eq!(evidence(&progress, false)["dispatched"], json!(false));
+            assert_eq!(evidence(&progress, false)["partialDispatchPossible"], json!(false));
+        }
+    }
+
+    #[test]
+    fn session_and_minimized_state_are_observed_not_assumed() {
+        let before = SessionSnapshot { foreground: Some(11), cursor: Some((1, 2)) };
+        let mut payload = JsonObject::new();
+        attach_session(&mut payload, before, before, Some(true), Some(false));
+        assert_eq!(payload["backgroundSafe"], json!(true));
+        assert_eq!(payload["pointerMoved"], json!(false));
+        assert_eq!(payload["windowStateChanged"], json!(true));
+        assert_eq!(payload["wokeFromMinimized"], json!(true));
+        assert_eq!(payload["minimizedWakeAttempted"], json!(false));
+        let after = SessionSnapshot { foreground: Some(22), cursor: Some((3, 4)) };
+        attach_session(&mut payload, before, after, Some(false), Some(false));
+        assert_eq!(payload["foregroundChanged"], json!(true));
+        assert_eq!(payload["pointerMoved"], json!(true));
+        assert_eq!(payload["backgroundSafe"], json!(false));
+        assert_eq!(payload["sessionObservationReason"], json!("user_session_changed_during_operation"));
+
+        let mut missing = JsonObject::new();
+        attach_session(&mut missing, SessionSnapshot::default(), before, None, None);
+        assert_eq!(missing["foregroundChanged"], Value::Null);
+        assert_eq!(missing["pointerMoved"], Value::Null);
+        assert_eq!(missing["windowStateChanged"], Value::Null);
+        assert_eq!(missing["backgroundSafe"], json!(false));
+    }
+
+    #[test]
+    fn outer_endpoint_comparison_does_not_erase_a_provider_interval_change() {
+        let before = SessionSnapshot { foreground: Some(11), cursor: Some((1, 2)) };
+        let after = SessionSnapshot { foreground: Some(11), cursor: Some((3, 4)) };
+        let outer = before.observation_since(before);
+        let mut payload = JsonObject::new();
+        attach_session(&mut payload, before, after, Some(true), Some(false));
+        retain_provider_observation(&mut payload, outer, Some(false), Some(false));
+        outer.attach(&mut payload, false);
+        assert_eq!(payload["cursorPreserved"], json!(true));
+        assert_eq!(payload["providerObservation"]["cursorPreserved"], json!(false));
+        assert_eq!(payload["providerObservation"]["pointerMoved"], json!(true));
+        assert_eq!(payload["providerObservation"]["windowStateChanged"], json!(true));
+        assert_eq!(payload["backgroundSafe"], json!(false));
+
+        let mut unchanged = JsonObject::new();
+        attach_session(&mut unchanged, before, before, Some(false), Some(false));
+        retain_provider_observation(&mut unchanged, outer, Some(false), Some(false));
+        assert!(!unchanged.contains_key("providerObservation"));
+    }
+}

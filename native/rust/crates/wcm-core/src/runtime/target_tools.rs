@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::providers::{bg_input, dom, input, maa, ocr, screenshot, uia, vision, window};
+use crate::providers::action_evidence::{attach_session, copy_action_evidence, minimized_state, retain_provider_observation};
 use crate::result::{failure, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -266,6 +267,10 @@ impl Runtime {
     }
 
     pub(super) fn action_click(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        self.observe_legacy_action(args, || self.action_click_dispatch(tool, started_at, args))
+    }
+
+    fn action_click_dispatch(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
         let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
         let timeout_ms = args
             .get("timeoutMs")
@@ -284,7 +289,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Re-resolve DOM target."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script", "Re-resolve DOM target."),
             };
         }
         if route == "maa" {
@@ -295,7 +300,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Verify Maa target bounds."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "win32-bg-message", "Verify Maa target bounds."),
             };
         }
         if route == "uia" {
@@ -305,25 +310,25 @@ impl Runtime {
                     ev.insert("provider".to_string(), json!("windows-rust"));
                     ev.insert("mode".to_string(), json!("rust-uia"));
                     ev.insert("hostTransport".to_string(), json!("in-process"));
-                    ev.insert("foregroundChanged".to_string(), json!(false));
-                    ev.insert("pointerMoved".to_string(), json!(false));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     if let Some(p) = payload.get("pattern") {
                         ev.insert("pattern".to_string(), p.clone());
                     }
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
+                Err(err) => self.interaction_provider_failure(
                     tool,
                     started_at,
                     &err,
+                    "uia-semantic",
                     "Re-resolve the target or use an intrusive fallback tool when authorized.",
                 ),
             };
         }
         let mut ev = JsonObject::new();
         ev.insert("targetId".to_string(), json!(target_id));
-        ev.insert("route".to_string(), json!(route));
+        ev.insert("route".to_string(), json!("none"));
+        ev.insert("targetRoute".to_string(), json!(route));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
             tool,
@@ -337,6 +342,15 @@ impl Runtime {
     }
 
     pub(super) fn action_scroll(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        self.observe_legacy_action(args, || self.action_scroll_dispatch(tool, started_at, args))
+    }
+
+    fn action_scroll_dispatch(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
@@ -366,7 +380,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Re-resolve DOM target."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script", "Re-resolve DOM target."),
             };
         }
         if route == "maa" {
@@ -377,7 +391,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Verify Maa target window."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "win32-bg-message", "Verify Maa target window."),
             };
         }
         if route == "uia" {
@@ -392,17 +406,19 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
+                Err(err) => self.interaction_provider_failure(
                     tool,
                     started_at,
                     &err,
+                    "uia-semantic",
                     "Re-resolve the target or use an intrusive fallback tool when authorized.",
                 ),
             };
         }
         let mut ev = JsonObject::new();
         ev.insert("targetId".to_string(), json!(target_id));
-        ev.insert("route".to_string(), json!(route));
+        ev.insert("route".to_string(), json!("none"));
+        ev.insert("targetRoute".to_string(), json!(route));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
             tool,
@@ -416,6 +432,15 @@ impl Runtime {
     }
 
     pub(super) fn action_set_value(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        self.observe_legacy_action(args, || self.action_set_value_dispatch(tool, started_at, args))
+    }
+
+    fn action_set_value_dispatch(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
@@ -440,7 +465,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Re-resolve DOM target."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script", "Re-resolve DOM target."),
             };
         }
         if route == "uia" {
@@ -455,17 +480,19 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
+                Err(err) => self.interaction_provider_failure(
                     tool,
                     started_at,
                     &err,
+                    "uia-semantic",
                     "Re-resolve the target or use input.type when authorized.",
                 ),
             };
         }
         let mut ev = JsonObject::new();
         ev.insert("targetId".to_string(), json!(target_id));
-        ev.insert("route".to_string(), json!(route));
+        ev.insert("route".to_string(), json!("none"));
+        ev.insert("targetRoute".to_string(), json!(route));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
             tool,
@@ -479,6 +506,15 @@ impl Runtime {
     }
 
     pub(super) fn action_select(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        self.observe_legacy_action(args, || self.action_select_dispatch(tool, started_at, args))
+    }
+
+    fn action_select_dispatch(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
@@ -503,7 +539,7 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(tool, started_at, &err, "Re-resolve DOM target."),
+                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script", "Re-resolve DOM target."),
             };
         }
         if route == "uia" {
@@ -518,17 +554,19 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.windows_provider_failure(
+                Err(err) => self.interaction_provider_failure(
                     tool,
                     started_at,
                     &err,
+                    "uia-semantic",
                     "Re-resolve the target and verify selectable child items.",
                 ),
             };
         }
         let mut ev = JsonObject::new();
         ev.insert("targetId".to_string(), json!(target_id));
-        ev.insert("route".to_string(), json!(route));
+        ev.insert("route".to_string(), json!("none"));
+        ev.insert("targetRoute".to_string(), json!(route));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
             tool,
@@ -539,6 +577,43 @@ impl Runtime {
             ev,
             true,
         )
+    }
+
+    fn observe_legacy_action(
+        &self,
+        args: &JsonObject,
+        dispatch: impl FnOnce() -> JsonObject,
+    ) -> JsonObject {
+        let target = args.get("targetId").and_then(Value::as_str).and_then(|id| self.get_target(id));
+        let hash = target.as_ref().and_then(|t| t.get("windowHandleHash")).and_then(Value::as_str);
+        let before = window::SessionSnapshot::capture();
+        let minimized_before = minimized_state(hash);
+        let mut result = dispatch();
+        let minimized_after = minimized_state(hash);
+        let after = window::SessionSnapshot::capture();
+        let source = result.get("data").and_then(Value::as_object).cloned();
+        if let Some(source) = source
+            && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+        {
+            copy_action_evidence(&source, evidence);
+        }
+        // Provider failures already carry precise dispatch progress. A router failure
+        // without provider evidence occurs before any action primitive.
+        for key in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                payload.entry("route".to_string()).or_insert(json!("none"));
+                payload.entry("dispatched".to_string()).or_insert(json!(false));
+                payload.entry("dispatchStage".to_string()).or_insert(json!("before_dispatch"));
+                payload.entry("partialDispatchPossible".to_string()).or_insert(json!(false));
+                payload.entry("verified".to_string()).or_insert(json!(false));
+                payload.entry("visualChangeObserved".to_string()).or_insert(Value::Null);
+                payload.entry("fallbackAttempted".to_string()).or_insert(json!(false));
+                if !payload.contains_key("foregroundPreserved") {
+                    attach_session(payload, before, after, minimized_before, minimized_after);
+                }
+            }
+        }
+        result
     }
 
     pub(super) fn action_interact(
@@ -575,6 +650,7 @@ impl Runtime {
                 payload.entry("verificationMethod".to_string()).or_insert(json!("none"));
                 payload.entry("captureReliable".to_string()).or_insert(Value::Null);
                 payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
+                retain_provider_observation(payload, observation, minimized_before, minimized_after);
                 if args.get("verifyVisualChange").and_then(Value::as_bool) == Some(true)
                     && !payload.contains_key("verification")
                 {
@@ -587,7 +663,7 @@ impl Runtime {
                 payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
                 payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
                 payload.insert("windowStateChanged".to_string(), json!(minimized_before.zip(minimized_after).map(|(a, b)| a != b)));
-                payload.insert("wokeFromMinimized".to_string(), json!(minimized_before == Some(true) && minimized_after == Some(false)));
+                payload.insert("wokeFromMinimized".to_string(), json!(minimized_before.zip(minimized_after).map(|(a, b)| a && !b)));
                 payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                 if let Some(ref wake) = wake {
                     wake.attach(payload);
@@ -666,11 +742,11 @@ impl Runtime {
                     ev.insert("provider".to_string(), json!("dom"));
                     ev.insert("route".to_string(), json!("cdp-input"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
-                    ev.insert("backgroundSafe".to_string(), json!(true));
                     ev.insert("dispatched".to_string(), json!(true));
                     ev.insert("verified".to_string(), json!(false));
                     ev.insert("verificationMethod".to_string(), json!("cdp_ack_only"));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    copy_action_evidence(&payload, &mut ev);
                     success(tool, started_at, payload, ev)
                 }
                 Err(err) => self.interaction_provider_failure(
@@ -718,7 +794,6 @@ impl Runtime {
                 return match semantic_res {
                     Ok(mut payload) => {
                         payload.insert("route".to_string(), json!("uia-semantic"));
-                        payload.insert("backgroundSafe".to_string(), json!(true));
                         payload.insert("dispatched".to_string(), json!(true));
                         payload.insert("verified".to_string(), json!(false));
                         payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
@@ -727,11 +802,11 @@ impl Runtime {
                         ev.insert("provider".to_string(), json!("windows-rust"));
                         ev.insert("route".to_string(), json!("uia-semantic"));
                         ev.insert("executionMode".to_string(), json!(execution_mode));
-                        ev.insert("backgroundSafe".to_string(), json!(true));
                         ev.insert("dispatched".to_string(), json!(true));
                         ev.insert("verified".to_string(), json!(false));
                         ev.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        copy_action_evidence(&payload, &mut ev);
                         success(tool, started_at, payload, ev)
                     }
                     Err(err) => self.interaction_provider_failure(
@@ -991,10 +1066,10 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut err = err.clone();
-        err.payload.insert("route".to_string(), json!(route));
+        err.payload.entry("route".to_string()).or_insert(json!(route));
         err.payload.entry("degradedReason".to_string()).or_insert(json!("provider_action_failed"));
         err.payload.entry("dispatched".to_string()).or_insert(Value::Null);
-        err.payload.insert("partialDispatchPossible".to_string(), json!(true));
+        err.payload.entry("partialDispatchPossible".to_string()).or_insert(json!(true));
         err.payload.insert("verified".to_string(), json!(false));
         err.payload.insert("fallbackAttempted".to_string(), json!(false));
         self.windows_provider_failure(tool, started_at, &err, next_action)
@@ -1272,8 +1347,48 @@ mod tests {
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["evidence"]["route"], json!("uia-semantic"));
         assert_eq!(result["evidence"]["fallbackAttempted"], json!(false));
-        assert_eq!(result["evidence"]["dispatched"], Value::Null);
+        assert_eq!(result["evidence"]["dispatched"], json!(false));
+        assert_eq!(result["evidence"]["partialDispatchPossible"], json!(false));
+        assert_eq!(result["evidence"]["dispatchPrimitiveAcknowledgements"], json!(0));
         assert!(result["error"]["message"].as_str().is_some_and(|message| !message.is_empty()));
+    }
+
+    #[test]
+    fn provider_failure_retains_precise_route_and_partial_dispatch_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.click").unwrap();
+        for partial in [false, true] {
+            let mut payload = JsonObject::new();
+            payload.insert("route".to_string(), json!("actual-provider-route"));
+            payload.insert("dispatched".to_string(), if partial { Value::Null } else { json!(false) });
+            payload.insert("partialDispatchPossible".to_string(), json!(partial));
+            payload.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(usize::from(partial)));
+            let err = crate::providers::ProviderError::new("provider_action_failed", "fixture failure", payload);
+            let result = runtime.interaction_provider_failure(&tool, crate::result::now_ms(), &err, "fallback-route", "Inspect target state.");
+            assert_eq!(result["evidence"]["route"], json!("actual-provider-route"));
+            assert_eq!(result["evidence"]["dispatched"], if partial { Value::Null } else { json!(false) });
+            assert_eq!(result["evidence"]["partialDispatchPossible"], json!(partial));
+            assert_eq!(result["evidence"]["dispatchPrimitiveAcknowledgements"], json!(usize::from(partial)));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert_eq!(result["error"]["message"], json!("fixture failure"));
+        }
+    }
+
+    #[test]
+    fn legacy_router_failure_reports_no_dispatch_with_session_observations() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(), "1".to_string());
+        let runtime = Runtime::new(env);
+        for tool in ["action.click", "action.scroll", "action.setValue", "action.select"] {
+            let result = runtime.run_tool(tool, &json!({ "targetId": "missing", "direction": "left", "value": "fixture" }));
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["evidence"]["route"], json!("none"));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["partialDispatchPossible"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert!(result["evidence"].get("foregroundPreserved").is_some());
+            assert!(result["evidence"].get("cursorPreserved").is_some());
+        }
     }
 
     #[cfg(windows)]

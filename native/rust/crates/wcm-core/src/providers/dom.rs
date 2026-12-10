@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::providers::{ProviderError, hash_text_16};
+use crate::providers::action_evidence::{DispatchProgress, observe_action};
 use crate::result::now_ms;
 use crate::types::{JsonObject, RuntimeEnv};
 
@@ -416,6 +417,19 @@ fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, Pro
 }
 
 fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, ProviderError> {
+    let mut request_write_attempted = false;
+    ws_cdp_call_inner(ws_url, method, params, &mut request_write_attempted).map_err(|mut err| {
+        err.payload.insert("cdpRequestWriteAttempted".to_string(), json!(request_write_attempted));
+        err
+    })
+}
+
+fn ws_cdp_call_inner(
+    ws_url: &str,
+    method: &str,
+    params: Value,
+    request_write_attempted: &mut bool,
+) -> Result<Value, ProviderError> {
     let (host, port, path) = parse_loopback_host_port(ws_url)?;
     let mut stream = connect_loopback_with_timeout(&host, port, CDP_TIMEOUT)?;
 
@@ -481,6 +495,8 @@ fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, Provi
         "params": params
     }))
     .map_err(|e| ProviderError::unavailable(format!("CDP JSON encode failed: {e}")))?;
+    // A failed write can be partial; subsequent transport failure cannot prove non-execution.
+    *request_write_attempted = true;
     ws_write_text_frame(&mut stream, payload_str.as_bytes())?;
 
     for _ in 0..32 {
@@ -851,6 +867,28 @@ pub fn dom_action(
     direction: Option<&str>,
     amount: usize,
 ) -> Result<JsonObject, ProviderError> {
+    observe_action(target, "dom-script", "dom_script_ack_only", |dispatch| {
+        dom_action_dispatch(target, action, value, direction, amount, dispatch)
+    })
+}
+
+fn dom_action_dispatch(
+    target: &JsonObject,
+    action: &str,
+    value: Option<&str>,
+    direction: Option<&str>,
+    amount: usize,
+    dispatch: &mut DispatchProgress,
+) -> Result<JsonObject, ProviderError> {
+    if !matches!(action, "click" | "scroll" | "setValue" | "select")
+        || (action == "scroll" && !matches!(direction.unwrap_or("down"), "up" | "down" | "left" | "right"))
+    {
+        return Err(ProviderError::new(
+            "validation_failed",
+            "Unsupported DOM action or scroll direction.",
+            JsonObject::new(),
+        ));
+    }
     let ws_url = target
         .get("wsUrl")
         .and_then(Value::as_str)
@@ -859,24 +897,29 @@ pub fn dom_action(
     let expr = format!(
         r#"(() => {{
   const el = {sel} ? document.querySelector({sel}) : null;
-  if (!el) return {{ ok: false, reason: 'stale_target' }};
+  if (!el) return {{ ok: false, reason: 'stale_target', dispatched: false }};
   const act = {act};
-  if (act === 'click') {{ el.click(); return {{ ok: true }}; }}
+  if (act === 'click') {{
+    if (typeof el.click !== 'function') return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
+    el.click(); return {{ ok: true, dispatched: true }};
+  }}
   if (act === 'scroll') {{
+    if (typeof el.scrollBy !== 'function') return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
     const amt = {amt} * 120;
     const dir = {dir};
     const dx = dir === 'left' ? -amt : dir === 'right' ? amt : 0;
     const dy = dir === 'up' ? -amt : dir === 'down' ? amt : 0;
     el.scrollBy(dx, dy);
-    return {{ ok: true }};
+    return {{ ok: true, dispatched: true }};
   }}
   if (act === 'setValue' || act === 'select') {{
+    if (!('value' in el)) return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
     el.value = {val};
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    return {{ ok: true }};
+    return {{ ok: true, dispatched: true }};
   }}
-  return {{ ok: false, reason: 'validation_failed' }};
+  return {{ ok: false, reason: 'validation_failed', dispatched: false }};
 }})()"#,
         sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
         act = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string()),
@@ -885,34 +928,46 @@ pub fn dom_action(
             .unwrap_or_else(|_| "\"down\"".to_string()),
         amt = amount.clamp(1, 20),
     );
-    let res = ws_cdp_call(
-        ws_url,
-        "Runtime.evaluate",
-        json!({ "expression": expr, "returnByValue": true }),
-    )?;
-    let val = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    if val.get("ok") != Some(&json!(true)) {
-        let reason = val
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("stale_target");
-        return Err(ProviderError::new(
-            reason,
-            format!("DOM {action} failed ({reason})."),
-            json_err(reason, &format!("DOM {action} failed")),
-        ));
-    }
+    dispatch.call("Runtime.evaluate", true, || {
+        let res = ws_cdp_call(
+            ws_url,
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+        )?;
+        if let Some(exception) = res.get("exceptionDetails") {
+            let mut payload = JsonObject::new();
+            payload.insert("providerScriptError".to_string(), exception.clone());
+            return Err(ProviderError::new(
+                "provider_action_failed",
+                format!("DOM {action} raised a JavaScript exception."),
+                payload,
+            ));
+        }
+        let val = res.get("result").and_then(|r| r.get("value"));
+        if val.and_then(|v| v.get("ok")) != Some(&json!(true)) {
+            let reason = val
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("provider_response_invalid");
+            let mut payload = json_err(reason, &format!("DOM {action} failed"));
+            if val.and_then(|v| v.get("dispatched")) == Some(&json!(false)) {
+                payload.insert("dispatched".to_string(), json!(false));
+            }
+            return Err(ProviderError::new(
+                reason,
+                format!("DOM {action} failed ({reason})."),
+                payload,
+            ));
+        }
+        if val.and_then(|v| v.get("dispatched")) != Some(&json!(true)) {
+            return Err(ProviderError::unavailable("DOM response did not acknowledge action dispatch."));
+        }
+        Ok(())
+    })?;
     let mut out = JsonObject::new();
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("dom"));
-    out.insert("route".to_string(), json!("dom"));
     out.insert("action".to_string(), json!(action));
-    out.insert("pointerMoved".to_string(), json!(false));
-    out.insert("foregroundChanged".to_string(), json!(false));
     Ok(out)
 }
 
@@ -949,16 +1004,30 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
 
 /// Dispatch a native CDP `Input.*` background mouse/keyboard interaction to a DOM target.
 /// Supports `click`, `doubleClick`, `rightClick`, `longPress`, `drag`, `hover`, `scroll`,
-/// `typeText`, `pressKey`, and `hotkey` without moving the physical cursor or stealing focus.
+/// `typeText`, `pressKey`, and `hotkey`; endpoint observations report session changes.
 pub fn dom_input_dispatch(
     target: &JsonObject,
     action: &str,
     args: &JsonObject,
 ) -> Result<JsonObject, ProviderError> {
+    observe_action(target, "cdp-input", "cdp_ack_only", |dispatch| {
+        dom_input_dispatch_inner(target, action, args, dispatch)
+    })
+}
+
+fn dom_input_dispatch_inner(
+    target: &JsonObject,
+    action: &str,
+    args: &JsonObject,
+    dispatch: &mut DispatchProgress,
+) -> Result<JsonObject, ProviderError> {
     let ws_url = target
         .get("wsUrl")
         .and_then(Value::as_str)
         .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
+    let mut send = |method: &'static str, params: Value| {
+        dispatch.call(method, true, || ws_cdp_call(ws_url, method, params))
+    };
 
     let (cx, cy) = extract_dom_point(target, args);
     let button = args
@@ -980,36 +1049,30 @@ pub fn dom_input_dispatch(
 
     match action {
         "click" | "rightClick" => {
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
             )?;
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
             )?;
         }
         "doubleClick" => {
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
             for count in [1u32, 2u32] {
-                ws_cdp_call(
-                    ws_url,
+                send(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
                 )?;
-                ws_cdp_call(
-                    ws_url,
+                send(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
                 )?;
@@ -1021,26 +1084,22 @@ pub fn dom_input_dispatch(
                 .and_then(Value::as_u64)
                 .unwrap_or(500)
                 .clamp(10, 10_000);
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
             )?;
             std::thread::sleep(Duration::from_millis(duration_ms));
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
             )?;
         }
         "hover" => {
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
@@ -1059,13 +1118,11 @@ pub fn dom_input_dispatch(
                 .unwrap_or(150)
                 .min(10_000);
             let step_delay = duration_ms / steps as u64;
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
             )?;
@@ -1076,14 +1133,12 @@ pub fn dom_input_dispatch(
                 if step_delay > 0 {
                     std::thread::sleep(Duration::from_millis(step_delay));
                 }
-                ws_cdp_call(
-                    ws_url,
+                send(
                     "Input.dispatchMouseEvent",
                     json!({ "type": "mouseMoved", "x": px, "y": py, "button": cdp_button, "buttons": 1 }),
                 )?;
             }
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseReleased", "x": to_x, "y": to_y, "button": cdp_button, "clickCount": 1 }),
             )?;
@@ -1091,8 +1146,7 @@ pub fn dom_input_dispatch(
         "scroll" => {
             let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
             let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(-120.0);
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchMouseEvent",
                 json!({
                     "type": "mouseWheel",
@@ -1112,7 +1166,7 @@ pub fn dom_input_dispatch(
                     json_err("validation_failed", "typeText requires non-empty text."),
                 ));
             }
-            ws_cdp_call(ws_url, "Input.insertText", json!({ "text": text }))?;
+            send("Input.insertText", json!({ "text": text }))?;
         }
         "pressKey" => {
             let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
@@ -1124,16 +1178,14 @@ pub fn dom_input_dispatch(
                 ));
             }
             let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchKeyEvent",
                 json!({ "type": "rawKeyDown", "key": key }),
             )?;
             if hold_ms > 0 {
                 std::thread::sleep(Duration::from_millis(hold_ms));
             }
-            ws_cdp_call(
-                ws_url,
+            send(
                 "Input.dispatchKeyEvent",
                 json!({ "type": "keyUp", "key": key }),
             )?;
@@ -1158,15 +1210,13 @@ pub fn dom_input_dispatch(
                 }
             }
             for k in &keys {
-                ws_cdp_call(
-                    ws_url,
+                send(
                     "Input.dispatchKeyEvent",
                     json!({ "type": "rawKeyDown", "key": k, "modifiers": modifiers }),
                 )?;
             }
             for k in keys.iter().rev() {
-                ws_cdp_call(
-                    ws_url,
+                send(
                     "Input.dispatchKeyEvent",
                     json!({ "type": "keyUp", "key": k, "modifiers": modifiers }),
                 )?;
@@ -1186,10 +1236,7 @@ pub fn dom_input_dispatch(
     out.insert("provider".to_string(), json!("dom"));
     out.insert("route".to_string(), json!("cdp-input"));
     out.insert("action".to_string(), json!(action));
-    out.insert("backgroundSafe".to_string(), json!(true));
     out.insert("intrusiveFallbackRequired".to_string(), json!(false));
-    out.insert("pointerMoved".to_string(), json!(false));
-    out.insert("foregroundChanged".to_string(), json!(false));
     Ok(out)
 }
 
@@ -1244,6 +1291,223 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    struct MockCdp {
+        target: JsonObject,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<thread::JoinHandle<Vec<Value>>>,
+    }
+
+    impl MockCdp {
+        fn start(responses: Vec<Option<Value>>) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = std::sync::Arc::clone(&stop);
+            let worker = thread::spawn(move || {
+                let mut requests = Vec::new();
+                for response in responses {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let (mut stream, _) = loop {
+                        if stopped.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+                            return requests;
+                        }
+                        match listener.accept() {
+                            Ok(connection) => break connection,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(err) => panic!("mock CDP accept failed: {err}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut key = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let count = reader.read_line(&mut line).unwrap();
+                        if count == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("sec-websocket-key")
+                        {
+                            key = value.trim().to_string();
+                        }
+                    }
+                    stream.write_all(format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        ws_accept_key(&key),
+                    ).as_bytes()).unwrap();
+                    let request = ws_read_raw_frame(&mut reader, 65536).unwrap();
+                    requests.push(serde_json::from_slice(&request.payload).unwrap());
+                    if let Some(response) = response {
+                        let bytes = serde_json::to_vec(&json!({ "id": 1, "result": response })).unwrap();
+                        stream.write_all(&build_server_frame(true, WS_OPCODE_TEXT, &bytes)).unwrap();
+                    }
+                }
+                requests
+            });
+            Self {
+                target: json!({ "route": "dom", "selector": "#fixture", "wsUrl": format!("ws://{addr}/page/fixture") })
+                    .as_object().cloned().unwrap(),
+                stop,
+                worker: Some(worker),
+            }
+        }
+
+        fn finish(mut self) -> Vec<Value> {
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for MockCdp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    #[test]
+    fn dom_actions_report_pre_dispatch_validation_and_transport_failure() {
+        let target = JsonObject::new();
+        for result in [
+            dom_action(&target, "unsupported", None, None, 1),
+            dom_action(&target, "scroll", None, Some("unsupported"), 1),
+            dom_input_dispatch(&target, "click", &JsonObject::new()),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.payload["dispatched"], json!(false));
+            assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+            assert_eq!(err.payload["verified"], json!(false));
+            assert!(err.payload.contains_key("foregroundPreserved"));
+            assert!(err.payload.contains_key("cursorPreserved"));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let target = json!({ "wsUrl": format!("ws://{address}/page/fixture") }).as_object().cloned().unwrap();
+        let err = dom_input_dispatch(&target, "hover", &JsonObject::new()).unwrap_err();
+        assert_eq!(err.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(err.payload["dispatched"], json!(false));
+        assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+    }
+
+    #[test]
+    fn dom_script_pre_mutation_response_is_not_an_uncertain_action() {
+        let mock = MockCdp::start(vec![Some(json!({
+            "result": { "value": { "ok": false, "reason": "stale_target", "dispatched": false } }
+        }))]);
+        let result = dom_action(&mock.target, "click", None, None, 1);
+        let requests = mock.finish();
+        let err = result.unwrap_err();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(err.code, "stale_target");
+        assert_eq!(err.payload["route"], json!("dom-script"));
+        assert_eq!(err.payload["dispatched"], json!(false));
+        assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+    }
+
+    #[test]
+    fn dom_script_exception_and_missing_acknowledgement_remain_unconfirmed() {
+        for response in [
+            json!({ "exceptionDetails": { "text": "fixture JavaScript failure" } }),
+            json!({ "result": { "value": { "ok": true } } }),
+        ] {
+            let exception = response.get("exceptionDetails").is_some();
+            let mock = MockCdp::start(vec![Some(response)]);
+            let result = dom_action(&mock.target, "setValue", Some("fixture"), None, 1);
+            let requests = mock.finish();
+            let err = result.unwrap_err();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(err.payload["dispatched"], Value::Null);
+            assert_eq!(err.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(err.payload["verified"], json!(false));
+            assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            if exception {
+                assert_eq!(err.payload["providerScriptError"]["text"], json!("fixture JavaScript failure"));
+            }
+        }
+    }
+
+    #[test]
+    fn cdp_input_tracks_complete_and_partial_sequences_without_outcome_claims() {
+        for complete in [true, false] {
+            let responses = if complete {
+                vec![Some(json!({})), Some(json!({})), Some(json!({}))]
+            } else {
+                vec![Some(json!({})), None]
+            };
+            let mock = MockCdp::start(responses);
+            let result = dom_input_dispatch(&mock.target, "click", &JsonObject::new());
+            let requests = mock.finish();
+            assert_eq!(requests[0]["params"]["type"], json!("mouseMoved"));
+            assert_eq!(requests[1]["params"]["type"], json!("mousePressed"));
+            let payload = match result {
+                Ok(payload) if complete => {
+                    assert_eq!(requests.len(), 3);
+                    assert_eq!(requests[2]["params"]["type"], json!("mouseReleased"));
+                    assert_eq!(payload["dispatched"], json!(true));
+                    assert_eq!(payload["dispatchPrimitiveAcknowledgements"], json!(3));
+                    assert_eq!(payload["partialDispatchPossible"], json!(false));
+                    payload
+                }
+                Err(err) if !complete => {
+                    assert_eq!(requests.len(), 2);
+                    assert_eq!(err.payload["dispatched"], Value::Null);
+                    assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(2));
+                    assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+                    assert_eq!(err.payload["partialDispatchPossible"], json!(true));
+                    assert_eq!(err.payload["cdpRequestWriteAttempted"], json!(true));
+                    err.payload
+                }
+                result => panic!("unexpected CDP sequence result: {result:?}"),
+            };
+            assert_eq!(payload["route"], json!("cdp-input"));
+            assert_eq!(payload["verified"], json!(false));
+            assert_eq!(payload["visualChangeObserved"], Value::Null);
+            assert_eq!(payload["backgroundSafe"], json!(
+                payload["foregroundPreserved"] == json!(true) && payload["cursorPreserved"] == json!(true)
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_dom_tools_copy_dispatch_and_session_evidence_to_both_result_sections() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(), "1".to_string());
+        for tool in ["action.click", "action.scroll", "action.setValue", "action.select"] {
+            let mock = MockCdp::start(vec![Some(json!({
+                "result": { "value": { "ok": true, "dispatched": true } }
+            }))]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool(tool, &json!({
+                "targetId": "fixture", "direction": "left", "value": "fixture"
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1, "{tool}: {result:?}");
+            assert_eq!(result["ok"], json!(true), "{tool}: {result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["route"], json!("dom-script"));
+                assert_eq!(result[section]["dispatched"], json!(true));
+                assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(1));
+                assert_eq!(result[section]["verified"], json!(false));
+                assert_eq!(result[section]["visualChangeObserved"], Value::Null);
+                assert!(result[section].get("foregroundPreserved").is_some());
+                assert!(result[section].get("cursorPreserved").is_some());
+            }
+            assert_eq!(result["data"]["backgroundSafe"], result["evidence"]["backgroundSafe"]);
+        }
+    }
 
     fn build_server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

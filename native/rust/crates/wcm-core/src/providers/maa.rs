@@ -45,6 +45,19 @@ pub fn make_wheel_wparam(delta: i32) -> usize {
     (((delta as i16 as u16) as u32) << 16) as usize
 }
 
+#[cfg(any(windows, test))]
+fn scroll_delta(direction: &str, amount: usize) -> Option<(i32, i32)> {
+    let magnitude = amount.clamp(1, 20) as i32 * 120;
+    match direction.trim().to_ascii_lowercase().as_str() {
+        "up" => Some((0, magnitude)),
+        "down" => Some((0, -magnitude)),
+        // WM_MOUSEHWHEEL: positive values scroll right, negative values scroll left.
+        "left" => Some((-magnitude, 0)),
+        "right" => Some((magnitude, 0)),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use serde_json::{Value, json};
@@ -54,15 +67,24 @@ mod imp {
         GetClientRect, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     };
 
-    use super::{center_of_bounds, make_lparam, make_wheel_wparam, validate_client_point};
+    use super::{center_of_bounds, make_lparam, make_wheel_wparam, scroll_delta, validate_client_point};
+    use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::window::find_window_by_hash;
     use crate::providers::{ProviderError, bounds_object};
     use crate::types::JsonObject;
 
     const MK_LBUTTON: usize = 0x0001;
-    const WHEEL_DELTA: i32 = 120;
 
     pub fn native_maa_click(target: &JsonObject) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |dispatch| {
+            native_maa_click_dispatch(target, dispatch)
+        })
+    }
+
+    fn native_maa_click_dispatch(
+        target: &JsonObject,
+        dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
         let hash = target
             .get("windowHandleHash")
             .and_then(Value::as_str)
@@ -125,22 +147,24 @@ mod imp {
         }
 
         let lparam = LPARAM(make_lparam(pt.x, pt.y));
-        let down = unsafe { PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lparam) };
-        let up = unsafe { PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lparam) };
-        if down.is_err() || up.is_err() {
-            return Err(ProviderError::new(
-                "permission_boundary",
-                "Maa native PostMessage click was rejected by the target window.",
-                JsonObject::new(),
-            ));
+        for (message, wparam, primitive) in [
+            (WM_LBUTTONDOWN, MK_LBUTTON, "PostMessageW.WM_LBUTTONDOWN"),
+            (WM_LBUTTONUP, 0, "PostMessageW.WM_LBUTTONUP"),
+        ] {
+            dispatch.call(primitive, false, || {
+                unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), lparam) }
+                    .map_err(|e| ProviderError::new(
+                        "permission_boundary",
+                        format!("Maa native {primitive} was rejected by the target window: {e}"),
+                        JsonObject::new(),
+                    ))
+            })?;
         }
 
         let mut out = JsonObject::new();
-        out.insert("route".to_string(), json!("maa"));
+        out.insert("adapter".to_string(), json!("maa"));
         out.insert("mode".to_string(), json!("native"));
         out.insert("action".to_string(), json!("click"));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("win32Message".to_string(), json!("PostMessageW"));
         out.insert("point".to_string(), json!({ "x": sx, "y": sy }));
         out.insert("clientPoint".to_string(), json!({ "x": pt.x, "y": pt.y }));
@@ -151,6 +175,17 @@ mod imp {
         target: &JsonObject,
         direction: &str,
         amount: usize,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |dispatch| {
+            native_maa_scroll_dispatch(target, direction, amount, dispatch)
+        })
+    }
+
+    fn native_maa_scroll_dispatch(
+        target: &JsonObject,
+        direction: &str,
+        amount: usize,
+        dispatch: &mut DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
         let hash = target
             .get("windowHandleHash")
@@ -172,24 +207,21 @@ mod imp {
             ));
         };
         let steps = amount.clamp(1, 20) as i32;
-        let delta_mag = steps * WHEEL_DELTA;
-        let (msg, dx, dy) = match direction.trim().to_ascii_lowercase().as_str() {
-            "up" => (WM_MOUSEWHEEL, 0, delta_mag),
-            "down" => (WM_MOUSEWHEEL, 0, -delta_mag),
-            "left" => (WM_MOUSEHWHEEL, delta_mag, 0),
-            "right" => (WM_MOUSEHWHEEL, -delta_mag, 0),
-            _ => {
-                return Err(ProviderError::new(
-                    "validation_failed",
-                    format!("Unsupported Maa native scroll direction: {direction}"),
-                    JsonObject::new(),
-                ));
-            }
-        };
+        let (dx, dy) = scroll_delta(direction, amount).ok_or_else(|| ProviderError::new(
+            "validation_failed",
+            format!("Unsupported Maa native scroll direction: {direction}"),
+            JsonObject::new(),
+        ))?;
+        let msg = if dx != 0 { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
         let delta = if msg == WM_MOUSEHWHEEL { dx } else { dy };
         // WM_MOUSEWHEEL / WM_MOUSEHWHEEL keep screen coordinates in lParam!
         let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
-        unsafe {
+        let primitive = if msg == WM_MOUSEHWHEEL {
+            "PostMessageW.WM_MOUSEHWHEEL"
+        } else {
+            "PostMessageW.WM_MOUSEWHEEL"
+        };
+        dispatch.call(primitive, false, || unsafe {
             PostMessageW(
                 Some(hwnd),
                 msg,
@@ -197,22 +229,20 @@ mod imp {
                 LPARAM(make_lparam(sx, sy)),
             )
         }
-        .map_err(|_| {
+        .map_err(|e| {
             ProviderError::new(
                 "permission_boundary",
-                "Maa native PostMessage scroll was rejected by the target window.",
+                format!("Maa native {primitive} was rejected by the target window: {e}"),
                 JsonObject::new(),
             )
-        })?;
+        }))?;
 
         let mut out = JsonObject::new();
-        out.insert("route".to_string(), json!("maa"));
+        out.insert("adapter".to_string(), json!("maa"));
         out.insert("mode".to_string(), json!("native"));
         out.insert("action".to_string(), json!("scroll"));
         out.insert("direction".to_string(), json!(direction));
         out.insert("amount".to_string(), json!(steps));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("win32Message".to_string(), json!("PostMessageW"));
         out.insert("wheelDelta".to_string(), json!({ "dx": dx, "dy": dy }));
         Ok(out)
@@ -223,21 +253,25 @@ mod imp {
 pub use imp::{native_maa_click, native_maa_scroll};
 
 #[cfg(not(windows))]
-pub fn native_maa_click(_target: &JsonObject) -> Result<JsonObject, ProviderError> {
-    Err(ProviderError::unavailable(
-        "Maa native Win32 provider is only available on Windows.",
-    ))
+pub fn native_maa_click(target: &JsonObject) -> Result<JsonObject, ProviderError> {
+    super::action_evidence::observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |_| {
+        Err(ProviderError::unavailable(
+            "Maa native Win32 provider is only available on Windows.",
+        ))
+    })
 }
 
 #[cfg(not(windows))]
 pub fn native_maa_scroll(
-    _target: &JsonObject,
+    target: &JsonObject,
     _direction: &str,
     _amount: usize,
 ) -> Result<JsonObject, ProviderError> {
-    Err(ProviderError::unavailable(
-        "Maa native Win32 provider is only available on Windows.",
-    ))
+    super::action_evidence::observe_action(target, "win32-bg-message", "postmessage_queue_ack_only", |_| {
+        Err(ProviderError::unavailable(
+            "Maa native Win32 provider is only available on Windows.",
+        ))
+    })
 }
 
 pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObject, ProviderError> {
@@ -304,6 +338,33 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_delta_matches_win32_horizontal_and_vertical_directions() {
+        assert_eq!(scroll_delta("left", 1), Some((-120, 0)));
+        assert_eq!(scroll_delta("right", 1), Some((120, 0)));
+        assert_eq!(scroll_delta("up", 1), Some((0, 120)));
+        assert_eq!(scroll_delta("down", 1), Some((0, -120)));
+        assert_eq!(scroll_delta(" RIGHT ", 100), Some((2400, 0)));
+        assert_eq!(scroll_delta("left", 0), Some((-120, 0)));
+        assert_eq!(scroll_delta("invalid", 1), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unresolved_native_target_fails_before_posting_any_message() {
+        let target = JsonObject::new();
+        for result in [native_maa_click(&target), native_maa_scroll(&target, "left", 1)] {
+            let err = result.unwrap_err();
+            assert_eq!(err.payload["route"], json!("win32-bg-message"));
+            assert_eq!(err.payload["dispatched"], json!(false));
+            assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+            assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(err.payload["verified"], json!(false));
+            assert!(err.payload.contains_key("foregroundPreserved"));
+            assert!(err.payload.contains_key("cursorPreserved"));
+        }
+    }
 
     #[test]
     fn validate_client_point_enforces_rect_boundaries() {

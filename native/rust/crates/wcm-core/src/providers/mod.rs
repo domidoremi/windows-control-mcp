@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::types::JsonObject;
 
+pub(crate) mod action_evidence;
 pub mod bg_input;
 pub mod clipboard;
 pub mod dom;

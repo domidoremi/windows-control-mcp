@@ -36,6 +36,7 @@ mod imp {
     use windows::core::{BSTR, Interface};
 
     use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
+    use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::{ProviderError, bounds_object, hash_text_16};
     use crate::types::JsonObject;
 
@@ -692,6 +693,16 @@ mod imp {
     }
 
     pub fn uia_invoke(target: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+            uia_invoke_dispatch(target, timeout_ms, dispatch)
+        })
+    }
+
+    fn uia_invoke_dispatch(
+        target: &JsonObject,
+        timeout_ms: u64,
+        dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "invoke", timeout_ms)?;
@@ -699,60 +710,66 @@ mod imp {
         let pattern = if let Ok(invoke) =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
         {
-            unsafe { invoke.Invoke() }.map_err(|e| {
+            dispatch.call("InvokePattern.Invoke", true, || unsafe { invoke.Invoke() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("InvokePattern.Invoke failed: {e}"),
                     "invoke",
                 )
-            })?;
+            }))?;
             "InvokePattern"
         } else if let Ok(toggle) =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
         {
-            unsafe { toggle.Toggle() }.map_err(|e| {
+            dispatch.call("TogglePattern.Toggle", true, || unsafe { toggle.Toggle() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("TogglePattern.Toggle failed: {e}"),
                     "invoke",
                 )
-            })?;
+            }))?;
             "TogglePattern"
         } else if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
-            unsafe { sel.Select() }.map_err(|e| {
+            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("SelectionItemPattern.Select failed: {e}"),
                     "invoke",
                 )
-            })?;
+            }))?;
             "SelectionItemPattern"
         } else if let Ok(ec) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
             )
         } {
-            let state = unsafe { ec.CurrentExpandCollapseState() };
+            let state = unsafe { ec.CurrentExpandCollapseState() }.map_err(|e| {
+                uia_error(
+                    "provider_unavailable",
+                    format!("CurrentExpandCollapseState failed before invoke: {e}"),
+                    "invoke",
+                )
+            })?;
             match state {
-                Ok(s) if s == ExpandCollapseState_Expanded => {
-                    unsafe { ec.Collapse() }.map_err(|e| {
+                s if s == ExpandCollapseState_Expanded => {
+                    dispatch.call("ExpandCollapsePattern.Collapse", true, || unsafe { ec.Collapse() }.map_err(|e| {
                         uia_error(
                             "intrusive_fallback_required",
                             format!("ExpandCollapsePattern.Collapse failed: {e}"),
                             "invoke",
                         )
-                    })?;
+                    }))?;
                 }
                 _ => {
-                    unsafe { ec.Expand() }.map_err(|e| {
+                    dispatch.call("ExpandCollapsePattern.Expand", true, || unsafe { ec.Expand() }.map_err(|e| {
                         uia_error(
                             "intrusive_fallback_required",
                             format!("ExpandCollapsePattern.Expand failed: {e}"),
                             "invoke",
                         )
-                    })?;
+                    }))?;
                 }
             }
             "ExpandCollapsePattern"
@@ -771,8 +788,6 @@ mod imp {
         out.insert("route".to_string(), json!("uia"));
         out.insert("action".to_string(), json!("invoke"));
         out.insert("pattern".to_string(), json!(pattern));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
     }
@@ -782,6 +797,18 @@ mod imp {
         direction: &str,
         amount: usize,
         timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+            uia_scroll_dispatch(target, direction, amount, timeout_ms, dispatch)
+        })
+    }
+
+    fn uia_scroll_dispatch(
+        target: &JsonObject,
+        direction: &str,
+        amount: usize,
+        timeout_ms: u64,
+        dispatch: &mut DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
         let (h_amt, v_amt) = match direction {
             "up" => (ScrollAmount_NoAmount, ScrollAmount_SmallDecrement),
@@ -809,13 +836,13 @@ mod imp {
             })?;
         let steps = amount.clamp(1, 20);
         for _ in 0..steps {
-            unsafe { scroll.Scroll(h_amt, v_amt) }.map_err(|e| {
+            dispatch.call("ScrollPattern.Scroll", true, || unsafe { scroll.Scroll(h_amt, v_amt) }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("ScrollPattern.Scroll failed: {e}"),
                     "scroll",
                 )
-            })?;
+            }))?;
         }
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
@@ -826,8 +853,6 @@ mod imp {
         out.insert("pattern".to_string(), json!("ScrollPattern"));
         out.insert("direction".to_string(), json!(direction));
         out.insert("amount".to_string(), json!(steps));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
     }
@@ -836,6 +861,17 @@ mod imp {
         target: &JsonObject,
         value: &str,
         timeout_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+            uia_set_value_dispatch(target, value, timeout_ms, dispatch)
+        })
+    }
+
+    fn uia_set_value_dispatch(
+        target: &JsonObject,
+        value: &str,
+        timeout_ms: u64,
+        dispatch: &mut DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
@@ -850,7 +886,14 @@ mod imp {
                 "setValue",
             )
         })?;
-        if unsafe { value_pat.CurrentIsReadOnly() }.is_ok_and(|b| b.as_bool()) {
+        let read_only = unsafe { value_pat.CurrentIsReadOnly() }.map_err(|e| {
+            uia_error(
+                "provider_unavailable",
+                format!("ValuePattern.CurrentIsReadOnly failed before setValue: {e}"),
+                "setValue",
+            )
+        })?;
+        if read_only.as_bool() {
             return Err(uia_error(
                 "intrusive_fallback_required",
                 "UIA target ValuePattern is read-only.",
@@ -858,13 +901,13 @@ mod imp {
             ));
         }
         let bstr = BSTR::from(value);
-        unsafe { value_pat.SetValue(&bstr) }.map_err(|e| {
+        dispatch.call("ValuePattern.SetValue", true, || unsafe { value_pat.SetValue(&bstr) }.map_err(|e| {
             uia_error(
                 "intrusive_fallback_required",
                 format!("ValuePattern.SetValue failed: {e}"),
                 "setValue",
             )
-        })?;
+        }))?;
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -873,8 +916,6 @@ mod imp {
         out.insert("action".to_string(), json!("setValue"));
         out.insert("pattern".to_string(), json!("ValuePattern"));
         out.insert("valueLength".to_string(), json!(value.len()));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
     }
@@ -884,6 +925,17 @@ mod imp {
         value: &str,
         timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
+        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+            uia_select_dispatch(target, value, timeout_ms, dispatch)
+        })
+    }
+
+    fn uia_select_dispatch(
+        target: &JsonObject,
+        value: &str,
+        timeout_ms: u64,
+        dispatch: &mut DispatchProgress,
+    ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "select", timeout_ms)?;
@@ -891,24 +943,38 @@ mod imp {
         if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
-            unsafe { sel.Select() }.map_err(|e| {
+            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("SelectionItemPattern.Select failed: {e}"),
                     "select",
                 )
-            })?;
+            }))?;
         } else {
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
                 el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 )
-            } && let Ok(state) = unsafe { ec.CurrentExpandCollapseState() }
-                && (state == ExpandCollapseState_Collapsed
-                    || state == ExpandCollapseState_PartiallyExpanded)
-            {
-                let _ = unsafe { ec.Expand() };
+            } {
+                let state = unsafe { ec.CurrentExpandCollapseState() }.map_err(|e| {
+                    uia_error(
+                        "provider_unavailable",
+                        format!("CurrentExpandCollapseState failed before select: {e}"),
+                        "select",
+                    )
+                })?;
+                if state == ExpandCollapseState_Collapsed
+                    || state == ExpandCollapseState_PartiallyExpanded
+                {
+                    dispatch.call("ExpandCollapsePattern.Expand", true, || unsafe { ec.Expand() }.map_err(|e| {
+                        uia_error(
+                            "intrusive_fallback_required",
+                            format!("ExpandCollapsePattern.Expand failed before select: {e}"),
+                            "select",
+                        )
+                    }))?;
+                }
             }
             // Search child items by name for ComboBox/List containers.
             let walker = unsafe { automation.ControlViewWalker() }
@@ -938,13 +1004,13 @@ mod imp {
                     "select",
                 )
             })?;
-            unsafe { sel.Select() }.map_err(|e| {
+            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("SelectionItemPattern.Select failed: {e}"),
                     "select",
                 )
-            })?;
+            }))?;
         }
 
         let mut out = JsonObject::new();
@@ -955,8 +1021,6 @@ mod imp {
         out.insert("action".to_string(), json!("select"));
         out.insert("pattern".to_string(), json!("SelectionItemPattern"));
         out.insert("valueLength".to_string(), json!(value.len()));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
     }
@@ -991,6 +1055,30 @@ mod imp {
             assert_eq!(err.code, "target_not_found");
             assert_eq!(err.payload["observationCompleted"], json!(false));
             assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+        }
+
+        #[test]
+        fn semantic_actions_fail_before_dispatch_for_an_unresolved_window() {
+            let target = json!({
+                "windowHandleHash": "nonexistent-hwnd-hash", "name": "fixture"
+            }).as_object().cloned().unwrap();
+            for result in [
+                uia_invoke(&target, 50),
+                uia_scroll(&target, "left", 2, 50),
+                uia_set_value(&target, "fixture", 50),
+                uia_select(&target, "fixture", 50),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.payload["route"], json!("uia-semantic"));
+                assert_eq!(err.payload["dispatched"], json!(false));
+                assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"));
+                assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+                assert_eq!(err.payload["verified"], json!(false));
+                assert!(err.payload.contains_key("foregroundPreserved"));
+                assert!(err.payload.contains_key("cursorPreserved"));
+                assert!(!err.message.is_empty());
+            }
         }
 
         #[test]
@@ -1087,44 +1175,47 @@ pub fn uia_find(
 
 #[cfg(not(windows))]
 pub fn uia_invoke(
-    _target: &crate::types::JsonObject,
+    target: &crate::types::JsonObject,
     _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
-    Err(crate::providers::ProviderError::unavailable(
-        "COM IUIAutomation provider is only available on Windows.",
-    ))
+    unavailable_action(target)
 }
 
 #[cfg(not(windows))]
 pub fn uia_scroll(
-    _target: &crate::types::JsonObject,
+    target: &crate::types::JsonObject,
     _direction: &str,
     _amount: usize,
     _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
-    Err(crate::providers::ProviderError::unavailable(
-        "COM IUIAutomation provider is only available on Windows.",
-    ))
+    unavailable_action(target)
 }
 
 #[cfg(not(windows))]
 pub fn uia_set_value(
-    _target: &crate::types::JsonObject,
+    target: &crate::types::JsonObject,
     _value: &str,
     _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
-    Err(crate::providers::ProviderError::unavailable(
-        "COM IUIAutomation provider is only available on Windows.",
-    ))
+    unavailable_action(target)
 }
 
 #[cfg(not(windows))]
 pub fn uia_select(
-    _target: &crate::types::JsonObject,
+    target: &crate::types::JsonObject,
     _value: &str,
     _timeout_ms: u64,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
-    Err(crate::providers::ProviderError::unavailable(
-        "COM IUIAutomation provider is only available on Windows.",
-    ))
+    unavailable_action(target)
+}
+
+#[cfg(not(windows))]
+fn unavailable_action(
+    target: &crate::types::JsonObject,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    super::action_evidence::observe_action(target, "uia-semantic", "uia_api_ack_only", |_| {
+        Err(crate::providers::ProviderError::unavailable(
+            "COM IUIAutomation provider is only available on Windows.",
+        ))
+    })
 }

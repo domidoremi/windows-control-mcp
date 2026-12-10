@@ -1063,12 +1063,13 @@ mod tests {
         use std::time::Duration;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows::Win32::Graphics::Gdi::{COLOR_ACTIVECAPTION, HBRUSH};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::UI::WindowsAndMessaging::{
             CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DispatchMessageW,
             GetCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
             RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WNDCLASSW,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WNDCLASSW,
             WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
         };
         use windows::core::PCWSTR;
@@ -1084,7 +1085,7 @@ mod tests {
         ) -> LRESULT {
             match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
-                | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR => {
+                | WM_MOUSEHWHEEL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR => {
                     if let Some(lock) = EVENTS.get()
                         && let Ok(mut guard) = lock.lock()
                     {
@@ -1192,6 +1193,42 @@ mod tests {
         let hk = bg_hotkey_hwnd(hwnd, &hash, &["Ctrl".to_string(), "A".to_string()]).unwrap();
         assert_eq!(hk.get("backgroundSafe"), Some(&json!(true)));
 
+        // Legacy Maa routing must report queue acknowledgements and deliver the
+        // documented horizontal wheel signs without using the physical pointer.
+        let mut screen_point = POINT { x: 135, y: 55 };
+        assert!(unsafe { ClientToScreen(hwnd, &mut screen_point) }.as_bool());
+        let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.set_target("legacy-maa", json!({
+            "route": "maa", "windowHandleHash": hash,
+            "bounds": { "left": screen_point.x - 10, "top": screen_point.y - 10, "width": 20, "height": 20 }
+        }).as_object().cloned().unwrap());
+        let legacy_input_before = last_input_tick();
+        let legacy_click = runtime.run_tool("action.click", &json!({ "targetId": "legacy-maa" }));
+        let legacy_input_after = last_input_tick();
+        assert_eq!(legacy_click["ok"], json!(true), "{legacy_click:?}");
+        for section in ["data", "evidence"] {
+            assert_eq!(legacy_click[section]["route"], json!("win32-bg-message"));
+            assert_eq!(legacy_click[section]["adapter"], json!("maa"));
+            assert_eq!(legacy_click[section]["dispatched"], json!(true));
+            assert_eq!(legacy_click[section]["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(legacy_click[section]["verified"], json!(false));
+            assert_eq!(legacy_click[section]["backgroundSafe"], json!(true),
+                "legacy click session observation; input ticks: {legacy_input_before:?} -> {legacy_input_after:?}; {legacy_click:?}");
+        }
+        for (direction, amount, dx) in [("left", 1, -120), ("right", 2, 240)] {
+            let input_before = last_input_tick();
+            let result = runtime.run_tool("action.scroll", &json!({
+                "targetId": "legacy-maa", "direction": direction, "amount": amount
+            }));
+            let input_after = last_input_tick();
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            assert_eq!(result["data"]["wheelDelta"]["dx"], json!(dx));
+            assert_eq!(result["evidence"]["dispatchPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert_eq!(result["evidence"]["backgroundSafe"], json!(true),
+                "legacy scroll session observation; input ticks: {input_before:?} -> {input_after:?}; {result:?}");
+        }
+
         // Also verify background screenshot capture (WGC + D3D11 or PrintWindow fallback)
         // does not steal focus.
         let tmp = resources.temp_image("bg-live");
@@ -1228,6 +1265,13 @@ mod tests {
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONDBLCLK));
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_RBUTTONDOWN));
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_MOUSEWHEEL));
+        assert!(recorded.iter().any(|(m, _, l)| *m == WM_LBUTTONDOWN && *l == pack_lparam_xy(135, 55)));
+        for delta in [-120_i16, 240_i16] {
+            assert!(recorded.iter().any(|(m, w, l)| {
+                *m == WM_MOUSEHWHEEL && ((*w >> 16) as u16 as i16) == delta
+                    && *l == pack_lparam_xy(screen_point.x, screen_point.y)
+            }), "legacy horizontal wheel delta {delta} was not received");
+        }
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_KEYDOWN));
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '你' as usize));
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '好' as usize));

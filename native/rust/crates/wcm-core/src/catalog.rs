@@ -370,7 +370,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.click",
             title: "Click Target",
-            description: "Execute a low-impact semantic click when available; otherwise return an explicit fallback error.",
+            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports actual route, primitive acknowledgements and session observations; dispatched is not verified. No automatic intrusive fallback.",
             capability: "action.click",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -390,7 +390,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.scroll",
             title: "Scroll Target",
-            description: "Execute a low-impact semantic scroll when available; otherwise return an explicit fallback error.",
+            description: "Scroll a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports actual route, primitive acknowledgements and session observations; dispatched is not verified. No automatic intrusive fallback.",
             capability: "action.scroll",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -851,7 +851,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
-            description: "Optional semantic set-value action; hidden by default.",
+            description: "Optional UIA/DOM set-value action, hidden by default. Reports dispatch progress and session observations; API acknowledgement does not verify the intended value.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
@@ -869,7 +869,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.select",
             title: "Select",
-            description: "Optional semantic select action; hidden by default.",
+            description: "Optional UIA/DOM select action, hidden by default. Retains partial expansion/selection evidence and session observations; API acknowledgement does not verify the intended selection.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
