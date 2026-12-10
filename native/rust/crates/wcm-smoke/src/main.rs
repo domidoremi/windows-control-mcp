@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Serialize;
-use wcm_smoke::suites::{CoreSmokeOptions, run_core_smoke, run_install_rollback_smoke};
+use wcm_smoke::fixture_window::run_fixture_window;
+use wcm_smoke::suites::{
+    CoreSmokeOptions, run_core_smoke, run_install_rollback_smoke, run_win32_fixture_smoke,
+};
 
 fn print_json<T: Serialize>(value: &T) -> ExitCode {
     match serde_json::to_string_pretty(value) {
@@ -31,6 +34,8 @@ fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
+    eprintln!("  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>]");
+    eprintln!("  windows-control-smoke fixture-window [--title <title>]");
 }
 
 fn run() -> ExitCode {
@@ -102,6 +107,67 @@ fn run() -> ExitCode {
                 Ok(report) => print_json(&report),
                 Err(err) => {
                     eprintln!("smoke install-rollback: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "win32-fixture" => {
+            let mut opts = CoreSmokeOptions::default();
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--root" => match next_arg(rest, &mut idx, "--root") {
+                        Ok(v) => opts.root = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--server-bin" => match next_arg(rest, &mut idx, "--server-bin") {
+                        Ok(v) => opts.server_bin = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("unknown argument for win32-fixture: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 1;
+            }
+            match run_win32_fixture_smoke(opts) {
+                Ok(report) => print_json(&report),
+                Err(err) => {
+                    eprintln!("smoke win32-fixture: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "fixture-window" => {
+            let mut title = "Windows Control MCP Rust Smoke".to_owned();
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--title" => match next_arg(rest, &mut idx, "--title") {
+                        Ok(v) => title = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("unknown argument for fixture-window: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 1;
+            }
+            match run_fixture_window(&title) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("fixture-window: {err}");
                     ExitCode::from(1)
                 }
             }

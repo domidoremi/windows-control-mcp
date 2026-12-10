@@ -1,5 +1,10 @@
+use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -395,6 +400,166 @@ fn run_install_rollback_inner(
         ok: true,
         suite: "install-rollback".to_owned(),
         server: "local-devinstall".to_owned(),
+        duration_ms: started.elapsed().as_millis(),
+        step_count: steps.len(),
+        steps,
+    })
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
+    let started = Instant::now();
+    let exe = env::current_exe().map_err(|e| format!("resolve smoke exe: {e}"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let title = format!("WcmRustSmokeFixture-{}-{nanos}", std::process::id());
+
+    let mut fixture = Command::new(&exe)
+        .args(["fixture-window", "--title", &title])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn fixture-window: {e}"))?;
+    let fixture_stdout = fixture
+        .stdout
+        .take()
+        .ok_or_else(|| "fixture-window stdout unavailable".to_owned())?;
+    let _guard = ChildGuard(fixture);
+
+    let mut reader = BufReader::new(fixture_stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .map_err(|e| format!("read fixture-window READY: {e}"))?;
+    if ready_line.trim() != "READY" {
+        return Err(format!("fixture-window did not report READY, got: {ready_line:?}"));
+    }
+    thread::sleep(Duration::from_millis(120));
+
+    let mut client = McpStdioClient::spawn(
+        options.root.as_deref(),
+        options.server_bin.as_deref(),
+        &[("WINDOWS_CONTROL_MCP_PROFILE", "desktop-auto")],
+    )?;
+    let server_desc = client.server_desc.clone();
+    let mut steps = Vec::new();
+
+    let _ = client.initialize()?;
+
+    // 1. Locate fixture window via window.list
+    let t0 = Instant::now();
+    let list_resp = client.tools_call(
+        "window.list",
+        json!({
+            "limit": 200,
+            "evidenceLevel": "standard"
+        }),
+    )?;
+    let list_sc = structured_content(&list_resp, "window.list(fixture)")?;
+    let handle_hash = list_sc
+        .pointer("/data/windows")
+        .and_then(Value::as_array)
+        .and_then(|windows| {
+            windows.iter().find_map(|w| {
+                let w_title = w.get("title").and_then(Value::as_str)?;
+                if w_title == title {
+                    w.get("handleHash").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| format!("fixture window not found in window.list: {list_sc}"))?
+        .to_owned();
+    steps.push(SmokeStep {
+        name: "win32.window.list".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(json!({ "handleHash": handle_hash })),
+    });
+
+    // 2. Capture screenshot of fixture window
+    let t0 = Instant::now();
+    let shot_resp = client.tools_call(
+        "screenshot.capture",
+        json!({
+            "windowHandleHash": handle_hash,
+            "evidenceLevel": "standard"
+        }),
+    )?;
+    let shot_sc = structured_content(&shot_resp, "screenshot.capture(fixture)")?;
+    if shot_sc.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("screenshot.capture failed on fixture window: {shot_sc}"));
+    }
+    steps.push(SmokeStep {
+        name: "win32.screenshot.capture".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: shot_sc.pointer("/data/captureMethod").cloned(),
+    });
+
+    // 3. Resolve child button via COM IUIAutomation
+    let t0 = Instant::now();
+    let resolve_resp = client.tools_call(
+        "target.resolve",
+        json!({
+            "kind": "uia",
+            "query": {
+                "windowHandleHash": handle_hash,
+                "name": "Smoke Invoke",
+                "controlType": "Button"
+            },
+            "evidenceLevel": "standard"
+        }),
+    )?;
+    let resolve_sc = structured_content(&resolve_resp, "target.resolve(uia)")?;
+    let target_id = resolve_sc
+        .pointer("/data/targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("COM IUIAutomation failed to resolve Smoke Invoke button: {resolve_sc}"))?
+        .to_owned();
+    steps.push(SmokeStep {
+        name: "uia.target.resolve".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(json!({ "targetId": target_id })),
+    });
+
+    // 4. Invoke child button via COM InvokePattern
+    let t0 = Instant::now();
+    let click_resp = client.tools_call(
+        "action.click",
+        json!({
+            "targetId": target_id,
+            "evidenceLevel": "standard"
+        }),
+    )?;
+    let click_sc = structured_content(&click_resp, "action.click(uia)")?;
+    if click_sc.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("COM IUIAutomation action.click failed: {click_sc}"));
+    }
+    steps.push(SmokeStep {
+        name: "uia.action.click".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: None,
+    });
+
+    Ok(SmokeReport {
+        ok: true,
+        suite: "win32-fixture".to_owned(),
+        server: server_desc,
         duration_ms: started.elapsed().as_millis(),
         step_count: steps.len(),
         steps,

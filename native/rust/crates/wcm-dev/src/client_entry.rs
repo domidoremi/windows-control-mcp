@@ -48,7 +48,8 @@ pub fn default_root() -> PathBuf {
 }
 
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
-    let mut current = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let raw = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let mut current = strip_extended_prefix(&raw);
     loop {
         if current.join("native").join("rust").join("Cargo.toml").is_file() {
             return Some(current);
@@ -56,6 +57,15 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
         if !current.pop() {
             return None;
         }
+    }
+}
+
+fn strip_extended_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
     }
 }
 
