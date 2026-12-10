@@ -199,11 +199,28 @@ pub fn full_capability_matrix() -> JsonObject {
 /// Virtual Desktop membership metadata for a window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualDesktopInfo {
-    pub on_current_desktop: bool,
+    pub on_current_desktop: Option<bool>,
     pub desktop_id: Option<String>,
+    pub query_errors: Vec<JsonObject>,
 }
 
 impl VirtualDesktopInfo {
+    #[cfg(any(windows, test))]
+    fn from_query_results(
+        membership: Result<bool, JsonObject>, desktop_id: Result<Option<String>, JsonObject>,
+    ) -> Self {
+        let mut query_errors = Vec::new();
+        let on_current_desktop = match membership {
+            Ok(value) => Some(value),
+            Err(error) => { query_errors.push(error); None }
+        };
+        let desktop_id = match desktop_id {
+            Ok(value) => value,
+            Err(error) => { query_errors.push(error); None }
+        };
+        Self { on_current_desktop, desktop_id, query_errors }
+    }
+
     pub fn to_json(&self) -> JsonObject {
         let mut obj = JsonObject::new();
         obj.insert(
@@ -211,6 +228,9 @@ impl VirtualDesktopInfo {
             json!(self.on_current_desktop),
         );
         obj.insert("desktopId".to_string(), json!(self.desktop_id));
+        obj.insert("queryComplete".to_string(), json!(self.query_errors.is_empty()));
+        obj.insert("queryErrors".to_string(), json!(self.query_errors));
+        obj.insert("verified".to_string(), json!(false));
         obj
     }
 }
@@ -268,18 +288,18 @@ mod win_vd {
     }
 
     impl ComScope {
-        fn enter() -> Option<Self> {
+        fn enter() -> Result<Self, String> {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() {
-                Some(Self {
+                Ok(Self {
                     should_uninit: true,
                 })
             } else if hr == RPC_E_CHANGED_MODE {
-                Some(Self {
+                Ok(Self {
                     should_uninit: false,
                 })
             } else {
-                None
+                Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
             }
         }
     }
@@ -293,20 +313,32 @@ mod win_vd {
     }
 
     fn create_vdm() -> Result<(ComScope, IVirtualDesktopManager), String> {
-        let scope = ComScope::enter().ok_or_else(|| "CoInitializeEx failed".to_string())?;
+        let scope = ComScope::enter()?;
         let mgr: IVirtualDesktopManager =
             unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|err| format!("CoCreateInstance(VirtualDesktopManager) failed: {err}"))?;
         Ok((scope, mgr))
     }
 
-    pub fn query_window_virtual_desktop(hwnd: HWND) -> Option<VirtualDesktopInfo> {
-        let (_scope, mgr) = create_vdm().ok()?;
+    pub fn query_window_virtual_desktop(hwnd: HWND) -> VirtualDesktopInfo {
+        let (_scope, mgr) = match create_vdm() {
+            Ok(manager) => manager,
+            Err(message) => {
+                return VirtualDesktopInfo {
+                    on_current_desktop: None, desktop_id: None,
+                    query_errors: vec![json!({
+                        "operation": "create_virtual_desktop_manager", "message": message,
+                    }).as_object().cloned().unwrap_or_default()],
+                };
+            }
+        };
         let on_current = unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd) }
-            .ok()
-            .map(|b| b.as_bool())
-            .unwrap_or(true);
-        let desktop_id = unsafe { mgr.GetWindowDesktopId(hwnd) }.ok().and_then(|guid| {
+            .map(|value| value.as_bool())
+            .map_err(|error| json!({
+                "operation": "IsWindowOnCurrentVirtualDesktop", "message": error.to_string(),
+                "hresult": format!("0x{:08X}", error.code().0 as u32),
+            }).as_object().cloned().unwrap_or_default());
+        let desktop_id = unsafe { mgr.GetWindowDesktopId(hwnd) }.map(|guid| {
             if guid == GUID::zeroed() {
                 None
             } else {
@@ -314,11 +346,11 @@ mod win_vd {
                     guid.data1, guid.data2, guid.data3, guid.data4,
                 ))
             }
-        });
-        Some(VirtualDesktopInfo {
-            on_current_desktop: on_current,
-            desktop_id,
-        })
+        }).map_err(|error| json!({
+            "operation": "GetWindowDesktopId", "message": error.to_string(),
+            "hresult": format!("0x{:08X}", error.code().0 as u32),
+        }).as_object().cloned().unwrap_or_default());
+        VirtualDesktopInfo::from_query_results(on_current, desktop_id)
     }
 
     pub fn move_window_to_virtual_desktop(
@@ -377,6 +409,47 @@ pub use win_vd::{move_window_to_virtual_desktop, query_window_virtual_desktop};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_desktop_failures_remain_unknown_without_erasing_independent_metadata() {
+        let membership_error = json!({
+            "operation": "IsWindowOnCurrentVirtualDesktop", "hresult": "0x80004005",
+        }).as_object().cloned().unwrap();
+        let id_error = json!({
+            "operation": "GetWindowDesktopId", "hresult": "0x80070057",
+        }).as_object().cloned().unwrap();
+        let partial = VirtualDesktopInfo::from_query_results(
+            Err(membership_error.clone()), Ok(Some("known-desktop".to_string())),
+        ).to_json();
+        assert_eq!(partial["onCurrentDesktop"], Value::Null);
+        assert_eq!(partial["desktopId"], json!("known-desktop"));
+        assert_eq!(partial["queryComplete"], json!(false));
+        assert_eq!(partial["queryErrors"], json!([membership_error.clone()]));
+        assert_eq!(partial["verified"], json!(false));
+        let failed = VirtualDesktopInfo::from_query_results(
+            Err(membership_error.clone()), Err(id_error.clone()),
+        ).to_json();
+        assert_eq!(failed["onCurrentDesktop"], Value::Null);
+        assert_eq!(failed["desktopId"], Value::Null);
+        assert_eq!(failed["queryErrors"], json!([membership_error, id_error]));
+        let known_other = VirtualDesktopInfo::from_query_results(Ok(false), Ok(None)).to_json();
+        assert_eq!(known_other["onCurrentDesktop"], json!(false));
+        assert_eq!(known_other["queryComplete"], json!(true));
+        assert_eq!(known_other["queryErrors"], json!([]));
+        let partial_id = VirtualDesktopInfo::from_query_results(Ok(false), Err(
+            json!({"operation": "GetWindowDesktopId", "hresult": "0x80070057"})
+                .as_object().cloned().unwrap(),
+        )).to_json();
+        assert_eq!(partial_id["onCurrentDesktop"], json!(false));
+        assert_eq!(partial_id["desktopId"], Value::Null);
+        assert_eq!(partial_id["queryComplete"], json!(false));
+        let current = VirtualDesktopInfo::from_query_results(
+            Ok(true), Ok(Some("current-desktop".to_string())),
+        ).to_json();
+        assert_eq!(current["onCurrentDesktop"], json!(true));
+        assert_eq!(current["queryComplete"], json!(true));
+        assert_eq!(current["verified"], json!(false));
+    }
 
     #[test]
     fn classify_ui_framework_identifies_major_windows_11_stacks() {

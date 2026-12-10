@@ -13,7 +13,7 @@ impl SessionSnapshot {
     pub fn capture() -> Self {
         #[cfg(windows)]
         {
-            let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
+            // Cursor sampling owns its thread DPI scope; observation must not set the host process default.
             let foreground = foreground_hwnd_raw();
             Self {
                 foreground: (foreground != 0).then_some(foreground),
@@ -109,7 +109,7 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+        EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
         IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -199,8 +199,10 @@ mod imp {
     }
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
-        let mut pt = POINT::default();
-        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+        dpi::with_per_monitor_v2(|| {
+            let mut pt = POINT::default();
+            unsafe { GetPhysicalCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+        }).flatten()
     }
 
     pub fn foreground_hwnd_raw() -> isize {
@@ -288,9 +290,8 @@ mod imp {
             "frameworkCapabilities".to_string(),
             Value::Object(isolation::framework_capabilities(framework)),
         );
-        if let Some(vd) = isolation::query_window_virtual_desktop(hwnd) {
-            obj.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
-        }
+        let vd = isolation::query_window_virtual_desktop(hwnd);
+        obj.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
         obj.insert(
             "bounds".to_string(),
             Value::Object(dwm_rect.to_bounds_object()),
@@ -685,9 +686,8 @@ mod imp {
         };
         let mut data = isolation::move_window_to_virtual_desktop(hwnd, desktop_id)?;
         data.insert("windowHandleHash".to_string(), json!(window_handle_hash));
-        if let Some(vd) = isolation::query_window_virtual_desktop(hwnd) {
-            data.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
-        }
+        let vd = isolation::query_window_virtual_desktop(hwnd);
+        data.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
         Ok(data)
     }
 }
@@ -767,6 +767,77 @@ pub fn window_move_to_virtual_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_cursor_samples_restore_an_unaware_host_without_moving_the_cursor() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+            GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetPhysicalCursorPos};
+
+        struct HostDpi(DPI_AWARENESS_CONTEXT);
+        impl Drop for HostDpi {
+            fn drop(&mut self) {
+                let _ = unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+        let previous = unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        };
+        assert!(!previous.0.is_null());
+        let host = HostDpi(previous);
+        let read_point = || {
+            let mut point = POINT::default();
+            unsafe { GetPhysicalCursorPos(&mut point) }.unwrap();
+            (point.x, point.y)
+        };
+        let read_input_tick = || {
+            let mut input = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                ..Default::default()
+            };
+            assert!(unsafe { GetLastInputInfo(&mut input) }.as_bool());
+            input.dwTime
+        };
+        let physical_before = read_point();
+        let foreground_before = unsafe { GetForegroundWindow() };
+        assert!(!foreground_before.0.is_null());
+        let input_before = read_input_tick();
+        assert!(!unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE)
+        }.0.is_null());
+        let host_point = read_point();
+        let normalized_snapshot = SessionSnapshot::capture();
+        let normalized = normalized_snapshot.cursor;
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+        }.as_bool(), "sampling changed the unaware host context");
+        assert!(!unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        }.0.is_null());
+        let physical_after = read_point();
+        let foreground_after = unsafe { GetForegroundWindow() };
+        let input_after = read_input_tick();
+        eprintln!(
+            "Cursor sampler acceptance: host raw={host_point:?}; normalized={normalized:?}; PMv2 physical {physical_before:?} -> {physical_after:?}; foreground {foreground_before:?} -> {foreground_after:?}; input ticks {input_before} -> {input_after}."
+        );
+        assert_eq!(normalized_snapshot.foreground, Some(foreground_before.0 as isize));
+        assert_eq!(normalized, Some(physical_before));
+        assert_eq!(physical_after, physical_before, "physical cursor endpoints changed");
+        assert_eq!(foreground_after, foreground_before, "foreground endpoints changed");
+        assert_eq!(input_after, input_before, "input tick changed during cursor sampling");
+        drop(host);
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous)
+        }.as_bool(), "original host context was not restored");
+    }
 
     #[test]
     fn session_observations_require_samples_and_preserve_changed_state() {

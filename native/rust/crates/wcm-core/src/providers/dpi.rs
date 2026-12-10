@@ -123,8 +123,8 @@ mod imp {
     use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-        SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+        SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
@@ -146,6 +146,44 @@ mod imp {
                 "host_inherited"
             }
         })
+    }
+
+    struct ThreadDpiScope {
+        previous: DPI_AWARENESS_CONTEXT,
+        restore_pending: bool,
+    }
+
+    impl ThreadDpiScope {
+        fn enter() -> Option<Self> {
+            let previous = unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+            if previous.0.is_null() {
+                None
+            } else {
+                Some(Self { previous, restore_pending: true })
+            }
+        }
+
+        fn restore(mut self) -> bool {
+            // A failed explicit restore must not trigger a silent second attempt in Drop.
+            self.restore_pending = false;
+            !unsafe { SetThreadDpiAwarenessContext(self.previous) }.0.is_null()
+        }
+    }
+
+    impl Drop for ThreadDpiScope {
+        fn drop(&mut self) {
+            if self.restore_pending {
+                let _ = unsafe { SetThreadDpiAwarenessContext(self.previous) };
+            }
+        }
+    }
+
+    pub(crate) fn with_per_monitor_v2<T>(operation: impl FnOnce() -> T) -> Option<T> {
+        let scope = ThreadDpiScope::enter()?;
+        let value = operation();
+        scope.restore().then_some(value)
     }
 
     /// Query the effective DPI for `hwnd`, defaulting to 96 if unavailable.
@@ -223,6 +261,57 @@ mod imp {
             None
         }
     }
+
+    #[cfg(test)]
+    mod thread_context_tests {
+        use super::*;
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE, GetThreadDpiAwarenessContext,
+        };
+
+        fn is_unaware() -> bool {
+            unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_UNAWARE,
+                )
+            }.as_bool()
+        }
+
+        #[test]
+        fn scoped_thread_dpi_restores_the_host_after_success_missing_value_and_unwind() {
+            let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+            assert!(!previous.0.is_null());
+            let host = ThreadDpiScope { previous, restore_pending: true };
+            assert!(is_unaware());
+            let sampled = with_per_monitor_v2(|| unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+            }.as_bool());
+            assert_eq!(sampled, Some(true));
+            assert!(is_unaware());
+            assert_eq!(with_per_monitor_v2(|| None::<()>).flatten(), None);
+            assert!(is_unaware());
+            let unwind = std::panic::catch_unwind(|| {
+                with_per_monitor_v2::<()>(|| panic!("controlled DPI scope unwind"))
+            });
+            assert!(unwind.is_err());
+            assert!(is_unaware());
+            assert!(host.restore());
+        }
+
+        #[test]
+        fn invalid_thread_dpi_restore_is_rejected_without_changing_the_host_context() {
+            let before = unsafe { GetThreadDpiAwarenessContext() };
+            let invalid = ThreadDpiScope {
+                previous: DPI_AWARENESS_CONTEXT::default(), restore_pending: true,
+            };
+            assert!(!invalid.restore());
+            assert!(unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), before)
+            }.as_bool());
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -230,6 +319,9 @@ pub use imp::{
     client_rect_in_screen, client_to_screen_point, dwm_extended_frame_bounds,
     ensure_per_monitor_v2_dpi_awareness, screen_to_client_point, window_dpi,
 };
+
+#[cfg(windows)]
+pub(crate) use imp::with_per_monitor_v2;
 
 #[cfg(not(windows))]
 pub fn ensure_per_monitor_v2_dpi_awareness() -> &'static str {
