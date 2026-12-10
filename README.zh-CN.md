@@ -12,7 +12,7 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 - `crates/wcm-core`：实现 34 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
   - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），统一 Per-Monitor V2 DPI 与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
   - **后台输入与语义控制**：`action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、依赖应用支持的键鼠消息原语（`bg_input`）、COM `IUIAutomation` 模式及本地回环 CDP `Input.*` 与 DOM 选择器分发。Provider 确认不等于预期结果已验证。
-  - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`）、有界的窗口/帧差分及显式选择的原生 UIA 结构/属性事件（`observe.start` / `observe.snapshot` / `observe.events`）。`waitFor` 尚未使用原生事件唤醒。
+  - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`，可显式复用会话的 UIA 信号唤醒）、有界的窗口/帧差分及显式选择的原生 UIA 结构/属性事件（`observe.start` / `observe.snapshot` / `observe.events`）。
   - **虚拟桌面元数据与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。尚未实现独立输入桌面或隔离会话执行平面。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）：实现 JSON-RPC 2.0 stdio MCP 服务端（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 校验、`outputSchema`、`structuredContent`、`annotations`）。
 - `crates/wcm-agent`（`windows-control-agent`）：实现可选本地 HTTP Agent（`127.0.0.1:43127`，`/health`、`/tools`、`/call` + Bearer 鉴权）与 `start` / `status` / `stop` / `serve` 生命周期管理，使用原生 Win32 `OpenProcess` + `GetExitCodeProcess` 检测进程存活。
@@ -57,7 +57,12 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 - `observe.start(includeUiaEvents=true)` 必须通过 `windowHandleHash` 或 `hints.windowHandleHash` 指定目标；直接参数优先。订阅仅覆盖该目标的 UIA 子树，不回退到桌面根、不唤醒窗口、不使用系统输入。默认 `includeUiaEvents=false` 不创建事件线程。注册失败返回原始错误、实际 `route="uia-native-events"` 和会话／最小化状态观测，不静默回退。
 - 原生 UIA 注册使用按需创建、进程共享的单个 MTA 线程；全部 Add/Remove 在该线程执行。最多保留 64 个注册目标和 64 条待处理命令，启动及命令确认期限为 2 秒，不能强制中止 COM 调用。启动失败在进程内缓存；健康查询不得另起线程重试。线程在最后一个订阅关闭后仍保留至进程退出；`provider.health` 返回注册／清理状态、`inFlightCommand` 和已停止的线程状态，`heavyProvidersAutoStarted=false` 与已启动的驻留线程状态分开报告。
 - 原生回调仅写入最多 256 条信号的缓冲区，不读取 UIA 树、发送者属性、属性值或 runtime ID。事件为 `uia_structure_changed` / `uia_property_changed`，属性范围为 Name、IsEnabled、IsOffscreen、ValueValue；`eventSource="uia-native"`、时间戳为本机收到回调的时间、`verified=false`。`nativeEventsComplete=false` 和 `propertyValuesCaptured=false` 保持不变；事件到达不证明状态改变，未收到事件也不证明没有变化或内容不存在。溢出计入 `eventsDropped`。
-- `observe.snapshot` / `observe.events` 即使 `refresh=false` 也合并原生缓冲，返回统一事件序号、`nativeEventRoute` 和前台／光标端点观测，不新增 UIA 树扫描、截图或 OCR。仅合并信号不得更新此前窗口采样的 `lastRefreshedAt`。`observe.waitFor` 仍使用请求驱动的条件读取，不是原生事件触发的等待。
+- `observe.snapshot` / `observe.events` 即使 `refresh=false` 也合并原生缓冲，返回统一事件序号、`nativeEventRoute` 和前台／光标端点观测，不新增 UIA 树扫描、截图或 OCR。仅合并信号不得更新此前窗口采样的 `lastRefreshedAt`。
+- `observe.waitFor(window_present/window_absent)` 指定窗口哈希时使用 `route="win32-window-query"`：先筛选句柄，再读取元数据，并保留其他选择条件。`count` 统计哈希筛选后的候选窗口，不是全部窗口；未指定哈希时保留 `win32-window-list`。两条路由均限定可见顶层窗口；枚举失败或截断不得证明不存在。
+- `observe.waitFor(sessionId=...)` 显式复用存活的 `observe.start(includeUiaEvents=true)` 订阅，仅支持 `uia_present` / `uia_absent`。查询使用会话的目标窗口；目标不一致、条件不支持、会话缺失或没有原生订阅时返回错误，不回退。不提供 `sessionId` 保留间隔轮询。信号只唤醒独立的 UIA 条件读取，事件到达不得直接满足条件。
+- 原生等待将信号合并至前次读取结束后至少 `intervalMs`（默认 200 ms，范围 50–2000）；即使没有信号，也按 `eventFallbackMs` 定期复查（默认 2000 ms，范围 50–10000，必须不小于 `intervalMs`）。`intervalMs` 不作为 UIA 扫描预算：每次扫描固定使用 `min(timeoutMs, 800)` ms，提供者最低预算为 50 ms；不完整扫描直接返回失败，不据此判定内容不存在。每次同步读取后检查整体期限，迟到的匹配不得满足条件。等待不新增订阅、不唤醒窗口、不消费会话事件队列（`nativeEventsConsumed=false`）；接收游标与 Runtime 分页序号独立。stop、TTL 或驱逐以 `observation_cancelled` 取消等待；缓冲失败保留原错误，同步 UIA 调用仍不能强制取消。
+- 并发 stop 必须调用同一 Runtime 或 HTTP Agent 实例。stdio 服务串行处理调用，同一连接排队的 stop 不会中断正在执行的等待；TTL 取消不依赖请求派发。MCP 错误 Schema 包含 `observation_cancelled` 和 `timeout`。
+- 等待结果返回 `waitRoute`、`nativeEventWakeups`、`periodicRechecks`、`lastWakeReason`、原生注册状态、最小化状态和前台／光标端点。`uia-native-events-with-periodic-recheck` 与 `interval-polling` 分开报告；后续状态样本不得覆盖原生失败快照，变化保留在 `nativeUiaEventsAfterWait`。较窄的 Provider 区间保留在 `providerObservation`，不同的原生等待区间保留在 `waitObservation`。信号唤醒和条件匹配均不验证此前动作或其原因。
 - `observe.stop` 先取消回调，再等待两个 handler 分别移除；成功确认后才删除 Runtime 缓冲。失败保留存活 session，支持显式重试 stop；TTL、驱逐和最终 lease 释放同样取消迟到回调并安排清理。`callbacksCancelled=true` 不证明 handler 已释放；`cleanupAttempts` / `cleanupAcknowledgements`、`pendingHandlerCount`、有界诊断和 `cleanupPendingTargets` 必须保留。移除失败的注册仍占容量；没有存活 session 的待清理注册或失败的线程启动须重启进程恢复，不调用进程级 `RemoveAllEventHandlers`。
 - Runtime 存储失败返回 `sessionStored=false`，不得报告 session 创建成功；已创建的原生订阅在状态写锁外清理，并保留清理结果。容量驱逐必须保留新创建的 session，即使它的 TTL 比既有 session 短。
 - 并发调用中晚到的旧观测不得覆盖更新的帧基线或窗口摘要，必须记录 `frame_observation_discarded` / `window_observation_discarded`；`windowRefreshApplied=false` 表示未应用该次窗口刷新。被丢弃的帧尝试仍计入捕获预算。
@@ -147,7 +152,7 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 
-原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消，以及无需工作线程再次发布即可读取的清理健康状态。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
+原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。原生等待检查信号后的独立预期状态读取、不发事件的变更通过定期复查匹配、无关信号必须超时、保留分页事件，以及 stop／TTL 取消。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消、实时清理健康状态、接收／等待竞态、信号合并和无信号的通知。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
