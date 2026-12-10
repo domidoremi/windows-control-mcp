@@ -12,6 +12,7 @@ pub mod maa;
 pub mod ocr;
 pub mod screenshot;
 pub mod uia;
+pub mod vision;
 pub mod wgc;
 pub mod window;
 

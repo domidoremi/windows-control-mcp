@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::providers::{bg_input, dom, input, maa, ocr, uia};
+use crate::providers::{bg_input, dom, input, maa, ocr, uia, vision};
 use crate::result::{failure, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -121,6 +121,54 @@ impl Runtime {
                         started_at,
                         &err,
                         "Verify windowHandleHash and query.text; ensure the window is not minimized.",
+                    ),
+                }
+            }
+            "image" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                match vision::image_find_in_window(&query) {
+                    Ok(payload) => {
+                        let target = payload
+                            .get("target")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        let target_id = target
+                            .get("targetId")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("image:{}", trace_id()));
+                        self.set_target(target_id.clone(), target.clone());
+
+                        let mut data = JsonObject::new();
+                        data.insert("targetId".to_string(), json!(target_id));
+                        data.insert("kind".to_string(), json!("image"));
+                        data.insert("target".to_string(), Value::Object(target));
+                        for key in ["score", "captureRoute", "latencyMs"] {
+                            if let Some(v) = payload.get(key) {
+                                data.insert(key.to_string(), v.clone());
+                            }
+                        }
+                        let mut ev = JsonObject::new();
+                        ev.insert("provider".to_string(), json!("windows-rust"));
+                        ev.insert("mode".to_string(), json!("rust-image-template"));
+                        ev.insert("route".to_string(), json!("image-template"));
+                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        if let Some(cr) = payload.get("captureRoute") {
+                            ev.insert("captureRoute".to_string(), cr.clone());
+                        }
+                        success(tool, started_at, data, ev)
+                    }
+                    Err(err) => self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &err,
+                        "Verify windowHandleHash and query.templateBase64/templatePath; lower minScore if needed.",
                     ),
                 }
             }

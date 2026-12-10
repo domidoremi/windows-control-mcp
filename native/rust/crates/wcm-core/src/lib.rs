@@ -48,19 +48,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exact_32_tools_and_profile_gates() {
+    fn catalog_has_exact_33_tools_and_profile_gates() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 32);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 17);
+        assert_eq!(catalog.len(), 33);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 18);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
         assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query"]);
 
         let manual = RuntimeEnv::new();
-        assert_eq!(list_visible_tool_definitions(&manual).len(), 17);
+        assert_eq!(list_visible_tool_definitions(&manual).len(), 18);
 
         let mut desktop = RuntimeEnv::new();
         desktop.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "desktop-auto".to_string());
-        assert_eq!(list_visible_tool_definitions(&desktop).len(), 23);
+        assert_eq!(list_visible_tool_definitions(&desktop).len(), 24);
 
         let mut dev_auto = RuntimeEnv::new();
         dev_auto.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
@@ -68,11 +68,11 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(dev_names.len(), 31);
+        assert_eq!(dev_names.len(), 32);
         assert!(!dev_names.contains(&"audit.query"));
 
         dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
-        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 32);
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 33);
     }
 
     #[test]
@@ -407,5 +407,39 @@ mod tests {
         assert_eq!(adm["data"]["elevated"], json!(false));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn observe_wait_for_validates_and_evaluates_window_conditions() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+
+        let invalid = runtime.run_tool(
+            "observe.waitFor",
+            &json!({ "condition": "not_a_condition", "timeoutMs": 100 }),
+        );
+        assert_eq!(invalid.get("ok"), Some(&json!(false)));
+
+        let absent = runtime.run_tool(
+            "observe.waitFor",
+            &json!({
+                "condition": "window_absent",
+                "windowHandleHash": "0000000000000000",
+                "timeoutMs": 300,
+                "intervalMs": 50
+            }),
+        );
+        assert_eq!(absent.get("ok"), Some(&json!(true)));
+        assert_eq!(absent["data"]["matched"], json!(true));
+        assert_eq!(absent["evidence"]["backgroundSafe"], json!(true));
+
+        let img_missing = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "image",
+                "query": { "windowHandleHash": "0000000000000000" }
+            }),
+        );
+        assert_eq!(img_missing.get("ok"), Some(&json!(false)));
+        assert_eq!(img_missing["error"]["code"], json!("validation_failed"));
     }
 }

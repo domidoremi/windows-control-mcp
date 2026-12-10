@@ -20,6 +20,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "observe.snapshot",
     "observe.events",
     "observe.stop",
+    "observe.waitFor",
     "automation.step",
     "target.resolve",
     "target.preview",
@@ -233,6 +234,37 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({ "sessionId": { "type": "string" } }),
                 &["sessionId"],
+            ),
+        },
+        ToolDefinition {
+            name: "observe.waitFor",
+            title: "Wait For Condition",
+            description: "Wait for a background-safe UI, visual, frame-diff, or window condition without stealing focus.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "condition": {
+                        "type": "string",
+                        "enum": [
+                            "text_present", "text_absent",
+                            "image_present", "image_absent",
+                            "frame_changed",
+                            "uia_present", "uia_absent",
+                            "window_present", "window_absent"
+                        ]
+                    },
+                    "windowHandleHash": { "type": "string" },
+                    "query": { "type": "object", "additionalProperties": true },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 30000, "default": 3000 },
+                    "intervalMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 200 },
+                    "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01 },
+                    "channelThreshold": { "type": "number", "minimum": 1, "maximum": 255, "default": 16 }
+                }),
+                &["condition"],
             ),
         },
         ToolDefinition {

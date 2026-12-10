@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -8,7 +9,7 @@ use crate::catalog::{
     is_trusted_full_auto, list_profile_gate_manifests, profile_gate_manifest,
     resolve_automation_profile,
 };
-use crate::providers::{dom, maa};
+use crate::providers::{bounds_object, dom, maa, ocr, screenshot, uia, vision, window};
 use crate::result::{failure, now_ms, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -367,4 +368,387 @@ impl Runtime {
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, evidence)
     }
+
+    pub(super) fn observe_wait_for(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let condition = args
+            .get("condition")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !matches!(
+            condition,
+            "text_present"
+                | "text_absent"
+                | "image_present"
+                | "image_absent"
+                | "frame_changed"
+                | "uia_present"
+                | "uia_absent"
+                | "window_present"
+                | "window_absent"
+        ) {
+            return self.validation_failure(
+                tool,
+                started_at,
+                "observe.waitFor requires a valid condition.",
+            );
+        }
+
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(3000)
+            .clamp(50, 30000);
+        let interval_ms = args
+            .get("intervalMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(50, 2000);
+        let min_change_ratio = args
+            .get("minChangeRatio")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.01)
+            .clamp(0.0001, 1.0);
+        let channel_threshold = args
+            .get("channelThreshold")
+            .and_then(Value::as_u64)
+            .unwrap_or(16)
+            .clamp(1, 255) as u8;
+
+        let mut query = args
+            .get("query")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(hash) = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            && !query.contains_key("windowHandleHash")
+        {
+            query.insert("windowHandleHash".to_string(), json!(hash));
+        }
+        let window_hash = query
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let start_inst = Instant::now();
+        let deadline = start_inst + Duration::from_millis(timeout_ms);
+        let mut attempts: u64 = 0;
+
+        if condition == "frame_changed" {
+            if window_hash.is_empty() {
+                return self.validation_failure(
+                    tool,
+                    started_at,
+                    "observe.waitFor(condition=frame_changed) requires windowHandleHash.",
+                );
+            }
+            #[cfg(windows)]
+            {
+                let baseline = match screenshot::capture_window_rgba(&window_hash) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        return self.windows_provider_failure(
+                            tool,
+                            started_at,
+                            &err,
+                            "Ensure windowHandleHash refers to a live, non-minimized window.",
+                        );
+                    }
+                };
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
+                    attempts += 1;
+                    let current = match screenshot::capture_window_rgba(&window_hash) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Target window became unavailable while waiting for frame change.",
+                            );
+                        }
+                    };
+                    let resized = current.width != baseline.width || current.height != baseline.height;
+                    let diff = if resized {
+                        vision::FrameDiff {
+                            changed_pixels: (current.width as u64) * (current.height as u64),
+                            sampled_pixels: (current.width as u64) * (current.height as u64),
+                            changed_ratio: 1.0,
+                            mean_abs_diff: 255.0,
+                            changed_bounds: Some((0, 0, current.width, current.height)),
+                        }
+                    } else {
+                        vision::compute_frame_diff(
+                            &baseline.rgba,
+                            &current.rgba,
+                            current.width,
+                            current.height,
+                            channel_threshold,
+                        )
+                    };
+                    if resized || diff.changed_ratio >= min_change_ratio {
+                        let mut data = JsonObject::new();
+                        data.insert("condition".to_string(), json!(condition));
+                        data.insert("matched".to_string(), json!(true));
+                        data.insert("attempts".to_string(), json!(attempts));
+                        data.insert("elapsedMs".to_string(), json!(start_inst.elapsed().as_millis() as u64));
+                        data.insert("resized".to_string(), json!(resized));
+                        data.insert("captureRoute".to_string(), json!(current.route));
+                        let mut diff_obj = JsonObject::new();
+                        diff_obj.insert("changedPixels".to_string(), json!(diff.changed_pixels));
+                        diff_obj.insert("sampledPixels".to_string(), json!(diff.sampled_pixels));
+                        diff_obj.insert("changedRatio".to_string(), json!(diff.changed_ratio));
+                        diff_obj.insert("meanAbsDiff".to_string(), json!(diff.mean_abs_diff));
+                        if let Some((bx, by, bw, bh)) = diff.changed_bounds {
+                            diff_obj.insert(
+                                "changedBounds".to_string(),
+                                Value::Object(bounds_object(
+                                    bx as i32,
+                                    by as i32,
+                                    (bx + bw) as i32,
+                                    (by + bh) as i32,
+                                )),
+                            );
+                        }
+                        data.insert("diff".to_string(), Value::Object(diff_obj));
+                        let mut ev = JsonObject::new();
+                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        ev.insert("captureRoute".to_string(), json!(current.route));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        return success(tool, started_at, data, ev);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut ev = JsonObject::new();
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "provider_unavailable",
+                    "frame_changed wait requires Windows.",
+                    "Run on Windows 11.",
+                    ev,
+                    false,
+                );
+            }
+        } else {
+            loop {
+                attempts += 1;
+                let matched_payload: Option<JsonObject> = match condition {
+                    "text_present" => match ocr::ocr_find_in_window(&query) {
+                        Ok(p) => Some(p),
+                        Err(err) if err.code == "target_not_found" => None,
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify windowHandleHash and query.text for text_present.",
+                            );
+                        }
+                    },
+                    "text_absent" => match ocr::ocr_find_in_window(&query) {
+                        Ok(_) => None,
+                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify windowHandleHash and query.text for text_absent.",
+                            );
+                        }
+                    },
+                    "image_present" => match vision::image_find_in_window(&query) {
+                        Ok(p) => Some(p),
+                        Err(err) if err.code == "target_not_found" => None,
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify windowHandleHash and template query for image_present.",
+                            );
+                        }
+                    },
+                    "image_absent" => match vision::image_find_in_window(&query) {
+                        Ok(_) => None,
+                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify windowHandleHash and template query for image_absent.",
+                            );
+                        }
+                    },
+                    "uia_present" => match uia::uia_find(&query, interval_ms.min(800)) {
+                        Ok(p) => Some(p),
+                        Err(err) if err.code == "target_not_found" => None,
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify UIA query for uia_present.",
+                            );
+                        }
+                    },
+                    "uia_absent" => match uia::uia_find(&query, interval_ms.min(800)) {
+                        Ok(_) => None,
+                        Err(err) if err.code == "target_not_found" => Some(JsonObject::new()),
+                        Err(err) => {
+                            return self.windows_provider_failure(
+                                tool,
+                                started_at,
+                                &err,
+                                "Verify UIA query for uia_absent.",
+                            );
+                        }
+                    },
+                    "window_present" | "window_absent" => {
+                        let found_win = find_matching_window(&query);
+                        match (condition, found_win) {
+                            ("window_present", Some(win)) => {
+                                let mut p = JsonObject::new();
+                                p.insert("window".to_string(), Value::Object(win));
+                                Some(p)
+                            }
+                            ("window_absent", None) => Some(JsonObject::new()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some(payload) = matched_payload {
+                    let mut data = JsonObject::new();
+                    data.insert("condition".to_string(), json!(condition));
+                    data.insert("matched".to_string(), json!(true));
+                    data.insert("attempts".to_string(), json!(attempts));
+                    data.insert(
+                        "elapsedMs".to_string(),
+                        json!(start_inst.elapsed().as_millis() as u64),
+                    );
+                    if let Some(target) = payload.get("target").and_then(Value::as_object).cloned() {
+                        if let Some(tid) = target.get("targetId").and_then(Value::as_str) {
+                            self.set_target(tid.to_string(), target.clone());
+                            data.insert("targetId".to_string(), json!(tid));
+                        }
+                        data.insert("target".to_string(), Value::Object(target));
+                    }
+                    if let Some(win) = payload.get("window") {
+                        data.insert("window".to_string(), win.clone());
+                    }
+                    if let Some(score) = payload.get("score") {
+                        data.insert("score".to_string(), score.clone());
+                    }
+                    if let Some(cr) = payload.get("captureRoute") {
+                        data.insert("captureRoute".to_string(), cr.clone());
+                    }
+                    let mut ev = JsonObject::new();
+                    ev.insert("backgroundSafe".to_string(), json!(true));
+                    ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    return success(tool, started_at, data, ev);
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
+            }
+        }
+
+        let mut ev = JsonObject::new();
+        ev.insert("condition".to_string(), json!(condition));
+        ev.insert("attempts".to_string(), json!(attempts));
+        ev.insert(
+            "elapsedMs".to_string(),
+            json!(start_inst.elapsed().as_millis() as u64),
+        );
+        ev.insert("backgroundSafe".to_string(), json!(true));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        failure(
+            tool,
+            started_at,
+            "timeout",
+            format!("Timed out after {timeout_ms}ms waiting for condition={condition}."),
+            "Increase timeoutMs, adjust query/minChangeRatio, or inspect the target window.",
+            ev,
+            true,
+        )
+    }
+}
+
+fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
+    let list = window::window_list(200, true).ok()?;
+    let windows = list.get("windows").and_then(Value::as_array)?;
+    let target_hash = query.get("windowHandleHash").and_then(Value::as_str);
+    let title_contains = query
+        .get("titleContains")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+    let class_name = query.get("className").and_then(Value::as_str);
+    let process_name = query
+        .get("processName")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase());
+
+    for item in windows {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(h) = target_hash
+            && obj.get("windowHandleHash").and_then(Value::as_str) != Some(h)
+        {
+            continue;
+        }
+        if let Some(ref needle) = title_contains {
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !title.contains(needle.as_str()) {
+                continue;
+            }
+        }
+        if let Some(cls) = class_name
+            && obj.get("className").and_then(Value::as_str) != Some(cls)
+        {
+            continue;
+        }
+        if let Some(ref proc_needle) = process_name {
+            let proc_actual = obj
+                .get("processName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if proc_actual != *proc_needle {
+                continue;
+            }
+        }
+        return Some(obj.clone());
+    }
+    None
 }

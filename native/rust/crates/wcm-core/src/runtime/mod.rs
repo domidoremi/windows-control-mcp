@@ -278,6 +278,7 @@ impl Runtime {
             "observe.snapshot" => self.observe_snapshot(&tool, started_at, &args),
             "observe.events" => self.observe_events(&tool, started_at, &args),
             "observe.stop" => self.observe_stop(&tool, started_at, &args),
+            "observe.waitFor" => self.observe_wait_for(&tool, started_at, &args),
             "window.list" => self.window_list(&tool, started_at, &args),
             "window.active" => self.window_active(&tool, started_at),
             "window.focus" => self.window_focus(&tool, started_at, &args),
