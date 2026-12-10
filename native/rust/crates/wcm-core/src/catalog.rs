@@ -1,0 +1,954 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Value, json};
+
+use crate::types::{JsonObject, RuntimeEnv, ToolDefinition, ToolRisk};
+
+pub const AUTOMATION_PROFILE_NAMES: &[&str] = &[
+    "manual",
+    "desktop-auto",
+    "input-auto",
+    "system-auto",
+    "dev-auto",
+];
+
+pub const DEFAULT_TOOL_NAMES: &[&str] = &[
+    "health",
+    "capabilities.list",
+    "provider.health",
+    "observe.start",
+    "observe.snapshot",
+    "observe.events",
+    "observe.stop",
+    "automation.step",
+    "target.resolve",
+    "target.preview",
+    "action.click",
+    "action.scroll",
+    "screenshot.capture",
+    "window.list",
+    "window.active",
+    "clipboard.get",
+];
+
+pub const HIDDEN_TOOL_NAMES: &[&str] = &[
+    "clipboard.set",
+    "window.focus",
+    "window.restore",
+    "input.type",
+    "input.key",
+    "pointer.move",
+    "pointer.click",
+    "exec.run",
+    "admin.request",
+    "maa.run",
+    "workflow.run",
+    "dom.find",
+    "action.setValue",
+    "action.select",
+];
+
+pub const AUDIT_REQUIRED_TOOL_NAMES: &[&str] = &[
+    "exec.run",
+    "admin.request",
+    "workflow.run",
+    "maa.run",
+];
+
+pub const INTERNAL_QUERY_TOOL_NAMES: &[&str] = &["audit.query"];
+
+pub const EXPLICIT_ENV_ONLY_TOOL_NAMES: &[&str] = &["audit.query"];
+
+fn object_schema(properties: Value, required: &[&str]) -> JsonObject {
+    let mut schema = JsonObject::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), properties);
+    schema.insert("required".to_string(), json!(required));
+    schema.insert("additionalProperties".to_string(), json!(false));
+    schema
+}
+
+fn bounds_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "left": { "type": "number" },
+            "top": { "type": "number" },
+            "width": { "type": "number", "minimum": 0 },
+            "height": { "type": "number", "minimum": 0 }
+        },
+        "required": ["left", "top", "width", "height"],
+        "additionalProperties": false
+    })
+}
+
+fn expected_impact_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "default": []
+    })
+}
+
+fn evidence_level_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["summary", "standard", "debug"],
+        "default": "summary",
+        "description": "Controls MCP response detail. summary omits bulky data, standard includes data and evidence, debug preserves full runtime detail."
+    })
+}
+
+fn max_output_tokens_schema() -> Value {
+    json!({
+        "type": "number",
+        "minimum": 1,
+        "maximum": 200000,
+        "description": "Optional client output budget hint. Results are not truncated; outputBudget reports whether the selected evidenceLevel exceeded this estimate."
+    })
+}
+
+pub fn with_mcp_response_control_properties(schema: &JsonObject) -> JsonObject {
+    let mut next = schema.clone();
+    let mut properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    properties.insert("evidenceLevel".to_string(), evidence_level_schema());
+    properties.insert("maxOutputTokens".to_string(), max_output_tokens_schema());
+    next.insert("properties".to_string(), Value::Object(properties));
+    next
+}
+
+pub fn tool_catalog() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "health",
+            title: "Health",
+            description: "Return MCP adapter health without starting the agent or heavy providers.",
+            capability: "core.health",
+            provider: "core",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(json!({}), &[]),
+        },
+        ToolDefinition {
+            name: "capabilities.list",
+            title: "List Capabilities",
+            description: "List default and optional capabilities, gates, visible tools, risk levels, and the active profile policy manifest.",
+            capability: "core.capabilities",
+            provider: "core",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "includeHidden": { "type": "boolean", "default": false }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "provider.health",
+            title: "Provider Health",
+            description: "Return provider health for core, Win32 probe, agent, Windows host, Maa, and DOM providers.",
+            capability: "provider.health",
+            provider: "core",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "providers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional provider names to filter."
+                    }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "observe.start",
+            title: "Start Observation",
+            description: "Create a bounded in-memory observation session without screenshot, OCR, or full UIA scan.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "ttlMs": { "type": "number", "minimum": 1000, "maximum": 1800000, "default": 300000 },
+                    "hints": { "type": "object", "additionalProperties": true },
+                    "includeWindowSummary": { "type": "boolean", "default": true }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "observe.snapshot",
+            title: "Observation Snapshot",
+            description: "Read incremental observation state for a session.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({ "sessionId": { "type": "string" } }),
+                &["sessionId"],
+            ),
+        },
+        ToolDefinition {
+            name: "observe.events",
+            title: "Observation Events",
+            description: "Read bounded observation events from a cursor.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "sessionId": { "type": "string" },
+                    "cursor": { "type": "number", "minimum": 0, "default": 0 },
+                    "limit": { "type": "number", "minimum": 1, "maximum": 100, "default": 25 }
+                }),
+                &["sessionId"],
+            ),
+        },
+        ToolDefinition {
+            name: "observe.stop",
+            title: "Stop Observation",
+            description: "Release an observation session and its bounded buffers.",
+            capability: "observe.session",
+            provider: "core",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({ "sessionId": { "type": "string" } }),
+                &["sessionId"],
+            ),
+        },
+        ToolDefinition {
+            name: "automation.step",
+            title: "Automation Step",
+            description: "Run one bounded closed-loop automation step: resolve a target, optionally act, and optionally verify.",
+            capability: "automation.step",
+            provider: "automation",
+            risk: ToolRisk::LowImpact,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "goal": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "dryRun": { "type": "boolean", "default": false },
+                    "expectedPlanId": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "resolve": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["uia", "dom", "text", "image", "window-region", "point"] },
+                            "query": { "type": "object", "additionalProperties": true },
+                            "bounds": bounds_schema(),
+                            "guardBounds": bounds_schema(),
+                            "windowHandleHash": { "type": "string" },
+                            "sessionId": { "type": "string" },
+                            "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                        },
+                        "required": ["kind"],
+                        "additionalProperties": false
+                    },
+                    "action": {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string", "enum": ["preview", "click", "scroll", "setValue", "select"] },
+                            "value": { "type": "string" },
+                            "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                            "amount": { "type": "number", "minimum": 1, "maximum": 20, "default": 3 },
+                            "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                        },
+                        "required": ["type"],
+                        "additionalProperties": false
+                    },
+                    "verify": { "type": "object", "additionalProperties": true },
+                    "budget": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "maxSteps": { "type": "number", "minimum": 1, "maximum": 4, "default": 4 },
+                            "maxScreenshots": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+                        }
+                    }
+                }),
+                &["resolve"],
+            ),
+        },
+        ToolDefinition {
+            name: "target.resolve",
+            title: "Resolve Target",
+            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence.",
+            capability: "target.resolve",
+            provider: "resolver",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "kind": { "type": "string", "enum": ["uia", "dom", "text", "image", "window-region", "point"] },
+                    "query": { "type": "object", "additionalProperties": true },
+                    "bounds": bounds_schema(),
+                    "guardBounds": bounds_schema(),
+                    "sessionId": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                }),
+                &["kind"],
+            ),
+        },
+        ToolDefinition {
+            name: "target.preview",
+            title: "Preview Target",
+            description: "Return read-only target preview evidence without executing an action.",
+            capability: "target.preview",
+            provider: "resolver",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "targetId": { "type": "string" },
+                    "includeScreenshot": { "type": "boolean", "default": false }
+                }),
+                &["targetId"],
+            ),
+        },
+        ToolDefinition {
+            name: "action.click",
+            title: "Click Target",
+            description: "Execute a low-impact semantic click when available; otherwise return an explicit fallback error.",
+            capability: "action.click",
+            provider: "action-router",
+            risk: ToolRisk::LowImpact,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "targetId": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "acknowledgeIntrusive": { "type": "boolean", "default": false },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["targetId"],
+            ),
+        },
+        ToolDefinition {
+            name: "action.scroll",
+            title: "Scroll Target",
+            description: "Execute a low-impact semantic scroll when available; otherwise return an explicit fallback error.",
+            capability: "action.scroll",
+            provider: "action-router",
+            risk: ToolRisk::LowImpact,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "targetId": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "amount": { "type": "number", "minimum": 1, "maximum": 20, "default": 3 },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "acknowledgeIntrusive": { "type": "boolean", "default": false },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["targetId", "direction"],
+            ),
+        },
+        ToolDefinition {
+            name: "screenshot.capture",
+            title: "Capture Screenshot",
+            description: "Capture screenshot evidence through the Rust Win32, DOM, or Maa provider routes with reliability metadata.",
+            capability: "screenshot.capture",
+            provider: "capture-router",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "windowHandleHash": { "type": "string" },
+                    "targetId": { "type": "string" },
+                    "includePixels": { "type": "boolean", "default": false },
+                    "reason": { "type": "string" }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "window.list",
+            title: "List Windows",
+            description: "List top-level windows through the Rust Win32 provider.",
+            capability: "window.read",
+            provider: "windows-rust",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "limit": { "type": "number", "minimum": 1, "maximum": 200, "default": 50 },
+                    "includeUntitled": { "type": "boolean", "default": false }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "window.active",
+            title: "Active Window",
+            description: "Return foreground window metadata and permission boundary evidence through the Rust Win32 provider.",
+            capability: "window.read",
+            provider: "windows-rust",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(json!({}), &[]),
+        },
+        ToolDefinition {
+            name: "clipboard.get",
+            title: "Read Clipboard",
+            description: "Read clipboard metadata through the Rust Win32 provider. Clipboard text is returned only when includeText=true and is not logged.",
+            capability: "clipboard.read",
+            provider: "windows-rust",
+            risk: ToolRisk::Read,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "includeText": { "type": "boolean", "default": false },
+                    "maxChars": { "type": "number", "minimum": 0, "maximum": 200000, "default": 200000 }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "clipboard.set",
+            title: "Write Clipboard",
+            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled.",
+            capability: "clipboard.write",
+            provider: "windows-rust",
+            risk: ToolRisk::Optional,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE"),
+            input_schema: object_schema(json!({ "text": { "type": "string" } }), &["text"]),
+        },
+        ToolDefinition {
+            name: "window.focus",
+            title: "Focus Window",
+            description: "Focus a top-level window through the Rust Win32 provider; intrusive and hidden by default.",
+            capability: "window.foreground",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_WINDOW_FOREGROUND"),
+            input_schema: object_schema(
+                json!({
+                    "windowHandleHash": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["windowHandleHash"],
+            ),
+        },
+        ToolDefinition {
+            name: "window.restore",
+            title: "Restore Window",
+            description: "Restore a minimized top-level window through the Rust Win32 provider; intrusive and hidden by default.",
+            capability: "window.restore",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_WINDOW_RESTORE"),
+            input_schema: object_schema(
+                json!({
+                    "windowHandleHash": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["windowHandleHash"],
+            ),
+        },
+        ToolDefinition {
+            name: "input.type",
+            title: "Type Text",
+            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            capability: "input.keyboard",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD"),
+            input_schema: object_schema(
+                json!({
+                    "text": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["text"],
+            ),
+        },
+        ToolDefinition {
+            name: "input.key",
+            title: "Press Key",
+            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            capability: "input.keyboard",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_KEYBOARD"),
+            input_schema: object_schema(
+                json!({
+                    "key": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["key"],
+            ),
+        },
+        ToolDefinition {
+            name: "pointer.move",
+            title: "Move Pointer",
+            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            capability: "input.pointer",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER"),
+            input_schema: object_schema(
+                json!({
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["x", "y"],
+            ),
+        },
+        ToolDefinition {
+            name: "pointer.click",
+            title: "Pointer Click",
+            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            capability: "input.pointer",
+            provider: "windows-rust",
+            risk: ToolRisk::Intrusive,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER"),
+            input_schema: object_schema(
+                json!({
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["x", "y"],
+            ),
+        },
+        ToolDefinition {
+            name: "exec.run",
+            title: "Run Command",
+            description: "Argv-only local execution plane; hidden by default.",
+            capability: "exec.run",
+            provider: "exec",
+            risk: ToolRisk::Exec,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_EXEC"),
+            input_schema: object_schema(
+                json!({
+                    "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "cwd": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 100, "maximum": 60000, "default": 5000 },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "reason": { "type": "string" }
+                }),
+                &["argv"],
+            ),
+        },
+        ToolDefinition {
+            name: "admin.request",
+            title: "Admin Request",
+            description: "Create a pending admin request without elevating the agent.",
+            capability: "admin.request",
+            provider: "admin-broker",
+            risk: ToolRisk::Admin,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST"),
+            input_schema: object_schema(
+                json!({
+                    "action": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema()
+                }),
+                &["action"],
+            ),
+        },
+        ToolDefinition {
+            name: "maa.run",
+            title: "Run Maa Pipeline",
+            description: "Run a gated Maa pipeline after dry-run scan; hidden by default.",
+            capability: "maa.pipeline",
+            provider: "maa",
+            risk: ToolRisk::Workflow,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_MAA_PIPELINE"),
+            input_schema: object_schema(
+                json!({
+                    "pipeline": { "type": "object", "additionalProperties": true },
+                    "windowHandleHash": { "type": "string" },
+                    "dryRun": { "type": "boolean", "default": true },
+                    "execute": { "type": "boolean", "default": false },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["pipeline"],
+            ),
+        },
+        ToolDefinition {
+            name: "workflow.run",
+            title: "Run Workflow",
+            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools.",
+            capability: "workflow.run",
+            provider: "workflow",
+            risk: ToolRisk::Workflow,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW"),
+            input_schema: object_schema(
+                json!({
+                    "steps": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": { "type": "object", "additionalProperties": true }
+                    },
+                    "recoveryPatches": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": { "type": "object", "additionalProperties": false }
+                    },
+                    "dryRun": { "type": "boolean" },
+                    "expectedPlanId": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "recoveryPatchSourceAuditId": { "type": "string" },
+                    "acknowledgeIntrusive": { "type": "boolean" },
+                    "reason": { "type": "string" }
+                }),
+                &["steps"],
+            ),
+        },
+        ToolDefinition {
+            name: "audit.query",
+            title: "Query Audit",
+            description: "Query compact local audit records; hidden by default.",
+            capability: "audit.query",
+            provider: "audit",
+            risk: ToolRisk::Read,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY"),
+            input_schema: object_schema(
+                json!({
+                    "auditId": { "type": "string" },
+                    "planId": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "sourceAuditId": { "type": "string" },
+                    "recoveryPatchSourceAuditId": { "type": "string" },
+                    "action": { "type": "string" },
+                    "outcome": { "type": "string", "enum": ["success", "failure"] },
+                    "since": { "type": "string" },
+                    "limit": { "type": "number", "minimum": 1, "maximum": 50, "default": 10 },
+                    "maxScan": { "type": "number", "minimum": 1, "maximum": 1000, "default": 200 },
+                    "includeSummary": { "type": "boolean", "default": false }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "dom.find",
+            title: "Find DOM Node",
+            description: "Optional CDP DOM resolver; hidden unless DOM provider is enabled.",
+            capability: "dom.provider",
+            provider: "dom",
+            risk: ToolRisk::Optional,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER"),
+            input_schema: object_schema(
+                json!({
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "role": { "type": "string" },
+                    "pageId": { "type": "string" },
+                    "pageUrl": { "type": "string" },
+                    "pageTitle": { "type": "string" }
+                }),
+                &[],
+            ),
+        },
+        ToolDefinition {
+            name: "action.setValue",
+            title: "Set Value",
+            description: "Optional semantic set-value action; hidden by default.",
+            capability: "action.semantic.optional",
+            provider: "action-router",
+            risk: ToolRisk::Optional,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS"),
+            input_schema: object_schema(
+                json!({
+                    "targetId": { "type": "string" },
+                    "value": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                }),
+                &["targetId", "value"],
+            ),
+        },
+        ToolDefinition {
+            name: "action.select",
+            title: "Select",
+            description: "Optional semantic select action; hidden by default.",
+            capability: "action.semantic.optional",
+            provider: "action-router",
+            risk: ToolRisk::Optional,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS"),
+            input_schema: object_schema(
+                json!({
+                    "targetId": { "type": "string" },
+                    "value": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                }),
+                &["targetId", "value"],
+            ),
+        },
+    ]
+}
+
+pub fn tool_by_name(name: &str) -> Option<ToolDefinition> {
+    tool_catalog().into_iter().find(|t| t.name == name)
+}
+
+pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
+    if env
+        .get("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO")
+        .is_some_and(|v| v == "1")
+    {
+        return "dev-auto";
+    }
+    let Some(raw) = env.get("WINDOWS_CONTROL_MCP_PROFILE") else {
+        return "manual";
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() {
+        return "manual";
+    }
+    if lower == "full-auto" {
+        return "dev-auto";
+    }
+    for &profile in AUTOMATION_PROFILE_NAMES {
+        if lower == profile {
+            return profile;
+        }
+    }
+    "manual"
+}
+
+pub fn is_trusted_full_auto(env: &RuntimeEnv) -> bool {
+    resolve_automation_profile(env) != "manual"
+}
+
+pub fn is_explicit_env_only_tool_name(name: &str) -> bool {
+    EXPLICIT_ENV_ONLY_TOOL_NAMES.contains(&name)
+}
+
+pub fn list_automation_profile_tool_names(profile: &str) -> Vec<&'static str> {
+    let desktop = [
+        "clipboard.set",
+        "window.focus",
+        "window.restore",
+        "dom.find",
+        "action.setValue",
+        "action.select",
+    ];
+    match profile {
+        "desktop-auto" => desktop.to_vec(),
+        "input-auto" => {
+            let mut out = desktop.to_vec();
+            out.extend_from_slice(&["input.type", "input.key", "pointer.move", "pointer.click"]);
+            out
+        }
+        "system-auto" => {
+            let mut out = desktop.to_vec();
+            out.extend_from_slice(&["exec.run", "admin.request", "maa.run", "workflow.run"]);
+            out
+        }
+        "dev-auto" => HIDDEN_TOOL_NAMES.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn list_profile_gate_profiles(tool_name: &str) -> Vec<&'static str> {
+    if is_explicit_env_only_tool_name(tool_name) {
+        return Vec::new();
+    }
+    AUTOMATION_PROFILE_NAMES
+        .iter()
+        .copied()
+        .filter(|profile| list_automation_profile_tool_names(profile).contains(&tool_name))
+        .collect()
+}
+
+pub fn is_tool_enabled_by_profile(tool: &ToolDefinition, env: &RuntimeEnv) -> bool {
+    if is_explicit_env_only_tool_name(tool.name) {
+        return false;
+    }
+    let profile = resolve_automation_profile(env);
+    list_automation_profile_tool_names(profile).contains(&tool.name)
+}
+
+pub fn is_tool_enabled(tool: &ToolDefinition, env: &RuntimeEnv) -> bool {
+    let env_enabled = tool
+        .enable_env
+        .and_then(|key| env.get(key))
+        .is_some_and(|v| v == "1");
+    if is_explicit_env_only_tool_name(tool.name) {
+        return tool.default_visible || env_enabled;
+    }
+    tool.default_visible || is_tool_enabled_by_profile(tool, env) || env_enabled
+}
+
+pub fn list_visible_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
+    tool_catalog()
+        .into_iter()
+        .filter(|tool| is_tool_enabled(tool, env))
+        .collect()
+}
+
+pub fn list_mcp_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
+    list_visible_tool_definitions(env)
+        .into_iter()
+        .map(|mut tool| {
+            tool.input_schema = with_mcp_response_control_properties(&tool.input_schema);
+            tool
+        })
+        .collect()
+}
+
+pub fn profile_gate_manifest(profile: &str) -> JsonObject {
+    let enabled_hidden = list_automation_profile_tool_names(profile);
+    let enabled_set: HashSet<&str> = enabled_hidden.iter().copied().collect();
+    let physical_input = ["input.type", "input.key", "pointer.move", "pointer.click"]
+        .iter()
+        .any(|name| enabled_set.contains(name));
+    let system_exec = ["exec.run", "admin.request"]
+        .iter()
+        .any(|name| enabled_set.contains(name));
+
+    let mut out = JsonObject::new();
+    out.insert("profile".to_string(), json!(profile));
+    out.insert(
+        "profileGateToolScope".to_string(),
+        json!("profile-gateable-hidden-tools"),
+    );
+    out.insert(
+        "toolCount".to_string(),
+        json!(DEFAULT_TOOL_NAMES.len() + enabled_hidden.len()),
+    );
+    out.insert("enabledHiddenToolCount".to_string(), json!(enabled_hidden.len()));
+    out.insert("enabledHiddenTools".to_string(), json!(enabled_hidden));
+    out.insert(
+        "excludedExplicitEnvOnlyToolCount".to_string(),
+        json!(EXPLICIT_ENV_ONLY_TOOL_NAMES.len()),
+    );
+    out.insert(
+        "excludedExplicitEnvOnlyTools".to_string(),
+        json!(EXPLICIT_ENV_ONLY_TOOL_NAMES),
+    );
+    out.insert("acknowledgementWaived".to_string(), json!(profile != "manual"));
+    out.insert("physicalInputFallback".to_string(), json!(physical_input));
+    out.insert("systemExecution".to_string(), json!(system_exec));
+    out.insert(
+        "workflowExecution".to_string(),
+        json!(enabled_set.contains("workflow.run")),
+    );
+    out.insert(
+        "maaPipeline".to_string(),
+        json!(enabled_set.contains("maa.run")),
+    );
+    let all_hidden = enabled_hidden.len() == HIDDEN_TOOL_NAMES.len();
+    out.insert("allProfileGateableHiddenTools".to_string(), json!(all_hidden));
+    out.insert("allHiddenTools".to_string(), json!(all_hidden));
+    out
+}
+
+pub fn list_profile_gate_manifests() -> Vec<JsonObject> {
+    AUTOMATION_PROFILE_NAMES
+        .iter()
+        .map(|profile| profile_gate_manifest(profile))
+        .collect()
+}
+
+pub fn list_capability_states(env: &RuntimeEnv) -> Vec<JsonObject> {
+    struct CapEntry {
+        enabled: bool,
+        default_visible: bool,
+        tools: Vec<&'static str>,
+        risk: &'static str,
+        enable_env: Option<&'static str>,
+    }
+
+    let mut order: Vec<&'static str> = Vec::new();
+    let mut entries: BTreeMap<&'static str, CapEntry> = BTreeMap::new();
+
+    for tool in tool_catalog() {
+        let enabled = is_tool_enabled(&tool, env);
+        if let Some(existing) = entries.get_mut(tool.capability) {
+            existing.enabled = existing.enabled || enabled;
+            existing.default_visible = existing.default_visible || tool.default_visible;
+            existing.tools.push(tool.name);
+        } else {
+            order.push(tool.capability);
+            entries.insert(
+                tool.capability,
+                CapEntry {
+                    enabled,
+                    default_visible: tool.default_visible,
+                    tools: vec![tool.name],
+                    risk: tool.risk.as_str(),
+                    enable_env: tool.enable_env,
+                },
+            );
+        }
+    }
+
+    let mut result = Vec::with_capacity(order.len());
+    for capability in order {
+        if let Some(entry) = entries.remove(capability) {
+            let mut obj = JsonObject::new();
+            obj.insert("capability".to_string(), json!(capability));
+            obj.insert("enabled".to_string(), json!(entry.enabled));
+            obj.insert("defaultVisible".to_string(), json!(entry.default_visible));
+            obj.insert("tools".to_string(), json!(entry.tools));
+            obj.insert("risk".to_string(), json!(entry.risk));
+            if let Some(enable_env) = entry.enable_env {
+                obj.insert("enableEnv".to_string(), json!(enable_env));
+            }
+            result.push(obj);
+        }
+    }
+    result
+}

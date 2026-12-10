@@ -1,6 +1,8 @@
 # Go build and runtime output
 bin/
 WindowsControlMcp/
+target/
+native/rust/target/
 
 # Test and coverage output
 coverage/

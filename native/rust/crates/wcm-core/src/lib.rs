@@ -1,0 +1,141 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod catalog;
+pub mod result;
+pub mod runtime;
+pub mod types;
+
+pub use catalog::{
+    AUTOMATION_PROFILE_NAMES, AUDIT_REQUIRED_TOOL_NAMES, DEFAULT_TOOL_NAMES,
+    EXPLICIT_ENV_ONLY_TOOL_NAMES, HIDDEN_TOOL_NAMES, INTERNAL_QUERY_TOOL_NAMES,
+    is_explicit_env_only_tool_name, is_tool_enabled, is_tool_enabled_by_profile,
+    is_trusted_full_auto, list_automation_profile_tool_names, list_capability_states,
+    list_mcp_tool_definitions, list_profile_gate_manifests, list_profile_gate_profiles,
+    list_visible_tool_definitions, profile_gate_manifest, resolve_automation_profile, tool_by_name,
+    tool_catalog, with_mcp_response_control_properties,
+};
+pub use result::{
+    apply_evidence_level, failure, now_ms, output_budget, success, summarize_data,
+    summarize_error, summarize_evidence, trace_id,
+};
+pub use runtime::{
+    AUTOMATION_STEP_REPLAY_PREFIX, CompletedIdempotencyRecord, MAX_IDEMPOTENCY_KEYS,
+    ObservationSession, Runtime, SCREENSHOT_MIN_INTERVAL_MS, WORKFLOW_RUN_REPLAY_PREFIX,
+    runtime_env_from_os,
+};
+pub use types::{EvidenceLevel, JsonObject, RuntimeEnv, TOOL_ERROR_CODES, ToolDefinition, ToolRisk};
+
+/// Current server and protocol implementation version.
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn server_version_is_populated() {
+        assert!(!SERVER_VERSION.is_empty());
+    }
+
+    #[test]
+    fn catalog_has_exact_31_tools_and_profile_gates() {
+        let catalog = tool_catalog();
+        assert_eq!(catalog.len(), 31);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 16);
+        assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
+        assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query"]);
+
+        let manual = RuntimeEnv::new();
+        assert_eq!(list_visible_tool_definitions(&manual).len(), 16);
+
+        let mut desktop = RuntimeEnv::new();
+        desktop.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "desktop-auto".to_string());
+        assert_eq!(list_visible_tool_definitions(&desktop).len(), 22);
+
+        let mut dev_auto = RuntimeEnv::new();
+        dev_auto.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
+        let dev_names: Vec<&str> = list_visible_tool_definitions(&dev_auto)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(dev_names.len(), 30);
+        assert!(!dev_names.contains(&"audit.query"));
+
+        dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 31);
+    }
+
+    #[test]
+    fn evidence_level_and_output_budget_behave_as_specified() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let raw = runtime.run_tool("health", &json!({}));
+
+        let summary = apply_evidence_level(raw.clone(), Some("summary"), Some(&json!(10)));
+        assert_eq!(summary.get("evidenceLevel"), Some(&json!("summary")));
+        assert!(!summary.contains_key("data"));
+        let budget = summary.get("outputBudget").and_then(Value::as_object).unwrap();
+        assert_eq!(budget.get("status"), Some(&json!("over-budget")));
+        assert_eq!(budget.get("minimumEvidenceLevelReached"), Some(&json!(true)));
+
+        let standard = apply_evidence_level(raw, Some("standard"), Some(&json!(10000)));
+        assert!(standard.contains_key("data"));
+        let std_budget = standard.get("outputBudget").and_then(Value::as_object).unwrap();
+        assert_eq!(std_budget.get("status"), Some(&json!("within-budget")));
+    }
+
+    #[test]
+    fn runtime_state_handles_concurrent_sessions_and_idempotency_eviction() {
+        let runtime = Arc::new(Runtime::new(RuntimeEnv::new()));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let rt = Arc::clone(&runtime);
+            handles.push(thread::spawn(move || {
+                let start = rt.run_tool("observe.start", &json!({ "ttlMs": 5000 }));
+                assert_eq!(start.get("ok"), Some(&json!(true)));
+                let sid = start
+                    .get("data")
+                    .and_then(|d| d.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_string();
+                let snap = rt.run_tool("observe.snapshot", &json!({ "sessionId": sid }));
+                assert_eq!(snap.get("ok"), Some(&json!(true)));
+                let stop = rt.run_tool("observe.stop", &json!({ "sessionId": sid }));
+                assert_eq!(stop.get("ok"), Some(&json!(true)));
+                rt.set_target(format!("t-{i}"), JsonObject::new());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for idx in 0..(MAX_IDEMPOTENCY_KEYS + 10) {
+            runtime.remember_completed_idempotency_record(
+                format!("{AUTOMATION_STEP_REPLAY_PREFIX}k-{idx}"),
+                CompletedIdempotencyRecord {
+                    plan_id: format!("p-{idx}"),
+                    data: JsonObject::new(),
+                    source_audit_id: String::new(),
+                },
+            );
+        }
+        assert!(
+            runtime
+                .get_completed_idempotency_record(&format!("{AUTOMATION_STEP_REPLAY_PREFIX}k-0"))
+                .is_none()
+        );
+        assert!(
+            runtime
+                .get_completed_idempotency_record(&format!(
+                    "{AUTOMATION_STEP_REPLAY_PREFIX}k-{}",
+                    MAX_IDEMPOTENCY_KEYS + 9
+                ))
+                .is_some()
+        );
+    }
+}

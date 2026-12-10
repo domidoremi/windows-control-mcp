@@ -1,0 +1,14 @@
+[package]
+name = "wcm-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "windows-control-agent"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
