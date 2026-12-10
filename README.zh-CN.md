@@ -22,6 +22,7 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 ## 能力边界
 
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
+- `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
 - 侵入式动作（`executionMode="intrusive"`、`window.focus`、原始 `SendInput`）保持独立并受门控。后台路径不得自动激活目标或注入系统级输入。
 - 被遮挡窗口必须通过 WGC 或明确报告的兼容回退采集目标窗口自身画面；屏幕区域像素不得作为被遮挡目标的证据。
 - 最小化目标默认 `report_only`：不保证新帧，不隐式恢复。`background_wake` 明确尝试非激活恢复并置于 Z 序底部，记录窗口状态变化、唤醒错误和会话观测。唤醒前台采样缺失或变化、Z 序放置失败必须阻止后续采集和消息投递；该策略不保持目标最小化状态。
@@ -36,7 +37,9 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 
 - 运行时产物默认写入 `%LOCALAPPDATA%\WindowsControlMcp`。
 - 光标端点通过调用级 PMv2 线程上下文读取 `GetPhysicalCursorPos`，随后恢复宿主线程原上下文。会话采样不得设置宿主进程默认 DPI 感知。进入、读取或显式恢复失败返回缺失样本，不回退到未声明的坐标空间；栈展开同样尝试恢复。缺失样本不得证明光标保持或后台安全。
-- `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；COM 管理器创建失败返回未知元数据与原错误。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；`verified=false` 保持不变。
+- `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
+- `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
+- API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
 - WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前关闭，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
 - WGC 仅从 System32 加载 `GraphicsCapture.dll`，并将该模块一次性固定到 Server 进程生命周期，以防止已观测到的 COM 释放后回调执行已卸载代码。`wgcRuntimeLifetime="process_pinned_system_module"` 记录该策略。帧、帧池、会话、位图和事件订阅仍按调用关闭；不得用固定等待或额外常驻进程掩盖竞态。该系统模块保持加载，直到进程退出。
 - WGC 必须解析系统模块的绝对路径，并在 PIN 前验证已加载模块路径。`GetDeviceRemovedReason` 的任何失败均使 D3D11 设备缓存失效。帧回读仅复制 `ContentSize`；内容超出表面时返回 `frame_content_size_exceeds_surface`，不得返回裁剪或未定义像素。现有截图路由必须记录兼容回退。
@@ -143,9 +146,9 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 按低并发串行方式执行以下验收命令：
 
 ```console
-cargo clippy --manifest-path native/rust/Cargo.toml --all-targets -j 2 -- -D warnings
-cargo test --manifest-path native/rust/Cargo.toml -j 2 -- --test-threads=1
-cargo build --manifest-path native/rust/Cargo.toml --workspace -j 2
+cargo clippy --manifest-path native/rust/Cargo.toml --all-targets -j 1 -- -D warnings
+cargo test --manifest-path native/rust/Cargo.toml -j 1 -- --test-threads=1
+cargo build --manifest-path native/rust/Cargo.toml --workspace -j 1
 native\rust\target\debug\windows-control-dev.exe workspace-check
 native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
@@ -155,6 +158,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 
 原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。原生等待检查信号后的独立预期状态读取、不发事件的变更通过定期复查匹配、无关信号必须超时、保留分页事件，以及 stop／TTL 取消。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消、实时清理健康状态、接收／等待竞态、信号合并和无信号的通知。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
+
+受控桌面位置回归必须区分 API 确认、最终 ID 未变化／错误／未知、无操作读回竞态，以及 API 失败但观测到变化。摘要证据必须保留查询 HRESULT 与会话字段。这些回归不迁移真实用户窗口，不证明实机跨桌面迁移支持。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |

@@ -22,6 +22,7 @@ Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバ�
 ## 能力境界
 
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
+- `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
 - 侵入的操作（`executionMode="intrusive"`、`window.focus`、生 `SendInput`）は独立したゲート付き経路です。バックグラウンド経路は対象の自動アクティブ化やシステム入力注入を行ってはなりません。
 - 遮蔽された対象は WGC または明示した互換フォールバックで対象ウィンドウ自体を取得します。画面領域のピクセルを遮蔽対象の証拠として扱ってはなりません。
 - 最小化対象の既定は `report_only` で、新しいフレームを保証せず、暗黙に復帰しません。`background_wake` は非アクティブ復帰と Z オーダー最下位への配置を明示的に試み、状態変化、復帰エラー、セッション観測を返します。復帰時の前面サンプルが取得不能/変化した場合や Z オーダー配置の失敗時は、後続の取得/メッセージ送信を停止します。最小化状態は維持しません。
@@ -36,7 +37,9 @@ Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバ�
 
 - ランタイム生成物は既定で `%LOCALAPPDATA%\WindowsControlMcp` に保存されます。
 - カーソル端点は呼び出し単位の PMv2 スレッドコンテキストで `GetPhysicalCursorPos` を読み、元のホストコンテキストを復元します。セッション採取はホストプロセスの既定 DPI awareness を設定してはなりません。開始、読み取り、明示的な復元の失敗は欠落サンプルを返し、未宣言の座標系へ切り替えません。unwind 時も復元を試みます。欠落サンプルはカーソル保持やバックグラウンド安全性を証明しません。
-- `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。COM manager 作成失敗は不明メタデータと元のエラーを返します。`queryComplete=true` は問い合わせ呼び出しがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。`verified=false` を維持します。
+- `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。索引付き `queryErrorDetails` は要約証拠にも診断を保持します。COM manager 作成失敗は不明メタデータ、元の操作、HRESULT を返します。`queryComplete=true` は問い合わせがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。メタデータの `verified=false` を維持します。
+- `window.isolation(action="move_to_desktop")` は `route="windows-virtual-desktop"` と同じ COM manager で移動前後を照会します。`desktopId` は正規化した要求 ID、`virtualDesktopBefore` と `virtualDesktop` は実際のメタデータです。`desktopChanged` と互換フィールド `moved` は既知の二つの ID を比較し（`true` / `false` / `null`）、API が変化を起こしたとは断定しません。`expectedDesktopObserved` は最終 ID と要求 ID を比較し、この独立確認のみがトップレベル `verified=true` を設定できます。分離実行やアプリ操作を検証しません。
+- API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
 - WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に閉じます。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
@@ -143,9 +146,9 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 低並列・直列で以下の検証コマンドを実行します:
 
 ```console
-cargo clippy --manifest-path native/rust/Cargo.toml --all-targets -j 2 -- -D warnings
-cargo test --manifest-path native/rust/Cargo.toml -j 2 -- --test-threads=1
-cargo build --manifest-path native/rust/Cargo.toml --workspace -j 2
+cargo clippy --manifest-path native/rust/Cargo.toml --all-targets -j 1 -- -D warnings
+cargo test --manifest-path native/rust/Cargo.toml -j 1 -- --test-threads=1
+cargo build --manifest-path native/rust/Cargo.toml --workspace -j 1
 native\rust\target\debug\windows-control-dev.exe workspace-check
 native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
@@ -155,6 +158,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、子ウィンドウ間ドラッグの受信座標、ポインター/ホイール範囲外の送信前拒否、Ctrl+Alt の context、最小化中の無操作、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。制御された回帰は符号付き座標境界、ドラッグ補間、最初/後続の拒否、実送信器を呼ばない識別変更、解放阻止、逆順解放、解放エラー、unwind、独立した送信/解放数を確認し、実アプリ受理を証明しません。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
 
 ネイティブ UIA フィクスチャは完全な `IRawElementProviderSimple` と `WM_GETOBJECT` で自有の非アクティブウィンドウを公開し、実際のプロパティ変化と構造無効化の信号を発行します。消費側イベント、独立した期待 Name の読み取り、MCP 連番/ページング、重複登録の所有権、明示的削除、TTL を別々に確認します。ネイティブ待機は信号後の独立した期待状態読み取り、イベントを発行しない変更の定期再確認、無関係信号のタイムアウト、ページング信号の保持、stop/TTL 取消を確認します。host provider は `HostRawElementProvider` にのみ使用し、イベント発行の完全 provider として使いません。制御回帰は null 送信者/値の非格納、遅延 callback 取消、バッファの poison、容量、削除失敗/タイムアウト、最後の lease 解放、観測 clone が残る場合の取消、リアルタイム清理 health、受信/待機競合、信号の合流、受信なしの通知を検証します。MCP 信号は常に未検証であり、合成フィクスチャから WPF、WinUI、その他の実アプリのイベント網羅性を推定しません。
+
+制御された配置回帰は API 応答、最終 ID の不変/不一致/不明、無操作時の読み出し競合、API 失敗後の観測変化を区別しなければなりません。要約証拠は照会 HRESULT とセッション情報を保持します。これらの回帰は実ユーザーのウィンドウを移動せず、実機のデスクトップ間移動対応を証明しません。
 
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
