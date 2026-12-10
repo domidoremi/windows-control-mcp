@@ -380,6 +380,14 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "targetId": { "type": "string" },
                     "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "minimizedStrategy": {
+                        "type": "string",
+                        "enum": ["report_only", "background_wake"],
+                        "default": "report_only"
+                    },
+                    "verifyVisualChange": { "type": "boolean", "default": false },
+                    "verifyDelayMs": { "type": "number", "minimum": 20, "maximum": 1000, "default": 80 },
+                    "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }

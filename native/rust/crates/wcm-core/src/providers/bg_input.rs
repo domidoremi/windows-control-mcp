@@ -1153,4 +1153,352 @@ mod tests {
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '你' as usize));
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '好' as usize));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows11_occluded_and_minimized_acceptance_matrix() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+            PAINTSTRUCT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+            GetForegroundWindow, HWND_BOTTOM, HWND_TOP, MSG, PM_REMOVE, PeekMessageW,
+            RegisterClassW, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+            WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WS_VISIBLE, GWLP_USERDATA, GetWindowLongPtrW,
+        };
+        use windows::core::PCWSTR;
+
+        use crate::providers::screenshot::{
+            CaptureOptions, MinimizedStrategy, screenshot_capture_with_options,
+        };
+        use crate::providers::vision::decode_png_bytes;
+        use crate::runtime::Runtime;
+        use crate::types::RuntimeEnv;
+
+        struct PaintState {
+            is_occluder: bool,
+            clicks: AtomicUsize,
+        }
+
+        unsafe extern "system" fn acceptance_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PaintState;
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
+                match msg {
+                    WM_LBUTTONDOWN if !state.is_occluder => {
+                        state.clicks.fetch_add(1, AtomicOrdering::SeqCst);
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
+                    }
+                    WM_PAINT => {
+                        let mut ps = PAINTSTRUCT::default();
+                        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                        let mut rc = RECT::default();
+                        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                        let color = if state.is_occluder {
+                            // Solid RED occluder (COLORREF is 0x00BBGGRR)
+                            COLORREF(0x0014_14DC)
+                        } else if state.clicks.load(AtomicOrdering::SeqCst).is_multiple_of(2) {
+                            // Solid GREEN initial target
+                            COLORREF(0x0014_C814)
+                        } else {
+                            // Solid BLUE post-click target
+                            COLORREF(0x00F0_5014)
+                        };
+                        let brush = unsafe { CreateSolidBrush(color) };
+                        let _ = unsafe { FillRect(hdc, &rc, brush) };
+                        let _ = unsafe { DeleteObject(brush.into()) };
+                        let _ = unsafe { EndPaint(hwnd, &ps) };
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let target_state = Arc::new(PaintState {
+            is_occluder: false,
+            clicks: AtomicUsize::new(0),
+        });
+        let occluder_state = Arc::new(PaintState {
+            is_occluder: true,
+            clicks: AtomicUsize::new(0),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let t_state_bg = Arc::clone(&target_state);
+        let o_state_bg = Arc::clone(&occluder_state);
+        let (tx, rx) = mpsc::channel::<(isize, isize)>();
+
+        let handle = thread::spawn(move || {
+            let class_name: Vec<u16> = format!("WcmAcceptWin_{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let hinst = HINSTANCE::default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(acceptance_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = unsafe { RegisterClassW(&wc) };
+
+            let target_title: Vec<u16> = "WCM Acceptance Target\0".encode_utf16().collect();
+            let occluder_title: Vec<u16> = "WCM Acceptance Occluder\0".encode_utf16().collect();
+
+            let target_hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(target_title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    140,
+                    140,
+                    320,
+                    240,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            let occluder_hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(occluder_title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    140,
+                    140,
+                    320,
+                    240,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+
+            unsafe {
+                SetWindowLongPtrW(
+                    target_hwnd,
+                    GWLP_USERDATA,
+                    Arc::as_ptr(&t_state_bg) as isize,
+                );
+                SetWindowLongPtrW(
+                    occluder_hwnd,
+                    GWLP_USERDATA,
+                    Arc::as_ptr(&o_state_bg) as isize,
+                );
+                let _ = ShowWindow(target_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    target_hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(occluder_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    occluder_hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(Some(target_hwnd), None, true);
+                let _ = InvalidateRect(Some(occluder_hwnd), None, true);
+            }
+
+            let _ = tx.send((target_hwnd.0 as isize, occluder_hwnd.0 as isize));
+            let mut msg = MSG::default();
+            while !stop_bg.load(AtomicOrdering::Relaxed) {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = unsafe { DestroyWindow(occluder_hwnd) };
+            let _ = unsafe { DestroyWindow(target_hwnd) };
+        });
+
+        let (target_raw, occluder_raw) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(target_raw, 0);
+        assert_ne!(occluder_raw, 0);
+        let target_hwnd = HWND(target_raw as *mut std::ffi::c_void);
+        let target_hash = crate::providers::window::hash_handle_from_hwnd(target_hwnd);
+        thread::sleep(Duration::from_millis(120));
+
+        // Acceptance Criterion 1: Occluded window capture returns target (GREEN), not occluder (RED).
+        let tmp1 = std::env::temp_dir().join(format!("wcm-accept-1-{}.png", std::process::id()));
+        let cap1 = screenshot_capture_with_options(&target_hash, &tmp1, CaptureOptions::default())
+            .expect("occluded capture");
+        assert_eq!(cap1.get("ok"), Some(&json!(true)));
+        assert_eq!(cap1.get("captureReliable"), Some(&json!(true)), "cap1={cap1:?}");
+        assert_eq!(cap1.get("backgroundSafe"), Some(&json!(true)), "cap1={cap1:?}");
+        assert_eq!(cap1.get("windowStateChanged"), Some(&json!(false)), "cap1={cap1:?}");
+        assert!(cap1.get("foregroundPreserved").and_then(serde_json::Value::as_bool).is_some());
+        assert!(cap1.get("cursorPreserved").and_then(serde_json::Value::as_bool).is_some());
+        assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
+
+        let img1 = decode_png_bytes(&std::fs::read(&tmp1).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp1);
+        let center_off = (((img1.height / 2) * img1.width + (img1.width / 2)) * 4) as usize;
+        let (r1, g1, b1) = (img1.rgba[center_off], img1.rgba[center_off + 1], img1.rgba[center_off + 2]);
+        assert!(
+            g1 > 150 && r1 < 80 && b1 < 80,
+            "expected GREEN occluded target pixel, got RGB=({r1},{g1},{b1}) via route={:?}",
+            cap1.get("route")
+        );
+
+        // Acceptance Criterion 1 + 4: Background click on occluded window with visual verification.
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let verified_click = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "background",
+                "windowHandleHash": target_hash,
+                "coordSpace": "client",
+                "x": 120,
+                "y": 100,
+                "verifyVisualChange": true,
+                "verifyDelayMs": 100
+            }),
+        );
+        assert_eq!(verified_click.get("ok"), Some(&json!(true)));
+        assert_eq!(verified_click["data"]["dispatched"], json!(true));
+        assert_eq!(verified_click["data"]["verified"], json!(true));
+        assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
+        assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 1);
+
+        // Acceptance Criterion 4: Without verifyVisualChange, dispatched=true and verified=false.
+        let unverified_click = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "background",
+                "windowHandleHash": target_hash,
+                "coordSpace": "client",
+                "x": 120,
+                "y": 100
+            }),
+        );
+        assert_eq!(unverified_click.get("ok"), Some(&json!(true)));
+        assert_eq!(unverified_click["data"]["dispatched"], json!(true));
+        assert_eq!(unverified_click["data"]["verified"], json!(false));
+        assert_eq!(unverified_click["data"]["verificationMethod"], json!("none"));
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 2);
+
+        // Acceptance Criterion 2: Minimized window governance (report_only vs background_wake).
+        let _ = unsafe { ShowWindow(target_hwnd, SW_MINIMIZE) };
+        thread::sleep(Duration::from_millis(80));
+
+        let tmp2 = std::env::temp_dir().join(format!("wcm-accept-2-{}.png", std::process::id()));
+        let min_report = screenshot_capture_with_options(
+            &target_hash,
+            &tmp2,
+            CaptureOptions {
+                minimized_strategy: MinimizedStrategy::ReportOnly,
+                capture_cursor: false,
+            },
+        )
+        .expect("minimized report_only");
+        let _ = std::fs::remove_file(&tmp2);
+        assert_eq!(min_report.get("captureReliable"), Some(&json!(false)));
+        assert_eq!(min_report.get("degradedReason"), Some(&json!("minimized_no_frame")));
+        assert_eq!(min_report.get("windowStateChanged"), Some(&json!(false)));
+
+        let blocked_min_click = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "background",
+                "windowHandleHash": target_hash,
+                "coordSpace": "client",
+                "x": 120,
+                "y": 100,
+                "minimizedStrategy": "report_only"
+            }),
+        );
+        assert_eq!(blocked_min_click.get("ok"), Some(&json!(false)));
+        assert_eq!(blocked_min_click["evidence"]["degradedReason"], json!("minimized_no_frame"));
+        assert_eq!(blocked_min_click["evidence"]["windowStateChanged"], json!(false));
+
+        let tmp3 = std::env::temp_dir().join(format!("wcm-accept-3-{}.png", std::process::id()));
+        let woken_cap = screenshot_capture_with_options(
+            &target_hash,
+            &tmp3,
+            CaptureOptions {
+                minimized_strategy: MinimizedStrategy::BackgroundWake,
+                capture_cursor: false,
+            },
+        )
+        .expect("minimized background_wake");
+        assert_eq!(woken_cap.get("ok"), Some(&json!(true)));
+        assert_eq!(woken_cap.get("wokeFromMinimized"), Some(&json!(true)));
+        assert_eq!(woken_cap.get("windowStateChanged"), Some(&json!(true)));
+        assert_eq!(woken_cap.get("captureReliable"), Some(&json!(true)));
+        assert_eq!(woken_cap.get("backgroundSafe"), Some(&json!(true)));
+        assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
+        let img3 = decode_png_bytes(&std::fs::read(&tmp3).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp3);
+        let c3 = (((img3.height / 2) * img3.width + (img3.width / 2)) * 4) as usize;
+        let (r3, g3, b3) = (img3.rgba[c3], img3.rgba[c3 + 1], img3.rgba[c3 + 2]);
+        assert!(
+            g3 > 150 && r3 < 80 && b3 < 80,
+            "expected GREEN target after background_wake, got RGB=({r3},{g3},{b3}) via route={:?}",
+            woken_cap.get("route")
+        );
+
+        // Post-wake verified click flips GREEN -> BLUE without stealing focus or cursor.
+        let post_wake_click = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "background",
+                "windowHandleHash": target_hash,
+                "coordSpace": "client",
+                "x": 120,
+                "y": 100,
+                "verifyVisualChange": true,
+                "verifyDelayMs": 100
+            }),
+        );
+        assert_eq!(post_wake_click.get("ok"), Some(&json!(true)));
+        assert_eq!(post_wake_click["data"]["dispatched"], json!(true));
+        assert_eq!(post_wake_click["data"]["verified"], json!(true));
+        assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
+        eprintln!(
+            "[acceptance] occluded_route={:?} woke_route={:?} verified_click_route={:?}",
+            cap1.get("route"),
+            woken_cap.get("route"),
+            post_wake_click["data"]["verification"]["captureRoute"]
+        );
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = handle.join();
+    }
 }

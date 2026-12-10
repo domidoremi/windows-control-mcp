@@ -53,7 +53,8 @@ mod imp {
     use crate::providers::dpi;
     use crate::providers::wgc;
     use crate::providers::window::{
-        find_window_by_hash, wake_minimized_window_background, window_rect,
+        cursor_pos, find_window_by_hash, foreground_hwnd_raw, wake_minimized_window_background,
+        window_rect,
     };
     use crate::types::JsonObject;
 
@@ -568,6 +569,8 @@ mod imp {
         };
 
         let mut minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let before_cursor = cursor_pos();
+        let before_fg = foreground_hwnd_raw();
         let mut minimized_wake_applied = false;
         let mut wake_foreground_preserved = true;
         if minimized && minimized_strategy == MinimizedStrategy::BackgroundWake {
@@ -671,6 +674,10 @@ mod imp {
         };
 
         let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        let after_cursor = cursor_pos();
+        let after_fg = foreground_hwnd_raw();
+        let foreground_preserved = wake_foreground_preserved && before_fg == after_fg;
+        let cursor_preserved = before_cursor == after_cursor;
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -708,6 +715,10 @@ mod imp {
         out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
         out.insert("backgroundSafe".to_string(), json!(background_safe));
+        out.insert("foregroundPreserved".to_string(), json!(foreground_preserved));
+        out.insert("cursorPreserved".to_string(), json!(cursor_preserved));
+        out.insert("windowStateChanged".to_string(), json!(minimized_wake_applied));
+        out.insert("wokeFromMinimized".to_string(), json!(minimized_wake_applied));
         out.insert(
             "intrusiveFallbackRequired".to_string(),
             json!(intrusive_fallback_required),

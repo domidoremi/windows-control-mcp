@@ -3,7 +3,7 @@ mod imp {
     use std::path::Path;
 
     use serde_json::{Value, json};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -11,10 +11,10 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, IsZoomed,
-        SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SetForegroundWindow, SetWindowPos, ShowWindow,
+        EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
+        IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
     };
     use windows::core::{BOOL, PWSTR};
 
@@ -79,6 +79,25 @@ mod imp {
     pub fn window_rect(hwnd: HWND) -> Option<RECT> {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }.ok().map(|()| rect)
+    }
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+    }
+
+    pub fn foreground_hwnd_raw() -> isize {
+        unsafe { GetForegroundWindow() }.0 as isize
+    }
+
+    pub fn is_window_minimized(window_handle_hash: &str) -> Option<bool> {
+        let hwnd = find_window_by_hash(window_handle_hash)?;
+        Some(unsafe { IsIconic(hwnd) }.as_bool())
+    }
+
+    pub fn wake_window_by_hash_background(window_handle_hash: &str) -> Option<BackgroundWakeOutcome> {
+        let hwnd = find_window_by_hash(window_handle_hash)?;
+        Some(wake_minimized_window_background(hwnd))
     }
 
     pub fn process_name(process_id: u32) -> String {
@@ -525,8 +544,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    BackgroundWakeOutcome, find_window_by_hash, hash_handle_from_hwnd, hwnd_raw,
-    wake_minimized_window_background, window_active, window_focus, window_info,
+    BackgroundWakeOutcome, cursor_pos, find_window_by_hash, foreground_hwnd_raw,
+    hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
+    wake_window_by_hash_background, window_active, window_focus, window_info,
     window_isolation_inspect, window_list, window_move_to_virtual_desktop, window_rect,
     window_restore, window_title,
 };

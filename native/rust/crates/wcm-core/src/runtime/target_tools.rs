@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::providers::{bg_input, dom, input, maa, ocr, uia, vision};
+use crate::providers::{bg_input, dom, input, maa, ocr, screenshot, uia, vision, window};
 use crate::result::{failure, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -583,12 +583,17 @@ impl Runtime {
             && let Some(ref t) = target
         {
             return match dom::dom_input_dispatch(t, action, args) {
-                Ok(payload) => {
+                Ok(mut payload) => {
+                    payload.insert("dispatched".to_string(), json!(true));
+                    payload.insert("verified".to_string(), json!(false));
+                    payload.insert("verificationMethod".to_string(), json!("cdp_ack_only"));
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
                     ev.insert("route".to_string(), json!("cdp-input"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
                     ev.insert("backgroundSafe".to_string(), json!(true));
+                    ev.insert("dispatched".to_string(), json!(true));
+                    ev.insert("verified".to_string(), json!(false));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
@@ -638,12 +643,17 @@ impl Runtime {
             if let Some(Ok(mut payload)) = semantic_res {
                 payload.insert("route".to_string(), json!("uia-semantic"));
                 payload.insert("backgroundSafe".to_string(), json!(true));
+                payload.insert("dispatched".to_string(), json!(true));
+                payload.insert("verified".to_string(), json!(false));
+                payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
                 payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("windows-rust"));
                 ev.insert("route".to_string(), json!("uia-semantic"));
                 ev.insert("executionMode".to_string(), json!(execution_mode));
                 ev.insert("backgroundSafe".to_string(), json!(true));
+                ev.insert("dispatched".to_string(), json!(true));
+                ev.insert("verified".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 return success(tool, started_at, payload, ev);
             }
@@ -708,6 +718,95 @@ impl Runtime {
 
         #[cfg(windows)]
         {
+            let minimized_strategy = args
+                .get("minimizedStrategy")
+                .and_then(Value::as_str)
+                .unwrap_or("report_only")
+                .trim();
+            let verify_visual = args
+                .get("verifyVisualChange")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let verify_delay_ms = args
+                .get("verifyDelayMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(20, 1000);
+            let verify_min_ratio = args
+                .get("verifyMinChangeRatio")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.001)
+                .clamp(0.0001, 1.0);
+
+            let before_cursor = window::cursor_pos();
+            let before_fg = window::foreground_hwnd_raw();
+            let mut woke_from_minimized = false;
+            let mut wake_fg_preserved = true;
+
+            if window::is_window_minimized(window_hash) == Some(true) {
+                if minimized_strategy == "background_wake" {
+                    if let Some(wake) = window::wake_window_by_hash_background(window_hash) {
+                        woke_from_minimized = wake.applied;
+                        wake_fg_preserved = wake.foreground_preserved;
+                        if wake.applied {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    if window::is_window_minimized(window_hash) == Some(true) {
+                        let mut ev = JsonObject::new();
+                        ev.insert("route".to_string(), json!("none"));
+                        ev.insert("degradedReason".to_string(), json!("minimized_wake_failed"));
+                        ev.insert("windowStateChanged".to_string(), json!(false));
+                        ev.insert("wokeFromMinimized".to_string(), json!(false));
+                        ev.insert("foregroundPreserved".to_string(), json!(wake_fg_preserved));
+                        ev.insert(
+                            "cursorPreserved".to_string(),
+                            json!(before_cursor == window::cursor_pos()),
+                        );
+                        ev.insert("dispatched".to_string(), json!(false));
+                        ev.insert("verified".to_string(), json!(false));
+                        ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        return failure(
+                            tool,
+                            started_at,
+                            "provider_unavailable",
+                            "Background wake did not restore the minimized target window.",
+                            "Verify window state or use an application-specific API or isolated session.",
+                            ev,
+                            true,
+                        );
+                    }
+                } else {
+                    let mut ev = JsonObject::new();
+                    ev.insert("route".to_string(), json!("none"));
+                    ev.insert("degradedReason".to_string(), json!("minimized_no_frame"));
+                    ev.insert("windowStateChanged".to_string(), json!(false));
+                    ev.insert("wokeFromMinimized".to_string(), json!(false));
+                    ev.insert("foregroundPreserved".to_string(), json!(true));
+                    ev.insert("cursorPreserved".to_string(), json!(true));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                    ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                    ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    return failure(
+                        tool,
+                        started_at,
+                        "provider_unavailable",
+                        "Target window is minimized; background action blocked under minimizedStrategy=report_only.",
+                        "Retry with minimizedStrategy='background_wake' to wake the window without activating it.",
+                        ev,
+                        true,
+                    );
+                }
+            }
+
+            let baseline_frame = if verify_visual {
+                screenshot::capture_window_rgba(window_hash).ok()
+            } else {
+                None
+            };
+
             let coord_space = bg_input::CoordSpace::parse(
                 args.get("coordSpace").and_then(Value::as_str),
             );
@@ -859,10 +958,68 @@ impl Runtime {
             };
 
             match bg_result {
-                Ok(payload) => {
+                Ok(mut payload) => {
+                    let mut verified = false;
+                    let mut verification_method = "none";
+                    if let Some(baseline) = baseline_frame {
+                        std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
+                        if let Ok(after) = screenshot::capture_window_rgba(window_hash) {
+                            let resized =
+                                after.width != baseline.width || after.height != baseline.height;
+                            let diff = if resized {
+                                vision::FrameDiff {
+                                    changed_pixels: (after.width as u64) * (after.height as u64),
+                                    sampled_pixels: (after.width as u64) * (after.height as u64),
+                                    changed_ratio: 1.0,
+                                    mean_abs_diff: 255.0,
+                                    changed_bounds: Some((0, 0, after.width, after.height)),
+                                }
+                            } else {
+                                vision::compute_frame_diff(
+                                    &baseline.rgba,
+                                    &after.rgba,
+                                    after.width,
+                                    after.height,
+                                    16,
+                                )
+                            };
+                            verified = resized || diff.changed_ratio >= verify_min_ratio;
+                            verification_method = "frame-diff";
+                            payload.insert(
+                                "verification".to_string(),
+                                json!({
+                                    "method": "frame-diff",
+                                    "verified": verified,
+                                    "resized": resized,
+                                    "changedRatio": diff.changed_ratio,
+                                    "changedPixels": diff.changed_pixels,
+                                    "captureRoute": after.route,
+                                }),
+                            );
+                        }
+                    }
+
+                    let foreground_preserved =
+                        wake_fg_preserved && before_fg == window::foreground_hwnd_raw();
+                    let cursor_preserved = before_cursor == window::cursor_pos();
+                    payload.insert("dispatched".to_string(), json!(true));
+                    payload.insert("verified".to_string(), json!(verified));
+                    payload.insert("verificationMethod".to_string(), json!(verification_method));
+                    payload.insert("windowStateChanged".to_string(), json!(woke_from_minimized));
+                    payload.insert("wokeFromMinimized".to_string(), json!(woke_from_minimized));
+                    payload.insert("foregroundPreserved".to_string(), json!(foreground_preserved));
+                    payload.insert("cursorPreserved".to_string(), json!(cursor_preserved));
+
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
+                    ev.insert("dispatched".to_string(), json!(true));
+                    ev.insert("verified".to_string(), json!(verified));
+                    ev.insert("verificationMethod".to_string(), json!(verification_method));
+                    ev.insert("windowStateChanged".to_string(), json!(woke_from_minimized));
+                    ev.insert("wokeFromMinimized".to_string(), json!(woke_from_minimized));
+                    ev.insert("foregroundPreserved".to_string(), json!(foreground_preserved));
+                    ev.insert("cursorPreserved".to_string(), json!(cursor_preserved));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     for key in [
                         "route",
