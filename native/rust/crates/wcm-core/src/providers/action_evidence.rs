@@ -180,6 +180,9 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "pointerMoved", "backgroundSafe", "sessionObservationReason", "degradedReason",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
         "minimizedWakeAttempted", "cdpRequestWriteAttempted", "providerObservation",
+        "cleanupAttempted", "cleanupPrimitiveAttempts", "cleanupPrimitiveAcknowledgements",
+        "cleanupDispatchAcknowledged", "pendingReleaseCount", "inputStateVerified", "cleanupErrors",
+        "noOp", "noOpReason", "resolvedChildHash", "win32Message", "win32Error",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());

@@ -881,6 +881,7 @@ impl Runtime {
                 Ok(prepared) => prepared,
                 Err(message) => return self.validation_failure(tool, started_at, &message),
             };
+            let no_op = prepared.is_no_op();
             let minimized_strategy = args
                 .get("minimizedStrategy")
                 .and_then(Value::as_str)
@@ -901,7 +902,7 @@ impl Runtime {
                 .unwrap_or(0.001)
                 .clamp(0.0001, 1.0);
 
-            if window::is_window_minimized(window_hash) == Some(true) {
+            if !no_op && window::is_window_minimized(window_hash) == Some(true) {
                 if minimized_strategy == "background_wake" {
                     let safe = if let Some(wake) = window::wake_window_by_hash_background(window_hash) {
                         let safe = wake.safe_to_continue();
@@ -952,7 +953,8 @@ impl Runtime {
                 }
             }
 
-            let baseline_frame = verify_visual.then(|| screenshot::capture_window_rgba(window_hash));
+            let baseline_frame = (verify_visual && !no_op)
+                .then(|| screenshot::capture_window_rgba(window_hash));
 
             let coord_space = bg_input::CoordSpace::parse(
                 args.get("coordSpace").and_then(Value::as_str),
@@ -962,7 +964,8 @@ impl Runtime {
             match bg_result {
                 Ok(mut payload) => {
                     let mut verification_method = "none";
-                    if let Some(baseline) = baseline_frame {
+                    let dispatched = payload.get("dispatched") == Some(&json!(true));
+                    if dispatched && let Some(baseline) = baseline_frame {
                         let visual_observation = match baseline {
                             Err(err) => failed_visual_observation("before", &err),
                             Ok(baseline) => {
@@ -984,29 +987,27 @@ impl Runtime {
                             payload.insert("degradedReason".to_string(), json!("visual_observation_unavailable"));
                         }
                         payload.insert("verification".to_string(), json!(visual_observation));
+                    } else if verify_visual && !dispatched {
+                        payload.insert("verification".to_string(), json!({
+                            "method": "frame-diff-observation", "status": "not_performed",
+                            "verified": false, "visualChangeObserved": null,
+                            "reason": "action_not_dispatched"
+                        }));
                     }
 
-                    payload.insert("dispatched".to_string(), json!(true));
                     payload.insert("verified".to_string(), json!(false));
                     payload.insert("verificationMethod".to_string(), json!(verification_method));
-                    payload.entry("degradedReason".to_string()).or_insert(json!("background_message_acceptance_unverified"));
+                    if dispatched {
+                        payload.entry("degradedReason".to_string()).or_insert(json!("background_message_acceptance_unverified"));
+                    }
 
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
-                    ev.insert("dispatched".to_string(), json!(true));
-                    ev.insert("verified".to_string(), json!(false));
-                    ev.insert("verificationMethod".to_string(), json!(verification_method));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    copy_action_evidence(&payload, &mut ev);
                     for key in [
-                        "route",
-                        "backgroundSafe",
-                        "degradedReason",
-                        "intrusiveFallbackRequired",
-                        "pointerMoved",
-                        "foregroundChanged",
                         "captureReliable",
-                        "visualChangeObserved",
                         "verification",
                     ] {
                         if let Some(v) = payload.get(key) {
@@ -1200,6 +1201,10 @@ enum BackgroundAction<'a> {
 
 #[cfg(windows)]
 impl<'a> BackgroundAction<'a> {
+    fn is_no_op(&self) -> bool {
+        matches!(self, Self::Scroll(_, _, 0, 0))
+    }
+
     /// Prepare inputs before any wake or dispatch changes the target window.
     fn parse(action: &str, args: &'a JsonObject, target: Option<&JsonObject>) -> Result<Self, String> {
         let point = || extract_point_from_args_or_target(args, target).ok_or_else(|| {
@@ -1363,12 +1368,26 @@ mod tests {
             payload.insert("dispatched".to_string(), if partial { Value::Null } else { json!(false) });
             payload.insert("partialDispatchPossible".to_string(), json!(partial));
             payload.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(usize::from(partial)));
+            payload.insert("cleanupPrimitiveAttempts".to_string(), json!(usize::from(partial)));
+            payload.insert("cleanupPrimitiveAcknowledgements".to_string(), json!(0));
+            payload.insert("cleanupDispatchAcknowledged".to_string(), if partial { json!(false) } else { Value::Null });
+            payload.insert("pendingReleaseCount".to_string(), json!(usize::from(partial)));
+            payload.insert("inputStateVerified".to_string(), json!(false));
+            if partial {
+                payload.insert("cleanupErrors".to_string(), json!([{ "code": "target_not_found", "primitive": "release" }]));
+            }
             let err = crate::providers::ProviderError::new("provider_action_failed", "fixture failure", payload);
             let result = runtime.interaction_provider_failure(&tool, crate::result::now_ms(), &err, "fallback-route", "Inspect target state.");
             assert_eq!(result["evidence"]["route"], json!("actual-provider-route"));
             assert_eq!(result["evidence"]["dispatched"], if partial { Value::Null } else { json!(false) });
             assert_eq!(result["evidence"]["partialDispatchPossible"], json!(partial));
             assert_eq!(result["evidence"]["dispatchPrimitiveAcknowledgements"], json!(usize::from(partial)));
+            assert_eq!(result["evidence"]["cleanupPrimitiveAttempts"], json!(usize::from(partial)));
+            assert_eq!(result["evidence"]["pendingReleaseCount"], json!(usize::from(partial)));
+            assert_eq!(result["evidence"]["inputStateVerified"], json!(false));
+            if partial {
+                assert_eq!(result["evidence"]["cleanupErrors"][0]["code"], json!("target_not_found"));
+            }
             assert_eq!(result["evidence"]["verified"], json!(false));
             assert_eq!(result["error"]["message"], json!("fixture failure"));
         }
@@ -1444,5 +1463,9 @@ mod tests {
         }
         assert!(BackgroundAction::parse("pressKey", json!({ "key": "unsupported" }).as_object().unwrap(), None).is_err());
         assert!(BackgroundAction::parse("click", json!({ "x": -1, "y": 2 }).as_object().unwrap(), None).is_ok());
+        let zero_scroll = json!({ "x": 1, "y": 2, "deltaX": 0, "deltaY": 0 });
+        assert!(BackgroundAction::parse("scroll", zero_scroll.as_object().unwrap(), None).unwrap().is_no_op());
+        let default_scroll = json!({ "x": 1, "y": 2 });
+        assert!(!BackgroundAction::parse("scroll", default_scroll.as_object().unwrap(), None).unwrap().is_no_op());
     }
 }

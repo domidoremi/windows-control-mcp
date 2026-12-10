@@ -246,22 +246,23 @@ mod imp {
     use std::time::Duration;
 
     use serde_json::json;
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-        GetCursorPos, GetForegroundWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
+        GetWindowThreadProcessId, IsWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR,
     };
 
     use super::{
-        CoordSpace, MouseButton, attach_bg_observability, build_key_lparam,
+        CoordSpace, MouseButton, build_key_lparam,
         interpolate_drag_points, pack_lparam_xy, pack_wheel_wparam, parse_virtual_key,
     };
     use crate::providers::ProviderError;
+    use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::dpi;
     use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
     use crate::types::JsonObject;
@@ -282,38 +283,300 @@ mod imp {
         }
     }
 
-    fn cursor_pos() -> Option<POINT> {
-        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
-        let mut pt = POINT::default();
-        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| pt)
-    }
-
     fn post_msg(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), ProviderError> {
         unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(|e| {
+            let code = post_error_code(e.code());
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("provider".to_string(), json!("windows-rust"));
             payload.insert("mode".to_string(), json!("rust-win32-bg"));
-            payload.insert("code".to_string(), json!("permission_boundary"));
-            payload.insert("dispatched".to_string(), serde_json::Value::Null);
-            payload.insert("partialDispatchPossible".to_string(), json!(true));
+            payload.insert("code".to_string(), json!(code));
+            payload.insert("dispatched".to_string(), json!(false));
+            payload.insert("partialDispatchPossible".to_string(), json!(false));
+            payload.insert("win32Message".to_string(), json!(message_name(msg)));
+            payload.insert("win32Error".to_string(), json!(format!("{:?}", e.code())));
+            payload.insert("degradedReason".to_string(), json!("window_message_rejected"));
             payload.insert(
                 "message".to_string(),
                 json!(format!("PostMessageW(0x{msg:04x}) rejected: {e}")),
             );
-            attach_bg_observability(
-                &mut payload,
-                "win32-bg-message",
-                true,
-                Some("uipi_or_message_rejected"),
-                true,
-            );
             ProviderError::new(
-                "permission_boundary",
+                code,
                 format!("PostMessageW(0x{msg:04x}) rejected: {e}"),
                 payload,
             )
         })
+    }
+
+    fn post_error_code(error: windows::core::HRESULT) -> &'static str {
+        if error == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+            "permission_boundary"
+        } else if error == windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0) {
+            "target_not_found"
+        } else {
+            "provider_action_failed"
+        }
+    }
+
+    fn message_name(message: u32) -> &'static str {
+        match message {
+            WM_MOUSEMOVE => "PostMessageW.WM_MOUSEMOVE",
+            WM_MOUSEHOVER => "PostMessageW.WM_MOUSEHOVER",
+            WM_LBUTTONDOWN => "PostMessageW.WM_LBUTTONDOWN",
+            WM_LBUTTONUP => "PostMessageW.WM_LBUTTONUP",
+            WM_LBUTTONDBLCLK => "PostMessageW.WM_LBUTTONDBLCLK",
+            WM_RBUTTONDOWN => "PostMessageW.WM_RBUTTONDOWN",
+            WM_RBUTTONUP => "PostMessageW.WM_RBUTTONUP",
+            WM_RBUTTONDBLCLK => "PostMessageW.WM_RBUTTONDBLCLK",
+            WM_MBUTTONDOWN => "PostMessageW.WM_MBUTTONDOWN",
+            WM_MBUTTONUP => "PostMessageW.WM_MBUTTONUP",
+            WM_MBUTTONDBLCLK => "PostMessageW.WM_MBUTTONDBLCLK",
+            WM_MOUSEWHEEL => "PostMessageW.WM_MOUSEWHEEL",
+            WM_MOUSEHWHEEL => "PostMessageW.WM_MOUSEHWHEEL",
+            WM_KEYDOWN => "PostMessageW.WM_KEYDOWN",
+            WM_KEYUP => "PostMessageW.WM_KEYUP",
+            WM_SYSKEYDOWN => "PostMessageW.WM_SYSKEYDOWN",
+            WM_SYSKEYUP => "PostMessageW.WM_SYSKEYUP",
+            WM_CHAR => "PostMessageW.WM_CHAR",
+            WM_UNICHAR => "PostMessageW.WM_UNICHAR",
+            _ => "PostMessageW",
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct QueuedMessage {
+        kind: u32,
+        wparam: usize,
+        lparam: isize,
+    }
+
+    impl QueuedMessage {
+        fn release(self) -> Option<Self> {
+            let kind = match self.kind {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => WM_LBUTTONUP,
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => WM_RBUTTONUP,
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => WM_MBUTTONUP,
+                WM_KEYDOWN => WM_KEYUP,
+                WM_SYSKEYDOWN => WM_SYSKEYUP,
+                _ => return None,
+            };
+            let keyboard = matches!(kind, WM_KEYUP | WM_SYSKEYUP);
+            let lparam = if keyboard {
+                let mut flags = (self.lparam as u32 & 0x21ff_0000) | 0xc000_0001;
+                if kind == WM_KEYUP {
+                    flags &= !(1 << 29);
+                }
+                flags as isize
+            } else {
+                self.lparam
+            };
+            Some(Self { kind, wparam: if keyboard { self.wparam } else { 0 }, lparam })
+        }
+
+        fn same_release(self, other: Self) -> bool {
+            self.kind == other.kind
+                && (!matches!(self.kind, WM_KEYUP | WM_SYSKEYUP) || self.wparam == other.wparam)
+        }
+    }
+
+    #[derive(Default)]
+    struct ReleaseReport {
+        attempts: usize,
+        acknowledgements: usize,
+        pending: usize,
+        errors: Vec<JsonObject>,
+    }
+
+    impl ReleaseReport {
+        fn attach(&self, payload: &mut JsonObject) {
+            payload.insert("cleanupAttempted".to_string(), json!(self.attempts > 0));
+            payload.insert("cleanupPrimitiveAttempts".to_string(), json!(self.attempts));
+            payload.insert("cleanupPrimitiveAcknowledgements".to_string(), json!(self.acknowledgements));
+            payload.insert("cleanupDispatchAcknowledged".to_string(), json!(
+                (self.attempts > 0).then_some(self.attempts == self.acknowledgements)
+            ));
+            payload.insert("pendingReleaseCount".to_string(), json!(self.pending));
+            payload.insert("inputStateVerified".to_string(), json!(false));
+            if !self.errors.is_empty() {
+                payload.insert("cleanupErrors".to_string(), json!(self.errors));
+            }
+        }
+    }
+
+    type MessageSender<'a> = dyn FnMut(QueuedMessage, bool) -> Result<(), ProviderError> + 'a;
+
+    struct MessageSequence<'borrow, 'sender> {
+        progress: &'borrow mut DispatchProgress,
+        sender: &'borrow mut MessageSender<'sender>,
+        pending: Vec<QueuedMessage>,
+    }
+
+    impl MessageSequence<'_, '_> {
+        fn post(&mut self, kind: u32, wparam: usize, lparam: isize) -> Result<(), ProviderError> {
+            let message = QueuedMessage { kind, wparam, lparam };
+            self.progress.call(message_name(kind), false, || (self.sender)(message, false))?;
+            if let Some(release) = message.release() {
+                if let Some(existing) = self.pending.iter_mut().find(|pending| pending.same_release(release)) {
+                    *existing = release;
+                } else {
+                    self.pending.push(release);
+                }
+            } else if matches!(kind, WM_KEYUP | WM_SYSKEYUP | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                self.pending.retain(|pending| !pending.same_release(message));
+            } else if kind == WM_MOUSEMOVE {
+                for pending in &mut self.pending {
+                    if matches!(pending.kind, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                        pending.lparam = lparam;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn release_pending(&mut self) -> ReleaseReport {
+            let mut report = ReleaseReport::default();
+            // Drain before sending so a failed cleanup cannot be retried by Drop.
+            for message in std::mem::take(&mut self.pending).into_iter().rev() {
+                report.attempts += 1;
+                match (self.sender)(message, true) {
+                    Ok(()) => report.acknowledgements += 1,
+                    Err(err) => {
+                        report.pending += 1;
+                        let mut failure = JsonObject::new();
+                        failure.insert("primitive".to_string(), json!(message_name(message.kind)));
+                        failure.insert("code".to_string(), json!(err.code));
+                        failure.insert("message".to_string(), json!(err.message));
+                        if let Some(code) = err.payload.get("win32Error") {
+                            failure.insert("win32Error".to_string(), code.clone());
+                        }
+                        report.errors.push(failure);
+                    }
+                }
+            }
+            report
+        }
+    }
+
+    impl Drop for MessageSequence<'_, '_> {
+        fn drop(&mut self) {
+            // Returned errors collect cleanup evidence below; unwinding still releases
+            // acknowledged downs without using system input or activating a window.
+            let _ = self.release_pending();
+        }
+    }
+
+    fn run_message_sequence<'sender>(
+        progress: &mut DispatchProgress,
+        sender: &mut MessageSender<'sender>,
+        operation: impl FnOnce(&mut MessageSequence<'_, 'sender>) -> Result<(), ProviderError>,
+    ) -> Result<ReleaseReport, ProviderError> {
+        let mut sequence = MessageSequence { progress, sender, pending: Vec::new() };
+        let mut result = operation(&mut sequence);
+        if result.is_ok() && !sequence.pending.is_empty() {
+            result = Err(ProviderError::new(
+                "provider_action_failed",
+                "Background message sequence ended without acknowledging all release messages.",
+                JsonObject::new(),
+            ));
+        }
+        let report = if result.is_err() { sequence.release_pending() } else { ReleaseReport::default() };
+        match result {
+            Ok(()) => Ok(report),
+            Err(mut err) => {
+                report.attach(&mut err.payload);
+                Err(err)
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TargetIdentity {
+        thread: u32,
+        process: u32,
+    }
+
+    impl TargetIdentity {
+        fn capture(target: HWND) -> Option<Self> {
+            let mut process = 0;
+            let thread = unsafe { GetWindowThreadProcessId(target, Some(&mut process)) };
+            (thread != 0 && process != 0).then_some(Self { thread, process })
+        }
+    }
+
+    struct BackgroundContext<'a> {
+        top: HWND,
+        hash: &'a str,
+        progress: &'a mut DispatchProgress,
+    }
+
+    impl BackgroundContext<'_> {
+        fn sequence(
+            &mut self,
+            target: HWND,
+            operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
+        ) -> Result<ReleaseReport, ProviderError> {
+            let identity = TargetIdentity::capture(target).ok_or_else(|| ProviderError::new(
+                "target_not_found",
+                "Background message target is no longer a current window.",
+                JsonObject::new(),
+            ))?;
+            let mut sender = |message: QueuedMessage, cleanup: bool| {
+                if cleanup && TargetIdentity::capture(target) != Some(identity) {
+                    return Err(ProviderError::new(
+                        "target_not_found",
+                        "Release message blocked because the target thread/process changed.",
+                        JsonObject::new(),
+                    ));
+                }
+                post_msg(target, message.kind, message.wparam, message.lparam)
+            };
+            let mut result = run_message_sequence(self.progress, &mut sender, operation);
+            if let Err(err) = &mut result {
+                err.payload.insert("resolvedChildHash".to_string(), json!(hash_handle_from_hwnd(target)));
+            }
+            result
+        }
+    }
+
+    fn observe_background(
+        hash: &str,
+        top: Option<HWND>,
+        action: &str,
+        operation: impl FnOnce(&mut BackgroundContext<'_>) -> Result<JsonObject, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let mut target = JsonObject::new();
+        target.insert("windowHandleHash".to_string(), json!(hash));
+        let mut result = observe_action(
+            &target, "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                let top = match top { Some(top) => top, None => resolve_top_window(hash)? };
+                if !unsafe { IsWindow(Some(top)) }.as_bool() {
+                    return Err(ProviderError::new(
+                        "target_not_found",
+                        "Background input requires a current target window.",
+                        JsonObject::new(),
+                    ));
+                }
+                operation(&mut BackgroundContext { top, hash, progress })
+            },
+        );
+        let payload = match &mut result { Ok(payload) => payload, Err(err) => &mut err.payload };
+        payload.insert("action".to_string(), json!(action));
+        payload.insert("windowHandleHash".to_string(), json!(hash));
+        if !payload.contains_key("cleanupAttempted") {
+            ReleaseReport::default().attach(payload);
+        }
+        result
+    }
+
+    fn screen_point(top: HWND, x: i32, y: i32, coord_space: CoordSpace) -> Result<POINT, ProviderError> {
+        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
+        let mut point = POINT { x, y };
+        if coord_space == CoordSpace::Client
+            && !unsafe { ClientToScreen(top, &mut point) }.as_bool()
+        {
+            return Err(ProviderError::unavailable("ClientToScreen failed for target window"));
+        }
+        Ok(point)
     }
 
     /// Resolve the deepest child control `HWND` under `(screen_x, screen_y)` inside `top_hwnd`,
@@ -324,19 +587,8 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<(HWND, i32, i32, i32, i32), ProviderError> {
-        let _ = dpi::ensure_per_monitor_v2_dpi_awareness();
-        let (screen_x, screen_y) = match coord_space {
-            CoordSpace::Screen => (x, y),
-            CoordSpace::Client => {
-                let mut pt = POINT { x, y };
-                if !unsafe { ClientToScreen(top_hwnd, &mut pt) }.as_bool() {
-                    return Err(ProviderError::unavailable(
-                        "ClientToScreen failed for target window",
-                    ));
-                }
-                (pt.x, pt.y)
-            }
-        };
+        let point = screen_point(top_hwnd, x, y, coord_space)?;
+        let (screen_x, screen_y) = (point.x, point.y);
 
         let mut current = top_hwnd;
         for _ in 0..MAX_HIT_TEST_DEPTH {
@@ -388,13 +640,6 @@ mod imp {
                 "message".to_string(),
                 json!("windowHandleHash did not match a current top-level window."),
             );
-            attach_bg_observability(
-                &mut payload,
-                "win32-bg-message",
-                true,
-                Some("target_not_found"),
-                false,
-            );
             ProviderError::new(
                 "target_not_found",
                 "windowHandleHash did not match a current top-level window.",
@@ -404,34 +649,21 @@ mod imp {
     }
 
     fn build_bg_result(
-        action: &str,
         window_handle_hash: &str,
         target_hwnd: HWND,
-        before_fg: HWND,
-        before_cursor: Option<POINT>,
+        releases: ReleaseReport,
     ) -> JsonObject {
-        let before = crate::providers::window::SessionSnapshot {
-            foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
-            cursor: before_cursor.map(|point| (point.x, point.y)),
-        };
-        let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32-bg"));
-        out.insert("action".to_string(), json!(action));
         out.insert("windowHandleHash".to_string(), json!(window_handle_hash));
         out.insert(
             "resolvedChildHash".to_string(),
             json!(hash_handle_from_hwnd(target_hwnd)),
         );
-        out.insert("pointerMoved".to_string(), json!(observation.cursor_preserved.map(|preserved| !preserved)));
-        out.insert("foregroundChanged".to_string(), json!(observation.foreground_preserved.map(|preserved| !preserved)));
-        out.insert("dispatched".to_string(), json!(true));
-        out.insert("verified".to_string(), json!(false));
         out.insert("keyboardInput".to_string(), json!(false));
-        attach_bg_observability(&mut out, "win32-bg-message", true, None, false);
-        observation.attach(&mut out, true);
+        releases.attach(&mut out);
         out
     }
 
@@ -443,8 +675,9 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_click_hwnd(top, window_handle_hash, x, y, coord_space, button)
+        observe_background(window_handle_hash, None, "click", |ctx| {
+            click_dispatch(ctx, x, y, coord_space, button)
+        })
     }
 
     pub fn bg_click_hwnd(
@@ -455,17 +688,29 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        observe_background(window_handle_hash, Some(top), "click", |ctx| {
+            click_dispatch(ctx, x, y, coord_space, button)
+        })
+    }
+
+    fn click_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let lparam = pack_lparam_xy(cx, cy);
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
 
-        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
-        post_msg(target, down_msg, mk_flag, lparam)?;
-        post_msg(target, up_msg, 0, lparam)?;
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(WM_MOUSEMOVE, 0, lparam)?;
+            sequence.post(down_msg, mk_flag, lparam)?;
+            sequence.post(up_msg, 0, lparam)
+        })?;
 
-        let mut out = build_bg_result("click", window_handle_hash, target, before_fg, before_cursor);
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("button".to_string(), json!(button.as_str()));
         out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
         out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
@@ -480,8 +725,9 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_double_click_hwnd(top, window_handle_hash, x, y, coord_space, button)
+        observe_background(window_handle_hash, None, "doubleClick", |ctx| {
+            double_click_dispatch(ctx, x, y, coord_space, button)
+        })
     }
 
     pub fn bg_double_click_hwnd(
@@ -492,25 +738,31 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        observe_background(window_handle_hash, Some(top), "doubleClick", |ctx| {
+            double_click_dispatch(ctx, x, y, coord_space, button)
+        })
+    }
+
+    fn double_click_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let lparam = pack_lparam_xy(cx, cy);
         let (down_msg, up_msg, dbl_msg, mk_flag) = button_messages(button);
 
-        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
-        post_msg(target, down_msg, mk_flag, lparam)?;
-        post_msg(target, up_msg, 0, lparam)?;
-        post_msg(target, dbl_msg, mk_flag, lparam)?;
-        post_msg(target, up_msg, 0, lparam)?;
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(WM_MOUSEMOVE, 0, lparam)?;
+            sequence.post(down_msg, mk_flag, lparam)?;
+            sequence.post(up_msg, 0, lparam)?;
+            sequence.post(dbl_msg, mk_flag, lparam)?;
+            sequence.post(up_msg, 0, lparam)
+        })?;
 
-        let mut out = build_bg_result(
-            "doubleClick",
-            window_handle_hash,
-            target,
-            before_fg,
-            before_cursor,
-        );
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("button".to_string(), json!(button.as_str()));
         out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
         out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
@@ -526,8 +778,9 @@ mod imp {
         button: MouseButton,
         duration_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_long_press_hwnd(top, window_handle_hash, x, y, coord_space, button, duration_ms)
+        observe_background(window_handle_hash, None, "longPress", |ctx| {
+            long_press_dispatch(ctx, x, y, coord_space, button, duration_ms)
+        })
     }
 
     pub fn bg_long_press_hwnd(
@@ -539,25 +792,32 @@ mod imp {
         button: MouseButton,
         duration_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        observe_background(window_handle_hash, Some(top), "longPress", |ctx| {
+            long_press_dispatch(ctx, x, y, coord_space, button, duration_ms)
+        })
+    }
+
+    fn long_press_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let lparam = pack_lparam_xy(cx, cy);
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
         let clamped_ms = duration_ms.clamp(10, MAX_LONG_PRESS_MS);
 
-        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
-        post_msg(target, down_msg, mk_flag, lparam)?;
-        thread::sleep(Duration::from_millis(clamped_ms));
-        post_msg(target, up_msg, 0, lparam)?;
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(WM_MOUSEMOVE, 0, lparam)?;
+            sequence.post(down_msg, mk_flag, lparam)?;
+            thread::sleep(Duration::from_millis(clamped_ms));
+            sequence.post(up_msg, 0, lparam)
+        })?;
 
-        let mut out = build_bg_result(
-            "longPress",
-            window_handle_hash,
-            target,
-            before_fg,
-            before_cursor,
-        );
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("button".to_string(), json!(button.as_str()));
         out.insert("durationMs".to_string(), json!(clamped_ms));
         out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
@@ -572,8 +832,9 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_hover_hwnd(top, window_handle_hash, x, y, coord_space)
+        observe_background(window_handle_hash, None, "hover", |ctx| {
+            hover_dispatch(ctx, x, y, coord_space)
+        })
     }
 
     pub fn bg_hover_hwnd(
@@ -583,15 +844,26 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        observe_background(window_handle_hash, Some(top), "hover", |ctx| {
+            hover_dispatch(ctx, x, y, coord_space)
+        })
+    }
+
+    fn hover_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+    ) -> Result<JsonObject, ProviderError> {
+        let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let lparam = pack_lparam_xy(cx, cy);
 
-        post_msg(target, WM_MOUSEMOVE, 0, lparam)?;
-        post_msg(target, WM_MOUSEHOVER, 0, lparam)?;
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(WM_MOUSEMOVE, 0, lparam)?;
+            sequence.post(WM_MOUSEHOVER, 0, lparam)
+        })?;
 
-        let mut out = build_bg_result("hover", window_handle_hash, target, before_fg, before_cursor);
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
         out.insert("screenPoint".to_string(), json!({ "x": sx, "y": sy }));
         Ok(out)
@@ -610,19 +882,9 @@ mod imp {
         duration_ms: u64,
         steps: usize,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_drag_hwnd(
-            top,
-            window_handle_hash,
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            coord_space,
-            button,
-            duration_ms,
-            steps,
-        )
+        observe_background(window_handle_hash, None, "drag", |ctx| {
+            drag_dispatch(ctx, from_x, from_y, to_x, to_y, coord_space, button, duration_ms, steps)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -638,12 +900,31 @@ mod imp {
         duration_ms: u64,
         steps: usize,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
+        observe_background(window_handle_hash, Some(top), "drag", |ctx| {
+            drag_dispatch(ctx, from_x, from_y, to_x, to_y, coord_space, button, duration_ms, steps)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drag_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+        steps: usize,
+    ) -> Result<JsonObject, ProviderError> {
         let (target, from_cx, from_cy, from_sx, from_sy) =
-            resolve_child_target(top, from_x, from_y, coord_space)?;
-        let (_end_target, to_cx, to_cy, to_sx, to_sy) =
-            resolve_child_target(top, to_x, to_y, coord_space)?;
+            resolve_child_target(ctx.top, from_x, from_y, coord_space)?;
+        let mut end_point = screen_point(ctx.top, to_x, to_y, coord_space)?;
+        let (to_sx, to_sy) = (end_point.x, end_point.y);
+        if !unsafe { ScreenToClient(target, &mut end_point) }.as_bool() {
+            return Err(ProviderError::unavailable("ScreenToClient failed for drag receiver"));
+        }
+        let (to_cx, to_cy) = (end_point.x, end_point.y);
         let (down_msg, up_msg, _dbl_msg, mk_flag) = button_messages(button);
 
         let clamped_steps = steps.clamp(1, 200);
@@ -652,18 +933,19 @@ mod imp {
         let path = interpolate_drag_points(from_cx, from_cy, to_cx, to_cy, clamped_steps);
 
         let start_lparam = pack_lparam_xy(from_cx, from_cy);
-        post_msg(target, WM_MOUSEMOVE, 0, start_lparam)?;
-        post_msg(target, down_msg, mk_flag, start_lparam)?;
-        for (px, py) in &path {
-            if step_delay_ms > 0 {
-                thread::sleep(Duration::from_millis(step_delay_ms));
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(WM_MOUSEMOVE, 0, start_lparam)?;
+            sequence.post(down_msg, mk_flag, start_lparam)?;
+            for (px, py) in &path {
+                if step_delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(step_delay_ms));
+                }
+                sequence.post(WM_MOUSEMOVE, mk_flag, pack_lparam_xy(*px, *py))?;
             }
-            post_msg(target, WM_MOUSEMOVE, mk_flag, pack_lparam_xy(*px, *py))?;
-        }
-        let end_lparam = pack_lparam_xy(to_cx, to_cy);
-        post_msg(target, up_msg, 0, end_lparam)?;
+            sequence.post(up_msg, 0, pack_lparam_xy(to_cx, to_cy))
+        })?;
 
-        let mut out = build_bg_result("drag", window_handle_hash, target, before_fg, before_cursor);
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("button".to_string(), json!(button.as_str()));
         out.insert("steps".to_string(), json!(clamped_steps));
         out.insert("durationMs".to_string(), json!(clamped_duration));
@@ -685,8 +967,9 @@ mod imp {
         delta_x: i32,
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_scroll_hwnd(top, window_handle_hash, x, y, coord_space, delta_x, delta_y)
+        observe_background(window_handle_hash, None, "scroll", |ctx| {
+            scroll_dispatch(ctx, x, y, coord_space, delta_x, delta_y)
+        })
     }
 
     pub fn bg_scroll_hwnd(
@@ -698,21 +981,39 @@ mod imp {
         delta_x: i32,
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let (target, cx, cy, sx, sy) = resolve_child_target(top, x, y, coord_space)?;
+        observe_background(window_handle_hash, Some(top), "scroll", |ctx| {
+            scroll_dispatch(ctx, x, y, coord_space, delta_x, delta_y)
+        })
+    }
+
+    fn scroll_dispatch(
+        ctx: &mut BackgroundContext<'_>,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<JsonObject, ProviderError> {
+        let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let screen_lparam = pack_lparam_xy(sx, sy);
 
-        if delta_y != 0 {
-            let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            post_msg(target, WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
-        }
-        if delta_x != 0 {
-            let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            post_msg(target, WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
-        }
+        let releases = ctx.sequence(target, |sequence| {
+            if delta_y != 0 {
+                let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                sequence.post(WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+            }
+            if delta_x != 0 {
+                let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                sequence.post(WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+            }
+            Ok(())
+        })?;
 
-        let mut out = build_bg_result("scroll", window_handle_hash, target, before_fg, before_cursor);
+        let mut out = build_bg_result(ctx.hash, target, releases);
+        if delta_x == 0 && delta_y == 0 {
+            out.insert("noOp".to_string(), json!(true));
+            out.insert("noOpReason".to_string(), json!("zero_scroll_delta"));
+        }
         out.insert("deltaX".to_string(), json!(delta_x));
         out.insert("deltaY".to_string(), json!(delta_y));
         out.insert("clientPoint".to_string(), json!({ "x": cx, "y": cy }));
@@ -726,8 +1027,7 @@ mod imp {
 
     /// Background Unicode text input to `window_handle_hash` (supports ASCII, CJK, newlines).
     pub fn bg_type_text(window_handle_hash: &str, text: &str) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_type_text_hwnd(top, window_handle_hash, text)
+        observe_background(window_handle_hash, None, "typeText", |ctx| type_text_dispatch(ctx, text))
     }
 
     pub fn bg_type_text_hwnd(
@@ -735,45 +1035,46 @@ mod imp {
         window_handle_hash: &str,
         text: &str,
     ) -> Result<JsonObject, ProviderError> {
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
+        observe_background(window_handle_hash, Some(target), "typeText", |ctx| type_text_dispatch(ctx, text))
+    }
+
+    fn type_text_dispatch(ctx: &mut BackgroundContext<'_>, text: &str) -> Result<JsonObject, ProviderError> {
+        let target = ctx.top;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let enter_scan = scan_code_for_vk(0x0D);
 
-        for ch in normalized.chars() {
-            if ch == '\n' {
-                post_msg(
-                    target,
-                    WM_KEYDOWN,
-                    0x0D,
-                    build_key_lparam(enter_scan, false, false, 1, false),
-                )?;
-                post_msg(
-                    target,
-                    WM_CHAR,
-                    0x0D,
-                    build_key_lparam(enter_scan, false, false, 1, false),
-                )?;
-                post_msg(
-                    target,
-                    WM_KEYUP,
-                    0x0D,
-                    build_key_lparam(enter_scan, false, true, 1, false),
-                )?;
-            } else if (ch as u32) <= 0xFFFF {
-                post_msg(target, WM_CHAR, ch as usize, 1)?;
-            } else {
-                post_msg(target, WM_UNICHAR, ch as usize, 1)?;
+        let releases = ctx.sequence(target, |sequence| {
+            for ch in normalized.chars() {
+                if ch == '\n' {
+                    sequence.post(
+                        WM_KEYDOWN,
+                        0x0D,
+                        build_key_lparam(enter_scan, false, false, 1, false),
+                    )?;
+                    sequence.post(
+                        WM_CHAR,
+                        0x0D,
+                        build_key_lparam(enter_scan, false, false, 1, false),
+                    )?;
+                    sequence.post(
+                        WM_KEYUP,
+                        0x0D,
+                        build_key_lparam(enter_scan, false, true, 1, false),
+                    )?;
+                } else if (ch as u32) <= 0xFFFF {
+                    sequence.post(WM_CHAR, ch as usize, 1)?;
+                } else {
+                    sequence.post(WM_UNICHAR, ch as usize, 1)?;
+                }
             }
-        }
+            Ok(())
+        })?;
 
-        let mut out = build_bg_result(
-            "typeText",
-            window_handle_hash,
-            target,
-            before_fg,
-            before_cursor,
-        );
+        let mut out = build_bg_result(ctx.hash, target, releases);
+        if normalized.is_empty() {
+            out.insert("noOp".to_string(), json!(true));
+            out.insert("noOpReason".to_string(), json!("empty_text"));
+        }
         out.insert("keyboardInput".to_string(), json!(true));
         out.insert("textLength".to_string(), json!(text.chars().count()));
         Ok(out)
@@ -785,13 +1086,20 @@ mod imp {
         key: &str,
         hold_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_press_key_hwnd(top, window_handle_hash, key, hold_ms)
+        observe_background(window_handle_hash, None, "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
     }
 
     pub fn bg_press_key_hwnd(
         target: HWND,
         window_handle_hash: &str,
+        key: &str,
+        hold_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, Some(target), "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
+    }
+
+    fn press_key_dispatch(
+        ctx: &mut BackgroundContext<'_>,
         key: &str,
         hold_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
@@ -806,36 +1114,29 @@ mod imp {
                 payload,
             ));
         };
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
+        let target = ctx.top;
         let scan = scan_code_for_vk(spec.vk);
         let down_msg = if spec.is_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
         let up_msg = if spec.is_alt { WM_SYSKEYUP } else { WM_KEYUP };
         let clamped_hold = hold_ms.min(MAX_LONG_PRESS_MS);
 
-        post_msg(
-            target,
-            down_msg,
-            usize::from(spec.vk),
-            build_key_lparam(scan, spec.extended, false, 1, spec.is_alt),
-        )?;
-        if clamped_hold > 0 {
-            thread::sleep(Duration::from_millis(clamped_hold));
-        }
-        post_msg(
-            target,
-            up_msg,
-            usize::from(spec.vk),
-            build_key_lparam(scan, spec.extended, true, 1, spec.is_alt),
-        )?;
+        let releases = ctx.sequence(target, |sequence| {
+            sequence.post(
+                down_msg,
+                usize::from(spec.vk),
+                build_key_lparam(scan, spec.extended, false, 1, spec.is_alt),
+            )?;
+            if clamped_hold > 0 {
+                thread::sleep(Duration::from_millis(clamped_hold));
+            }
+            sequence.post(
+                up_msg,
+                usize::from(spec.vk),
+                build_key_lparam(scan, spec.extended, true, 1, spec.is_alt),
+            )
+        })?;
 
-        let mut out = build_bg_result(
-            "pressKey",
-            window_handle_hash,
-            target,
-            before_fg,
-            before_cursor,
-        );
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("keyboardInput".to_string(), json!(true));
         out.insert("key".to_string(), json!(key));
         out.insert("holdMs".to_string(), json!(clamped_hold));
@@ -847,13 +1148,19 @@ mod imp {
         window_handle_hash: &str,
         keys: &[String],
     ) -> Result<JsonObject, ProviderError> {
-        let top = resolve_top_window(window_handle_hash)?;
-        bg_hotkey_hwnd(top, window_handle_hash, keys)
+        observe_background(window_handle_hash, None, "hotkey", |ctx| hotkey_dispatch(ctx, keys))
     }
 
     pub fn bg_hotkey_hwnd(
         target: HWND,
         window_handle_hash: &str,
+        keys: &[String],
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, Some(target), "hotkey", |ctx| hotkey_dispatch(ctx, keys))
+    }
+
+    fn hotkey_dispatch(
+        ctx: &mut BackgroundContext<'_>,
         keys: &[String],
     ) -> Result<JsonObject, ProviderError> {
         if keys.is_empty() {
@@ -880,42 +1187,254 @@ mod imp {
                     payload,
                 ));
             };
-            specs.push(spec);
+            specs.push((spec, scan_code_for_vk(spec.vk)));
         }
 
-        let before_fg = unsafe { GetForegroundWindow() };
-        let before_cursor = cursor_pos();
-        let alt_active = specs.iter().any(|s| s.is_alt);
+        let target = ctx.top;
+        let use_sys = specs.iter().any(|(spec, _)| spec.is_alt)
+            && !specs.iter().any(|(spec, _)| spec.vk == 0x11 || spec.vk == 0xA3);
 
-        // Press all keys in order.
-        for spec in &specs {
-            let scan = scan_code_for_vk(spec.vk);
-            let use_sys = alt_active && !specs.iter().any(|s| s.vk == 0x11 || s.vk == 0xA3);
+        let releases = ctx.sequence(target, |sequence| {
+            // Press all keys in order and release them in reverse order.
             let down_msg = if use_sys { WM_SYSKEYDOWN } else { WM_KEYDOWN };
-            post_msg(
-                target,
-                down_msg,
-                usize::from(spec.vk),
-                build_key_lparam(scan, spec.extended, false, 1, alt_active),
-            )?;
-        }
-        // Release all keys in reverse order.
-        for spec in specs.iter().rev() {
-            let scan = scan_code_for_vk(spec.vk);
-            let use_sys = alt_active && !specs.iter().any(|s| s.vk == 0x11 || s.vk == 0xA3);
             let up_msg = if use_sys { WM_SYSKEYUP } else { WM_KEYUP };
-            post_msg(
-                target,
-                up_msg,
-                usize::from(spec.vk),
-                build_key_lparam(scan, spec.extended, true, 1, alt_active),
-            )?;
-        }
+            for (spec, scan) in &specs {
+                sequence.post(
+                    down_msg,
+                    usize::from(spec.vk),
+                    build_key_lparam(*scan, spec.extended, false, 1, use_sys),
+                )?;
+            }
+            for (spec, scan) in specs.iter().rev() {
+                sequence.post(
+                    up_msg,
+                    usize::from(spec.vk),
+                    build_key_lparam(*scan, spec.extended, true, 1, use_sys),
+                )?;
+            }
+            Ok(())
+        })?;
 
-        let mut out = build_bg_result("hotkey", window_handle_hash, target, before_fg, before_cursor);
+        let mut out = build_bg_result(ctx.hash, target, releases);
         out.insert("keyboardInput".to_string(), json!(true));
         out.insert("keys".to_string(), json!(keys));
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod sequence_tests {
+        use super::*;
+
+        #[derive(Default)]
+        struct Sender {
+            calls: Vec<(QueuedMessage, bool)>,
+            rejected: Vec<usize>,
+        }
+
+        impl Sender {
+            fn send(&mut self, message: QueuedMessage, cleanup: bool) -> Result<(), ProviderError> {
+                self.calls.push((message, cleanup));
+                if self.rejected.contains(&self.calls.len()) {
+                    Err(ProviderError::new(
+                        "provider_action_failed",
+                        format!("queue rejected at attempt {}", self.calls.len()),
+                        json!({ "dispatched": false, "win32Error": "test_queue_rejected" })
+                            .as_object().cloned().unwrap(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn run(
+            sender: &mut Sender,
+            operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
+        ) -> Result<JsonObject, ProviderError> {
+            observe_action(&JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                let mut send = |message, cleanup| sender.send(message, cleanup);
+                let report = run_message_sequence(progress, &mut send, operation)?;
+                let mut payload = JsonObject::new();
+                report.attach(&mut payload);
+                Ok(payload)
+            })
+        }
+
+        #[test]
+        fn first_queue_rejection_has_no_acknowledgements_or_cleanup() {
+            let mut sender = Sender { rejected: vec![1], ..Default::default() };
+            let error = run(&mut sender, |sequence| sequence.post(WM_KEYDOWN, 0x11, 1)).unwrap_err();
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["cleanupAttempted"], json!(false));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(null));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+            assert_eq!(sender.calls.len(), 1);
+        }
+
+        #[test]
+        fn failed_later_down_releases_only_acknowledged_keys_in_reverse_order() {
+            let mut sender = Sender { rejected: vec![3], ..Default::default() };
+            let error = run(&mut sender, |sequence| {
+                sequence.post(WM_KEYDOWN, 0x11, 1)?;
+                sequence.post(WM_KEYDOWN, 0x10, 1)?;
+                sequence.post(WM_KEYDOWN, 0x41, 1)
+            }).unwrap_err();
+            assert_eq!(error.message, "queue rejected at attempt 3");
+            assert_eq!(error.payload["dispatched"], json!(null));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(3));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(2));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(true));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+            let releases: Vec<_> = sender.calls.iter().filter(|(_, cleanup)| *cleanup)
+                .map(|(message, _)| (message.kind, message.wparam)).collect();
+            assert_eq!(releases, vec![(WM_KEYUP, 0x10), (WM_KEYUP, 0x11)]);
+        }
+
+        #[test]
+        fn rejected_normal_release_retains_original_error_and_releases_remaining_keys() {
+            let mut sender = Sender { rejected: vec![4], ..Default::default() };
+            let error = run(&mut sender, |sequence| {
+                sequence.post(WM_KEYDOWN, 0x11, 1)?;
+                sequence.post(WM_KEYDOWN, 0x10, 1)?;
+                sequence.post(WM_KEYDOWN, 0x41, 1)?;
+                sequence.post(WM_KEYUP, 0x41, 0xc000_0001)
+            }).unwrap_err();
+            assert_eq!(error.message, "queue rejected at attempt 4");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(4));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(3));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(3));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(3));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+            assert_eq!(error.payload["verified"], json!(false));
+            let releases: Vec<_> = sender.calls.iter().filter(|(_, cleanup)| *cleanup)
+                .map(|(message, _)| message.wparam).collect();
+            assert_eq!(releases, vec![0x41, 0x10, 0x11]);
+        }
+
+        #[test]
+        fn cleanup_rejection_is_retained_without_a_second_drop_attempt() {
+            let mut sender = Sender { rejected: vec![2, 3], ..Default::default() };
+            let error = run(&mut sender, |sequence| {
+                sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, pack_lparam_xy(4, 5))?;
+                sequence.post(WM_LBUTTONUP, 0, pack_lparam_xy(4, 5))
+            }).unwrap_err();
+            assert_eq!(sender.calls.len(), 3);
+            assert_eq!(error.message, "queue rejected at attempt 2");
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+            assert_eq!(error.payload["cleanupErrors"][0]["primitive"], json!("PostMessageW.WM_LBUTTONUP"));
+            assert_eq!(error.payload["cleanupErrors"][0]["win32Error"], json!("test_queue_rejected"));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+        }
+
+        #[test]
+        fn complete_sequence_counts_original_primitives_without_verifying_input_state() {
+            let mut sender = Sender::default();
+            let result = run(&mut sender, |sequence| {
+                sequence.post(WM_KEYDOWN, 0x41, 1)?;
+                sequence.post(WM_KEYUP, 0x41, 0xc000_0001)
+            }).unwrap();
+            assert_eq!(result["dispatched"], json!(true));
+            assert_eq!(result["dispatchPrimitiveAttempts"], json!(2));
+            assert_eq!(result["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(result["verified"], json!(false));
+            assert_eq!(result["inputStateVerified"], json!(false));
+            assert_eq!(result["cleanupPrimitiveAttempts"], json!(0));
+            assert!(sender.calls.iter().all(|(_, cleanup)| !cleanup));
+        }
+
+        #[test]
+        fn mouse_cleanup_uses_last_acknowledged_position_not_rejected_move() {
+            let mut sender = Sender { rejected: vec![3], ..Default::default() };
+            let error = run(&mut sender, |sequence| {
+                sequence.post(WM_RBUTTONDOWN, MK_RBUTTON, pack_lparam_xy(4, 5))?;
+                sequence.post(WM_MOUSEMOVE, MK_RBUTTON, pack_lparam_xy(-20, 30))?;
+                sequence.post(WM_MOUSEMOVE, MK_RBUTTON, pack_lparam_xy(99, 99))
+            }).unwrap_err();
+            let release = sender.calls.last().unwrap();
+            assert_eq!(release, &(QueuedMessage { kind: WM_RBUTTONUP, wparam: 0, lparam: pack_lparam_xy(-20, 30) }, true));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(true));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+        }
+
+        #[test]
+        fn release_messages_preserve_scan_and_extended_bits_with_correct_context() {
+            for (down, up, context) in [(WM_KEYDOWN, WM_KEYUP, false), (WM_SYSKEYDOWN, WM_SYSKEYUP, true)] {
+                let message = QueuedMessage {
+                    kind: down, wparam: 0xA5,
+                    lparam: build_key_lparam(0x38, true, false, 7, true),
+                };
+                let release = message.release().unwrap();
+                let flags = release.lparam as u32;
+                assert_eq!(release.kind, up);
+                assert_eq!(release.wparam, message.wparam);
+                assert_eq!(flags & 0xffff, 1);
+                assert_eq!((flags >> 16) & 0xff, 0x38);
+                assert_eq!((flags >> 24) & 1, 1);
+                assert_eq!((flags >> 29) & 1, u32::from(context));
+                assert_eq!((flags >> 30) & 1, 1);
+                assert_eq!((flags >> 31) & 1, 1);
+                assert_eq!(flags & 0x1e00_0000, 0);
+            }
+        }
+
+        #[test]
+        fn callback_success_with_pending_down_is_an_error_even_if_cleanup_acknowledges() {
+            let mut sender = Sender::default();
+            let error = run(&mut sender, |sequence| sequence.post(WM_LBUTTONDBLCLK, MK_LBUTTON, 1)).unwrap_err();
+            assert_eq!(error.code, "provider_action_failed");
+            assert!(error.message.contains("without acknowledging all release"));
+            assert_eq!(error.payload["dispatched"], json!(null));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(true));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert_eq!(sender.calls[1].0.kind, WM_LBUTTONUP);
+        }
+
+        #[test]
+        fn repeated_down_has_one_pending_release_and_acknowledged_up_clears_it() {
+            let mut sender = Sender::default();
+            let error = run(&mut sender, |sequence| {
+                sequence.post(WM_KEYDOWN, 0x11, 1)?;
+                sequence.post(WM_KEYDOWN, 0x11, 1)?;
+                sequence.post(WM_KEYDOWN, 0x41, 1)?;
+                sequence.post(WM_KEYUP, 0x41, 0xc000_0001)?;
+                Err(ProviderError::unavailable("later operation failed"))
+            }).unwrap_err();
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(sender.calls[4].0.wparam, 0x11);
+            assert_eq!(sender.calls.len(), 5);
+        }
+
+        #[test]
+        fn unwind_performs_one_best_effort_target_release() {
+            let mut sender = Sender::default();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = run(&mut sender, |sequence| {
+                    sequence.post(WM_KEYDOWN, 0x11, 1)?;
+                    panic!("test operation unwound");
+                });
+            }));
+            assert!(panic.is_err());
+            assert_eq!(sender.calls.len(), 2);
+            assert_eq!(sender.calls[1].0.kind, WM_KEYUP);
+            assert!(sender.calls[1].1);
+        }
+
+        #[test]
+        fn queue_error_classification_does_not_label_every_failure_as_permission() {
+            assert_eq!(post_error_code(windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)), "permission_boundary");
+            assert_eq!(post_error_code(windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0)), "target_not_found");
+            assert_eq!(post_error_code(windows::core::HRESULT::from_win32(1816)), "provider_action_failed");
+        }
     }
 }
 
@@ -1057,6 +1576,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn missing_null_and_broadcast_targets_fail_before_dispatch_with_observations() {
+        let missing = bg_click("not-a-current-window", 1, 2, CoordSpace::Client, MouseButton::Left).unwrap_err();
+        for error in [
+            missing,
+            bg_click_hwnd(windows::Win32::Foundation::HWND::default(), "null-target", 1, 2, CoordSpace::Client, MouseButton::Left).unwrap_err(),
+            bg_click_hwnd(windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, "broadcast-target", 1, 2, CoordSpace::Client, MouseButton::Left).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["route"], json!("win32-bg-message"));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["cleanupAttempted"], json!(false));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+            assert!(error.payload.contains_key("foregroundPreserved"));
+            assert!(error.payload.contains_key("cursorPreserved"));
+            assert!(error.payload.contains_key("windowMinimizedBefore"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus() {
         use std::sync::{Arc, Mutex, mpsc};
         use std::thread;
@@ -1069,12 +1610,14 @@ mod tests {
             GetCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
             RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+            WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_RBUTTONDOWN, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
         use windows::core::PCWSTR;
 
         static EVENTS: std::sync::OnceLock<Mutex<Vec<(u32, usize, isize)>>> =
+            std::sync::OnceLock::new();
+        static RECEIVER_EVENTS: std::sync::OnceLock<Mutex<Vec<(isize, u32, isize)>>> =
             std::sync::OnceLock::new();
 
         unsafe extern "system" fn test_wnd_proc(
@@ -1085,7 +1628,7 @@ mod tests {
         ) -> LRESULT {
             match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
-                | WM_MOUSEHWHEEL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR => {
+                | WM_MOUSEHWHEEL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP | WM_CHAR => {
                     if let Some(lock) = EVENTS.get()
                         && let Ok(mut guard) = lock.lock()
                     {
@@ -1094,6 +1637,12 @@ mod tests {
                 }
                 _ => {}
             }
+            if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP)
+                && let Some(lock) = RECEIVER_EVENTS.get()
+                && let Ok(mut guard) = lock.lock()
+            {
+                guard.push((hwnd.0 as isize, msg, lparam.0));
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
@@ -1101,13 +1650,15 @@ mod tests {
         if let Ok(mut g) = log.lock() {
             g.clear();
         }
+        let receiver_log = RECEIVER_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+        receiver_log.lock().unwrap().clear();
 
         let before_fg = unsafe { GetForegroundWindow() };
         let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
         let mut before_cursor = POINT::default();
         unsafe { GetCursorPos(&mut before_cursor) }.unwrap();
 
-        let (tx, rx) = mpsc::channel::<isize>();
+        let (tx, rx) = mpsc::channel::<(isize, isize, isize)>();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -1141,10 +1692,26 @@ mod tests {
                 )
             };
             let Ok(hwnd) = hwnd else {
-                let _ = tx.send(0);
+                let _ = tx.send((0, 0, 0));
                 return;
             };
             let _window_guard = TestWindow(hwnd);
+            let create_child = |left| unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE, PCWSTR(class_name.as_ptr()), PCWSTR(title.as_ptr()),
+                    WS_CHILD | WS_VISIBLE, left, 145, 60, 30, Some(hwnd), None, None, None,
+                )
+            };
+            let Ok(start_child) = create_child(20) else {
+                let _ = tx.send((0, 0, 0));
+                return;
+            };
+            let _start_child_guard = TestWindow(start_child);
+            let Ok(end_child) = create_child(190) else {
+                let _ = tx.send((0, 0, 0));
+                return;
+            };
+            let _end_child_guard = TestWindow(end_child);
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             let _ = unsafe {
                 SetWindowPos(
@@ -1157,7 +1724,7 @@ mod tests {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
             };
-            let _ = tx.send(hwnd.0 as isize);
+            let _ = tx.send((hwnd.0 as isize, start_child.0 as isize, end_child.0 as isize));
             let mut msg = MSG::default();
             while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1169,7 +1736,7 @@ mod tests {
         });
         let mut resources = LiveTestResources { stop, worker: Some(handle), files: Vec::new() };
 
-        let raw = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (raw, start_raw, end_raw) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(raw, 0, "failed to create background test window");
         let hwnd = HWND(raw as *mut std::ffi::c_void);
         let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
@@ -1177,21 +1744,43 @@ mod tests {
 
         // Execute full background interaction suite on the non-activated window.
         let click = bg_click_hwnd(hwnd, &hash, 50, 50, CoordSpace::Client, MouseButton::Left).unwrap();
-        assert_eq!(click.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(click.get("backgroundSafe"), Some(&json!(true)), "{click:?}");
         let rclick = bg_click_hwnd(hwnd, &hash, 60, 60, CoordSpace::Client, MouseButton::Right).unwrap();
-        assert_eq!(rclick.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(rclick.get("backgroundSafe"), Some(&json!(true)), "{rclick:?}");
         let dbl = bg_double_click_hwnd(hwnd, &hash, 70, 70, CoordSpace::Client, MouseButton::Left).unwrap();
-        assert_eq!(dbl.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(dbl.get("backgroundSafe"), Some(&json!(true)), "{dbl:?}");
         let lp = bg_long_press_hwnd(hwnd, &hash, 80, 80, CoordSpace::Client, MouseButton::Left, 25).unwrap();
-        assert_eq!(lp.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(lp.get("backgroundSafe"), Some(&json!(true)), "{lp:?}");
         let drag = bg_drag_hwnd(hwnd, &hash, 20, 20, 120, 120, CoordSpace::Client, MouseButton::Left, 20, 4).unwrap();
-        assert_eq!(drag.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(drag.get("backgroundSafe"), Some(&json!(true)), "{drag:?}");
+        let before_scroll = crate::providers::window::SessionSnapshot::capture();
+        let input_before_scroll = last_input_tick();
         let scroll = bg_scroll_hwnd(hwnd, &hash, 50, 50, CoordSpace::Client, 0, -120).unwrap();
-        assert_eq!(scroll.get("backgroundSafe"), Some(&json!(true)));
+        let input_after_scroll = last_input_tick();
+        let after_scroll = crate::providers::window::SessionSnapshot::capture();
+        assert_eq!(scroll.get("backgroundSafe"), Some(&json!(true)),
+            "scroll session samples: {before_scroll:?} -> {after_scroll:?}; input ticks: {input_before_scroll:?} -> {input_after_scroll:?}; payload={scroll:?}");
         let typed = bg_type_text_hwnd(hwnd, &hash, "你好A").unwrap();
-        assert_eq!(typed.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(typed.get("backgroundSafe"), Some(&json!(true)), "{typed:?}");
         let hk = bg_hotkey_hwnd(hwnd, &hash, &["Ctrl".to_string(), "A".to_string()]).unwrap();
-        assert_eq!(hk.get("backgroundSafe"), Some(&json!(true)));
+        assert_eq!(hk.get("backgroundSafe"), Some(&json!(true)), "{hk:?}");
+        let alt_ctrl = bg_hotkey_hwnd(hwnd, &hash, &["Alt".to_string(), "Ctrl".to_string(), "A".to_string()]).unwrap();
+        assert_eq!(alt_ctrl["dispatchPrimitiveAcknowledgements"], json!(6));
+        assert_eq!(alt_ctrl["cleanupAttempted"], json!(false));
+        assert_live_session_preserved(crate::providers::window::SessionSnapshot {
+            foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
+            cursor: Some((before_cursor.x, before_cursor.y)),
+        }, &alt_ctrl);
+
+        let cross_child_drag = bg_drag_hwnd(hwnd, &hash, 30, 155, 200, 155, CoordSpace::Client, MouseButton::Left, 0, 2).unwrap();
+        assert_eq!(cross_child_drag["resolvedChildHash"], json!(crate::providers::window::hash_handle_from_hwnd(
+            HWND(start_raw as *mut std::ffi::c_void)
+        )));
+        assert_eq!(cross_child_drag["fromClient"], json!({ "x": 10, "y": 10 }));
+        assert_eq!(cross_child_drag["toClient"], json!({ "x": 180, "y": 10 }));
+        assert_eq!(cross_child_drag["dispatchPrimitiveAcknowledgements"], json!(5));
+        assert_eq!(cross_child_drag["cleanupAttempted"], json!(false));
+        assert_eq!(cross_child_drag["inputStateVerified"], json!(false));
 
         // Legacy Maa routing must report queue acknowledgements and deliver the
         // documented horizontal wheel signs without using the physical pointer.
@@ -1258,6 +1847,7 @@ mod tests {
         assert_eq!(shot.get("cursorPreserved"), Some(&json!(true)));
 
         let recorded = log.lock().unwrap().clone();
+        let receivers = receiver_log.lock().unwrap().clone();
         drop(resources);
 
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_LBUTTONDOWN));
@@ -1273,6 +1863,13 @@ mod tests {
             }), "legacy horizontal wheel delta {delta} was not received");
         }
         assert!(recorded.iter().any(|(m, _, _)| *m == WM_KEYDOWN));
+        assert!(recorded.iter().filter(|(m, _, _)| matches!(*m, WM_KEYDOWN | WM_KEYUP))
+            .all(|(_, _, l)| (l >> 29) & 1 == 0), "ordinary key messages must have context=0");
+        assert!(receivers.iter().any(|(receiver, msg, point)| *receiver == start_raw
+            && *msg == WM_LBUTTONUP && *point == pack_lparam_xy(180, 10)),
+            "cross-child drag must release in the start receiver's coordinate space");
+        assert!(receivers.iter().all(|(receiver, _, _)| *receiver != end_raw),
+            "cross-child drag must not retarget the endpoint child");
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '你' as usize));
         assert!(recorded.iter().any(|(m, w, _)| *m == WM_CHAR && *w == '好' as usize));
     }
@@ -1553,6 +2150,39 @@ mod tests {
         // Acceptance Criterion 2: Minimized window governance (report_only vs background_wake).
         let _ = unsafe { ShowWindow(target_hwnd, SW_SHOWMINNOACTIVE) };
         thread::sleep(Duration::from_millis(80));
+
+        // A zero-delta message action must not restore a minimized window or
+        // capture frames merely because a visual observation was requested.
+        for strategy in ["report_only", "background_wake"] {
+            let before_no_op = crate::providers::window::SessionSnapshot::capture();
+            let no_op = runtime.run_tool("action.interact", &json!({
+                "action": "scroll", "executionMode": "background",
+                "windowHandleHash": target_hash, "coordSpace": "client", "x": 120, "y": 100,
+                "deltaX": 0, "deltaY": 0, "minimizedStrategy": strategy,
+                "verifyVisualChange": true
+            }));
+            assert_eq!(no_op["ok"], json!(true), "{no_op:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(no_op[section]["dispatched"], json!(false));
+                assert_eq!(no_op[section]["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(no_op[section]["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(no_op[section]["noOp"], json!(true));
+                assert_eq!(no_op[section]["noOpReason"], json!("zero_scroll_delta"));
+                assert_eq!(no_op[section]["minimizedWakeAttempted"], json!(false));
+                assert_eq!(no_op[section]["windowStateChanged"], json!(false));
+                assert_eq!(no_op[section]["windowMinimizedBefore"], json!(true));
+                assert_eq!(no_op[section]["windowMinimizedAfter"], json!(true));
+                assert_eq!(no_op[section]["cleanupPrimitiveAttempts"], json!(0));
+                assert_eq!(no_op[section]["inputStateVerified"], json!(false));
+                assert_eq!(no_op[section]["verification"]["status"], json!("not_performed"));
+                assert_eq!(no_op[section]["verification"]["reason"], json!("action_not_dispatched"));
+                assert_eq!(no_op[section]["visualChangeObserved"], json!(null));
+                assert_eq!(no_op[section]["verified"], json!(false));
+                assert!(no_op[section]["verification"].get("beforeCapture").is_none());
+            }
+            assert_live_session_preserved(before_no_op, no_op["data"].as_object().unwrap());
+            assert!(unsafe { IsIconic(target_hwnd) }.as_bool(), "no-op must not restore target");
+        }
 
         let tmp2 = resources.temp_image("accept-2");
         let before_report = crate::providers::window::SessionSnapshot::capture();
