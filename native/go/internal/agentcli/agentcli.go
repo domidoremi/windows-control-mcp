@@ -85,51 +85,7 @@ func serve(env map[string]string) error {
 	defer listener.Close()
 
 	server := &http.Server{
-		Handler: http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-			switch {
-			case request.URL.Path == "/health" && request.Method == http.MethodGet:
-				sendJSON(response, http.StatusOK, map[string]any{
-					"ok":             true,
-					"pid":            os.Getpid(),
-					"port":           port,
-					"startedAt":      startedAt.Format(time.RFC3339),
-					"agentAutoStart": false,
-				})
-				return
-			case request.URL.Path == "/tools" && request.Method == http.MethodGet:
-				if !authorized(request, token) {
-					sendJSON(response, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
-					return
-				}
-				tools := []string{}
-				for _, tool := range runtime.ListTools() {
-					tools = append(tools, tool.Name)
-				}
-				sendJSON(response, http.StatusOK, map[string]any{"tools": tools})
-				return
-			case request.URL.Path == "/call" && request.Method == http.MethodPost:
-				if !authorized(request, token) {
-					sendJSON(response, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
-					return
-				}
-				defer request.Body.Close()
-				body := map[string]any{}
-				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
-					sendJSON(response, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_json"})
-					return
-				}
-				name, _ := body["name"].(string)
-				if strings.TrimSpace(name) == "" {
-					sendJSON(response, http.StatusBadRequest, map[string]any{"ok": false, "error": "name is required"})
-					return
-				}
-				arguments, _ := body["arguments"].(map[string]any)
-				sendJSON(response, http.StatusOK, runtime.RunTool(name, arguments))
-				return
-			default:
-				sendJSON(response, http.StatusNotFound, map[string]any{"ok": false, "error": "not_found"})
-			}
-		}),
+		Handler: newAgentHandler(runtime, port, token, startedAt),
 	}
 
 	if err := writeInfo(env, RuntimeInfo{
@@ -153,6 +109,54 @@ func serve(env map[string]string) error {
 		return err
 	}
 	return nil
+}
+
+func newAgentHandler(runtime *core.Runtime, port int, token string, startedAt time.Time) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.URL.Path == "/health" && request.Method == http.MethodGet:
+			sendJSON(response, http.StatusOK, map[string]any{
+				"ok":             true,
+				"pid":            os.Getpid(),
+				"port":           port,
+				"startedAt":      startedAt.Format(time.RFC3339),
+				"agentAutoStart": false,
+			})
+			return
+		case request.URL.Path == "/tools" && request.Method == http.MethodGet:
+			if !authorized(request, token) {
+				sendJSON(response, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+				return
+			}
+			tools := []string{}
+			for _, tool := range runtime.ListTools() {
+				tools = append(tools, tool.Name)
+			}
+			sendJSON(response, http.StatusOK, map[string]any{"tools": tools})
+			return
+		case request.URL.Path == "/call" && request.Method == http.MethodPost:
+			if !authorized(request, token) {
+				sendJSON(response, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+				return
+			}
+			defer request.Body.Close()
+			body := map[string]any{}
+			if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+				sendJSON(response, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_json"})
+				return
+			}
+			name, _ := body["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				sendJSON(response, http.StatusBadRequest, map[string]any{"ok": false, "error": "name is required"})
+				return
+			}
+			arguments, _ := body["arguments"].(map[string]any)
+			sendJSON(response, http.StatusOK, runtime.RunTool(name, arguments))
+			return
+		default:
+			sendJSON(response, http.StatusNotFound, map[string]any{"ok": false, "error": "not_found"})
+		}
+	})
 }
 
 func start(env map[string]string) (statusResult, error) {
@@ -270,21 +274,6 @@ func clearInfo(env map[string]string) error {
 		return nil
 	}
 	return err
-}
-
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	output, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").CombinedOutput()
-	if err != nil {
-		return false
-	}
-	text := strings.TrimSpace(string(output))
-	if text == "" || strings.Contains(text, "No tasks are running") {
-		return false
-	}
-	return strings.Contains(text, strconv.Itoa(pid))
 }
 
 func writeJSON(stdout *os.File, body any) {
