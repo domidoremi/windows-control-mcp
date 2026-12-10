@@ -1,7 +1,7 @@
 //! Real UIA server-to-client acceptance on a test-owned, non-activating window.
 //! The full simple provider exposes WM_GETOBJECT; the host provider is not an event source.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ use crate::types::{JsonObject, RuntimeEnv};
 struct ProviderState {
     hwnd: AtomicIsize,
     name: Mutex<String>,
+    name_reads: AtomicUsize,
 }
 
 #[implement(IRawElementProviderSimple)]
@@ -63,7 +64,10 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
                 .name
                 .lock()
                 .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
-            Ok(VARIANT::from(name.as_str()))
+            let value = VARIANT::from(name.as_str());
+            // Publish only after copying the old value, so test mutations follow a negative read.
+            self.state.name_reads.fetch_add(1, Ordering::Release);
+            Ok(value)
         } else if property == UIA_ControlTypePropertyId {
             Ok(VARIANT::from(UIA_CustomControlTypeId.0))
         } else if property == UIA_NativeWindowHandlePropertyId {
@@ -137,7 +141,7 @@ impl Drop for WindowResources {
 }
 
 enum FixtureCommand {
-    ChangeName(String, mpsc::Sender<Result<(), String>>),
+    ChangeName(String, bool, mpsc::Sender<Result<(), String>>),
 }
 
 fn run_fixture(
@@ -227,7 +231,7 @@ fn run_fixture(
             let _ = unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
-        if let Ok(FixtureCommand::ChangeName(name, reply)) = commands.try_recv() {
+        if let Ok(FixtureCommand::ChangeName(name, raise_events, reply)) = commands.try_recv() {
             let old = {
                 let mut current = state
                     .name
@@ -236,6 +240,9 @@ fn run_fixture(
                 std::mem::replace(&mut *current, name.clone())
             };
             let result = (|| {
+                if !raise_events {
+                    return Ok(());
+                }
                 unsafe {
                     UiaRaiseAutomationPropertyChangedEvent(
                         &resources.context.provider,
@@ -278,6 +285,7 @@ impl Fixture {
         let state = Arc::new(ProviderState {
             hwnd: AtomicIsize::new(0),
             name: Mutex::new("uia-event-initial".to_string()),
+            name_reads: AtomicUsize::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -309,13 +317,49 @@ impl Fixture {
     fn change_name(&self, name: &str) {
         let (reply, receive) = mpsc::channel();
         self.commands
-            .send(FixtureCommand::ChangeName(name.to_string(), reply))
+            .send(FixtureCommand::ChangeName(name.to_string(), true, reply))
             .unwrap();
         // Acknowledges the fixture mutation and event-raise APIs, not a consumer callback.
         receive
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
+    }
+
+    fn after_next_name_read<T: Send + 'static>(
+        &self,
+        action: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> thread::JoinHandle<Result<T, String>> {
+        let state = Arc::clone(&self.state);
+        let reads = state.name_reads.load(Ordering::Acquire);
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.name_reads.load(Ordering::Acquire) == reads && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if state.name_reads.load(Ordering::Acquire) == reads {
+                return Err("UIA waiter did not perform the expected initial Name read".to_string());
+            }
+            action()
+        })
+    }
+
+    fn change_after_next_read(
+        &self,
+        name: &str,
+        raise_events: bool,
+    ) -> thread::JoinHandle<Result<(), String>> {
+        let commands = self.commands.clone();
+        let name = name.to_string();
+        self.after_next_name_read(move || {
+            let (reply, receive) = mpsc::channel();
+            commands
+                .send(FixtureCommand::ChangeName(name, raise_events, reply))
+                .map_err(|error| error.to_string())?;
+            receive
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|error| error.to_string())?
+        })
     }
 
     fn finish(&mut self) {
@@ -383,6 +427,267 @@ fn last_input_tick() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut input) }
         .as_bool()
         .then_some(input.dwTime)
+}
+
+#[test]
+fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session() {
+    let before = SessionSnapshot::capture();
+    let input_before = last_input_tick();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Arc::new(Runtime::new(RuntimeEnv::new()));
+    let start = runtime.run_tool(
+        "observe.start",
+        &json!({
+            "includeUiaEvents": true, "includeWindowSummary": false,
+            "windowHandleHash": hash, "ttlMs": 10000,
+        }),
+    );
+    assert_eq!(start["ok"], json!(true), "{start:?}");
+    let session_id = start["data"]["sessionId"].as_str().unwrap().to_string();
+
+    let window_present = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "condition": "window_present", "windowHandleHash": format!(" {} ", hash.to_ascii_uppercase()),
+            "timeoutMs": 3000, "intervalMs": 50,
+        }),
+    );
+    assert_eq!(window_present["ok"], json!(true), "{window_present:?}");
+    assert_eq!(window_present["data"]["route"], json!("win32-window-query"));
+    assert_eq!(window_present["data"]["conditionVerified"], json!(true));
+    assert_eq!(window_present["data"]["verified"], json!(false));
+    assert_eq!(
+        window_present["data"]["window"]["windowHandleHash"],
+        json!(hash)
+    );
+    assert_eq!(window_present["data"]["lastObservation"]["count"], json!(1));
+    let window_mismatch = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "condition": "window_absent",
+            "query": {"windowHandleHash": hash, "className": "WcmNativeUiaEvents_NotTheFixture"},
+            "timeoutMs": 3000, "intervalMs": 50,
+        }),
+    );
+    assert_eq!(window_mismatch["ok"], json!(true), "{window_mismatch:?}");
+    assert_eq!(window_mismatch["data"]["conditionVerified"], json!(true));
+    assert_eq!(window_mismatch["data"]["verified"], json!(false));
+    assert_eq!(
+        window_mismatch["data"]["lastObservation"]["count"],
+        json!(1)
+    );
+    assert_eq!(
+        window_mismatch["data"]["lastObservation"]["observationStatus"],
+        json!("not_found")
+    );
+
+    let mutation = fixture.change_after_next_read("wait-event-expected", true);
+    let matched = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_present",
+            "query": {"name": "wait-event-expected"}, "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 1000,
+        }),
+    );
+    mutation.join().unwrap().unwrap();
+    assert_eq!(matched["ok"], json!(true), "{matched:?}");
+    assert!(
+        matched["data"]["attempts"].as_u64().unwrap() >= 2,
+        "{matched:?}"
+    );
+    assert!(
+        matched["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1,
+        "{matched:?}"
+    );
+    assert_eq!(matched["data"]["conditionVerified"], json!(true));
+    assert_eq!(matched["data"]["verified"], json!(false));
+    assert_eq!(
+        matched["data"]["lastObservation"]["observationStatus"],
+        json!("found")
+    );
+    assert_eq!(
+        matched["data"]["waitRoute"],
+        json!("uia-native-events-with-periodic-recheck")
+    );
+    assert_eq!(matched["data"]["nativeEventsConsumed"], json!(false));
+    assert_eq!(matched["data"]["minimizedWakeAttempted"], json!(false));
+    assert_eq!(matched["data"]["windowMinimizedBefore"], json!(false));
+    assert_eq!(matched["data"]["windowMinimizedAfter"], json!(false));
+    assert_eq!(*fixture.state.name.lock().unwrap(), "wait-event-expected");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let events = loop {
+        let page = runtime.run_tool(
+            "observe.events",
+            &json!({
+                "sessionId": session_id, "refresh": false, "limit": 100,
+            }),
+        );
+        assert_eq!(page["ok"], json!(true), "{page:?}");
+        if page["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["property"] == json!("name"))
+            && page["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["type"] == json!("uia_structure_changed"))
+        {
+            break page;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting consumed or lost native signals: {page:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        events["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["seq"].is_u64())
+    );
+
+    // No property/structure event is raised for this mutation; periodic reading must still find it.
+    let mutation = fixture.change_after_next_read("wait-periodic-expected", false);
+    let periodic = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_present",
+            "query": {"name": "wait-periodic-expected"}, "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 150,
+        }),
+    );
+    mutation.join().unwrap().unwrap();
+    assert_eq!(periodic["ok"], json!(true), "{periodic:?}");
+    assert!(
+        periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1,
+        "{periodic:?}"
+    );
+    assert_eq!(periodic["data"]["nativeEventWakeups"], json!(0));
+    assert_eq!(periodic["data"]["conditionVerified"], json!(true));
+    assert_eq!(periodic["data"]["verified"], json!(false));
+    assert_eq!(
+        *fixture.state.name.lock().unwrap(),
+        "wait-periodic-expected"
+    );
+
+    // A genuine signal for an unrelated Name must not fulfill the requested condition.
+    let mutation = fixture.change_after_next_read("wait-unrelated-name", true);
+    let unrelated = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_present",
+            "query": {"name": "wait-never-present"}, "timeoutMs": 500,
+            "intervalMs": 50, "eventFallbackMs": 1000,
+        }),
+    );
+    mutation.join().unwrap().unwrap();
+    assert_eq!(
+        unrelated["error"]["code"],
+        json!("timeout"),
+        "{unrelated:?}"
+    );
+    assert!(
+        unrelated["evidence"]["nativeEventWakeups"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{unrelated:?}"
+    );
+    assert_eq!(unrelated["evidence"]["conditionVerified"], json!(false));
+    assert_eq!(unrelated["evidence"]["verified"], json!(false));
+    assert_eq!(
+        unrelated["evidence"]["lastObservation"]["observationCompleted"],
+        json!(true)
+    );
+    assert_eq!(
+        unrelated["evidence"]["lastObservation"]["observationStatus"],
+        json!("not_found")
+    );
+
+    let stop_runtime = Arc::clone(&runtime);
+    let stop_id = session_id.clone();
+    let stopping = fixture.after_next_name_read(move || {
+        Ok(stop_runtime.run_tool("observe.stop", &json!({"sessionId": stop_id})))
+    });
+    let cancelled = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_present",
+            "query": {"name": "wait-never-present"}, "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 2000,
+        }),
+    );
+    let stopped = stopping.join().unwrap().unwrap();
+    assert_eq!(stopped["ok"], json!(true), "{stopped:?}");
+    assert_eq!(
+        stopped["data"]["nativeHandlerRemovalAcknowledged"],
+        json!(true)
+    );
+    assert_eq!(
+        cancelled["error"]["code"],
+        json!("observation_cancelled"),
+        "{cancelled:?}"
+    );
+    assert_eq!(cancelled["evidence"]["conditionVerified"], json!(false));
+    assert_eq!(cancelled["evidence"]["verified"], json!(false));
+    assert_eq!(cancelled["evidence"]["nativeEventsConsumed"], json!(false));
+    assert!(cancelled["evidence"].get("lastObservation").is_some());
+
+    let ttl_start = runtime.run_tool(
+        "observe.start",
+        &json!({
+            "includeUiaEvents": true, "includeWindowSummary": false,
+            "windowHandleHash": hash, "ttlMs": 1000,
+        }),
+    );
+    assert_eq!(ttl_start["ok"], json!(true), "{ttl_start:?}");
+    let expired = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": ttl_start["data"]["sessionId"], "condition": "uia_present",
+            "query": {"name": "wait-never-present"}, "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 2000,
+        }),
+    );
+    assert_eq!(
+        expired["error"]["code"],
+        json!("observation_cancelled"),
+        "{expired:?}"
+    );
+    assert_eq!(expired["evidence"]["conditionVerified"], json!(false));
+    assert_eq!(expired["evidence"]["verified"], json!(false));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while super::registry_status()["retainedRegistrationTargets"] != json!(0)
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        super::registry_status()["retainedRegistrationTargets"],
+        json!(0)
+    );
+    let before_cleanup = SessionSnapshot::capture();
+    let input_before_cleanup = last_input_tick();
+    let target_was_foreground = before_cleanup.foreground == Some(fixture.hwnd.0 as isize);
+    fixture.finish();
+    let after = SessionSnapshot::capture();
+    eprintln!(
+        "Native wait acceptance: target={hash}; foreground/cursor {before:?} -> before fixture cleanup {before_cleanup:?} -> {after:?}; input ticks {input_before:?} -> {input_before_cleanup:?} -> {:?}; targetWasForegroundBeforeCleanup={target_was_foreground}; matched native wakeups={}; periodic rechecks={}; unrelated native wakeups={}; stop and TTL cancelled; handlers removed.",
+        last_input_tick(),
+        matched["data"]["nativeEventWakeups"],
+        periodic["data"]["periodicRechecks"],
+        unrelated["evidence"]["nativeEventWakeups"],
+    );
+    assert_eq!(
+        after, before,
+        "native wait fixture changed session endpoints"
+    );
 }
 
 #[test]

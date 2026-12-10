@@ -441,10 +441,15 @@ mod tests {
             }),
         );
         if cfg!(windows) {
-            assert_eq!(absent.get("ok"), Some(&json!(true)));
+            assert_eq!(absent.get("ok"), Some(&json!(true)), "{absent:?}");
             assert_eq!(absent["data"]["matched"], json!(true));
             assert_eq!(absent["data"]["conditionVerified"], json!(true));
             assert_eq!(absent["data"]["verified"], json!(false));
+            assert_eq!(absent["data"]["waitRoute"], json!("interval-polling"));
+            assert_eq!(absent["data"]["route"], json!("win32-window-query"));
+            assert_eq!(absent["data"]["nativeEventWakeups"], json!(0));
+            assert_eq!(absent["data"]["lastObservation"]["count"], json!(0));
+            assert_eq!(absent["data"]["lastObservation"]["observationCompleted"], json!(true));
             assert_eq!(absent["data"]["lastObservation"]["observationStatus"], json!("not_found"));
         } else {
             assert_eq!(absent["ok"], json!(false));

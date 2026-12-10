@@ -2,7 +2,7 @@
 //! Callbacks enqueue bounded signals only; they do not read UIA trees or property values.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::providers::ProviderError;
 use crate::types::JsonObject;
@@ -12,11 +12,9 @@ use serde_json::{Value, json};
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
 #[cfg(any(windows, test))]
-use std::sync::Mutex;
-#[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
 
 #[cfg(any(windows, test))]
 const MAX_EVENTS: usize = 256;
@@ -40,6 +38,7 @@ const FAILED: u8 = 5;
 struct EventQueue {
     events: VecDeque<JsonObject>,
     dropped: usize,
+    receipt_cursor: u64,
 }
 
 #[cfg(any(windows, test))]
@@ -58,6 +57,7 @@ struct EventBuffer {
     diagnostics_dropped: AtomicUsize,
     diagnostics: Mutex<VecDeque<JsonObject>>,
     queue: Mutex<EventQueue>,
+    signal: Condvar,
 }
 
 #[cfg(any(windows, test))]
@@ -78,6 +78,7 @@ impl EventBuffer {
             diagnostics_dropped: AtomicUsize::new(0),
             diagnostics: Mutex::new(VecDeque::new()),
             queue: Mutex::new(EventQueue::default()),
+            signal: Condvar::new(),
         }
     }
 
@@ -101,13 +102,17 @@ impl EventBuffer {
             queue.dropped = queue.dropped.saturating_add(1);
         }
         queue.events.push_back(signal);
+        queue.receipt_cursor = queue.receipt_cursor.wrapping_add(1);
         self.received.fetch_add(1, Ordering::Relaxed);
+        drop(queue);
+        self.signal.notify_all();
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         // Finish any callback already holding the queue before returning.
         drop(self.queue.lock());
+        self.signal.notify_all();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -138,9 +143,14 @@ impl EventBuffer {
 
     fn snapshot(&self) -> JsonObject {
         let phase = self.phase.load(Ordering::Acquire);
-        let (queued, dropped, queue_available) = match self.queue.lock() {
-            Ok(queue) => (json!(queue.events.len()), json!(queue.dropped), true),
-            Err(_) => (Value::Null, Value::Null, false),
+        let (queued, dropped, cursor, queue_available) = match self.queue.lock() {
+            Ok(queue) => (
+                json!(queue.events.len()),
+                json!(queue.dropped),
+                json!(queue.receipt_cursor),
+                true,
+            ),
+            Err(_) => (Value::Null, Value::Null, Value::Null, false),
         };
         let (errors, diagnostics_available) = match self.diagnostics.lock() {
             Ok(errors) => (json!(*errors), true),
@@ -161,6 +171,7 @@ impl EventBuffer {
             "callbacksCancelled": self.cancelled.load(Ordering::Acquire),
             "eventsReceived": self.received.load(Ordering::Relaxed),
             "eventsQueued": queued, "eventsDropped": dropped,
+            "signalCursor": cursor,
             "eventBufferAvailable": queue_available,
             "diagnostics": errors, "diagnosticsAvailable": diagnostics_available,
             "diagnosticsDropped": self.diagnostics_dropped.load(Ordering::Relaxed),
@@ -187,6 +198,107 @@ impl EventBuffer {
             status: self.snapshot(),
         })
     }
+
+    fn wait_error(&self, cancelled: bool) -> ProviderError {
+        let (code, message, reason) = if cancelled {
+            (
+                "observation_cancelled",
+                "Native UIA observation was cancelled or expired.",
+                "native_subscription_cancelled_or_expired",
+            )
+        } else {
+            (
+                "provider_unavailable",
+                "Native UIA signal buffer is poisoned.",
+                "native_signal_buffer_unavailable",
+            )
+        };
+        let mut error = ProviderError::new(code, message, JsonObject::new());
+        error
+            .payload
+            .insert("route".to_string(), json!("uia-native-events"));
+        error
+            .payload
+            .insert("degradedReason".to_string(), json!(reason));
+        error
+            .payload
+            .insert("nativeUiaEvents".to_string(), json!(self.snapshot()));
+        error
+            .payload
+            .insert("observationCompleted".to_string(), json!(false));
+        error.payload.insert("verified".to_string(), json!(false));
+        error
+    }
+
+    /// A receipt cursor is independent of draining/paging and does not describe UI state.
+    fn signal_cursor(&self) -> Result<u64, ProviderError> {
+        let cursor = self
+            .queue
+            .lock()
+            .map_err(|poisoned| {
+                drop(poisoned);
+                self.wait_error(false)
+            })?
+            .receipt_cursor;
+        if self.is_cancelled() {
+            return Err(self.wait_error(true));
+        }
+        Ok(cursor)
+    }
+
+    /// Wait for a receipt after `cursor`, coalescing until `not_before`.
+    /// The shared mutex prevents a receipt between sampling and waiting from being lost.
+    /// Waiting never consumes the observation session's event queue.
+    fn wait_for_signal(
+        &self,
+        cursor: u64,
+        not_before: Instant,
+        deadline: Instant,
+    ) -> Result<NativeEventWake, ProviderError> {
+        let mut queue = self.queue.lock().map_err(|poisoned| {
+            drop(poisoned);
+            self.wait_error(false)
+        })?;
+        loop {
+            if self.is_cancelled() {
+                drop(queue);
+                return Err(self.wait_error(true));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(NativeEventWake {
+                    cursor: queue.receipt_cursor,
+                    signaled: false,
+                });
+            }
+            if queue.receipt_cursor != cursor && now >= not_before {
+                return Ok(NativeEventWake {
+                    cursor: queue.receipt_cursor,
+                    signaled: true,
+                });
+            }
+            let wake_at = if queue.receipt_cursor != cursor {
+                not_before.min(deadline)
+            } else {
+                deadline
+            }
+            .min(self.expires_at);
+            let (next, _) = self
+                .signal
+                .wait_timeout(queue, wake_at.saturating_duration_since(now))
+                .map_err(|poisoned| {
+                    drop(poisoned);
+                    self.wait_error(false)
+                })?;
+            queue = next;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NativeEventWake {
+    pub cursor: u64,
+    pub signaled: bool,
 }
 
 #[derive(Debug)]
@@ -240,6 +352,36 @@ impl NativeSubscription {
         #[cfg(not(windows))]
         {
             unavailable().payload
+        }
+    }
+
+    pub(crate) fn signal_cursor(&self) -> Result<u64, ProviderError> {
+        #[cfg(windows)]
+        {
+            self.lease.buffer.signal_cursor()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(unavailable())
+        }
+    }
+
+    pub(crate) fn wait_for_signal(
+        &self,
+        cursor: u64,
+        not_before: Instant,
+        deadline: Instant,
+    ) -> Result<NativeEventWake, ProviderError> {
+        #[cfg(windows)]
+        {
+            self.lease
+                .buffer
+                .wait_for_signal(cursor, not_before, deadline)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (cursor, not_before, deadline);
+            Err(unavailable())
         }
     }
 
@@ -1297,6 +1439,118 @@ mod tests {
     }
 
     #[test]
+    fn signal_wait_does_not_consume_events_or_lose_receipts_after_a_drain() {
+        let buffer = buffer();
+        let cursor = buffer.signal_cursor().unwrap();
+        buffer.record("uia_property_changed", JsonObject::new());
+        assert_eq!(buffer.drain().unwrap().events.len(), 1);
+        buffer.record("uia_structure_changed", JsonObject::new());
+        let now = Instant::now();
+        let wake = buffer
+            .wait_for_signal(cursor, now, now + Duration::from_secs(1))
+            .unwrap();
+        assert!(wake.signaled);
+        assert_eq!(wake.cursor, 2);
+        assert_eq!(buffer.snapshot()["signalCursor"], json!(2));
+        assert_eq!(buffer.drain().unwrap().events.len(), 1);
+        assert_eq!(buffer.snapshot()["verified"], json!(false));
+    }
+
+    #[test]
+    fn a_receipt_between_sampling_and_waiting_wakes_the_waiter() {
+        use std::sync::{Arc, mpsc};
+
+        let buffer = Arc::new(buffer());
+        let waiter = Arc::clone(&buffer);
+        let (ready, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let cursor = waiter.signal_cursor().unwrap();
+            ready.send(()).unwrap();
+            let now = Instant::now();
+            waiter
+                .wait_for_signal(cursor, now, now + Duration::from_secs(1))
+                .unwrap()
+        });
+        receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        buffer.record("uia_property_changed", JsonObject::new());
+        let wake = worker.join().unwrap();
+        assert!(wake.signaled);
+        assert_eq!(wake.cursor, 1);
+        assert_eq!(buffer.drain().unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn signal_wait_coalesces_receipts_until_the_minimum_read_interval() {
+        let buffer = buffer();
+        let cursor = buffer.signal_cursor().unwrap();
+        buffer.record("uia_property_changed", JsonObject::new());
+        buffer.record("uia_structure_changed", JsonObject::new());
+        let now = Instant::now();
+        let not_before = now + Duration::from_millis(40);
+        let wake = buffer
+            .wait_for_signal(cursor, not_before, now + Duration::from_secs(1))
+            .unwrap();
+        assert!(Instant::now() >= not_before);
+        assert!(wake.signaled);
+        assert_eq!(wake.cursor, 2);
+        assert_eq!(buffer.drain().unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn notifications_without_receipts_require_a_periodic_recheck_not_a_state_claim() {
+        let buffer = buffer();
+        let cursor = buffer.signal_cursor().unwrap();
+        buffer.signal.notify_all();
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(30);
+        let wake = buffer.wait_for_signal(cursor, now, deadline).unwrap();
+        assert!(Instant::now() >= deadline);
+        assert!(!wake.signaled);
+        assert_eq!(wake.cursor, cursor);
+        assert_eq!(buffer.snapshot()["nativeEventsComplete"], json!(false));
+        assert_eq!(buffer.snapshot()["verified"], json!(false));
+    }
+
+    #[test]
+    fn cancellation_and_expiry_interrupt_waiting_without_confirming_handler_removal() {
+        use std::sync::{Arc, mpsc};
+
+        let buffer = Arc::new(buffer());
+        buffer.pending_handlers.store(2, Ordering::Relaxed);
+        let waiter = Arc::clone(&buffer);
+        let (ready, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let cursor = waiter.signal_cursor().unwrap();
+            ready.send(()).unwrap();
+            let now = Instant::now();
+            waiter.wait_for_signal(cursor, now, now + Duration::from_secs(1))
+        });
+        receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        buffer.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.code, "observation_cancelled");
+        assert_eq!(
+            error.payload["nativeUiaEvents"]["callbacksCancelled"],
+            json!(true)
+        );
+        assert_eq!(
+            error.payload["nativeUiaEvents"]["pendingHandlerCount"],
+            json!(2)
+        );
+        assert_eq!(error.payload["verified"], json!(false));
+
+        let expires_at = Instant::now() + Duration::from_millis(30);
+        let expired = EventBuffer::new("expires".to_string(), "target".to_string(), expires_at);
+        let cursor = expired.signal_cursor().unwrap();
+        let error = expired
+            .wait_for_signal(cursor, Instant::now(), expires_at + Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.code, "observation_cancelled");
+        assert!(Instant::now() >= expires_at);
+        assert_eq!(error.payload["nativeUiaEvents"]["eventsReceived"], json!(0));
+    }
+
+    #[test]
     fn cancelled_and_expired_subscriptions_ignore_late_callbacks() {
         let buffer = buffer();
         buffer.record("uia_structure_changed", JsonObject::new());
@@ -1352,5 +1606,18 @@ mod tests {
             Value::Null
         );
         assert_eq!(failure.payload["nativeUiaEvents"]["verified"], json!(false));
+        for failure in [
+            buffer.signal_cursor().unwrap_err(),
+            buffer
+                .wait_for_signal(0, Instant::now(), Instant::now())
+                .unwrap_err(),
+        ] {
+            assert_eq!(failure.code, "provider_unavailable");
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["eventBufferAvailable"],
+                json!(false)
+            );
+            assert_eq!(failure.payload["verified"], json!(false));
+        }
     }
 }

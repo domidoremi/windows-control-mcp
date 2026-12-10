@@ -74,6 +74,14 @@ mod tests {
             observe_start["inputSchema"]["properties"]["windowHandleHash"]["type"],
             json!("string")
         );
+        let wait = tools.iter().find(|tool| tool["name"] == "observe.waitFor").unwrap();
+        assert_eq!(wait["inputSchema"]["properties"]["sessionId"]["type"], json!("string"));
+        assert_eq!(wait["inputSchema"]["properties"]["eventFallbackMs"]["default"], json!(2000));
+        let wait_error_codes = wait["outputSchema"]["properties"]["error"]["properties"]["code"]["enum"]
+            .as_array().unwrap();
+        for code in ["observation_cancelled", "timeout"] {
+            assert!(wait_error_codes.contains(&json!(code)), "native wait outcome must fit the advertised schema");
+        }
 
         // tools/call health
         assert_eq!(lines[3]["result"]["isError"], json!(false));
@@ -109,6 +117,26 @@ mod tests {
                 response["result"]["structuredContent"]["error"]["code"],
                 json!("validation_failed")
             );
+        }
+    }
+
+    #[test]
+    fn stdio_native_wait_validates_selector_types_and_recheck_bounds() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.waitFor\",\"arguments\":{\"condition\":\"uia_present\",\"sessionId\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.waitFor\",\"arguments\":{\"condition\":\"frame_changed\",\"sessionId\":\"missing\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.waitFor\",\"arguments\":{\"condition\":\"uia_present\",\"sessionId\":\"missing\",\"eventFallbackMs\":10001}}}\n"
+        );
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 3);
+        for response in responses {
+            assert_eq!(response["result"]["isError"], json!(true));
+            assert_eq!(response["result"]["structuredContent"]["error"]["code"], json!("validation_failed"));
         }
     }
 

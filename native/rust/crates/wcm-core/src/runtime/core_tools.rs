@@ -22,6 +22,136 @@ struct NativeObservation {
     status: Option<JsonObject>,
 }
 
+struct NativeWait {
+    session_id: String,
+    subscription: uia_events::NativeSubscription,
+    window_hash: String,
+    before: window::SessionSnapshot,
+    minimized_before: Option<bool>,
+    cursor: u64,
+    fallback_ms: u64,
+}
+
+struct WaitPacer {
+    interval_ms: u64,
+    native: Option<NativeWait>,
+    native_wakeups: u64,
+    periodic_rechecks: u64,
+    last_wake_reason: &'static str,
+}
+
+impl WaitPacer {
+    fn polling(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            native: None,
+            native_wakeups: 0,
+            periodic_rechecks: 0,
+            last_wake_reason: "initial_read",
+        }
+    }
+
+    fn begin_observation(&mut self) -> Result<(), crate::providers::ProviderError> {
+        if let Some(native) = &mut self.native {
+            // Sample before reading the condition so a receipt during that read is not lost.
+            native.cursor = native.subscription.signal_cursor()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_active(&self) -> Result<(), crate::providers::ProviderError> {
+        if let Some(native) = &self.native {
+            native.subscription.signal_cursor()?;
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, deadline: Instant) -> Result<bool, crate::providers::ProviderError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        if let Some(native) = &mut self.native {
+            let wake = native.subscription.wait_for_signal(
+                native.cursor,
+                now + Duration::from_millis(self.interval_ms),
+                (now + Duration::from_millis(native.fallback_ms)).min(deadline),
+            )?;
+            native.cursor = wake.cursor;
+            if Instant::now() >= deadline {
+                self.last_wake_reason = "deadline";
+                return Ok(false);
+            }
+            if wake.signaled {
+                self.native_wakeups += 1;
+                self.last_wake_reason = "native_signal";
+            } else {
+                self.periodic_rechecks += 1;
+                self.last_wake_reason = "periodic_recheck";
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(self.interval_ms).min(
+                deadline.saturating_duration_since(now),
+            ));
+            if Instant::now() >= deadline {
+                self.last_wake_reason = "deadline";
+                return Ok(false);
+            }
+            self.periodic_rechecks += 1;
+            self.last_wake_reason = "periodic_recheck";
+        }
+        Ok(true)
+    }
+
+    fn attach(&self, result: &mut JsonObject) {
+        let native_after = self.native.as_ref().map(|native| (
+            window::SessionSnapshot::capture(),
+            crate::providers::action_evidence::minimized_state(Some(&native.window_hash)),
+            json!(native.subscription.status()),
+        ));
+        for key in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                payload.insert("waitRoute".to_string(), json!(if self.native.is_some() {
+                    "uia-native-events-with-periodic-recheck"
+                } else { "interval-polling" }));
+                payload.insert("nativeEventWakeups".to_string(), json!(self.native_wakeups));
+                payload.insert("periodicRechecks".to_string(), json!(self.periodic_rechecks));
+                payload.insert("lastWakeReason".to_string(), json!(self.last_wake_reason));
+                payload.insert("intervalMs".to_string(), json!(self.interval_ms));
+                if let Some(native) = &self.native
+                    && let Some((after, minimized_after, status)) = &native_after
+                {
+                    let provider_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+                    payload.insert("sessionId".to_string(), json!(native.session_id));
+                    payload.insert("eventFallbackMs".to_string(), json!(native.fallback_ms));
+                    if payload.get("nativeUiaEvents").is_some_and(|original| original != status) {
+                        payload.insert("nativeUiaEventsAfterWait".to_string(), status.clone());
+                    }
+                    payload.entry("nativeUiaEvents".to_string()).or_insert_with(|| status.clone());
+                    payload.insert("nativeEventsConsumed".to_string(), json!(false));
+                    crate::providers::action_evidence::retain_provider_observation(
+                        payload, after.observation_since(native.before), native.minimized_before, *minimized_after,
+                    );
+                    crate::providers::action_evidence::attach_session(
+                        payload, native.before, *after, native.minimized_before, *minimized_after,
+                    );
+                    if !provider_safe {
+                        payload.insert("backgroundSafe".to_string(), json!(false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct WaitCondition<'a> {
+    condition: &'a str,
+    query: JsonObject,
+    timeout_ms: u64,
+    min_change_ratio: f64,
+    channel_threshold: u8,
+}
+
 impl Runtime {
     pub(super) fn health(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
         let visible: Vec<&str> = self.list_tools().into_iter().map(|t| t.name).collect();
@@ -834,6 +964,7 @@ impl Runtime {
         for key in ["data", "evidence"] {
             if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
                 let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
+                retain_wait_observation(payload, observation);
                 observation.attach(payload, route_safe);
                 payload.entry("condition".to_string()).or_insert_with(|| {
                     args.get("condition").cloned().unwrap_or(Value::Null)
@@ -907,11 +1038,89 @@ impl Runtime {
         {
             query.insert("windowHandleHash".to_string(), json!(hash));
         }
-        let window_hash = query
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {
+            Ok(pacer) => pacer,
+            Err(failure) => return failure,
+        };
+        let mut result = self.observe_wait_for_condition(
+            tool, started_at,
+            WaitCondition { condition, query, timeout_ms, min_change_ratio, channel_threshold },
+            &mut pacer,
+        );
+        pacer.attach(&mut result);
+        result
+    }
+
+    fn wait_pacer(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        condition: &str, query: &mut JsonObject, interval_ms: u64,
+    ) -> Result<WaitPacer, JsonObject> {
+        let mut pacer = WaitPacer::polling(interval_ms);
+        let Some(session_argument) = args.get("sessionId") else {
+            return Ok(pacer);
+        };
+        let Some(session_id) = session_argument.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return Err(self.validation_failure(tool, started_at, "Native wait requires a nonempty sessionId."));
+        };
+        if !matches!(condition, "uia_present" | "uia_absent") {
+            return Err(self.validation_failure(
+                tool, started_at, "sessionId selects native UIA waiting and supports only uia_present/uia_absent.",
+            ));
+        }
+        let fallback_ms = args.get("eventFallbackMs").and_then(Value::as_u64)
+            .unwrap_or(2000).clamp(50, 10000);
+        if fallback_ms < interval_ms {
+            return Err(self.validation_failure(
+                tool, started_at, "eventFallbackMs must be at least intervalMs for native UIA waiting.",
+            ));
+        }
+        let Some(session) = self.live_session(session_id) else {
+            return Err(self.missing_observation_session(tool, started_at));
+        };
+        let Some(subscription) = session.native_uia else {
+            let evidence = json!({
+                "sessionId": session_id, "nativeEventsRequired": true,
+                "verified": false, "fallbackAttempted": false,
+            }).as_object().cloned().unwrap_or_default();
+            return Err(failure(
+                tool, started_at, "provider_unavailable",
+                "The observation session has no native UIA subscription.",
+                "Create observe.start(includeUiaEvents=true) for the target, or omit sessionId for explicit interval polling.",
+                evidence, false,
+            ));
+        };
+        let status = subscription.status();
+        let hash = status.get("windowHandleHash").and_then(Value::as_str).unwrap_or("");
+        if query.get("windowHandleHash").is_some_and(|selected| !selected.is_string()) {
+            return Err(self.validation_failure(
+                tool, started_at, "The native wait query's windowHandleHash must be a string.",
+            ));
+        }
+        let selected_hash = query.get("windowHandleHash").and_then(Value::as_str)
+            .map(str::trim).filter(|hash| !hash.is_empty());
+        if selected_hash.is_some_and(|selected| !selected.eq_ignore_ascii_case(hash)) {
+            return Err(self.validation_failure(
+                tool, started_at, "The wait query must use the native observation session's target window.",
+            ));
+        }
+        let hash = hash.to_string();
+        query.insert("windowHandleHash".to_string(), json!(hash));
+        let before = window::SessionSnapshot::capture();
+        let minimized_before = crate::providers::action_evidence::minimized_state(Some(&hash));
+        pacer.native = Some(NativeWait {
+            session_id: session_id.to_string(), subscription,
+            window_hash: hash, before, minimized_before, cursor: 0, fallback_ms,
+        });
+        Ok(pacer)
+    }
+
+    fn observe_wait_for_condition(
+        &self, tool: &ToolDefinition, started_at: i64,
+        parameters: WaitCondition<'_>, pacer: &mut WaitPacer,
+    ) -> JsonObject {
+        let WaitCondition { condition, query, timeout_ms, min_change_ratio, channel_threshold } = parameters;
+        let window_hash = query.get("windowHandleHash").and_then(Value::as_str)
+            .unwrap_or("").to_string();
 
         let start_inst = Instant::now();
         let deadline = start_inst + Duration::from_millis(timeout_ms);
@@ -947,10 +1156,12 @@ impl Runtime {
                     if now >= deadline {
                         break;
                     }
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
-                    if Instant::now() >= deadline {
-                        break;
+                    match pacer.wait(deadline) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => return self.wait_for_provider_failure(
+                            tool, started_at, err, attempts, start_inst, last_observation,
+                        ),
                     }
                     attempts += 1;
                     let current = match screenshot::capture_window_rgba(&window_hash) {
@@ -992,11 +1203,19 @@ impl Runtime {
             }
         } else {
             loop {
+                if let Err(err) = pacer.begin_observation() {
+                    return self.wait_for_provider_failure(
+                        tool, started_at, err, attempts, start_inst, last_observation,
+                    );
+                }
                 attempts += 1;
                 let observation = match condition {
                     "text_present" | "text_absent" => ocr::ocr_find_in_window(&query),
                     "image_present" | "image_absent" => vision::image_find_in_window(&query),
-                    "uia_present" | "uia_absent" => uia::uia_find(&query, interval_ms.min(800)),
+                    // The pacing interval must not truncate an otherwise complete UIA read.
+                    // Keep the per-read budget fixed near the wait deadline; check the overall
+                    // deadline after the synchronous read, without claiming a late match.
+                    "uia_present" | "uia_absent" => uia::uia_find(&query, timeout_ms.min(800)),
                     "window_present" | "window_absent" => find_matching_window(&query),
                     _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
                 };
@@ -1007,6 +1226,11 @@ impl Runtime {
                     ),
                 };
                 last_observation = Some(payload.clone());
+                if let Err(err) = pacer.ensure_active() {
+                    return self.wait_for_provider_failure(
+                        tool, started_at, err, attempts, start_inst, last_observation,
+                    );
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -1016,8 +1240,13 @@ impl Runtime {
                         tool, started_at, condition, attempts, start_inst, payload,
                     );
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(Duration::from_millis(interval_ms).min(remaining));
+                match pacer.wait(deadline) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => return self.wait_for_provider_failure(
+                        tool, started_at, err, attempts, start_inst, last_observation,
+                    ),
+                }
             }
         }
 
@@ -1231,6 +1460,21 @@ impl Runtime {
     }
 }
 
+fn retain_wait_observation(payload: &mut JsonObject, outer: window::SessionObservation) {
+    let provider = payload.get("providerObservation").cloned();
+    let minimized_before = payload.get("windowMinimizedBefore").and_then(Value::as_bool);
+    let minimized_after = payload.get("windowMinimizedAfter").and_then(Value::as_bool);
+    crate::providers::action_evidence::retain_provider_observation(
+        payload, outer, minimized_before, minimized_after,
+    );
+    if let Some(provider) = provider {
+        if let Some(wait) = payload.get("providerObservation").filter(|wait| *wait != &provider).cloned() {
+            payload.insert("waitObservation".to_string(), wait);
+        }
+        payload.insert("providerObservation".to_string(), provider);
+    }
+}
+
 fn native_uia_worker_started() -> Value {
     match uia_events::registry_status().get("workerState").and_then(Value::as_str) {
         Some("running") => json!(true),
@@ -1414,10 +1658,13 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
             "validation_failed", "Window conditions require a non-empty window selector.", JsonObject::new(),
         ));
     }
-    let list = window::window_list(200, true)?;
+    let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
+    let list = match &target_hash {
+        Some(hash) => window::window_list_by_hash(hash)?,
+        None => window::window_list(200, true)?,
+    };
     let windows = list.get("windows").and_then(Value::as_array).ok_or_else(||
         crate::providers::ProviderError::unavailable("Window list did not contain an array of windows."))?;
-    let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
     let title_contains = query
         .get("titleContains")
         .and_then(Value::as_str)
@@ -1472,8 +1719,7 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
     }
     let complete = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let mut payload = JsonObject::new();
-    payload.insert("route".to_string(), json!("win32-window-list"));
-    for key in ["count", "truncated", "enumerationScope"] {
+    for key in ["route", "windowHandleHash", "count", "truncated", "enumerationScope"] {
         if let Some(value) = list.get(key) {
             payload.insert(key.to_string(), value.clone());
         }
@@ -1711,6 +1957,123 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_wait_selector_validates_session_and_condition_without_starting_a_worker() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let before = uia_events::registry_status();
+        for arguments in [
+            json!({"condition": "uia_present", "sessionId": ""}),
+            json!({"condition": "uia_present", "sessionId": "  "}),
+            json!({"condition": "uia_present", "sessionId": 1}),
+            json!({"condition": "frame_changed", "sessionId": "missing"}),
+            json!({"condition": "uia_present", "sessionId": "missing", "intervalMs": 200, "eventFallbackMs": 100}),
+        ] {
+            let invalid = runtime.run_tool("observe.waitFor", &arguments);
+            assert_eq!(invalid["error"]["code"], json!("validation_failed"), "{invalid:?}");
+        }
+        let missing = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "uia_absent", "sessionId": "missing",
+        }));
+        assert_eq!(missing["error"]["code"], json!("target_not_found"));
+        let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
+        let session_id = start["data"]["sessionId"].as_str().unwrap();
+        let unavailable = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "uia_present", "sessionId": session_id,
+        }));
+        assert_eq!(unavailable["error"]["code"], json!("provider_unavailable"));
+        assert_eq!(unavailable["evidence"]["nativeEventsRequired"], json!(true));
+        assert_eq!(unavailable["evidence"]["fallbackAttempted"], json!(false));
+        assert_eq!(unavailable["evidence"]["verified"], json!(false));
+        assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_wait_reuses_only_the_session_target_and_cancellation_precedes_a_condition_read() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let native = uia_events::NativeSubscription::test_only_lease();
+        let mut observed = session();
+        observed.id = "native-wait".to_string();
+        observed.native_uia = Some(native.clone());
+        runtime.store_session(observed).unwrap();
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let args = json!({"sessionId": "native-wait"});
+        let mut query = JsonObject::new();
+        let pacer = runtime.wait_pacer(&tool, now_ms(), args.as_object().unwrap(), "uia_present", &mut query, 50).unwrap();
+        assert_eq!(query["windowHandleHash"], json!("controlled-window"));
+        assert!(pacer.native.is_some());
+        let mut uppercase_query = json!({"windowHandleHash": " CONTROLLED-WINDOW "})
+            .as_object().cloned().unwrap();
+        let _ = runtime.wait_pacer(&tool, now_ms(), args.as_object().unwrap(), "uia_present", &mut uppercase_query, 50).unwrap();
+        assert_eq!(uppercase_query["windowHandleHash"], json!("controlled-window"));
+        let mismatched = runtime.run_tool("observe.waitFor", &json!({
+            "sessionId": "native-wait", "condition": "uia_present",
+            "windowHandleHash": "another-window",
+        }));
+        assert_eq!(mismatched["error"]["code"], json!("validation_failed"));
+        let invalid_hash_type = runtime.run_tool("observe.waitFor", &json!({
+            "sessionId": "native-wait", "condition": "uia_present",
+            "query": {"windowHandleHash": 1},
+        }));
+        assert_eq!(invalid_hash_type["error"]["code"], json!("validation_failed"));
+        native.cancel();
+        let cancelled = runtime.run_tool("observe.waitFor", &json!({
+            "sessionId": "native-wait", "condition": "uia_present", "query": {"name": "unread"},
+        }));
+        assert_eq!(cancelled["error"]["code"], json!("observation_cancelled"), "{cancelled:?}");
+        assert_eq!(cancelled["evidence"]["attempts"], json!(0));
+        assert_eq!(cancelled["evidence"]["conditionVerified"], json!(false));
+        assert_eq!(cancelled["evidence"]["verified"], json!(false));
+        assert_eq!(cancelled["evidence"]["nativeEventWakeups"], json!(0));
+        assert_eq!(cancelled["evidence"]["nativeEventsConsumed"], json!(false));
+        assert_eq!(cancelled["evidence"]["nativeUiaEvents"]["callbacksCancelled"], json!(true));
+        assert_eq!(cancelled["evidence"]["minimizedWakeAttempted"], json!(false));
+        assert!(runtime.live_session("native-wait").is_some(), "waiting must not delete its owner session");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_wait_metadata_preserves_the_original_failure_status() {
+        let mut pacer = WaitPacer::polling(50);
+        pacer.native = Some(NativeWait {
+            session_id: "native-wait".to_string(),
+            subscription: uia_events::NativeSubscription::test_only_lease(),
+            window_hash: "controlled-window".to_string(),
+            before: window::SessionSnapshot::capture(),
+            minimized_before: None, cursor: 0, fallback_ms: 2000,
+        });
+        let original = json!({"pendingHandlerCount": 1, "registrationState": "cleanup_failed"});
+        let mut result = json!({"evidence": {
+            "nativeUiaEvents": original, "verified": false, "backgroundSafe": false,
+        }})
+            .as_object().cloned().unwrap();
+        pacer.attach(&mut result);
+        assert_eq!(result["evidence"]["nativeUiaEvents"], original);
+        assert_eq!(result["evidence"]["nativeUiaEventsAfterWait"]["pendingHandlerCount"], json!(0));
+        assert_eq!(result["evidence"]["waitRoute"], json!("uia-native-events-with-periodic-recheck"));
+        assert_eq!(result["evidence"]["verified"], json!(false));
+        assert_eq!(result["evidence"]["backgroundSafe"], json!(false));
+    }
+
+    #[test]
+    fn outer_wait_endpoints_preserve_both_provider_and_native_wait_intervals() {
+        let provider = json!({"foregroundPreserved": false, "cursorPreserved": true});
+        let mut payload = json!({
+            "foregroundPreserved": true, "cursorPreserved": true,
+            "providerObservation": provider, "verified": false,
+        }).as_object().cloned().unwrap();
+        let outer = window::SessionObservation {
+            foreground_preserved: Some(false), cursor_preserved: Some(true),
+        };
+        retain_wait_observation(&mut payload, outer);
+        outer.attach(&mut payload, true);
+        assert_eq!(payload["providerObservation"], provider);
+        assert_eq!(payload["waitObservation"]["foregroundPreserved"], json!(true));
+        assert_eq!(payload["foregroundPreserved"], json!(false));
+        assert_eq!(payload["backgroundSafe"], json!(false));
+        assert_eq!(payload["verified"], json!(false));
+    }
 
     #[test]
     fn lightweight_observation_and_invalid_native_selector_do_not_start_an_event_worker() {

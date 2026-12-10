@@ -417,10 +417,28 @@ mod imp {
     }
 
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
+        window_list_with_hash_filter(limit, include_untitled, None)
+    }
+
+    pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
+        window_list_with_hash_filter(200, true, Some(window_handle_hash))
+    }
+
+    fn window_list_with_hash_filter(
+        limit: usize, include_untitled: bool, window_handle_hash: Option<&str>,
+    ) -> Result<JsonObject, ProviderError> {
+        let selected_hash = window_handle_hash.map(|hash| hash.trim().to_ascii_lowercase());
+        let route = if selected_hash.is_some() { "win32-window-query" } else { "win32-window-list" };
+        let enumeration_scope = if include_untitled { "visible_top_level" } else { "visible_titled_top_level" };
         let safe_limit = limit.clamp(1, 200);
         let mut windows: Vec<Value> = Vec::new();
         let mut truncated = false;
         enum_top_windows(|hwnd| {
+            // Hash selection needs no process, DPI, DWM or virtual-desktop metadata
+            // from unrelated windows; hydrate only matching candidates.
+            if selected_hash.as_ref().is_some_and(|hash| hash_handle(hwnd_raw(hwnd)) != *hash) {
+                return true;
+            }
             if let Some(info) = window_info(hwnd) {
                 let title = info.get("title").and_then(Value::as_str).unwrap_or("");
                 if !include_untitled && title.trim().is_empty() {
@@ -433,20 +451,30 @@ mod imp {
                 windows.push(Value::Object(info));
             }
             true
+        }).map_err(|mut error| {
+            error.payload.insert("route".to_string(), json!(route));
+            error.payload.insert("observationCompleted".to_string(), json!(false));
+            error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+            error.payload.insert("enumerationScope".to_string(), json!(enumeration_scope));
+            if let Some(hash) = &selected_hash {
+                error.payload.insert("windowHandleHash".to_string(), json!(hash));
+            }
+            error
         })?;
         let count = windows.len();
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
-        out.insert("route".to_string(), json!("win32-window-list"));
+        out.insert("route".to_string(), json!(route));
         out.insert("windows".to_string(), Value::Array(windows));
         out.insert("count".to_string(), json!(count));
         out.insert("truncated".to_string(), json!(truncated));
         out.insert("observationCompleted".to_string(), json!(!truncated));
-        out.insert("enumerationScope".to_string(), json!(
-            if include_untitled { "visible_top_level" } else { "visible_titled_top_level" }
-        ));
+        out.insert("enumerationScope".to_string(), json!(enumeration_scope));
+        if let Some(hash) = selected_hash {
+            out.insert("windowHandleHash".to_string(), json!(hash));
+        }
         Ok(out)
     }
 
@@ -669,7 +697,7 @@ pub use imp::{
     cursor_pos, find_window_by_hash, foreground_hwnd_raw,
     hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
     wake_window_by_hash_background, window_active, window_focus, window_info,
-    window_isolation_inspect, window_list, window_move_to_virtual_desktop, window_rect,
+    window_isolation_inspect, window_list, window_list_by_hash, window_move_to_virtual_desktop, window_rect,
     window_restore, window_title,
 };
 
@@ -677,6 +705,15 @@ pub use imp::{
 pub fn window_list(
     _limit: usize,
     _include_untitled: bool,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "Win32 window provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn window_list_by_hash(
+    _window_handle_hash: &str,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 window provider is only available on Windows.",

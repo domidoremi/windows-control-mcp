@@ -248,7 +248,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a UI, visual, frame-diff, or visible-window condition without activating a window. Absence requires a completed negative observation; provider failures are returned. conditionVerified does not verify an earlier action or its cause.",
+            description: "Observe a condition without activating a window. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -266,10 +266,12 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                             "window_present", "window_absent"
                         ]
                     },
+                    "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent are supported." },
                     "windowHandleHash": { "type": "string" },
                     "query": { "type": "object", "additionalProperties": true },
                     "timeoutMs": { "type": "number", "minimum": 50, "maximum": 30000, "default": 3000 },
-                    "intervalMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 200 },
+                    "intervalMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
+                    "eventFallbackMs": { "type": "number", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
                     "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01 },
                     "channelThreshold": { "type": "number", "minimum": 1, "maximum": 255, "default": 16 }
                 }),
