@@ -1,7 +1,7 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -10,6 +10,12 @@ use wcm_core::{
     Runtime, SERVER_VERSION, apply_evidence_level, now_ms, resolve_automation_profile,
 };
 
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024;
+pub const MAX_HEADER_COUNT: usize = 64;
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 pub struct AgentServer {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -17,6 +23,8 @@ pub struct AgentServer {
     token: Arc<String>,
     started_at: i64,
     shutdown: Arc<AtomicBool>,
+    max_concurrent_connections: usize,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl AgentServer {
@@ -31,7 +39,14 @@ impl AgentServer {
             token: Arc::new(token),
             started_at: now_ms(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            active_connections: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn with_max_concurrent_connections(mut self, max: usize) -> Self {
+        self.max_concurrent_connections = max.max(1);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -45,11 +60,30 @@ impl AgentServer {
     pub fn serve(self) -> std::io::Result<()> {
         while !self.shutdown.load(Ordering::Relaxed) {
             match self.listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
+                    let Some(guard) = ConnectionGuard::try_acquire(
+                        Arc::clone(&self.active_connections),
+                        self.max_concurrent_connections,
+                    ) else {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = write_json(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            &json!({ "ok": false, "error": "too many concurrent connections" }),
+                        );
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut discard = [0u8; 512];
+                        let _ = stream.read(&mut discard);
+                        continue;
+                    };
                     let rt = Arc::clone(&self.runtime);
                     let tok = Arc::clone(&self.token);
                     let started = self.started_at;
                     thread::spawn(move || {
+                        let _guard = guard;
                         let _ = handle_connection(stream, &rt, &tok, started);
                     });
                 }
@@ -63,6 +97,72 @@ impl AgentServer {
     }
 }
 
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(active: Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { active }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLong);
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(BoundedLine::Line(line)),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     runtime: &Runtime,
@@ -74,36 +174,143 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            return write_json(
+                &mut stream,
+                414,
+                "URI Too Long",
+                &json!({ "ok": false, "error": "request line too long" }),
+            );
+        }
+        BoundedLine::InvalidUtf8 => {
+            return write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({ "ok": false, "error": "invalid utf-8 in request line" }),
+            );
+        }
+        BoundedLine::Line(line) => line,
+    };
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "ok": false, "error": "malformed request line" }),
+        );
+    };
+    if !version.starts_with("HTTP/") {
+        return write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "ok": false, "error": "unsupported http version" }),
+        );
+    }
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut auth_header: Option<String> = None;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                return write_json(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({ "ok": false, "error": "request header line too large" }),
+                );
+            }
+            BoundedLine::InvalidUtf8 => {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": "invalid utf-8 in header" }),
+                );
+            }
+            BoundedLine::Line(line) => line,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse().unwrap_or(0).min(2 * 1024 * 1024);
-            } else if key == "authorization" {
-                auth_header = Some(val.to_string());
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return write_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &json!({ "ok": false, "error": "too many request headers" }),
+            );
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({ "ok": false, "error": "malformed header" }),
+            );
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "content-length" {
+            let parsed: u64 = match val.parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": "invalid content-length" }),
+                    );
+                }
+            };
+            if parsed > MAX_BODY_BYTES as u64 {
+                return write_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "ok": false, "error": "payload too large" }),
+                );
             }
+            let parsed_usize = parsed as usize;
+            if let Some(prev) = content_length
+                && prev != parsed_usize
+            {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": "conflicting content-length" }),
+                );
+            }
+            content_length = Some(parsed_usize);
+        } else if key == "authorization" {
+            auth_header = Some(val.to_string());
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
+    if content_length > 0
+        && let Err(err) = reader.read_exact(&mut body)
+    {
+        if err.kind() == ErrorKind::UnexpectedEof {
+            return write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({ "ok": false, "error": "incomplete request body" }),
+            );
+        }
+        return Err(err);
     }
 
     if method == "GET" && path == "/health" {
@@ -123,7 +330,9 @@ fn handle_connection(
     let authorized = auth_header
         .as_deref()
         .and_then(|h| h.strip_prefix("Bearer "))
-        .is_some_and(|tok| tok == expected_token);
+        .is_some_and(|tok| {
+            !expected_token.is_empty() && constant_time_eq(tok.as_bytes(), expected_token.as_bytes())
+        });
     if !authorized {
         return write_json(
             &mut stream,
@@ -193,4 +402,162 @@ fn write_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) -
     stream.write_all(header.as_bytes())?;
     stream.write_all(&encoded)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use wcm_core::{Runtime, RuntimeEnv};
+
+    use super::*;
+
+    fn start_test_server(token: &str, max_conns: usize) -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let srv = AgentServer::bind("127.0.0.1", 0, runtime, token.to_string())
+            .unwrap()
+            .with_max_concurrent_connections(max_conns);
+        let addr = srv.local_addr();
+        let shutdown = srv.shutdown_handle();
+        let handle = thread::spawn(move || {
+            let _ = srv.serve();
+        });
+        (addr, shutdown, handle)
+    }
+
+    fn send_raw(addr: SocketAddr, req: &[u8]) -> (u16, Value) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(req).unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    }
+
+    #[test]
+    fn constant_time_eq_checks_content_and_length() {
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-12"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn rejects_malformed_request_and_content_length_with_400() {
+        let (addr, shutdown, handle) = start_test_server("tok-400", 8);
+
+        let (code, body) = send_raw(addr, b"BADREQUEST\r\n\r\n");
+        assert_eq!(code, 400);
+        assert_eq!(body["ok"], json!(false));
+
+        let (code, body) = send_raw(
+            addr,
+            b"POST /call HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: not-a-number\r\n\r\n",
+        );
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], json!("invalid content-length"));
+
+        let (code, body) = send_raw(
+            addr,
+            b"POST /call HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+        );
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], json!("conflicting content-length"));
+
+        let (code, body) = send_raw(
+            addr,
+            b"POST /call HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\nshort",
+        );
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], json!("incomplete request body"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_payload_with_413() {
+        let (addr, shutdown, handle) = start_test_server("tok-413", 8);
+        let too_big = MAX_BODY_BYTES + 1;
+        let req = format!(
+            "POST /call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-413\r\nContent-Length: {too_big}\r\n\r\n"
+        );
+        let (code, body) = send_raw(addr, req.as_bytes());
+        assert_eq!(code, 413);
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["error"], json!("payload too large"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_request_line_and_headers_with_414_and_431() {
+        let (addr, shutdown, handle) = start_test_server("tok-431", 8);
+
+        // 414: request line exceeds MAX_REQUEST_LINE_BYTES
+        let long_path = "a".repeat(MAX_REQUEST_LINE_BYTES + 32);
+        let req_414 = format!("GET /{long_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let (code, _) = send_raw(addr, req_414.as_bytes());
+        assert_eq!(code, 414);
+
+        // 431: single header line exceeds MAX_HEADER_LINE_BYTES
+        let long_val = "x".repeat(MAX_HEADER_LINE_BYTES + 32);
+        let req_431_line = format!("GET /health HTTP/1.1\r\nX-Big: {long_val}\r\n\r\n");
+        let (code, _) = send_raw(addr, req_431_line.as_bytes());
+        assert_eq!(code, 431);
+
+        // 431: header count exceeds MAX_HEADER_COUNT
+        let mut req_431_count = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADER_COUNT {
+            req_431_count.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        req_431_count.push_str("\r\n");
+        let (code, _) = send_raw(addr, req_431_count.as_bytes());
+        assert_eq!(code, 431);
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn enforces_concurrency_limit_with_503_and_recovers() {
+        let (addr, shutdown, handle) = start_test_server("tok-503", 1);
+
+        // Hold the single allowed slot open with an incomplete request.
+        let mut held = TcpStream::connect(addr).unwrap();
+        held.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(60));
+
+        let (code, body) = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(code, 503);
+        assert_eq!(body["error"], json!("too many concurrent connections"));
+
+        // Release the held connection and verify the server accepts again.
+        drop(held);
+        thread::sleep(Duration::from_millis(60));
+        let (code, body) = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], json!(true));
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
 }
