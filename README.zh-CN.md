@@ -2,14 +2,18 @@
 
 语言: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP 是基于原生 Rust 实现的本地 Windows 桌面自动化 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 31 个受边界约束的工具，覆盖桌面观测、单步闭环自动化、目标解析、COM `IUIAutomation` 操作、截图捕获、可选 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
+Windows Control MCP 是面向 Windows 11 优先、后台无打扰控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖现代后台帧采集、统一后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量事件观测与条件等待、虚拟桌面隔离、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
 ## 架构
 
 - `native/rust/Cargo.toml` 是仓库唯一的 Cargo Workspace 边界（Rust Edition 2024）。
-- `crates/wcm-core`：实现 31 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录、Win32 原生 Provider（窗口、剪贴板、键鼠输入、`PrintWindow` / `BitBlt` 截图）、COM `IUIAutomation` Provider（`InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`）、本地回环 DOM/CDP Provider 以及 Maa Mock / Win32 后台窗口 Provider。
+- `crates/wcm-core`：实现 34 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
+  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、`PrintWindow(PW_RENDERFULLCONTENT)` 为回退（移除静默屏幕拷屏 `BitBlt`），统一 Per-Monitor V2 DPI 与 DWM 扩展窗口边界，并提供无打扰最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）。
+  - **后台输入与语义控制**：统一 `action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、完整后台键鼠消息引擎（`bg_input`）、COM `IUIAutomation`（`InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`）以及本地回环 CDP `Input.*` 与 DOM 选择器分发。
+  - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、由粗到精 PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`）及有界增量窗口/帧事件观测（`observe.start` / `observe.snapshot` / `observe.events`）。
+  - **隔离平面与能力矩阵**：`window.isolation` 提供 `IVirtualDesktopManager` 虚拟桌面查询与迁移、8 类 UI 框架能力矩阵（`win32`、`wpf`、`winui3`、`uwp`、`electron-chromium`、`webview2`、`qt`、`directx-game`）及无侵入本机回环 CDP 自动发现。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）：实现 JSON-RPC 2.0 stdio MCP 服务端（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 校验、`outputSchema`、`structuredContent`、`annotations`）。
 - `crates/wcm-agent`（`windows-control-agent`）：实现可选本地 HTTP Agent（`127.0.0.1:43127`，`/health`、`/tools`、`/call` + Bearer 鉴权）与 `start` / `status` / `stop` / `serve` 生命周期管理，使用原生 Win32 `OpenProcess` + `GetExitCodeProcess` 检测进程存活。
 - `crates/wcm-dev`（`windows-control-dev`）：实现 JSON `mcpServers` 客户端安装、卸载、回滚、只读 Codex TOML 配置检查、`workspace-check`、`publication-check`、`client-config-check` 与 `smoke-run`。
@@ -17,7 +21,8 @@ Windows Control MCP 是基于原生 Rust 实现的本地 Windows 桌面自动化
 
 ## 能力边界
 
-- 默认 `tools/list` 仅暴露只读、观测、`automation.step`、目标预览、低影响动作路由、截图、窗口读取与剪贴板读取等受限工具。
+- 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
+- 侵入式动作（`executionMode="intrusive"`、`window.focus`、原始 `SendInput`）必须经过显式确认与 Profile 门控；默认路径严格保持无打扰，不抢占前台焦点。
 - 支持 5 档自动化 Profile：`manual`、`desktop-auto`、`input-auto`、`system-auto`、`dev-auto`。历史变量 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 与 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 映射为 `dev-auto`。
 - `audit.query` 必须通过显式环境变量 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`（或 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`）开启，不会仅因切换 Profile 自动暴露。
 - `tools/list` 严格基于 `Runtime` 注入的 `RuntimeEnv` 计算可见工具，不依赖全局进程环境变量。
@@ -26,8 +31,8 @@ Windows Control MCP 是基于原生 Rust 实现的本地 Windows 桌面自动化
 ## 默认行为
 
 - 运行时产物默认写入 `%LOCALAPPDATA%\WindowsControlMcp`。
-- 截图默认启用 1000 ms 最小间隔节流，且必须提供 `targetId` 或 `windowHandleHash`。
-- 返回给客户端的窗口句柄统一做哈希脱敏（`handleHash`）。
+- 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），并输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason` 与 `intrusiveFallbackRequired`。
+- 返回给客户端的窗口句柄统一做哈希脱敏（`handleHash` 与 `windowHandleHash`），并附带 `className`、`dpi`、`dpiScale`、`uiFramework`、`frameworkCapabilities` 与 `virtualDesktop` 元数据。
 - 剪贴板读取默认仅返回元数据；仅在 `includeText=true` 时返回文本，且剪贴板文本不会写入审计或证据日志。
 - 单次工具调用默认使用 `evidenceLevel=summary` 并附带 `outputBudget` 元数据；需要完整数据时显式传入 `standard` 或 `debug`。
 - `automation.step` 与 `workflow.run` 强制执行确定性 `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` 幂等回放及命名空间上限淘汰。
@@ -94,7 +99,7 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_PROFILE`：`manual`（默认）、`desktop-auto`、`input-auto`、`system-auto` 或 `dev-auto`。
 - `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`：显式启用 `audit.query`。
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR`：覆盖运行时产物目录。
-- `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` + `WINDOWS_CONTROL_MCP_CDP_ENDPOINT`：启用本地回环 DOM/CDP Provider。
+- `WINDOWS_CONTROL_MCP_DOM_CDP_URL`（或 `WINDOWS_CONTROL_MCP_CDP_URL`）：配置本地回环 DOM/CDP 端点（`http://127.0.0.1:...`）；设置 `WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER=1` 可显式启用本机回环端口自动发现。
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准

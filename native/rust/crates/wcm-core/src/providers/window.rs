@@ -85,23 +85,29 @@ mod imp {
         if process_id == 0 {
             return String::new();
         }
+        struct ProcessHandleGuard(windows::Win32::Foundation::HANDLE);
+        impl Drop for ProcessHandleGuard {
+            fn drop(&mut self) {
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
         let Ok(handle) =
             (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) })
         else {
             return String::new();
         };
+        let guard = ProcessHandleGuard(handle);
         let mut buf = vec![0u16; 1024];
         let mut size = buf.len() as u32;
         let ok = unsafe {
             QueryFullProcessImageNameW(
-                handle,
+                guard.0,
                 PROCESS_NAME_WIN32,
                 PWSTR(buf.as_mut_ptr()),
                 &mut size,
             )
         }
         .is_ok();
-        let _ = unsafe { CloseHandle(handle) };
         if !ok || size == 0 {
             return String::new();
         }

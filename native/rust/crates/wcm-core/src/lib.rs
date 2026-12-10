@@ -466,4 +466,50 @@ mod tests {
         assert_eq!(caps.get("ok"), Some(&json!(true)));
         assert!(caps["data"]["frameworkCapabilityMatrix"]["win32"].is_object());
     }
+
+    #[test]
+    fn concurrent_background_observation_and_isolation_are_thread_safe() {
+        let runtime = Arc::new(Runtime::new(RuntimeEnv::new()));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let rt = Arc::clone(&runtime);
+            handles.push(std::thread::spawn(move || {
+                let start = rt.run_tool(
+                    "observe.start",
+                    &json!({
+                        "ttlMs": 30_000,
+                        "includeWindowSummary": false,
+                        "hints": { "worker": worker }
+                    }),
+                );
+                assert_eq!(start.get("ok"), Some(&json!(true)));
+                let sid = start["data"]["sessionId"].as_str().unwrap().to_string();
+
+                let snap = rt.run_tool(
+                    "observe.snapshot",
+                    &json!({ "sessionId": sid, "refresh": true }),
+                );
+                assert_eq!(snap.get("ok"), Some(&json!(true)));
+
+                let events = rt.run_tool(
+                    "observe.events",
+                    &json!({ "sessionId": sid, "cursor": 0, "limit": 20 }),
+                );
+                assert_eq!(events.get("ok"), Some(&json!(true)));
+
+                let iso = rt.run_tool(
+                    "window.isolation",
+                    &json!({ "action": "capability_matrix" }),
+                );
+                assert_eq!(iso.get("ok"), Some(&json!(true)));
+
+                let stop = rt.run_tool("observe.stop", &json!({ "sessionId": sid }));
+                assert_eq!(stop.get("ok"), Some(&json!(true)));
+                assert_eq!(stop["data"]["stopped"], json!(true));
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread should not panic");
+        }
+    }
 }

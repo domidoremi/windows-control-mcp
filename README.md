@@ -2,14 +2,18 @@
 
 Languages: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP is a local stdio MCP server for Windows desktop automation written in native Rust. It runs under the same Windows user account as the MCP client and exposes 31 bounded tools for desktop observation, single-step closed-loop automation, target resolution, COM `IUIAutomation` actions, screenshot capture, optional DOM/CDP resolution, optional Maa integration, controlled local execution, and serial workflows.
+Windows Control MCP is a Windows 11-first, background-safe local stdio MCP server for Windows desktop automation written in native Rust. It runs under the same Windows user account as the MCP client and exposes 34 bounded tools (19 default-visible, 14 hidden, 1 explicit-env-only `audit.query`) for non-intrusive background capture, unified background input and semantic control, WinRT OCR and image template resolution, incremental observation and condition waiting, virtual desktop isolation, loopback DOM/CDP automation, optional Maa integration, controlled local execution, and serial workflows.
 
 The project scope is local automation on trusted Windows desktops. It must not be used as a remote administration service and must not bypass Windows permission boundaries.
 
 ## Architecture
 
 - `native/rust/Cargo.toml` is the sole Cargo workspace boundary (Rust edition 2024).
-- `crates/wcm-core` implements the 31-tool catalog, profile gating, `evidenceLevel` (`summary` / `standard` / `debug`) and `outputBudget` shaping, `RwLock`-synchronized `Runtime`, deterministic `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`, audit storage, Win32 providers (window, clipboard, pointer/keyboard input, `PrintWindow` / `BitBlt` screenshot), COM `IUIAutomation` provider (`IUIAutomation` + `InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`), loopback DOM/CDP provider, and Maa mock / Win32 background window provider.
+- `crates/wcm-core` implements the 34-tool catalog, profile gating, `evidenceLevel` (`summary` / `standard` / `debug`) and `outputBudget` shaping, `RwLock`-synchronized `Runtime`, deterministic `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`, audit storage, and native Windows 11 background-first providers:
+  - **Capture & DPI**: `Windows.Graphics.Capture` (WGC) + D3D11 primary capture with `PrintWindow(PW_RENDERFULLCONTENT)` fallback (no silent screen-copy `BitBlt`), Per-Monitor V2 DPI awareness, DWM extended frame bounds, and non-intrusive minimized wake (`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`).
+  - **Background Input & Semantic Control**: `action.interact` (`executionMode`: `auto` / `background` / `semantic` / `intrusive`), full background mouse/keyboard message engine (`bg_input`), COM `IUIAutomation` (`InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`), and native loopback CDP `Input.*` + DOM selector dispatch.
+  - **Visual & Incremental Observation**: Windows 11 native WinRT OCR (`target.resolve(kind="text"|"ocr")`), coarse-to-fine PNG template matching (`target.resolve(kind="image")`), frame-diff and condition waiting (`observe.waitFor`), and bounded incremental window/frame observation (`observe.start` / `observe.snapshot` / `observe.events`).
+  - **Isolation & Capability Plane**: `window.isolation` with `IVirtualDesktopManager` virtual desktop inspection/migration, 8-framework UI capability matrix (`win32`, `wpf`, `winui3`, `uwp`, `electron-chromium`, `webview2`, `qt`, `directx-game`), and non-intrusive loopback CDP discovery.
 - `crates/wcm-mcp` (`windows-control-mcp-native`) implements the JSON-RPC 2.0 stdio MCP server (`initialize`, `ping`, `tools/list`, `tools/call`, `inputSchema` validation, `outputSchema`, `structuredContent`, `annotations`).
 - `crates/wcm-agent` (`windows-control-agent`) implements the optional local HTTP agent on `127.0.0.1:43127` (`/health`, `/tools`, `/call` with Bearer token auth) and `start` / `status` / `stop` / `serve` lifecycle management using native Win32 `OpenProcess` + `GetExitCodeProcess` liveness checks.
 - `crates/wcm-dev` (`windows-control-dev`) implements JSON `mcpServers` client installation, uninstallation, rollback, read-only Codex TOML config inspection, `workspace-check`, `publication-check`, `client-config-check`, and `smoke-run`.
@@ -17,7 +21,8 @@ The project scope is local automation on trusted Windows desktops. It must not b
 
 ## Capability Boundary
 
-- Default `tools/list` exposes bounded read, observe, `automation.step`, target preview, low-impact action routing, screenshot, window read, and clipboard read tools.
+- Default `tools/list` exposes 19 bounded tools: health/capability/provider inspection, incremental observation and `observe.waitFor`, `automation.step`, `target.resolve` / `target.preview`, `action.click` / `action.scroll` / `action.interact`, `screenshot.capture`, `window.list` / `window.active` / `window.isolation`, and `clipboard.get`.
+- Intrusive actions (`executionMode="intrusive"`, `window.focus`, raw `SendInput`) require explicit acknowledgement and profile gating; default paths remain non-intrusive and do not steal foreground focus.
 - Automation profiles are `manual`, `desktop-auto`, `input-auto`, `system-auto`, and `dev-auto`. Legacy `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` and `WINDOWS_CONTROL_MCP_PROFILE=full-auto` map to `dev-auto`.
 - `audit.query` requires explicit `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1` (or `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`) and is never enabled by automation profiles alone.
 - `tools/list` always evaluates against the `Runtime`'s injected `RuntimeEnv` rather than mutating global process state.
@@ -26,8 +31,8 @@ The project scope is local automation on trusted Windows desktops. It must not b
 ## Default Behavior
 
 - Runtime artifacts default to `%LOCALAPPDATA%\WindowsControlMcp`.
-- Screenshot capture is throttled (1000 ms minimum interval) and requires `targetId` or `windowHandleHash`.
-- Window handles returned to clients are hashed (`handleHash`).
+- Screenshot capture is throttled (1000 ms minimum interval), requires `targetId` or `windowHandleHash`, defaults `minimizedStrategy` to `report_only` (optional `background_wake`), and emits `route`, `captureReliable`, `backgroundSafe`, `degradedReason`, and `intrusiveFallbackRequired`.
+- Window handles returned to clients are hashed (`handleHash` and `windowHandleHash`), enriched with `className`, `dpi`, `dpiScale`, `uiFramework`, `frameworkCapabilities`, and `virtualDesktop` metadata.
 - Clipboard read defaults to metadata-only output unless `includeText=true`; clipboard text is not logged as evidence.
 - `evidenceLevel=summary` is the default per-call response level with `outputBudget` metadata; use `standard` or `debug` when full payloads are needed.
 - `automation.step` and `workflow.run` enforce deterministic `planId`, `dryRun`, `expectedPlanId`, `idempotencyKey` replay, and bounded per-namespace idempotency key eviction.
@@ -94,7 +99,7 @@ You can also point `command` directly to a built `windows-control-mcp-native.exe
 - `WINDOWS_CONTROL_MCP_PROFILE`: `manual` (default), `desktop-auto`, `input-auto`, `system-auto`, or `dev-auto`.
 - `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`: explicitly enables `audit.query`.
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR`: overrides the runtime artifact directory.
-- `WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER=1` + `WINDOWS_CONTROL_MCP_CDP_ENDPOINT`: enables loopback DOM/CDP provider.
+- `WINDOWS_CONTROL_MCP_DOM_CDP_URL` (or `WINDOWS_CONTROL_MCP_CDP_URL`): configures a loopback DOM/CDP endpoint (`http://127.0.0.1:...`); set `WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER=1` to opt into automatic loopback port discovery.
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: enables Maa mock provider validation.
 
 ## Acceptance Criteria
