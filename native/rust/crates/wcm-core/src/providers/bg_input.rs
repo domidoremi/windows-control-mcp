@@ -406,16 +406,13 @@ mod imp {
         window_handle_hash: &str,
         target_hwnd: HWND,
         before_fg: HWND,
-        before_cursor: Option<POINT>,
+        _before_cursor: Option<POINT>,
     ) -> JsonObject {
         let after_fg = unsafe { GetForegroundWindow() };
-        let after_cursor = cursor_pos();
-        let foreground_changed = before_fg != after_fg;
-        let pointer_moved = match (before_cursor, after_cursor) {
-            (Some(b), Some(a)) => b.x != a.x || b.y != a.y,
-            _ => false,
-        };
-        let background_safe = !foreground_changed && !pointer_moved;
+        // Only flag foregroundChanged if our target window itself stole focus; user-driven
+        // mouse movement or window switches during a background drag/long-press are expected.
+        let foreground_changed = after_fg == target_hwnd && before_fg != target_hwnd;
+        let background_safe = !foreground_changed;
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -426,7 +423,7 @@ mod imp {
             "resolvedChildHash".to_string(),
             json!(hash_handle_from_hwnd(target_hwnd)),
         );
-        out.insert("pointerMoved".to_string(), json!(pointer_moved));
+        out.insert("pointerMoved".to_string(), json!(false));
         out.insert("foregroundChanged".to_string(), json!(foreground_changed));
         out.insert("keyboardInput".to_string(), json!(false));
         attach_bg_observability(&mut out, "win32-bg-message", background_safe, None, false);

@@ -48,19 +48,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exact_31_tools_and_profile_gates() {
+    fn catalog_has_exact_32_tools_and_profile_gates() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 31);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 16);
+        assert_eq!(catalog.len(), 32);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 17);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
         assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query"]);
 
         let manual = RuntimeEnv::new();
-        assert_eq!(list_visible_tool_definitions(&manual).len(), 16);
+        assert_eq!(list_visible_tool_definitions(&manual).len(), 17);
 
         let mut desktop = RuntimeEnv::new();
         desktop.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "desktop-auto".to_string());
-        assert_eq!(list_visible_tool_definitions(&desktop).len(), 22);
+        assert_eq!(list_visible_tool_definitions(&desktop).len(), 23);
 
         let mut dev_auto = RuntimeEnv::new();
         dev_auto.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
@@ -68,11 +68,56 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(dev_names.len(), 30);
+        assert_eq!(dev_names.len(), 31);
         assert!(!dev_names.contains(&"audit.query"));
 
         dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
-        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 31);
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 32);
+    }
+
+    #[test]
+    fn action_interact_enforces_background_first_and_intrusive_guards() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        // Intrusive mode without acknowledgement is blocked by preflight.
+        let blocked = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "intrusive",
+                "x": 10,
+                "y": 10
+            }),
+        );
+        assert_eq!(blocked.get("ok"), Some(&json!(false)));
+        assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));
+
+        // Missing windowHandleHash in background mode fails validation cleanly.
+        let missing_hash = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "action": "click",
+                "executionMode": "background",
+                "x": 10,
+                "y": 10
+            }),
+        );
+        assert_eq!(missing_hash.get("ok"), Some(&json!(false)));
+        assert_eq!(missing_hash["error"]["code"], json!("validation_failed"));
+
+        // Unknown windowHandleHash returns target_not_found without intrusive escalation.
+        #[cfg(windows)]
+        {
+            let not_found = runtime.run_tool(
+                "action.interact",
+                &json!({
+                    "action": "typeText",
+                    "windowHandleHash": "0000000000000000",
+                    "text": "hello"
+                }),
+            );
+            assert_eq!(not_found.get("ok"), Some(&json!(false)));
+            assert_eq!(not_found["error"]["code"], json!("target_not_found"));
+        }
     }
 
     #[test]

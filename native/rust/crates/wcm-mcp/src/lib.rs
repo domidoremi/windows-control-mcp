@@ -62,7 +62,7 @@ mod tests {
 
         // tools/list uses injected RuntimeEnv (desktop-auto => 22 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
 

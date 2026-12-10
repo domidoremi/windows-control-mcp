@@ -25,6 +25,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "target.preview",
     "action.click",
     "action.scroll",
+    "action.interact",
     "screenshot.capture",
     "window.list",
     "window.active",
@@ -367,6 +368,72 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "reason": { "type": "string" }
                 }),
                 &["targetId", "direction"],
+            ),
+        },
+        ToolDefinition {
+            name: "action.interact",
+            title: "Background-First Human Interaction",
+            description: "Execute human-like mouse and keyboard actions (click, doubleClick, rightClick, longPress, drag, hover, scroll, typeText, pressKey, hotkey) through background-first routes (UIA/CDP/Win32 background messages) without moving the physical cursor or stealing foreground focus.",
+            capability: "action.interact",
+            provider: "action-router",
+            risk: ToolRisk::LowImpact,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "click",
+                            "doubleClick",
+                            "rightClick",
+                            "longPress",
+                            "drag",
+                            "hover",
+                            "scroll",
+                            "typeText",
+                            "pressKey",
+                            "hotkey"
+                        ]
+                    },
+                    "executionMode": {
+                        "type": "string",
+                        "enum": ["auto", "background", "semantic", "intrusive"],
+                        "default": "auto"
+                    },
+                    "windowHandleHash": { "type": "string" },
+                    "targetId": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "toX": { "type": "number" },
+                    "toY": { "type": "number" },
+                    "coordSpace": {
+                        "type": "string",
+                        "enum": ["screen", "client"],
+                        "default": "screen"
+                    },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "default": "left"
+                    },
+                    "durationMs": { "type": "number", "minimum": 0, "maximum": 10000 },
+                    "steps": { "type": "number", "minimum": 1, "maximum": 200, "default": 10 },
+                    "deltaX": { "type": "number", "default": 0 },
+                    "deltaY": { "type": "number", "default": -120 },
+                    "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "combo": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "acknowledgeIntrusive": { "type": "boolean", "default": false },
+                    "expectedImpact": expected_impact_schema(),
+                    "reason": { "type": "string" }
+                }),
+                &["action"],
             ),
         },
         ToolDefinition {

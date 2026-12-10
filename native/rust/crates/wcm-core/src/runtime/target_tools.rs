@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::providers::{dom, maa, uia};
+use crate::providers::{bg_input, dom, input, maa, uia};
 use crate::result::{failure, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -434,4 +434,481 @@ impl Runtime {
             true,
         )
     }
+
+    pub(super) fn action_interact(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let execution_mode = args
+            .get("executionMode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .trim();
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(800)
+            .clamp(50, 5000);
+
+        let target_opt = args
+            .get("targetId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| (id.to_string(), self.get_target(id)));
+
+        if let Some((ref id, None)) = target_opt {
+            return self.missing_target_failure(tool, started_at, id);
+        }
+        let target = target_opt.and_then(|(_, t)| t);
+        let target_route = target
+            .as_ref()
+            .and_then(|t| t.get("route"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
+        if execution_mode == "intrusive" {
+            if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+                return blocked;
+            }
+            return self.action_interact_intrusive(tool, started_at, action, args, target.as_ref());
+        }
+
+        // 2. DOM / CDP route (background-safe for all human-like actions via CDP Input.*).
+        if target_route == "dom"
+            && let Some(ref t) = target
+        {
+            return match dom::dom_input_dispatch(t, action, args) {
+                Ok(payload) => {
+                    let mut ev = JsonObject::new();
+                    ev.insert("provider".to_string(), json!("dom"));
+                    ev.insert("route".to_string(), json!("cdp-input"));
+                    ev.insert("executionMode".to_string(), json!(execution_mode));
+                    ev.insert("backgroundSafe".to_string(), json!(true));
+                    ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    success(tool, started_at, payload, ev)
+                }
+                Err(err) => self.windows_provider_failure(
+                    tool,
+                    started_at,
+                    &err,
+                    "Verify CDP page connection and target selector, then retry.",
+                ),
+            };
+        }
+
+        // 3. Semantic UIA route when executionMode is "semantic" or "auto".
+        if (execution_mode == "semantic" || execution_mode == "auto")
+            && target_route == "uia"
+            && let Some(ref t) = target
+        {
+            let semantic_res = match action {
+                "click" => Some(uia::uia_invoke(t, timeout_ms)),
+                "typeText" => {
+                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    if text.is_empty() {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(typeText) requires non-empty text.",
+                        );
+                    }
+                    Some(uia::uia_set_value(t, text, timeout_ms))
+                }
+                "scroll" => {
+                    let dy = args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120);
+                    let dx = args.get("deltaX").and_then(Value::as_i64).unwrap_or(0);
+                    let dir = if dy > 0 {
+                        "up"
+                    } else if dy < 0 {
+                        "down"
+                    } else if dx < 0 {
+                        "left"
+                    } else {
+                        "right"
+                    };
+                    Some(uia::uia_scroll(t, dir, 3, timeout_ms))
+                }
+                _ => None,
+            };
+            if let Some(Ok(mut payload)) = semantic_res {
+                payload.insert("route".to_string(), json!("uia-semantic"));
+                payload.insert("backgroundSafe".to_string(), json!(true));
+                payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("route".to_string(), json!("uia-semantic"));
+                ev.insert("executionMode".to_string(), json!(execution_mode));
+                ev.insert("backgroundSafe".to_string(), json!(true));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return success(tool, started_at, payload, ev);
+            }
+            if execution_mode == "semantic" {
+                let mut ev = JsonObject::new();
+                ev.insert("route".to_string(), json!("uia-semantic"));
+                ev.insert("executionMode".to_string(), json!("semantic"));
+                ev.insert("backgroundSafe".to_string(), json!(true));
+                ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "intrusive_fallback_required",
+                    format!("Semantic UIA route does not support action '{action}' on this target."),
+                    "Retry with executionMode='background' or 'auto' to use Win32 background messages.",
+                    ev,
+                    true,
+                );
+            }
+        }
+
+        if execution_mode == "semantic" {
+            let mut ev = JsonObject::new();
+            ev.insert("route".to_string(), json!("none"));
+            ev.insert("executionMode".to_string(), json!("semantic"));
+            ev.insert("backgroundSafe".to_string(), json!(true));
+            ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
+            ev.insert("nativeRuntime".to_string(), json!("rust"));
+            return failure(
+                tool,
+                started_at,
+                "intrusive_fallback_required",
+                "executionMode='semantic' requires a UIA or DOM targetId.",
+                "Resolve a UIA/DOM target or use executionMode='background' with windowHandleHash.",
+                ev,
+                true,
+            );
+        }
+
+        // 4. Background Win32 message route (auto / background).
+        let window_hash = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                target
+                    .as_ref()
+                    .and_then(|t| t.get("windowHandleHash"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+
+        if window_hash.is_empty() {
+            return self.validation_failure(
+                tool,
+                started_at,
+                "action.interact requires windowHandleHash or a targetId with windowHandleHash/DOM route.",
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let coord_space = bg_input::CoordSpace::parse(
+                args.get("coordSpace").and_then(Value::as_str),
+            );
+            let button = if action == "rightClick" {
+                bg_input::MouseButton::Right
+            } else {
+                bg_input::MouseButton::parse(args.get("button").and_then(Value::as_str))
+            };
+            let point = extract_point_from_args_or_target(args, target.as_ref());
+
+            let bg_result = match action {
+                "click" | "rightClick" => {
+                    let Some((x, y)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(click) requires x/y or a targetId with bounds.",
+                        );
+                    };
+                    bg_input::bg_click(window_hash, x, y, coord_space, button)
+                }
+                "doubleClick" => {
+                    let Some((x, y)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(doubleClick) requires x/y or a targetId with bounds.",
+                        );
+                    };
+                    bg_input::bg_double_click(window_hash, x, y, coord_space, button)
+                }
+                "longPress" => {
+                    let Some((x, y)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(longPress) requires x/y or a targetId with bounds.",
+                        );
+                    };
+                    let duration_ms = args
+                        .get("durationMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(500);
+                    bg_input::bg_long_press(window_hash, x, y, coord_space, button, duration_ms)
+                }
+                "hover" => {
+                    let Some((x, y)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(hover) requires x/y or a targetId with bounds.",
+                        );
+                    };
+                    bg_input::bg_hover(window_hash, x, y, coord_space)
+                }
+                "drag" => {
+                    let Some((fx, fy)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(drag) requires start x/y or a targetId with bounds.",
+                        );
+                    };
+                    let Some((tx, ty)) = args
+                        .get("toX")
+                        .and_then(Value::as_i64)
+                        .zip(args.get("toY").and_then(Value::as_i64))
+                        .map(|(x, y)| (x as i32, y as i32))
+                    else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(drag) requires numeric toX and toY.",
+                        );
+                    };
+                    let duration_ms = args
+                        .get("durationMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(150);
+                    let steps = args
+                        .get("steps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(10) as usize;
+                    bg_input::bg_drag(
+                        window_hash,
+                        fx,
+                        fy,
+                        tx,
+                        ty,
+                        coord_space,
+                        button,
+                        duration_ms,
+                        steps,
+                    )
+                }
+                "scroll" => {
+                    let Some((x, y)) = point else {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(scroll) requires x/y or a targetId with bounds.",
+                        );
+                    };
+                    let dx = args.get("deltaX").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let dy = args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120) as i32;
+                    bg_input::bg_scroll(window_hash, x, y, coord_space, dx, dy)
+                }
+                "typeText" => {
+                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    if text.is_empty() {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(typeText) requires non-empty text.",
+                        );
+                    }
+                    bg_input::bg_type_text(window_hash, text)
+                }
+                "pressKey" => {
+                    let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
+                    if key.is_empty() {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(pressKey) requires non-empty key.",
+                        );
+                    }
+                    let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+                    bg_input::bg_press_key(window_hash, key, hold_ms)
+                }
+                "hotkey" => {
+                    let keys = extract_hotkey_args(args);
+                    if keys.is_empty() {
+                        return self.validation_failure(
+                            tool,
+                            started_at,
+                            "action.interact(hotkey) requires keys array or combo string.",
+                        );
+                    }
+                    bg_input::bg_hotkey(window_hash, &keys)
+                }
+                other => {
+                    return self.validation_failure(
+                        tool,
+                        started_at,
+                        &format!("Unsupported action.interact action: {other}"),
+                    );
+                }
+            };
+
+            match bg_result {
+                Ok(payload) => {
+                    let mut ev = JsonObject::new();
+                    ev.insert("provider".to_string(), json!("windows-rust"));
+                    ev.insert("executionMode".to_string(), json!(execution_mode));
+                    ev.insert("nativeRuntime".to_string(), json!("rust"));
+                    for key in [
+                        "route",
+                        "backgroundSafe",
+                        "degradedReason",
+                        "intrusiveFallbackRequired",
+                        "pointerMoved",
+                        "foregroundChanged",
+                    ] {
+                        if let Some(v) = payload.get(key) {
+                            ev.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    success(tool, started_at, payload, ev)
+                }
+                Err(err) => self.windows_provider_failure(
+                    tool,
+                    started_at,
+                    &err,
+                    "Verify windowHandleHash with window.list; if blocked by UIPI, run with matching privilege or explicit intrusive mode.",
+                ),
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (action, window_hash);
+            let mut ev = JsonObject::new();
+            ev.insert("nativeRuntime".to_string(), json!("rust"));
+            failure(
+                tool,
+                started_at,
+                "provider_unavailable",
+                "Background Win32 interaction is only available on Windows.",
+                "Run this tool on Windows.",
+                ev,
+                false,
+            )
+        }
+    }
+
+    fn action_interact_intrusive(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        action: &str,
+        args: &JsonObject,
+        target: Option<&JsonObject>,
+    ) -> JsonObject {
+        match action {
+            "click" => {
+                let Some((x, y)) = extract_point_from_args_or_target(args, target) else {
+                    return self.validation_failure(
+                        tool,
+                        started_at,
+                        "Intrusive click requires x/y or target bounds.",
+                    );
+                };
+                match input::pointer_click(x, y) {
+                    Ok(mut payload) => {
+                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
+                        payload.insert("backgroundSafe".to_string(), json!(false));
+                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
+                    }
+                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Retry with visible screen coordinates."),
+                }
+            }
+            "typeText" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return self.validation_failure(tool, started_at, "Intrusive typeText requires text.");
+                }
+                match input::keyboard_type(text) {
+                    Ok(mut payload) => {
+                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
+                        payload.insert("backgroundSafe".to_string(), json!(false));
+                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
+                    }
+                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Focus target and retry."),
+                }
+            }
+            "pressKey" => {
+                let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
+                if key.is_empty() {
+                    return self.validation_failure(tool, started_at, "Intrusive pressKey requires key.");
+                }
+                match input::keyboard_key(key) {
+                    Ok(mut payload) => {
+                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
+                        payload.insert("backgroundSafe".to_string(), json!(false));
+                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
+                    }
+                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Focus target and retry."),
+                }
+            }
+            other => self.validation_failure(
+                tool,
+                started_at,
+                &format!("Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."),
+            ),
+        }
+    }
+}
+
+fn extract_point_from_args_or_target(
+    args: &JsonObject,
+    target: Option<&JsonObject>,
+) -> Option<(i32, i32)> {
+    if let (Some(x), Some(y)) = (
+        args.get("x").and_then(Value::as_i64),
+        args.get("y").and_then(Value::as_i64),
+    ) {
+        return Some((x as i32, y as i32));
+    }
+    if let Some(bounds) = target
+        .and_then(|t| t.get("bounds"))
+        .and_then(Value::as_object)
+    {
+        let left = bounds.get("left").and_then(Value::as_i64).unwrap_or(0);
+        let top = bounds.get("top").and_then(Value::as_i64).unwrap_or(0);
+        let width = bounds.get("width").and_then(Value::as_i64).unwrap_or(0);
+        let height = bounds.get("height").and_then(Value::as_i64).unwrap_or(0);
+        return Some(((left + width / 2) as i32, (top + height / 2) as i32));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn extract_hotkey_args(args: &JsonObject) -> Vec<String> {
+    if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(combo) = args.get("combo").and_then(Value::as_str) {
+        return bg_input::parse_hotkey_combo(combo);
+    }
+    Vec::new()
 }

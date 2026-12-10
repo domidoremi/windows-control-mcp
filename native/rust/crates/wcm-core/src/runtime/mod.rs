@@ -293,6 +293,7 @@ impl Runtime {
             "target.preview" => self.target_preview(&tool, started_at, &args),
             "action.click" => self.action_click(&tool, started_at, &args),
             "action.scroll" => self.action_scroll(&tool, started_at, &args),
+            "action.interact" => self.action_interact(&tool, started_at, &args),
             "action.setValue" => self.action_set_value(&tool, started_at, &args),
             "action.select" => self.action_select(&tool, started_at, &args),
             "dom.find" => self.dom_find(&tool, started_at, &args),

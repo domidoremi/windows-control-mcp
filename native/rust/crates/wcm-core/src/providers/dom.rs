@@ -870,10 +870,290 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
     out.insert("provider".to_string(), json!("dom"));
     out.insert("captureMethod".to_string(), json!("cdp-page-capture"));
     out.insert("captureReliable".to_string(), json!(true));
+    out.insert("backgroundSafe".to_string(), json!(true));
+    out.insert("intrusiveFallbackRequired".to_string(), json!(false));
     out.insert("fallbackRequired".to_string(), json!(false));
     out.insert("path".to_string(), json!(output_path.display().to_string()));
     out.insert("bytes".to_string(), json!(bytes.len()));
     Ok(out)
+}
+
+/// Dispatch a native CDP `Input.*` background mouse/keyboard interaction to a DOM target.
+/// Supports `click`, `doubleClick`, `rightClick`, `longPress`, `drag`, `hover`, `scroll`,
+/// `typeText`, `pressKey`, and `hotkey` without moving the physical cursor or stealing focus.
+pub fn dom_input_dispatch(
+    target: &JsonObject,
+    action: &str,
+    args: &JsonObject,
+) -> Result<JsonObject, ProviderError> {
+    let ws_url = target
+        .get("wsUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
+
+    let (cx, cy) = extract_dom_point(target, args);
+    let button = args
+        .get("button")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if action == "rightClick" {
+                "right".to_string()
+            } else {
+                "left".to_string()
+            }
+        });
+    let cdp_button = match button.as_str() {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    };
+
+    match action {
+        "click" | "rightClick" => {
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            )?;
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
+            )?;
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
+            )?;
+        }
+        "doubleClick" => {
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            )?;
+            for count in [1u32, 2u32] {
+                ws_cdp_call(
+                    ws_url,
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
+                )?;
+                ws_cdp_call(
+                    ws_url,
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
+                )?;
+            }
+        }
+        "longPress" => {
+            let duration_ms = args
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(500)
+                .clamp(10, 10_000);
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            )?;
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
+            )?;
+            std::thread::sleep(Duration::from_millis(duration_ms));
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
+            )?;
+        }
+        "hover" => {
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            )?;
+        }
+        "drag" => {
+            let to_x = args.get("toX").and_then(Value::as_f64).unwrap_or(cx);
+            let to_y = args.get("toY").and_then(Value::as_f64).unwrap_or(cy);
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 100) as usize;
+            let duration_ms = args
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(150)
+                .min(10_000);
+            let step_delay = duration_ms / steps as u64;
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            )?;
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
+            )?;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let px = cx + (to_x - cx) * t;
+                let py = cy + (to_y - cy) * t;
+                if step_delay > 0 {
+                    std::thread::sleep(Duration::from_millis(step_delay));
+                }
+                ws_cdp_call(
+                    ws_url,
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": px, "y": py, "button": cdp_button, "buttons": 1 }),
+                )?;
+            }
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": to_x, "y": to_y, "button": cdp_button, "clickCount": 1 }),
+            )?;
+        }
+        "scroll" => {
+            let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(-120.0);
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": cx,
+                    "y": cy,
+                    "deltaX": dx,
+                    "deltaY": -dy
+                }),
+            )?;
+        }
+        "typeText" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return Err(ProviderError::new(
+                    "validation_failed",
+                    "typeText requires non-empty text.",
+                    json_err("validation_failed", "typeText requires non-empty text."),
+                ));
+            }
+            ws_cdp_call(ws_url, "Input.insertText", json!({ "text": text }))?;
+        }
+        "pressKey" => {
+            let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
+            if key.is_empty() {
+                return Err(ProviderError::new(
+                    "validation_failed",
+                    "pressKey requires non-empty key.",
+                    json_err("validation_failed", "pressKey requires non-empty key."),
+                ));
+            }
+            let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchKeyEvent",
+                json!({ "type": "rawKeyDown", "key": key }),
+            )?;
+            if hold_ms > 0 {
+                std::thread::sleep(Duration::from_millis(hold_ms));
+            }
+            ws_cdp_call(
+                ws_url,
+                "Input.dispatchKeyEvent",
+                json!({ "type": "keyUp", "key": key }),
+            )?;
+        }
+        "hotkey" => {
+            let keys = extract_hotkey_list(args);
+            if keys.is_empty() {
+                return Err(ProviderError::new(
+                    "validation_failed",
+                    "hotkey requires keys array or combo string.",
+                    json_err("validation_failed", "hotkey requires keys."),
+                ));
+            }
+            let mut modifiers: u32 = 0;
+            for k in &keys {
+                match k.to_ascii_lowercase().as_str() {
+                    "alt" | "lalt" | "ralt" => modifiers |= 1,
+                    "ctrl" | "control" | "lctrl" | "rctrl" => modifiers |= 2,
+                    "win" | "meta" | "super" => modifiers |= 4,
+                    "shift" | "lshift" | "rshift" => modifiers |= 8,
+                    _ => {}
+                }
+            }
+            for k in &keys {
+                ws_cdp_call(
+                    ws_url,
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "rawKeyDown", "key": k, "modifiers": modifiers }),
+                )?;
+            }
+            for k in keys.iter().rev() {
+                ws_cdp_call(
+                    ws_url,
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "keyUp", "key": k, "modifiers": modifiers }),
+                )?;
+            }
+        }
+        other => {
+            return Err(ProviderError::new(
+                "validation_failed",
+                format!("Unsupported DOM input action: {other}"),
+                json_err("validation_failed", "Unsupported DOM input action"),
+            ));
+        }
+    }
+
+    let mut out = JsonObject::new();
+    out.insert("ok".to_string(), json!(true));
+    out.insert("provider".to_string(), json!("dom"));
+    out.insert("route".to_string(), json!("cdp-input"));
+    out.insert("action".to_string(), json!(action));
+    out.insert("backgroundSafe".to_string(), json!(true));
+    out.insert("intrusiveFallbackRequired".to_string(), json!(false));
+    out.insert("pointerMoved".to_string(), json!(false));
+    out.insert("foregroundChanged".to_string(), json!(false));
+    Ok(out)
+}
+
+fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> (f64, f64) {
+    if let (Some(x), Some(y)) = (
+        args.get("x").and_then(Value::as_f64),
+        args.get("y").and_then(Value::as_f64),
+    ) {
+        return (x, y);
+    }
+    if let Some(bounds) = target.get("bounds").and_then(Value::as_object) {
+        let left = bounds.get("left").and_then(Value::as_f64).unwrap_or(0.0);
+        let top = bounds.get("top").and_then(Value::as_f64).unwrap_or(0.0);
+        let w = bounds.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+        let h = bounds.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+        return (left + w / 2.0, top + h / 2.0);
+    }
+    (0.0, 0.0)
+}
+
+fn extract_hotkey_list(args: &JsonObject) -> Vec<String> {
+    if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(combo) = args.get("combo").and_then(Value::as_str) {
+        return crate::providers::bg_input::parse_hotkey_combo(combo);
+    }
+    Vec::new()
 }
 
 fn json_err(code: &str, message: &str) -> JsonObject {
