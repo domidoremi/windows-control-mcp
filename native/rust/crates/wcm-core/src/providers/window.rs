@@ -116,7 +116,7 @@ mod imp {
     };
     use windows::core::{BOOL, PWSTR};
 
-    use crate::providers::{dpi, isolation};
+    use crate::providers::{action_evidence, dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
     use super::BackgroundWakeOutcome;
@@ -623,72 +623,82 @@ mod imp {
     pub fn window_isolation_inspect(
         window_handle_hash: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        let hwnd = match window_handle_hash.filter(|s| !s.trim().is_empty()) {
-            Some(hash) => {
-                let Some(found) = find_window_by_hash(hash) else {
-                    let mut payload = JsonObject::new();
-                    payload.insert("ok".to_string(), json!(false));
-                    payload.insert("code".to_string(), json!("target_not_found"));
-                    payload.insert("windowHandleHash".to_string(), json!(hash));
-                    payload.insert(
-                        "message".to_string(),
-                        json!("windowHandleHash did not match a current top-level window."),
-                    );
-                    return Err(ProviderError::new(
-                        "target_not_found",
-                        "windowHandleHash did not match a current top-level window.",
-                        payload,
-                    ));
-                };
-                found
-            }
-            None => {
-                let fg = unsafe { GetForegroundWindow() };
-                if fg.0.is_null() {
-                    return Err(ProviderError::unavailable(
-                        "No foreground window available to inspect.",
-                    ));
+        let window_handle_hash = window_handle_hash.filter(|s| !s.trim().is_empty());
+        let target = json!({ "windowHandleHash": window_handle_hash })
+            .as_object().cloned().unwrap_or_default();
+        action_evidence::observe_action(&target, "windows-virtual-desktop", "metadata-query-unverified", |_| {
+            let hwnd = match window_handle_hash {
+                Some(hash) => {
+                    let Some(found) = find_window_by_hash(hash) else {
+                        let mut payload = JsonObject::new();
+                        payload.insert("ok".to_string(), json!(false));
+                        payload.insert("code".to_string(), json!("target_not_found"));
+                        payload.insert("windowHandleHash".to_string(), json!(hash));
+                        payload.insert(
+                            "message".to_string(),
+                            json!("windowHandleHash did not match a current top-level window."),
+                        );
+                        return Err(ProviderError::new(
+                            "target_not_found",
+                            "windowHandleHash did not match a current top-level window.",
+                            payload,
+                        ));
+                    };
+                    found
                 }
-                fg
-            }
-        };
+                None => {
+                    let fg = unsafe { GetForegroundWindow() };
+                    if fg.0.is_null() {
+                        return Err(ProviderError::unavailable(
+                            "No foreground window available to inspect.",
+                        ));
+                    }
+                    fg
+                }
+            };
 
-        let Some(info) = window_info(hwnd) else {
-            return Err(ProviderError::unavailable(
-                "Target window is not visible or could not be inspected.",
-            ));
-        };
-        let mut payload = JsonObject::new();
-        payload.insert("ok".to_string(), json!(true));
-        payload.insert("window".to_string(), Value::Object(info));
-        payload.insert("backgroundSafe".to_string(), json!(true));
-        Ok(payload)
+            let Some(info) = window_info(hwnd) else {
+                return Err(ProviderError::unavailable(
+                    "Target window is not visible or could not be inspected.",
+                ));
+            };
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(true));
+            payload.insert("windowHandleHash".to_string(), json!(hash_handle_from_hwnd(hwnd)));
+            payload.insert("window".to_string(), Value::Object(info));
+            Ok(payload)
+        })
     }
 
     pub fn window_move_to_virtual_desktop(
         window_handle_hash: &str,
         desktop_id: &str,
     ) -> Result<JsonObject, ProviderError> {
-        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
-            let mut payload = JsonObject::new();
-            payload.insert("ok".to_string(), json!(false));
-            payload.insert("code".to_string(), json!("target_not_found"));
-            payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
-            payload.insert(
-                "message".to_string(),
-                json!("windowHandleHash did not match a current top-level window."),
-            );
-            return Err(ProviderError::new(
-                "target_not_found",
-                "windowHandleHash did not match a current top-level window.",
-                payload,
-            ));
+        let target = json!({ "windowHandleHash": window_handle_hash })
+            .as_object().cloned().unwrap_or_default();
+        let mut result = action_evidence::observe_action(
+            &target, "windows-virtual-desktop", "virtual-desktop-id-readback", |progress| {
+                let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+                    let payload = json!({
+                        "ok": false, "code": "target_not_found",
+                        "message": "windowHandleHash did not match a current top-level window.",
+                    }).as_object().cloned().unwrap_or_default();
+                    return Err(ProviderError::new(
+                        "target_not_found",
+                        "windowHandleHash did not match a current top-level window.",
+                        payload,
+                    ));
+                };
+                isolation::move_window_to_virtual_desktop(hwnd, desktop_id, progress)
+            },
+        );
+        let payload = match &mut result {
+            Ok(data) => data,
+            Err(err) => &mut err.payload,
         };
-        let mut data = isolation::move_window_to_virtual_desktop(hwnd, desktop_id)?;
-        data.insert("windowHandleHash".to_string(), json!(window_handle_hash));
-        let vd = isolation::query_window_virtual_desktop(hwnd);
-        data.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
-        Ok(data)
+        payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
+        payload.entry("desktopId".to_string()).or_insert(json!(desktop_id));
+        isolation::finish_desktop_move(result)
     }
 }
 

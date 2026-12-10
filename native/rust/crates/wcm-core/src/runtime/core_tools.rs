@@ -1400,7 +1400,7 @@ impl Runtime {
                     Ok(mut data) => {
                         data.insert("action".to_string(), json!("inspect"));
                         let mut ev = JsonObject::new();
-                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        crate::providers::action_evidence::copy_action_evidence(&data, &mut ev);
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         success(tool, started_at, data, ev)
                     }
@@ -1439,7 +1439,7 @@ impl Runtime {
                     Ok(mut data) => {
                         data.insert("action".to_string(), json!("move_to_desktop"));
                         let mut ev = JsonObject::new();
-                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        crate::providers::action_evidence::copy_action_evidence(&data, &mut ev);
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         success(tool, started_at, data, ev)
                     }
@@ -1447,7 +1447,7 @@ impl Runtime {
                         tool,
                         started_at,
                         &err,
-                        "Verify desktopId UUID and note that Windows restricts cross-process MoveWindowToDesktop.",
+                        "Inspect the original HRESULT, desktop-ID readback and session observations before retrying. This route does not switch desktops or establish an isolated execution plane.",
                     ),
                 }
             }

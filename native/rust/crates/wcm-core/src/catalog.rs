@@ -543,11 +543,11 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "window.isolation",
-            title: "Window Isolation & Capability Plane",
-            description: "Inspect Windows 11 virtual desktop placement, UI framework capability matrix, non-intrusive loopback CDP endpoints, or move a window to a target virtual desktop.",
-            capability: "window.read",
+            title: "Window Desktop Placement & Routing",
+            description: "Inspect Windows 11 virtual desktop placement, framework routing hints or loopback CDP endpoints. Explicit move_to_desktop changes window placement and independently reads back the target desktop ID; it does not create an isolated execution plane.",
+            capability: "window.isolation",
             provider: "windows-rust",
-            risk: ToolRisk::Observe,
+            risk: ToolRisk::LowImpact,
             default_visible: true,
             enable_env: None,
             input_schema: object_schema(

@@ -65,6 +65,11 @@ mod tests {
         assert_eq!(tools.len(), 25);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
+        let isolation = tools.iter().find(|tool| tool["name"] == "window.isolation").unwrap();
+        assert_eq!(isolation["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(isolation["annotations"]["idempotentHint"], json!(false));
+        assert_eq!(isolation["_meta"]["windows-control-mcp/risk"], json!("low-impact"));
+        assert_eq!(isolation["_meta"]["windows-control-mcp/capability"], json!("window.isolation"));
         let observe_start = tools.iter().find(|tool| tool["name"] == "observe.start").unwrap();
         assert_eq!(
             observe_start["inputSchema"]["properties"]["includeUiaEvents"]["default"],
@@ -117,6 +122,31 @@ mod tests {
                 response["result"]["structuredContent"]["error"]["code"],
                 json!("validation_failed")
             );
+        }
+    }
+
+    #[test]
+    fn stdio_isolation_failure_preserves_before_dispatch_and_unknown_desktop_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"window.isolation\",\"arguments\":{\"action\":\"move_to_desktop\",\"windowHandleHash\":\"nonexistent-isolation-target\",\"desktopId\":\"12345678-9abc-def0-1234-56789abcdef0\"}}}\n";
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], json!(true));
+        if cfg!(windows) {
+            assert_eq!(result["error"]["code"], json!("target_not_found"));
+            assert_eq!(result["evidence"]["route"], json!("windows-virtual-desktop"));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["expectedDesktopObserved"], Value::Null);
+            assert_eq!(result["evidence"]["desktopChanged"], Value::Null);
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert_eq!(result["evidence"]["minimizedWakeAttempted"], json!(false));
+            assert!(result["evidence"].get("foregroundPreserved").is_some());
+            assert!(result["evidence"].get("cursorPreserved").is_some());
+        } else {
+            assert_eq!(result["error"]["code"], json!("provider_unavailable"));
         }
     }
 

@@ -185,6 +185,8 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "noOp", "noOpReason", "resolvedChildHash", "win32Message", "win32Error",
         "failedPrimitivePostAttempted", "messagePoint", "messageCoordSpace", "messageCoordinateRange",
         "targetIdentityMatched", "targetIdentityCheckPhase", "targetIdentityScope",
+        "desktopId", "moved", "desktopChanged", "expectedDesktopObserved",
+        "virtualDesktopBefore", "virtualDesktop", "operation", "hresult",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -325,6 +327,22 @@ mod tests {
             "targetIdentityMatched": false,
             "targetIdentityCheckPhase": "cleanup",
             "targetIdentityScope": "thread_process",
+        }).as_object().cloned().unwrap();
+        let mut evidence = JsonObject::new();
+        copy_action_evidence(&source, &mut evidence);
+        assert_eq!(evidence, source);
+    }
+
+    #[test]
+    fn desktop_move_readback_and_failed_session_observations_reach_action_evidence() {
+        let source = json!({
+            "route": "windows-virtual-desktop", "dispatched": true,
+            "backgroundSafe": false, "cursorPreserved": false, "foregroundPreserved": true,
+            "desktopId": "requested", "moved": true, "desktopChanged": true,
+            "expectedDesktopObserved": false, "verified": false,
+            "virtualDesktopBefore": { "desktopId": "before" },
+            "virtualDesktop": { "desktopId": "different" },
+            "operation": "MoveWindowToDesktop", "hresult": "0x80070005",
         }).as_object().cloned().unwrap();
         let mut evidence = JsonObject::new();
         copy_action_evidence(&source, &mut evidence);

@@ -230,6 +230,13 @@ impl VirtualDesktopInfo {
         obj.insert("desktopId".to_string(), json!(self.desktop_id));
         obj.insert("queryComplete".to_string(), json!(self.query_errors.is_empty()));
         obj.insert("queryErrors".to_string(), json!(self.query_errors));
+        if !self.query_errors.is_empty() {
+            // Summary shaping drops object arrays. Keep bounded query diagnostics
+            // addressable without requiring the full data payload.
+            let details: JsonObject = self.query_errors.iter().enumerate()
+                .map(|(index, error)| (index.to_string(), Value::Object(error.clone()))).collect();
+            obj.insert("queryErrorDetails".to_string(), Value::Object(details));
+        }
         obj.insert("verified".to_string(), json!(false));
         obj
     }
@@ -270,9 +277,83 @@ pub fn format_uuid_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> String {
     )
 }
 
+#[cfg(any(windows, test))]
+fn observe_desktop_move(
+    desktop_id: &str,
+    progress: &mut super::action_evidence::DispatchProgress,
+    mut query: impl FnMut() -> VirtualDesktopInfo,
+    move_window: impl FnOnce() -> Result<(), super::ProviderError>,
+) -> Result<JsonObject, super::ProviderError> {
+    let before = query();
+    let no_op = before.desktop_id.as_deref() == Some(desktop_id);
+    let dispatch_result = if no_op {
+        Ok(())
+    } else {
+        progress.call("IVirtualDesktopManager::MoveWindowToDesktop", true, move_window)
+    };
+    // A failed API call can still leave changed state. Read back exactly once,
+    // without retrying the move or switching the user's current desktop.
+    let after = query();
+    let desktop_changed = before.desktop_id.as_ref().zip(after.desktop_id.as_ref())
+        .map(|(before, after)| before != after);
+    let expected_desktop = after.desktop_id.as_deref().map(|actual| actual == desktop_id);
+    let mut data = JsonObject::new();
+    data.insert("desktopId".to_string(), json!(desktop_id));
+    data.insert("desktopChanged".to_string(), json!(desktop_changed));
+    data.insert("moved".to_string(), json!(desktop_changed));
+    data.insert("expectedDesktopObserved".to_string(), json!(expected_desktop));
+    data.insert("virtualDesktopBefore".to_string(), json!(before.to_json()));
+    data.insert("virtualDesktop".to_string(), json!(after.to_json()));
+    data.insert("noOp".to_string(), json!(no_op));
+    if no_op {
+        data.insert("noOpReason".to_string(), json!("already_on_requested_desktop"));
+    }
+    match dispatch_result {
+        Ok(()) => Ok(data),
+        Err(mut err) => {
+            err.payload.extend(data);
+            Err(err)
+        }
+    }
+}
+
+/// Finalize only the requested desktop-ID check, after dispatch/session evidence
+/// has been attached. Generic action acknowledgements remain unverified.
+#[cfg(any(windows, test))]
+pub(crate) fn finish_desktop_move(
+    mut result: Result<JsonObject, super::ProviderError>,
+) -> Result<JsonObject, super::ProviderError> {
+    let payload = match &mut result {
+        Ok(data) => data,
+        Err(err) => &mut err.payload,
+    };
+    for field in ["moved", "desktopChanged", "expectedDesktopObserved", "virtualDesktopBefore", "virtualDesktop"] {
+        payload.entry(field.to_string()).or_insert(Value::Null);
+    }
+    payload.entry("noOp".to_string()).or_insert(json!(false));
+    let expected = payload.get("expectedDesktopObserved").and_then(Value::as_bool);
+    payload.insert("verified".to_string(), json!(expected == Some(true)));
+    if result.is_err() || expected == Some(true) {
+        return result;
+    }
+    let (code, reason, message) = if expected == Some(false) {
+        ("verification_failed", "requested_desktop_not_observed",
+            "The requested virtual desktop ID was not observed after the operation.")
+    } else {
+        ("provider_unavailable", "virtual_desktop_readback_unavailable",
+            "The target window's virtual desktop ID could not be read after the operation.")
+    };
+    let Ok(mut payload) = result else { return result };
+    payload.insert("ok".to_string(), json!(false));
+    payload.insert("code".to_string(), json!(code));
+    payload.insert("message".to_string(), json!(message));
+    payload.insert("degradedReason".to_string(), json!(reason));
+    Err(super::ProviderError::new(code, message, payload))
+}
+
 #[cfg(windows)]
 mod win_vd {
-    use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG, HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
@@ -288,7 +369,7 @@ mod win_vd {
     }
 
     impl ComScope {
-        fn enter() -> Result<Self, String> {
+        fn enter() -> Result<Self, ProviderError> {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() {
                 Ok(Self {
@@ -299,7 +380,7 @@ mod win_vd {
                     should_uninit: false,
                 })
             } else {
-                Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
+                Err(desktop_error("CoInitializeEx", windows::core::Error::from_hresult(hr), "provider_unavailable"))
             }
         }
     }
@@ -312,26 +393,28 @@ mod win_vd {
         }
     }
 
-    fn create_vdm() -> Result<(ComScope, IVirtualDesktopManager), String> {
+    fn create_vdm() -> Result<(ComScope, IVirtualDesktopManager), ProviderError> {
         let scope = ComScope::enter()?;
         let mgr: IVirtualDesktopManager =
             unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|err| format!("CoCreateInstance(VirtualDesktopManager) failed: {err}"))?;
+                .map_err(|err| desktop_error("CoCreateInstance(VirtualDesktopManager)", err, "provider_unavailable"))?;
         Ok((scope, mgr))
     }
 
     pub fn query_window_virtual_desktop(hwnd: HWND) -> VirtualDesktopInfo {
         let (_scope, mgr) = match create_vdm() {
             Ok(manager) => manager,
-            Err(message) => {
+            Err(error) => {
                 return VirtualDesktopInfo {
                     on_current_desktop: None, desktop_id: None,
-                    query_errors: vec![json!({
-                        "operation": "create_virtual_desktop_manager", "message": message,
-                    }).as_object().cloned().unwrap_or_default()],
+                    query_errors: vec![error.payload],
                 };
             }
         };
+        query_with_manager(hwnd, &mgr)
+    }
+
+    fn query_with_manager(hwnd: HWND, mgr: &IVirtualDesktopManager) -> VirtualDesktopInfo {
         let on_current = unsafe { mgr.IsWindowOnCurrentVirtualDesktop(hwnd) }
             .map(|value| value.as_bool())
             .map_err(|error| json!({
@@ -353,9 +436,10 @@ mod win_vd {
         VirtualDesktopInfo::from_query_results(on_current, desktop_id)
     }
 
-    pub fn move_window_to_virtual_desktop(
+    pub(crate) fn move_window_to_virtual_desktop(
         hwnd: HWND,
         desktop_id_str: &str,
+        progress: &mut super::super::action_evidence::DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
         let Some((d1, d2, d3, d4)) = parse_uuid_parts(desktop_id_str) else {
             let mut payload = JsonObject::new();
@@ -372,43 +456,218 @@ mod win_vd {
             ));
         };
         let guid = GUID::from_values(d1, d2, d3, d4);
-        let (_scope, mgr) = create_vdm().map_err(ProviderError::unavailable)?;
-        unsafe { mgr.MoveWindowToDesktop(hwnd, &guid) }.map_err(|err| {
-            let mut payload = JsonObject::new();
-            payload.insert("ok".to_string(), json!(false));
-            payload.insert("code".to_string(), json!("permission_boundary"));
-            payload.insert("desktopId".to_string(), json!(desktop_id_str));
-            payload.insert("hresult".to_string(), json!(format!("{:?}", err.code())));
-            payload.insert(
-                "message".to_string(),
-                json!(format!(
-                    "IVirtualDesktopManager::MoveWindowToDesktop rejected the move (Windows restricts cross-process desktop moves): {err}"
-                )),
-            );
-            ProviderError::new(
-                "permission_boundary",
-                format!("MoveWindowToDesktop failed: {err}"),
-                payload,
-            )
-        })?;
+        let desktop_id = format_uuid_parts(d1, d2, d3, d4);
+        let (_scope, mgr) = create_vdm()?;
+        observe_desktop_move(
+            &desktop_id, progress, || query_with_manager(hwnd, &mgr),
+            || unsafe { mgr.MoveWindowToDesktop(hwnd, &guid) }.map_err(move_failure),
+        )
+    }
 
-        let mut data = JsonObject::new();
-        data.insert("moved".to_string(), json!(true));
-        data.insert(
-            "desktopId".to_string(),
-            json!(format_uuid_parts(d1, d2, d3, d4)),
-        );
-        data.insert("backgroundSafe".to_string(), json!(true));
-        Ok(data)
+    fn move_failure(err: windows::core::Error) -> ProviderError {
+        let code = if err.code() == E_ACCESSDENIED {
+            "permission_boundary"
+        } else if err.code() == E_INVALIDARG {
+            "validation_failed"
+        } else {
+            "provider_unavailable"
+        };
+        desktop_error("MoveWindowToDesktop", err, code)
+    }
+
+    fn desktop_error(operation: &str, err: windows::core::Error, code: &str) -> ProviderError {
+        let message = format!("{operation} failed: {err}");
+        ProviderError::new(code, &message, json!({
+            "ok": false, "code": code, "message": message,
+            "operation": operation,
+            "hresult": format!("0x{:08X}", err.code().0 as u32),
+        }).as_object().cloned().unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn move_hresult_errors_are_not_all_permission_boundaries() {
+            for (hr, code) in [
+                (E_ACCESSDENIED, "permission_boundary"),
+                (E_INVALIDARG, "validation_failed"),
+                (windows::Win32::Foundation::E_FAIL, "provider_unavailable"),
+            ] {
+                let error = move_failure(windows::core::Error::from_hresult(hr));
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["operation"], json!("MoveWindowToDesktop"));
+                assert_eq!(error.payload["hresult"], json!(format!("0x{:08X}", hr.0 as u32)));
+                assert!(error.message.starts_with("MoveWindowToDesktop failed:"));
+            }
+            let error = desktop_error("CoCreateInstance(VirtualDesktopManager)",
+                windows::core::Error::from_hresult(E_ACCESSDENIED), "provider_unavailable");
+            assert_eq!(error.payload["hresult"], json!("0x80070005"));
+            assert_eq!(error.payload["operation"], json!("CoCreateInstance(VirtualDesktopManager)"));
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_vd::{move_window_to_virtual_desktop, query_window_virtual_desktop};
+pub(crate) use win_vd::move_window_to_virtual_desktop;
+#[cfg(windows)]
+pub use win_vd::query_window_virtual_desktop;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use crate::providers::{ProviderError, action_evidence};
+
+    const REQUESTED_DESKTOP: &str = "12345678-9abc-def0-1234-56789abcdef0";
+
+    fn desktop(id: &str) -> VirtualDesktopInfo {
+        VirtualDesktopInfo::from_query_results(Ok(false), Ok(Some(id.to_string())))
+    }
+
+    fn controlled_move(
+        before: VirtualDesktopInfo, after: VirtualDesktopInfo,
+        outcome: Result<(), ProviderError>,
+    ) -> (Result<JsonObject, ProviderError>, usize, usize) {
+        let reads = Cell::new(0);
+        let moves = Cell::new(0);
+        let snapshots = RefCell::new(VecDeque::from([before, after]));
+        let result = action_evidence::observe_action(
+            &JsonObject::new(), "windows-virtual-desktop", "virtual-desktop-id-readback",
+            |progress| observe_desktop_move(
+                REQUESTED_DESKTOP, progress,
+                || {
+                    reads.set(reads.get() + 1);
+                    snapshots.borrow_mut().pop_front().expect("exactly two desktop reads")
+                },
+                || { moves.set(moves.get() + 1); outcome },
+            ),
+        );
+        (finish_desktop_move(result), reads.get(), moves.get())
+    }
+
+    #[test]
+    fn desktop_move_acknowledgement_change_and_expected_id_are_independent() {
+        let (success, reads, moves) = controlled_move(desktop("before"), desktop(REQUESTED_DESKTOP), Ok(()));
+        let success = success.unwrap();
+        assert_eq!((reads, moves), (2, 1));
+        assert_eq!(success["dispatched"], json!(true));
+        assert_eq!(success["dispatchPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(success["desktopChanged"], json!(true));
+        assert_eq!(success["moved"], json!(true));
+        assert_eq!(success["expectedDesktopObserved"], json!(true));
+        assert_eq!(success["verified"], json!(true));
+        assert_eq!(success["visualChangeObserved"], Value::Null);
+
+        for (after, changed) in [("before", false), ("wrong-desktop", true)] {
+            let (result, reads, moves) = controlled_move(desktop("before"), desktop(after), Ok(()));
+            let failure = result.unwrap_err();
+            assert_eq!((reads, moves), (2, 1));
+            assert_eq!(failure.code, "verification_failed");
+            assert_eq!(failure.payload["dispatched"], json!(true));
+            assert_eq!(failure.payload["dispatchStage"], json!("acknowledged"));
+            assert_eq!(failure.payload["partialDispatchPossible"], json!(false));
+            assert_eq!(failure.payload["desktopChanged"], json!(changed));
+            assert_eq!(failure.payload["expectedDesktopObserved"], json!(false));
+            assert_eq!(failure.payload["verified"], json!(false));
+            assert_eq!(failure.payload["route"], json!("windows-virtual-desktop"));
+            assert!(failure.payload.contains_key("foregroundPreserved"));
+            assert!(failure.payload.contains_key("cursorPreserved"));
+        }
+    }
+
+    #[test]
+    fn desktop_move_readback_failures_keep_acknowledgements_and_query_diagnostics() {
+        let query_error = json!({
+            "operation": "GetWindowDesktopId", "hresult": "0x80004005", "message": "readback failed",
+        }).as_object().cloned().unwrap();
+        let unavailable = || VirtualDesktopInfo::from_query_results(Ok(false), Err(query_error.clone()));
+        let (result, reads, moves) = controlled_move(desktop("before"), unavailable(), Ok(()));
+        let failure = result.unwrap_err();
+        assert_eq!((reads, moves), (2, 1));
+        assert_eq!(failure.code, "provider_unavailable");
+        assert_eq!(failure.payload["dispatched"], json!(true));
+        assert_eq!(failure.payload["desktopChanged"], Value::Null);
+        assert_eq!(failure.payload["expectedDesktopObserved"], Value::Null);
+        assert_eq!(failure.payload["verified"], json!(false));
+        assert_eq!(failure.payload["virtualDesktop"]["queryErrors"], json!([query_error.clone()]));
+        let summary = crate::result::summarize_evidence(Some(&json!(failure.payload)));
+        assert_eq!(summary["virtualDesktop"]["queryErrorDetails"]["0"]["hresult"], json!("0x80004005"));
+        assert_eq!(summary["virtualDesktop"]["queryErrorDetails"]["0"]["operation"], json!("GetWindowDesktopId"));
+
+        let (result, _, _) = controlled_move(unavailable(), desktop(REQUESTED_DESKTOP), Ok(()));
+        let success = result.unwrap();
+        assert_eq!(success["moved"], Value::Null);
+        assert_eq!(success["expectedDesktopObserved"], json!(true));
+        assert_eq!(success["verified"], json!(true));
+        assert_eq!(success["virtualDesktopBefore"]["queryErrors"], json!([query_error]));
+    }
+
+    #[test]
+    fn desktop_move_no_op_still_requires_independent_final_readback() {
+        let (result, reads, moves) = controlled_move(
+            desktop(REQUESTED_DESKTOP), desktop(REQUESTED_DESKTOP), Ok(()),
+        );
+        let no_op = result.unwrap();
+        assert_eq!((reads, moves), (2, 0));
+        assert_eq!(no_op["noOp"], json!(true));
+        assert_eq!(no_op["noOpReason"], json!("already_on_requested_desktop"));
+        assert_eq!(no_op["dispatched"], json!(false));
+        assert_eq!(no_op["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(no_op["moved"], json!(false));
+        assert_eq!(no_op["verified"], json!(true));
+
+        let (result, reads, moves) = controlled_move(desktop(REQUESTED_DESKTOP), desktop("changed"), Ok(()));
+        let changed = result.unwrap_err();
+        assert_eq!((reads, moves), (2, 0));
+        assert_eq!(changed.payload["noOp"], json!(true));
+        assert_eq!(changed.payload["dispatched"], json!(false));
+        assert_eq!(changed.payload["desktopChanged"], json!(true));
+        assert_eq!(changed.payload["expectedDesktopObserved"], json!(false));
+        assert_eq!(changed.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn desktop_move_failure_cannot_erase_changed_state_or_the_original_error() {
+        let original = ProviderError::new("permission_boundary", "original rejection", json!({
+            "ok": false, "hresult": "0x80070005", "operation": "MoveWindowToDesktop",
+        }).as_object().cloned().unwrap());
+        let (result, reads, moves) = controlled_move(desktop("before"), desktop(REQUESTED_DESKTOP), Err(original));
+        let failure = result.unwrap_err();
+        assert_eq!((reads, moves), (2, 1));
+        assert_eq!(failure.code, "permission_boundary");
+        assert_eq!(failure.message, "original rejection");
+        assert_eq!(failure.payload["hresult"], json!("0x80070005"));
+        assert_eq!(failure.payload["dispatched"], Value::Null);
+        assert_eq!(failure.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(failure.payload["partialDispatchPossible"], json!(true));
+        assert_eq!(failure.payload["desktopChanged"], json!(true));
+        assert_eq!(failure.payload["expectedDesktopObserved"], json!(true));
+        assert_eq!(failure.payload["verified"], json!(true));
+        assert_eq!(failure.payload["fallbackAttempted"], json!(false));
+        assert_eq!(failure.payload["minimizedWakeAttempted"], json!(false));
+    }
+
+    #[test]
+    fn desktop_move_pre_dispatch_failure_retains_unknown_state_and_session_fields() {
+        let result = action_evidence::observe_action(
+            &JsonObject::new(), "windows-virtual-desktop", "virtual-desktop-id-readback",
+            |_| Err(ProviderError::new("target_not_found", "missing target", JsonObject::new())),
+        );
+        let failure = finish_desktop_move(result).unwrap_err();
+        assert_eq!(failure.code, "target_not_found");
+        assert_eq!(failure.payload["dispatched"], json!(false));
+        assert_eq!(failure.payload["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(failure.payload["desktopChanged"], Value::Null);
+        assert_eq!(failure.payload["expectedDesktopObserved"], Value::Null);
+        assert_eq!(failure.payload["verified"], json!(false));
+        for field in ["foregroundPreserved", "cursorPreserved", "backgroundSafe", "windowStateChanged"] {
+            assert!(failure.payload.contains_key(field), "{field}");
+        }
+    }
 
     #[test]
     fn virtual_desktop_failures_remain_unknown_without_erasing_independent_metadata() {

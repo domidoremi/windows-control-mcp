@@ -523,6 +523,35 @@ mod tests {
         assert_eq!(bad_move.get("ok"), Some(&json!(false)));
         assert_eq!(bad_move["error"]["code"], json!("validation_failed"));
 
+        let isolation_tool = tool_by_name("window.isolation").unwrap();
+        assert_eq!(isolation_tool.capability, "window.isolation");
+        assert_eq!(isolation_tool.risk, ToolRisk::LowImpact);
+        assert!(!isolation_tool.risk.is_read_only());
+        let isolation_capability = list_capability_states(&RuntimeEnv::new()).into_iter()
+            .find(|capability| capability["capability"] == "window.isolation").unwrap();
+        assert_eq!(isolation_capability["risk"], json!("low-impact"));
+
+        if cfg!(windows) {
+            for action in ["inspect", "move_to_desktop"] {
+                let missing = runtime.run_tool("window.isolation", &json!({
+                    "action": action, "windowHandleHash": "nonexistent-isolation-target",
+                    "desktopId": "12345678-9abc-def0-1234-56789abcdef0",
+                }));
+                assert_eq!(missing["error"]["code"], json!("target_not_found"));
+                assert_eq!(missing["evidence"]["route"], json!("windows-virtual-desktop"));
+                assert_eq!(missing["evidence"]["dispatched"], json!(false));
+                assert_eq!(missing["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(missing["evidence"]["verified"], json!(false));
+                for field in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                    assert!(missing["evidence"].get(field).is_some());
+                }
+                if action == "move_to_desktop" {
+                    assert_eq!(missing["evidence"]["expectedDesktopObserved"], Value::Null);
+                    assert_eq!(missing["evidence"]["desktopChanged"], Value::Null);
+                }
+            }
+        }
+
         let caps = runtime.run_tool("capabilities.list", &json!({}));
         assert_eq!(caps.get("ok"), Some(&json!(true)));
         assert!(caps["data"]["frameworkCapabilityMatrix"]["win32"].is_object());
