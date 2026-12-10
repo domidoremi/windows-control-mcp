@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod catalog;
+pub mod providers;
 pub mod result;
 pub mod runtime;
 pub mod types;
@@ -137,5 +138,84 @@ mod tests {
                 ))
                 .is_some()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_window_clipboard_and_uia_boundaries_work() {
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
+            "desktop-auto".to_string(),
+        );
+        let runtime = Runtime::new(env);
+
+        let list = runtime.run_tool("window.list", &json!({ "limit": 5 }));
+        assert_eq!(list.get("ok"), Some(&json!(true)));
+        assert!(list["data"]["windows"].is_array());
+
+        let active = runtime.run_tool("window.active", &json!({}));
+        assert_eq!(active.get("ok"), Some(&json!(true)));
+
+        let clip = runtime.run_tool("clipboard.get", &json!({ "includeText": false }));
+        let clip_ok = clip.get("ok") == Some(&json!(true));
+        let clip_unavailable = clip.get("ok") == Some(&json!(false))
+            && clip["error"]["code"] == json!("provider_unavailable");
+        assert!(
+            clip_ok || clip_unavailable,
+            "unexpected clipboard.get response: {clip:?}"
+        );
+
+        let bad_clip_set = runtime.run_tool("clipboard.set", &json!({}));
+        assert_eq!(bad_clip_set.get("ok"), Some(&json!(false)));
+        assert_eq!(bad_clip_set["error"]["code"], json!("validation_failed"));
+
+        let missing_focus = runtime.run_tool(
+            "window.focus",
+            &json!({ "windowHandleHash": "0000000000000000" }),
+        );
+        assert_eq!(missing_focus.get("ok"), Some(&json!(false)));
+        assert_eq!(
+            missing_focus["error"]["code"],
+            json!("target_not_found")
+        );
+
+        // Guarded point target resolves and preview works; semantic click returns intrusive_fallback_required.
+        let point = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point",
+                "bounds": { "left": 10, "top": 10, "width": 20, "height": 20 }
+            }),
+        );
+        assert_eq!(point.get("ok"), Some(&json!(true)));
+        let target_id = point["data"]["targetId"].as_str().unwrap().to_string();
+        let preview = runtime.run_tool("target.preview", &json!({ "targetId": target_id }));
+        assert_eq!(preview.get("ok"), Some(&json!(true)));
+        let click = runtime.run_tool("action.click", &json!({ "targetId": target_id }));
+        assert_eq!(click.get("ok"), Some(&json!(false)));
+        assert_eq!(
+            click["error"]["code"],
+            json!("intrusive_fallback_required")
+        );
+
+        // COM IUIAutomation boundary checks: missing window hash returns target_not_found, empty query returns validation_failed.
+        let uia_empty = runtime.run_tool("target.resolve", &json!({ "kind": "uia", "query": {} }));
+        assert_eq!(uia_empty.get("ok"), Some(&json!(false)));
+        assert_eq!(uia_empty["error"]["code"], json!("validation_failed"));
+
+        let uia_missing = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "uia",
+                "query": {
+                    "windowHandleHash": "0000000000000000",
+                    "name": "NonExistentControl"
+                },
+                "timeoutMs": 100
+            }),
+        );
+        assert_eq!(uia_missing.get("ok"), Some(&json!(false)));
+        assert_eq!(uia_missing["error"]["code"], json!("target_not_found"));
     }
 }
