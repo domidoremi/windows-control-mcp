@@ -2,6 +2,7 @@ package devcheck
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,9 +117,17 @@ func TestPublicationCheckContract(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
+	baseDir, err := os.MkdirTemp("", "pub-*")
+	if err != nil {
+		t.Fatalf("create publication test temp dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(baseDir)
+	})
+
+	for idx, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repoPath := setupPublicationRepo(t, tt.name, tt.options)
+			repoPath := setupPublicationRepo(t, filepath.Join(baseDir, fmt.Sprintf("c%02d", idx)), tt.options)
 			result := runPublicationCheck(t, repoPath)
 			if result.OK != tt.wantOK {
 				t.Fatalf("ok = %v, want %v; issues=%#v", result.OK, tt.wantOK, result.Issues)
@@ -152,13 +161,13 @@ type publicationFixtureOptions struct {
 	clientEntrypointInvalid    bool
 }
 
-func setupPublicationRepo(t *testing.T, name string, options publicationFixtureOptions) string {
+func setupPublicationRepo(t *testing.T, repoPath string, options publicationFixtureOptions) string {
 	t.Helper()
-	repoPath := filepath.Join(t.TempDir(), filesystemSafeName(name))
 	if err := os.MkdirAll(repoPath, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", repoPath, err)
 	}
-	runGitForTest(t, repoPath, "init", "-q")
+	runGitForTest(t, repoPath, "-c", "core.longpaths=true", "init", "-q")
+	runGitForTest(t, repoPath, "config", "core.longpaths", "true")
 	runGitForTest(t, repoPath, "config", "core.autocrlf", "false")
 	writeText(t, filepath.Join(repoPath, ".gitignore"), publicationGitignore(options))
 	writeText(t, filepath.Join(repoPath, "README.md"), "# readme\n")
