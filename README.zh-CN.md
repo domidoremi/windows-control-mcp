@@ -2,7 +2,7 @@
 
 语言: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP 是面向 Windows 11 优先、后台无打扰控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖现代后台帧采集、统一后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量事件观测与条件等待、虚拟桌面隔离、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
+Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -10,10 +10,10 @@ Windows Control MCP 是面向 Windows 11 优先、后台无打扰控制的原生
 
 - `native/rust/Cargo.toml` 是仓库唯一的 Cargo Workspace 边界（Rust Edition 2024）。
 - `crates/wcm-core`：实现 34 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
-  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、`PrintWindow(PW_RENDERFULLCONTENT)` 为回退（移除静默屏幕拷屏 `BitBlt`），统一 Per-Monitor V2 DPI 与 DWM 扩展窗口边界，并提供无打扰最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）。
-  - **后台输入与语义控制**：统一 `action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、完整后台键鼠消息引擎（`bg_input`）、COM `IUIAutomation`（`InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`）以及本地回环 CDP `Input.*` 与 DOM 选择器分发。
-  - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、由粗到精 PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`）及有界增量窗口/帧事件观测（`observe.start` / `observe.snapshot` / `observe.events`）。
-  - **隔离平面与能力矩阵**：`window.isolation` 提供 `IVirtualDesktopManager` 虚拟桌面查询与迁移、8 类 UI 框架能力矩阵（`win32`、`wpf`、`winui3`、`uwp`、`electron-chromium`、`webview2`、`qt`、`directx-game`）及无侵入本机回环 CDP 自动发现。
+  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），统一 Per-Monitor V2 DPI 与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
+  - **后台输入与语义控制**：`action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、依赖应用支持的键鼠消息原语（`bg_input`）、COM `IUIAutomation` 模式及本地回环 CDP `Input.*` 与 DOM 选择器分发。Provider 确认不等于预期结果已验证。
+  - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`）及有界、请求驱动的窗口/帧差分（`observe.start` / `observe.snapshot` / `observe.events`）。尚未实现原生 UIA 事件订阅。
+  - **虚拟桌面元数据与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。尚未实现独立输入桌面或隔离会话执行平面。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）：实现 JSON-RPC 2.0 stdio MCP 服务端（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 校验、`outputSchema`、`structuredContent`、`annotations`）。
 - `crates/wcm-agent`（`windows-control-agent`）：实现可选本地 HTTP Agent（`127.0.0.1:43127`，`/health`、`/tools`、`/call` + Bearer 鉴权）与 `start` / `status` / `stop` / `serve` 生命周期管理，使用原生 Win32 `OpenProcess` + `GetExitCodeProcess` 检测进程存活。
 - `crates/wcm-dev`（`windows-control-dev`）：实现 JSON `mcpServers` 客户端安装、卸载、回滚、只读 Codex TOML 配置检查、`workspace-check`、`publication-check`、`client-config-check` 与 `smoke-run`。
@@ -22,7 +22,11 @@ Windows Control MCP 是面向 Windows 11 优先、后台无打扰控制的原生
 ## 能力边界
 
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
-- 侵入式动作（`executionMode="intrusive"`、`window.focus`、原始 `SendInput`）必须经过显式确认与 Profile 门控；默认路径严格保持无打扰，不抢占前台焦点。
+- 侵入式动作（`executionMode="intrusive"`、`window.focus`、原始 `SendInput`）保持独立并受门控。后台路径不得自动激活目标或注入系统级输入。
+- 被遮挡窗口必须通过 WGC 或明确报告的兼容回退采集目标窗口自身画面；屏幕区域像素不得作为被遮挡目标的证据。
+- 最小化目标默认 `report_only`：不保证新帧，不隐式恢复。`background_wake` 明确尝试非激活恢复并置于 Z 序底部，记录窗口状态变化、唤醒错误和会话观测。唤醒前台采样缺失或变化、Z 序放置失败必须阻止后续采集和消息投递；该策略不保持目标最小化状态。
+- `action.interact` 的 `auto` / `semantic` 模式要求受支持的 UIA/DOM 目标。语义操作失败必须保留 Provider 错误，不得继续投递窗口消息或系统输入。兼容消息操作要求显式 `executionMode="background"`，在独立检查前不得认定应用已接受操作。
+- 框架分类属于启发式判断。`frameworkCapabilities.validationStatus="unvalidated"` 与 `bgMessageInputReliability="unvalidated"` 仅为路由提示，不是实测兼容性。`cdpAttachCandidate` 表示候选，`cdpAttachSupported=null` 不表示调试端点已存在。
 - 支持 5 档自动化 Profile：`manual`、`desktop-auto`、`input-auto`、`system-auto`、`dev-auto`。历史变量 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` 与 `WINDOWS_CONTROL_MCP_PROFILE=full-auto` 映射为 `dev-auto`。
 - `audit.query` 必须通过显式环境变量 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`（或 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`）开启，不会仅因切换 Profile 自动暴露。
 - `tools/list` 严格基于 `Runtime` 注入的 `RuntimeEnv` 计算可见工具，不依赖全局进程环境变量。
@@ -31,7 +35,17 @@ Windows Control MCP 是面向 Windows 11 优先、后台无打扰控制的原生
 ## 默认行为
 
 - 运行时产物默认写入 `%LOCALAPPDATA%\WindowsControlMcp`。
-- 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），并输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason` 与 `intrusiveFallbackRequired`。
+- WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前关闭，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
+- WGC 仅从 System32 加载 `GraphicsCapture.dll`，并将该模块一次性固定到 Server 进程生命周期，以防止已观测到的 COM 释放后回调执行已卸载代码。`wgcRuntimeLifetime="process_pinned_system_module"` 记录该策略。帧、帧池、会话、位图和事件订阅仍按调用关闭；不得用固定等待或额外常驻进程掩盖竞态。该系统模块保持加载，直到进程退出。
+- WGC 必须解析系统模块的绝对路径，并在 PIN 前验证已加载模块路径。`GetDeviceRemovedReason` 的任何失败均使 D3D11 设备缓存失效。帧回读仅复制 `ContentSize`；内容超出表面时返回 `frame_content_size_exceeds_surface`，不得返回裁剪或未定义像素。现有截图路由必须记录兼容回退。
+- 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowStateChanged` 与 `wokeFromMinimized`。唤醒后的截图失败必须保留唤醒状态。
+- `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
+- `verifyVisualChange=true` 仅对成功的显式后台消息操作执行帧观测。`verifyDelayMs`（20–1000，默认 80）和 `verifyMinChangeRatio`（0.0001–1，默认 0.001）控制前后帧比较。`visualChangeObserved` 和 `verification.method="frame-diff-observation"` 不得使 `verified=true`；动画或尺寸变化可以独立于请求动作发生。采集错误与回退路由保留在 `verification` 中。
+- `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
+- OCR、图像匹配、UIA 搜索和 `observe.waitFor` 保留捕获路由、可靠性、回退错误、窗口状态及会话观测。内容不存在必须依据 `observationCompleted=true` 且 `observationStatus="not_found"`；窗口缺失、采集/识别失败、属性读取失败或搜索截断不得证明内容不存在。等待条件满足时返回 `conditionVerified=true` 和 `verified=false`，仅证明观察到该条件，不验证原因或此前动作。超时保留 `lastObservation`。同步原生 Provider 调用在返回后检查截止时间，`timeoutMs` 不能强制取消该调用。
+- `observe.snapshot(includeFrameDiff=true)` 必须提供窗口哈希或会话提示。捕获和哈希计算在 Runtime 状态写锁之外执行。首帧或切换目标必须重新建立基线；捕获失败必须清除基线并记录 `frame_capture_failed`。请求的帧采集失败返回错误，并保留已刷新的窗口元数据、`frameObservation` 和 `deltaEvents`；缓存读取不重试截图。所有帧尝试（含失败）计入 `screenshotsStarted`。基线和帧变化始终保持 `verified=false`；尺寸变化返回 `diff=null`，不得伪造像素差分统计。
+- 窗口摘要返回 `windowSummaryComplete`，范围仅限可见且有标题的顶层窗口。枚举失败保留此前摘要和事件；截断摘要不得证明 `window_closed`，此前摘要不完整时的新条目标记为 `window_observed`，不得标记为 `window_opened`。这些事件表示枚举范围内成员变化，不证明窗口实际创建或销毁。未知前台窗口采样标记为不可用/新观察，不得标记为已确认的 `active_window_changed`；后续帧捕获不得刷新此前窗口采样的时间戳。
+- 并发调用中晚到的旧观测不得覆盖更新的帧基线或窗口摘要，必须记录 `frame_observation_discarded` / `window_observation_discarded`；`windowRefreshApplied=false` 表示未应用该次窗口刷新。被丢弃的帧尝试仍计入捕获预算。
 - 返回给客户端的窗口句柄统一做哈希脱敏（`handleHash` 与 `windowHandleHash`），并附带 `className`、`dpi`、`dpiScale`、`uiFramework`、`frameworkCapabilities` 与 `virtualDesktop` 元数据。
 - 剪贴板读取默认仅返回元数据；仅在 `includeText=true` 时返回文本，且剪贴板文本不会写入审计或证据日志。
 - 单次工具调用默认使用 `evidenceLevel=summary` 并附带 `outputBudget` 元数据；需要完整数据时显式传入 `standard` 或 `debug`。
@@ -115,6 +129,15 @@ native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
+
+实机 Win32 夹具断言目标像素、消息驱动的状态变化、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
+
+| 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
+| --- | --- | --- | --- |
+| 合成 Win32 夹具 | WGC 目标像素回归 | `report_only` 与显式 `background_wake` 夹具 | 消息原语、点击计数及重绘检查；实机会话验收要求受控输入 |
+| UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
+| 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
+| 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API 或另行提供的隔离会话；尚未实现通用私有输入及隔离执行平面 |
 
 ## 贡献边界
 

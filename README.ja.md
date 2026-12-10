@@ -2,7 +2,7 @@
 
 言語: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP は、Windows 11 優先・バックグラウンド非侵入制御向けにネイティブ Rust で実装されたローカル stdio MCP サーバーです。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、34 個の制約付きツール（既定公開 19、非公開 14、環境変数明示有効化 1 の `audit.query`）を提供し、バックグラウンド画面キャプチャ、統合バックグラウンド入力/セマンティック制御、WinRT OCR・画像テンプレート照合、増分イベント観測・条件待機、仮想デスクトップ分離、ループバック DOM/CDP、オプションの Maa 連携、制御されたローカルコマンド実行、直列ワークフローを実現します。
+Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、34 個の制約付きツール（既定公開 19、非公開 14、環境変数明示有効化 1 の `audit.query`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -10,10 +10,10 @@ Windows Control MCP は、Windows 11 優先・バックグラウンド非侵入�
 
 - `native/rust/Cargo.toml` を唯一の Cargo Workspace 境界（Rust Edition 2024）とします。
 - `crates/wcm-core`: 34 ツールカタログ、Profile ゲート、`evidenceLevel`（`summary` / `standard` / `debug`）および `outputBudget` 制御、`RwLock` 同期の `Runtime`、決定的な `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、監査ログに加え、Windows 11 バックグラウンド優先のネイティブプロバイダーを実装します:
-  - **キャプチャ & DPI**: `Windows.Graphics.Capture`（WGC）+ D3D11 を主経路、`PrintWindow(PW_RENDERFULLCONTENT)` をフォールバック（サイレント画面コピー `BitBlt` を廃止）、Per-Monitor V2 DPI と DWM 拡張フレーム境界、非侵入最小化復帰（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）。
-  - **バックグラウンド入力 & セマンティック制御**: 統合 `action.interact`（`executionMode`: `auto` / `background` / `semantic` / `intrusive`）、バックグラウンドマウス/キーボードメッセージエンジン（`bg_input`）、COM `IUIAutomation`（`InvokePattern` / `ValuePattern` / `SelectionItemPattern` / `ScrollPattern` / `TogglePattern`）、ループバック CDP `Input.*`・DOM セレクター。
-  - **視覚認識 & 増分観測**: Windows 11 ネイティブ WinRT OCR（`target.resolve(kind="text"|"ocr")`）、粗密 PNG テンプレート照合（`target.resolve(kind="image")`）、フレーム差分・条件待機（`observe.waitFor`）、有界増分ウィンドウ/フレームイベント観測（`observe.start` / `observe.snapshot` / `observe.events`）。
-  - **分離プレーン & 能力マトリクス**: `window.isolation` による `IVirtualDesktopManager` 仮想デスクトップ照会/移動、8 種類の UI フレームワーク能力マトリクス（`win32`、`wpf`、`winui3`、`uwp`、`electron-chromium`、`webview2`、`qt`、`directx-game`）、非侵入ループバック CDP 自動検出。
+  - **キャプチャ & DPI**: `Windows.Graphics.Capture`（WGC）+ D3D11 を主経路、明示的に記録する `PrintWindow(PW_RENDERFULLCONTENT)` をフォールバックとし、画面コピー `BitBlt` は使用しません。Per-Monitor V2 DPI、DWM 拡張境界、明示指定の最小化復帰（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）と状態/セッション観測を扱います。
+  - **バックグラウンド入力 & セマンティック制御**: `action.interact`（`executionMode`: `auto` / `background` / `semantic` / `intrusive`）、アプリ依存のメッセージ入力プリミティブ（`bg_input`）、COM `IUIAutomation` パターン、ループバック CDP `Input.*`・DOM セレクター。Provider の応答は意図した結果の検証ではありません。
+  - **視覚認識 & 増分観測**: WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 照合（`target.resolve(kind="image")`）、フレーム差分・条件待機（`observe.waitFor`）、有界の要求駆動ウィンドウ/フレーム比較（`observe.start` / `observe.snapshot` / `observe.events`）。ネイティブ UIA イベント購読は未実装です。
+  - **仮想デスクトップ情報 & 経路候補**: `window.isolation` は `IVirtualDesktopManager` 照会/移動と未検証のフレームワーク経路候補を返します。独立入力デスクトップ/分離セッション実行プレーンは未実装です。明示有効化した CDP 検出は設定/既定のループバックポートのみを調べ、プロセス単位の自動接続ではありません。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）: JSON-RPC 2.0 stdio MCP サーバー（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 検証、`outputSchema`、`structuredContent`、`annotations`）を実装します。
 - `crates/wcm-agent`（`windows-control-agent`）: `127.0.0.1:43127` のローカル HTTP Agent（`/health`、`/tools`、`/call` + Bearer 認証）および Win32 `OpenProcess` + `GetExitCodeProcess` による生存確認付きの `start` / `status` / `stop` / `serve` ライフサイクル管理を実装します。
 - `crates/wcm-dev`（`windows-control-dev`）: JSON `mcpServers` クライアント設定のインストール、アンインストール、ロールバック、Codex TOML 読み取り専用検査、`workspace-check`、`publication-check`、`client-config-check`、`smoke-run` を実装します。
@@ -22,7 +22,11 @@ Windows Control MCP は、Windows 11 優先・バックグラウンド非侵入�
 ## 能力境界
 
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
-- 侵入的操作（`executionMode="intrusive"`、`window.focus`、生 `SendInput`）には明示的な承認と Profile ゲートが必要であり、既定経路はフォアグラウンドフォーカスを奪いません。
+- 侵入的操作（`executionMode="intrusive"`、`window.focus`、生 `SendInput`）は独立したゲート付き経路です。バックグラウンド経路は対象の自動アクティブ化やシステム入力注入を行ってはなりません。
+- 遮蔽された対象は WGC または明示した互換フォールバックで対象ウィンドウ自体を取得します。画面領域のピクセルを遮蔽対象の証拠として扱ってはなりません。
+- 最小化対象の既定は `report_only` で、新しいフレームを保証せず、暗黙に復帰しません。`background_wake` は非アクティブ復帰と Z オーダー最下位への配置を明示的に試み、状態変化、復帰エラー、セッション観測を返します。復帰時の前面サンプルが取得不能/変化した場合や Z オーダー配置の失敗時は、後続の取得/メッセージ送信を停止します。最小化状態は維持しません。
+- `action.interact` の `auto` / `semantic` は対応 UIA/DOM 対象を必要とします。セマンティック処理の失敗は Provider エラーを保持し、ウィンドウメッセージやシステム入力へ移行してはなりません。互換メッセージ処理は明示的な `executionMode="background"` を必要とし、独立確認前にアプリの受理を保証しません。
+- フレームワーク分類はヒューリスティックです。`frameworkCapabilities.validationStatus="unvalidated"` と `bgMessageInputReliability="unvalidated"` は経路候補であり、実測互換性ではありません。`cdpAttachCandidate` は候補を表し、`cdpAttachSupported=null` はエンドポイントの存在を保証しません。
 - 自動化プロファイルは `manual`、`desktop-auto`、`input-auto`、`system-auto`、`dev-auto` の 5 段階です。レガシー設定 `WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO=1` および `WINDOWS_CONTROL_MCP_PROFILE=full-auto` は `dev-auto` にマッピングされます。
 - `audit.query` は明示的な環境変数 `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`（または `WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY=1`）が必要であり、自動化プロファイルのみでは有効化されません。
 - `tools/list` はグローバル環境変数ではなく `Runtime` に注入された `RuntimeEnv` を常に参照します。
@@ -31,7 +35,17 @@ Windows Control MCP は、Windows 11 優先・バックグラウンド非侵入�
 ## デフォルト動作
 
 - ランタイム生成物は既定で `%LOCALAPPDATA%\WindowsControlMcp` に保存されます。
-- スクリーンショット取得は最小 1000 ms 間隔でスロットリングされ、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）であり、`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired` を返却します。
+- WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に閉じます。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
+- WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
+- WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
+- スクリーンショット取得は最小 1000 ms 間隔で制限し、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）です。`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowStateChanged`、`wokeFromMinimized` を返し、復帰後のキャプチャ失敗でも復帰情報を保持します。
+- `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
+- `verifyVisualChange=true` は成功した明示的バックグラウンドメッセージ処理でのみ前後フレームを観測します。`verifyDelayMs`（20–1000、既定 80）と `verifyMinChangeRatio`（0.0001–1、既定 0.001）が比較を制御します。`visualChangeObserved` と `verification.method="frame-diff-observation"` は `verified=true` を設定してはなりません。アニメーションやサイズ変更は要求した操作とは独立して発生し、取得エラーとフォールバック経路を `verification` に保持します。
+- `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
+- OCR、画像照合、UIA 検索、`observe.waitFor` はキャプチャ経路、信頼性、フォールバックエラー、ウィンドウ状態、セッション観測を保持します。内容の不在には `observationCompleted=true` と `observationStatus="not_found"` が必要です。対象ウィンドウの欠落、取得/認識エラー、プロパティ読み取り失敗、検索の打ち切りは不在の根拠になりません。条件一致は `conditionVerified=true`、`verified=false` を返し、原因や先行操作を検証しません。タイムアウトは `lastObservation` を保持します。同期ネイティブ Provider 呼び出しは復帰後に期限を確認し、`timeoutMs` で強制中断できません。
+- `observe.snapshot(includeFrameDiff=true)` は明示的なウィンドウハッシュまたはセッションヒントを要求します。取得とハッシュ計算は Runtime 状態の書き込みロック外で実行します。初回フレームや対象変更は基準を再設定し、取得失敗は基準を消去して `frame_capture_failed` を記録します。要求したフレーム取得の失敗はエラーを返し、更新済みのウィンドウ情報、`frameObservation`、`deltaEvents` を保持します。キャッシュ読み取りは再取得しません。失敗を含む全取得試行を `screenshotsStarted` に加算します。基準とフレーム変化は `verified=false` のままです。サイズ変更は `diff=null` を返し、画素差分を捏造しません。
+- ウィンドウ要約は `windowSummaryComplete` を返し、可視かつタイトル付きのトップレベルウィンドウに限定します。列挙失敗は以前の要約とイベントを保持します。不完全な列挙は `window_closed` の根拠になりません。以前の要約が不完全な場合、新しい項目は `window_opened` ではなく `window_observed` です。これらは列挙範囲内の所属変化であり、実際の作成や破棄を確認しません。不明な前面サンプルは取得不能/新規観測として報告し、確認済みの `active_window_changed` にしません。後続のフレーム取得はウィンドウ観測の時刻を更新しません。
+- 並行呼び出しで遅れて届いた古い観測は、新しいフレーム基準やウィンドウ要約を上書きしません。`frame_observation_discarded` / `window_observation_discarded` を記録し、`windowRefreshApplied=false` で適用されなかった更新を示します。破棄したフレーム試行も取得予算に加算します。
 - クライアントへ返却されるウィンドウハンドルはハッシュ化（`handleHash` および `windowHandleHash`）され、`className`、`dpi`、`dpiScale`、`uiFramework`、`frameworkCapabilities`、`virtualDesktop` メタデータを含みます。
 - クリップボード読み取りは既定でメタデータのみを返し、`includeText=true` 指定時のみテキストを返します（テキストは証跡ログに記録しません）。
 - 各ツール呼び出しの既定は `evidenceLevel=summary` + `outputBudget` メタデータであり、完全なデータが必要な場合のみ `standard` または `debug` を指定します。
@@ -115,6 +129,15 @@ native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
+
+実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
+
+| アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
+| --- | --- | --- | --- |
+| 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only` と明示的 `background_wake` | メッセージ、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
+| WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
+| ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 公開ループバック CDP エンドポイントが必要。実アプリ互換性は未検証 |
+| 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API または別途提供する分離セッション。汎用私有入力/分離実行プレーンは未実装 |
 
 ## コントリビューション境界
 
