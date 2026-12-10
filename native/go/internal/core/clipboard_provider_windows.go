@@ -27,6 +27,7 @@ var (
 	procGlobalLock                 = clipboardKernel32.NewProc("GlobalLock")
 	procGlobalUnlock               = clipboardKernel32.NewProc("GlobalUnlock")
 	procGlobalSize                 = clipboardKernel32.NewProc("GlobalSize")
+	procRtlMoveMemory              = clipboardKernel32.NewProc("RtlMoveMemory")
 )
 
 func nativeClipboardGet(maxChars int, includeText bool) (JSONObject, error) {
@@ -91,9 +92,9 @@ func nativeClipboardSet(_ RuntimeEnv, text string) (JSONObject, error) {
 		procGlobalFree.Call(handle)
 		return nil, nativeClipboardCallError("GlobalLock(clipboard)", callErr)
 	}
-	destination := unsafe.Slice((*uint16)(unsafe.Pointer(data)), len(units)+1)
-	copy(destination, units)
-	destination[len(units)] = 0
+	buffer := make([]uint16, len(units)+1)
+	copy(buffer, units)
+	procRtlMoveMemory.Call(data, uintptr(unsafe.Pointer(&buffer[0])), byteSize)
 	procGlobalUnlock.Call(handle)
 
 	set, _, callErr := procSetClipboardData.Call(clipboardFormatUnicodeText, handle)
@@ -129,7 +130,8 @@ func nativeClipboardUTF16Units(data uintptr, byteSize uintptr) []uint16 {
 	if maxUnits > maxInt {
 		maxUnits = maxInt
 	}
-	units := unsafe.Slice((*uint16)(unsafe.Pointer(data)), int(maxUnits))
+	units := make([]uint16, int(maxUnits))
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&units[0])), data, maxUnits*2)
 	for index, unit := range units {
 		if unit == 0 {
 			return units[:index]

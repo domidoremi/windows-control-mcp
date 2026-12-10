@@ -134,7 +134,7 @@ const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
 const automationStepReplayPrefix = "automation.step:"
 const workflowRunReplayPrefix = "workflow.run:"
-const ServerVersion = "0.1.1"
+const ServerVersion = "0.1.2"
 
 type Runtime struct {
 	mu                        sync.RWMutex

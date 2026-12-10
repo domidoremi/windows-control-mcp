@@ -131,7 +131,7 @@ func nativeCaptureScreenRectPNG(left int, top int, width int, height int, output
 	info.header.compression = nativeBIRGB
 	info.header.sizeImage = uint32(width * height * 4)
 
-	var bits uintptr
+	var bits unsafe.Pointer
 	bitmap, _, callErr := procCreateDIBSection.Call(
 		memoryDC,
 		uintptr(unsafe.Pointer(&info)),
@@ -140,7 +140,7 @@ func nativeCaptureScreenRectPNG(left int, top int, width int, height int, output
 		0,
 		0,
 	)
-	if bitmap == 0 || bits == 0 {
+	if bitmap == 0 || bits == nil {
 		return nativeScreenshotCallError("CreateDIBSection", callErr)
 	}
 	defer procDeleteObject.Call(bitmap)
@@ -167,7 +167,7 @@ func nativeCaptureScreenRectPNG(left int, top int, width int, height int, output
 	}
 	procGdiFlush.Call()
 
-	source := unsafe.Slice((*byte)(unsafe.Pointer(bits)), width*height*4)
+	source := unsafe.Slice((*byte)(bits), width*height*4)
 	imageBuffer := image.NewRGBA(image.Rect(0, 0, width, height))
 	for pixel := 0; pixel < width*height; pixel++ {
 		sourceIndex := pixel * 4
