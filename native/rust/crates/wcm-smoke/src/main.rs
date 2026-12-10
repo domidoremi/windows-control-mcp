@@ -7,7 +7,8 @@ use std::process::ExitCode;
 use serde::Serialize;
 use wcm_smoke::fixture_window::run_fixture_window;
 use wcm_smoke::suites::{
-    CoreSmokeOptions, run_core_smoke, run_install_rollback_smoke, run_win32_fixture_smoke,
+    CoreSmokeOptions, run_agent_lifecycle_smoke, run_core_smoke, run_install_rollback_smoke,
+    run_win32_fixture_smoke,
 };
 
 fn print_json<T: Serialize>(value: &T) -> ExitCode {
@@ -35,6 +36,7 @@ fn print_usage() {
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
     eprintln!("  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>]");
+    eprintln!("  windows-control-smoke agent-lifecycle [--root <dir>]");
     eprintln!("  windows-control-smoke fixture-window [--title <title>]");
 }
 
@@ -141,6 +143,33 @@ fn run() -> ExitCode {
                 Ok(report) => print_json(&report),
                 Err(err) => {
                     eprintln!("smoke win32-fixture: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "agent-lifecycle" => {
+            let mut root: Option<PathBuf> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--root" => match next_arg(rest, &mut idx, "--root") {
+                        Ok(v) => root = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("unknown argument for agent-lifecycle: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 1;
+            }
+            match run_agent_lifecycle_smoke(root.as_deref()) {
+                Ok(report) => print_json(&report),
+                Err(err) => {
+                    eprintln!("smoke agent-lifecycle: {err}");
                     ExitCode::from(1)
                 }
             }

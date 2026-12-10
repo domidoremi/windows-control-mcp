@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -564,6 +565,219 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         step_count: steps.len(),
         steps,
     })
+}
+
+pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, String> {
+    let started = Instant::now();
+    let agent_bin = resolve_agent_binary(root)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_runtime = env::temp_dir().join(format!(
+        "wcm-smoke-agent-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_runtime).map_err(|e| format!("create temp runtime dir: {e}"))?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("pick ephemeral localhost port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("read ephemeral port: {e}"))?
+        .port();
+    drop(listener);
+
+    let outcome = run_agent_lifecycle_inner(&agent_bin, &temp_runtime, port, started);
+    if outcome.is_err() {
+        let _ = Command::new(&agent_bin)
+            .arg("stop")
+            .env("WINDOWS_CONTROL_MCP_RUNTIME_DIR", &temp_runtime)
+            .output();
+    }
+    let _ = fs::remove_dir_all(&temp_runtime);
+    outcome
+}
+
+fn run_agent_lifecycle_inner(
+    agent_bin: &Path,
+    runtime_dir: &Path,
+    port: u16,
+    started: Instant,
+) -> Result<SmokeReport, String> {
+    let mut steps = Vec::new();
+    let port_str = port.to_string();
+
+    // 1. start
+    let t0 = Instant::now();
+    let start_out = run_agent_cli(agent_bin, runtime_dir, &["start", "--port", &port_str])?;
+    let pid = start_out
+        .pointer("/session/pid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("agent start missing session.pid: {start_out}"))?;
+    let token = start_out
+        .pointer("/session/token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("agent start missing session.token: {start_out}"))?
+        .to_owned();
+    steps.push(SmokeStep {
+        name: "agent.start".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(json!({ "pid": pid, "port": port })),
+    });
+
+    // 2. status (running)
+    let t0 = Instant::now();
+    let status_out = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
+    if status_out.get("running").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("agent status expected running=true: {status_out}"));
+    }
+    steps.push(SmokeStep {
+        name: "agent.status.running".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: None,
+    });
+
+    // 3. HTTP /health and authenticated /call
+    let t0 = Instant::now();
+    let health_resp = http_exchange(
+        port,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )?;
+    if !health_resp.starts_with("HTTP/1.1 200") || !health_resp.contains("\"ok\":true") {
+        return Err(format!("agent /health failed: {health_resp}"));
+    }
+    let body = r#"{"name":"health","arguments":{}}"#;
+    let call_req = format!(
+        "POST /call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let call_resp = http_exchange(port, &call_req)?;
+    if !call_resp.starts_with("HTTP/1.1 200") || !call_resp.contains("\"ok\":true") {
+        return Err(format!("agent /call failed: {call_resp}"));
+    }
+    steps.push(SmokeStep {
+        name: "agent.http.health+call".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: None,
+    });
+
+    // 4. stop
+    let t0 = Instant::now();
+    let stop_out = run_agent_cli(agent_bin, runtime_dir, &["stop"])?;
+    if stop_out.get("stopped").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("agent stop expected stopped=true: {stop_out}"));
+    }
+    steps.push(SmokeStep {
+        name: "agent.stop".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: None,
+    });
+
+    // 5. status (stopped)
+    let t0 = Instant::now();
+    let final_status = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
+    if final_status.get("running").and_then(Value::as_bool) != Some(false) {
+        return Err(format!("agent status expected running=false after stop: {final_status}"));
+    }
+    steps.push(SmokeStep {
+        name: "agent.status.stopped".to_owned(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: None,
+    });
+
+    Ok(SmokeReport {
+        ok: true,
+        suite: "agent-lifecycle".to_owned(),
+        server: agent_bin.to_string_lossy().to_string(),
+        duration_ms: started.elapsed().as_millis(),
+        step_count: steps.len(),
+        steps,
+    })
+}
+
+fn resolve_agent_binary(root: Option<&Path>) -> Result<PathBuf, String> {
+    let bin_name = if cfg!(windows) {
+        "windows-control-agent.exe"
+    } else {
+        "windows-control-agent"
+    };
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    let base_root = root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(wcm_dev::client_entry::default_root);
+    for profile in ["debug", "release"] {
+        let candidate = base_root
+            .join("native")
+            .join("rust")
+            .join("target")
+            .join(profile)
+            .join(bin_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("could not locate built {bin_name}; build workspace first"))
+}
+
+fn run_agent_cli(agent_bin: &Path, runtime_dir: &Path, args: &[&str]) -> Result<Value, String> {
+    let stdout_path = runtime_dir.join("cli-stdout.json");
+    let stderr_path = runtime_dir.join("cli-stderr.log");
+    let stdout_file = fs::File::create(&stdout_path)
+        .map_err(|e| format!("create agent stdout file: {e}"))?;
+    let stderr_file = fs::File::create(&stderr_path)
+        .map_err(|e| format!("create agent stderr file: {e}"))?;
+    let mut child = Command::new(agent_bin)
+        .args(args)
+        .env("WINDOWS_CONTROL_MCP_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|e| format!("spawn {} {:?}: {e}", agent_bin.display(), args))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait {} {:?}: {e}", agent_bin.display(), args))?;
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    if !status.success() {
+        return Err(format!(
+            "windows-control-agent {:?} exited with {:?}: {}",
+            args,
+            status.code(),
+            stderr
+        ));
+    }
+    serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("parse agent output {:?} ({stdout}): {e}", args))
+}
+
+fn http_exchange(port: u16, request: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("write HTTP request: {e}"))?;
+    let mut buf = String::new();
+    stream
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("read HTTP response: {e}"))?;
+    Ok(buf)
 }
 
 fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value, String> {

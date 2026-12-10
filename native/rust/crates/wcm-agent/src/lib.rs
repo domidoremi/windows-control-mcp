@@ -4,8 +4,11 @@ pub mod process;
 pub mod server;
 
 use std::fs;
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use wcm_core::{RuntimeEnv, now_ms, trace_id};
@@ -68,20 +71,41 @@ pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSes
     }
     let token = trace_id();
     let exe = std::env::current_exe()?;
-    let child = Command::new(exe)
-        .args(["serve", "--port", &port.to_string(), "--token", &token])
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--port", &port.to_string(), "--token", &token])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn()?;
+    let pid = child.id();
     let session = AgentSession {
-        pid: child.id(),
+        pid,
         host: DEFAULT_AGENT_HOST.to_string(),
         port,
         token,
         started_at_ms: now_ms(),
     };
     write_session(env, &session)?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if TcpStream::connect((DEFAULT_AGENT_HOST, port)).is_ok() {
+            return Ok(session);
+        }
+        if !process::is_process_alive(pid) {
+            let _ = fs::remove_file(session_file_path(env));
+            return Err(std::io::Error::other(
+                "windows-control-agent exited before listening",
+            ));
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     Ok(session)
 }
 
