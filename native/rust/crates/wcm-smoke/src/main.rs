@@ -1,5 +1,119 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-fn main() {
-    let _ = wcm_smoke::smoke_version();
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde::Serialize;
+use wcm_smoke::suites::{CoreSmokeOptions, run_core_smoke, run_install_rollback_smoke};
+
+fn print_json<T: Serialize>(value: &T) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(rendered) => {
+            println!("{rendered}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("encode smoke report: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn print_usage() {
+    eprintln!("usage:");
+    eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
+    eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
+}
+
+fn run() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        print_usage();
+        return ExitCode::from(2);
+    };
+    let rest = &args[1..];
+    match command {
+        "-h" | "--help" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        "core" => {
+            let mut opts = CoreSmokeOptions::default();
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--root" => match next_arg(rest, &mut idx, "--root") {
+                        Ok(v) => opts.root = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--server-bin" => match next_arg(rest, &mut idx, "--server-bin") {
+                        Ok(v) => opts.server_bin = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("unknown argument for core: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 1;
+            }
+            match run_core_smoke(opts) {
+                Ok(report) => print_json(&report),
+                Err(err) => {
+                    eprintln!("smoke core: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "install-rollback" => {
+            let mut root: Option<PathBuf> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--root" => match next_arg(rest, &mut idx, "--root") {
+                        Ok(v) => root = Some(PathBuf::from(v)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    other => {
+                        eprintln!("unknown argument for install-rollback: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 1;
+            }
+            match run_install_rollback_smoke(root.as_deref()) {
+                Ok(report) => print_json(&report),
+                Err(err) => {
+                    eprintln!("smoke install-rollback: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown smoke command: {other}");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    run()
 }

@@ -274,11 +274,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wcm-agent"
-version = "0.2.2"
+version = "0.2.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wcm-core",
+ "windows",
+]
 
 [[package]]
 name = "wcm-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "png",
@@ -290,14 +296,16 @@ dependencies = [
 
 [[package]]
 name = "wcm-dev"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
+ "serde",
+ "serde_json",
  "wcm-core",
 ]
 
 [[package]]
 name = "wcm-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
  "wcm-core",
@@ -305,9 +313,12 @@ dependencies = [
 
 [[package]]
 name = "wcm-smoke"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
+ "serde",
+ "serde_json",
  "wcm-core",
+ "wcm-dev",
 ]
 
 [[package]]

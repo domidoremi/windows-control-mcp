@@ -1,0 +1,246 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+pub const SERVER_NAME: &str = "windows-control-mcp";
+pub const MANIFEST_REL_PATH: &str = "native/rust/Cargo.toml";
+pub const MCP_ENTRYPOINT_REL_PATH: &str = "native/rust/crates/wcm-mcp/src/main.rs";
+pub const MCP_BIN_NAME: &str = "windows-control-mcp-native";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryPaths {
+    pub root: PathBuf,
+    pub manifest_path: PathBuf,
+    pub entrypoint_path: PathBuf,
+    pub binary_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSpec {
+    pub runtime: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub command_resolved_from_path: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntrypointInspection {
+    pub path: String,
+    pub exists: bool,
+    pub is_file: bool,
+    pub valid: bool,
+    pub size_bytes: u64,
+    pub missing_markers: Vec<String>,
+    pub read_error: Option<String>,
+}
+
+pub fn default_root() -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(found) = find_repo_root(&cwd) {
+        return found;
+    }
+    cwd
+}
+
+pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
+    let mut current = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    loop {
+        if current.join("native").join("rust").join("Cargo.toml").is_file() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+pub fn resolve_paths(
+    root: Option<&Path>,
+    entrypoint_override: Option<&Path>,
+) -> Result<EntryPaths, String> {
+    let base_root = match root {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(path),
+        _ => default_root(),
+    };
+    let manifest_path = base_root.join("native").join("rust").join("Cargo.toml");
+    let (entrypoint_path, binary_mode) = match entrypoint_override {
+        Some(path) if !path.as_os_str().is_empty() => {
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base_root.join(path)
+            };
+            let is_binary = resolved
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false);
+            (resolved, is_binary)
+        }
+        _ => (
+            base_root
+                .join("native")
+                .join("rust")
+                .join("crates")
+                .join("wcm-mcp")
+                .join("src")
+                .join("main.rs"),
+            false,
+        ),
+    };
+    Ok(EntryPaths {
+        root: base_root,
+        manifest_path,
+        entrypoint_path,
+        binary_mode,
+    })
+}
+
+pub fn resolve_cargo_command() -> (String, bool) {
+    let candidates = if cfg!(windows) {
+        vec!["cargo.exe", "cargo"]
+    } else {
+        vec!["cargo"]
+    };
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for candidate in &candidates {
+                let full = dir.join(candidate);
+                if full.is_file() {
+                    return (full.to_string_lossy().to_string(), true);
+                }
+            }
+        }
+    }
+    ("cargo".to_owned(), false)
+}
+
+pub fn command_spec(paths: &EntryPaths) -> CommandSpec {
+    if paths.binary_mode {
+        return CommandSpec {
+            runtime: "native-rust".to_owned(),
+            command: paths.entrypoint_path.to_string_lossy().to_string(),
+            args: Vec::new(),
+            command_resolved_from_path: paths.entrypoint_path.is_file(),
+        };
+    }
+    let (cargo_cmd, resolved) = resolve_cargo_command();
+    CommandSpec {
+        runtime: "native-rust".to_owned(),
+        command: cargo_cmd,
+        args: vec![
+            "run".to_owned(),
+            "--quiet".to_owned(),
+            "--manifest-path".to_owned(),
+            paths.manifest_path.to_string_lossy().to_string(),
+            "--bin".to_owned(),
+            MCP_BIN_NAME.to_owned(),
+        ],
+        command_resolved_from_path: resolved,
+    }
+}
+
+pub fn inspect_entrypoint(paths: &EntryPaths) -> EntrypointInspection {
+    let path_str = paths.entrypoint_path.to_string_lossy().to_string();
+    let metadata = match fs::metadata(&paths.entrypoint_path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return EntrypointInspection {
+                path: path_str,
+                exists: false,
+                is_file: false,
+                valid: false,
+                size_bytes: 0,
+                missing_markers: vec!["file_missing".to_owned()],
+                read_error: None,
+            };
+        }
+    };
+    if !metadata.is_file() {
+        return EntrypointInspection {
+            path: path_str,
+            exists: true,
+            is_file: false,
+            valid: false,
+            size_bytes: 0,
+            missing_markers: vec!["not_a_file".to_owned()],
+            read_error: None,
+        };
+    }
+    if paths.binary_mode {
+        return EntrypointInspection {
+            path: path_str,
+            exists: true,
+            is_file: true,
+            valid: metadata.len() > 0,
+            size_bytes: metadata.len(),
+            missing_markers: if metadata.len() > 0 {
+                Vec::new()
+            } else {
+                vec!["empty_binary".to_owned()]
+            },
+            read_error: None,
+        };
+    }
+    match fs::read_to_string(&paths.entrypoint_path) {
+        Ok(content) => {
+            let mut missing = Vec::new();
+            for marker in ["fn main", "serve"] {
+                if !content.contains(marker) {
+                    missing.push(marker.to_owned());
+                }
+            }
+            EntrypointInspection {
+                path: path_str,
+                exists: true,
+                is_file: true,
+                valid: missing.is_empty(),
+                size_bytes: metadata.len(),
+                missing_markers: missing,
+                read_error: None,
+            }
+        }
+        Err(err) => EntrypointInspection {
+            path: path_str,
+            exists: true,
+            is_file: true,
+            valid: false,
+            size_bytes: metadata.len(),
+            missing_markers: Vec::new(),
+            read_error: Some(err.to_string()),
+        },
+    }
+}
+
+pub fn normalize_path_text(input: &str) -> String {
+    input
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .to_ascii_lowercase()
+}
+
+pub fn args_match(actual: &[String], expected: &[String]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    actual
+        .iter()
+        .zip(expected.iter())
+        .all(|(left, right)| normalize_path_text(left) == normalize_path_text(right))
+}
+
+pub fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}

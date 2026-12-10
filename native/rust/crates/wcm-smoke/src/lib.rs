@@ -1,5 +1,22 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod mcp_client;
+pub mod suites;
+
 pub fn smoke_version() -> &'static str {
     wcm_core::SERVER_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::suites::run_install_rollback_smoke;
+
+    #[test]
+    fn install_rollback_smoke_roundtrip_passes() -> Result<(), String> {
+        let report = run_install_rollback_smoke(None)?;
+        assert!(report.ok);
+        assert_eq!(report.suite, "install-rollback");
+        assert_eq!(report.step_count, 4);
+        Ok(())
+    }
 }

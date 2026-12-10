@@ -1,5 +1,195 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod checks;
+pub mod client_entry;
+pub mod install;
+
 pub fn workspace_version() -> &'static str {
     wcm_core::SERVER_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::json;
+
+    use crate::checks::{ClientConfigOptions, check_client_config, check_workspace};
+    use crate::install::{
+        InstallOptions, UninstallOptions, install_client, rollback_client, uninstall_client,
+    };
+
+    fn make_temp_dir(label: &str) -> Result<PathBuf, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wcm-dev-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    fn seed_rust_repo(root: &Path) -> Result<(), String> {
+        let rust_dir = root.join("native").join("rust");
+        let mcp_src = rust_dir.join("crates").join("wcm-mcp").join("src");
+        fs::create_dir_all(&mcp_src).map_err(|e| e.to_string())?;
+        fs::write(
+            rust_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\n\"crates/wcm-core\",\n\"crates/wcm-mcp\",\n\"crates/wcm-agent\",\n\"crates/wcm-dev\",\n\"crates/wcm-smoke\",\n]\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            mcp_src.join("main.rs"),
+            "fn main() { let _ = server.serve(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn install_uninstall_rollback_roundtrip_and_rejects_toml() -> Result<(), String> {
+        let temp = make_temp_dir("install-roundtrip")?;
+        seed_rust_repo(&temp)?;
+
+        let toml_path = temp.join("config.toml");
+        let toml_err = install_client(InstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            profile: Some("desktop-auto".to_owned()),
+            config_path: Some(toml_path.clone()),
+            entrypoint_path: None,
+            backup_dir: Some(temp.join("backups")),
+        });
+        assert!(toml_err.is_err());
+        assert!(!toml_path.exists());
+
+        let config_path = temp.join("claude_desktop_config.json");
+        let backup_dir = temp.join("backups");
+        let original = json!({
+            "mcpServers": {
+                "other-server": { "command": "other" }
+            }
+        });
+        fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&original).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let dry = install_client(InstallOptions {
+            root: Some(temp.clone()),
+            apply: false,
+            profile: Some("input-auto".to_owned()),
+            config_path: Some(config_path.clone()),
+            entrypoint_path: None,
+            backup_dir: Some(backup_dir.clone()),
+        })?;
+        assert!(dry.ok && dry.dry_run);
+        assert!(dry.template.is_some());
+
+        let applied = install_client(InstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            profile: Some("input-auto".to_owned()),
+            config_path: Some(config_path.clone()),
+            entrypoint_path: None,
+            backup_dir: Some(backup_dir.clone()),
+        })?;
+        assert!(applied.ok && !applied.dry_run);
+        let first_backup = applied
+            .backup_path
+            .clone()
+            .ok_or_else(|| "expected backup path".to_owned())?;
+
+        let checked = check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()),
+            client: "auto".to_owned(),
+            config_path: Some(config_path.clone()),
+            entrypoint_path: None,
+            expected_profile: Some("input-auto".to_owned()),
+            strict: true,
+        });
+        assert!(checked.ok, "unexpected issues: {:?}", checked.issues);
+        assert_eq!(checked.config_status, "configured");
+
+        let removed = uninstall_client(UninstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            config_path: Some(config_path.clone()),
+            backup_dir: Some(backup_dir.clone()),
+        })?;
+        assert!(removed.ok && removed.changed);
+
+        let after_uninstall = check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()),
+            client: "auto".to_owned(),
+            config_path: Some(config_path.clone()),
+            entrypoint_path: None,
+            expected_profile: None,
+            strict: false,
+        });
+        assert!(!after_uninstall.ok);
+        assert_eq!(after_uninstall.config_status, "missing-entry");
+
+        let restored = rollback_client(Path::new(&first_backup), &config_path)?;
+        assert!(restored.ok);
+        let restored_text = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+        assert!(restored_text.contains("other-server"));
+        assert!(!restored_text.contains("windows-control-mcp"));
+
+        let _ = fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_check_enforces_rust_only_boundary() -> Result<(), String> {
+        let temp = make_temp_dir("workspace-boundary")?;
+        seed_rust_repo(&temp)?;
+
+        let clean = check_workspace(Some(&temp));
+        assert!(clean.ok, "expected clean rust-only workspace, got: {:?}", clean.issues);
+        assert_eq!(clean.architecture, "rust-only");
+        assert_eq!(clean.catalog.actual_tool_count, 31);
+
+        fs::create_dir_all(temp.join("native").join("go")).map_err(|e| e.to_string())?;
+        let with_legacy = check_workspace(Some(&temp));
+        assert!(!with_legacy.ok);
+        assert!(with_legacy.legacy_paths_present.contains(&"native/go".to_owned()));
+
+        let _ = fs::remove_dir_all(&temp);
+        Ok(())
+    }
+
+    #[test]
+    fn client_config_check_parses_codex_toml_readonly() -> Result<(), String> {
+        let temp = make_temp_dir("codex-toml")?;
+        seed_rust_repo(&temp)?;
+        let manifest = temp.join("native").join("rust").join("Cargo.toml");
+        let toml_path = temp.join("config.toml");
+        let toml_body = format!(
+            "[mcp_servers.windows-control-mcp]\ncommand = 'cargo'\nargs = ['run', '--quiet', '--manifest-path', '{}', '--bin', 'windows-control-mcp-native']\n\n[mcp_servers.windows-control-mcp.env]\nWINDOWS_CONTROL_MCP_PROFILE = 'desktop-auto'\n",
+            manifest.display()
+        );
+        fs::write(&toml_path, toml_body).map_err(|e| e.to_string())?;
+
+        let checked = check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()),
+            client: "codex".to_owned(),
+            config_path: Some(toml_path),
+            entrypoint_path: None,
+            expected_profile: Some("desktop-auto".to_owned()),
+            strict: true,
+        });
+        assert!(checked.ok, "unexpected issues: {:?}", checked.issues);
+        assert_eq!(checked.client_target.config_format, "codex-toml");
+        assert_eq!(checked.automation_profile.as_deref(), Some("desktop-auto"));
+
+        let _ = fs::remove_dir_all(&temp);
+        Ok(())
+    }
 }

@@ -1,0 +1,417 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::client_entry::{
+    EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
+    normalize_path_text, resolve_paths,
+};
+
+const ALLOWED_PROFILES: [&str; 5] = [
+    "manual",
+    "desktop-auto",
+    "input-auto",
+    "system-auto",
+    "dev-auto",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    pub root: Option<PathBuf>,
+    pub apply: bool,
+    pub profile: Option<String>,
+    pub config_path: Option<PathBuf>,
+    pub entrypoint_path: Option<PathBuf>,
+    pub backup_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UninstallOptions {
+    pub root: Option<PathBuf>,
+    pub apply: bool,
+    pub config_path: Option<PathBuf>,
+    pub backup_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientTargetInfo {
+    pub client: String,
+    pub config_format: String,
+    pub server_name: String,
+    pub default_config_path: bool,
+    pub default_config_path_kind: String,
+    pub config_path: String,
+    pub session_reload_required: bool,
+    pub current_session_inspected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallResult {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub config_path: String,
+    pub client_target: ClientTargetInfo,
+    pub server_path: String,
+    pub manifest_path: String,
+    pub server_entry: EntrypointInspection,
+    pub runtime: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub profile: String,
+    pub backup_path: Option<String>,
+    pub backup_dir: Option<String>,
+    pub message: Option<String>,
+    pub template: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallResult {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub changed: bool,
+    pub would_remove: bool,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    pub backup_dir: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub ok: bool,
+    pub config_path: String,
+    pub restored_from: String,
+}
+
+pub fn default_claude_config_path() -> PathBuf {
+    let appdata = env::var("APPDATA").unwrap_or_default();
+    PathBuf::from(appdata)
+        .join("Claude")
+        .join("claude_desktop_config.json")
+}
+
+pub fn default_codex_config_path() -> PathBuf {
+    let home = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .unwrap_or_default();
+    PathBuf::from(home).join(".codex").join("config.toml")
+}
+
+pub fn client_target(config_path: &Path) -> ClientTargetInfo {
+    let default_claude = default_claude_config_path();
+    let default_codex = default_codex_config_path();
+    let norm = normalize_path_text(&config_path.to_string_lossy());
+    let default_claude_selected = !default_claude.as_os_str().is_empty()
+        && norm == normalize_path_text(&default_claude.to_string_lossy());
+    let default_codex_selected = !default_codex.as_os_str().is_empty()
+        && norm == normalize_path_text(&default_codex.to_string_lossy());
+    let is_toml = config_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("toml"))
+        .unwrap_or(false);
+    let codex_selected = default_codex_selected || is_toml;
+
+    let (client, format, default_kind, default_selected) = if codex_selected {
+        (
+            "codex".to_owned(),
+            "codex-toml".to_owned(),
+            "codex-config-toml".to_owned(),
+            default_codex_selected,
+        )
+    } else if default_claude_selected {
+        (
+            "claude-desktop".to_owned(),
+            "mcpServers-json".to_owned(),
+            "claude-desktop-config-json".to_owned(),
+            true,
+        )
+    } else {
+        (
+            "custom-mcpServers-json".to_owned(),
+            "mcpServers-json".to_owned(),
+            "claude-desktop-config-json".to_owned(),
+            false,
+        )
+    };
+
+    ClientTargetInfo {
+        client,
+        config_format: format,
+        server_name: SERVER_NAME.to_owned(),
+        default_config_path: default_selected,
+        default_config_path_kind: default_kind,
+        config_path: config_path.to_string_lossy().to_string(),
+        session_reload_required: true,
+        current_session_inspected: false,
+    }
+}
+
+pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> {
+    let entry_paths = resolve_paths(options.root.as_deref(), options.entrypoint_path.as_deref())?;
+    let profile = options
+        .profile
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "desktop-auto".to_owned());
+    if !ALLOWED_PROFILES.contains(&profile.as_str()) {
+        return Err(format!("unsupported automation profile {profile:?}"));
+    }
+
+    let config_path = match options.config_path {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
+        _ => default_claude_config_path(),
+    };
+    let backup_dir = match options.backup_dir {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
+        _ => entry_paths
+            .root
+            .join("docs")
+            .join("evidence")
+            .join("client-config-backups"),
+    };
+
+    let target = client_target(&config_path);
+    if target.config_format != "mcpServers-json" {
+        return Err(format!(
+            "install-client writes mcpServers JSON only; Codex uses TOML at {}; update [mcp_servers.windows-control-mcp] manually, then restart Codex or start a new Codex session",
+            config_path.display()
+        ));
+    }
+
+    let server_entry = inspect_entrypoint(&entry_paths);
+    if !server_entry.exists {
+        return Err(format!(
+            "native Rust MCP entrypoint is missing at {}",
+            entry_paths.entrypoint_path.display()
+        ));
+    }
+    if !server_entry.valid {
+        return Err(format!(
+            "native Rust MCP entrypoint is not a runnable stdio server; missing markers: {}",
+            server_entry.missing_markers.join(", ")
+        ));
+    }
+
+    let spec = command_spec(&entry_paths);
+    let entry_value = json!({
+        "command": spec.command,
+        "args": spec.args,
+        "env": {
+            "WINDOWS_CONTROL_MCP_PROFILE": profile
+        }
+    });
+    let template = json!({
+        "mcpServers": {
+            SERVER_NAME: entry_value
+        }
+    });
+
+    if !options.apply {
+        return Ok(InstallResult {
+            ok: true,
+            dry_run: true,
+            config_path: config_path.to_string_lossy().to_string(),
+            client_target: target,
+            server_path: entry_paths.entrypoint_path.to_string_lossy().to_string(),
+            manifest_path: entry_paths.manifest_path.to_string_lossy().to_string(),
+            server_entry,
+            runtime: spec.runtime,
+            command: spec.command,
+            args: spec.args,
+            profile,
+            backup_path: None,
+            backup_dir: None,
+            message: Some("No client config was modified. Re-run with --apply to write the mcpServers JSON client config.".to_owned()),
+            template: Some(template),
+        });
+    }
+
+    let mut config_obj = Map::new();
+    let mut backup_path = None;
+    if config_path.is_file() {
+        fs::create_dir_all(&backup_dir)
+            .map_err(|err| format!("create client config backup directory: {err}"))?;
+        let created_backup = backup_config(&config_path, &backup_dir, "claude_desktop_config")?;
+        backup_path = Some(created_backup.to_string_lossy().to_string());
+        config_obj = read_json_object(&config_path)?;
+    }
+
+    let mcp_servers = config_obj
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !mcp_servers.is_object() {
+        *mcp_servers = Value::Object(Map::new());
+    }
+    if let Some(servers_map) = mcp_servers.as_object_mut() {
+        servers_map.insert(SERVER_NAME.to_owned(), entry_value);
+    }
+
+    write_json_object(&config_path, &Value::Object(config_obj))?;
+
+    Ok(InstallResult {
+        ok: true,
+        dry_run: false,
+        config_path: config_path.to_string_lossy().to_string(),
+        client_target: target,
+        server_path: entry_paths.entrypoint_path.to_string_lossy().to_string(),
+        manifest_path: entry_paths.manifest_path.to_string_lossy().to_string(),
+        server_entry,
+        runtime: spec.runtime,
+        command: spec.command,
+        args: spec.args,
+        profile,
+        backup_path,
+        backup_dir: Some(backup_dir.to_string_lossy().to_string()),
+        message: None,
+        template: None,
+    })
+}
+
+pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, String> {
+    let entry_paths = resolve_paths(options.root.as_deref(), None)?;
+    let config_path = match options.config_path {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
+        _ => default_claude_config_path(),
+    };
+    let target = client_target(&config_path);
+    if target.config_format != "mcpServers-json" {
+        return Err(format!(
+            "uninstall-client modifies mcpServers JSON only; refusing to write TOML at {}",
+            config_path.display()
+        ));
+    }
+    let backup_dir = match options.backup_dir {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(&path),
+        _ => entry_paths
+            .root
+            .join("docs")
+            .join("evidence")
+            .join("client-config-backups"),
+    };
+
+    if !config_path.is_file() {
+        return Ok(UninstallResult {
+            ok: true,
+            dry_run: !options.apply,
+            changed: false,
+            would_remove: false,
+            config_path: config_path.to_string_lossy().to_string(),
+            backup_path: None,
+            backup_dir: None,
+            message: Some("Config file does not exist.".to_owned()),
+        });
+    }
+
+    let mut config_obj = read_json_object(&config_path)?;
+    let has_entry = config_obj
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|servers| servers.contains_key(SERVER_NAME))
+        .unwrap_or(false);
+
+    if !options.apply {
+        return Ok(UninstallResult {
+            ok: true,
+            dry_run: true,
+            changed: false,
+            would_remove: has_entry,
+            config_path: config_path.to_string_lossy().to_string(),
+            backup_path: None,
+            backup_dir: None,
+            message: Some("No client config was modified. Re-run with --apply to remove windows-control-mcp.".to_owned()),
+        });
+    }
+
+    let mut backup_path = None;
+    if has_entry {
+        fs::create_dir_all(&backup_dir)
+            .map_err(|err| format!("create client config backup directory: {err}"))?;
+        let created = backup_config(
+            &config_path,
+            &backup_dir,
+            "claude_desktop_config.before-uninstall",
+        )?;
+        backup_path = Some(created.to_string_lossy().to_string());
+        if let Some(servers) = config_obj
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+        {
+            servers.remove(SERVER_NAME);
+        }
+        write_json_object(&config_path, &Value::Object(config_obj))?;
+    }
+
+    Ok(UninstallResult {
+        ok: true,
+        dry_run: false,
+        changed: has_entry,
+        would_remove: has_entry,
+        config_path: config_path.to_string_lossy().to_string(),
+        backup_path,
+        backup_dir: Some(backup_dir.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+pub fn rollback_client(backup_path: &Path, config_path: &Path) -> Result<RollbackResult, String> {
+    let target = client_target(config_path);
+    if target.config_format != "mcpServers-json" {
+        return Err(format!(
+            "rollback-client restores mcpServers JSON only; refusing to write TOML at {}",
+            config_path.display()
+        ));
+    }
+    let validated = read_json_object(backup_path)
+        .map_err(|err| format!("read backup JSON {}: {err}", backup_path.display()))?;
+    write_json_object(config_path, &Value::Object(validated))?;
+    Ok(RollbackResult {
+        ok: true,
+        config_path: config_path.to_string_lossy().to_string(),
+        restored_from: backup_path.to_string_lossy().to_string(),
+    })
+}
+
+fn backup_config(config_path: &Path, backup_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let destination = backup_dir.join(format!("{prefix}.{nanos}.json"));
+    let data = fs::read(config_path)
+        .map_err(|err| format!("read client config backup source: {err}"))?;
+    fs::write(&destination, data)
+        .map_err(|err| format!("write client config backup: {err}"))?;
+    Ok(destination)
+}
+
+pub fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("parse JSON {}: {err}", path.display()))?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("JSON root must be an object in {}", path.display()))
+}
+
+fn write_json_object(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create parent directory {}: {err}", parent.display()))?;
+    }
+    let mut rendered = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("serialize JSON: {err}"))?;
+    rendered.push('\n');
+    fs::write(path, rendered)
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
