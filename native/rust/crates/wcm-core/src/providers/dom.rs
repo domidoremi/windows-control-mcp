@@ -42,7 +42,72 @@ pub fn cdp_endpoint(env: &RuntimeEnv) -> Option<String> {
             }
         }
     }
+    if env
+        .get("WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER")
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        let discovered = discover_loopback_cdp_endpoints(
+            &[9222, 9223, 9229, 9333],
+            Duration::from_millis(150),
+        );
+        if let Some(first) = discovered.first()
+            && let Some(ep) = first.get("endpoint").and_then(Value::as_str)
+        {
+            return Some(ep.to_string());
+        }
+    }
     None
+}
+
+/// Non-intrusive loopback DevTools discovery across specified local ports.
+/// Probes only `127.0.0.1` `/json/version` and `/json/list` without launching or modifying any process.
+pub fn discover_loopback_cdp_endpoints(ports: &[u16], timeout: Duration) -> Vec<JsonObject> {
+    let mut found = Vec::new();
+    for &port in ports.iter().take(16) {
+        if port == 0 {
+            continue;
+        }
+        let base = format!("http://127.0.0.1:{port}");
+        let version_url = format!("{base}/json/version");
+        let Ok(version) = http_get_json_with_timeout(&version_url, timeout) else {
+            continue;
+        };
+        let mut entry = JsonObject::new();
+        entry.insert("endpoint".to_string(), json!(base));
+        entry.insert("port".to_string(), json!(port));
+        entry.insert("loopbackOnly".to_string(), json!(true));
+        if let Some(browser) = version.get("Browser").and_then(Value::as_str) {
+            entry.insert("browser".to_string(), json!(browser));
+        }
+        if let Some(proto) = version.get("Protocol-Version").and_then(Value::as_str) {
+            entry.insert("protocolVersion".to_string(), json!(proto));
+        }
+        if let Some(ws_url) = version.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+            entry.insert("browserWebSocketUrl".to_string(), json!(ws_url));
+        }
+
+        let list_url = format!("http://127.0.0.1:{port}/json/list");
+        if let Ok(Value::Array(targets)) = http_get_json_with_timeout(&list_url, timeout) {
+            let summaries: Vec<Value> = targets
+                .iter()
+                .take(16)
+                .filter_map(Value::as_object)
+                .map(|t| {
+                    let mut item = JsonObject::new();
+                    for key in ["id", "title", "url", "type", "webSocketDebuggerUrl"] {
+                        if let Some(v) = t.get(key) {
+                            item.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    Value::Object(item)
+                })
+                .collect();
+            entry.insert("targetCount".to_string(), json!(targets.len()));
+            entry.insert("targets".to_string(), Value::Array(summaries));
+        }
+        found.push(entry);
+    }
+    found
 }
 
 fn parse_loopback_host_port(url: &str) -> Result<(String, u16, String), ProviderError> {
@@ -294,8 +359,12 @@ fn decode_http_chunked(body: &str) -> Result<String, ProviderError> {
 }
 
 fn http_get_json(url: &str) -> Result<Value, ProviderError> {
+    http_get_json_with_timeout(url, CDP_TIMEOUT)
+}
+
+fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, ProviderError> {
     let (host, port, path) = parse_loopback_host_port(url)?;
-    let mut stream = connect_loopback_with_timeout(&host, port, CDP_TIMEOUT)?;
+    let mut stream = connect_loopback_with_timeout(&host, port, timeout)?;
 
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
@@ -1390,6 +1459,37 @@ mod tests {
         let err = ws_cdp_call(&url, "Runtime.evaluate", json!({})).unwrap_err();
         assert_eq!(err.code, "provider_unavailable");
         assert!(err.message.contains("Sec-WebSocket-Accept"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn discover_loopback_cdp_endpoints_reads_version_and_targets() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/json/version") {
+                    r#"{"Browser":"Chrome/132.0","Protocol-Version":"1.3"}"#
+                } else {
+                    r#"[{"id":"t1","title":"App","url":"http://localhost:3000","type":"page"}]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let discovered = discover_loopback_cdp_endpoints(&[port], Duration::from_millis(500));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].get("port"), Some(&json!(port)));
+        assert_eq!(discovered[0].get("browser"), Some(&json!("Chrome/132.0")));
+        assert_eq!(discovered[0].get("targetCount"), Some(&json!(1)));
         server.join().unwrap();
     }
 }

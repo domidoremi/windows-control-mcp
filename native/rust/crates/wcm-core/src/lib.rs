@@ -48,19 +48,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exact_33_tools_and_profile_gates() {
+    fn catalog_has_exact_34_tools_and_profile_gates() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 33);
-        assert_eq!(DEFAULT_TOOL_NAMES.len(), 18);
+        assert_eq!(catalog.len(), 34);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 19);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
         assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query"]);
 
         let manual = RuntimeEnv::new();
-        assert_eq!(list_visible_tool_definitions(&manual).len(), 18);
+        assert_eq!(list_visible_tool_definitions(&manual).len(), 19);
 
         let mut desktop = RuntimeEnv::new();
         desktop.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "desktop-auto".to_string());
-        assert_eq!(list_visible_tool_definitions(&desktop).len(), 24);
+        assert_eq!(list_visible_tool_definitions(&desktop).len(), 25);
 
         let mut dev_auto = RuntimeEnv::new();
         dev_auto.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
@@ -68,11 +68,11 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(dev_names.len(), 32);
+        assert_eq!(dev_names.len(), 33);
         assert!(!dev_names.contains(&"audit.query"));
 
         dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
-        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 33);
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 34);
     }
 
     #[test]
@@ -441,5 +441,29 @@ mod tests {
         );
         assert_eq!(img_missing.get("ok"), Some(&json!(false)));
         assert_eq!(img_missing["error"]["code"], json!("validation_failed"));
+    }
+
+    #[test]
+    fn window_isolation_returns_capability_matrix_and_validates_move() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+
+        let matrix_res = runtime.run_tool(
+            "window.isolation",
+            &json!({ "action": "capability_matrix" }),
+        );
+        assert_eq!(matrix_res.get("ok"), Some(&json!(true)));
+        assert!(matrix_res["data"]["matrix"]["electron-chromium"].is_object());
+        assert!(matrix_res["data"]["matrix"]["winui3"].is_object());
+
+        let bad_move = runtime.run_tool(
+            "window.isolation",
+            &json!({ "action": "move_to_desktop", "windowHandleHash": "0000000000000000" }),
+        );
+        assert_eq!(bad_move.get("ok"), Some(&json!(false)));
+        assert_eq!(bad_move["error"]["code"], json!("validation_failed"));
+
+        let caps = runtime.run_tool("capabilities.list", &json!({}));
+        assert_eq!(caps.get("ok"), Some(&json!(true)));
+        assert!(caps["data"]["frameworkCapabilityMatrix"]["win32"].is_object());
     }
 }

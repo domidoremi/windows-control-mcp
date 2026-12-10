@@ -10,7 +10,7 @@ use crate::catalog::{
     is_trusted_full_auto, list_profile_gate_manifests, profile_gate_manifest,
     resolve_automation_profile,
 };
-use crate::providers::{bounds_object, dom, maa, ocr, screenshot, uia, vision, window};
+use crate::providers::{bounds_object, dom, isolation, maa, ocr, screenshot, uia, vision, window};
 use crate::result::{failure, now_ms, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -130,6 +130,10 @@ impl Runtime {
             ),
         );
         data.insert("policyManifest".to_string(), Value::Object(policy_manifest));
+        data.insert(
+            "frameworkCapabilityMatrix".to_string(),
+            Value::Object(isolation::full_capability_matrix()),
+        );
 
         let mut evidence = JsonObject::new();
         evidence.insert(
@@ -866,6 +870,137 @@ impl Runtime {
             true,
         )
     }
+
+    pub(super) fn window_isolation(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("inspect")
+            .trim();
+
+        match action {
+            "capability_matrix" => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), json!("capability_matrix"));
+                data.insert(
+                    "matrix".to_string(),
+                    Value::Object(isolation::full_capability_matrix()),
+                );
+                let mut ev = JsonObject::new();
+                ev.insert("backgroundSafe".to_string(), json!(true));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                success(tool, started_at, data, ev)
+            }
+            "discover_cdp" => {
+                let timeout_ms = args
+                    .get("timeoutMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(150)
+                    .clamp(50, 2000);
+                let ports: Vec<u16> = args
+                    .get("cdpPorts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .filter_map(|p| u16::try_from(p).ok())
+                            .filter(|&p| p > 0)
+                            .take(16)
+                            .collect()
+                    })
+                    .filter(|v: &Vec<u16>| !v.is_empty())
+                    .unwrap_or_else(|| vec![9222, 9223, 9229, 9333]);
+                let endpoints = dom::discover_loopback_cdp_endpoints(
+                    &ports,
+                    Duration::from_millis(timeout_ms),
+                );
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), json!("discover_cdp"));
+                data.insert("probedPorts".to_string(), json!(ports));
+                data.insert("count".to_string(), json!(endpoints.len()));
+                data.insert(
+                    "endpoints".to_string(),
+                    Value::Array(endpoints.into_iter().map(Value::Object).collect()),
+                );
+                let mut ev = JsonObject::new();
+                ev.insert("loopbackOnly".to_string(), json!(true));
+                ev.insert("backgroundSafe".to_string(), json!(true));
+                ev.insert("nonIntrusive".to_string(), json!(true));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                success(tool, started_at, data, ev)
+            }
+            "inspect" => {
+                let window_hash = args
+                    .get("windowHandleHash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                match window::window_isolation_inspect(window_hash) {
+                    Ok(mut data) => {
+                        data.insert("action".to_string(), json!("inspect"));
+                        let mut ev = JsonObject::new();
+                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        success(tool, started_at, data, ev)
+                    }
+                    Err(err) => self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &err,
+                        "Verify windowHandleHash or pass action=capability_matrix.",
+                    ),
+                }
+            }
+            "move_to_desktop" => {
+                let Some(window_hash) = args
+                    .get("windowHandleHash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return self.validation_failure(
+                        tool,
+                        started_at,
+                        "window.isolation(action=move_to_desktop) requires windowHandleHash.",
+                    );
+                };
+                let Some(desktop_id) = args
+                    .get("desktopId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return self.validation_failure(
+                        tool,
+                        started_at,
+                        "window.isolation(action=move_to_desktop) requires desktopId.",
+                    );
+                };
+                match window::window_move_to_virtual_desktop(window_hash, desktop_id) {
+                    Ok(mut data) => {
+                        data.insert("action".to_string(), json!("move_to_desktop"));
+                        let mut ev = JsonObject::new();
+                        ev.insert("backgroundSafe".to_string(), json!(true));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        success(tool, started_at, data, ev)
+                    }
+                    Err(err) => self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &err,
+                        "Verify desktopId UUID and note that Windows restricts cross-process MoveWindowToDesktop.",
+                    ),
+                }
+            }
+            _ => self.validation_failure(
+                tool,
+                started_at,
+                "window.isolation action must be inspect, capability_matrix, discover_cdp, or move_to_desktop.",
+            ),
+        }
+    }
 }
 
 fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
@@ -887,7 +1022,11 @@ fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
             continue;
         };
         if let Some(h) = target_hash
-            && obj.get("windowHandleHash").and_then(Value::as_str) != Some(h)
+            && obj
+                .get("windowHandleHash")
+                .or_else(|| obj.get("handleHash"))
+                .and_then(Value::as_str)
+                != Some(h)
         {
             continue;
         }
@@ -933,11 +1072,17 @@ fn collect_lightweight_window_summary(limit: usize) -> Vec<JsonObject> {
         .filter_map(Value::as_object)
         .map(|w| {
             let mut summary = JsonObject::new();
+            if let Some(h) = w
+                .get("windowHandleHash")
+                .or_else(|| w.get("handleHash"))
+            {
+                summary.insert("windowHandleHash".to_string(), h.clone());
+            }
             for key in [
-                "windowHandleHash",
                 "title",
                 "processName",
                 "className",
+                "uiFramework",
                 "minimized",
                 "bounds",
             ] {
@@ -955,7 +1100,7 @@ fn current_active_window_hash() -> Option<String> {
     active
         .get("window")
         .and_then(Value::as_object)
-        .and_then(|w| w.get("windowHandleHash"))
+        .and_then(|w| w.get("windowHandleHash").or_else(|| w.get("handleHash")))
         .and_then(Value::as_str)
         .map(ToString::to_string)
 }

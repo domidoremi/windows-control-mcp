@@ -60,9 +60,9 @@ mod tests {
             json!(wcm_core::SERVER_VERSION)
         );
 
-        // tools/list uses injected RuntimeEnv (desktop-auto => 24 tools)
+        // tools/list uses injected RuntimeEnv (desktop-auto => 25 tools)
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
 

@@ -11,14 +11,14 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, IsZoomed,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindowVisible, IsZoomed,
         SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
         SetForegroundWindow, SetWindowPos, ShowWindow,
     };
     use windows::core::{BOOL, PWSTR};
 
-    use crate::providers::dpi;
+    use crate::providers::{dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
 
@@ -61,6 +61,15 @@ mod imp {
         }
         let mut buf = vec![0u16; (len as usize).saturating_add(1)];
         let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+
+    pub fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = vec![0u16; 256];
+        let copied = unsafe { GetClassNameW(hwnd, &mut buf) };
         if copied <= 0 {
             return String::new();
         }
@@ -122,10 +131,24 @@ mod imp {
         let state = if minimized { "minimized" } else { "visible" };
 
         let mut obj = JsonObject::new();
+        let proc_name = process_name(process_id);
+        let class_name = window_class_name(hwnd);
+        let framework = isolation::classify_ui_framework(&class_name, &proc_name);
+        let handle_hash = hash_handle(hwnd_raw(hwnd));
         obj.insert("processId".to_string(), json!(process_id));
-        obj.insert("processName".to_string(), json!(process_name(process_id)));
+        obj.insert("processName".to_string(), json!(proc_name));
         obj.insert("title".to_string(), json!(title));
-        obj.insert("handleHash".to_string(), json!(hash_handle(hwnd_raw(hwnd))));
+        obj.insert("className".to_string(), json!(class_name));
+        obj.insert("handleHash".to_string(), json!(handle_hash));
+        obj.insert("windowHandleHash".to_string(), json!(handle_hash));
+        obj.insert("uiFramework".to_string(), json!(framework.as_str()));
+        obj.insert(
+            "frameworkCapabilities".to_string(),
+            Value::Object(isolation::framework_capabilities(framework)),
+        );
+        if let Some(vd) = isolation::query_window_virtual_desktop(hwnd) {
+            obj.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
+        }
         obj.insert(
             "bounds".to_string(),
             Value::Object(dwm_rect.to_bounds_object()),
@@ -420,13 +443,86 @@ mod imp {
         payload.insert("after".to_string(), Value::Object(after_val));
         Ok(payload)
     }
+
+    pub fn window_isolation_inspect(
+        window_handle_hash: Option<&str>,
+    ) -> Result<JsonObject, ProviderError> {
+        let hwnd = match window_handle_hash.filter(|s| !s.trim().is_empty()) {
+            Some(hash) => {
+                let Some(found) = find_window_by_hash(hash) else {
+                    let mut payload = JsonObject::new();
+                    payload.insert("ok".to_string(), json!(false));
+                    payload.insert("code".to_string(), json!("target_not_found"));
+                    payload.insert("windowHandleHash".to_string(), json!(hash));
+                    payload.insert(
+                        "message".to_string(),
+                        json!("windowHandleHash did not match a current top-level window."),
+                    );
+                    return Err(ProviderError::new(
+                        "target_not_found",
+                        "windowHandleHash did not match a current top-level window.",
+                        payload,
+                    ));
+                };
+                found
+            }
+            None => {
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null() {
+                    return Err(ProviderError::unavailable(
+                        "No foreground window available to inspect.",
+                    ));
+                }
+                fg
+            }
+        };
+
+        let Some(info) = window_info(hwnd) else {
+            return Err(ProviderError::unavailable(
+                "Target window is not visible or could not be inspected.",
+            ));
+        };
+        let mut payload = JsonObject::new();
+        payload.insert("ok".to_string(), json!(true));
+        payload.insert("window".to_string(), Value::Object(info));
+        payload.insert("backgroundSafe".to_string(), json!(true));
+        Ok(payload)
+    }
+
+    pub fn window_move_to_virtual_desktop(
+        window_handle_hash: &str,
+        desktop_id: &str,
+    ) -> Result<JsonObject, ProviderError> {
+        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+            let mut payload = JsonObject::new();
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("code".to_string(), json!("target_not_found"));
+            payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
+            payload.insert(
+                "message".to_string(),
+                json!("windowHandleHash did not match a current top-level window."),
+            );
+            return Err(ProviderError::new(
+                "target_not_found",
+                "windowHandleHash did not match a current top-level window.",
+                payload,
+            ));
+        };
+        let mut data = isolation::move_window_to_virtual_desktop(hwnd, desktop_id)?;
+        data.insert("windowHandleHash".to_string(), json!(window_handle_hash));
+        if let Some(vd) = isolation::query_window_virtual_desktop(hwnd) {
+            data.insert("virtualDesktop".to_string(), Value::Object(vd.to_json()));
+        }
+        Ok(data)
+    }
 }
 
 #[cfg(windows)]
 pub use imp::{
     BackgroundWakeOutcome, find_window_by_hash, hash_handle_from_hwnd, hwnd_raw,
-    wake_minimized_window_background, window_active, window_focus, window_info, window_list,
-    window_rect, window_restore, window_title,
+    wake_minimized_window_background, window_active, window_focus, window_info,
+    window_isolation_inspect, window_list, window_move_to_virtual_desktop, window_rect,
+    window_restore, window_title,
 };
 
 #[cfg(not(windows))]
@@ -461,5 +557,24 @@ pub fn window_restore(
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Win32 window provider is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn window_isolation_inspect(
+    _window_handle_hash: Option<&str>,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "Window isolation inspection is only available on Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn window_move_to_virtual_desktop(
+    _window_handle_hash: &str,
+    _desktop_id: &str,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    Err(crate::providers::ProviderError::unavailable(
+        "Virtual desktop window migration is only available on Windows.",
     ))
 }

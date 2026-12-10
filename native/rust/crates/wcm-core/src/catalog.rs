@@ -30,6 +30,7 @@ pub const DEFAULT_TOOL_NAMES: &[&str] = &[
     "screenshot.capture",
     "window.list",
     "window.active",
+    "window.isolation",
     "clipboard.get",
 ];
 
@@ -526,6 +527,34 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             default_visible: true,
             enable_env: None,
             input_schema: object_schema(json!({}), &[]),
+        },
+        ToolDefinition {
+            name: "window.isolation",
+            title: "Window Isolation & Capability Plane",
+            description: "Inspect Windows 11 virtual desktop placement, UI framework capability matrix, non-intrusive loopback CDP endpoints, or move a window to a target virtual desktop.",
+            capability: "window.read",
+            provider: "windows-rust",
+            risk: ToolRisk::Observe,
+            default_visible: true,
+            enable_env: None,
+            input_schema: object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "capability_matrix", "discover_cdp", "move_to_desktop"],
+                        "default": "inspect"
+                    },
+                    "windowHandleHash": { "type": "string" },
+                    "desktopId": { "type": "string" },
+                    "cdpPorts": {
+                        "type": "array",
+                        "items": { "type": "number", "minimum": 1, "maximum": 65535 },
+                        "maxItems": 16
+                    },
+                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 150 }
+                }),
+                &[],
+            ),
         },
         ToolDefinition {
             name: "clipboard.get",

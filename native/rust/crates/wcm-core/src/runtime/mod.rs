@@ -320,6 +320,7 @@ impl Runtime {
             "observe.waitFor" => self.observe_wait_for(&tool, started_at, &args),
             "window.list" => self.window_list(&tool, started_at, &args),
             "window.active" => self.window_active(&tool, started_at),
+            "window.isolation" => self.window_isolation(&tool, started_at, &args),
             "window.focus" => self.window_focus(&tool, started_at, &args),
             "window.restore" => self.window_restore(&tool, started_at, &args),
             "clipboard.get" => self.clipboard_get(&tool, started_at, &args),
