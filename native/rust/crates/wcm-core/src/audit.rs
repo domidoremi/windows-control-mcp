@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -121,11 +122,14 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
     let mut scanned = 0usize;
 
     if let Ok(file) = fs::File::open(&path) {
-        let lines: Vec<String> = BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .collect();
-        for line in lines.into_iter().rev() {
+        let mut ring: VecDeque<String> = VecDeque::with_capacity(max_scan);
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if ring.len() == max_scan {
+                ring.pop_front();
+            }
+            ring.push_back(line);
+        }
+        for line in ring.into_iter().rev() {
             if scanned >= max_scan || matched.len() >= limit {
                 break;
             }
@@ -231,6 +235,30 @@ mod tests {
             json!("[REDACTED]")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_audit_records_bounds_tail_scan_to_max_scan() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-ring-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        for i in 0..20 {
+            let mut rec = JsonObject::new();
+            rec.insert("action".to_string(), json!(format!("act_{i}")));
+            write_audit_record(&env, rec).unwrap();
+        }
+        let mut q = JsonObject::new();
+        q.insert("maxScan".to_string(), json!(5));
+        q.insert("limit".to_string(), json!(10));
+        let res = query_audit_records(&env, &q);
+        assert_eq!(res["scanned"], json!(5));
+        assert_eq!(res["count"], json!(5));
+        assert_eq!(res["records"][0]["action"], json!("act_19"));
+        assert_eq!(res["records"][4]["action"], json!("act_15"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

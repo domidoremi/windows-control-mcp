@@ -1,13 +1,16 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::providers::{ProviderError, hash_text_16};
+use crate::result::now_ms;
 use crate::types::{JsonObject, RuntimeEnv};
 
 const CDP_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -15,6 +18,11 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_CONTROL_PAYLOAD: usize = 125;
 const MAX_WS_FRAME_STEPS: usize = 1024;
+const MAX_WS_HANDSHAKE_LINE_BYTES: usize = 8 * 1024;
+const MAX_WS_HANDSHAKE_HEADERS: usize = 64;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+static WS_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const WS_OPCODE_CONT: u8 = 0x0;
 const WS_OPCODE_TEXT: u8 = 0x1;
@@ -125,6 +133,166 @@ fn connect_loopback_with_timeout(
     )))
 }
 
+fn next_ws_entropy_bytes() -> [u8; 32] {
+    let seq = WS_ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(now_ms().to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn generate_ws_key() -> String {
+    let entropy = next_ws_entropy_bytes();
+    BASE64_STANDARD.encode(&entropy[..16])
+}
+
+fn generate_ws_mask() -> [u8; 4] {
+    let entropy = next_ws_entropy_bytes();
+    [entropy[0], entropy[1], entropy[2], entropy[3]]
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn ws_accept_key(client_key: &str) -> String {
+    let mut combined = Vec::with_capacity(client_key.len() + WS_GUID.len());
+    combined.extend_from_slice(client_key.as_bytes());
+    combined.extend_from_slice(WS_GUID.as_bytes());
+    BASE64_STANDARD.encode(sha1_digest(&combined))
+}
+
+fn read_bounded_handshake_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, ProviderError> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| ProviderError::unavailable(format!("CDP WS handshake read failed: {e}")))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(ProviderError::unavailable(format!(
+            "CDP WS handshake line exceeds limit {max_bytes}"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| ProviderError::unavailable(format!("CDP WS handshake invalid UTF-8: {e}")))
+}
+
+fn decode_http_chunked(body: &str) -> Result<String, ProviderError> {
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    let mut decoded = Vec::new();
+    while pos < bytes.len() {
+        let Some(crlf_rel) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(ProviderError::unavailable(
+                "Malformed chunked CDP HTTP response (missing size CRLF)",
+            ));
+        };
+        let size_line = std::str::from_utf8(&bytes[pos..pos + crlf_rel]).map_err(|_| {
+            ProviderError::unavailable("Malformed chunked CDP HTTP size line")
+        })?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            ProviderError::unavailable(format!("Invalid chunk size in CDP HTTP response: {size_hex}"))
+        })?;
+        pos += crlf_rel + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        if pos.saturating_add(chunk_size).saturating_add(2) > bytes.len() {
+            return Err(ProviderError::unavailable(
+                "Truncated chunked CDP HTTP response body",
+            ));
+        }
+        if decoded.len().saturating_add(chunk_size) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(ProviderError::unavailable(
+                "Decoded chunked CDP HTTP response too large",
+            ));
+        }
+        decoded.extend_from_slice(&bytes[pos..pos + chunk_size]);
+        pos += chunk_size;
+        if &bytes[pos..pos + 2] != b"\r\n" {
+            return Err(ProviderError::unavailable(
+                "Malformed chunked CDP HTTP response (missing trailing CRLF)",
+            ));
+        }
+        pos += 2;
+    }
+    String::from_utf8(decoded)
+        .map_err(|e| ProviderError::unavailable(format!("Invalid UTF-8 in chunked CDP body: {e}")))
+}
+
 fn http_get_json(url: &str) -> Result<Value, ProviderError> {
     let (host, port, path) = parse_loopback_host_port(url)?;
     let mut stream = connect_loopback_with_timeout(&host, port, CDP_TIMEOUT)?;
@@ -144,10 +312,37 @@ fn http_get_json(url: &str) -> Result<Value, ProviderError> {
         return Err(ProviderError::unavailable("CDP HTTP response too large"));
     }
     let text = String::from_utf8_lossy(&raw);
-    let Some((_headers, body)) = text.split_once("\r\n\r\n") else {
+    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
         return Err(ProviderError::unavailable("Malformed CDP HTTP response"));
     };
-    serde_json::from_str(body.trim())
+    let status_line = headers.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            ProviderError::unavailable(format!(
+                "Malformed CDP HTTP status line: {}",
+                status_line.trim()
+            ))
+        })?;
+    if !(200..300).contains(&status_code) {
+        return Err(ProviderError::unavailable(format!(
+            "CDP HTTP request failed with status {status_code}"
+        )));
+    }
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let json_body = if is_chunked {
+        decode_http_chunked(body)?
+    } else {
+        body.trim().to_string()
+    };
+    serde_json::from_str(json_body.trim())
         .map_err(|e| ProviderError::unavailable(format!("Invalid CDP JSON response: {e}")))
 }
 
@@ -155,7 +350,8 @@ fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, Provi
     let (host, port, path) = parse_loopback_host_port(ws_url)?;
     let mut stream = connect_loopback_with_timeout(&host, port, CDP_TIMEOUT)?;
 
-    let key = BASE64_STANDARD.encode(b"wcm-rust-cdp-key");
+    let key = generate_ws_key();
+    let expected_accept = ws_accept_key(&key);
     let handshake = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
@@ -168,24 +364,46 @@ fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, Provi
             .try_clone()
             .map_err(|e| ProviderError::unavailable(format!("CDP WS clone failed: {e}")))?,
     );
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| ProviderError::unavailable(format!("CDP WS status read failed: {e}")))?;
-    if !status_line.contains("101") {
+    let Some(status_line) = read_bounded_handshake_line(&mut reader, MAX_WS_HANDSHAKE_LINE_BYTES)?
+    else {
+        return Err(ProviderError::unavailable(
+            "CDP WebSocket closed before handshake status line",
+        ));
+    };
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    if status_code != Some(101) {
         return Err(ProviderError::unavailable(format!(
             "CDP WebSocket upgrade rejected: {}",
             status_line.trim()
         )));
     }
-    loop {
-        let mut header = String::new();
-        let n = reader
-            .read_line(&mut header)
-            .map_err(|e| ProviderError::unavailable(format!("CDP WS header read failed: {e}")))?;
-        if n == 0 || header == "\r\n" || header == "\n" {
+    let mut header_count = 0usize;
+    let mut accept_header: Option<String> = None;
+    while let Some(header) =
+        read_bounded_handshake_line(&mut reader, MAX_WS_HANDSHAKE_LINE_BYTES)?
+    {
+        if header == "\r\n" || header == "\n" {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_WS_HANDSHAKE_HEADERS {
+            return Err(ProviderError::unavailable(
+                "CDP WS handshake exceeded maximum header count",
+            ));
+        }
+        if let Some((k, v)) = header.split_once(':')
+            && k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+        {
+            accept_header = Some(v.trim().to_string());
+        }
+    }
+    if accept_header.as_deref() != Some(expected_accept.as_str()) {
+        return Err(ProviderError::unavailable(
+            "CDP WebSocket Sec-WebSocket-Accept mismatch",
+        ));
     }
 
     let payload_str = serde_json::to_string(&json!({
@@ -211,7 +429,7 @@ fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, Provi
 }
 
 fn ws_write_frame<W: Write>(stream: &mut W, opcode: u8, data: &[u8]) -> Result<(), ProviderError> {
-    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+    let mask: [u8; 4] = generate_ws_mask();
     let mut frame = Vec::with_capacity(data.len() + 14);
     frame.push(0x80 | (opcode & 0x0f));
     let len = data.len();
@@ -777,17 +995,24 @@ mod tests {
                 .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             // Read HTTP upgrade request
+            let mut client_key = String::new();
             loop {
                 let mut line = String::new();
                 let n = reader.read_line(&mut line).unwrap();
                 if n == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    client_key = v.trim().to_string();
+                }
             }
+            let accept = ws_accept_key(&client_key);
             stream
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n",
-                )
+                .write_all(format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).as_bytes())
                 .unwrap();
 
             // Read client CDP request frame
@@ -816,6 +1041,75 @@ mod tests {
         let url = format!("ws://{addr}/devtools/page/test");
         let res = ws_cdp_call(&url, "Runtime.evaluate", json!({ "expression": "1+1" })).unwrap();
         assert_eq!(res["value"]["ok"], json!(true));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_accept_key_matches_rfc6455_vector() {
+        // RFC 6455 Section 1.3 test vector
+        let key = BASE64_STANDARD.encode(b"the sample nonce");
+        let expected_sha1: [u8; 20] = [
+            0xb3, 0x7a, 0x4f, 0x2c, 0xc0, 0x62, 0x4f, 0x16, 0x90, 0xf6, 0x46, 0x06, 0xcf, 0x38,
+            0x59, 0x45, 0xb2, 0xbe, 0xc4, 0xea,
+        ];
+        assert_eq!(ws_accept_key(&key), BASE64_STANDARD.encode(expected_sha1));
+    }
+
+    #[test]
+    fn http_get_json_decodes_chunked_and_rejects_non_2xx() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // 1. Chunked 200 OK
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s1.read(&mut buf);
+            let resp1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n7\r\n[{\"id\":\r\n6\r\n\"p1\"}]\r\n0\r\n\r\n";
+            s1.write_all(resp1.as_bytes()).unwrap();
+            drop(s1);
+
+            // 2. Non-2xx (500)
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut buf);
+            let resp2 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"err\":true}";
+            s2.write_all(resp2.as_bytes()).unwrap();
+        });
+
+        let url = format!("http://{addr}/json/list");
+        let parsed = http_get_json(&url).unwrap();
+        assert_eq!(parsed[0]["id"], json!("p1"));
+
+        let err = http_get_json(&url).unwrap_err();
+        assert_eq!(err.code, "provider_unavailable");
+        assert!(err.message.contains("500"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_cdp_call_rejects_invalid_accept_header() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong-accept\r\n\r\n",
+                )
+                .unwrap();
+        });
+
+        let url = format!("ws://{addr}/devtools/page/test");
+        let err = ws_cdp_call(&url, "Runtime.evaluate", json!({})).unwrap_err();
+        assert_eq!(err.code, "provider_unavailable");
+        assert!(err.message.contains("Sec-WebSocket-Accept"));
         server.join().unwrap();
     }
 }

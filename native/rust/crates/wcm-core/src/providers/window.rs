@@ -30,10 +30,9 @@ mod imp {
             return BOOL(0);
         }
         let ctx = unsafe { &mut *ptr };
-        if (ctx.callback)(hwnd) {
-            BOOL(1)
-        } else {
-            BOOL(0)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.callback)(hwnd))) {
+            Ok(true) => BOOL(1),
+            Ok(false) | Err(_) => BOOL(0),
         }
     }
 

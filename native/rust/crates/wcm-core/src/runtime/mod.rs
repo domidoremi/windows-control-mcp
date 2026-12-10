@@ -3,7 +3,7 @@ mod desktop_tools;
 mod orchestration_tools;
 mod target_tools;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::RwLock;
 
 use serde_json::{Value, json};
@@ -19,6 +19,8 @@ use crate::types::{JsonObject, RuntimeEnv, ToolDefinition, ToolRisk};
 
 pub const SCREENSHOT_MIN_INTERVAL_MS: i64 = 1000;
 pub const MAX_IDEMPOTENCY_KEYS: usize = 100;
+pub const MAX_TARGETS: usize = 512;
+pub const MAX_SESSIONS: usize = 64;
 pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
 pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 
@@ -43,6 +45,7 @@ pub struct CompletedIdempotencyRecord {
 #[derive(Default)]
 struct RuntimeState {
     targets: HashMap<String, JsonObject>,
+    target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
     completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
     completed_idempotency_order: Vec<String>,
@@ -84,8 +87,21 @@ impl Runtime {
     }
 
     pub fn set_target(&self, target_id: impl Into<String>, target: JsonObject) {
+        let target_id = target_id.into();
         if let Ok(mut guard) = self.state.write() {
-            guard.targets.insert(target_id.into(), target);
+            if guard.targets.contains_key(&target_id)
+                && let Some(pos) = guard.target_order.iter().position(|k| k == &target_id)
+            {
+                guard.target_order.remove(pos);
+            }
+            guard.target_order.push_back(target_id.clone());
+            guard.targets.insert(target_id, target);
+            while guard.targets.len() > MAX_TARGETS {
+                let Some(oldest) = guard.target_order.pop_front() else {
+                    break;
+                };
+                guard.targets.remove(&oldest);
+            }
         }
     }
 
@@ -152,7 +168,20 @@ impl Runtime {
 
     fn store_session(&self, session: ObservationSession) {
         if let Ok(mut guard) = self.state.write() {
+            let now = now_ms();
+            guard.sessions.retain(|_, s| s.expires_at > now);
             guard.sessions.insert(session.id.clone(), session);
+            while guard.sessions.len() > MAX_SESSIONS {
+                let oldest_id = guard
+                    .sessions
+                    .values()
+                    .min_by_key(|s| (s.expires_at, s.created_at))
+                    .map(|s| s.id.clone());
+                let Some(id) = oldest_id else {
+                    break;
+                };
+                guard.sessions.remove(&id);
+            }
         }
     }
 
@@ -630,4 +659,54 @@ fn extract_xy(args: &JsonObject) -> Option<(i32, i32)> {
         return None;
     }
     Some((x.trunc() as i32, y.trunc() as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_target_evicts_oldest_entries_beyond_max_targets() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        for i in 0..(MAX_TARGETS + 10) {
+            let mut t = JsonObject::new();
+            t.insert("idx".to_string(), json!(i));
+            rt.set_target(format!("t:{i}"), t);
+        }
+        assert!(rt.get_target("t:0").is_none());
+        assert!(rt.get_target("t:9").is_none());
+        assert!(rt.get_target("t:10").is_some());
+        assert!(rt.get_target(&format!("t:{}", MAX_TARGETS + 9)).is_some());
+    }
+
+    #[test]
+    fn store_session_prunes_expired_and_enforces_max_sessions() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        let now = now_ms();
+        rt.store_session(ObservationSession {
+            id: "expired".to_string(),
+            created_at: now - 20_000,
+            expires_at: now - 1_000,
+            cursor: 0,
+            events: Vec::new(),
+            hints: JsonObject::new(),
+            window_summary: Vec::new(),
+        });
+        for i in 0..(MAX_SESSIONS + 5) {
+            rt.store_session(ObservationSession {
+                id: format!("s:{i}"),
+                created_at: now + i as i64,
+                expires_at: now + 60_000 + i as i64,
+                cursor: 0,
+                events: Vec::new(),
+                hints: JsonObject::new(),
+                window_summary: Vec::new(),
+            });
+        }
+        assert!(rt.live_session("expired").is_none());
+        assert!(rt.live_session("s:0").is_none());
+        assert!(rt.live_session("s:4").is_none());
+        assert!(rt.live_session("s:5").is_some());
+        assert!(rt.live_session(&format!("s:{}", MAX_SESSIONS + 4)).is_some());
+    }
 }
