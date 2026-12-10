@@ -4,13 +4,15 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
+Cargo 工作区版本：`0.10.3`。
+
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
 ## 架构
 
 - `native/rust/Cargo.toml` 是仓库唯一的 Cargo Workspace 边界（Rust Edition 2024）。
 - `crates/wcm-core`：实现 34 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
-  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），统一 Per-Monitor V2 DPI 与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
+  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），使用调用级 Per-Monitor V2 物理几何查询与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
   - **后台输入与语义控制**：`action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、依赖应用支持的键鼠消息原语（`bg_input`）、COM `IUIAutomation` 模式及本地回环 CDP `Input.*` 与 DOM 选择器分发。Provider 确认不等于预期结果已验证。
   - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`，可显式复用会话的 UIA 信号唤醒）、有界的窗口/帧差分及显式选择的原生 UIA 结构/属性事件（`observe.start` / `observe.snapshot` / `observe.events`）。
   - **虚拟桌面元数据与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。尚未实现独立输入桌面或隔离会话执行平面。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
@@ -37,6 +39,8 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 
 - 运行时产物默认写入 `%LOCALAPPDATA%\WindowsControlMcp`。
 - 光标端点通过调用级 PMv2 线程上下文读取 `GetPhysicalCursorPos`，随后恢复宿主线程原上下文。会话采样不得设置宿主进程默认 DPI 感知。进入、读取或显式恢复失败返回缺失样本，不回退到未声明的坐标空间；栈展开同样尝试恢复。缺失样本不得证明光标保持或后台安全。
+- 窗口外框／客户区几何及物理屏幕／客户区转换使用调用级 PMv2 查询，不依赖宿主继承的线程上下文。`geometryCoordinateSpace="physical_screen"` 与 `dpiAwareness="per_monitor_v2_scoped"` 描述查询路径，不代表目标应用的 DPI 感知。几何缺失时省略对应矩形，返回 `geometryComplete=false` / `geometryErrors`，不得伪造零边界。`window.restore` 在任一边界查询不可用时返回 `boundsChanged=null`。原生可执行文件在启动时声明进程默认值；嵌入式 Provider 路径不得改变宿主进程默认值。
+- 物理客户区边界使用调用级 `GetWindowInfo.rcClient`，由窗口元数据和 Maa 点击边界校验共用。虚拟化 `GetClientRect` 的往返转换不得截掉最后一行／列物理像素。客户端不得对物理坐标输入再次应用 `dpiScale`。
 - `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
 - `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
@@ -48,7 +52,10 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
 - 显式后台消息引擎同样保留原动作的原语尝试／确认数及错误路径会话观测。首条消息被拒绝返回 `dispatched=false`；后续消息失败保留 `dispatched=null` 和原始错误。`win32Message` / `win32Error` 标识队列拒绝；权限拒绝、无效目标和其他 Provider 错误使用不同代码。空／广播目标在派发前被阻止。
-- 后台与原生 Maa 消息要求有符号 16 位坐标（`-32768..32767`）：指针动作使用实际接收窗口客户区坐标，滚轮使用屏幕坐标。越界返回 `validation_failed` / `message_coordinate_out_of_range`，保留原始 `messagePoint`、`messageCoordSpace` 和 `messageCoordinateRange`，已派发原语数为 0；不得截断或夹取坐标。拖拽两端必须在起点接收窗口坐标系内、DOWN 前验证。非零屏幕滚轮越界在唤醒/采帧前拒绝；客户区/子窗口转换可在显式唤醒后失败，必须保留状态变化。零增量滚轮不编码消息。
+- Win32 后台 `action.interact` 的屏幕和顶层客户区输入均为物理像素；DOM/CDP 保持应用专用坐标。后台／原生 Maa 消息同样编码物理像素（`messageCoordinateUnits="physical_pixels"`）：指针使用实际接收窗口客户区，滚轮使用物理屏幕坐标。`clientPoint`、`fromClient` 和 `toClient` 描述发送端编码的物理坐标，不是独立观察到的接收方原生坐标。原始与清理投递使用调用级 PMv2 发送线程上下文；Win32 将受支持的鼠标消息转换为接收方 DPI 单位。Provider 不得预先将这些值缩放为接收方原生逻辑单位。
+- 消息作用域报告 `messageDpiAwareness`、`dpiContextRestored` 和 `messageSequenceCompleted`。进入失败返回 `provider_unavailable` / `message_dpi_context_unavailable`、`dpiContextRestored=null`，且无原始或清理投递。完整序列之后恢复失败返回错误，仍保留 `messageSequenceCompleted=true`、`dispatched=true`、确认计数、`backgroundSafe=false` 和 `verified=false`。序列失败保留原始错误与清理证据；额外的恢复失败记录在 `dpiContextError`。上下文恢复不得丢弃或重试已确认的操作。
+- 请求的视觉比较在 Provider 错误后停止。保留的基准帧返回 `verification.status="not_performed"`；派发已确认时使用 `reason="provider_failed_after_dispatch"`，其他派发失败保留 `reason="action_dispatch_failed"`。两种路径均不得伪造后续帧、视觉变化或已验证结果。
+- 编码消息坐标必须落在有符号 16 位范围（`-32768..32767`）。越界返回 `validation_failed` / `message_coordinate_out_of_range`，保留原始 `messagePoint`、`messageCoordSpace`、`messageCoordinateUnits` 和 `messageCoordinateRange`，已派发原语数为 0；不得截断或夹取坐标。拖拽两端必须在起点接收窗口的物理坐标系内、DOWN 前验证。非零屏幕滚轮越界在唤醒/采帧前拒绝；客户区/子窗口转换可在显式唤醒后失败，必须保留状态变化。零增量滚轮不编码消息。
 - 原动作和清理投递均采样接收窗口最初的线程／进程（`targetIdentityScope="thread_process"`）。身份缺失或变化阻止实际投递，返回 `targetIdentityMatched=false`、`targetIdentityCheckPhase`（`prepare`、`dispatch` 或 `cleanup`）和 `failedPrimitivePostAttempted=false`；实际尝试后队列拒绝返回 `true`。原语尝试数包含被身份检查阻止的调用。采样与 PostMessage 不是原子操作，不证明 HWND 代际。原生 Maa 共享消息序列与释放机制，保留原顶层接收窗口及两消息点击。
 - 消息序列失败时，对已确认按下但未确认松开的输入，按逆序至多追加一次目标窗口释放尝试。清理检查原目标线程／进程，不使用系统输入、不激活目标。`cleanupPrimitiveAttempts` / `cleanupPrimitiveAcknowledgements` 与原动作计数分开；未执行清理时 `cleanupDispatchAcknowledged=null`。`pendingReleaseCount` 统计仍未确认的释放，不表示测得的应用键／按钮状态。清理错误保留在 `cleanupErrors`；清理成功不得清除原错误，也不得设置 `inputStateVerified=true` / `verified=true`。线程／进程身份不证明 HWND 代际。
 - 拖拽坐标始终使用起点接收窗口的客户区，即使终点位于另一子控件之上。失败时使用最后确认的鼠标位置释放。普通 `WM_KEYDOWN` / `WM_KEYUP` 的 context 位为 0，包括 Ctrl+Alt 组合；兼容性和应用接受状态仍须按应用验证。
@@ -59,6 +66,7 @@ Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Ru
 - OCR、图像匹配、UIA 搜索和 `observe.waitFor` 保留捕获路由、可靠性、回退错误、窗口状态及会话观测。内容不存在必须依据 `observationCompleted=true` 且 `observationStatus="not_found"`；窗口缺失、采集/识别失败、属性读取失败或搜索截断不得证明内容不存在。等待条件满足时返回 `conditionVerified=true` 和 `verified=false`，仅证明观察到该条件，不验证原因或此前动作。超时保留 `lastObservation`。同步原生 Provider 调用在返回后检查截止时间，`timeoutMs` 不能强制取消该调用。
 - `observe.snapshot(includeFrameDiff=true)` 必须提供窗口哈希或会话提示。捕获和哈希计算在 Runtime 状态写锁之外执行。首帧或切换目标必须重新建立基线；捕获失败必须清除基线并记录 `frame_capture_failed`。请求的帧采集失败返回错误，并保留已刷新的窗口元数据、`frameObservation` 和 `deltaEvents`；缓存读取不重试截图。所有帧尝试（含失败）计入 `screenshotsStarted`。基线和帧变化始终保持 `verified=false`；尺寸变化返回 `diff=null`，不得伪造像素差分统计。
 - 窗口摘要返回 `windowSummaryComplete`，范围仅限可见且有标题的顶层窗口。枚举失败保留此前摘要和事件；截断摘要不得证明 `window_closed`，此前摘要不完整时的新条目标记为 `window_observed`，不得标记为 `window_opened`。这些事件表示枚举范围内成员变化，不证明窗口实际创建或销毁。未知前台窗口采样标记为不可用/新观察，不得标记为已确认的 `active_window_changed`；后续帧捕获不得刷新此前窗口采样的时间戳。
+- 窗口摘要保留每个窗口的几何可用性和错误。`window_bounds_changed` 要求两个已知矩形；缺失和恢复使用 `window_bounds_unavailable` / `window_bounds_observed`，保持 `verified=false`。成员枚举完整不代表几何完整，几何缺失／恢复不得报告为窗口移动。
 - `observe.start(includeUiaEvents=true)` 必须通过 `windowHandleHash` 或 `hints.windowHandleHash` 指定目标；直接参数优先。订阅仅覆盖该目标的 UIA 子树，不回退到桌面根、不唤醒窗口、不使用系统输入。默认 `includeUiaEvents=false` 不创建事件线程。注册失败返回原始错误、实际 `route="uia-native-events"` 和会话／最小化状态观测，不静默回退。
 - 原生 UIA 注册使用按需创建、进程共享的单个 MTA 线程；全部 Add/Remove 在该线程执行。最多保留 64 个注册目标和 64 条待处理命令，启动及命令确认期限为 2 秒，不能强制中止 COM 调用。启动失败在进程内缓存；健康查询不得另起线程重试。线程在最后一个订阅关闭后仍保留至进程退出；`provider.health` 返回注册／清理状态、`inFlightCommand` 和已停止的线程状态，`heavyProvidersAutoStarted=false` 与已启动的驻留线程状态分开报告。
 - 原生回调仅写入最多 256 条信号的缓冲区，不读取 UIA 树、发送者属性、属性值或 runtime ID。事件为 `uia_structure_changed` / `uia_property_changed`，属性范围为 Name、IsEnabled、IsOffscreen、ValueValue；`eventSource="uia-native"`、时间戳为本机收到回调的时间、`verified=false`。`nativeEventsComplete=false` 和 `propertyValuesCaptured=false` 保持不变；事件到达不证明状态改变，未收到事件也不证明没有变化或内容不存在。溢出计入 `eventsDropped`。
@@ -156,6 +164,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
 
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
+
+自有的隐藏 Win32 DPI 夹具覆盖 PMv2／不感知 DPI 的宿主与目标、物理外框／客户区几何、Maa 最后一行客户区边界、子窗口命中、指针／拖拽／滚轮消息投递及宿主上下文恢复。接收端独立将原生消息点投影回物理屏幕像素。受控失败测试在模拟恢复失败后保留完整派发及原始／清理错误；完成元数据不得覆盖类型化派发进度。这些夹具不得作为真实应用兼容性或严格前台／光标保持验收的通过证据。
 
 原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。原生等待检查信号后的独立预期状态读取、不发事件的变更通过定期复查匹配、无关信号必须超时、保留分页事件，以及 stop／TTL 取消。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消、实时清理健康状态、接收／等待竞态、信号合并和无信号的通知。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
 
