@@ -1,0 +1,1356 @@
+//! Opt-in UIA event registrations with one process-wide MTA registration thread.
+//! Callbacks enqueue bounded signals only; they do not read UIA trees or property values.
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::providers::ProviderError;
+use crate::types::JsonObject;
+
+#[cfg(any(windows, test))]
+use serde_json::{Value, json};
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
+#[cfg(any(windows, test))]
+use std::sync::Mutex;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+#[cfg(any(windows, test))]
+use std::time::Instant;
+
+#[cfg(any(windows, test))]
+const MAX_EVENTS: usize = 256;
+#[cfg(any(windows, test))]
+const MAX_DIAGNOSTICS: usize = 8;
+#[cfg(any(windows, test))]
+const PREPARING: u8 = 0;
+#[cfg(any(windows, test))]
+const ACTIVE: u8 = 1;
+#[cfg(any(windows, test))]
+const CLOSING: u8 = 2;
+#[cfg(any(windows, test))]
+const CLOSED: u8 = 3;
+#[cfg(any(windows, test))]
+const CLEANUP_FAILED: u8 = 4;
+#[cfg(any(windows, test))]
+const FAILED: u8 = 5;
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct EventQueue {
+    events: VecDeque<JsonObject>,
+    dropped: usize,
+}
+
+#[cfg(any(windows, test))]
+struct EventBuffer {
+    id: String,
+    hash: String,
+    expires_at: Instant,
+    cancelled: AtomicBool,
+    phase: AtomicU8,
+    received: AtomicUsize,
+    registration_attempts: AtomicUsize,
+    registration_acknowledgements: AtomicUsize,
+    cleanup_attempts: AtomicUsize,
+    cleanup_acknowledgements: AtomicUsize,
+    pending_handlers: AtomicUsize,
+    diagnostics_dropped: AtomicUsize,
+    diagnostics: Mutex<VecDeque<JsonObject>>,
+    queue: Mutex<EventQueue>,
+}
+
+#[cfg(any(windows, test))]
+impl EventBuffer {
+    fn new(id: String, hash: String, expires_at: Instant) -> Self {
+        Self {
+            id,
+            hash,
+            expires_at,
+            cancelled: AtomicBool::new(false),
+            phase: AtomicU8::new(PREPARING),
+            received: AtomicUsize::new(0),
+            registration_attempts: AtomicUsize::new(0),
+            registration_acknowledgements: AtomicUsize::new(0),
+            cleanup_attempts: AtomicUsize::new(0),
+            cleanup_acknowledgements: AtomicUsize::new(0),
+            pending_handlers: AtomicUsize::new(0),
+            diagnostics_dropped: AtomicUsize::new(0),
+            diagnostics: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(EventQueue::default()),
+        }
+    }
+
+    fn record(&self, kind: &str, mut signal: JsonObject) {
+        if self.is_cancelled() {
+            return;
+        }
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if self.is_cancelled() {
+            return;
+        }
+        signal.insert("type".to_string(), json!(kind));
+        signal.insert("eventSource".to_string(), json!("uia-native"));
+        signal.insert("windowHandleHash".to_string(), json!(self.hash));
+        signal.insert("timestampMs".to_string(), json!(crate::result::now_ms()));
+        signal.insert("verified".to_string(), json!(false));
+        if queue.events.len() == MAX_EVENTS {
+            queue.events.pop_front();
+            queue.dropped = queue.dropped.saturating_add(1);
+        }
+        queue.events.push_back(signal);
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Finish any callback already holding the queue before returning.
+        drop(self.queue.lock());
+    }
+
+    fn is_cancelled(&self) -> bool {
+        if Instant::now() >= self.expires_at {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn diagnostic(&self, error: &ProviderError) {
+        if let Ok(mut diagnostics) = self.diagnostics.lock() {
+            if diagnostics.len() == MAX_DIAGNOSTICS {
+                diagnostics.pop_front();
+                self.diagnostics_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            diagnostics.push_back(
+                json!({
+                    "code": error.code, "message": error.message, "evidence": error.payload,
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            );
+        } else {
+            self.diagnostics_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> JsonObject {
+        let phase = self.phase.load(Ordering::Acquire);
+        let (queued, dropped, queue_available) = match self.queue.lock() {
+            Ok(queue) => (json!(queue.events.len()), json!(queue.dropped), true),
+            Err(_) => (Value::Null, Value::Null, false),
+        };
+        let (errors, diagnostics_available) = match self.diagnostics.lock() {
+            Ok(errors) => (json!(*errors), true),
+            Err(_) => (Value::Null, false),
+        };
+        json!({
+            "eventSource": "uia-native", "scope": "target_subtree",
+            "windowHandleHash": self.hash,
+            "registrationState": match phase {
+                ACTIVE => "active", CLOSING => "closing", CLOSED => "closed",
+                CLEANUP_FAILED => "cleanup_failed", FAILED => "failed", _ => "preparing",
+            },
+            "registrationAttempts": self.registration_attempts.load(Ordering::Relaxed),
+            "registrationAcknowledgements": self.registration_acknowledgements.load(Ordering::Relaxed),
+            "cleanupAttempts": self.cleanup_attempts.load(Ordering::Relaxed),
+            "cleanupAcknowledgements": self.cleanup_acknowledgements.load(Ordering::Relaxed),
+            "pendingHandlerCount": self.pending_handlers.load(Ordering::Relaxed),
+            "callbacksCancelled": self.cancelled.load(Ordering::Acquire),
+            "eventsReceived": self.received.load(Ordering::Relaxed),
+            "eventsQueued": queued, "eventsDropped": dropped,
+            "eventBufferAvailable": queue_available,
+            "diagnostics": errors, "diagnosticsAvailable": diagnostics_available,
+            "diagnosticsDropped": self.diagnostics_dropped.load(Ordering::Relaxed),
+            "maxBufferedEvents": MAX_EVENTS,
+            "nativeEventsComplete": false, "verified": false,
+            "propertyValuesCaptured": false,
+        }).as_object().cloned().unwrap_or_default()
+    }
+
+    fn drain(&self) -> Result<NativeEventBatch, ProviderError> {
+        let events = {
+            let mut queue = self.queue.lock().map_err(|poisoned| {
+                drop(poisoned);
+                let mut error = ProviderError::unavailable("Native UIA event buffer is poisoned.");
+                error
+                    .payload
+                    .insert("nativeUiaEvents".to_string(), json!(self.snapshot()));
+                error
+            })?;
+            std::mem::take(&mut queue.events).into_iter().collect()
+        };
+        Ok(NativeEventBatch {
+            events,
+            status: self.snapshot(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NativeEventBatch {
+    pub events: Vec<JsonObject>,
+    pub status: JsonObject,
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeSubscription {
+    #[cfg(windows)]
+    lease: std::sync::Arc<imp::Lease>,
+}
+
+impl fmt::Debug for NativeSubscription {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("NativeSubscription");
+        #[cfg(windows)]
+        debug.field("session_id", &self.lease.buffer.id);
+        debug.finish_non_exhaustive()
+    }
+}
+
+impl NativeSubscription {
+    pub(crate) fn cancel(&self) {
+        #[cfg(windows)]
+        self.lease.cancel();
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn test_only_lease() -> Self {
+        imp::test_only_lease()
+    }
+
+    pub(crate) fn drain(&self) -> Result<NativeEventBatch, ProviderError> {
+        #[cfg(windows)]
+        {
+            self.lease.buffer.drain()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(unavailable())
+        }
+    }
+
+    pub(crate) fn status(&self) -> JsonObject {
+        #[cfg(windows)]
+        {
+            self.lease.buffer.snapshot()
+        }
+        #[cfg(not(windows))]
+        {
+            unavailable().payload
+        }
+    }
+
+    pub(crate) fn close(&self) -> Result<JsonObject, ProviderError> {
+        #[cfg(windows)]
+        {
+            self.lease.close().map_err(|mut error| {
+                error.payload.insert(
+                    "nativeUiaEvents".to_string(),
+                    serde_json::json!(self.lease.buffer.snapshot()),
+                );
+                error
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(unavailable())
+        }
+    }
+}
+
+pub(crate) fn subscribe(
+    session_id: &str,
+    hash: &str,
+    ttl: Duration,
+) -> Result<NativeSubscription, ProviderError> {
+    #[cfg(windows)]
+    {
+        imp::subscribe(session_id, hash, ttl)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (session_id, hash, ttl);
+        Err(unavailable())
+    }
+}
+
+pub(crate) fn registry_status() -> JsonObject {
+    #[cfg(windows)]
+    {
+        imp::registry_status()
+    }
+    #[cfg(not(windows))]
+    {
+        serde_json::json!({
+            "workerState": "unsupported",
+            "nativeEventsComplete": false,
+            "verified": false,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    }
+}
+
+#[cfg(not(windows))]
+fn unavailable() -> ProviderError {
+    ProviderError::unavailable("Native UIA event subscriptions require Windows.")
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::thread;
+
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomation, IUIAutomationElement, IUIAutomationPropertyChangedEventHandler,
+        IUIAutomationPropertyChangedEventHandler_Impl, IUIAutomationStructureChangedEventHandler,
+        IUIAutomationStructureChangedEventHandler_Impl, StructureChangeType, TreeScope_Subtree,
+        UIA_IsEnabledPropertyId as UIA_IS_ENABLED_PROPERTY_ID,
+        UIA_IsOffscreenPropertyId as UIA_IS_OFFSCREEN_PROPERTY_ID,
+        UIA_NamePropertyId as UIA_NAME_PROPERTY_ID, UIA_PROPERTY_ID,
+        UIA_ValueValuePropertyId as UIA_VALUE_VALUE_PROPERTY_ID,
+    };
+    use windows::core::{Ref, implement};
+
+    use super::*;
+    use crate::providers::uia::{ComGuard, create_automation};
+    use crate::providers::window::find_window_by_hash;
+
+    const MAX_REGISTRATIONS: usize = 64;
+    const MAX_COMMANDS: usize = 64;
+    const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+    const PROPERTIES: [UIA_PROPERTY_ID; 4] = [
+        UIA_NAME_PROPERTY_ID,
+        UIA_IS_ENABLED_PROPERTY_ID,
+        UIA_IS_OFFSCREEN_PROPERTY_ID,
+        UIA_VALUE_VALUE_PROPERTY_ID,
+    ];
+
+    #[implement(IUIAutomationStructureChangedEventHandler)]
+    struct StructureHandler {
+        buffer: Arc<EventBuffer>,
+    }
+
+    impl IUIAutomationStructureChangedEventHandler_Impl for StructureHandler_Impl {
+        fn HandleStructureChangedEvent(
+            &self,
+            _sender: Ref<'_, IUIAutomationElement>,
+            change: StructureChangeType,
+            _runtime_id: *const SAFEARRAY,
+        ) -> windows::core::Result<()> {
+            let mut signal = JsonObject::new();
+            signal.insert(
+                "changeType".to_string(),
+                json!(match change.0 {
+                    0 => "child_added",
+                    1 => "child_removed",
+                    2 => "children_invalidated",
+                    3 => "children_bulk_added",
+                    4 => "children_bulk_removed",
+                    5 => "children_reordered",
+                    _ => "unknown",
+                }),
+            );
+            self.buffer.record("uia_structure_changed", signal);
+            Ok(())
+        }
+    }
+
+    #[implement(IUIAutomationPropertyChangedEventHandler)]
+    struct PropertyHandler {
+        buffer: Arc<EventBuffer>,
+    }
+
+    impl IUIAutomationPropertyChangedEventHandler_Impl for PropertyHandler_Impl {
+        fn HandlePropertyChangedEvent(
+            &self,
+            _sender: Ref<'_, IUIAutomationElement>,
+            property: UIA_PROPERTY_ID,
+            _new_value: &VARIANT,
+        ) -> windows::core::Result<()> {
+            let name = match property {
+                UIA_NAME_PROPERTY_ID => "name",
+                UIA_IS_ENABLED_PROPERTY_ID => "enabled",
+                UIA_IS_OFFSCREEN_PROPERTY_ID => "offscreen",
+                UIA_VALUE_VALUE_PROPERTY_ID => "value",
+                _ => return Ok(()),
+            };
+            let mut signal = JsonObject::new();
+            signal.insert("property".to_string(), json!(name));
+            self.buffer.record("uia_property_changed", signal);
+            Ok(())
+        }
+    }
+
+    struct Registration {
+        element: IUIAutomationElement,
+        structure: Option<IUIAutomationStructureChangedEventHandler>,
+        property: Option<IUIAutomationPropertyChangedEventHandler>,
+        buffer: Arc<EventBuffer>,
+        cleanup_attempted: bool,
+    }
+
+    impl Registration {
+        fn cleanup(&mut self, automation: &IUIAutomation) -> Result<JsonObject, ProviderError> {
+            self.cleanup_attempted = true;
+            self.buffer.cancel();
+            self.buffer.phase.store(CLOSING, Ordering::Release);
+            let mut failures = Vec::new();
+            if let Some(handler) = &self.property {
+                self.buffer.cleanup_attempts.fetch_add(1, Ordering::Relaxed);
+                match unsafe {
+                    automation.RemovePropertyChangedEventHandler(&self.element, handler)
+                } {
+                    Ok(()) => {
+                        self.buffer
+                            .cleanup_acknowledgements
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.property = None;
+                    }
+                    Err(error) => failures.push(native_error("remove_property_handler", error)),
+                }
+            }
+            if let Some(handler) = &self.structure {
+                self.buffer.cleanup_attempts.fetch_add(1, Ordering::Relaxed);
+                match unsafe {
+                    automation.RemoveStructureChangedEventHandler(&self.element, handler)
+                } {
+                    Ok(()) => {
+                        self.buffer
+                            .cleanup_acknowledgements
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.structure = None;
+                    }
+                    Err(error) => failures.push(native_error("remove_structure_handler", error)),
+                }
+            }
+            let pending =
+                usize::from(self.property.is_some()) + usize::from(self.structure.is_some());
+            self.buffer
+                .pending_handlers
+                .store(pending, Ordering::Relaxed);
+            for failure in &failures {
+                self.buffer.diagnostic(failure);
+            }
+            self.buffer.phase.store(
+                if pending == 0 { CLOSED } else { CLEANUP_FAILED },
+                Ordering::Release,
+            );
+            let status = self.buffer.snapshot();
+            if let Some(mut failure) = failures.into_iter().next() {
+                failure
+                    .payload
+                    .insert("nativeUiaEvents".to_string(), json!(status));
+                Err(failure)
+            } else {
+                Ok(status)
+            }
+        }
+    }
+
+    type Reply<T> = mpsc::Sender<Result<T, ProviderError>>;
+
+    enum Command {
+        Subscribe {
+            buffer: Arc<EventBuffer>,
+            reply: Reply<()>,
+        },
+        Close {
+            buffer: Arc<EventBuffer>,
+            reply: Option<Reply<JsonObject>>,
+        },
+    }
+
+    #[derive(Default)]
+    struct Metrics {
+        running: AtomicBool,
+        in_flight: Mutex<Option<(&'static str, Arc<EventBuffer>)>>,
+        registrations: Mutex<Vec<Arc<EventBuffer>>>,
+    }
+
+    impl Metrics {
+        fn update(&self, registrations: &HashMap<String, Registration>) {
+            if let Ok(mut buffers) = self.registrations.lock() {
+                *buffers = registrations
+                    .values()
+                    .map(|registration| Arc::clone(&registration.buffer))
+                    .collect();
+            }
+        }
+
+        fn snapshot(&self) -> JsonObject {
+            let buffers = match self.registrations.lock() {
+                Ok(buffers) => buffers.clone(),
+                Err(_) => {
+                    return json!({
+                        "registrationMetricsAvailable": false,
+                        "retainedRegistrationTargets": null,
+                        "cleanupPendingTargets": null,
+                        "cleanupFailuresAvailable": false,
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                }
+            };
+            let pending = buffers
+                .iter()
+                .filter(|buffer| {
+                    let phase = buffer.phase.load(Ordering::Acquire);
+                    buffer.pending_handlers.load(Ordering::Relaxed) > 0
+                        && (matches!(phase, CLOSING | CLEANUP_FAILED)
+                            || buffer.cancelled.load(Ordering::Acquire))
+                })
+                .count();
+            let failures: Vec<_> = buffers
+                .iter()
+                .filter(|buffer| buffer.phase.load(Ordering::Acquire) == CLEANUP_FAILED)
+                .take(MAX_DIAGNOSTICS)
+                .map(|buffer| buffer.snapshot())
+                .collect();
+            json!({
+                "registrationMetricsAvailable": true,
+                "retainedRegistrationTargets": buffers.len(),
+                "cleanupPendingTargets": pending,
+                "cleanupFailures": failures,
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+        }
+    }
+
+    struct Worker {
+        commands: mpsc::SyncSender<Command>,
+        metrics: Arc<Metrics>,
+    }
+    static WORKER: OnceLock<Result<Worker, ProviderError>> = OnceLock::new();
+
+    struct WorkerLifetime(Arc<Metrics>);
+
+    impl Drop for WorkerLifetime {
+        fn drop(&mut self) {
+            let buffers = self
+                .0
+                .registrations
+                .lock()
+                .map(|buffers| buffers.clone())
+                .unwrap_or_default();
+            for buffer in buffers {
+                buffer.cancel();
+            }
+            if let Ok(in_flight) = self.0.in_flight.lock()
+                && let Some((_, buffer)) = &*in_flight
+            {
+                buffer.cancel();
+            }
+            self.0.running.store(false, Ordering::Release);
+        }
+    }
+
+    fn worker() -> Result<&'static Worker, ProviderError> {
+        WORKER
+            .get_or_init(start_worker)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn start_worker() -> Result<Worker, ProviderError> {
+        let (commands, receive) = mpsc::sync_channel(MAX_COMMANDS);
+        let (ready, initialized) = mpsc::channel();
+        let metrics = Arc::new(Metrics::default());
+        let worker_metrics = Arc::clone(&metrics);
+        thread::Builder::new()
+            .name("wcm-uia-events".to_string())
+            .spawn(move || {
+                let _lifetime = WorkerLifetime(Arc::clone(&worker_metrics));
+                let apartment = match ComGuard::init_mta() {
+                    Ok(apartment) => apartment,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let automation = match create_automation() {
+                    Ok(automation) => automation,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                worker_metrics.running.store(true, Ordering::Release);
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                run_worker(&automation, receive, &worker_metrics);
+                drop(automation);
+                drop(apartment);
+            })
+            .map_err(|error| {
+                ProviderError::unavailable(format!("Start UIA event worker failed: {error}"))
+            })?;
+        initialized
+            .recv_timeout(COMMAND_TIMEOUT)
+            .map_err(|error| {
+                let mut failure = ProviderError::unavailable(format!(
+                    "UIA event worker startup was not acknowledged: {error}"
+                ));
+                failure
+                    .payload
+                    .insert("workerReleasePending".to_string(), json!(true));
+                failure
+            })??;
+        Ok(Worker { commands, metrics })
+    }
+
+    fn native_error(stage: &str, error: windows::core::Error) -> ProviderError {
+        let mut failure = ProviderError::unavailable(format!("UIA event {stage} failed: {error}"));
+        failure
+            .payload
+            .insert("eventStage".to_string(), json!(stage));
+        failure
+            .payload
+            .insert("hresult".to_string(), json!(format!("{:?}", error.code())));
+        failure
+    }
+
+    fn subscribe_native(
+        automation: &IUIAutomation,
+        buffer: &Arc<EventBuffer>,
+    ) -> Result<Registration, ProviderError> {
+        if buffer.is_cancelled() {
+            return Err(ProviderError::unavailable(
+                "UIA event subscription was cancelled or expired before registration.",
+            ));
+        }
+        let hwnd = find_window_by_hash(&buffer.hash).ok_or_else(|| {
+            ProviderError::new(
+                "target_not_found",
+                "UIA event target window is no longer available.",
+                JsonObject::new(),
+            )
+        })?;
+        let element = unsafe { automation.ElementFromHandle(hwnd) }
+            .map_err(|error| native_error("element_from_handle", error))?;
+        Ok(Registration {
+            element,
+            structure: None,
+            property: None,
+            buffer: Arc::clone(buffer),
+            cleanup_attempted: false,
+        })
+    }
+
+    fn add_handlers(
+        automation: &IUIAutomation,
+        registration: &mut Registration,
+    ) -> Result<(), ProviderError> {
+        let buffer = &registration.buffer;
+        if buffer.is_cancelled() {
+            return Err(ProviderError::unavailable("UIA subscription cancelled."));
+        }
+        // Retain even an unconfirmed registration until a removal is acknowledged.
+        let structure: IUIAutomationStructureChangedEventHandler = StructureHandler {
+            buffer: Arc::clone(buffer),
+        }
+        .into();
+        registration.structure = Some(structure.clone());
+        buffer.pending_handlers.store(1, Ordering::Relaxed);
+        buffer.registration_attempts.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            automation.AddStructureChangedEventHandler(
+                &registration.element,
+                TreeScope_Subtree,
+                None,
+                &structure,
+            )
+        }
+        .map_err(|error| native_error("add_structure_handler", error))?;
+        buffer
+            .registration_acknowledgements
+            .fetch_add(1, Ordering::Relaxed);
+        if buffer.is_cancelled() {
+            return Err(ProviderError::unavailable("UIA subscription cancelled."));
+        }
+        let property: IUIAutomationPropertyChangedEventHandler = PropertyHandler {
+            buffer: Arc::clone(buffer),
+        }
+        .into();
+        registration.property = Some(property.clone());
+        buffer.pending_handlers.store(2, Ordering::Relaxed);
+        buffer.registration_attempts.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            automation.AddPropertyChangedEventHandlerNativeArray(
+                &registration.element,
+                TreeScope_Subtree,
+                None,
+                &property,
+                &PROPERTIES,
+            )
+        }
+        .map_err(|error| native_error("add_property_handler", error))?;
+        buffer
+            .registration_acknowledgements
+            .fetch_add(1, Ordering::Relaxed);
+        buffer.phase.store(ACTIVE, Ordering::Release);
+        Ok(())
+    }
+
+    fn run_worker(
+        automation: &IUIAutomation,
+        commands: mpsc::Receiver<Command>,
+        metrics: &Metrics,
+    ) {
+        let mut registrations: HashMap<String, Registration> = HashMap::new();
+        loop {
+            registrations.retain(|_, registration| {
+                if !registration.cleanup_attempted
+                    && (registration.buffer.cancelled.load(Ordering::Acquire)
+                        || Instant::now() >= registration.buffer.expires_at)
+                {
+                    if let Ok(mut in_flight) = metrics.in_flight.lock() {
+                        *in_flight = Some((
+                            "expired_or_cancelled_cleanup",
+                            Arc::clone(&registration.buffer),
+                        ));
+                    }
+                    let retain = registration.cleanup(automation).is_err();
+                    if let Ok(mut in_flight) = metrics.in_flight.lock() {
+                        *in_flight = None;
+                    }
+                    return retain;
+                }
+                true
+            });
+            metrics.update(&registrations);
+            let deadline = registrations
+                .values()
+                .filter(|r| !r.cleanup_attempted)
+                .map(|r| r.buffer.expires_at)
+                .min();
+            let received = match deadline {
+                Some(deadline) => {
+                    commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                }
+                None => commands
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            let command = match received {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Ok(mut in_flight) = metrics.in_flight.lock() {
+                let (stage, buffer) = match &command {
+                    Command::Subscribe { buffer, .. } => ("registering", buffer),
+                    Command::Close { buffer, .. } => ("removing", buffer),
+                };
+                *in_flight = Some((stage, Arc::clone(buffer)));
+            }
+            match command {
+                Command::Subscribe { buffer, reply } => {
+                    let result = if registrations.len() >= MAX_REGISTRATIONS {
+                        Err(ProviderError::unavailable(
+                            "Native UIA registration capacity is exhausted.",
+                        ))
+                    } else if registrations.contains_key(&buffer.id) {
+                        Err(ProviderError::new(
+                            "validation_failed",
+                            "UIA session is already registered.",
+                            JsonObject::new(),
+                        ))
+                    } else {
+                        match subscribe_native(automation, &buffer) {
+                            Err(error) => Err(error),
+                            Ok(mut registration) => {
+                                let mut result = add_handlers(automation, &mut registration);
+                                if result.is_ok() && buffer.is_cancelled() {
+                                    result = Err(ProviderError::unavailable(
+                                        "UIA subscription cancelled during registration.",
+                                    ));
+                                }
+                                if result.is_err() {
+                                    let _ = registration.cleanup(automation);
+                                }
+                                if result.is_ok()
+                                    || buffer.pending_handlers.load(Ordering::Relaxed) > 0
+                                {
+                                    registrations.insert(buffer.id.clone(), registration);
+                                }
+                                result
+                            }
+                        }
+                    };
+                    if let Err(error) = &result {
+                        buffer.cancel();
+                        if buffer.phase.load(Ordering::Acquire) == PREPARING {
+                            buffer.phase.store(FAILED, Ordering::Release);
+                        }
+                        buffer.diagnostic(error);
+                    }
+                    metrics.update(&registrations);
+                    if reply.send(result).is_err() {
+                        buffer.cancel();
+                    }
+                }
+                Command::Close { buffer, reply } => {
+                    let owns_registration = registrations
+                        .get(&buffer.id)
+                        .is_some_and(|registration| Arc::ptr_eq(&registration.buffer, &buffer));
+                    let result = if owns_registration {
+                        let Some(registration) = registrations.get_mut(&buffer.id) else {
+                            continue;
+                        };
+                        if registration.cleanup_attempted && reply.is_none() {
+                            Err(ProviderError::unavailable(
+                                "UIA handler removal remains unacknowledged.",
+                            ))
+                        } else {
+                            registration.cleanup(automation)
+                        }
+                    } else {
+                        if buffer.pending_handlers.load(Ordering::Relaxed) == 0 {
+                            Ok(buffer.snapshot())
+                        } else {
+                            Err(ProviderError::unavailable(
+                                "UIA registration ownership is unavailable; removal is unconfirmed.",
+                            ))
+                        }
+                    };
+                    if owns_registration && buffer.pending_handlers.load(Ordering::Relaxed) == 0 {
+                        registrations.remove(&buffer.id);
+                    }
+                    if buffer.pending_handlers.load(Ordering::Relaxed) == 0 {
+                        buffer.phase.store(CLOSED, Ordering::Release);
+                    }
+                    metrics.update(&registrations);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+            if let Ok(mut in_flight) = metrics.in_flight.lock() {
+                *in_flight = None;
+            }
+        }
+        for registration in registrations.values_mut() {
+            let _ = registration.cleanup(automation);
+        }
+        registrations.retain(|_, registration| {
+            registration.buffer.pending_handlers.load(Ordering::Relaxed) > 0
+        });
+        metrics.update(&registrations);
+    }
+
+    pub(super) struct Lease {
+        pub(super) buffer: Arc<EventBuffer>,
+        commands: mpsc::SyncSender<Command>,
+    }
+
+    impl Lease {
+        pub(super) fn cancel(&self) {
+            self.buffer.cancel();
+            if self.buffer.phase.load(Ordering::Acquire) == CLOSED
+                && self.buffer.pending_handlers.load(Ordering::Relaxed) == 0
+            {
+                return;
+            }
+            if let Err(error) = self.commands.try_send(Command::Close {
+                buffer: Arc::clone(&self.buffer),
+                reply: None,
+            }) {
+                self.buffer.diagnostic(&ProviderError::unavailable(format!(
+                    "UIA cleanup scheduling failed: {error}"
+                )));
+            }
+        }
+
+        pub(super) fn close(&self) -> Result<JsonObject, ProviderError> {
+            self.buffer.cancel();
+            let (reply, receive) = mpsc::channel();
+            self.commands
+                .try_send(Command::Close {
+                    buffer: Arc::clone(&self.buffer),
+                    reply: Some(reply),
+                })
+                .map_err(|error| {
+                    ProviderError::unavailable(format!(
+                        "UIA cleanup command was not queued: {error}"
+                    ))
+                })?;
+            receive.recv_timeout(COMMAND_TIMEOUT).map_err(|error| {
+                ProviderError::unavailable(format!("UIA cleanup was not acknowledged: {error}"))
+            })?
+        }
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_only_lease() -> NativeSubscription {
+        // Lifecycle state only: no UIA worker, target, or native handler is created.
+        let (commands, receive) = mpsc::sync_channel(1);
+        drop(receive);
+        NativeSubscription {
+            lease: Arc::new(Lease {
+                buffer: Arc::new(EventBuffer::new(
+                    "controlled-session".to_string(),
+                    "controlled-window".to_string(),
+                    Instant::now() + Duration::from_secs(30),
+                )),
+                commands,
+            }),
+        }
+    }
+
+    pub(super) fn subscribe(
+        session_id: &str,
+        hash: &str,
+        ttl: Duration,
+    ) -> Result<NativeSubscription, ProviderError> {
+        if ttl.is_zero() {
+            return Err(ProviderError::unavailable(
+                "UIA subscription expired before registration.",
+            ));
+        }
+        let expires_at = Instant::now() + ttl;
+        let worker = worker()?;
+        let buffer = Arc::new(EventBuffer::new(
+            session_id.to_string(),
+            hash.to_string(),
+            expires_at,
+        ));
+        let lease = Arc::new(Lease {
+            buffer: Arc::clone(&buffer),
+            commands: worker.commands.clone(),
+        });
+        let (reply, receive) = mpsc::channel();
+        if let Err(error) = worker.commands.try_send(Command::Subscribe {
+            buffer: Arc::clone(&buffer),
+            reply,
+        }) {
+            buffer.cancel();
+            buffer.phase.store(FAILED, Ordering::Release);
+            let mut failure = ProviderError::unavailable(format!(
+                "UIA registration command was not queued: {error}"
+            ));
+            failure
+                .payload
+                .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
+            return Err(failure);
+        }
+        match receive.recv_timeout(COMMAND_TIMEOUT) {
+            Ok(Ok(())) => Ok(NativeSubscription { lease }),
+            Ok(Err(mut error)) => {
+                error
+                    .payload
+                    .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
+                Err(error)
+            }
+            Err(error) => {
+                buffer.cancel();
+                let mut failure = ProviderError::unavailable(format!(
+                    "UIA registration outcome is unconfirmed: {error}"
+                ));
+                failure
+                    .payload
+                    .insert("registrationOutcomeUnconfirmed".to_string(), json!(true));
+                failure
+                    .payload
+                    .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
+                Err(failure)
+            }
+        }
+    }
+
+    pub(super) fn registry_status() -> JsonObject {
+        let mut status = json!({
+            "threadModel": "process_shared_mta", "maxRegistrationTargets": MAX_REGISTRATIONS,
+            "maxPendingCommands": MAX_COMMANDS, "commandTimeoutMs": COMMAND_TIMEOUT.as_millis(),
+            "workerLifetime": "process", "handlerLifetime": "session_ttl_or_explicit_close",
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        match WORKER.get() {
+            None => {
+                status.insert("workerState".to_string(), json!("not_started"));
+            }
+            Some(Err(error)) => {
+                status.insert("workerState".to_string(), json!("startup_failed"));
+                status.insert("error".to_string(), json!({ "code": error.code, "message": error.message, "evidence": error.payload }));
+            }
+            Some(Ok(worker)) => {
+                let running = worker.metrics.running.load(Ordering::Acquire);
+                status.insert(
+                    "workerState".to_string(),
+                    json!(if running { "running" } else { "stopped" }),
+                );
+                status.insert("workerRestartRequired".to_string(), json!(!running));
+                match worker.metrics.in_flight.lock() {
+                    Ok(in_flight) => {
+                        status.insert("inFlightCommand".to_string(), match &*in_flight {
+                            Some((stage, buffer)) => json!({
+                                "stage": stage, "sessionId": buffer.id, "nativeUiaEvents": buffer.snapshot(),
+                            }),
+                            None => Value::Null,
+                        });
+                    }
+                    Err(_) => {
+                        status.insert("inFlightCommandAvailable".to_string(), json!(false));
+                    }
+                }
+                status.extend(worker.metrics.snapshot());
+            }
+        }
+        status
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn buffer() -> Arc<EventBuffer> {
+            Arc::new(EventBuffer::new(
+                "controlled-session".to_string(),
+                "controlled-window".to_string(),
+                Instant::now() + Duration::from_secs(30),
+            ))
+        }
+
+        #[test]
+        fn com_callbacks_map_signals_without_reading_senders_or_property_values() {
+            let buffer = buffer();
+            let property: IUIAutomationPropertyChangedEventHandler = PropertyHandler {
+                buffer: Arc::clone(&buffer),
+            }
+            .into();
+            for id in PROPERTIES {
+                unsafe {
+                    property.HandlePropertyChangedEvent(
+                        None,
+                        id,
+                        &VARIANT::from("must-not-enter-event-buffer"),
+                    )
+                }
+                .unwrap();
+            }
+            unsafe {
+                property.HandlePropertyChangedEvent(None, UIA_PROPERTY_ID(-1), &VARIANT::default())
+            }
+            .unwrap();
+            let structure: IUIAutomationStructureChangedEventHandler = StructureHandler {
+                buffer: Arc::clone(&buffer),
+            }
+            .into();
+            for change in 0..=6 {
+                unsafe {
+                    structure.HandleStructureChangedEvent(
+                        None,
+                        StructureChangeType(change),
+                        std::ptr::null(),
+                    )
+                }
+                .unwrap();
+            }
+            let batch = buffer.drain().unwrap();
+            assert_eq!(batch.events.len(), 11);
+            let properties: Vec<_> = batch.events[..4]
+                .iter()
+                .map(|event| event["property"].as_str().unwrap())
+                .collect();
+            assert_eq!(properties, ["name", "enabled", "offscreen", "value"]);
+            assert_eq!(batch.events[4]["changeType"], json!("child_added"));
+            assert_eq!(batch.events[10]["changeType"], json!("unknown"));
+            assert!(batch.events.iter().all(|event| {
+                event["eventSource"] == json!("uia-native")
+                    && event["windowHandleHash"] == json!("controlled-window")
+                    && event["verified"] == json!(false)
+                    && !event.contains_key("sender")
+                    && !event.contains_key("newValue")
+                    && !event.contains_key("runtimeId")
+            }));
+            assert!(!json!(batch.events).to_string().contains("must-not-enter"));
+        }
+
+        #[test]
+        fn cleanup_command_rejection_cancels_callbacks_without_claiming_release() {
+            let buffer = buffer();
+            buffer.phase.store(ACTIVE, Ordering::Release);
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            let (commands, receive) = mpsc::sync_channel(1);
+            assert!(
+                commands
+                    .try_send(Command::Close {
+                        buffer: Arc::clone(&buffer),
+                        reply: None,
+                    })
+                    .is_ok()
+            );
+            let lease = Lease {
+                buffer: Arc::clone(&buffer),
+                commands,
+            };
+            assert_eq!(lease.close().unwrap_err().code, "provider_unavailable");
+            let status = buffer.snapshot();
+            assert_eq!(status["callbacksCancelled"], json!(true));
+            assert_eq!(status["pendingHandlerCount"], json!(2));
+            assert_eq!(status["cleanupAcknowledgements"], json!(0));
+            drop(lease);
+            assert_eq!(
+                buffer.snapshot()["diagnostics"].as_array().unwrap().len(),
+                1
+            );
+            drop(receive);
+        }
+
+        #[test]
+        fn only_the_last_lease_clone_schedules_drop_cleanup() {
+            let buffer = buffer();
+            let (commands, receive) = mpsc::sync_channel(1);
+            let subscription = NativeSubscription {
+                lease: Arc::new(Lease {
+                    buffer: Arc::clone(&buffer),
+                    commands,
+                }),
+            };
+            let last = subscription.clone();
+            drop(subscription);
+            assert!(!buffer.cancelled.load(Ordering::Acquire));
+            assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            drop(last);
+            assert!(buffer.cancelled.load(Ordering::Acquire));
+            assert!(matches!(
+                receive.try_recv(),
+                Ok(Command::Close { reply: None, .. })
+            ));
+        }
+
+        #[test]
+        fn cleanup_acknowledgement_reports_the_worker_outcome() {
+            let buffer = buffer();
+            let (commands, receive) = mpsc::sync_channel(1);
+            let subscription = NativeSubscription {
+                lease: Arc::new(Lease {
+                    buffer: Arc::clone(&buffer),
+                    commands,
+                }),
+            };
+            let worker = thread::spawn(move || {
+                let Command::Close {
+                    buffer,
+                    reply: Some(reply),
+                } = receive.recv().unwrap()
+                else {
+                    unreachable!("an explicit close must request an acknowledgement");
+                };
+                buffer.pending_handlers.store(1, Ordering::Relaxed);
+                buffer.phase.store(CLEANUP_FAILED, Ordering::Release);
+                reply
+                    .send(Err(ProviderError::unavailable(
+                        "controlled removal failure",
+                    )))
+                    .unwrap();
+            });
+            let failure = subscription.close().unwrap_err();
+            worker.join().unwrap();
+            assert_eq!(failure.message, "controlled removal failure");
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["registrationState"],
+                json!("cleanup_failed")
+            );
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["pendingHandlerCount"],
+                json!(1)
+            );
+            assert_eq!(failure.payload["nativeUiaEvents"]["verified"], json!(false));
+        }
+
+        #[test]
+        fn cleanup_timeout_retains_pending_handler_state() {
+            let buffer = buffer();
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            let (commands, receive) = mpsc::sync_channel(1);
+            let (finish, finished) = mpsc::channel();
+            let subscription = NativeSubscription {
+                lease: Arc::new(Lease {
+                    buffer: Arc::clone(&buffer),
+                    commands,
+                }),
+            };
+            let worker = thread::spawn(move || {
+                let command = receive.recv().unwrap();
+                // Hold the acknowledgement channel beyond the production close deadline.
+                finished
+                    .recv_timeout(COMMAND_TIMEOUT + Duration::from_secs(1))
+                    .unwrap();
+                drop(command);
+            });
+            let failure = subscription.close().unwrap_err();
+            finish.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(failure.message.contains("not acknowledged"));
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["pendingHandlerCount"],
+                json!(2)
+            );
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["cleanupAcknowledgements"],
+                json!(0)
+            );
+            assert_eq!(
+                failure.payload["nativeUiaEvents"]["callbacksCancelled"],
+                json!(true)
+            );
+        }
+
+        #[test]
+        fn registry_metrics_observe_in_flight_cleanup_without_a_worker_publish() {
+            let buffer = buffer();
+            buffer.phase.store(ACTIVE, Ordering::Release);
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            let metrics = Arc::new(Metrics::default());
+            metrics
+                .registrations
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&buffer));
+            assert_eq!(metrics.snapshot()["cleanupPendingTargets"], json!(0));
+            buffer.phase.store(CLOSING, Ordering::Release);
+            assert_eq!(metrics.snapshot()["cleanupPendingTargets"], json!(1));
+            buffer.phase.store(CLEANUP_FAILED, Ordering::Release);
+            buffer.diagnostic(&ProviderError::unavailable("controlled pending removal"));
+            let status = metrics.snapshot();
+            assert_eq!(
+                status["cleanupFailures"][0]["pendingHandlerCount"],
+                json!(2)
+            );
+            assert_eq!(
+                status["cleanupFailures"][0]["diagnostics"][0]["message"],
+                json!("controlled pending removal")
+            );
+            buffer.pending_handlers.store(0, Ordering::Relaxed);
+            buffer.phase.store(CLOSED, Ordering::Release);
+            assert_eq!(metrics.snapshot()["cleanupPendingTargets"], json!(0));
+            assert_eq!(metrics.snapshot()["cleanupFailures"], json!([]));
+            buffer.phase.store(ACTIVE, Ordering::Release);
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            metrics.running.store(true, Ordering::Release);
+            drop(WorkerLifetime(Arc::clone(&metrics)));
+            assert!(!metrics.running.load(Ordering::Acquire));
+            assert!(buffer.cancelled.load(Ordering::Acquire));
+            assert_eq!(metrics.snapshot()["cleanupPendingTargets"], json!(1));
+            assert_eq!(buffer.snapshot()["cleanupAcknowledgements"], json!(0));
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[path = "uia_events_live_tests.rs"]
+mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer() -> EventBuffer {
+        EventBuffer::new(
+            "test-session".to_string(),
+            "test-window".to_string(),
+            Instant::now() + Duration::from_secs(30),
+        )
+    }
+
+    #[test]
+    fn native_event_queue_is_bounded_and_does_not_verify_target_state() {
+        let buffer = buffer();
+        for number in 0..MAX_EVENTS + 3 {
+            let mut signal = JsonObject::new();
+            signal.insert("number".to_string(), json!(number));
+            buffer.record("uia_structure_changed", signal);
+        }
+        let batch = buffer.drain().unwrap();
+        assert_eq!(batch.events.len(), MAX_EVENTS);
+        assert_eq!(batch.events[0]["number"], json!(3));
+        assert_eq!(batch.status["eventsDropped"], json!(3));
+        assert_eq!(batch.status["eventsReceived"], json!(MAX_EVENTS + 3));
+        assert_eq!(batch.status["nativeEventsComplete"], json!(false));
+        assert!(
+            batch
+                .events
+                .iter()
+                .all(|event| event["verified"] == json!(false))
+        );
+        assert_eq!(buffer.drain().unwrap().events.len(), 0);
+    }
+
+    #[test]
+    fn cancelled_and_expired_subscriptions_ignore_late_callbacks() {
+        let buffer = buffer();
+        buffer.record("uia_structure_changed", JsonObject::new());
+        buffer.cancel();
+        buffer.record("uia_structure_changed", JsonObject::new());
+        assert_eq!(buffer.drain().unwrap().events.len(), 1);
+        let expired = EventBuffer::new("expired".to_string(), "target".to_string(), Instant::now());
+        expired.record("uia_property_changed", JsonObject::new());
+        assert_eq!(expired.drain().unwrap().events.len(), 0);
+        assert_eq!(expired.snapshot()["callbacksCancelled"], json!(true));
+    }
+
+    #[test]
+    fn cleanup_diagnostics_are_bounded_and_preserve_original_failures() {
+        let buffer = buffer();
+        for number in 0..MAX_DIAGNOSTICS + 2 {
+            buffer.diagnostic(&ProviderError::unavailable(format!(
+                "removal {number} failed"
+            )));
+        }
+        buffer.phase.store(CLEANUP_FAILED, Ordering::Release);
+        buffer.pending_handlers.store(1, Ordering::Relaxed);
+        let status = buffer.snapshot();
+        assert_eq!(status["registrationState"], json!("cleanup_failed"));
+        assert_eq!(status["pendingHandlerCount"], json!(1));
+        assert_eq!(
+            status["diagnostics"].as_array().unwrap().len(),
+            MAX_DIAGNOSTICS
+        );
+        assert_eq!(status["diagnosticsDropped"], json!(2));
+        assert_eq!(
+            status["diagnostics"][0]["message"],
+            json!("removal 2 failed")
+        );
+    }
+
+    #[test]
+    fn poisoned_event_queue_preserves_unavailable_buffer_diagnostics() {
+        let buffer = buffer();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _queue = buffer.queue.lock().unwrap();
+            assert_eq!(1, 2, "controlled mutex poison");
+        }));
+        buffer.record("uia_property_changed", JsonObject::new());
+        let failure = buffer.drain().unwrap_err();
+        assert_eq!(failure.code, "provider_unavailable");
+        assert_eq!(
+            failure.payload["nativeUiaEvents"]["eventBufferAvailable"],
+            json!(false)
+        );
+        assert_eq!(
+            failure.payload["nativeUiaEvents"]["eventsQueued"],
+            Value::Null
+        );
+        assert_eq!(failure.payload["nativeUiaEvents"]["verified"], json!(false));
+    }
+}

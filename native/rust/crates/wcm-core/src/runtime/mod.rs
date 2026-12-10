@@ -42,6 +42,7 @@ pub struct ObservationSession {
     pub last_frame_window_hash: Option<String>,
     pub last_frame_observed_at: Option<std::time::Instant>,
     pub screenshots_started: u64,
+    pub(crate) native_uia: Option<crate::providers::uia_events::NativeSubscription>,
 }
 
 impl ObservationSession {
@@ -56,6 +57,12 @@ impl ObservationSession {
             let overflow = self.events.len() - Self::MAX_EVENTS;
             self.events.drain(0..overflow);
             self.dropped_events = self.dropped_events.saturating_add(overflow);
+        }
+    }
+
+    fn cancel_native_subscription(&self) {
+        if let Some(subscription) = &self.native_uia {
+            subscription.cancel();
         }
     }
 }
@@ -191,36 +198,56 @@ impl Runtime {
         }
     }
 
-    fn store_session(&self, session: ObservationSession) {
-        if let Ok(mut guard) = self.state.write() {
-            let now = now_ms();
-            guard.sessions.retain(|_, s| s.expires_at > now);
-            guard.sessions.insert(session.id.clone(), session);
-            while guard.sessions.len() > MAX_SESSIONS {
-                let oldest_id = guard
-                    .sessions
-                    .values()
-                    .min_by_key(|s| (s.expires_at, s.created_at))
-                    .map(|s| s.id.clone());
-                let Some(id) = oldest_id else {
-                    break;
-                };
-                guard.sessions.remove(&id);
+    fn store_session(&self, session: ObservationSession) -> Result<(), Box<ObservationSession>> {
+        let Ok(mut guard) = self.state.write() else {
+            return Err(Box::new(session));
+        };
+        let now = now_ms();
+        guard.sessions.retain(|_, session| {
+            let live = session.expires_at > now;
+            if !live {
+                session.cancel_native_subscription();
+            }
+            live
+        });
+        let new_id = session.id.clone();
+        guard.sessions.insert(new_id.clone(), session);
+        while guard.sessions.len() > MAX_SESSIONS {
+            let oldest_id = guard
+                .sessions
+                .values()
+                .filter(|session| session.id != new_id)
+                .min_by_key(|s| (s.expires_at, s.created_at))
+                .map(|s| s.id.clone());
+            let Some(id) = oldest_id else {
+                break;
+            };
+            if let Some(evicted) = guard.sessions.remove(&id) {
+                evicted.cancel_native_subscription();
             }
         }
+        Ok(())
     }
 
     fn delete_session(&self, session_id: &str) -> bool {
         self.state
             .write()
-            .is_ok_and(|mut guard| guard.sessions.remove(session_id).is_some())
+            .is_ok_and(|mut guard| {
+                let Some(session) = guard.sessions.remove(session_id) else {
+                    return false;
+                };
+                session.cancel_native_subscription();
+                true
+            })
     }
 
     fn live_session(&self, session_id: &str) -> Option<ObservationSession> {
         let mut guard = self.state.write().ok()?;
         let session = guard.sessions.get(session_id)?;
         if now_ms() >= session.expires_at {
-            guard.sessions.remove(session_id);
+            if let Some(expired) = guard.sessions.remove(session_id) {
+                expired.cancel_native_subscription();
+            }
             return None;
         }
         Some(session.clone())
@@ -236,7 +263,9 @@ impl Runtime {
             .get(session_id)
             .is_some_and(|s| now_ms() >= s.expires_at);
         if expired {
-            guard.sessions.remove(session_id);
+            if let Some(expired) = guard.sessions.remove(session_id) {
+                expired.cancel_native_subscription();
+            }
             return None;
         }
         let session = guard.sessions.get_mut(session_id)?;
@@ -746,7 +775,8 @@ mod tests {
             last_frame_window_hash: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
-        });
+            native_uia: None,
+        }).unwrap();
         for i in 0..(MAX_SESSIONS + 5) {
             rt.store_session(ObservationSession {
                 id: format!("s:{i}"),
@@ -765,12 +795,20 @@ mod tests {
                 last_frame_window_hash: None,
                 last_frame_observed_at: None,
                 screenshots_started: 0,
-            });
+                native_uia: None,
+            }).unwrap();
         }
         assert!(rt.live_session("expired").is_none());
         assert!(rt.live_session("s:0").is_none());
         assert!(rt.live_session("s:4").is_none());
         assert!(rt.live_session("s:5").is_some());
         assert!(rt.live_session(&format!("s:{}", MAX_SESSIONS + 4)).is_some());
+        let mut newest = rt.live_session("s:5").unwrap();
+        newest.id = "newest-short-ttl".to_string();
+        newest.expires_at = now + 5_000;
+        rt.store_session(newest).unwrap();
+        assert!(rt.live_session("newest-short-ttl").is_some());
+        assert!(rt.live_session("s:5").is_none());
+        assert_eq!(rt.state.read().unwrap().sessions.len(), MAX_SESSIONS);
     }
 }

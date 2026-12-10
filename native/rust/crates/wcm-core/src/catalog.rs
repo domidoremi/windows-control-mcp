@@ -156,7 +156,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "provider.health",
             title: "Provider Health",
-            description: "Return provider health for core, Win32 probe, agent, Windows host, Maa, and DOM providers.",
+            description: "Return provider health and native UIA registration/cleanup status without starting providers.",
             capability: "provider.health",
             provider: "core",
             risk: ToolRisk::Read,
@@ -176,7 +176,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.start",
             title: "Start Observation",
-            description: "Create a bounded in-memory observation session without screenshot, OCR, or full UIA scan. Requested window enumeration failures are returned; partial summaries are marked.",
+            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -185,6 +185,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "ttlMs": { "type": "number", "minimum": 1000, "maximum": 1800000, "default": 300000 },
+                    "includeUiaEvents": { "type": "boolean", "default": false, "description": "Opt in to native target-subtree signals; no event is not proof of unchanged state." },
+                    "windowHandleHash": { "type": "string", "description": "Explicit native UIA target; overrides hints.windowHandleHash. Required directly or in hints when includeUiaEvents=true." },
                     "hints": { "type": "object", "additionalProperties": true },
                     "includeWindowSummary": { "type": "boolean", "default": true }
                 }),
@@ -194,7 +196,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Requested frame failures return diagnostics and buffered events; frame changes do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Drain opt-in native UIA signals even with refresh=false; no UIA tree scan is added. Frame and event observations do not verify an action. Requested failures retain diagnostics and buffered events.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -213,7 +215,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded request-driven observation events from a cursor. Truncated or failed enumeration must not establish window closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -232,7 +234,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.stop",
             title: "Stop Observation",
-            description: "Release an observation session and its bounded buffers.",
+            description: "Cancel native callbacks and wait for individual handler removals before releasing the session buffers. Unacknowledged cleanup returns diagnostics and retains a live session for explicit retry; TTL and eviction cancel callbacks.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,

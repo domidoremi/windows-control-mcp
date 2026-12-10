@@ -65,6 +65,15 @@ mod tests {
         assert_eq!(tools.len(), 25);
         assert!(tools[0].get("outputSchema").is_some());
         assert!(tools[0].get("annotations").is_some());
+        let observe_start = tools.iter().find(|tool| tool["name"] == "observe.start").unwrap();
+        assert_eq!(
+            observe_start["inputSchema"]["properties"]["includeUiaEvents"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            observe_start["inputSchema"]["properties"]["windowHandleHash"]["type"],
+            json!("string")
+        );
 
         // tools/call health
         assert_eq!(lines[3]["result"]["isError"], json!(false));
@@ -79,6 +88,28 @@ mod tests {
             lines[4]["result"]["structuredContent"]["error"]["code"],
             json!("validation_failed")
         );
+    }
+
+    #[test]
+    fn stdio_native_observation_validates_opt_in_and_target_before_registration() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.start\",\"arguments\":{\"includeUiaEvents\":true,\"includeWindowSummary\":false,\"evidenceLevel\":\"standard\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.start\",\"arguments\":{\"includeUiaEvents\":\"true\",\"windowHandleHash\":\"not-a-target\"}}}\n"
+        );
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 2);
+        for response in responses {
+            assert_eq!(response["result"]["isError"], json!(true));
+            assert_eq!(
+                response["result"]["structuredContent"]["error"]["code"],
+                json!("validation_failed")
+            );
+        }
     }
 
     #[test]

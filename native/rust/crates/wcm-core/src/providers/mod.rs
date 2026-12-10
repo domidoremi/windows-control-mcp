@@ -14,6 +14,7 @@ pub mod maa;
 pub mod ocr;
 pub mod screenshot;
 pub mod uia;
+pub(crate) mod uia_events;
 pub mod vision;
 pub mod wgc;
 pub mod window;

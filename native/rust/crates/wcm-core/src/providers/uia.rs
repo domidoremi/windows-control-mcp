@@ -44,11 +44,21 @@ mod imp {
     const MAX_TRAVERSAL_DEPTH: usize = 24;
     const MAX_TRAVERSAL_QUEUE: usize = 4_000;
 
-    struct ComGuard {
+    pub(crate) struct ComGuard {
         should_uninit: bool,
     }
 
     impl ComGuard {
+        pub(crate) fn init_mta() -> Result<Self, ProviderError> {
+            let guard = Self::init()?;
+            if !guard.should_uninit {
+                return Err(ProviderError::unavailable(
+                    "UIA event registration requires a dedicated MTA thread.",
+                ));
+            }
+            Ok(guard)
+        }
+
         fn init() -> Result<Self, ProviderError> {
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr == S_OK || hr == S_FALSE {
@@ -95,7 +105,7 @@ mod imp {
         }
     }
 
-    fn create_automation() -> Result<IUIAutomation, ProviderError> {
+    pub(crate) fn create_automation() -> Result<IUIAutomation, ProviderError> {
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| ProviderError::unavailable(format!("CoCreateInstance(CUIAutomation) failed: {e}")))
     }
@@ -1162,6 +1172,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{uia_find, uia_invoke, uia_scroll, uia_select, uia_set_value};
+
+#[cfg(windows)]
+pub(crate) use imp::{ComGuard, create_automation};
 
 #[cfg(not(windows))]
 pub fn uia_find(
