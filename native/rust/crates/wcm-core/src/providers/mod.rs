@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 use crate::types::JsonObject;
 
 pub mod clipboard;
+pub mod dom;
 pub mod input;
+pub mod maa;
 pub mod screenshot;
 pub mod uia;
 pub mod window;

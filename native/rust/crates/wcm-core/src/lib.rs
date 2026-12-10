@@ -1,6 +1,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod admin;
+pub mod audit;
 pub mod catalog;
+pub mod exec;
+pub mod plan;
 pub mod providers;
 pub mod result;
 pub mod runtime;
@@ -217,5 +221,146 @@ mod tests {
         );
         assert_eq!(uia_missing.get("ok"), Some(&json!(false)));
         assert_eq!(uia_missing["error"]["code"], json!("target_not_found"));
+    }
+
+    #[test]
+    fn phase3_maa_plan_workflow_idempotency_audit_and_dom_boundaries() {
+        // Maa client coordinate validation
+        assert!(providers::maa::validate_client_point(10, 10, 0, 0, 100, 100));
+        assert!(!providers::maa::validate_client_point(-1, 10, 0, 0, 100, 100));
+        assert!(!providers::maa::validate_client_point(100, 10, 0, 0, 100, 100));
+        assert!(!providers::maa::validate_client_point(0, 0, 0, 0, 0, 0));
+
+        let temp_dir = std::env::temp_dir().join(format!("wcm-rust-test-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
+            "dev-auto".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(),
+            "1".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_MAA_MODE".to_string(),
+            "mock".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            temp_dir.display().to_string(),
+        );
+        let runtime = Runtime::new(env);
+
+        // DOM unconfigured returns provider_unavailable
+        let dom_res = runtime.run_tool("dom.find", &json!({ "selector": "#btn" }));
+        assert_eq!(dom_res.get("ok"), Some(&json!(false)));
+        assert_eq!(dom_res["error"]["code"], json!("provider_unavailable"));
+
+        // Maa mock dry-run & blocked unsafe action
+        let maa_ok = runtime.run_tool(
+            "maa.run",
+            &json!({
+                "pipeline": { "step1": { "action": "Click" } },
+                "dryRun": true
+            }),
+        );
+        assert_eq!(maa_ok.get("ok"), Some(&json!(true)));
+        let maa_blocked = runtime.run_tool(
+            "maa.run",
+            &json!({
+                "pipeline": { "bad": { "action": "Shell" } },
+                "dryRun": true
+            }),
+        );
+        assert_eq!(maa_blocked.get("ok"), Some(&json!(false)));
+        assert_eq!(maa_blocked["error"]["code"], json!("permission_boundary"));
+
+        // automation.step dryRun -> deterministic planId -> expectedPlanId mismatch -> execute -> idempotency replay
+        let step_args = json!({
+            "resolve": {
+                "kind": "point",
+                "bounds": { "left": 5, "top": 5, "width": 20, "height": 20 }
+            },
+            "action": { "type": "preview" },
+            "dryRun": true
+        });
+        let dry1 = runtime.run_tool("automation.step", &step_args);
+        assert_eq!(dry1.get("ok"), Some(&json!(true)));
+        let pid1 = dry1["data"]["planId"].as_str().unwrap().to_string();
+        let dry2 = runtime.run_tool("automation.step", &step_args);
+        assert_eq!(dry2["data"]["planId"].as_str().unwrap(), pid1);
+
+        let mismatch = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "bounds": { "left": 5, "top": 5, "width": 20, "height": 20 }
+                },
+                "action": { "type": "preview" },
+                "expectedPlanId": "plan_wrong"
+            }),
+        );
+        assert_eq!(mismatch.get("ok"), Some(&json!(false)));
+        assert_eq!(mismatch["error"]["code"], json!("validation_failed"));
+
+        let exec1 = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "bounds": { "left": 5, "top": 5, "width": 20, "height": 20 }
+                },
+                "action": { "type": "preview" },
+                "expectedPlanId": pid1,
+                "idempotencyKey": "k-step-1"
+            }),
+        );
+        assert_eq!(exec1.get("ok"), Some(&json!(true)));
+        let replay = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "bounds": { "left": 5, "top": 5, "width": 20, "height": 20 }
+                },
+                "action": { "type": "preview" },
+                "expectedPlanId": pid1,
+                "idempotencyKey": "k-step-1"
+            }),
+        );
+        assert_eq!(replay.get("ok"), Some(&json!(true)));
+        assert_eq!(replay["data"]["replayed"], json!(true));
+
+        // workflow.run + audit.query
+        let wf = runtime.run_tool(
+            "workflow.run",
+            &json!({
+                "steps": [
+                    { "tool": "health", "arguments": {} },
+                    { "tool": "observe.start", "arguments": { "ttlMs": 5000 } }
+                ],
+                "idempotencyKey": "wf-1"
+            }),
+        );
+        assert_eq!(wf.get("ok"), Some(&json!(true)));
+        assert_eq!(wf["data"]["stepsRun"], json!(2));
+
+        let audit_res = runtime.run_tool(
+            "audit.query",
+            &json!({ "action": "workflow.run", "idempotencyKey": "wf-1" }),
+        );
+        assert_eq!(audit_res.get("ok"), Some(&json!(true)));
+        assert_eq!(audit_res["data"]["count"], json!(1));
+
+        // admin.request
+        let adm = runtime.run_tool(
+            "admin.request",
+            &json!({ "action": "restart-service", "reason": "test" }),
+        );
+        assert_eq!(adm.get("ok"), Some(&json!(true)));
+        assert_eq!(adm["data"]["elevated"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
