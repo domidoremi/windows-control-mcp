@@ -31,3 +31,35 @@ func TestNativeMaaFindWindowValidationAndRepeatedLookup(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeMaaValidateClientPoint(t *testing.T) {
+	rect := nativeRect{left: 0, top: 0, right: 800, bottom: 600}
+	cases := []struct {
+		name string
+		pt   nativePoint
+		rect nativeRect
+		want bool
+	}{
+		{name: "origin inside", pt: nativePoint{x: 0, y: 0}, rect: rect, want: true},
+		{name: "center inside", pt: nativePoint{x: 400, y: 300}, rect: rect, want: true},
+		{name: "max inside corner", pt: nativePoint{x: 799, y: 599}, rect: rect, want: true},
+		{name: "negative x outside", pt: nativePoint{x: -1, y: 10}, rect: rect, want: false},
+		{name: "negative y outside (titlebar)", pt: nativePoint{x: 10, y: -5}, rect: rect, want: false},
+		{name: "right edge exclusive", pt: nativePoint{x: 800, y: 10}, rect: rect, want: false},
+		{name: "bottom edge exclusive", pt: nativePoint{x: 10, y: 600}, rect: rect, want: false},
+		{name: "empty client rect", pt: nativePoint{x: 0, y: 0}, rect: nativeRect{}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nativeMaaValidateClientPoint(tc.pt, tc.rect); got != tc.want {
+				t.Fatalf("nativeMaaValidateClientPoint(%+v, %+v) = %v, want %v", tc.pt, tc.rect, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNativeMaaScreenToClientPointInvalidHandle(t *testing.T) {
+	if _, _, err := nativeMaaScreenToClientPoint(0, JSONObject{"x": 10, "y": 20}); err == nil {
+		t.Fatalf("expected error for zero HWND")
+	}
+}

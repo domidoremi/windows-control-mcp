@@ -3,6 +3,7 @@
 package core
 
 import (
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
@@ -11,8 +12,10 @@ import (
 )
 
 var (
-	procPostMessageW = user32.NewProc("PostMessageW")
-	procPrintWindow  = user32.NewProc("PrintWindow")
+	procPostMessageW   = user32.NewProc("PostMessageW")
+	procPrintWindow    = user32.NewProc("PrintWindow")
+	procScreenToClient = user32.NewProc("ScreenToClient")
+	procGetClientRect  = user32.NewProc("GetClientRect")
 )
 
 const (
@@ -283,17 +286,42 @@ func nativeMaaPrintWindowPNG(hwnd uintptr, width int, height int, outputPath str
 }
 
 func nativeMaaClick(target JSONObject) (JSONObject, error) {
-	hwnd, _, err := nativeMaaTargetWindow(target, "click")
+	hwnd, windowHandleHash, err := nativeMaaTargetWindow(target, "click")
 	if err != nil {
 		return nil, err
 	}
 	point := maaCenterOfBounds(objectValue(target["bounds"]))
-	x := int(numberValue(point["x"], 0))
-	y := int(numberValue(point["y"], 0))
-	down, _, _ := procPostMessageW.Call(hwnd, nativeWMLButtonDown, nativeMKLButton, nativeMaaLParam(x, y))
-	up, _, _ := procPostMessageW.Call(hwnd, nativeWMLButtonUp, 0, nativeMaaLParam(x, y))
+	clientPt, clientRect, err := nativeMaaScreenToClientPoint(hwnd, point)
+	if err != nil {
+		return nil, nativeMaaProviderUnavailable(err.Error(), windowHandleHash, JSONObject{
+			"action": "click",
+			"point":  point,
+		})
+	}
+	clientPoint := JSONObject{"x": int(clientPt.x), "y": int(clientPt.y)}
+	if !nativeMaaValidateClientPoint(clientPt, clientRect) {
+		return nil, &maaProviderError{
+			code:    "validation_failed",
+			message: "Maa native click point falls outside the target window client area.",
+			evidence: JSONObject{
+				"binding":           "go-win32",
+				"mode":              "native",
+				"action":            "click",
+				"targetId":          target["targetId"],
+				"point":             point,
+				"clientPoint":       clientPoint,
+				"clientBounds":      nativeBounds(clientRect),
+				"pointerMoved":      false,
+				"foregroundChanged": false,
+				"rawHandleRedacted": true,
+			},
+		}
+	}
+	lParam := nativeMaaLParam(int(clientPt.x), int(clientPt.y))
+	down, _, _ := procPostMessageW.Call(hwnd, nativeWMLButtonDown, nativeMKLButton, lParam)
+	up, _, _ := procPostMessageW.Call(hwnd, nativeWMLButtonUp, 0, lParam)
 	if down == 0 || up == 0 {
-		return nil, nativeMaaPermissionBoundary("Maa native PostMessage click was rejected by the target window.", target, JSONObject{"point": point})
+		return nil, nativeMaaPermissionBoundary("Maa native PostMessage click was rejected by the target window.", target, JSONObject{"point": point, "clientPoint": clientPoint})
 	}
 	return JSONObject{
 		"route":             "maa",
@@ -304,7 +332,30 @@ func nativeMaaClick(target JSONObject) (JSONObject, error) {
 		"foregroundChanged": false,
 		"win32Message":      nativeMaaInputMessageRoute,
 		"point":             point,
+		"clientPoint":       clientPoint,
 	}, nil
+}
+
+func nativeMaaScreenToClientPoint(hwnd uintptr, screenPoint JSONObject) (nativePoint, nativeRect, error) {
+	pt := nativePoint{
+		x: int32(int(numberValue(screenPoint["x"], 0))),
+		y: int32(int(numberValue(screenPoint["y"], 0))),
+	}
+	if ok, _, _ := procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt))); ok == 0 {
+		return nativePoint{}, nativeRect{}, fmt.Errorf("ScreenToClient failed for Maa native click target")
+	}
+	var clientRect nativeRect
+	if ok, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&clientRect))); ok == 0 {
+		return nativePoint{}, nativeRect{}, fmt.Errorf("GetClientRect failed for Maa native click target")
+	}
+	return pt, clientRect, nil
+}
+
+func nativeMaaValidateClientPoint(pt nativePoint, clientRect nativeRect) bool {
+	if clientRect.right <= clientRect.left || clientRect.bottom <= clientRect.top {
+		return false
+	}
+	return pt.x >= clientRect.left && pt.x < clientRect.right && pt.y >= clientRect.top && pt.y < clientRect.bottom
 }
 
 func nativeMaaScroll(target JSONObject, direction string, amount int) (JSONObject, error) {
