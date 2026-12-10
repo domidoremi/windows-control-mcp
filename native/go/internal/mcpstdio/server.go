@@ -53,14 +53,14 @@ func (server *Server) handle(id any, method string, params map[string]any) map[s
 			},
 			"serverInfo": map[string]any{
 				"name":    "windows-control-mcp-native-go",
-				"version": "0.1.0",
+				"version": core.ServerVersion,
 			},
 		})
 	case "ping":
 		return successResponse(id, map[string]any{})
 	case "tools/list":
 		tools := []map[string]any{}
-		for _, tool := range core.ListMCPToolDefinitions(core.RuntimeEnvFromOS()) {
+		for _, tool := range server.runtime.ListMCPTools() {
 			tools = append(tools, toMCPTool(tool))
 		}
 		return successResponse(id, map[string]any{"tools": tools})

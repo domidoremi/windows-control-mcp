@@ -134,6 +134,7 @@ const screenshotMinIntervalMS int64 = 1000
 const maxIdempotencyKeys = 100
 const automationStepReplayPrefix = "automation.step:"
 const workflowRunReplayPrefix = "workflow.run:"
+const ServerVersion = "0.1.1"
 
 type Runtime struct {
 	mu                        sync.RWMutex
@@ -292,6 +293,10 @@ func (runtime *Runtime) ListTools() []ToolDefinition {
 	return ListVisibleToolDefinitions(runtime.env)
 }
 
+func (runtime *Runtime) ListMCPTools() []ToolDefinition {
+	return ListMCPToolDefinitions(runtime.env)
+}
+
 func (runtime *Runtime) RunTool(name string, rawArgs any) JSONObject {
 	startedAt := NowMS()
 	tool, ok := ToolByName[name]
@@ -338,7 +343,7 @@ func (runtime *Runtime) health(tool ToolDefinition, startedAt int64) JSONObject 
 	}
 	return Success(tool, startedAt, JSONObject{
 		"name":                  "windows-control-mcp",
-		"version":               "0.1.0",
+		"version":               ServerVersion,
 		"nativeRuntime":         "go",
 		"pid":                   os.Getpid(),
 		"platform":              runtimeGOOS(),

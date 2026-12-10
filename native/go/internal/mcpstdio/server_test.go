@@ -68,6 +68,39 @@ func TestToolsCallValidatesVisibleToolInputSchema(t *testing.T) {
 	}
 }
 
+func TestToolsListUsesRuntimeEnvAndServerVersion(t *testing.T) {
+	t.Setenv("WINDOWS_CONTROL_MCP_PROFILE", "manual")
+	t.Setenv("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY", "0")
+
+	server := New(core.NewRuntime(core.RuntimeEnv{
+		"WINDOWS_CONTROL_MCP_PROFILE":            "desktop-auto",
+		"WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY": "1",
+	}), nil, nil)
+
+	initResp := server.handle(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	initResult, _ := initResp["result"].(map[string]any)
+	serverInfo, _ := initResult["serverInfo"].(map[string]any)
+	if serverInfo["version"] != core.ServerVersion {
+		t.Fatalf("serverInfo.version = %v, want %q", serverInfo["version"], core.ServerVersion)
+	}
+
+	listResp := server.handle(2, "tools/list", map[string]any{})
+	listResult, _ := listResp["result"].(map[string]any)
+	tools, _ := listResult["tools"].([]map[string]any)
+	names := map[string]bool{}
+	for _, tool := range tools {
+		if name, ok := tool["name"].(string); ok {
+			names[name] = true
+		}
+	}
+	if !names["window.focus"] {
+		t.Fatalf("expected desktop-auto tool window.focus in tools/list from runtime env; got %d tools", len(names))
+	}
+	if !names["audit.query"] {
+		t.Fatalf("expected audit.query in tools/list from runtime env; got %d tools", len(names))
+	}
+}
+
 func TestToolsCallKeepsHiddenToolsBehindCapabilityGate(t *testing.T) {
 	server := New(core.NewRuntime(core.RuntimeEnv{}), nil, nil)
 	response := server.handle(1, "tools/call", map[string]any{
