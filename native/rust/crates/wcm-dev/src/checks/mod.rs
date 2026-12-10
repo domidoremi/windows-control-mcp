@@ -1,0 +1,187 @@
+mod client_config;
+mod publication;
+mod toml_parse;
+mod workspace;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::client_entry::{
+    EntrypointInspection, absolutize, default_root, resolve_cargo_command,
+};
+use crate::install::ClientTargetInfo;
+
+pub use client_config::check_client_config;
+pub use publication::check_publication;
+pub use toml_parse::parse_codex_toml_entry;
+pub use workspace::check_workspace;
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Issue {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl Issue {
+    fn new(code: &str, message: &str, details: Option<Value>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            details,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CargoWorkspaceSummary {
+    pub path: String,
+    pub exists: bool,
+    pub members_present: Vec<String>,
+    pub missing_members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSummary {
+    pub expected_tool_count: usize,
+    pub actual_tool_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCheckResult {
+    pub ok: bool,
+    pub project_root: String,
+    pub architecture: String,
+    pub cargo_workspace: CargoWorkspaceSummary,
+    pub catalog: CatalogSummary,
+    pub client_entrypoint: EntrypointInspection,
+    pub forbidden_legacy_paths: Vec<String>,
+    pub legacy_paths_present: Vec<String>,
+    pub issue_count: usize,
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoreEntry {
+    pub path: String,
+    pub ignored: bool,
+    pub pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationCheckResult {
+    pub ok: bool,
+    pub project_root: String,
+    pub architecture: String,
+    pub tracked_docs: Vec<String>,
+    pub expected_tracked_docs: Vec<String>,
+    pub tracked_internal_paths: Vec<String>,
+    pub ignored_paths: Vec<IgnoreEntry>,
+    pub required_ignored_paths: Vec<String>,
+    pub legacy_workspace_paths: Vec<String>,
+    pub client_entrypoint: EntrypointInspection,
+    pub issue_count: usize,
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClientConfigOptions {
+    pub root: Option<PathBuf>,
+    pub client: String,
+    pub config_path: Option<PathBuf>,
+    pub entrypoint_path: Option<PathBuf>,
+    pub expected_profile: Option<String>,
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextAction {
+    pub action: String,
+    pub command: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientConfigCheckResult {
+    pub ok: bool,
+    pub strict: bool,
+    pub project_root: String,
+    pub runtime: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub config_path: String,
+    pub client_target: ClientTargetInfo,
+    pub server_entry: EntrypointInspection,
+    pub config_exists: bool,
+    pub config_status: String,
+    pub has_windows_control_mcp: bool,
+    pub automation_profile: Option<String>,
+    pub issue_count: usize,
+    pub issues: Vec<Issue>,
+    pub next_actions: Vec<NextAction>,
+    pub expected_entry: Value,
+    pub observed_entry: Option<Value>,
+}
+
+
+pub fn run_smoke_command(root: Option<&Path>, smoke_args: &[String]) -> Result<i32, String> {
+    let base_root = match root {
+        Some(path) if !path.as_os_str().is_empty() => absolutize(path),
+        _ => default_root(),
+    };
+    let manifest_path = base_root.join("native").join("rust").join("Cargo.toml");
+
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling_name = if cfg!(windows) {
+            "windows-control-smoke.exe"
+        } else {
+            "windows-control-smoke"
+        };
+        let sibling = dir.join(sibling_name);
+        if sibling.is_file() {
+            let status = Command::new(&sibling)
+                .args(smoke_args)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|err| format!("spawn {}: {err}", sibling.display()))?;
+            return Ok(status.code().unwrap_or(1));
+        }
+    }
+
+    let (cargo_cmd, _) = resolve_cargo_command();
+    let mut cmd = Command::new(cargo_cmd);
+    cmd.args([
+        "run",
+        "--quiet",
+        "--manifest-path",
+        &manifest_path.to_string_lossy(),
+        "--bin",
+        "windows-control-smoke",
+        "--",
+    ]);
+    cmd.args(smoke_args);
+    let status = cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|err| format!("spawn cargo smoke-run: {err}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+

@@ -1,0 +1,455 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde_json::{Value, json};
+
+use crate::providers::{clipboard, dom, input, screenshot, window};
+use crate::result::{failure, now_ms, success, trace_id};
+use crate::types::{JsonObject, ToolDefinition};
+
+use super::{Runtime, SCREENSHOT_MIN_INTERVAL_MS, extract_xy};
+
+impl Runtime {
+    pub(super) fn window_list(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let include_untitled = args
+            .get("includeUntitled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match window::window_list(limit, include_untitled) {
+            Ok(payload) => {
+                let windows = payload
+                    .get("windows")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let count = payload.get("count").cloned().unwrap_or_else(|| json!(0));
+                let mut data = JsonObject::new();
+                data.insert("windows".to_string(), windows);
+                data.insert("count".to_string(), count);
+                data.insert("limitedTo".to_string(), json!(limit));
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("rawHandlesRedacted".to_string(), json!(true));
+                ev.insert("boundsProvider".to_string(), json!("rust-win32"));
+                ev.insert("mode".to_string(), json!("rust-win32"));
+                ev.insert("windowsStatus".to_string(), json!("available"));
+                ev.insert("hostTransport".to_string(), json!("in-process"));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("nativeHostRoute".to_string(), json!(true));
+                ev.insert("limit".to_string(), json!(limit));
+                ev.insert("includeUntitled".to_string(), json!(include_untitled));
+                success(tool, started_at, data, ev)
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Run this tool on Windows with the Rust in-process Windows provider.",
+            ),
+        }
+    }
+
+    pub(super) fn window_active(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
+        match window::window_active() {
+            Ok(payload) => {
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("mode".to_string(), json!("rust-win32"));
+                ev.insert("hostTransport".to_string(), json!("in-process"));
+                ev.insert("windowsStatus".to_string(), json!("available"));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("nativeHostRoute".to_string(), json!(true));
+                success(tool, started_at, payload, ev)
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Run this tool on Windows with the Rust in-process Windows provider.",
+            ),
+        }
+    }
+
+    pub(super) fn window_focus(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        let hash = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if hash.is_empty() {
+            return self.validation_failure(tool, started_at, "window.focus requires windowHandleHash.");
+        }
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match window::window_focus(hash) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("windowHandleHash".to_string(), json!(hash));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => {
+                let next = if err.code == "intrusive_fallback_required" {
+                    "Run window.restore before retrying window.focus."
+                } else {
+                    "Run window.list to obtain a valid windowHandleHash."
+                };
+                self.windows_provider_failure(tool, started_at, &err, next)
+            }
+        }
+    }
+
+    pub(super) fn window_restore(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let hash = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if hash.is_empty() {
+            return self.validation_failure(tool, started_at, "window.restore requires windowHandleHash.");
+        }
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match window::window_restore(hash) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("windowHandleHash".to_string(), json!(hash));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Run window.list to obtain a valid windowHandleHash.",
+            ),
+        }
+    }
+
+    pub(super) fn clipboard_get(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let include_text = args
+            .get("includeText")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_chars = args
+            .get("maxChars")
+            .and_then(Value::as_u64)
+            .unwrap_or(200_000)
+            .min(200_000) as usize;
+        match clipboard::clipboard_get(max_chars, include_text) {
+            Ok(payload) => {
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("mode".to_string(), json!("rust-win32"));
+                ev.insert("hostTransport".to_string(), json!("in-process"));
+                ev.insert("includeText".to_string(), json!(include_text));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("nativeHostRoute".to_string(), json!(true));
+                success(tool, started_at, payload, ev)
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Verify clipboard access on Windows and retry.",
+            ),
+        }
+    }
+
+    pub(super) fn clipboard_set(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            let mut ev = JsonObject::new();
+            ev.insert("provider".to_string(), json!("windows-rust"));
+            ev.insert("wroteText".to_string(), json!(false));
+            ev.insert("nativeRuntime".to_string(), json!("rust"));
+            return failure(
+                tool,
+                started_at,
+                "validation_failed",
+                "clipboard.set requires string text.",
+                "Pass a string text argument.",
+                ev,
+                false,
+            );
+        };
+        match clipboard::clipboard_set(text) {
+            Ok(payload) => {
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("mode".to_string(), json!("rust-win32"));
+                ev.insert("hostTransport".to_string(), json!("in-process"));
+                ev.insert("wroteText".to_string(), json!(true));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("nativeHostRoute".to_string(), json!(true));
+                success(tool, started_at, payload, ev)
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Verify clipboard access on Windows and retry.",
+            ),
+        }
+    }
+
+    pub(super) fn pointer_move(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let Some((x, y)) = extract_xy(args) else {
+            return self.validation_failure(tool, started_at, "pointer.move requires numeric x and y.");
+        };
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match input::pointer_move(x, y) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("x".to_string(), json!(x));
+                data.insert("y".to_string(), json!(y));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Check provider.health for Windows availability, then retry with visible screen coordinates.",
+            ),
+        }
+    }
+
+    pub(super) fn pointer_click(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let Some((x, y)) = extract_xy(args) else {
+            return self.validation_failure(tool, started_at, "pointer.click requires numeric x and y.");
+        };
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match input::pointer_click(x, y) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("x".to_string(), json!(x));
+                data.insert("y".to_string(), json!(y));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Check provider.health for Windows availability, then retry with visible screen coordinates.",
+            ),
+        }
+    }
+
+    pub(super) fn input_type(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+        if text.is_empty() {
+            return self.validation_failure(tool, started_at, "input.type requires non-empty text.");
+        }
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match input::keyboard_type(text) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("textLength".to_string(), json!(text.len()));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Focus the target control through a trusted profile, then retry keyboard fallback.",
+            ),
+        }
+    }
+
+    pub(super) fn input_key(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        let key = args
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if key.is_empty() {
+            return self.validation_failure(tool, started_at, "input.key requires key.");
+        }
+        if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            return blocked;
+        }
+        match input::keyboard_key(key) {
+            Ok(payload) => {
+                let mut data = JsonObject::new();
+                data.insert("action".to_string(), Value::Object(payload.clone()));
+                data.insert("key".to_string(), json!(key));
+                success(tool, started_at, data, self.intrusive_action_evidence(&payload))
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Focus the target control through a trusted profile, then retry keyboard fallback.",
+            ),
+        }
+    }
+
+    pub(super) fn screenshot_capture(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        let now = now_ms();
+        let last = self.last_screenshot_timestamp();
+        let bypass_throttle = self
+            .env
+            .get("WINDOWS_CONTROL_MCP_DISABLE_SCREENSHOT_THROTTLE")
+            .is_some_and(|v| v == "1");
+        if !bypass_throttle && last > 0 && now.saturating_sub(last) < SCREENSHOT_MIN_INTERVAL_MS {
+            let mut ev = JsonObject::new();
+            ev.insert("provider".to_string(), json!("windows-rust"));
+            ev.insert("minIntervalMs".to_string(), json!(SCREENSHOT_MIN_INTERVAL_MS));
+            ev.insert("nativeRuntime".to_string(), json!("rust"));
+            return failure(
+                tool,
+                started_at,
+                "budget_exceeded",
+                "screenshot.capture is throttled to at most once per second.",
+                "Wait briefly before requesting another screenshot.",
+                ev,
+                true,
+            );
+        }
+
+        let include_pixels = args
+            .get("includePixels")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut window_hash = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if window_hash.is_empty()
+            && let Some(target_id) = args.get("targetId").and_then(Value::as_str)
+            && let Some(target) = self.get_target(target_id)
+        {
+            if target.get("route").and_then(Value::as_str) == Some("dom") {
+                let runtime_dir = crate::audit::runtime_dir(&self.env);
+                let out_path = runtime_dir
+                    .join("screenshots")
+                    .join(format!("dom_{}.png", trace_id()));
+                return match dom::dom_screenshot(&target, &out_path) {
+                    Ok(mut payload) => {
+                        self.set_last_screenshot_timestamp(now_ms());
+                        if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
+                            payload.insert(
+                                "pngBase64".to_string(),
+                                json!(BASE64_STANDARD.encode(&bytes)),
+                            );
+                        }
+                        let mut ev = JsonObject::new();
+                        ev.insert("provider".to_string(), json!("dom"));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        success(tool, started_at, payload, ev)
+                    }
+                    Err(err) => self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &err,
+                        "Verify CDP page connection and retry.",
+                    ),
+                };
+            }
+            if let Some(h) = target.get("windowHandleHash").and_then(Value::as_str) {
+                window_hash = h.to_string();
+            }
+        }
+        if window_hash.is_empty()
+            && let Ok(active) = window::window_active()
+            && let Some(h) = active
+                .get("active")
+                .and_then(|a| a.get("handleHash"))
+                .and_then(Value::as_str)
+        {
+            window_hash = h.to_string();
+        }
+        if window_hash.is_empty() {
+            return self.validation_failure(
+                tool,
+                started_at,
+                "screenshot.capture requires windowHandleHash, targetId, or an active foreground window.",
+            );
+        }
+
+        let runtime_dir = self
+            .env
+            .get("WINDOWS_CONTROL_MCP_RUNTIME_DIR")
+            .cloned()
+            .unwrap_or_else(|| std::env::temp_dir().join("windows-control-mcp").display().to_string());
+        let out_path = std::path::PathBuf::from(runtime_dir)
+            .join("screenshots")
+            .join(format!("shot_{}.png", trace_id()));
+
+        match screenshot::screenshot_capture(&window_hash, &out_path) {
+            Ok(mut payload) => {
+                self.set_last_screenshot_timestamp(now_ms());
+                if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
+                    payload.insert(
+                        "pngBase64".to_string(),
+                        json!(BASE64_STANDARD.encode(&bytes)),
+                    );
+                }
+                let mut ev = JsonObject::new();
+                ev.insert("provider".to_string(), json!("windows-rust"));
+                ev.insert("mode".to_string(), json!("rust-win32"));
+                ev.insert("hostTransport".to_string(), json!("in-process"));
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("nativeHostRoute".to_string(), json!(true));
+                if let Some(m) = payload.get("captureMethod") {
+                    ev.insert("captureMethod".to_string(), m.clone());
+                }
+                if let Some(r) = payload.get("captureReliable") {
+                    ev.insert("captureReliable".to_string(), r.clone());
+                }
+                success(tool, started_at, payload, ev)
+            }
+            Err(err) => self.windows_provider_failure(
+                tool,
+                started_at,
+                &err,
+                "Verify the target window handle with window.list and retry.",
+            ),
+        }
+    }
+}

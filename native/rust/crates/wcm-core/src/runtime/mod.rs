@@ -1,0 +1,633 @@
+mod core_tools;
+mod desktop_tools;
+mod orchestration_tools;
+mod target_tools;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
+
+use serde_json::{Value, json};
+
+use crate::catalog::{
+    is_explicit_env_only_tool_name, is_tool_enabled, is_tool_enabled_by_profile,
+    is_trusted_full_auto, list_mcp_tool_definitions, list_profile_gate_profiles, list_visible_tool_definitions,
+    resolve_automation_profile, tool_by_name, tool_catalog,
+};
+use crate::providers::ProviderError;
+use crate::result::{failure, now_ms};
+use crate::types::{JsonObject, RuntimeEnv, ToolDefinition, ToolRisk};
+
+pub const SCREENSHOT_MIN_INTERVAL_MS: i64 = 1000;
+pub const MAX_IDEMPOTENCY_KEYS: usize = 100;
+pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
+pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
+
+#[derive(Debug, Clone)]
+pub struct ObservationSession {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub cursor: usize,
+    pub events: Vec<JsonObject>,
+    pub hints: JsonObject,
+    pub window_summary: Vec<JsonObject>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedIdempotencyRecord {
+    pub plan_id: String,
+    pub data: JsonObject,
+    pub source_audit_id: String,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    targets: HashMap<String, JsonObject>,
+    sessions: HashMap<String, ObservationSession>,
+    completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
+    completed_idempotency_order: Vec<String>,
+    last_screenshot_at: i64,
+}
+
+pub struct Runtime {
+    env: RuntimeEnv,
+    state: RwLock<RuntimeState>,
+}
+
+impl Runtime {
+    pub fn new(env: RuntimeEnv) -> Self {
+        Self {
+            env,
+            state: RwLock::new(RuntimeState::default()),
+        }
+    }
+
+    pub fn from_os_env() -> Self {
+        Self::new(runtime_env_from_os())
+    }
+
+    pub fn env(&self) -> &RuntimeEnv {
+        &self.env
+    }
+
+    pub fn list_tools(&self) -> Vec<ToolDefinition> {
+        list_visible_tool_definitions(&self.env)
+    }
+
+    pub fn list_mcp_tools(&self) -> Vec<ToolDefinition> {
+        list_mcp_tool_definitions(&self.env)
+    }
+
+    pub fn get_target(&self, target_id: &str) -> Option<JsonObject> {
+        let guard = self.state.read().ok()?;
+        guard.targets.get(target_id).cloned()
+    }
+
+    pub fn set_target(&self, target_id: impl Into<String>, target: JsonObject) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.targets.insert(target_id.into(), target);
+        }
+    }
+
+    pub fn last_screenshot_timestamp(&self) -> i64 {
+        self.state
+            .read()
+            .map_or(0, |guard| guard.last_screenshot_at)
+    }
+
+    pub fn set_last_screenshot_timestamp(&self, timestamp: i64) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.last_screenshot_at = timestamp;
+        }
+    }
+
+    pub fn get_completed_idempotency_record(
+        &self,
+        replay_key: &str,
+    ) -> Option<CompletedIdempotencyRecord> {
+        let guard = self.state.read().ok()?;
+        guard.completed_idempotency_keys.get(replay_key).cloned()
+    }
+
+    pub fn remember_completed_idempotency_record(
+        &self,
+        replay_key: impl Into<String>,
+        record: CompletedIdempotencyRecord,
+    ) {
+        let replay_key = replay_key.into();
+        let Ok(mut guard) = self.state.write() else {
+            return;
+        };
+        if !guard.completed_idempotency_keys.contains_key(&replay_key) {
+            guard.completed_idempotency_order.push(replay_key.clone());
+        }
+        guard
+            .completed_idempotency_keys
+            .insert(replay_key.clone(), record);
+
+        let replay_prefix = replay_key
+            .find(':')
+            .map(|idx| &replay_key[..=idx])
+            .unwrap_or("");
+
+        let mut namespace_count = guard
+            .completed_idempotency_keys
+            .keys()
+            .filter(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix))
+            .count();
+
+        while namespace_count > MAX_IDEMPOTENCY_KEYS {
+            let oldest_pos = guard
+                .completed_idempotency_order
+                .iter()
+                .position(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix));
+            let Some(pos) = oldest_pos else {
+                break;
+            };
+            let oldest_key = guard.completed_idempotency_order.remove(pos);
+            guard.completed_idempotency_keys.remove(&oldest_key);
+            namespace_count = namespace_count.saturating_sub(1);
+        }
+    }
+
+    fn store_session(&self, session: ObservationSession) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.sessions.insert(session.id.clone(), session);
+        }
+    }
+
+    fn delete_session(&self, session_id: &str) -> bool {
+        self.state
+            .write()
+            .is_ok_and(|mut guard| guard.sessions.remove(session_id).is_some())
+    }
+
+    fn live_session(&self, session_id: &str) -> Option<ObservationSession> {
+        let mut guard = self.state.write().ok()?;
+        let session = guard.sessions.get(session_id)?;
+        if now_ms() >= session.expires_at {
+            guard.sessions.remove(session_id);
+            return None;
+        }
+        Some(session.clone())
+    }
+
+    pub fn run_tool(&self, name: &str, raw_args: &Value) -> JsonObject {
+        let started_at = now_ms();
+        let args = strip_response_control_args(raw_args);
+        let Some(tool) = tool_by_name(name) else {
+            let unknown = unknown_tool();
+            let mut ev = JsonObject::new();
+            ev.insert("name".to_string(), json!(name));
+            return failure(
+                &unknown,
+                started_at,
+                "validation_failed",
+                format!("Unknown tool: {name}"),
+                "Use capabilities.list or tools/list to inspect supported tools.",
+                ev,
+                false,
+            );
+        };
+
+        if !is_tool_enabled(&tool, &self.env) {
+            let enable_env = tool.enable_env.unwrap_or("");
+            let profile_gate_profiles = list_profile_gate_profiles(tool.name);
+            let recovery_summary = json!({
+                "action": "refresh-plan",
+                "nextTool": "same-tool",
+                "nextEvidenceLevel": "summary",
+                "nextInputPath": format!("env.{enable_env}"),
+                "nextInputValue": "1",
+                "nextInputFeasible": false,
+                "nextRetryClass": "plan-refresh",
+                "profileGateProfiles": profile_gate_profiles,
+                "profileGateProfileCount": profile_gate_profiles.len(),
+            });
+            let mut ev = JsonObject::new();
+            ev.insert("enableEnv".to_string(), json!(enable_env));
+            ev.insert("defaultVisible".to_string(), json!(tool.default_visible));
+            ev.insert(
+                "automationProfile".to_string(),
+                json!(resolve_automation_profile(&self.env)),
+            );
+            ev.insert(
+                "explicitEnvOnly".to_string(),
+                json!(is_explicit_env_only_tool_name(tool.name)),
+            );
+            ev.insert(
+                "profileGateable".to_string(),
+                json!(!profile_gate_profiles.is_empty()),
+            );
+            ev.insert("profileGateProfiles".to_string(), json!(profile_gate_profiles));
+            ev.insert("recoverySummary".to_string(), recovery_summary);
+            ev.insert(
+                "executionSummary".to_string(),
+                json!({
+                    "state": "blocked",
+                    "stepsRun": 0,
+                    "failedStep": tool.name,
+                    "errorCode": "capability_disabled",
+                }),
+            );
+            return failure(
+                &tool,
+                started_at,
+                "capability_disabled",
+                format!("{} is hidden because {} is disabled.", tool.name, tool.capability),
+                format!("Set {enable_env}=1 only for a trusted profile, then retry."),
+                ev,
+                true,
+            );
+        }
+
+        match name {
+            "health" => self.health(&tool, started_at),
+            "capabilities.list" => self.capabilities(&tool, started_at, &args),
+            "provider.health" => self.provider_health(&tool, started_at, &args),
+            "observe.start" => self.observe_start(&tool, started_at, &args),
+            "observe.snapshot" => self.observe_snapshot(&tool, started_at, &args),
+            "observe.events" => self.observe_events(&tool, started_at, &args),
+            "observe.stop" => self.observe_stop(&tool, started_at, &args),
+            "window.list" => self.window_list(&tool, started_at, &args),
+            "window.active" => self.window_active(&tool, started_at),
+            "window.focus" => self.window_focus(&tool, started_at, &args),
+            "window.restore" => self.window_restore(&tool, started_at, &args),
+            "clipboard.get" => self.clipboard_get(&tool, started_at, &args),
+            "clipboard.set" => self.clipboard_set(&tool, started_at, &args),
+            "pointer.move" => self.pointer_move(&tool, started_at, &args),
+            "pointer.click" => self.pointer_click(&tool, started_at, &args),
+            "input.type" => self.input_type(&tool, started_at, &args),
+            "input.key" => self.input_key(&tool, started_at, &args),
+            "screenshot.capture" => self.screenshot_capture(&tool, started_at, &args),
+            "target.resolve" => self.target_resolve(&tool, started_at, &args),
+            "target.preview" => self.target_preview(&tool, started_at, &args),
+            "action.click" => self.action_click(&tool, started_at, &args),
+            "action.scroll" => self.action_scroll(&tool, started_at, &args),
+            "action.setValue" => self.action_set_value(&tool, started_at, &args),
+            "action.select" => self.action_select(&tool, started_at, &args),
+            "dom.find" => self.dom_find(&tool, started_at, &args),
+            "maa.run" => self.maa_run(&tool, started_at, &args),
+            "exec.run" => self.exec_run(&tool, started_at, &args),
+            "admin.request" => self.admin_request(&tool, started_at, &args),
+            "audit.query" => self.audit_query(&tool, started_at, &args),
+            "automation.step" => self.automation_step(&tool, started_at, &args),
+            "workflow.run" => self.workflow_run(&tool, started_at, &args),
+            _ => self.dispatch_provider_tool(&tool, started_at, &args),
+        }
+    }
+
+    fn missing_target_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        target_id: &str,
+    ) -> JsonObject {
+        let mut ev = JsonObject::new();
+        ev.insert("targetId".to_string(), json!(target_id));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        failure(
+            tool,
+            started_at,
+            "target_not_found",
+            "Target was not found in the current runtime session.",
+            "Call target.resolve before invoking actions.",
+            ev,
+            true,
+        )
+    }
+
+    fn validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        message: &str,
+    ) -> JsonObject {
+        let mut ev = JsonObject::new();
+        ev.insert("provider".to_string(), json!(tool.provider));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        failure(
+            tool,
+            started_at,
+            "validation_failed",
+            message,
+            "Fix the invalid argument and retry.",
+            ev,
+            false,
+        )
+    }
+
+    fn intrusive_action_evidence(&self, action: &JsonObject) -> JsonObject {
+        let mut ev = JsonObject::new();
+        ev.insert("provider".to_string(), json!("windows-rust"));
+        ev.insert("hostTransport".to_string(), json!("in-process"));
+        ev.insert(
+            "trustedFullAuto".to_string(),
+            json!(is_trusted_full_auto(&self.env)),
+        );
+        ev.insert(
+            "automationProfile".to_string(),
+            json!(resolve_automation_profile(&self.env)),
+        );
+        ev.insert("nativeStatus".to_string(), json!("rust-win32-intrusive-action"));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        ev.insert("nativeHostRoute".to_string(), json!(true));
+        ev.insert(
+            "mode".to_string(),
+            action
+                .get("mode")
+                .cloned()
+                .unwrap_or_else(|| json!("rust-win32")),
+        );
+        for key in [
+            "action",
+            "windowHandleHash",
+            "restoreRecommended",
+            "restoreApplied",
+            "foregroundChanged",
+            "boundsChanged",
+            "pointerMoved",
+            "pointerClicked",
+            "keyboardInput",
+            "alreadyForeground",
+            "x",
+            "y",
+            "from",
+            "position",
+            "textLength",
+            "key",
+        ] {
+            if let Some(v) = action.get(key) {
+                ev.insert(key.to_string(), v.clone());
+            }
+        }
+        ev
+    }
+
+    fn windows_provider_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        err: &ProviderError,
+        next_action: &str,
+    ) -> JsonObject {
+        let mut ev = err.payload.clone();
+        ev.insert("provider".to_string(), json!("windows-rust"));
+        ev.insert("hostTransport".to_string(), json!("in-process"));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        ev.insert("nativeHostRoute".to_string(), json!(true));
+        failure(
+            tool,
+            started_at,
+            &err.code,
+            err.message.clone(),
+            next_action,
+            ev,
+            true,
+        )
+    }
+
+    pub fn intrusive_action_preflight(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> Option<JsonObject> {
+        if is_tool_enabled_by_profile(tool, &self.env) {
+            return None;
+        }
+        if args.get("acknowledgeIntrusive").and_then(Value::as_bool) != Some(true) {
+            return Some(self.intrusive_preflight_failure(
+                tool,
+                started_at,
+                "acknowledgeIntrusive",
+                "acknowledgeIntrusive",
+                json!(true),
+                true,
+                None,
+                format!("{} requires acknowledgeIntrusive=true.", tool.name),
+                "Provide acknowledgeIntrusive=true, reason, and expectedImpact after reviewing the risk.",
+            ));
+        }
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if reason.is_empty() {
+            return Some(self.intrusive_preflight_failure(
+                tool,
+                started_at,
+                "reason",
+                "reason",
+                Value::Null,
+                false,
+                None,
+                format!("{} requires a reason.", tool.name),
+                "Provide a concise reason for the intrusive operation.",
+            ));
+        }
+        if tool.risk == ToolRisk::Intrusive {
+            let required_impact = required_intrusive_impact(tool);
+            let has_impact = args
+                .get("expectedImpact")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|item| item == required_impact)
+                });
+            if !has_impact {
+                return Some(self.intrusive_preflight_failure(
+                    tool,
+                    started_at,
+                    "expectedImpact",
+                    "expectedImpact",
+                    json!(required_impact),
+                    true,
+                    Some(required_impact),
+                    format!(
+                        "{} requires expectedImpact to include {}.",
+                        tool.name, required_impact
+                    ),
+                    "Add the required expectedImpact after reviewing the visible side effect.",
+                ));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn intrusive_preflight_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        reason: &str,
+        next_input_path: &str,
+        next_input_value: Value,
+        next_input_feasible: bool,
+        required_impact: Option<&str>,
+        message: String,
+        next_action: &str,
+    ) -> JsonObject {
+        let mut evidence = JsonObject::new();
+        evidence.insert("risk".to_string(), json!(tool.risk.as_str()));
+        evidence.insert(
+            "automationProfile".to_string(),
+            json!(resolve_automation_profile(&self.env)),
+        );
+        evidence.insert(
+            "trustedFullAuto".to_string(),
+            json!(is_trusted_full_auto(&self.env)),
+        );
+        evidence.insert(
+            "planSummary".to_string(),
+            json!({
+                "status": "plan-blocked",
+                "readyToRun": false,
+                "willExecute": false,
+                "blockedReason": reason,
+                "recommendedAction": "submit-plan",
+            }),
+        );
+        evidence.insert(
+            "auditSummary".to_string(),
+            json!({
+                "state": "skipped-plan-blocked",
+                "required": false,
+                "willWrite": false,
+                "written": false,
+                "reason": reason,
+            }),
+        );
+        evidence.insert(
+            "recoverySummary".to_string(),
+            json!({
+                "status": "recommended",
+                "action": "submit-plan",
+                "recoveryState": "ready-to-submit",
+                "nextTool": "same-tool",
+                "nextEvidenceLevel": "summary",
+                "retryable": true,
+                "reason": reason,
+                "nextPlanRequired": false,
+                "nextInputPath": next_input_path,
+                "nextInputValue": next_input_value,
+                "nextInputFeasible": next_input_feasible,
+                "nextRetryClass": "input-refinement",
+            }),
+        );
+        evidence.insert(
+            "executionSummary".to_string(),
+            json!({
+                "state": "blocked",
+                "serial": true,
+                "plannedSteps": 1,
+                "stepsRun": 0,
+                "stoppedAt": Value::Null,
+                "failedStep": tool.name,
+                "errorCode": "intrusive_ack_required",
+            }),
+        );
+        evidence.insert("provider".to_string(), json!(tool.provider));
+        evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        evidence.insert("acknowledgementVia".to_string(), json!("tool-arguments"));
+        if let Some(impact) = required_impact {
+            evidence.insert("requiredImpact".to_string(), json!(impact));
+        }
+        failure(
+            tool,
+            started_at,
+            "intrusive_ack_required",
+            message,
+            next_action,
+            evidence,
+            true,
+        )
+    }
+
+    fn dispatch_provider_tool(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+    ) -> JsonObject {
+        if matches!(
+            tool.risk,
+            ToolRisk::Intrusive | ToolRisk::Exec | ToolRisk::Admin
+        ) && let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args)
+        {
+            return blocked;
+        }
+        let mut ev = JsonObject::new();
+        ev.insert("provider".to_string(), json!(tool.provider));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        ev.insert("requestedTool".to_string(), json!(tool.name));
+        failure(
+            tool,
+            started_at,
+            "provider_unavailable",
+            format!("Provider {} for {} is not yet wired in this phase.", tool.provider, tool.name),
+            "Check provider.health for available providers.",
+            ev,
+            true,
+        )
+    }
+}
+
+pub fn runtime_env_from_os() -> RuntimeEnv {
+    std::env::vars().collect::<BTreeMap<String, String>>()
+}
+
+pub fn strip_response_control_args(raw_args: &Value) -> JsonObject {
+    let mut out = raw_args
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    out.remove("evidenceLevel");
+    out.remove("maxOutputTokens");
+    out
+}
+
+pub fn required_intrusive_impact(tool: &ToolDefinition) -> &'static str {
+    if tool.name == "window.focus" {
+        return "foregroundMayChange";
+    }
+    if tool.name == "window.restore" {
+        return "windowMayRestore";
+    }
+    if tool.name == "pointer.click" {
+        return "pointerClicked";
+    }
+    if tool.capability == "input.keyboard" {
+        return "keyboardInput";
+    }
+    "pointerMoved"
+}
+
+pub fn all_catalog_tool_names() -> Vec<&'static str> {
+    tool_catalog().into_iter().map(|t| t.name).collect()
+}
+
+fn unknown_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "unknown",
+        title: "Unknown",
+        description: "Unknown tool",
+        capability: "unknown",
+        provider: "core",
+        risk: ToolRisk::Read,
+        default_visible: false,
+        enable_env: None,
+        input_schema: JsonObject::new(),
+    }
+}
+fn extract_xy(args: &JsonObject) -> Option<(i32, i32)> {
+    let x = args.get("x").and_then(Value::as_f64)?;
+    let y = args.get("y").and_then(Value::as_f64)?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x.trunc() as i32, y.trunc() as i32))
+}
