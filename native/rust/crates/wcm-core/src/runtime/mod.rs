@@ -28,11 +28,32 @@ pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 pub struct ObservationSession {
     pub id: String,
     pub created_at: i64,
+    pub last_refreshed_at: i64,
     pub expires_at: i64,
     pub cursor: usize,
+    pub dropped_events: usize,
     pub events: Vec<JsonObject>,
     pub hints: JsonObject,
     pub window_summary: Vec<JsonObject>,
+    pub active_window_hash: Option<String>,
+    pub last_frame_hash: Option<String>,
+    pub screenshots_started: u64,
+}
+
+impl ObservationSession {
+    pub const MAX_EVENTS: usize = 256;
+
+    pub fn push_event(&mut self, mut event: JsonObject) {
+        let seq = self.cursor;
+        event.insert("seq".to_string(), json!(seq));
+        self.cursor = self.cursor.saturating_add(1);
+        self.events.push(event);
+        if self.events.len() > Self::MAX_EVENTS {
+            let overflow = self.events.len() - Self::MAX_EVENTS;
+            self.events.drain(0..overflow);
+            self.dropped_events = self.dropped_events.saturating_add(overflow);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +219,24 @@ impl Runtime {
             guard.sessions.remove(session_id);
             return None;
         }
+        Some(session.clone())
+    }
+
+    pub(super) fn update_session<F>(&self, session_id: &str, f: F) -> Option<ObservationSession>
+    where
+        F: FnOnce(&mut ObservationSession),
+    {
+        let mut guard = self.state.write().ok()?;
+        let expired = guard
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| now_ms() >= s.expires_at);
+        if expired {
+            guard.sessions.remove(session_id);
+            return None;
+        }
+        let session = guard.sessions.get_mut(session_id)?;
+        f(session);
         Some(session.clone())
     }
 
@@ -688,21 +727,31 @@ mod tests {
         rt.store_session(ObservationSession {
             id: "expired".to_string(),
             created_at: now - 20_000,
+            last_refreshed_at: now - 20_000,
             expires_at: now - 1_000,
             cursor: 0,
+            dropped_events: 0,
             events: Vec::new(),
             hints: JsonObject::new(),
             window_summary: Vec::new(),
+            active_window_hash: None,
+            last_frame_hash: None,
+            screenshots_started: 0,
         });
         for i in 0..(MAX_SESSIONS + 5) {
             rt.store_session(ObservationSession {
                 id: format!("s:{i}"),
                 created_at: now + i as i64,
+                last_refreshed_at: now + i as i64,
                 expires_at: now + 60_000 + i as i64,
                 cursor: 0,
+                dropped_events: 0,
                 events: Vec::new(),
                 hints: JsonObject::new(),
                 window_summary: Vec::new(),
+                active_window_hash: None,
+                last_frame_hash: None,
+                screenshots_started: 0,
             });
         }
         assert!(rt.live_session("expired").is_none());

@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::SERVER_VERSION;
 use crate::catalog::{
@@ -219,15 +220,34 @@ impl Runtime {
         let now = now_ms();
         let session_id = format!("obs_{}", trace_id());
         let expires_at = now.saturating_add(ttl_ms);
-        let session = ObservationSession {
+        let initial_windows = if include_window_summary {
+            collect_lightweight_window_summary(64)
+        } else {
+            Vec::new()
+        };
+        let active_hash = current_active_window_hash();
+        let mut session = ObservationSession {
             id: session_id.clone(),
             created_at: now,
+            last_refreshed_at: now,
             expires_at,
             cursor: 0,
+            dropped_events: 0,
             events: Vec::new(),
             hints,
-            window_summary: Vec::new(),
+            window_summary: initial_windows.clone(),
+            active_window_hash: active_hash.clone(),
+            last_frame_hash: None,
+            screenshots_started: 0,
         };
+        let mut start_ev = JsonObject::new();
+        start_ev.insert("type".to_string(), json!("session_started"));
+        start_ev.insert("timestampMs".to_string(), json!(now));
+        start_ev.insert("windowCount".to_string(), json!(initial_windows.len()));
+        if let Some(ref ah) = active_hash {
+            start_ev.insert("activeWindowHash".to_string(), json!(ah));
+        }
+        session.push_event(start_ev);
         self.store_session(session);
 
         let mut data = JsonObject::new();
@@ -235,7 +255,13 @@ impl Runtime {
         data.insert("ttlMs".to_string(), json!(ttl_ms));
         data.insert("expiresAt".to_string(), json!(expires_at));
         data.insert("providerState".to_string(), json!("lightweight"));
-        data.insert("initialWindowSummary".to_string(), json!([]));
+        data.insert(
+            "initialWindowSummary".to_string(),
+            Value::Array(initial_windows.into_iter().map(Value::Object).collect()),
+        );
+        if let Some(ah) = active_hash {
+            data.insert("activeWindowHash".to_string(), json!(ah));
+        }
         data.insert(
             "budget".to_string(),
             json!({
@@ -265,42 +291,140 @@ impl Runtime {
         args: &JsonObject,
     ) -> JsonObject {
         let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let Some(session) = self.live_session(session_id) else {
-            let mut ev = JsonObject::new();
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
-            return failure(
-                tool,
-                started_at,
-                "target_not_found",
-                "Observation session was not found or expired.",
-                "Call observe.start to create a fresh session.",
-                ev,
-                false,
-            );
+        let refresh = args
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let include_frame_diff = args
+            .get("includeFrameDiff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let explicit_watch_hash = args
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+
+        let mut delta_events: Vec<JsonObject> = Vec::new();
+        let session = if refresh || include_frame_diff {
+            let curr_windows = collect_lightweight_window_summary(64);
+            let curr_active = current_active_window_hash();
+            let now = now_ms();
+            let Some(updated) = self.update_session(session_id, |s| {
+                let mut emitted = diff_window_summaries(
+                    &s.window_summary,
+                    &curr_windows,
+                    s.active_window_hash.as_deref(),
+                    curr_active.as_deref(),
+                    now,
+                );
+                s.window_summary = curr_windows;
+                s.active_window_hash = curr_active;
+                s.last_refreshed_at = now;
+
+                if include_frame_diff {
+                    let watch_hash = explicit_watch_hash.clone().or_else(|| {
+                        s.hints
+                            .get("windowHandleHash")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                    #[cfg(windows)]
+                    if let Some(ref wh) = watch_hash
+                        && let Ok(frame) = screenshot::capture_window_rgba(wh)
+                    {
+                        s.screenshots_started = s.screenshots_started.saturating_add(1);
+                        let frame_hash = hash_rgba_frame(&frame.rgba, frame.width, frame.height);
+                        if let Some(ref prev_hash) = s.last_frame_hash
+                            && prev_hash != &frame_hash
+                        {
+                            let mut ev = JsonObject::new();
+                            ev.insert("type".to_string(), json!("frame_changed"));
+                            ev.insert("timestampMs".to_string(), json!(now));
+                            ev.insert("windowHandleHash".to_string(), json!(wh));
+                            ev.insert("captureRoute".to_string(), json!(frame.route));
+                            ev.insert("width".to_string(), json!(frame.width));
+                            ev.insert("height".to_string(), json!(frame.height));
+                            ev.insert("frameHash".to_string(), json!(frame_hash));
+                            emitted.push(ev);
+                        }
+                        s.last_frame_hash = Some(frame_hash);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = watch_hash;
+                }
+
+                for ev in &emitted {
+                    s.push_event(ev.clone());
+                }
+                delta_events = emitted;
+            }) else {
+                let mut ev = JsonObject::new();
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "target_not_found",
+                    "Observation session was not found or expired.",
+                    "Call observe.start to create a fresh session.",
+                    ev,
+                    false,
+                );
+            };
+            updated
+        } else {
+            let Some(session) = self.live_session(session_id) else {
+                let mut ev = JsonObject::new();
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "target_not_found",
+                    "Observation session was not found or expired.",
+                    "Call observe.start to create a fresh session.",
+                    ev,
+                    false,
+                );
+            };
+            session
         };
+
         let mut data = JsonObject::new();
         data.insert("sessionId".to_string(), json!(session.id));
         data.insert("createdAt".to_string(), json!(session.created_at));
+        data.insert("lastRefreshedAt".to_string(), json!(session.last_refreshed_at));
         data.insert("expiresAt".to_string(), json!(session.expires_at));
         data.insert(
             "knownWindows".to_string(),
             Value::Array(session.window_summary.into_iter().map(Value::Object).collect()),
         );
+        if let Some(ah) = session.active_window_hash {
+            data.insert("activeWindowHash".to_string(), json!(ah));
+        }
         data.insert("eventCursor".to_string(), json!(session.cursor));
+        if refresh || include_frame_diff {
+            data.insert("deltaEventCount".to_string(), json!(delta_events.len()));
+            data.insert(
+                "deltaEvents".to_string(),
+                Value::Array(delta_events.into_iter().map(Value::Object).collect()),
+            );
+        }
         data.insert(
             "budgetUsage".to_string(),
             json!({
                 "eventsBuffered": session.events.len(),
-                "screenshotsStarted": 0,
+                "droppedEvents": session.dropped_events,
+                "screenshotsStarted": session.screenshots_started,
                 "fullUiaScansStarted": 0,
                 "ocrJobsStarted": 0,
             }),
         );
         let mut evidence = JsonObject::new();
-        evidence.insert("cacheOnly".to_string(), json!(true));
+        evidence.insert("cacheOnly".to_string(), json!(!(refresh || include_frame_diff)));
+        evidence.insert("refreshed".to_string(), json!(refresh || include_frame_diff));
         evidence.insert(
             "stalenessMs".to_string(),
-            json!(now_ms().saturating_sub(session.created_at)),
+            json!(now_ms().saturating_sub(session.last_refreshed_at)),
         );
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, evidence)
@@ -313,46 +437,90 @@ impl Runtime {
         args: &JsonObject,
     ) -> JsonObject {
         let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let Some(session) = self.live_session(session_id) else {
-            let mut ev = JsonObject::new();
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
-            return failure(
-                tool,
-                started_at,
-                "target_not_found",
-                "Observation session was not found or expired.",
-                "Call observe.start to create a fresh session.",
-                ev,
-                false,
-            );
+        let refresh = args
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let session = if refresh {
+            let curr_windows = collect_lightweight_window_summary(64);
+            let curr_active = current_active_window_hash();
+            let now = now_ms();
+            let Some(updated) = self.update_session(session_id, |s| {
+                let emitted = diff_window_summaries(
+                    &s.window_summary,
+                    &curr_windows,
+                    s.active_window_hash.as_deref(),
+                    curr_active.as_deref(),
+                    now,
+                );
+                s.window_summary = curr_windows;
+                s.active_window_hash = curr_active;
+                s.last_refreshed_at = now;
+                for ev in emitted {
+                    s.push_event(ev);
+                }
+            }) else {
+                let mut ev = JsonObject::new();
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "target_not_found",
+                    "Observation session was not found or expired.",
+                    "Call observe.start to create a fresh session.",
+                    ev,
+                    false,
+                );
+            };
+            updated
+        } else {
+            let Some(session) = self.live_session(session_id) else {
+                let mut ev = JsonObject::new();
+                ev.insert("nativeRuntime".to_string(), json!("rust"));
+                return failure(
+                    tool,
+                    started_at,
+                    "target_not_found",
+                    "Observation session was not found or expired.",
+                    "Call observe.start to create a fresh session.",
+                    ev,
+                    false,
+                );
+            };
+            session
         };
-        let cursor = args
+
+        let requested_cursor = args
             .get("cursor")
             .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .min(session.events.len() as u64) as usize;
+            .unwrap_or(0) as usize;
+        let effective_cursor = requested_cursor.max(session.dropped_events).min(session.cursor);
+        let start_idx = effective_cursor.saturating_sub(session.dropped_events);
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(25)
             .clamp(1, 100) as usize;
-        let end = cursor.saturating_add(limit).min(session.events.len());
-        let events: Vec<Value> = session.events[cursor..end]
+        let end_idx = start_idx.saturating_add(limit).min(session.events.len());
+        let events: Vec<Value> = session.events[start_idx..end_idx]
             .iter()
             .cloned()
             .map(Value::Object)
             .collect();
-        let next_cursor = cursor + events.len();
+        let next_cursor = effective_cursor + events.len();
 
         let mut data = JsonObject::new();
         data.insert("sessionId".to_string(), json!(session.id));
-        data.insert("cursor".to_string(), json!(cursor));
+        data.insert("cursor".to_string(), json!(effective_cursor));
         data.insert("nextCursor".to_string(), json!(next_cursor));
+        data.insert("totalEvents".to_string(), json!(session.cursor));
+        data.insert("droppedEvents".to_string(), json!(session.dropped_events));
         data.insert("events".to_string(), Value::Array(events));
         data.insert("bounded".to_string(), json!(true));
 
         let mut evidence = JsonObject::new();
         evidence.insert("bufferSize".to_string(), json!(session.events.len()));
+        evidence.insert("refreshed".to_string(), json!(refresh));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, evidence)
     }
@@ -751,4 +919,194 @@ fn find_matching_window(query: &JsonObject) -> Option<JsonObject> {
         return Some(obj.clone());
     }
     None
+}
+
+fn collect_lightweight_window_summary(limit: usize) -> Vec<JsonObject> {
+    let Ok(list) = window::window_list(limit, false) else {
+        return Vec::new();
+    };
+    let Some(windows) = list.get("windows").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    windows
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|w| {
+            let mut summary = JsonObject::new();
+            for key in [
+                "windowHandleHash",
+                "title",
+                "processName",
+                "className",
+                "minimized",
+                "bounds",
+            ] {
+                if let Some(v) = w.get(key) {
+                    summary.insert(key.to_string(), v.clone());
+                }
+            }
+            summary
+        })
+        .collect()
+}
+
+fn current_active_window_hash() -> Option<String> {
+    let active = window::window_active().ok()?;
+    active
+        .get("window")
+        .and_then(Value::as_object)
+        .and_then(|w| w.get("windowHandleHash"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+#[cfg(windows)]
+fn hash_rgba_frame(rgba: &[u8], width: u32, height: u32) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(rgba);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) fn diff_window_summaries(
+    prev: &[JsonObject],
+    curr: &[JsonObject],
+    prev_active: Option<&str>,
+    curr_active: Option<&str>,
+    now: i64,
+) -> Vec<JsonObject> {
+    let mut events = Vec::new();
+
+    if prev_active != curr_active {
+        let mut ev = JsonObject::new();
+        ev.insert("type".to_string(), json!("active_window_changed"));
+        ev.insert("timestampMs".to_string(), json!(now));
+        ev.insert("previousWindowHandleHash".to_string(), json!(prev_active));
+        ev.insert("windowHandleHash".to_string(), json!(curr_active));
+        events.push(ev);
+    }
+
+    let prev_map: HashMap<&str, &JsonObject> = prev
+        .iter()
+        .filter_map(|w| {
+            w.get("windowHandleHash")
+                .and_then(Value::as_str)
+                .map(|h| (h, w))
+        })
+        .collect();
+    let curr_map: HashMap<&str, &JsonObject> = curr
+        .iter()
+        .filter_map(|w| {
+            w.get("windowHandleHash")
+                .and_then(Value::as_str)
+                .map(|h| (h, w))
+        })
+        .collect();
+
+    for (hash, curr_w) in &curr_map {
+        match prev_map.get(hash) {
+            None => {
+                let mut ev = JsonObject::new();
+                ev.insert("type".to_string(), json!("window_opened"));
+                ev.insert("timestampMs".to_string(), json!(now));
+                ev.insert("windowHandleHash".to_string(), json!(hash));
+                if let Some(t) = curr_w.get("title") {
+                    ev.insert("title".to_string(), t.clone());
+                }
+                if let Some(p) = curr_w.get("processName") {
+                    ev.insert("processName".to_string(), p.clone());
+                }
+                events.push(ev);
+            }
+            Some(prev_w) => {
+                if prev_w.get("title") != curr_w.get("title") {
+                    let mut ev = JsonObject::new();
+                    ev.insert("type".to_string(), json!("window_title_changed"));
+                    ev.insert("timestampMs".to_string(), json!(now));
+                    ev.insert("windowHandleHash".to_string(), json!(hash));
+                    ev.insert("previousTitle".to_string(), prev_w.get("title").cloned().unwrap_or(Value::Null));
+                    ev.insert("title".to_string(), curr_w.get("title").cloned().unwrap_or(Value::Null));
+                    events.push(ev);
+                }
+                if prev_w.get("minimized") != curr_w.get("minimized") {
+                    let mut ev = JsonObject::new();
+                    ev.insert("type".to_string(), json!("window_minimized_changed"));
+                    ev.insert("timestampMs".to_string(), json!(now));
+                    ev.insert("windowHandleHash".to_string(), json!(hash));
+                    ev.insert("minimized".to_string(), curr_w.get("minimized").cloned().unwrap_or(Value::Null));
+                    events.push(ev);
+                }
+                if prev_w.get("bounds") != curr_w.get("bounds") {
+                    let mut ev = JsonObject::new();
+                    ev.insert("type".to_string(), json!("window_bounds_changed"));
+                    ev.insert("timestampMs".to_string(), json!(now));
+                    ev.insert("windowHandleHash".to_string(), json!(hash));
+                    ev.insert("bounds".to_string(), curr_w.get("bounds").cloned().unwrap_or(Value::Null));
+                    events.push(ev);
+                }
+            }
+        }
+    }
+
+    for (hash, prev_w) in &prev_map {
+        if !curr_map.contains_key(hash) {
+            let mut ev = JsonObject::new();
+            ev.insert("type".to_string(), json!("window_closed"));
+            ev.insert("timestampMs".to_string(), json!(now));
+            ev.insert("windowHandleHash".to_string(), json!(hash));
+            if let Some(t) = prev_w.get("title") {
+                ev.insert("title".to_string(), t.clone());
+            }
+            events.push(ev);
+        }
+    }
+
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(hash: &str, title: &str, minimized: bool, left: i32) -> JsonObject {
+        let mut obj = JsonObject::new();
+        obj.insert("windowHandleHash".to_string(), json!(hash));
+        obj.insert("title".to_string(), json!(title));
+        obj.insert("minimized".to_string(), json!(minimized));
+        obj.insert(
+            "bounds".to_string(),
+            json!({ "left": left, "top": 0, "width": 400, "height": 300 }),
+        );
+        obj
+    }
+
+    #[test]
+    fn diff_window_summaries_emits_all_incremental_event_types() {
+        let prev = vec![
+            win("h1", "Editor - a.rs", false, 10),
+            win("h2", "Old Dialog", false, 50),
+        ];
+        let curr = vec![
+            win("h1", "Editor - b.rs", true, 40),
+            win("h3", "New Window", false, 100),
+        ];
+        let events = diff_window_summaries(&prev, &curr, Some("h1"), Some("h3"), 12345);
+        let types: HashSet<&str> = events
+            .iter()
+            .filter_map(|e| e.get("type").and_then(Value::as_str))
+            .collect();
+        assert!(types.contains("active_window_changed"));
+        assert!(types.contains("window_opened"));
+        assert!(types.contains("window_closed"));
+        assert!(types.contains("window_title_changed"));
+        assert!(types.contains("window_minimized_changed"));
+        assert!(types.contains("window_bounds_changed"));
+    }
 }

@@ -193,21 +193,26 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read incremental observation state for a session.",
+            description: "Read or refresh incremental observation state for a session.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
             input_schema: object_schema(
-                json!({ "sessionId": { "type": "string" } }),
+                json!({
+                    "sessionId": { "type": "string" },
+                    "refresh": { "type": "boolean", "default": false },
+                    "includeFrameDiff": { "type": "boolean", "default": false },
+                    "windowHandleHash": { "type": "string" }
+                }),
                 &["sessionId"],
             ),
         },
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor.",
+            description: "Read bounded incremental observation events from a cursor.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -217,7 +222,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "sessionId": { "type": "string" },
                     "cursor": { "type": "number", "minimum": 0, "default": 0 },
-                    "limit": { "type": "number", "minimum": 1, "maximum": 100, "default": 25 }
+                    "limit": { "type": "number", "minimum": 1, "maximum": 100, "default": 25 },
+                    "refresh": { "type": "boolean", "default": false }
                 }),
                 &["sessionId"],
             ),
