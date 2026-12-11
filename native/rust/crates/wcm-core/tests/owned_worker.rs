@@ -596,7 +596,52 @@ mod windows_test {
         assert_eq!(selected["data"]["dispatched"], json!(true));
         assert_eq!(selected["data"]["verified"], json!(false));
         let selection_after = desktop.list_state(hwnd, fixture_pid);
-        assert_eq!(selection_after.0, SELECTED_INDEX);
+        assert_eq!(
+            selection_after.0,
+            SELECTED_INDEX,
+            "Selection dispatch is not proof of the requested item: {}",
+            semantic_evidence(&selected)
+        );
+        assert_eq!(
+            selected["data"]["workerResult"]["selectionMatchMode"],
+            json!("container-exact-name")
+        );
+        let selection_frame = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(selection_frame["data"]["visualChangeObserved"], json!(true));
+        let missing_selection = call(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"select","selectors":list_selectors,"text":"Item 0"
+            }),
+        );
+        assert_eq!(missing_selection["ok"], json!(false));
+        assert_eq!(
+            missing_selection["error"]["code"],
+            json!("target_not_found")
+        );
+        assert_eq!(missing_selection["evidence"]["dispatched"], json!(false));
+        assert_eq!(
+            missing_selection["evidence"]["dispatchPrimitiveAttempts"],
+            json!(0)
+        );
+        assert_eq!(
+            missing_selection["evidence"]["workerResult"]["selectionMatchMode"],
+            json!("container-exact-name")
+        );
+        let selection_after_missing = desktop.list_state(hwnd, fixture_pid);
+        assert_eq!(selection_after_missing, selection_after);
+        let missing_selection_stable = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(
+            missing_selection_stable["data"]["visualChangeObserved"],
+            json!(false)
+        );
         let scrolled = good(
             &runtime,
             json!({
@@ -672,9 +717,17 @@ mod windows_test {
             "clearValueChangeObserved":written_value != cleared_value,
             "clearValueExpectedResultVerified":cleared_value.is_empty(),
             "select":semantic_evidence(&selected),
+            "selectionMatchMode":selected["data"]["workerResult"]["selectionMatchMode"],
             "selectionIndexBefore":selection_before.0,"selectionIndexAfter":selection_after.0,
             "selectionChangeObserved":selection_before.0 != selection_after.0,
             "selectionExpectedResultVerified":selection_after.0 == SELECTED_INDEX,
+            "selectionFrameChangeObserved":selection_frame["data"]["visualChangeObserved"],
+            "missingSelection":semantic_evidence(&missing_selection),
+            "missingSelectionCode":missing_selection["error"]["code"],
+            "missingSelectionMatchMode":missing_selection["evidence"]["workerResult"]["selectionMatchMode"],
+            "missingSelectionIndexAfter":selection_after_missing.0,
+            "missingSelectionPreservedState":selection_after_missing == selection_after,
+            "missingSelectionStableFrameChangeObserved":missing_selection_stable["data"]["visualChangeObserved"],
             "scroll":semantic_evidence(&scrolled),
             "scrollTopIndexBefore":selection_after.1,"scrollTopIndexAfter":scroll_after.1,
             "scrollChangeObserved":selection_after.1 != scroll_after.1,
@@ -875,10 +928,12 @@ mod windows_test {
         }
         .unwrap();
         for index in 0..40 {
-            let text: Vec<u16> = format!("Item {index:02}")
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
+            let text = if index == 0 {
+                "Item 02 suffix".to_string()
+            } else {
+                format!("Item {index:02}")
+            };
+            let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
             assert_eq!(
                 unsafe {
                     SendMessageW(

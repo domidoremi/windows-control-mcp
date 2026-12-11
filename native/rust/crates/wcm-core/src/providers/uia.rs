@@ -273,6 +273,7 @@ mod imp {
 
     struct UiaQuery<'a> {
         name: Option<&'a str>,
+        exact_name: bool,
         automation_id: Option<&'a str>,
         control_type: Option<&'a str>,
         class_name: Option<&'a str>,
@@ -296,6 +297,7 @@ mod imp {
                 .unwrap_or(0) as usize;
             Self {
                 name: non_empty("name"),
+                exact_name: false,
                 automation_id: non_empty("automationId"),
                 control_type: non_empty("controlType"),
                 class_name: non_empty("className"),
@@ -311,6 +313,18 @@ mod imp {
                 || self.control_type.is_some()
                 || self.class_name.is_some()
                 || self.runtime_id_hash.is_some()
+        }
+
+        fn matches_name(&self, actual: &str) -> bool {
+            self.name.is_none_or(|expected| {
+                if self.exact_name {
+                    actual == expected
+                } else {
+                    actual
+                        .to_ascii_lowercase()
+                        .contains(&expected.to_ascii_lowercase())
+                }
+            })
         }
 
         fn matches(&self, el: &IUIAutomationElement) -> Result<bool, ProviderError> {
@@ -343,14 +357,11 @@ mod imp {
                     return Ok(false);
                 }
             }
-            if let Some(expected_name) = self.name {
+            if self.name.is_some() {
                 let actual = unsafe { el.CurrentName() }
                     .map(|b| b.to_string())
                     .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}")))?;
-                if !actual
-                    .to_ascii_lowercase()
-                    .contains(&expected_name.to_ascii_lowercase())
-                {
+                if !self.matches_name(&actual) {
                     return Ok(false);
                 }
             }
@@ -965,7 +976,7 @@ mod imp {
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "select", timeout_ms)?;
 
-        if let Ok(sel) = unsafe {
+        let selection_match_mode = if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
             dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
@@ -975,6 +986,7 @@ mod imp {
                     "select",
                 )
             }))?;
+            "direct-target"
         } else {
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
@@ -1006,14 +1018,20 @@ mod imp {
                 .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
             let mut child_query = JsonObject::new();
             child_query.insert("name".to_string(), json!(value));
-            let q = UiaQuery::from_object(&child_query);
+            let mut q = UiaQuery::from_object(&child_query);
+            q.name = Some(value);
+            q.exact_name = true;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5000));
             let mut outcome = walk_and_find(&walker, el, &q, deadline);
             let Some(item_el) = outcome.found.take() else {
                 let mut err = uia_error(
                     "target_not_found",
-                    format!("No selectable child item matched '{value}'."),
+                    format!("No selectable child item exactly matched '{value}'."),
                     "select",
+                );
+                err.payload.insert(
+                    "selectionMatchMode".to_string(),
+                    json!("container-exact-name"),
                 );
                 outcome.insert_evidence(&mut err.payload);
                 return Err(err);
@@ -1036,7 +1054,8 @@ mod imp {
                     "select",
                 )
             }))?;
-        }
+            "container-exact-name"
+        };
 
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
@@ -1045,6 +1064,7 @@ mod imp {
         out.insert("route".to_string(), json!("uia"));
         out.insert("action".to_string(), json!("select"));
         out.insert("pattern".to_string(), json!("SelectionItemPattern"));
+        out.insert("selectionMatchMode".to_string(), json!(selection_match_mode));
         out.insert("valueLength".to_string(), json!(value.len()));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
@@ -1074,6 +1094,25 @@ mod imp {
             assert_eq!(empty.to_string(), "");
             let unicode = allocate_set_value_bstr("Owned value 中文").unwrap();
             assert_eq!(unicode.to_string(), "Owned value 中文");
+        }
+
+        #[test]
+        fn selection_names_are_exact_while_general_find_retains_substring_matching() {
+            let source = json!({"name":"Item 02"});
+            let mut query = UiaQuery::from_object(source.as_object().unwrap());
+            assert!(query.matches_name("Item 02 suffix"));
+            assert!(query.matches_name("prefix ITEM 02"));
+            query.exact_name = true;
+            assert!(query.matches_name("Item 02"));
+            assert!(!query.matches_name("Item 02 suffix"));
+            assert!(!query.matches_name("prefix Item 02"));
+            assert!(!query.matches_name("item 02"));
+            query.name = Some(" Item 02 ");
+            assert!(query.matches_name(" Item 02 "));
+            assert!(!query.matches_name("Item 02"));
+            query.name = Some("選択 中文");
+            assert!(query.matches_name("選択 中文"));
+            assert!(!query.matches_name("選択 中文 suffix"));
         }
 
         #[test]
