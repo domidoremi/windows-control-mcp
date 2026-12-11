@@ -357,10 +357,12 @@ impl Runtime {
         let resolve_args = args.get("resolve").cloned().unwrap_or_else(|| json!({}));
         let resolve_res = self.run_tool("target.resolve", &resolve_args);
         if resolve_res.get("ok") != Some(&json!(true)) {
-            let mut ev = JsonObject::new();
+            let mut ev = automation_step_stage_evidence(
+                &plan.current_plan_id,
+                &resolve_res,
+                None,
+            );
             ev.insert("failedStep".to_string(), json!("target.resolve"));
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             let code = resolve_res
                 .get("error")
                 .and_then(|e| e.get("code"))
@@ -371,7 +373,7 @@ impl Runtime {
                 started_at,
                 code,
                 "automation.step target.resolve failed.",
-                "Refine resolve criteria and retry.",
+                "Inspect resolveResult.error and resolveResult.evidence before retrying; the action was not executed.",
                 ev,
                 true,
             );
@@ -397,16 +399,18 @@ impl Runtime {
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("internal_error");
-            let mut ev = JsonObject::new();
+            let mut ev = automation_step_stage_evidence(
+                &plan.current_plan_id,
+                &resolve_res,
+                Some(&action_res),
+            );
             ev.insert("failedStep".to_string(), json!(plan.action_tool_name));
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
                 started_at,
                 code,
                 format!("automation.step {} failed.", plan.action_tool_name),
-                "Inspect step result and retry.",
+                "Inspect actionResult.error and both stage receipts; check recorded dispatch before retrying.",
                 ev,
                 true,
             );
@@ -430,9 +434,11 @@ impl Runtime {
                 },
             );
         }
-        let mut ev = JsonObject::new();
-        ev.insert("planId".to_string(), json!(plan.current_plan_id));
-        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        let ev = automation_step_stage_evidence(
+            &plan.current_plan_id,
+            &resolve_res,
+            Some(&action_res),
+        );
         success(tool, started_at, data, ev)
     }
 
@@ -627,5 +633,163 @@ impl Runtime {
         ev.insert("auditId".to_string(), json!(audit_id));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, ev)
+    }
+}
+
+fn automation_step_stage_evidence(
+    plan_id: &str,
+    resolve_result: &JsonObject,
+    action_result: Option<&JsonObject>,
+) -> JsonObject {
+    let mut evidence = JsonObject::new();
+    evidence.insert("planId".to_string(), json!(plan_id));
+    evidence.insert("nativeRuntime".to_string(), json!("rust"));
+    // Keep stage endpoints separate; later action safety must not replace resolve observations.
+    evidence.insert("resolveResult".to_string(), Value::Object(resolve_result.clone()));
+    evidence.insert("actionAttempted".to_string(), json!(action_result.is_some()));
+    if let Some(result) = action_result {
+        evidence.insert("actionResult".to_string(), Value::Object(result.clone()));
+    } else {
+        // The action was skipped; resolve may already have changed the window state.
+        evidence.insert("dispatched".to_string(), json!(false));
+    }
+    evidence
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::result::summarize_evidence;
+
+    use super::*;
+
+    #[test]
+    fn step_evidence_keeps_resolve_wake_when_action_fails() {
+        let resolve = json!({
+            "ok": true,
+            "data": { "targetId": "synthetic-target", "pngBase64": "p".repeat(256) },
+            "evidence": {
+                "route": "image-template", "captureRoute": "wgc",
+                "windowHandleHash": "synthetic-window", "windowStateChanged": true,
+                "minimizedStrategy": "background_wake", "minimizedWakeApplied": true,
+                "foregroundPreserved": false, "cursorPreserved": null,
+                "backgroundSafe": false, "verified": false,
+                "wgcCleanup": {
+                    "apiAcknowledged": true, "resourceReleaseVerified": false,
+                    "errors": ["synthetic cleanup failure"]
+                }
+            }
+        }).as_object().unwrap().clone();
+        let action = json!({
+            "ok": false,
+            "error": { "code": "internal_error", "message": "synthetic action failure" },
+            "data": { "actionStarted": false },
+            "evidence": {
+                "route": "uia", "dispatched": false,
+                "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+                "wgcCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": true }
+            }
+        }).as_object().unwrap().clone();
+        let evidence = automation_step_stage_evidence("synthetic-plan", &resolve, Some(&action));
+        assert_eq!(evidence["resolveResult"], Value::Object(resolve));
+        assert_eq!(evidence["actionResult"], Value::Object(action));
+        assert_eq!(evidence["actionAttempted"], json!(true));
+        for field in ["foregroundPreserved", "cursorPreserved", "backgroundSafe", "verified", "pngBase64"] {
+            assert!(evidence.get(field).is_none(), "{field} must remain stage-scoped");
+        }
+        let summary = summarize_evidence(Some(&Value::Object(evidence)));
+        let resolve_summary = &summary["resolveResult"];
+        assert_eq!(resolve_summary["ok"], json!(true));
+        assert_eq!(resolve_summary["evidence"]["route"], json!("image-template"));
+        assert_eq!(resolve_summary["evidence"]["captureRoute"], json!("wgc"));
+        assert_eq!(resolve_summary["evidence"]["minimizedWakeApplied"], json!(true));
+        assert_eq!(resolve_summary["evidence"]["foregroundPreserved"], json!(false));
+        assert_eq!(resolve_summary["evidence"]["cursorPreserved"], Value::Null);
+        assert_eq!(resolve_summary["evidence"]["backgroundSafe"], json!(false));
+        assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["errorsCount"], json!(1));
+        assert!(resolve_summary["data"].get("pngBase64").is_none());
+        assert_eq!(resolve_summary["data"]["pngBase64Length"], json!(256));
+        assert_eq!(summary["actionResult"]["ok"], json!(false));
+        assert_eq!(summary["actionResult"]["error"]["code"], json!("internal_error"));
+        assert_eq!(summary["actionResult"]["evidence"]["foregroundPreserved"], json!(true));
+        assert_eq!(summary["actionResult"]["evidence"]["wgcCleanup"]["resourceReleaseVerified"], json!(true));
+    }
+
+    #[test]
+    fn step_evidence_keeps_native_and_budget_resolve_failures() {
+        for (code, kind, foreground) in [
+            ("internal_error", "Native", json!(false)),
+            ("budget_exceeded", "Budget", Value::Null),
+        ] {
+            let resolve = json!({
+                "ok": false,
+                "error": {
+                    "code": code, "message": "synthetic capture failure",
+                    "detail": { "kind": kind }, "recoverable": false
+                },
+                "data": { "captureProduced": false },
+                "evidence": {
+                    "route": "image-template", "captureRoute": "wgc",
+                    "windowHandleHash": "synthetic-window", "windowStateChanged": true,
+                    "minimizedWakeApplied": true, "captureAttempted": true,
+                    "foregroundPreserved": foreground.clone(), "cursorPreserved": null,
+                    "backgroundSafe": false, "verified": false,
+                    "wgcCleanup": {
+                        "apiAcknowledged": true, "resourceReleaseVerified": false,
+                        "errors": ["synthetic close failure"]
+                    },
+                    "ocrCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": null }
+                }
+            }).as_object().unwrap().clone();
+            let evidence = automation_step_stage_evidence("synthetic-plan", &resolve, None);
+            assert_eq!(evidence["resolveResult"], Value::Object(resolve));
+            assert_eq!(evidence["actionAttempted"], json!(false));
+            assert_eq!(evidence["dispatched"], json!(false));
+            assert!(evidence.get("actionResult").is_none());
+            let summary = summarize_evidence(Some(&Value::Object(evidence)));
+            let resolve_summary = &summary["resolveResult"];
+            assert_eq!(resolve_summary["ok"], json!(false));
+            assert_eq!(resolve_summary["error"]["code"], json!(code));
+            assert_eq!(resolve_summary["error"]["detail"]["kind"], json!(kind));
+            assert_eq!(resolve_summary["evidence"]["foregroundPreserved"], foreground);
+            assert_eq!(resolve_summary["evidence"]["cursorPreserved"], Value::Null);
+            assert_eq!(resolve_summary["evidence"]["minimizedWakeApplied"], json!(true));
+            assert_eq!(resolve_summary["evidence"]["captureAttempted"], json!(true));
+            assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+            assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["errorsCount"], json!(1));
+            assert_eq!(resolve_summary["evidence"]["ocrCleanup"]["resourceReleaseVerified"], Value::Null);
+            assert_eq!(summary["dispatched"], json!(false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automation_step_invalid_image_strategy_skips_action() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let result = runtime.run_tool("automation.step", &json!({
+            "resolve": {
+                "kind": "image",
+                "query": {
+                    "windowHandleHash": "not-a-window", "templateBase64": "invalid",
+                    "minimizedStrategy": "restore"
+                }
+            },
+            "action": { "type": "click" }
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("validation_failed"));
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["failedStep"], json!("target.resolve"));
+        assert_eq!(evidence["actionAttempted"], json!(false));
+        assert_eq!(evidence["dispatched"], json!(false));
+        assert!(evidence.get("actionResult").is_none());
+        let resolve = &evidence["resolveResult"];
+        assert_eq!(resolve["ok"], json!(false));
+        assert_eq!(resolve["error"]["code"], json!("validation_failed"));
+        assert_eq!(resolve["evidence"]["degradedReason"], json!("minimized_strategy_invalid"));
+        assert_eq!(resolve["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(resolve["evidence"]["captureProduced"], json!(false));
+        assert_eq!(resolve["evidence"]["minimizedWakeAttempted"], json!(false));
+        assert_eq!(resolve["evidence"]["verified"], json!(false));
     }
 }
