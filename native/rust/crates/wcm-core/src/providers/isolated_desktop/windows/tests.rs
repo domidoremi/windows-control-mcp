@@ -135,7 +135,8 @@ fn released_owned_desktop_never_enumerates_the_callers_desktop() {
     assert_eq!(err.payload["isolatedCaptureImplemented"], json!(true));
 }
 
-const FIXTURE_TEST: &str = "providers::isolated_desktop::windows::tests::isolated_process_fixture";
+pub(super) const FIXTURE_TEST: &str =
+    "providers::isolated_desktop::windows::tests::isolated_process_fixture";
 const FIXTURE_TITLE: &str = "Wcm isolated lifecycle ready";
 
 fn launch_fixture(sessions: &IsolationSessions, id: &str) -> JsonObject {

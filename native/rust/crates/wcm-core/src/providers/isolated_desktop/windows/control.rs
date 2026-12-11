@@ -973,7 +973,7 @@ impl Write for LimitedBuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::hash_owned_frame;
+    use super::*;
 
     #[test]
     fn owned_frame_hash_distinguishes_dimensions_and_pixel_changes() {
@@ -986,5 +986,93 @@ mod tests {
         let mut changed = pixels;
         changed[0] = 2;
         assert_ne!(baseline, hash_owned_frame(2, 2, &changed));
+    }
+
+    #[test]
+    fn owned_job_cleanup_continues_after_worker_io_release_timeout() {
+        let mut native =
+            NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+        native.verify_desktop().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        // The unit-test executable rejects the worker CLI. Its child process
+        // and original I/O readers must already have completed cleanup.
+        let startup = native.start_worker(&executable).unwrap_err();
+        assert_eq!(
+            startup.payload["workerCleanup"]["workerIoReleased"],
+            json!(true)
+        );
+        let worker = native.worker.as_mut().unwrap();
+        assert!(worker.io_thread.is_none());
+        let (release, blocked) = mpsc::sync_channel(1);
+        // Hold a task-owned thread, not a real pipe or input desktop. The
+        // production stop method must report its bounded release timeout.
+        worker.io_thread = Some(thread::spawn(move || {
+            let _ = blocked.recv_timeout(Duration::from_secs(10));
+        }));
+        let launched = native
+            .launch(
+                &executable.to_string_lossy(),
+                &[
+                    "--exact".to_string(),
+                    super::super::tests::FIXTURE_TEST.to_string(),
+                    "--nocapture".to_string(),
+                    "--test-threads=1".to_string(),
+                ],
+                None,
+            )
+            .unwrap();
+        let process = KernelHandle(Some(
+            unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION
+                        | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                    false,
+                    launched["processId"].as_u64().unwrap() as u32,
+                )
+            }
+            .unwrap(),
+        ));
+        assert!(process_alive(process.raw()).unwrap());
+        let failed = native.close("explicit_close").unwrap_err();
+        let process_stopped_after_failure = !process_alive(process.raw()).unwrap();
+        let active_after_failure = if native.job.0.is_some() {
+            u64::from(active_processes(native.job.raw()).unwrap())
+        } else {
+            failed.payload["activeJobProcesses"].as_u64().unwrap()
+        };
+        // Finish the fixture even when the following regression assertions
+        // fail, so a demonstrated defect does not leave an owned process.
+        release.send(()).unwrap();
+        let retried = native.close("explicit_close").unwrap();
+        println!(
+            "worker-cleanup-independent-job-evidence={}",
+            json!({
+                "firstCloseErrorCode":failed.code,
+                "workerIoReleaseHeld":true,
+                "ownedProcessStoppedAfterFirstFailure":process_stopped_after_failure,
+                "activeJobProcessesAfterFirstFailure":active_after_failure,
+                "retryClosed":retried["closed"],
+                "workerIoReleasedAfterRetry":retried["workerCleanup"]["workerIoReleased"],
+                "realApplicationAcceptancePerformed":false,"verified":false
+            })
+        );
+        assert!(process_stopped_after_failure);
+        assert_eq!(active_after_failure, 0);
+        assert_eq!(failed.code, "timeout");
+        assert_eq!(failed.payload["closed"], json!(false));
+        assert_eq!(failed.payload["cleanupPending"], json!(true));
+        assert_eq!(failed.payload["processCleanupVerified"], json!(true));
+        assert_eq!(
+            failed.payload["workerCleanup"]["workerIoReleased"],
+            json!(false)
+        );
+        assert_eq!(
+            failed.payload["workerCleanupFailure"]["errorCode"],
+            json!("timeout")
+        );
+        assert_eq!(retried["closed"], json!(true));
+        assert_eq!(retried["cleanupErrors"].as_array().unwrap().len(), 1);
+        assert_eq!(retried["workerCleanup"]["workerIoReleased"], json!(true));
+        assert_eq!(retried["verified"], json!(false));
     }
 }
