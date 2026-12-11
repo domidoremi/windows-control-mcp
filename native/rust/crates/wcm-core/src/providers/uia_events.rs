@@ -11,8 +11,10 @@ use crate::types::JsonObject;
 use serde_json::{Value, json};
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 #[cfg(any(windows, test))]
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::{Condvar, Mutex};
 
@@ -34,6 +36,41 @@ const CLEANUP_FAILED: u8 = 4;
 const FAILED: u8 = 5;
 
 #[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum CancellationReason {
+    TtlExpired = 1,
+    SubscriptionCancelled = 2,
+    ExplicitClose = 3,
+    LeaseReleased = 4,
+    RegistrationFailed = 5,
+    RegistrationQueueFailed = 6,
+    RegistrationOutcomeUnconfirmed = 7,
+    RegistrationReplyAbandoned = 8,
+    WorkerStopped = 9,
+    HandlerCleanup = 10,
+}
+
+#[cfg(any(windows, test))]
+impl CancellationReason {
+    fn recorded_label(value: u8) -> Option<&'static str> {
+        match value {
+            1 => Some("session_ttl_expired"),
+            2 => Some("subscription_cancelled"),
+            3 => Some("explicit_close"),
+            4 => Some("lease_released"),
+            5 => Some("registration_failed"),
+            6 => Some("registration_queue_failed"),
+            7 => Some("registration_outcome_unconfirmed"),
+            8 => Some("registration_reply_abandoned"),
+            9 => Some("worker_stopped"),
+            10 => Some("handler_cleanup"),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
 #[derive(Default)]
 struct EventQueue {
     events: VecDeque<JsonObject>,
@@ -46,7 +83,7 @@ struct EventBuffer {
     id: String,
     hash: String,
     expires_at: Instant,
-    cancelled: AtomicBool,
+    cancellation: AtomicU8,
     phase: AtomicU8,
     received: AtomicUsize,
     registration_attempts: AtomicUsize,
@@ -67,7 +104,7 @@ impl EventBuffer {
             id,
             hash,
             expires_at,
-            cancelled: AtomicBool::new(false),
+            cancellation: AtomicU8::new(0),
             phase: AtomicU8::new(PREPARING),
             received: AtomicUsize::new(0),
             registration_attempts: AtomicUsize::new(0),
@@ -108,18 +145,63 @@ impl EventBuffer {
         self.signal.notify_all();
     }
 
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+    fn note_cancellation(&self, reason: CancellationReason) {
+        if self
+            .cancellation
+            .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.signal.notify_all();
+        }
+    }
+
+    fn cancel(&self, reason: CancellationReason) {
+        self.note_cancellation(reason);
         // Finish any callback already holding the queue before returning.
         drop(self.queue.lock());
         self.signal.notify_all();
     }
 
+    fn callbacks_cancelled(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(windows)]
+    fn cancellation_reason(&self) -> Option<&'static str> {
+        CancellationReason::recorded_label(self.cancellation.load(Ordering::Acquire))
+    }
+
     fn is_cancelled(&self) -> bool {
         if Instant::now() >= self.expires_at {
-            self.cancelled.store(true, Ordering::Release);
+            self.note_cancellation(CancellationReason::TtlExpired);
         }
-        self.cancelled.load(Ordering::Acquire)
+        self.callbacks_cancelled()
+    }
+
+    #[cfg(windows)]
+    fn check_registration(&self, stage: &str) -> Result<(), ProviderError> {
+        if !self.is_cancelled() {
+            return Ok(());
+        }
+        let reason = self.cancellation_reason();
+        let mut error = ProviderError::unavailable("UIA subscription cancelled.");
+        error.payload.insert("eventStage".to_string(), json!(stage));
+        error
+            .payload
+            .insert("cancellationReason".to_string(), json!(reason));
+        error.payload.insert(
+            "degradedReason".to_string(),
+            json!(if reason == Some("session_ttl_expired") {
+                "native_subscription_ttl_expired"
+            } else {
+                "native_subscription_cancelled"
+            }),
+        );
+        error
+            .payload
+            .insert("observationCompleted".to_string(), json!(false));
+        error.payload.insert("verified".to_string(), json!(false));
+        Err(error)
     }
 
     fn diagnostic(&self, error: &ProviderError) {
@@ -156,6 +238,8 @@ impl EventBuffer {
             Ok(errors) => (json!(*errors), true),
             Err(_) => (Value::Null, false),
         };
+        let cancellation = self.cancellation.load(Ordering::Acquire);
+        let now = Instant::now();
         json!({
             "eventSource": "uia-native", "scope": "target_subtree",
             "windowHandleHash": self.hash,
@@ -168,7 +252,10 @@ impl EventBuffer {
             "cleanupAttempts": self.cleanup_attempts.load(Ordering::Relaxed),
             "cleanupAcknowledgements": self.cleanup_acknowledgements.load(Ordering::Relaxed),
             "pendingHandlerCount": self.pending_handlers.load(Ordering::Relaxed),
-            "callbacksCancelled": self.cancelled.load(Ordering::Acquire),
+            "callbacksCancelled": cancellation != 0,
+            "cancellationReason": CancellationReason::recorded_label(cancellation),
+            "ttlExpired": now >= self.expires_at,
+            "ttlRemainingMs": self.expires_at.saturating_duration_since(now).as_millis(),
             "eventsReceived": self.received.load(Ordering::Relaxed),
             "eventsQueued": queued, "eventsDropped": dropped,
             "signalCursor": cursor,
@@ -542,7 +629,7 @@ mod imp {
     impl Registration {
         fn cleanup(&mut self, automation: &IUIAutomation) -> Result<JsonObject, ProviderError> {
             self.cleanup_attempted = true;
-            self.buffer.cancel();
+            self.buffer.cancel(CancellationReason::HandlerCleanup);
             self.buffer.phase.store(CLOSING, Ordering::Release);
             let mut failures = Vec::new();
             if let Some(handler) = &self.property {
@@ -648,7 +735,7 @@ mod imp {
                     let phase = buffer.phase.load(Ordering::Acquire);
                     buffer.pending_handlers.load(Ordering::Relaxed) > 0
                         && (matches!(phase, CLOSING | CLEANUP_FAILED)
-                            || buffer.cancelled.load(Ordering::Acquire))
+                            || buffer.callbacks_cancelled())
                 })
                 .count();
             let failures: Vec<_> = buffers
@@ -686,12 +773,12 @@ mod imp {
                 .map(|buffers| buffers.clone())
                 .unwrap_or_default();
             for buffer in buffers {
-                buffer.cancel();
+                buffer.cancel(CancellationReason::WorkerStopped);
             }
             if let Ok(in_flight) = self.0.in_flight.lock()
                 && let Some((_, buffer)) = &*in_flight
             {
-                buffer.cancel();
+                buffer.cancel(CancellationReason::WorkerStopped);
             }
             self.0.running.store(false, Ordering::Release);
         }
@@ -767,11 +854,7 @@ mod imp {
         automation: &IUIAutomation,
         buffer: &Arc<EventBuffer>,
     ) -> Result<Registration, ProviderError> {
-        if buffer.is_cancelled() {
-            return Err(ProviderError::unavailable(
-                "UIA event subscription was cancelled or expired before registration.",
-            ));
-        }
+        buffer.check_registration("before_registration")?;
         let hwnd = find_window_by_hash(&buffer.hash).ok_or_else(|| {
             ProviderError::new(
                 "target_not_found",
@@ -795,9 +878,7 @@ mod imp {
         registration: &mut Registration,
     ) -> Result<(), ProviderError> {
         let buffer = &registration.buffer;
-        if buffer.is_cancelled() {
-            return Err(ProviderError::unavailable("UIA subscription cancelled."));
-        }
+        buffer.check_registration("before_structure_handler")?;
         // Retain even an unconfirmed registration until a removal is acknowledged.
         let structure: IUIAutomationStructureChangedEventHandler = StructureHandler {
             buffer: Arc::clone(buffer),
@@ -818,9 +899,7 @@ mod imp {
         buffer
             .registration_acknowledgements
             .fetch_add(1, Ordering::Relaxed);
-        if buffer.is_cancelled() {
-            return Err(ProviderError::unavailable("UIA subscription cancelled."));
-        }
+        buffer.check_registration("after_structure_handler")?;
         let property: IUIAutomationPropertyChangedEventHandler = PropertyHandler {
             buffer: Arc::clone(buffer),
         }
@@ -853,10 +932,7 @@ mod imp {
         let mut registrations: HashMap<String, Registration> = HashMap::new();
         loop {
             registrations.retain(|_, registration| {
-                if !registration.cleanup_attempted
-                    && (registration.buffer.cancelled.load(Ordering::Acquire)
-                        || Instant::now() >= registration.buffer.expires_at)
-                {
+                if !registration.cleanup_attempted && registration.buffer.is_cancelled() {
                     if let Ok(mut in_flight) = metrics.in_flight.lock() {
                         *in_flight = Some((
                             "expired_or_cancelled_cleanup",
@@ -914,12 +990,12 @@ mod imp {
                             Err(error) => Err(error),
                             Ok(mut registration) => {
                                 let mut result = add_handlers(automation, &mut registration);
-                                if result.is_ok() && buffer.is_cancelled() {
-                                    result = Err(ProviderError::unavailable(
-                                        "UIA subscription cancelled during registration.",
-                                    ));
+                                if result.is_ok() {
+                                    result = buffer.check_registration("after_registration");
                                 }
                                 if result.is_err() {
+                                    buffer
+                                        .note_cancellation(CancellationReason::RegistrationFailed);
                                     let _ = registration.cleanup(automation);
                                 }
                                 if result.is_ok()
@@ -932,7 +1008,7 @@ mod imp {
                         }
                     };
                     if let Err(error) = &result {
-                        buffer.cancel();
+                        buffer.cancel(CancellationReason::RegistrationFailed);
                         if buffer.phase.load(Ordering::Acquire) == PREPARING {
                             buffer.phase.store(FAILED, Ordering::Release);
                         }
@@ -940,7 +1016,7 @@ mod imp {
                     }
                     metrics.update(&registrations);
                     if reply.send(result).is_err() {
-                        buffer.cancel();
+                        buffer.cancel(CancellationReason::RegistrationReplyAbandoned);
                     }
                 }
                 Command::Close { buffer, reply } => {
@@ -984,6 +1060,9 @@ mod imp {
             }
         }
         for registration in registrations.values_mut() {
+            registration
+                .buffer
+                .note_cancellation(CancellationReason::WorkerStopped);
             let _ = registration.cleanup(automation);
         }
         registrations.retain(|_, registration| {
@@ -999,7 +1078,11 @@ mod imp {
 
     impl Lease {
         pub(super) fn cancel(&self) {
-            self.buffer.cancel();
+            self.cancel_with_reason(CancellationReason::SubscriptionCancelled);
+        }
+
+        fn cancel_with_reason(&self, reason: CancellationReason) {
+            self.buffer.cancel(reason);
             if self.buffer.phase.load(Ordering::Acquire) == CLOSED
                 && self.buffer.pending_handlers.load(Ordering::Relaxed) == 0
             {
@@ -1016,7 +1099,7 @@ mod imp {
         }
 
         pub(super) fn close(&self) -> Result<JsonObject, ProviderError> {
-            self.buffer.cancel();
+            self.buffer.cancel(CancellationReason::ExplicitClose);
             let (reply, receive) = mpsc::channel();
             self.commands
                 .try_send(Command::Close {
@@ -1036,7 +1119,7 @@ mod imp {
 
     impl Drop for Lease {
         fn drop(&mut self) {
-            self.cancel();
+            self.cancel_with_reason(CancellationReason::LeaseReleased);
         }
     }
 
@@ -1057,6 +1140,24 @@ mod imp {
         }
     }
 
+    fn acknowledged_subscription(lease: Arc<Lease>) -> Result<NativeSubscription, ProviderError> {
+        if let Err(error) = lease.buffer.check_registration("registration_reply") {
+            return Err(failed_subscription(lease, error));
+        }
+        Ok(NativeSubscription { lease })
+    }
+
+    fn failed_subscription(lease: Arc<Lease>, mut error: ProviderError) -> ProviderError {
+        let buffer = Arc::clone(&lease.buffer);
+        // Release the final lease before sampling so cleanup scheduling failures
+        // are retained; a queued close still does not acknowledge handler removal.
+        drop(lease);
+        error
+            .payload
+            .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
+        error
+    }
+
     pub(super) fn subscribe(
         session_id: &str,
         hash: &str,
@@ -1068,12 +1169,12 @@ mod imp {
             ));
         }
         let expires_at = Instant::now() + ttl;
-        let worker = worker()?;
         let buffer = Arc::new(EventBuffer::new(
             session_id.to_string(),
             hash.to_string(),
             expires_at,
         ));
+        let worker = worker()?;
         let lease = Arc::new(Lease {
             buffer: Arc::clone(&buffer),
             commands: worker.commands.clone(),
@@ -1083,36 +1184,25 @@ mod imp {
             buffer: Arc::clone(&buffer),
             reply,
         }) {
-            buffer.cancel();
+            buffer.cancel(CancellationReason::RegistrationQueueFailed);
             buffer.phase.store(FAILED, Ordering::Release);
-            let mut failure = ProviderError::unavailable(format!(
+            let failure = ProviderError::unavailable(format!(
                 "UIA registration command was not queued: {error}"
             ));
-            failure
-                .payload
-                .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
-            return Err(failure);
+            return Err(failed_subscription(lease, failure));
         }
         match receive.recv_timeout(COMMAND_TIMEOUT) {
-            Ok(Ok(())) => Ok(NativeSubscription { lease }),
-            Ok(Err(mut error)) => {
-                error
-                    .payload
-                    .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
-                Err(error)
-            }
+            Ok(Ok(())) => acknowledged_subscription(lease),
+            Ok(Err(error)) => Err(failed_subscription(lease, error)),
             Err(error) => {
-                buffer.cancel();
+                buffer.cancel(CancellationReason::RegistrationOutcomeUnconfirmed);
                 let mut failure = ProviderError::unavailable(format!(
                     "UIA registration outcome is unconfirmed: {error}"
                 ));
                 failure
                     .payload
                     .insert("registrationOutcomeUnconfirmed".to_string(), json!(true));
-                failure
-                    .payload
-                    .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
-                Err(failure)
+                Err(failed_subscription(lease, failure))
             }
         }
     }
@@ -1248,6 +1338,7 @@ mod imp {
             assert_eq!(lease.close().unwrap_err().code, "provider_unavailable");
             let status = buffer.snapshot();
             assert_eq!(status["callbacksCancelled"], json!(true));
+            assert_eq!(status["cancellationReason"], json!("explicit_close"));
             assert_eq!(status["pendingHandlerCount"], json!(2));
             assert_eq!(status["cleanupAcknowledgements"], json!(0));
             drop(lease);
@@ -1270,14 +1361,98 @@ mod imp {
             };
             let last = subscription.clone();
             drop(subscription);
-            assert!(!buffer.cancelled.load(Ordering::Acquire));
+            assert!(!buffer.callbacks_cancelled());
+            assert_eq!(buffer.snapshot()["cancellationReason"], Value::Null);
             assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
             drop(last);
-            assert!(buffer.cancelled.load(Ordering::Acquire));
+            assert!(buffer.callbacks_cancelled());
+            assert_eq!(
+                buffer.snapshot()["cancellationReason"],
+                json!("lease_released")
+            );
             assert!(matches!(
                 receive.try_recv(),
                 Ok(Command::Close { reply: None, .. })
             ));
+        }
+
+        #[test]
+        fn an_expired_registration_reply_does_not_create_a_subscription() {
+            let buffer = Arc::new(EventBuffer::new(
+                "expired-registration".to_string(),
+                "controlled-window".to_string(),
+                Instant::now(),
+            ));
+            buffer.phase.store(ACTIVE, Ordering::Release);
+            buffer.registration_attempts.store(2, Ordering::Relaxed);
+            buffer
+                .registration_acknowledgements
+                .store(2, Ordering::Relaxed);
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            let (commands, receive) = mpsc::sync_channel(1);
+            let failure = acknowledged_subscription(Arc::new(Lease {
+                buffer: Arc::clone(&buffer),
+                commands,
+            }))
+            .unwrap_err();
+            assert_eq!(failure.code, "provider_unavailable");
+            assert_eq!(failure.payload["eventStage"], json!("registration_reply"));
+            let status = &failure.payload["nativeUiaEvents"];
+            assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
+            assert_eq!(status["ttlExpired"], json!(true));
+            assert_eq!(status["callbacksCancelled"], json!(true));
+            assert_eq!(status["registrationAcknowledgements"], json!(2));
+            assert_eq!(status["pendingHandlerCount"], json!(2));
+            assert_eq!(status["cleanupAcknowledgements"], json!(0));
+            assert_eq!(status["verified"], json!(false));
+            let Command::Close {
+                buffer: scheduled,
+                reply: None,
+            } = receive.try_recv().unwrap()
+            else {
+                panic!("the final lease must schedule cleanup without claiming acknowledgement");
+            };
+            assert!(Arc::ptr_eq(&scheduled, &buffer));
+            assert_eq!(buffer.snapshot()["pendingHandlerCount"], json!(2));
+        }
+
+        #[test]
+        fn expired_registration_reply_retains_cleanup_queue_failure() {
+            let buffer = Arc::new(EventBuffer::new(
+                "expired-registration".to_string(),
+                "controlled-window".to_string(),
+                Instant::now(),
+            ));
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            let (commands, receive) = mpsc::sync_channel(1);
+            commands
+                .try_send(Command::Close {
+                    buffer: Arc::clone(&buffer),
+                    reply: None,
+                })
+                .unwrap();
+            let failure = acknowledged_subscription(Arc::new(Lease {
+                buffer: Arc::clone(&buffer),
+                commands,
+            }))
+            .unwrap_err();
+            assert_eq!(failure.message, "UIA subscription cancelled.");
+            let status = &failure.payload["nativeUiaEvents"];
+            assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
+            assert_eq!(status["callbacksCancelled"], json!(true));
+            assert_eq!(status["pendingHandlerCount"], json!(2));
+            assert_eq!(status["cleanupAcknowledgements"], json!(0));
+            let diagnostics = status["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["code"], json!("provider_unavailable"));
+            assert!(
+                diagnostics[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("UIA cleanup scheduling failed")
+            );
+            assert_eq!(status["verified"], json!(false));
+            drop(receive);
         }
 
         #[test]
@@ -1392,7 +1567,7 @@ mod imp {
             metrics.running.store(true, Ordering::Release);
             drop(WorkerLifetime(Arc::clone(&metrics)));
             assert!(!metrics.running.load(Ordering::Acquire));
-            assert!(buffer.cancelled.load(Ordering::Acquire));
+            assert!(buffer.callbacks_cancelled());
             assert_eq!(metrics.snapshot()["cleanupPendingTargets"], json!(1));
             assert_eq!(buffer.snapshot()["cleanupAcknowledgements"], json!(0));
         }
@@ -1526,7 +1701,7 @@ mod tests {
             waiter.wait_for_signal(cursor, now, now + Duration::from_secs(1))
         });
         receive.recv_timeout(Duration::from_secs(1)).unwrap();
-        buffer.cancel();
+        buffer.cancel(CancellationReason::SubscriptionCancelled);
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.code, "observation_cancelled");
         assert_eq!(
@@ -1551,10 +1726,66 @@ mod tests {
     }
 
     #[test]
+    fn first_cancellation_reason_survives_later_expiry_and_cleanup() {
+        for (reason, label) in [
+            (CancellationReason::TtlExpired, "session_ttl_expired"),
+            (
+                CancellationReason::SubscriptionCancelled,
+                "subscription_cancelled",
+            ),
+            (CancellationReason::ExplicitClose, "explicit_close"),
+            (CancellationReason::LeaseReleased, "lease_released"),
+            (
+                CancellationReason::RegistrationFailed,
+                "registration_failed",
+            ),
+            (
+                CancellationReason::RegistrationQueueFailed,
+                "registration_queue_failed",
+            ),
+            (
+                CancellationReason::RegistrationOutcomeUnconfirmed,
+                "registration_outcome_unconfirmed",
+            ),
+            (
+                CancellationReason::RegistrationReplyAbandoned,
+                "registration_reply_abandoned",
+            ),
+            (CancellationReason::WorkerStopped, "worker_stopped"),
+            (CancellationReason::HandlerCleanup, "handler_cleanup"),
+        ] {
+            let mut buffer = buffer();
+            buffer.record("uia_property_changed", JsonObject::new());
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            if matches!(reason, CancellationReason::TtlExpired) {
+                buffer.expires_at = Instant::now();
+                assert!(buffer.is_cancelled());
+            } else {
+                buffer.cancel(reason);
+                buffer.expires_at = Instant::now();
+                assert!(buffer.is_cancelled());
+            }
+            buffer.cancel(CancellationReason::HandlerCleanup);
+            buffer.note_cancellation(CancellationReason::RegistrationFailed);
+            buffer.record("uia_property_changed", JsonObject::new());
+            let status = buffer.snapshot();
+            assert_eq!(status["cancellationReason"], json!(label));
+            assert_eq!(status["callbacksCancelled"], json!(true));
+            assert_eq!(status["ttlExpired"], json!(true));
+            assert_eq!(status["ttlRemainingMs"], json!(0));
+            assert_eq!(status["eventsReceived"], json!(1));
+            assert_eq!(status["pendingHandlerCount"], json!(2));
+            assert_eq!(status["cleanupAcknowledgements"], json!(0));
+            assert_eq!(status["verified"], json!(false));
+            assert_eq!(buffer.drain().unwrap().events.len(), 1);
+        }
+    }
+
+    #[test]
     fn cancelled_and_expired_subscriptions_ignore_late_callbacks() {
         let buffer = buffer();
         buffer.record("uia_structure_changed", JsonObject::new());
-        buffer.cancel();
+        buffer.cancel(CancellationReason::SubscriptionCancelled);
         buffer.record("uia_structure_changed", JsonObject::new());
         assert_eq!(buffer.drain().unwrap().events.len(), 1);
         let expired = EventBuffer::new("expired".to_string(), "target".to_string(), Instant::now());

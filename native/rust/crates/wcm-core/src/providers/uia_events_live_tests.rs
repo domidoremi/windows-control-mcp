@@ -813,6 +813,7 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     assert_eq!(status["cleanupAcknowledgements"], json!(2));
     assert_eq!(status["pendingHandlerCount"], json!(0));
     assert_eq!(status["registrationState"], json!("closed"));
+    assert_eq!(status["cancellationReason"], json!("explicit_close"));
     let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
     assert_eq!(stopped["ok"], json!(true), "{stopped:?}");
     assert_eq!(
@@ -835,6 +836,11 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     }
     assert_eq!(ttl.status()["registrationState"], json!("closed"));
     assert_eq!(ttl.status()["pendingHandlerCount"], json!(0));
+    assert_eq!(
+        ttl.status()["cancellationReason"],
+        json!("session_ttl_expired")
+    );
+    assert_eq!(ttl.status()["ttlExpired"], json!(true));
     let received_before = ttl.status()["eventsReceived"].clone();
     fixture.change_name("uia-event-after-expiry");
     assert_eq!(ttl.status()["eventsReceived"], received_before);
