@@ -284,11 +284,11 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent are supported." },
                     "windowHandleHash": { "type": "string" },
                     "query": visual_query_schema(),
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 30000, "default": 3000 },
-                    "intervalMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
-                    "eventFallbackMs": { "type": "number", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
+                    "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
+                    "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
                     "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01 },
-                    "channelThreshold": { "type": "number", "minimum": 1, "maximum": 255, "default": 16 }
+                    "channelThreshold": { "type": "integer", "minimum": 1, "maximum": 255, "default": 16 }
                 }),
                 &["condition"],
             ),

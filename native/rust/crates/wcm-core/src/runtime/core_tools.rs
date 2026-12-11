@@ -1004,26 +1004,23 @@ impl Runtime {
             );
         }
 
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(3000)
-            .clamp(50, 30000);
-        let interval_ms = args
-            .get("intervalMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(200)
-            .clamp(50, 2000);
+        let timeout_ms = match self.wait_integer_argument(tool, started_at, args, "timeoutMs", 3000, 50..=30000) {
+            Ok(value) => value,
+            Err(failure) => return failure,
+        };
+        let interval_ms = match self.wait_integer_argument(tool, started_at, args, "intervalMs", 200, 50..=2000) {
+            Ok(value) => value,
+            Err(failure) => return failure,
+        };
         let min_change_ratio = args
             .get("minChangeRatio")
             .and_then(Value::as_f64)
             .unwrap_or(0.01)
             .clamp(0.0001, 1.0);
-        let channel_threshold = args
-            .get("channelThreshold")
-            .and_then(Value::as_u64)
-            .unwrap_or(16)
-            .clamp(1, 255) as u8;
+        let channel_threshold = match self.wait_integer_argument(tool, started_at, args, "channelThreshold", 16, 1..=255) {
+            Ok(value) => value as u8,
+            Err(failure) => return failure,
+        };
 
         let mut query = args
             .get("query")
@@ -1051,6 +1048,35 @@ impl Runtime {
         result
     }
 
+    fn wait_integer_argument(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        name: &str, default: u64, range: std::ops::RangeInclusive<u64>,
+    ) -> Result<u64, JsonObject> {
+        let Some(value) = args.get(name) else {
+            return Ok(default);
+        };
+        let number = value.as_f64().filter(|number| {
+            number.fract() == 0.0 && (*range.start() as f64..=*range.end() as f64).contains(number)
+        });
+        if let Some(number) = number {
+            return Ok(number as u64);
+        }
+        let mut failure = self.validation_failure(
+            tool, started_at,
+            &format!("observe.waitFor.{name} must be an integer between {} and {}.", range.start(), range.end()),
+        );
+        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(format!("$.{name}")));
+            screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("dispatched".to_string(), json!(false));
+            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            evidence.insert("conditionVerified".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+        }
+        Err(failure)
+    }
+
     fn wait_pacer(
         &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
         condition: &str, query: &mut JsonObject, interval_ms: u64,
@@ -1067,8 +1093,9 @@ impl Runtime {
                 tool, started_at, "sessionId selects native UIA waiting and supports only uia_present/uia_absent.",
             ));
         }
-        let fallback_ms = args.get("eventFallbackMs").and_then(Value::as_u64)
-            .unwrap_or(2000).clamp(50, 10000);
+        let fallback_ms = self.wait_integer_argument(
+            tool, started_at, args, "eventFallbackMs", 2000, 50..=10000,
+        )?;
         if fallback_ms < interval_ms {
             return Err(self.validation_failure(
                 tool, started_at, "eventFallbackMs must be at least intervalMs for native UIA waiting.",
@@ -2012,6 +2039,88 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn native_wait_honors_integral_json_number_fallback() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let native = uia_events::NativeSubscription::test_only_lease();
+        let mut observed = session();
+        observed.id = "native-wait-numbers".to_string();
+        observed.native_uia = Some(native);
+        runtime.store_session(observed).unwrap();
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let args: Value = serde_json::from_str(
+            r#"{"sessionId":"native-wait-numbers","eventFallbackMs":100.0}"#,
+        ).unwrap();
+        let mut query = JsonObject::new();
+        let pacer = runtime.wait_pacer(
+            &tool, now_ms(), args.as_object().unwrap(), "uia_present", &mut query, 50,
+        ).unwrap();
+        assert_eq!(pacer.native.unwrap().fallback_ms, 100);
+    }
+
+    #[test]
+    fn wait_integer_arguments_preserve_values_and_reject_invalid_settings() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for (name, default, minimum, maximum) in [
+            ("timeoutMs", 3000, 50, 30000),
+            ("intervalMs", 200, 50, 2000),
+            ("eventFallbackMs", 2000, 50, 10000),
+            ("channelThreshold", 16, 1, 255),
+        ] {
+            assert_eq!(
+                runtime.wait_integer_argument(&tool, now_ms(), &JsonObject::new(), name, default, minimum..=maximum).unwrap(),
+                default,
+            );
+            for value in [json!(minimum), json!(maximum), json!(minimum as f64), json!(maximum as f64)] {
+                let mut args = JsonObject::new();
+                args.insert(name.to_string(), value.clone());
+                let parsed = runtime.wait_integer_argument(&tool, now_ms(), &args, name, default, minimum..=maximum).unwrap();
+                assert_eq!(parsed as f64, value.as_f64().unwrap(), "{name}: {value}");
+            }
+            for value in [
+                Value::Null, json!(true), json!("100"),
+                json!(minimum - 1), json!(maximum + 1), json!(minimum as f64 + 0.5),
+            ] {
+                let mut args = JsonObject::new();
+                args.insert(name.to_string(), value.clone());
+                let failure = runtime.wait_integer_argument(&tool, now_ms(), &args, name, default, minimum..=maximum).unwrap_err();
+                assert_eq!(failure["error"]["code"], json!("validation_failed"), "{name}: {value}");
+                assert_eq!(failure["evidence"]["inputPath"], json!(format!("$.{name}")));
+                assert_eq!(failure["evidence"]["captureAttempted"], json!(false));
+                assert_eq!(failure["evidence"]["captureProduced"], json!(false));
+                assert_eq!(failure["evidence"]["dispatched"], json!(false));
+                assert_eq!(failure["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(failure["evidence"]["conditionVerified"], json!(false));
+                assert_eq!(failure["evidence"]["verified"], json!(false));
+            }
+        }
+    }
+
+    #[test]
+    fn wait_rejects_fractional_settings_before_session_admission() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let before = uia_events::registry_status();
+        for (name, value) in [
+            ("timeoutMs", 100.5),
+            ("intervalMs", 100.5),
+            ("eventFallbackMs", 100.5),
+            ("channelThreshold", 1.5),
+        ] {
+            let mut args = json!({"condition":"uia_present","sessionId":"must-not-be-read"})
+                .as_object().cloned().unwrap();
+            args.insert(name.to_string(), json!(value));
+            let failure = runtime.run_tool("observe.waitFor", &Value::Object(args));
+            assert_eq!(failure["error"]["code"], json!("validation_failed"), "{failure:?}");
+            assert_eq!(failure["evidence"]["inputPath"], json!(format!("$.{name}")));
+            assert_eq!(failure["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(failure["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(failure["evidence"]["conditionVerified"], json!(false));
+        }
+        assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn native_wait_reuses_only_the_session_target_and_cancellation_precedes_a_condition_read() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let native = uia_events::NativeSubscription::test_only_lease();
@@ -2458,7 +2567,7 @@ mod tests {
                     "windowHandleHash": "not-a-window", "text": "expected",
                     "templateBase64": "invalid", "minimizedStrategy": "restore",
                 },
-                "timeoutMs": 50, "intervalMs": 20,
+                "timeoutMs": 50, "intervalMs": 50,
             }));
             assert_eq!(result["ok"], json!(false));
             assert_eq!(result["error"]["code"], json!("validation_failed"));

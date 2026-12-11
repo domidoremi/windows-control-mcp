@@ -239,6 +239,42 @@ mod tests {
     }
 
     #[test]
+    fn stdio_wait_rejects_fractional_integer_settings_before_runtime() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let wait = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new())
+            .into_iter().find(|tool| tool.name == "observe.waitFor").unwrap();
+        for (name, minimum, maximum) in [
+            ("timeoutMs", 50, 30000),
+            ("intervalMs", 50, 2000),
+            ("eventFallbackMs", 50, 10000),
+            ("channelThreshold", 1, 255),
+        ] {
+            assert_eq!(wait.input_schema["properties"][name]["type"], json!("integer"));
+            for value in [json!(minimum), json!(maximum), json!(minimum as f64), json!(maximum as f64)] {
+                let mut arguments = json!({"condition":"frame_changed"}).as_object().cloned().unwrap();
+                arguments.insert(name.to_string(), value);
+                assert!(schema_validation::validate_mcp_tool_arguments(&wait, &Value::Object(arguments)).is_none());
+            }
+            let mut arguments = json!({"condition":"frame_changed"}).as_object().cloned().unwrap();
+            arguments.insert(name.to_string(), json!(minimum as f64 + 0.5));
+            let request = json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"observe.waitFor","arguments":arguments},
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], json!(true));
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], json!("validation_failed"));
+            assert_eq!(failure["evidence"]["inputPath"], json!(format!("$.{name}")));
+            assert_eq!(failure["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(failure["evidence"]["dispatched"], json!(false));
+        }
+    }
+
+    #[test]
     fn stdio_isolation_failure_preserves_before_dispatch_and_unknown_desktop_evidence() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
