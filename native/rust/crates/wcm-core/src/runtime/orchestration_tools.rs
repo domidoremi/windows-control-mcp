@@ -537,9 +537,14 @@ impl Runtime {
         }
 
         let mut step_results: Vec<Value> = Vec::with_capacity(plan.steps.len());
+        let mut step_receipts = JsonObject::new();
         for (idx, step) in plan.steps.iter().enumerate() {
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments.clone()));
             let ok = step_res.get("ok") == Some(&json!(true));
+            step_receipts.insert(
+                idx.to_string(),
+                workflow_step_receipt(idx, &step.tool, &step_res),
+            );
             step_results.push(json!({
                 "index": idx,
                 "tool": step.tool,
@@ -570,17 +575,15 @@ impl Runtime {
                     );
                 }
                 let _ = write_audit_record(&self.env, audit_rec);
-                let mut ev = JsonObject::new();
-                ev.insert("planId".to_string(), json!(plan.current_plan_id));
+                let mut ev = workflow_run_evidence(&plan.current_plan_id, step_receipts);
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
                 return failure(
                     tool,
                     started_at,
                     code,
                     format!("workflow.run failed at step {idx} ({}).", step.tool),
-                    "Inspect failed step or supply recoveryPatches and retry.",
+                    "Inspect evidence.stepReceipts for prior dispatch and the failed step before retrying or supplying recoveryPatches.",
                     ev,
                     true,
                 );
@@ -628,12 +631,35 @@ impl Runtime {
                 },
             );
         }
-        let mut ev = JsonObject::new();
-        ev.insert("planId".to_string(), json!(plan.current_plan_id));
+        let mut ev = workflow_run_evidence(&plan.current_plan_id, step_receipts);
         ev.insert("auditId".to_string(), json!(audit_id));
-        ev.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, ev)
     }
+}
+
+fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value {
+    // Filter before cloning: large screenshot data must not be copied into workflow evidence.
+    let result = result
+        .iter()
+        .filter(|(key, _)| key.as_str() != "data")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut receipt = JsonObject::new();
+    receipt.insert("index".to_string(), json!(index));
+    receipt.insert("tool".to_string(), json!(tool));
+    receipt.insert("result".to_string(), Value::Object(result));
+    Value::Object(receipt)
+}
+
+fn workflow_run_evidence(plan_id: &str, step_receipts: JsonObject) -> JsonObject {
+    let mut evidence = JsonObject::new();
+    evidence.insert("planId".to_string(), json!(plan_id));
+    evidence.insert("nativeRuntime".to_string(), json!("rust"));
+    evidence.insert("stepsRun".to_string(), json!(step_receipts.len()));
+    // Numeric object keys survive summary formatting; object arrays only retain a count.
+    evidence.insert("stepReceipts".to_string(), Value::Object(step_receipts));
+    evidence.insert("verified".to_string(), json!(false));
+    evidence
 }
 
 fn automation_step_stage_evidence(
@@ -759,6 +785,147 @@ mod tests {
             assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["errorsCount"], json!(1));
             assert_eq!(resolve_summary["evidence"]["ocrCleanup"]["resourceReleaseVerified"], Value::Null);
             assert_eq!(summary["dispatched"], json!(false));
+        }
+    }
+
+    #[test]
+    fn workflow_receipts_keep_prior_wake_and_failed_dispatch_separate() {
+        let resolve = json!({
+            "ok": true, "capability": "target.resolve", "provider": "windows-rust",
+            "traceId": "synthetic-resolve", "durationMs": 3, "stalenessMs": null,
+            "warnings": ["synthetic warning"],
+            "data": { "targetId": "synthetic-target", "pngBase64": "p".repeat(512) },
+            "evidence": {
+                "route": "image-template", "captureRoute": "wgc",
+                "windowMinimizedBefore": true, "windowMinimizedAfter": false,
+                "windowStateChanged": true, "minimizedWakeApplied": true,
+                "foregroundPreserved": false, "cursorPreserved": null,
+                "backgroundSafe": false, "verified": false,
+                "wgcCleanup": {
+                    "apiAcknowledged": true, "resourceReleaseVerified": false,
+                    "errors": ["synthetic capture close failure"]
+                }
+            }
+        }).as_object().unwrap().clone();
+        let action = json!({
+            "ok": false, "capability": "action.click", "provider": "windows-rust",
+            "traceId": "synthetic-action", "durationMs": 2, "warnings": [],
+            "error": {
+                "code": "internal_error", "message": "synthetic late action failure",
+                "recoverable": false, "nextAction": "Inspect the receiver state."
+            },
+            "evidence": {
+                "route": "win32-message", "dispatched": true, "messagesAccepted": 1,
+                "foregroundPreserved": true, "cursorPreserved": true,
+                "backgroundSafe": true, "verified": false,
+                "cleanup": { "apiAcknowledged": false, "resourceReleaseVerified": null }
+            }
+        }).as_object().unwrap().clone();
+        let receipts = JsonObject::from_iter([
+            ("0".to_string(), workflow_step_receipt(0, "target.resolve", &resolve)),
+            ("1".to_string(), workflow_step_receipt(1, "action.click", &action)),
+        ]);
+        let evidence = workflow_run_evidence("synthetic-workflow", receipts);
+        let mut expected_resolve = resolve;
+        expected_resolve.remove("data");
+        assert_eq!(evidence["stepsRun"], json!(2));
+        assert_eq!(evidence["verified"], json!(false));
+        assert_eq!(evidence["stepReceipts"]["0"]["index"], json!(0));
+        assert_eq!(evidence["stepReceipts"]["0"]["tool"], json!("target.resolve"));
+        assert_eq!(evidence["stepReceipts"]["0"]["result"], Value::Object(expected_resolve));
+        assert_eq!(evidence["stepReceipts"]["1"]["result"], Value::Object(action));
+        for field in ["dispatched", "foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+            assert!(evidence.get(field).is_none(), "{field} must remain step-scoped");
+        }
+        let summary = summarize_evidence(Some(&Value::Object(evidence)));
+        let resolve_summary = &summary["stepReceipts"]["0"]["result"];
+        let action_summary = &summary["stepReceipts"]["1"]["result"];
+        assert_eq!(summary["stepsRun"], json!(2));
+        assert_eq!(summary["verified"], json!(false));
+        assert_eq!(resolve_summary["evidence"]["minimizedWakeApplied"], json!(true));
+        assert_eq!(resolve_summary["evidence"]["windowStateChanged"], json!(true));
+        assert_eq!(resolve_summary["evidence"]["foregroundPreserved"], json!(false));
+        assert_eq!(resolve_summary["evidence"]["cursorPreserved"], Value::Null);
+        assert_eq!(resolve_summary["evidence"]["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        assert_eq!(action_summary["error"]["code"], json!("internal_error"));
+        assert_eq!(action_summary["error"]["recoverable"], json!(false));
+        assert_eq!(action_summary["evidence"]["dispatched"], json!(true));
+        assert_eq!(action_summary["evidence"]["foregroundPreserved"], json!(true));
+        assert_eq!(action_summary["evidence"]["cleanup"]["resourceReleaseVerified"], Value::Null);
+        assert!(resolve_summary.get("data").is_none());
+    }
+
+    #[test]
+    fn workflow_receipts_keep_original_native_and_budget_errors() {
+        for (code, kind, foreground) in [
+            ("internal_error", "Native", json!(false)),
+            ("budget_exceeded", "Budget", Value::Null),
+        ] {
+            let result = json!({
+                "ok": false,
+                "error": {
+                    "code": code, "message": "synthetic capture failure",
+                    "detail": { "kind": kind }, "recoverable": false
+                },
+                "evidence": {
+                    "route": "image-template", "captureRoute": "wgc",
+                    "minimizedWakeApplied": true, "captureAttempted": true,
+                    "foregroundPreserved": foreground.clone(), "cursorPreserved": null,
+                    "windowStateChanged": null, "verified": false,
+                    "wgcCleanup": {
+                        "apiAcknowledged": true, "resourceReleaseVerified": false,
+                        "errors": ["synthetic close failure"]
+                    }
+                }
+            }).as_object().unwrap().clone();
+            let receipts = JsonObject::from_iter([
+                ("0".to_string(), workflow_step_receipt(0, "target.resolve", &result)),
+            ]);
+            let evidence = workflow_run_evidence("synthetic-workflow", receipts);
+            assert_eq!(evidence["stepReceipts"]["0"]["result"], Value::Object(result));
+            assert_eq!(evidence["stepsRun"], json!(1));
+            assert_eq!(evidence["verified"], json!(false));
+            assert!(evidence.get("dispatched").is_none());
+            let summary = summarize_evidence(Some(&Value::Object(evidence)));
+            let result = &summary["stepReceipts"]["0"]["result"];
+            assert_eq!(result["error"]["code"], json!(code));
+            assert_eq!(result["error"]["detail"]["kind"], json!(kind));
+            assert_eq!(result["error"]["recoverable"], json!(false));
+            assert_eq!(result["evidence"]["foregroundPreserved"], foreground);
+            assert_eq!(result["evidence"]["cursorPreserved"], Value::Null);
+            assert_eq!(result["evidence"]["windowStateChanged"], Value::Null);
+            assert_eq!(result["evidence"]["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+            assert_eq!(result["evidence"]["wgcCleanup"]["errorsCount"], json!(1));
+        }
+    }
+
+    #[test]
+    fn workflow_receipts_exclude_top_level_data_for_all_twenty_steps() {
+        let result = json!({
+            "ok": true, "traceId": "synthetic-trace", "unknownMetadata": { "retained": true },
+            "data": { "pngBase64": "p".repeat(1024), "largePayload": [1, 2, 3] },
+            "evidence": { "route": "synthetic", "verified": true }
+        }).as_object().unwrap().clone();
+        let receipts = (0..20)
+            .map(|index| (
+                index.to_string(),
+                workflow_step_receipt(index, "screenshot.capture", &result),
+            ))
+            .collect();
+        let evidence = workflow_run_evidence("synthetic-workflow", receipts);
+        assert_eq!(evidence["stepsRun"], json!(20));
+        assert_eq!(evidence["verified"], json!(false));
+        let summary = summarize_evidence(Some(&Value::Object(evidence)));
+        assert_eq!(summary["stepReceipts"].as_object().unwrap().len(), 20);
+        assert!(summary.get("stepReceiptsCount").is_none());
+        for index in 0..20 {
+            let receipt = &summary["stepReceipts"][index.to_string()];
+            assert_eq!(receipt["index"], json!(index));
+            assert_eq!(receipt["tool"], json!("screenshot.capture"));
+            assert!(receipt["result"].get("data").is_none());
+            assert_eq!(receipt["result"]["traceId"], json!("synthetic-trace"));
+            assert_eq!(receipt["result"]["unknownMetadata"]["retained"], json!(true));
+            assert_eq!(receipt["result"]["evidence"]["verified"], json!(true));
         }
     }
 

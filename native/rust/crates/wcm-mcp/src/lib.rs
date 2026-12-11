@@ -12,6 +12,9 @@ pub fn server_version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
     use wcm_core::{Runtime, RuntimeEnv};
@@ -326,5 +329,233 @@ mod tests {
         );
         assert_eq!(lines[4]["id"], json!(12));
         assert_eq!(lines[4]["result"], json!({}));
+    }
+
+    struct WorkflowAuditDir {
+        path: PathBuf,
+    }
+
+    impl WorkflowAuditDir {
+        fn new() -> Self {
+            static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "wcm-mcp-workflow-stdio-{}-{timestamp}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed),
+            ));
+            // Exclusive creation ensures cleanup never owns an existing directory.
+            std::fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+
+        fn runtime_env(&self) -> RuntimeEnv {
+            let mut env = RuntimeEnv::new();
+            env.insert(
+                "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
+                "system-auto".to_string(),
+            );
+            env.insert(
+                "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+                self.path.to_str().unwrap().to_string(),
+            );
+            env
+        }
+    }
+
+    impl Drop for WorkflowAuditDir {
+        fn drop(&mut self) {
+            let cleanup = (|| -> std::io::Result<()> {
+                match std::fs::remove_file(self.path.join("audit.jsonl")) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                // remove_dir only removes an empty directory; never delete unknown entries.
+                std::fs::remove_dir(&self.path)
+            })();
+            if let Err(error) = cleanup {
+                if std::thread::panicking() {
+                    eprintln!("workflow test audit cleanup failed at {}: {error}", self.path.display());
+                } else {
+                    panic!("workflow test audit cleanup failed at {}: {error}", self.path.display());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        assert!(runtime.list_mcp_tools().iter().any(|tool| tool.name == "workflow.run"));
+        let server = Server::new(&runtime);
+        let resolve_tool = wcm_core::tool_by_name("target.resolve").unwrap();
+        let arguments = json!({
+            "steps": [
+                {
+                    "tool": "target.resolve",
+                    "arguments": {
+                        "kind": "point",
+                        "bounds": { "left": 10, "top": 20, "width": 30, "height": 40 }
+                    }
+                },
+                {
+                    "tool": "target.resolve",
+                    "arguments": {
+                        "kind": "image",
+                        "query": {
+                            "windowHandleHash": "not-a-window",
+                            "minimizedStrategy": "restore", "templateBase64": "invalid"
+                        }
+                    }
+                },
+                { "tool": "health", "arguments": {} }
+            ]
+        });
+        let mut standard = arguments.clone();
+        standard["evidenceLevel"] = json!("standard");
+        let requests = [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "workflow.run", "arguments": standard }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "workflow.run", "arguments": arguments }
+            }),
+        ];
+        let input = format!("{}\n{}\n", requests[0], requests[1]);
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        assert!(audit_dir.path.join("audit.jsonl").is_file());
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 2);
+        for (offset, response) in responses.iter().enumerate() {
+            assert_eq!(response["id"], json!(offset + 1));
+            assert_eq!(response["result"]["isError"], json!(true));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(result["evidenceLevel"], json!(if offset == 0 { "standard" } else { "summary" }));
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["failedStepIndex"], json!(1));
+            assert_eq!(evidence["failedStep"], json!("target.resolve"));
+            assert_eq!(evidence["stepsRun"], json!(2));
+            assert_eq!(evidence["verified"], json!(false));
+            for key in [
+                "route", "captureRoute", "dispatched", "captureAttempted",
+                "minimizedWakeApplied", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+            ] {
+                assert!(evidence.get(key).is_none(), "workflow must not flatten step state: {key}");
+            }
+            let receipts = evidence["stepReceipts"].as_object().unwrap();
+            assert_eq!(receipts.len(), 2);
+            assert!(!receipts.contains_key("2"), "health must not execute after the failed resolver");
+            for (index, ok) in [(0, true), (1, false)] {
+                let receipt = receipts.get(&index.to_string()).unwrap();
+                assert_eq!(receipt["index"], json!(index));
+                assert_eq!(receipt["tool"], json!("target.resolve"));
+                let step_result = &receipt["result"];
+                assert_eq!(step_result["ok"], json!(ok));
+                assert_eq!(step_result["capability"], json!(resolve_tool.capability));
+                assert_eq!(step_result["provider"], json!(resolve_tool.provider));
+                assert!(step_result["durationMs"].is_number());
+                assert!(step_result["traceId"].as_str().is_some_and(|id| !id.is_empty()));
+                assert!(step_result.get("data").is_none());
+                assert!(receipt.get("data").is_none());
+                if offset == 0 {
+                    assert_eq!(step_result["warnings"], json!([]));
+                } else {
+                    assert_eq!(step_result["warningsCount"], json!(0));
+                }
+            }
+            assert_eq!(receipts["0"]["result"]["evidence"]["route"], json!("point"));
+            let failed = &receipts["1"]["result"];
+            assert_eq!(failed["error"]["code"], json!("validation_failed"));
+            assert_eq!(
+                failed["error"]["message"],
+                json!("query.minimizedStrategy must be report_only or background_wake."),
+            );
+            assert_eq!(failed["evidence"]["degradedReason"], json!("minimized_strategy_invalid"));
+            assert_eq!(failed["evidence"]["dispatched"], json!(false));
+            assert_eq!(failed["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(failed["evidence"]["captureProduced"], json!(false));
+            assert_eq!(failed["evidence"]["minimizedWakeAttempted"], json!(false));
+            assert_eq!(failed["evidence"]["verified"], json!(false));
+            assert!(failed["evidence"].get("templatePngStage").is_none());
+        }
+    }
+
+    #[test]
+    fn stdio_workflow_health_summary_and_replay_keep_existing_data_without_new_receipts() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        assert!(runtime.list_mcp_tools().iter().any(|tool| tool.name == "workflow.run"));
+        let server = Server::new(&runtime);
+        let health_tool = wcm_core::tool_by_name("health").unwrap();
+        let arguments = json!({
+            "steps": [{ "tool": "health", "arguments": {} }],
+            "idempotencyKey": "stdio-workflow-health-replay"
+        });
+        let mut replay_arguments = arguments.clone();
+        replay_arguments["evidenceLevel"] = json!("standard");
+        let requests = [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "workflow.run", "arguments": arguments }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "workflow.run", "arguments": replay_arguments }
+            }),
+        ];
+        let input = format!("{}\n{}\n", requests[0], requests[1]);
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        assert!(audit_dir.path.join("audit.jsonl").is_file());
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 2);
+        for (offset, response) in responses.iter().enumerate() {
+            assert_eq!(response["id"], json!(offset + 1));
+            assert_eq!(response["result"]["isError"], json!(false));
+            assert_eq!(response["result"]["structuredContent"]["ok"], json!(true));
+        }
+        let fresh = &responses[0]["result"]["structuredContent"];
+        assert_eq!(fresh["evidenceLevel"], json!("summary"));
+        assert!(fresh.get("data").is_none());
+        assert_eq!(fresh["summary"]["replayed"], json!(false));
+        assert_eq!(fresh["summary"]["stepsCount"], json!(1));
+        assert_eq!(fresh["evidence"]["stepsRun"], json!(1));
+        assert_eq!(fresh["evidence"]["verified"], json!(false));
+        for key in ["route", "foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+            assert!(fresh["evidence"].get(key).is_none(), "workflow must not assert endpoint safety");
+        }
+        let receipts = fresh["evidence"]["stepReceipts"].as_object().unwrap();
+        assert_eq!(receipts.len(), 1);
+        let receipt = receipts.get("0").unwrap();
+        assert_eq!(receipt["index"], json!(0));
+        assert_eq!(receipt["tool"], json!("health"));
+        assert_eq!(receipt["result"]["ok"], json!(true));
+        assert_eq!(receipt["result"]["capability"], json!(health_tool.capability));
+        assert_eq!(receipt["result"]["provider"], json!(health_tool.provider));
+        assert!(receipt["result"].get("data").is_none());
+        assert!(receipt["result"].get("error").is_none());
+        assert_eq!(receipt["result"]["warningsCount"], json!(0));
+        let replay = &responses[1]["result"]["structuredContent"];
+        assert_eq!(replay["evidenceLevel"], json!("standard"));
+        assert_eq!(replay["data"]["replayed"], json!(true));
+        assert_eq!(replay["evidence"]["replayed"], json!(true));
+        assert!(replay["evidence"].get("stepReceipts").is_none());
+        assert!(replay["data"].get("stepReceipts").is_none());
+        // Replay keeps historical data.steps; it does not collect fresh tool receipts.
+        assert_eq!(replay["data"]["stepsRun"], json!(1));
+        assert_eq!(
+            replay["data"]["steps"],
+            json!([{ "index": 0, "tool": "health", "ok": true }]),
+        );
     }
 }
