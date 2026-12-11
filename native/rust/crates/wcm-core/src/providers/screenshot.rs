@@ -77,14 +77,29 @@ pub(crate) fn copy_capture_evidence(
     destination: &mut crate::types::JsonObject,
 ) {
     for key in [
-        "captureRoute", "captureReliable", "backgroundSafe", "foregroundPreserved",
-        "cursorPreserved", "sessionObservationReason", "degradedReason", "wgcError", "wgcRuntimeLifetime",
-        "wgcCleanup", "wgcCleanupFailed", "ocrCleanup", "ocrRecognitionCompleted", "ocrResultDelivered",
-        "intrusiveFallbackRequired", "windowMinimizedBefore", "windowMinimizedAfter",
+        "backgroundSafe", "foregroundPreserved", "cursorPreserved", "sessionObservationReason",
+        "ocrCleanup", "ocrRecognitionCompleted", "ocrResultDelivered",
+        "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
         "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
+    ] {
+        if let Some(value) = source.get(key) {
+            destination.insert(key.to_string(), value.clone());
+        }
+    }
+    copy_native_capture_evidence(source, destination);
+}
+
+/// Native frame/cleanup diagnostics without caller or worker session samples.
+pub(crate) fn copy_native_capture_evidence(
+    source: &crate::types::JsonObject,
+    destination: &mut crate::types::JsonObject,
+) {
+    for key in [
+        "captureRoute", "captureReliable", "degradedReason", "intrusiveFallbackRequired",
+        "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
         "dpiContextError", "printWindowFrameProduced", "printWindowSourceDimensions",
         "printWindowResampled", "printWindowNativeBounds",
@@ -1759,6 +1774,45 @@ mod evidence_tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn native_capture_copy_preserves_unknowns_without_overwriting_session_samples() {
+        let source = json!({
+            "captureRoute": "wgc", "captureReliable": false,
+            "captureAttempted": true, "captureProduced": false,
+            "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
+            "printWindowFallbackAttempted": false,
+            "captureFrameDimensions": { "width": 3, "height": 2 },
+            "captureFrameByteCount": 24, "captureFrameByteBudget": 16,
+            "overBudgetFrameAllocationAttempted": false,
+            "captureStage": "frame_budget", "wgcRuntimeLifetime": null,
+            "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+            "wgcCleanupFailed": true, "dpiContextRestored": null,
+            "backgroundSafe": false, "foregroundPreserved": null, "cursorPreserved": false,
+            "sessionObservationReason": "worker_sample",
+            "windowStateChanged": true, "pngBase64": "not-evidence",
+        }).as_object().unwrap().clone();
+        let mut destination = json!({
+            "backgroundSafe": true, "foregroundPreserved": true, "cursorPreserved": true,
+            "sessionObservationReason": "parent_sample",
+        }).as_object().unwrap().clone();
+        copy_native_capture_evidence(&source, &mut destination);
+        for key in [
+            "captureRoute", "captureReliable", "captureAttempted", "captureProduced",
+            "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
+            "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+            "overBudgetFrameAllocationAttempted", "captureStage", "wgcRuntimeLifetime",
+            "wgcCleanup", "wgcCleanupFailed", "dpiContextRestored",
+        ] {
+            assert_eq!(destination.get(key), source.get(key), "{key}");
+        }
+        assert_eq!(destination["backgroundSafe"], json!(true));
+        assert_eq!(destination["foregroundPreserved"], json!(true));
+        assert_eq!(destination["cursorPreserved"], json!(true));
+        assert_eq!(destination["sessionObservationReason"], json!("parent_sample"));
+        assert!(!destination.contains_key("windowStateChanged"));
+        assert!(!destination.contains_key("pngBase64"));
+    }
 
     #[test]
     fn visual_consumers_retain_fallback_failure_and_unknown_session_evidence() {

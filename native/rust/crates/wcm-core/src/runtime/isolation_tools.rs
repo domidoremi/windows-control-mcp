@@ -71,6 +71,41 @@ mod tests {
     use crate::types::RuntimeEnv;
 
     #[test]
+    fn isolated_capture_failure_retains_native_unknowns_in_standard_and_summary_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("isolation.session").unwrap();
+        let native = json!({
+            "captureRoute": null, "captureReliable": false, "captureAttempted": true,
+            "captureProduced": false, "captureFrameReadbackCompleted": true,
+            "captureOutputDelivered": null, "printWindowFallbackAttempted": false,
+            "captureFrameDimensions": { "width": 3, "height": 2 },
+            "captureFrameByteCount": 24, "captureFrameByteBudget": 16,
+            "captureStage": "frame_budget", "workerCaptureObservationStage": "reply_unavailable",
+            "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+            "workerCleanup": { "workerExitObserved": true, "workerIoReleased": false },
+            "workerCleanupFailure": { "errorCode": "timeout" },
+            "minimizedWakeApplied": true, "windowStateChanged": true,
+            "workerBackgroundSafe": false, "wakeForegroundPreserved": null, "verified": false,
+        }).as_object().unwrap().clone();
+        let mut payload = native.clone();
+        payload.insert("lastOperation".to_string(), json!(native));
+        let error = crate::providers::ProviderError::new("timeout", "Original failure.", payload);
+        for level in ["standard", "summary"] {
+            let result = crate::result::apply_evidence_level(
+                runtime.windows_provider_failure(&tool, crate::result::now_ms(), &error, "Inspect before retry."),
+                Some(level), None,
+            );
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("timeout"));
+            assert_eq!(result["error"]["message"], json!("Original failure."));
+            for (key, value) in &native {
+                assert_eq!(result["evidence"].get(key), Some(value), "{key}: {level}");
+                assert_eq!(result["evidence"]["lastOperation"].get(key), Some(value), "{key}: {level}");
+            }
+        }
+    }
+
+    #[test]
     fn isolated_process_tool_is_explicit_env_only_and_launch_reuses_exec_preflight() {
         let mut env = RuntimeEnv::new();
         env.insert(

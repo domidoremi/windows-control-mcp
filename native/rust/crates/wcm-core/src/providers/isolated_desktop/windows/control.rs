@@ -328,14 +328,22 @@ impl ControlWorker {
         id: &str,
         expires: Instant,
     ) -> Result<JsonObject, ProviderError> {
+        let capture_strategy = match &command {
+            ControlCommand::Capture { minimized_strategy, .. } => Some(*minimized_strategy),
+            _ => None,
+        };
         if !self.is_ready() {
-            return Err(ProviderError::new(
+            let mut error = ProviderError::new(
                 "observation_cancelled",
                 "Worker is not ready; interaction is not replayed.",
                 self.summary(),
-            ));
+            );
+            if let Some(strategy) = capture_strategy {
+                attach_failed_worker_capture(&mut error, strategy);
+            }
+            return Err(error);
         }
-        let capturing = matches!(command, ControlCommand::Capture { .. });
+        let capturing = capture_strategy.is_some();
         let result = self.exchange(
             WireRequest {
                 protocol_version: PROTOCOL_VERSION,
@@ -347,73 +355,11 @@ impl ControlWorker {
             expires,
         );
         match result {
-            Ok(reply) => {
-                let mut data = self.summary();
-                data.insert("route".to_string(), json!("win32-owned-desktop-worker"));
-                data.insert("workerRequestSubmitted".to_string(), json!(true));
-                data.insert("workerRequestCompleted".to_string(), json!(true));
-                data.insert("workerResult".to_string(), json!(reply.data));
-                for key in [
-                    "dispatched",
-                    "dispatchPrimitiveAttempts",
-                    "dispatchPrimitiveAcknowledgements",
-                    "partialDispatchPossible",
-                    "backgroundSafe",
-                    "captureReliable",
-                    "captureAttempted",
-                    "captureProduced",
-                    "wgcCleanup",
-                    "wgcCleanupFailed",
-                    "captureFrameReadbackCompleted",
-                    "captureOutputDelivered",
-                    "printWindowFallbackAttempted",
-                    "visualChangeObserved",
-                    "observationCompleted",
-                    "observationStatus",
-                    "baselineReset",
-                    "preDispatchWindowIdentityVerified",
-                    "postDispatchWindowIdentityVerified",
-                    "degradedReason",
-                    "intrusiveFallbackRequired",
-                    "windowMinimizedBefore",
-                    "windowMinimizedAfter",
-                    "windowStateChanged",
-                    "minimizedStrategy",
-                    "minimizedWakeAttempted",
-                    "minimizedWakeApplied",
-                    "wokeFromMinimized",
-                    "zOrderLowered",
-                    "wakeZOrderAtBottom",
-                    "wakeZOrderAboveShell",
-                    "wakeZOrderBoundary",
-                    "wakeZOrderObservationScope",
-                    "wakeForegroundPreserved",
-                    "wakeError",
-                    "postWakeWindowIdentityVerified",
-                ] {
-                    if let Some(value) = reply.data.get(key) {
-                        data.insert(key.to_string(), value.clone());
-                    }
-                }
-                if let Some(value) = reply.data.get("backgroundSafe") {
-                    data.insert("workerBackgroundSafe".to_string(), value.clone());
-                }
-                if let Some(value) = reply.data.get("sessionObservationReason") {
-                    data.insert("workerSessionObservationReason".to_string(), value.clone());
-                }
-                if let Some(route) = reply.data.get("route") {
-                    data.insert("workerNativeRoute".to_string(), route.clone());
-                    if capturing {
-                        data.insert("captureRoute".to_string(), route.clone());
-                    }
-                }
-                data.insert("verified".to_string(), json!(false));
-                match reply.error {
-                    Some(err) => Err(ProviderError::new(err.code, err.message, data)),
-                    None => Ok(data),
-                }
-            }
+            Ok(reply) => finish_worker_reply(self.summary(), reply, capturing),
             Err(mut err) => {
+                if let Some(strategy) = capture_strategy {
+                    attach_failed_worker_capture(&mut err, strategy);
+                }
                 self.failed = true;
                 self.ready = false;
                 let cleanup = self.stop_inner(true);
@@ -582,6 +528,97 @@ impl Drop for ControlWorker {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn finish_worker_reply(
+    mut data: JsonObject, reply: WireReply, capturing: bool,
+) -> Result<JsonObject, ProviderError> {
+    data.insert("route".to_string(), json!("win32-owned-desktop-worker"));
+    data.insert("workerRequestSubmitted".to_string(), json!(true));
+    data.insert("workerRequestCompleted".to_string(), json!(true));
+    data.insert("workerResult".to_string(), json!(reply.data));
+    crate::providers::screenshot::copy_native_capture_evidence(&reply.data, &mut data);
+    for key in [
+        "dispatched", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
+        "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
+        "observationCompleted", "observationStatus", "baselineReset",
+        "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+        "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
+        "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+        "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
+        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
+        "postWakeWindowIdentityVerified",
+    ] {
+        if let Some(value) = reply.data.get(key) {
+            data.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(value) = reply.data.get("backgroundSafe") {
+        data.insert("workerBackgroundSafe".to_string(), value.clone());
+    }
+    if let Some(value) = reply.data.get("sessionObservationReason") {
+        data.insert("workerSessionObservationReason".to_string(), value.clone());
+    }
+    if let Some(route) = reply.data.get("route") {
+        data.insert("workerNativeRoute".to_string(), route.clone());
+        if capturing {
+            data.insert("captureRoute".to_string(), route.clone());
+        }
+    }
+    data.insert("verified".to_string(), json!(false));
+    match reply.error {
+        Some(err) => Err(ProviderError::new(err.code, err.message, data)),
+        None => Ok(data),
+    }
+}
+
+fn attach_failed_worker_capture(error: &mut ProviderError, strategy: MinimizedStrategy) {
+    let submission = error.payload.get("workerRequestSubmitted").map(Value::as_bool);
+    let not_submitted = matches!(submission, None | Some(Some(false)));
+    if not_submitted {
+        // Missing submission is emitted before queueing on this exchange path.
+        // Preserve any diagnostics already attached by the failing operation.
+        let mut not_attempted = JsonObject::new();
+        crate::providers::screenshot::mark_capture_not_attempted(&mut not_attempted);
+        for (key, value) in not_attempted {
+            error.payload.entry(key).or_insert(value);
+        }
+        error.payload.entry("workerRequestSubmitted".to_string()).or_insert(json!(false));
+        error.payload.entry("degradedReason".to_string()).or_insert(json!("worker_capture_not_submitted"));
+        error.payload.insert("workerCaptureObservationStage".to_string(), json!("not_submitted"));
+        for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized"] {
+            error.payload.entry(key.to_string()).or_insert(json!(false));
+        }
+    } else {
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted",
+            "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+            "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+            "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved",
+            "postWakeWindowIdentityVerified",
+        ] {
+            error.payload.entry(key.to_string()).or_insert(Value::Null);
+        }
+        error.payload.entry("captureReliable".to_string()).or_insert(json!(false));
+        error.payload.entry("backgroundSafe".to_string()).or_insert(json!(false));
+        error.payload.entry("workerBackgroundSafe".to_string()).or_insert(Value::Null);
+        error.payload.entry("degradedReason".to_string()).or_insert(json!("worker_capture_completion_unknown"));
+        error.payload.insert("workerCaptureObservationStage".to_string(), json!(
+            if submission == Some(Some(true)) {
+                "reply_unavailable"
+            } else {
+                "request_submission_unknown"
+            }
+        ));
+    }
+    error.payload.entry("workerRequestCompleted".to_string()).or_insert(json!(false));
+    error.payload.entry("minimizedStrategy".to_string()).or_insert(json!(strategy.as_str()));
+    error.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
+    error.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
+    error.payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
+    error.payload.insert("verified".to_string(), json!(false));
 }
 
 fn remaining_ms(expires: Instant) -> u64 {
@@ -1261,6 +1298,168 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_capture_reply_preserves_native_evidence_on_success_and_late_failure() {
+        for code in [None, Some("budget_exceeded"), Some("png_encode_failed"), Some("wgc_cleanup_failed")] {
+            let native = json!({
+                "route": "wgc", "captureRoute": "wgc", "captureReliable": false,
+                "captureAttempted": true, "captureProduced": false,
+                "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
+                "printWindowFallbackAttempted": false,
+                "captureFrameDimensions": { "width": 3, "height": 2 },
+                "captureFrameByteCount": 24, "captureFrameByteBudget": 16,
+                "overBudgetFrameAllocationAttempted": false, "captureStage": "controlled_failure",
+                "captureBounds": { "left": -20, "top": 30, "width": 3, "height": 2 },
+                "captureDimensionLimit": 16384, "dpiContextRestored": null,
+                "dpiContextError": { "code": "controlled_dpi_failure" },
+                "printWindowFrameProduced": true,
+                "printWindowSourceDimensions": { "width": 3, "height": 2 },
+                "printWindowNativeBounds": { "left": 0, "top": 0, "width": 3, "height": 2 },
+                "printWindowResampled": false, "wgcError": "controlled_wgc_failure",
+                "wgcRuntimeLifetime": null,
+                "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+                "wgcCleanupFailed": true, "degradedReason": "controlled_failure",
+                "intrusiveFallbackRequired": false, "backgroundSafe": false,
+                "foregroundPreserved": null, "cursorPreserved": false,
+                "sessionObservationReason": "worker_sample",
+                "windowMinimizedBefore": true, "windowMinimizedAfter": false,
+                "windowStateChanged": true, "minimizedWakeApplied": true,
+                "visualChangeObserved": null, "verified": true, "pngBase64": "worker-only",
+            }).as_object().unwrap().clone();
+            let result = finish_worker_reply(
+                json!({"foregroundPreserved":true,"cursorPreserved":true,
+                    "sessionObservationReason":"parent_sample"}).as_object().unwrap().clone(),
+                WireReply {
+                    protocol_version: PROTOCOL_VERSION, request_id: "controlled".to_string(),
+                    data: native.clone(),
+                    error: code.map(|code| super::super::super::control::WireError {
+                        code: code.to_string(), message: "Original controlled failure.".to_string(),
+                    }),
+                },
+                true,
+            );
+            let data = match code {
+                Some(code) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, code);
+                    assert_eq!(error.message, "Original controlled failure.");
+                    error.payload
+                }
+                None => result.unwrap(),
+            };
+            for key in [
+                "captureRoute", "captureReliable", "captureAttempted", "captureProduced",
+                "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
+                "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+                "overBudgetFrameAllocationAttempted", "captureStage", "captureBounds",
+                "captureDimensionLimit", "dpiContextRestored", "dpiContextError",
+                "printWindowFrameProduced", "printWindowSourceDimensions", "printWindowNativeBounds",
+                "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
+                "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
+                "minimizedWakeApplied", "visualChangeObserved",
+            ] {
+                assert_eq!(data.get(key), native.get(key), "{key}: {code:?}");
+                assert_eq!(data["workerResult"].get(key), native.get(key), "{key}: {code:?}");
+            }
+            assert_eq!(data["route"], json!("win32-owned-desktop-worker"));
+            assert_eq!(data["workerNativeRoute"], json!("wgc"));
+            assert_eq!(data["workerRequestSubmitted"], json!(true));
+            assert_eq!(data["workerRequestCompleted"], json!(true));
+            assert_eq!(data["workerBackgroundSafe"], json!(false));
+            assert_eq!(data["workerSessionObservationReason"], json!("worker_sample"));
+            assert_eq!(data["foregroundPreserved"], json!(true));
+            assert_eq!(data["cursorPreserved"], json!(true));
+            assert_eq!(data["sessionObservationReason"], json!("parent_sample"));
+            assert_eq!(data["verified"], json!(false));
+            assert!(!data.contains_key("pngBase64"));
+        }
+    }
+
+    #[test]
+    fn worker_capture_without_submission_reports_zero_native_attempts() {
+        for submitted in [None, Some(json!(false))] {
+            let mut error = ProviderError::unavailable("Not queued.");
+            if let Some(submitted) = submitted {
+                error.payload.insert("workerRequestSubmitted".to_string(), submitted);
+            }
+            attach_failed_worker_capture(&mut error, MinimizedStrategy::BackgroundWake);
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.message, "Not queued.");
+            assert_eq!(error.payload["workerRequestSubmitted"], json!(false));
+            assert_eq!(error.payload["workerRequestCompleted"], json!(false));
+            assert_eq!(error.payload["workerCaptureObservationStage"], json!("not_submitted"));
+            assert_eq!(error.payload["captureRoute"], json!("none"));
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized", "verified",
+            ] {
+                assert_eq!(error.payload[key], json!(false), "{key}");
+            }
+            for key in ["captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget"] {
+                assert!(!error.payload.contains_key(key), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn worker_capture_missing_reply_keeps_native_and_wake_completion_unknown() {
+        for (submitted, stage) in [
+            (json!(true), "reply_unavailable"),
+            (Value::Null, "request_submission_unknown"),
+        ] {
+            let mut error = ProviderError::new(
+                "timeout", "Original no-reply failure.",
+                json!({"workerRequestSubmitted":submitted}).as_object().unwrap().clone(),
+            );
+            attach_failed_worker_capture(&mut error, MinimizedStrategy::BackgroundWake);
+            assert_eq!(error.code, "timeout");
+            assert_eq!(error.message, "Original no-reply failure.");
+            assert_eq!(error.payload["workerRequestSubmitted"], submitted);
+            assert_eq!(error.payload["workerRequestCompleted"], json!(false));
+            assert_eq!(error.payload["workerCaptureObservationStage"], json!(stage));
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted", "captureRoute",
+                "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+                "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+                "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell",
+                "wakeForegroundPreserved", "postWakeWindowIdentityVerified", "workerBackgroundSafe",
+            ] {
+                assert_eq!(error.payload.get(key), Some(&Value::Null), "{key}: {stage}");
+            }
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["backgroundSafe"], json!(false));
+            assert_eq!(error.payload["observationCompleted"], json!(false));
+            assert_eq!(error.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn worker_capture_transport_failure_does_not_erase_known_partial_evidence() {
+        let known = json!({
+            "workerRequestSubmitted": true, "captureAttempted": true,
+            "captureProduced": false, "captureFrameReadbackCompleted": true,
+            "captureOutputDelivered": null, "printWindowFallbackAttempted": false,
+            "captureFrameByteBudget": 16, "captureFrameByteCount": 24,
+            "captureRoute": "wgc", "captureStage": "frame_budget",
+            "backgroundSafe": false, "minimizedWakeApplied": true, "windowStateChanged": true,
+            "wakeForegroundPreserved": null, "wgcCleanup": { "apiAcknowledged": false },
+            "workerCleanup": { "workerExitObserved": true, "workerIoReleased": false },
+            "workerCleanupFailure": { "errorCode": "timeout" },
+            "degradedReason": "original_degradation",
+        }).as_object().unwrap().clone();
+        let mut error = ProviderError::new("timeout", "Original failure.", known.clone());
+        attach_failed_worker_capture(&mut error, MinimizedStrategy::BackgroundWake);
+        for (key, value) in known {
+            assert_eq!(error.payload.get(&key), Some(&value), "{key}");
+        }
+        assert_eq!(error.payload["workerCaptureObservationStage"], json!("reply_unavailable"));
+        assert_eq!(error.payload["verified"], json!(false));
+    }
 
     fn frame_target(process_id: u32) -> OwnedWindow {
         OwnedWindow {

@@ -8,6 +8,43 @@ fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, Provide
 }
 
 #[test]
+fn owned_last_operation_retains_native_stages_and_cleanup_without_pixels() {
+    let payload = json!({
+        "action": "capture", "sessionId": "controlled", "requestId": "request",
+        "workerRequestSubmitted": true, "workerRequestCompleted": false,
+        "workerCaptureObservationStage": "reply_unavailable",
+        "captureRoute": null, "captureReliable": false, "captureAttempted": true,
+        "captureProduced": false, "captureFrameReadbackCompleted": true,
+        "captureOutputDelivered": null, "printWindowFallbackAttempted": false,
+        "captureFrameDimensions": { "width": 3, "height": 2 },
+        "captureFrameByteCount": 24, "captureFrameByteBudget": 16,
+        "overBudgetFrameAllocationAttempted": false, "captureStage": "frame_budget",
+        "wgcRuntimeLifetime": null, "wgcCleanup": { "apiAcknowledged": false },
+        "wgcCleanupFailed": true, "dpiContextRestored": false,
+        "workerCleanup": { "workerExitObserved": true, "workerIoReleased": false },
+        "workerCleanupFailure": { "errorCode": "timeout" },
+        "workerBackgroundSafe": false, "workerSessionObservationReason": "worker_sample",
+        "minimizedWakeApplied": true, "windowStateChanged": true,
+        "wakeForegroundPreserved": null, "visualChangeObserved": null, "verified": false,
+        "workerResult": { "pngBase64": "not-evidence", "applicationTitle": "private" },
+        "pngBase64": "not-evidence", "applicationTitle": "private",
+        "foregroundPreserved": true, "cursorPreserved": true,
+    }).as_object().unwrap().clone();
+    let operation = last_operation(&payload, Some("timeout"));
+    for (key, value) in &payload {
+        if !matches!(key.as_str(), "workerResult" | "pngBase64" | "applicationTitle"
+            | "foregroundPreserved" | "cursorPreserved")
+        {
+            assert_eq!(operation.get(key), Some(value), "{key}");
+        } else {
+            assert!(!operation.contains_key(key), "{key}");
+        }
+    }
+    assert_eq!(operation["errorCode"], json!("timeout"));
+    assert!(!last_operation(&payload, None).contains_key("errorCode"));
+}
+
+#[test]
 fn owned_native_session_safety_is_not_replaced_by_parent_endpoints() {
     let preserved = SessionObservation {
         foreground_preserved: Some(true),

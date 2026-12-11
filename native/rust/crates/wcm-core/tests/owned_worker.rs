@@ -362,6 +362,19 @@ mod windows_test {
                     * 4
             )
         );
+        let first_inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
+        for key in [
+            "captureRoute", "captureReliable", "captureAttempted", "captureProduced",
+            "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
+            "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+        ] {
+            let native = first["data"]["workerResult"].get(key).unwrap();
+            assert_eq!(first["data"].get(key), Some(native), "{key}");
+            assert_eq!(first["evidence"].get(key), Some(native), "{key}");
+            assert_eq!(first_inspected["data"]["lastOperation"].get(key), Some(native), "{key}");
+        }
+        assert!(!first_inspected["data"]["lastOperation"].as_object().unwrap().contains_key("workerResult"));
+        assert!(!first_inspected["data"]["lastOperation"].as_object().unwrap().contains_key("pngBase64"));
         let before_frame = wcm_core::providers::vision::decode_png_bytes(
             &STANDARD
                 .decode(first["data"]["workerResult"]["pngBase64"].as_str().unwrap())
@@ -702,8 +715,17 @@ mod windows_test {
             "captureAttempted",
             "captureProduced",
             "captureReliable",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "printWindowFallbackAttempted",
+            "captureFrameDimensions",
+            "captureFrameByteCount",
+            "captureFrameByteBudget",
+            "captureStage",
+            "wgcCleanup",
+            "wgcCleanupFailed",
         ] {
-            assert_eq!(wake_inspected["data"]["lastOperation"][key], wake_data[key]);
+            assert_eq!(wake_inspected["data"]["lastOperation"].get(key), wake_data.get(key), "{key}");
         }
         if !wake_succeeded {
             assert_eq!(

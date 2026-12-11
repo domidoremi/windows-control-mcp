@@ -488,67 +488,14 @@ impl Registry {
         payload.insert("sessionId".to_string(), json!(id));
         payload.insert("requestId".to_string(), json!(request_id));
         if action != "inspect" {
-            let mut operation = JsonObject::new();
-            for key in [
-                "action",
-                "sessionId",
-                "requestId",
-                "dispatched",
-                "dispatchPrimitiveAttempts",
-                "dispatchPrimitiveAcknowledgements",
-                "processId",
-                "processCreationSucceeded",
-                "processResumeAcknowledged",
-                "processAdmissionVerified",
-                "expectedDesktopObserved",
-                "closed",
-                "cleanupPending",
-                "cleanupReason",
-                "verified",
-                "workerReady",
-                "workerRequestSubmitted",
-                "workerRequestCompleted",
-                "workerFailed",
-                "workerProcessId",
-                "workerProcessCreationSucceeded",
-                "workerStartupPrimitiveAttempts",
-                "workerStartupPrimitiveAcknowledgements",
-                "workerTerminationAcknowledged",
-                "captureRoute",
-                "workerNativeRoute",
-                "workerBackgroundSafe",
-                "workerSessionObservationReason",
-                "degradedReason",
-                "captureAttempted",
-                "captureProduced",
-                "captureReliable",
-                "visualChangeObserved",
-                "observationCompleted",
-                "observationStatus",
-                "baselineReset",
-                "windowMinimizedBefore",
-                "windowMinimizedAfter",
-                "windowStateChanged",
-                "minimizedStrategy",
-                "minimizedWakeAttempted",
-                "minimizedWakeApplied",
-                "wokeFromMinimized",
-                "zOrderLowered",
-                "wakeZOrderAtBottom",
-                "wakeZOrderAboveShell",
-                "wakeZOrderBoundary",
-                "wakeZOrderObservationScope",
-                "wakeForegroundPreserved",
-                "wakeError",
-                "postWakeWindowIdentityVerified",
-            ] {
-                if let Some(value) = payload.get(key) {
-                    operation.insert(key.to_string(), value.clone());
-                }
-            }
-            if let Err(err) = &result {
-                operation.insert("errorCode".to_string(), json!(err.code));
-            }
+            let payload = match &result {
+                Ok(data) => data,
+                Err(error) => &error.payload,
+            };
+            let operation = last_operation(
+                payload,
+                result.as_ref().err().map(|error| error.code.as_str()),
+            );
             if let Some(id) = id {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.last_operation = Some(operation.clone());
@@ -630,6 +577,37 @@ impl Registry {
             }
         }
     }
+}
+
+fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject {
+    let mut operation = JsonObject::new();
+    for key in [
+        "action", "sessionId", "requestId", "dispatched",
+        "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "partialDispatchPossible",
+        "processId", "processCreationSucceeded", "processResumeAcknowledged",
+        "processAdmissionVerified", "expectedDesktopObserved", "closed",
+        "cleanupPending", "cleanupReason", "processCleanupVerified", "activeJobProcesses",
+        "verified", "workerReady", "workerRequestSubmitted", "workerRequestCompleted",
+        "workerFailed", "workerProcessId", "workerProcessCreationSucceeded",
+        "workerStartupPrimitiveAttempts", "workerStartupPrimitiveAcknowledgements",
+        "workerTerminationAcknowledged", "workerCleanup", "workerCleanupFailure",
+        "workerCaptureObservationStage", "workerNativeRoute", "workerBackgroundSafe",
+        "workerSessionObservationReason", "visualChangeObserved", "observationCompleted",
+        "observationStatus", "baselineReset", "windowMinimizedBefore", "windowMinimizedAfter",
+        "windowStateChanged", "minimizedStrategy", "minimizedWakeAttempted",
+        "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",
+        "wakeZOrderAboveShell", "wakeZOrderBoundary", "wakeZOrderObservationScope",
+        "wakeForegroundPreserved", "wakeError", "postWakeWindowIdentityVerified",
+    ] {
+        if let Some(value) = payload.get(key) {
+            operation.insert(key.to_string(), value.clone());
+        }
+    }
+    crate::providers::screenshot::copy_native_capture_evidence(payload, &mut operation);
+    if let Some(code) = error_code {
+        operation.insert("errorCode".to_string(), json!(code));
+    }
+    operation
 }
 
 fn registry_evidence(started: bool, active: usize, closed: usize) -> JsonObject {
