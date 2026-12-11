@@ -10,7 +10,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 #[cfg(windows)]
-use crate::providers::screenshot::{CaptureOptions, capture_window_rgba_with_options};
+use crate::providers::screenshot::{
+    CaptureOptions, capture_window_rgba_with_options, mark_capture_not_attempted,
+};
 #[cfg(windows)]
 use crate::providers::window::SessionObservation;
 use crate::providers::{ProviderError, bounds_object};
@@ -742,9 +744,12 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        return Err(validation_error(
+        let mut error = validation_error(
             "Image target.resolve requires query.windowHandleHash.",
-        ));
+        );
+        mark_capture_not_attempted(&mut error.payload);
+        error.payload.insert("verified".to_string(), json!(false));
+        return Err(error);
     };
 
     let capture_options = CaptureOptions::for_visual_query(query)?;
@@ -754,7 +759,11 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         .unwrap_or(0.90)
         .clamp(0.1, 1.0);
     let region = parse_region(query);
-    let template = decode_template_from_query(query)?;
+    let template = decode_template_from_query(query).map_err(|mut error| {
+        mark_capture_not_attempted(&mut error.payload);
+        error.payload.insert("verified".to_string(), json!(false));
+        error
+    })?;
 
     let frame = capture_window_rgba_with_options(window_handle_hash, capture_options)?;
     let Some(matched) = find_template_in_frame(

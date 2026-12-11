@@ -491,6 +491,8 @@ mod imp {
                 "message".to_string(),
                 json!("OCR target.resolve requires query.windowHandleHash and query.text."),
             );
+            crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
+            payload.insert("verified".to_string(), json!(false));
             return Err(ProviderError::new(
                 "validation_failed",
                 "OCR target.resolve requires query.windowHandleHash and query.text.",
