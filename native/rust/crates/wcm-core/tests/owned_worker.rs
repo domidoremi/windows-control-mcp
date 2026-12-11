@@ -219,6 +219,7 @@ mod windows_test {
             "dispatched":data["dispatched"],
             "dispatchStage":data["workerResult"]["dispatchStage"],
             "lastDispatchPrimitive":data["workerResult"]["lastDispatchPrimitive"],
+            "primitiveAttempts":data["dispatchPrimitiveAttempts"],
             "primitiveAcknowledgements":data["dispatchPrimitiveAcknowledgements"],
             "workerNativeRoute":data["workerNativeRoute"],
             "providerVerified":data["verified"],
@@ -982,7 +983,7 @@ mod windows_test {
 
         let semantic_frame = good(
             &runtime,
-            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(semantic_frame["data"]["visualChangeObserved"], json!(true));
         let read_only_before = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
@@ -1009,11 +1010,54 @@ mod windows_test {
         assert_eq!(read_only_after, read_only_before);
         let failed_semantic_stable = good(
             &runtime,
-            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        let decode_frame = |result: &Value| {
+            wcm_core::providers::vision::decode_png_bytes(
+                &STANDARD.decode(result["data"]["workerResult"]["pngBase64"].as_str().unwrap()).unwrap(),
+            ).unwrap()
+        };
+        let semantic_pixels = decode_frame(&semantic_frame);
+        let failed_semantic_pixels = decode_frame(&failed_semantic_stable);
+        assert_eq!(
+            (semantic_pixels.width, semantic_pixels.height),
+            (failed_semantic_pixels.width, failed_semantic_pixels.height),
+            "Owned read-only rejection must not resize its fixture frame.",
+        );
+        let frame_diff = wcm_core::providers::vision::compute_frame_diff(
+            &semantic_pixels.rgba, &failed_semantic_pixels.rgba,
+            semantic_pixels.width, semantic_pixels.height, 1,
+        );
+        let read_only_scroll_after = desktop.list_state(hwnd, fixture_pid);
+        let read_only_frame_comparison = json!({
+            "beforeHash":semantic_frame["data"]["workerResult"]["frameHash"],
+            "afterHash":failed_semantic_stable["data"]["workerResult"]["frameHash"],
+            "beforeRoute":semantic_frame["data"]["captureRoute"],
+            "afterRoute":failed_semantic_stable["data"]["captureRoute"],
+            "decodedDimensions":{"width":semantic_pixels.width,"height":semantic_pixels.height},
+            "decodedRgbaByteCount":semantic_pixels.rgba.len(),
+            "rawPixelsChanged":semantic_pixels.rgba != failed_semantic_pixels.rgba,
+            "rgbChannelThreshold":1,
+            "changedPixels":frame_diff.changed_pixels,
+            "changedBounds":frame_diff.changed_bounds,
+            "meanAbsoluteChannelDifference":frame_diff.mean_abs_diff,
+            "scrollStateBefore":[scroll_after.0,scroll_after.1],
+            "scrollStateAfter":[read_only_scroll_after.0,read_only_scroll_after.1],
+            "readOnlyValuePreserved":read_only_before == read_only_after,
+            "rejection":semantic_evidence(&read_only_failure),
+            "strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,
+        });
+        println!("owned-read-only-frame-comparison={read_only_frame_comparison}");
+        assert_eq!(
+            failed_semantic_stable["data"]["visualChangeObserved"],
+            read_only_frame_comparison["rawPixelsChanged"],
+            "Frame-hash observation must match independently decoded pixels: {read_only_frame_comparison}",
         );
         assert_eq!(
             failed_semantic_stable["data"]["visualChangeObserved"],
-            json!(false)
+            json!(false),
+            "Read-only rejection changed the controlled frame: {read_only_frame_comparison}",
         );
         let direct_found = good(
             &runtime,
@@ -1067,7 +1111,7 @@ mod windows_test {
         );
         let foreground_after = unsafe { GetForegroundWindow() }.0 as isize;
         let cursor_after = sample_physical_cursor();
-        let semantic_checks = json!({
+        let mut semantic_checks = json!({
             "generalFindWindowRootName":root_found["data"]["workerResult"]["target"]["name"],
             "generalFindWindowRootObserved":root_found["data"]["workerResult"]["target"]["windowHandleHash"] == json!(hash),
             "setValue":semantic_evidence(&set_value),
@@ -1108,6 +1152,7 @@ mod windows_test {
             "directSelectionExpectedResultVerified":direct_selection_after.0 == 3,
             "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
+        semantic_checks["readOnlyFrameComparison"] = read_only_frame_comparison;
         let mut wake_checks = json!({
             "fixtureMinimizeCallIssued":true,
             "fixtureMinimizePreviouslyVisible":explicit_minimize_visible_before,
