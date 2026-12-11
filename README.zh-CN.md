@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.33`。
+Cargo 工作区版本：`0.10.34`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -82,6 +82,7 @@ Cargo 工作区版本：`0.10.33`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
+- `observe.waitFor.timeoutMs`、`intervalMs`、`eventFallbackMs` 与 `channelThreshold` 使用整数 Schema，范围与默认值保持不变。`100.0` 等数值为整数的 JSON 必须保留原值，仅缺省字段使用默认值。非整数值、null、错误类型或越界设置在等待／采集前返回 `validation_failed`，不得截断、夹取或改用默认值。原生 `eventFallbackMs` 仍要求不小于 `intervalMs`；`minChangeRatio` 保持小数比例。
 - OCR、图像匹配、UIA 搜索和 `observe.waitFor` 保留捕获路由、可靠性、回退错误、窗口状态及会话观测。OCR/image 外围保守合并内外 foreground/cursor 样本：已知 `false` 优先，其余 `null` 保持未知；外层 `true` 不得提升内层未知／变化样本或 Provider 不安全状态。内容不存在必须依据 `observationCompleted=true` 且 `observationStatus="not_found"`；窗口缺失、采集／唤醒／识别失败、属性读取失败或搜索截断不得证明内容不存在。等待条件满足时返回 `conditionVerified=true` 和 `verified=false`，仅证明观察到该条件，不验证原因或此前动作。超时保留 `lastObservation`。同步原生 Provider 调用在返回后检查截止时间，`timeoutMs` 不能强制取消该调用。
 - `observe.snapshot(includeFrameDiff=true)` 必须提供窗口哈希或会话提示。捕获和哈希计算在 Runtime 状态写锁之外执行。首帧或切换目标必须重新建立基线；捕获失败必须清除基线并记录 `frame_capture_failed`。请求的帧采集失败返回错误，并保留已刷新的窗口元数据、`frameObservation` 和 `deltaEvents`；缓存读取不重试截图。所有帧尝试（含失败）计入 `screenshotsStarted`。基线和帧变化始终保持 `verified=false`；尺寸变化返回 `diff=null`，不得伪造像素差分统计。
 - 窗口摘要返回 `windowSummaryComplete`，范围仅限可见且有标题的顶层窗口。枚举失败保留此前摘要和事件；截断摘要不得证明 `window_closed`，此前摘要不完整时的新条目标记为 `window_observed`，不得标记为 `window_opened`。这些事件表示枚举范围内成员变化，不证明窗口实际创建或销毁。未知前台窗口采样标记为不可用/新观察，不得标记为已确认的 `active_window_changed`；后续帧捕获不得刷新此前窗口采样的时间戳。
@@ -204,19 +205,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
-0.10.33 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+0.10.34 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
-- workspace/all-targets Clippy（`-D warnings`，包含新增独立光标 CLI）和 debug workspace build 均以 `-j 1` 通过。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）。未打包或发布。
-- 完整串行 workspace tests 在新增 `--physical-cursor-fixture` CLI 分支之前执行，记录 core `307/311`（4 项失败）、MCP `16/16`、agent `8/8`、dev `4/4`、smoke `18/18`；受控 MCP stdio 六个 lifecycle cases 全部通过。退出码为 101，core library 与 owned-worker IPC 两个 targets 失败。后续聚焦检查不得合并为完整 tests 通过。
-- 既有八项 manager 队列准入回归继续通过。过期 create、capture 与 close 保持零原生执行、Worker 提交／唤醒阻止、既有会话与拒绝回执保留的契约。这些受控回归不验证真实负载竞争或已准入原生调用的取消。
-- 四项 core 实测仍在光标端点变化时失败：后台消息夹具在越界 click、零投递时采样 `(1130,716)` 到 `(1130,715)`；遮挡捕获采样反向端点，last-input ticks 从 `264714359` 到 `264715203`；自有桌面原生探针的父级光标保持为 `false`；原生 wait 从 `(1129,716)` 到 `(1130,716)`。前台保持不变。原断言及不安全证据保留，未确认变化原因。
-- 完整 run 的 owned-worker IPC 在只读语义失败后的帧比较处失败：`visualChangeObserved=true`，断言要求 `false`（当时 `owned_worker.rs:1012`）。只读值保持与零投递检查已通过，最终回执未到达。后续独立运行同一 IPC target 通过，记录 `failedSemanticStableFrameChangeObserved=false`；不证明先前偶发帧变化已修复。
-- 新增独立光标 CLI 直接验证 Rust 取样函数在不感知 DPI／PMv2 宿主中的作用域及恢复，不启动 Worker。实际 `fixtureVersion=0.10.33`，规范物理端点 `(1130,716)` 保持，前台及宿主 DPI 恢复检查通过。此前未规范 DPI 的被动探针已撤回物理像素标签；规范 PMv2 被动对照在约 5.931 秒的 125 个样本中均为 `(1130,716)`、前台保持，但记录四个不同 input tick 值。这些短时采样不证明连续保持、无输入或变化归因。
-- 后续聚焦 IPC 的整段物理端点 `(1129,716)` 保持，三项取样元数据实际出现；但一次 SelectionItem 操作仍保留 `cursorPreserved=false`，非输入桌面 Worker 保留未知会话观测与 `backgroundSafe=false`。显式 PrintWindow 回退解码 `450×275`／495,000 RGBA bytes、67,108,864-byte 预算的受控红／绿 marker，并独立验证预期标题及各 12,599 个 marker 像素。Provider `verified=false`；Worker 退出与 I/O 释放均已观察。
-- 聚焦 IPC 的显式唤醒应用恢复并确认绝对底部，但 `wakeForegroundPreserved=null`；捕获仍正确失败且尝试为零，保留 `windowStateChanged=true`，父级端点保持不得覆盖 Worker／整体不安全状态。独立拒绝 Z 序的场景保留恢复／失败／回执；后续独立捕获建立新基线并验证绿色 marker，不证明仍最小化时的新帧。
-- core smoke `11/11`、Win32 smoke `13/13` 使用显式 debug `--server-bin` 通过，两者实际 `serverVersion=0.10.33`。Win32 两张 `432×266` WGC 帧各 459,648 RGBA bytes，预算为 67,108,864；解码 PNG 尺寸一致，每张 data／evidence 的 27 项捕获元数据独立对照一致。原生尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`；清理 API 确认为 `true`，`resourceReleaseVerified=false`。
-- 本次 Win32 Invoke 一次原语尝试／确认、`dispatched=true`、`visualChangeObserved=null`、Provider `verified=false`。独立 `Name="Smoke Invoked"` 和 5,329 个蓝转绿 marker 像素仅验证 `synthetic-win32-button-name-and-marker` 预期结果。前后截图、Invoke 与独立 UIA 读取的前台／光标／后台安全端点本次均为 `(true,true,true)`；最小化保持 `false`，`windowStateChanged=false`。不得将本次端点保持推广为连续安全或全套失败已修复。
-- MCP 自然退出码为 0，显式终止的 Win32 夹具退出码为 1，退出与 I/O 释放均已观察。独立路径检查确认两张 PNG 与自有夹具 runtime 已删除；检查时可用内存约 10.82 GiB，项目验证进程数为零。另行管理的已安装 MCP 服务未更新或终止。
+- 最新 workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；Cargo 同步五个工作区包的锁文件版本。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）。未打包或发布。
+- 修复前两项回归各以 101 失败：原生 wait 将 `eventFallbackMs=100.0` 改用默认 2000；MCP Schema 接受 `channelThreshold=1.5`。修复后四项参数回归通过，覆盖缺省、整数／整值浮点表示、边界、非法类型／小数／越界拒绝，以及原生会话准入前失败。非法策略夹具将低于 Schema 下限的 `intervalMs=20` 改为合法 50，原断言全部保持。
+- 修改该旧夹具输入前的完整串行 workspace run 记录 core `311/314`（3 项失败）、MCP `17/17`、agent `8/8`、dev `4/4`、smoke `18/18`；owned-worker IPC 与受控 MCP stdio 六个 lifecycle cases 通过。退出码为 101，仅 core library target 失败。输入修正后只复测受影响的 core target，结果 `313/314`（1 项失败）、退出 101；其余未变 target 保留完整 run 的结果，不合并为新的全套通过。
+- 剩余 core 失败仍是越界 click、零投递时的独立物理光标端点 `(1130,715)` 到 `(1130,716)`，Provider 同时保留 `cursorPreserved=false`／`backgroundSafe=false`，前台不变。较早完整 run 的后台消息分别保留 Provider 端点保持报告与独立端点变化；遮挡捕获记录 `(1129,716)` 到 `(1129,715)`、last-input ticks `266919187` 到 `266920046`。两种作用域和失败证据分别保留，不确认原因或修复。
+- 版本更新前的独立 IPC 诊断探针仍在最终物理光标 `(1130,715)` 到 `(1129,716)` 的原断言处失败。随后完整 0.10.34 IPC 通过，整段物理端点 `(1129,715)` 与前台保持；但一次 SelectionItem 操作仍报告 `cursorPreserved=false`，非输入桌面 Worker 保留未知会话观测与 `backgroundSafe=false`。显式 PrintWindow 回退解码 `450×275`／495,000 RGBA bytes、67,108,864-byte 预算的红／绿 marker，并独立验证预期标题及各 12,599 个 marker 像素。Provider `verified=false`，Worker 退出与 I/O 释放已观察。
+- 新增只读拒绝帧对照独立解码两张 PNG：完整 RGBA 与哈希一致、RGB 差异像素为零、差异 bounds 为 null、ListBox 状态前后均为 `[2,2]`，只读值保持且投递尝试／确认均为零。Worker `visualChangeObserved=false` 与原始像素一致，原零变化断言保留。此前 0.10.33 偶发 `visualChangeObserved=true` 未复现或归因，不报告已修复。
+- IPC 显式唤醒恢复并确认绝对底部，但 `wakeForegroundPreserved=null` 仍阻止捕获，尝试／产出为 `false`，`windowStateChanged=true` 与整体不安全状态保持。独立拒绝 Z 序场景保留 `wakeZOrderAtBottom=false`、已恢复状态、失效基线和回执；后续独立捕获建立新基线并验证绿色 marker，不证明仍最小化时的新帧。
+- 实际 debug MCP stdio 返回六条回包，`serverVersion=0.10.34`，四项等待设置导出 `integer` Schema。四次小数请求均在 Runtime 前返回 `validation_failed` 与具体 `inputPath`，`captureAttempted=false`、`dispatched=false`；MCP 自然退出码为 0。这些协议检查不验证应用操作。
+- core smoke `11/11`、Win32 smoke `13/13` 使用显式 debug `--server-bin` 通过，实际 `serverVersion=0.10.34`。Win32 两张 `432×266` WGC 帧各 459,648 RGBA bytes，预算 67,108,864；解码尺寸一致，每张 data／evidence 的 27 项捕获元数据对照一致。原生尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`；清理 API 5 次尝试／确认，`resourceReleaseVerified=false`。
+- 本次 Win32 Invoke 一次原语尝试／确认、`dispatched=true`、`visualChangeObserved=null`、Provider `verified=false`。独立 `Name="Smoke Invoked"` 与 5,329 个蓝转绿 marker 像素只验证合成夹具预期结果。前后截图、Invoke、独立 UIA 读取的前台／光标／后台安全端点本次均为 `(true,true,true)`，最小化保持 `false`、`windowStateChanged=false`；不推广为连续安全。
+- MCP 自然退出码为 0，显式终止的 Win32 夹具退出码为 1，退出与 I/O 释放已观察。独立路径检查确认两张 PNG 与自有 runtime 已删除；检查时可用内存约 9.72 GiB，项目验证进程数为零。已安装 MCP 服务未更新或终止。
 
 上述结果不得声明为全套通过、已修复光标／会话失败、原生硬取消或严格会话／真实应用验收。必须保留 `strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false`。
 
@@ -267,6 +268,8 @@ PNG 结果回归以受控样本模拟已应用唤醒后的最终恢复、再次�
 自有桌面原生探针与独立 Worker IPC 测试捕获受控 Win32 红色标记，投递 UIA `Invoke`，独立读取预期变更标题并捕获绿色标记。生产 IPC 测试同时检查 exec 门控、Worker 桌面／Job／版本读回、外部目标拒绝、PNG 解码、增量帧哈希与 Worker／I/O 清理。夹具实际捕获使用 `PrintWindow`；WGC 返回 `GraphicsCaptureItem reported non-positive dimensions`，作为显式回退证据保留。预期结果仅在受控夹具范围内验证；Provider `verified=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` 保持不变。回归覆盖缺省 text 的 IPC 序列化且不放宽 null 校验、启动失败不重放，以及相同 RGBA 字节但帧宽高不同的比较。这些检查不证明非输入桌面的 WGC 渲染、最小化帧新鲜度、连续会话安全或任意应用支持。
 
 IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等待初始化完成后独立观测到的可见状态。测试专用控制器匹配自有 PID／窗口哈希，并在同一非输入桌面使用有超时的 `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` 读回。Unicode 写入、空值清除、选择索引从 `-1` 变为 `2`、向下滚动位置增加，分别与投递确认和帧变化区分。只读拒绝必须投递零个原语、保持原值并保留上一帧基线。各步骤保留父进程前台／光标端点、Worker 原生未知会话观测及窗口／身份信息；不使用系统输入，不切换桌面，不自动重试。
+
+只读拒绝帧回归必须独立解码该受控夹具前后 PNG，检查尺寸和完整 RGBA，与 Worker 帧变化标志对照。在原零变化断言之前记录 `readOnlyFrameComparison`：哈希、路由、解码尺寸／bytes、RGB 差异（通道阈值 1）及 bounds、ListBox 状态、拒绝投递与会话证据；不得重复 PNG 数据、改写原断言或将一致像素解释为变化原因／修复证明。
 
 ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标准 Static 标签使容器自身具有相同的 `Item 02` Name，由一般 UIA `find` 独立读回。容器选择必须搜索后代并独立读回索引 `2`，同时排除容器自身与先遇到的前缀项。请求不存在的精确名称 `Item 0` 必须返回 `target_not_found`、后代范围诊断和零原语调用，选择／滚动位置不变，帧基线保持。直接解析并选择 `Item 03` 必须报告元素范围，独立读回索引 `3`；后续截图必须完成观测，但不要求像素变化。谓词回归分别检查一般子串选择器不变，以及精确匹配的大小写、空白和 Unicode。这些检查不证明真实应用的列表虚拟化或选择兼容性。
 
