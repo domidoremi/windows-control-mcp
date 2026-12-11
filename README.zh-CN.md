@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.28`。
+Cargo 工作区版本：`0.10.29`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -57,6 +57,7 @@ Cargo 工作区版本：`0.10.28`。
 - `screenshot.capture(includePixels=false)` 不打开 PNG 以准备内联输出。`includePixels=true` 时，DOM 与 Win32 路由在 Base64 准备前最多读取 16 MiB 加一个溢出哨兵字节。打开／读取失败返回 `provider_unavailable`；超限前缀返回 `budget_exceeded`，不得重放截图。错误保留已完成输出的路由、可靠性、回退、唤醒及会话证据。`pngReadFailureReason` 与 `pngReadError` 独立于原始 `degradedReason` 和 WGC 错误。
 - `captureOutputCompleted=true` 记录 Provider 已完成 PNG 文件输出，包括仅元数据占位图；不证明目标帧可靠。`pngReadAttempted`、`pngReadCompleted`、`pngBytesRead`、`pngByteBudget` 与 `pngInlinePrepared` 描述本地内联准备。完成要求在预算内读取整个文件；超限的 `pngBytesRead` 是已采样前缀，不是文件总大小。`pngInlinePrepared=true` 不验证客户端交付或应用预期结果。
 - 原生 WGC／PrintWindow 捕获分别保留 `captureAttempted`、`captureProduced`、`captureFrameReadbackCompleted`、`captureOutputDelivered` 与 `printWindowFallbackAttempted`。已产出／回读的 RGBA 帧返回完整 `captureFrameDimensions` 与实际 `captureFrameByteCount`，不得使用匹配模板尺寸或压缩 PNG 字节数替代。`captureOutputDelivered` 只描述本地帧交接或实际帧 PNG 输出，不证明 MCP 客户端交付、OCR／匹配成功、新鲜度、资源释放或应用预期结果。
+- 默认原生内存帧与 PNG 捕获统一使用 64 MiB 四字节紧密像素平面预算，包括 OCR、图像解算与帧观察／等待的捕获消费者。WGC 在创建帧池前检查 item 尺寸，在 staging 纹理／RGBA 分配前检查实际 `ContentSize`；`PrintWindow` 在 DIB／重采样分配前检查物理输出和目标原生平面。超限返回 `budget_exceeded`，保留 `captureFrameByteBudget`、请求尺寸／字节数和 `overBudgetFrameAllocationAttempted=false`，不得通过裁剪／缩小来适配预算，不写入 PNG。WGC 类型化预算拒绝不得尝试 `PrintWindow`。原生成功与失败均保留选定预算；该字段不证明分配、新鲜度或预期结果验证。未知预算的合成帧返回 `null`；跳过／metadata-only 原生路径不得制造已检查的帧尺寸或预算。默认支持 3840×2160 及精确 4096×4096 RGBA 平面，拒绝 4096×4097 和 8K 平面。此上限不等同于总进程内存、驱动行填充或全部 GPU 分配上限；语义／应用专用路由保持独立。
 - 捕获前的输入、目标、几何、唤醒失败和仅元数据路径将上述五项原生阶段标为 `false`。占位 PNG 写入成功仍返回 `captureOutputCompleted=true`，不代表目标帧产出或交付。捕获后的写入失败保留已产出／回读帧证据，并将交付标为 `false`；产出／回读无法确认时保持 `null`。原始失败阶段、预算、清理、唤醒及 false／未知会话样本必须保持不变。回退阶段不得将此前丢弃的 WGC 帧与后续保留的兼容路径结果混为一体。
 - 使用 `evidenceLevel=standard` 或 `debug` 保留完整 `data.pngBase64`；摘要格式可能省略像素或仅提供预览。`maxOutputTokens` 仍是输出估算，不截断 standard 数据。证据复制内联诊断，不重复像素。共享的 16 MiB PNG 上限同时适用于自有 Worker 编码，不是 Provider 采集／CDP 解码、进程总内存或序列化 MCP 回执的上限。
 - DOM 捕获返回 `captureStage`：`target_validation`、`cdp_capture`、`png_response`、`png_base64_decode`、`png_validation`、`output_directory`、`output_write` 或 `complete`。`cdpRequestWriteAttempted` 与 `cdpCaptureAcknowledged` 分开；后者记录匹配的成功 CDP 回应，不证明图像有效。`pngDataReceived` 表示 data 字符串存在；`pngBase64Decoded` 与 `capturePngByteCount` 记录解码后的压缩 PNG 字节。`pngValidationCompleted` 要求解出首幅 RGBA8 帧并检查流结束（`pngValidationScope="first_frame_rgba8_and_stream_end"`）；空、无效或不完整的 PNG 必须在文件输出前失败。后续动画帧、新鲜度及预期动作保持未验证（`verified=false`、`visualChangeObserved=null`）。
@@ -200,21 +201,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
-0.10.28 在 2026-12-12（Asia/Tokyo）的一次低并发串行完整 tests、后续定向验证与显式 debug smoke 验收记录：
+原生帧预算与 0.10.29 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
-- workspace/all-targets Clippy（`-D warnings`）通过，后续 core／smoke 改动分别通过受影响 crate 的 all-targets 检查。debug workspace build（`--workspace -j 1`）与受影响 smoke 二进制重建通过。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）；未打包或发布。
-- 完整 tests 记录 core `291/295`（4 项失败）、MCP `16/16`；agent 8、dev 4、smoke 18 项单元测试及受控 MCP stdio 六个 cases 通过。owned-worker IPC target 失败。完整 tests 退出码为 101。
-- 新增 5 项回归（core 3、MCP 2）在完整与定向运行中分别通过。新增 PNG 写入失败夹具首次将 `WM_PRINT` 回调误作原生调用计数；修正为帧／路由断言后，定向 `1/1` 通过。加强后的既有最小化 PNG／图像夹具与 smoke 证据保留回归也分别定向 `1/1` 通过。未重跑完整 workspace tests，不得将首次完整运行的失败数改写为全绿。
-- 另外 3 项 core 失败为既有后台输入遮挡／最小化矩阵（`backgroundSafe=false`）及两项 UIA 事件／等待光标端点检查。owned-worker IPC 在 `owned_worker.rs:1185` 的最终光标比较失败。这些断言保持不变，未证明已修复或确定变化归因。
-- 受控 PNG 写入失败保留已产出／回读帧，交付为 `false`：WGC `2×2`／16 RGBA bytes，以及 WGC 不可用／黑帧后的 PrintWindow `400×300`／480,000 bytes。原始 WGC 原因、`captureStage="output_write"` 与清理诊断保持不变。独立夹具端点样本依次为 `(true,true,true)`、`(true,false,false)`、`(true,true,true)`；光标变化样本保留且不归因。
-- 最新最小化夹具的默认 image `report_only` 与仅元数据截图均保持独立 `IsIconic=true`，五项原生阶段全部为 `false`。截图实际写入透明 `1×1` PNG，`captureOutputCompleted=true`，没有原生帧尺寸／字节数，`windowStateChanged=false`；夹具清理后文件实际不存在。两条路径的端点样本均为 `(true,true,true)`，与独立观测一致。
-- 显式 `background_wake` 经 WGC 匹配独立编码的红色 `12×12` 模板，`score=1.0`，物理 bounds 与独立客户区偏移 `(32,64)` 一致。完整原生帧为 `384×292`／448,512 RGBA bytes，data、evidence、target 均保留；尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`。独立 `IsIconic=false`、最小化前后状态、`windowStateChanged=true`、`minimizedWakeApplied=true` 保持明确。端点样本为 `(true,true,true)`，`wakeZOrderBoundary="immediate_shell_predecessor"`；五次 cleanup 确认成功，`resourceReleaseVerified=false`。
-- 失败的 owned-worker IPC 运行仍保留 `interactionDispatched=true`、`visualChangeObserved=true`、独立标题／marker 预期结果与 `providerVerified=false`。PrintWindow 捕获 495,000 RGBA bytes，Worker 会话观测仍不可用。较宽区间的前台端点保持、光标端点变化；Worker 退出与 I/O 释放已观察。显式隔离唤醒保留 `windowStateChanged=true` 与绝对底部读回，但 `wakeForegroundPreserved=null` 阻止捕获，保持 `captureAttempted=false`、`captureProduced=false`。
-- CLI core smoke `11/11` 与加强后的 Win32 smoke `13/13` 通过，使用显式 debug `--server-bin`，两者观测到实际 `serverVersion=0.10.28`。Win32 的 data／evidence 保留两张 `432×266` WGC 帧，每张 459,648 RGBA bytes，并对照实际 PNG 检查尺寸／字节数；尝试／产出／回读／本地交付均为 `true`。
-- 一次 UIA Invoke 序列返回 `dispatched=true`、一次原语确认和 Provider `verified=false`。独立 `Name="Smoke Invoked"` 与 5,329 个蓝转绿 marker 像素仅在 `verificationScope="synthetic-win32-button-name-and-marker"` 范围内通过预期结果检查。
-- 最新 Win32 的 before capture／click／after capture 端点样本全部为 `(true,true,true)`，捕获窗口保持非最小化、`windowStateChanged=false`。两次 WGC 捕获各有五次 cleanup 确认，`resourceReleaseVerified=false`。MCP 自然退出码为 0，显式终止的夹具退出码为 1，退出与 I/O 释放均已观察；两张 PNG 与本任务 runtime 已移除，并完成独立路径检查。
+- 当前 0.10.29 workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；Cargo 自动更新五个工作区包的锁文件版本。八个改动 Rust 文件通过只读语法解析。当前 `workspace-check` 与 `publication-check` 均通过（`issueCount=0`）。未打包或发布。
+- 版本元数据更新前，对已改动捕获代码进行的一次完整串行 workspace tests 记录 core `291/296`（5 项失败）、MCP `16/16`、agent `8/8`、dev `4/4`、smoke `18/18`。受控 MCP stdio 六个 cases 全部通过；owned-worker IPC 失败，完整 tests 退出码为 101。版本更新后未重跑完整 tests。
+- 五项 core 失败为既有鼠标／键盘／WGC 和遮挡／最小化夹具、自有桌面原生 probe，以及两项 UIA 事件／等待检查，会话／光标断言保持不变。owned-worker IPC 在 `owned_worker.rs:631` 的光标保持断言失败。记录了光标端点变化，遮挡阶段还记录 last-input tick 变化；未证明已修复或确定变化归因。
+- 失败的自有桌面原生 probe 分别报告 Invoke `dispatched=true`、Provider `verified=false`、`visualChangeObserved=true`，并在 `synthetic-native-button-title-and-marker` 范围内独立验证预期标题／marker。两张 PrintWindow 帧均为 `450×275`／495,000 RGBA bytes，预算 67,108,864 bytes，原生本地交付完成。前台保持为 `true`，光标保持和 `backgroundSafe` 为 `false`。清理报告 `closed=true`、`processCleanupVerified=true`、活动 job 进程为零。未切换桌面、未发送系统输入、未实测生产隔离代理，严格会话／真实应用验收仍未执行。
+- 默认预算边界、WGC 预算拒绝且无 PrintWindow／PNG 输出、PrintWindow 双平面检查、PNG 写入失败进度及 cleanup／wake 证据回归通过。精确 4096×4096 边界允许；4096×4097 请求 67,125,248 bytes，对照 67,108,864 上限拒绝，`overBudgetFrameAllocationAttempted=false`。检查不创建超大窗口或分配超大帧。交付失败仍保留已产出／回读帧的选定预算，未知合成预算保持 `null`。
+- 当前版本定向运行的默认预算测试 `2/2`、最小化 PNG／图像夹具 `1/1` 通过。默认 image `report_only` 与仅元数据截图保持独立 `IsIconic=true`，五项原生阶段全部为 `false`，不包含原生尺寸／字节数／预算，`windowStateChanged=false`。截图实际产出透明 `1×1` 占位 PNG，`captureOutputCompleted=true`；两条路径的端点样本均为 `(true,true,true)`。
+- 显式 `background_wake` 恢复夹具并经 WGC 匹配独立红色 `12×12` 模板，`score=1.0`，客户区偏移 `(32,64)`。data／evidence／target 均保留完整 `384×292` 帧、448,512 RGBA bytes 与 67,108,864-byte 预算。尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`，独立 `IsIconic=false`、`windowStateChanged=true` 已记录。端点和独立样本均为 `(true,true,true)`；位置边界为 `immediate_shell_predecessor`，五次清理确认成功，`resourceReleaseVerified=false`。
+- core smoke `11/11`、Win32 smoke `13/13` 使用显式 debug `--server-bin` 通过，两者均观测到实际 `serverVersion=0.10.29`。Win32 data／evidence 保留两张 `432×266` WGC 帧，每张 459,648 RGBA bytes 及 67,108,864-byte 预算，并对照实际解码 PNG 检查。原生尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`。
+- Win32 UIA Invoke 报告一次原语尝试／确认、`dispatched=true` 与 Provider `verified=false`。独立 `Name="Smoke Invoked"` 和 5,329 个蓝转绿 marker 像素仅在 `synthetic-win32-button-name-and-marker` 范围内建立观察到变化及预期结果。before capture／click／after capture 端点均为 `(true,true,true)`，最小化状态保持 `false`，`windowStateChanged=false`。两次 WGC cleanup 均保留五次确认与 `resourceReleaseVerified=false`。
+- MCP 自然退出码为 0，显式终止的 Win32 夹具退出码为 1，退出与 I/O 释放均已观察。清理删除两张 PNG 和自有夹具 runtime，独立路径检查确认实际不存在；验证后项目进程数为零。
 
-上述结果不得声明为全套通过或完整严格会话／真实应用验收。必须保留 `strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false`；既有遮挡／最小化完整矩阵未执行完。
+上述结果不得声明为全套通过、已修复光标／会话失败或完整严格会话／真实应用验收。必须保留 `strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false`；既有遮挡／最小化完整矩阵未执行完。
 
 后台唤醒回归必须保留绝对底部未命中与未知采样，只有明确的绝对底部采样或实际 Shell 的精确相邻拓扑才可通过。小型非激活原生窗口检查恢复，并独立读取最末／下一／上一窗口句柄；不得以 `Progman` 类名匹配替代 Shell 身份。两条位置路径均未确认、降序失败或前台未知／变化时，仍必须阻止截图。普通 MCP 证据和自有 Worker 回执必须保留两项位置采样与选定边界，包括较晚失败。这些检查不证明连续 Z 序稳定、最小化新帧或真实应用验收。
 
