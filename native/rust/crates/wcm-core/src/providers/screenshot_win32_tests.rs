@@ -361,6 +361,18 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
                 )
             );
             assert_eq!(frame.route, "print-window");
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted",
+            ] {
+                assert_eq!(evidence[key], json!(true), "{key}");
+            }
+            assert_eq!(
+                evidence["captureFrameDimensions"],
+                json!({ "width": frame.width, "height": frame.height }),
+            );
+            assert_eq!(evidence["captureFrameByteCount"], json!(frame.rgba.len()));
+            assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
             assert_eq!(
                 frame.degraded_reason,
                 Some("wgc_unavailable_used_print_window")
@@ -675,6 +687,8 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     assert_eq!(report_only_evidence["minimizedStrategy"], json!("report_only"));
     assert_eq!(report_only_evidence["captureAttempted"], json!(false));
     assert_eq!(report_only_evidence["captureProduced"], json!(false));
+    assert_eq!(report_only_evidence["captureFrameReadbackCompleted"], json!(false));
+    assert_eq!(report_only_evidence["captureOutputDelivered"], json!(false));
     assert_eq!(report_only_evidence["printWindowFallbackAttempted"], json!(false));
     assert_eq!(report_only_evidence["minimizedWakeAttempted"], json!(false));
     assert_eq!(report_only_evidence["minimizedWakeApplied"], json!(false));
@@ -687,6 +701,48 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     assert!(!report_only.contains_key("data"));
     assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
     assert!(report_only_minimized);
+
+    let placeholder = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-minimized-placeholder-{}.png", crate::result::trace_id(),
+    )));
+    let before = SessionSnapshot::capture();
+    let metadata = screenshot_capture_with_options(&hash, &placeholder.0, CaptureOptions::default()).unwrap();
+    let external = SessionSnapshot::capture().observation_since(before);
+    let placeholder_png = crate::providers::vision::decode_png_bytes(&fs::read(&placeholder.0).unwrap()).unwrap();
+    println!(
+        "minimized_screenshot_placeholder={}",
+        json!({
+            "result": &metadata,
+            "pngDimensions": { "width": placeholder_png.width, "height": placeholder_png.height },
+            "independentMinimizedAfter": unsafe { IsIconic(window.0) }.as_bool(),
+            "independentForegroundPreserved": external.foreground_preserved,
+            "independentCursorPreserved": external.cursor_preserved,
+            "strictSessionAcceptancePerformed": false,
+            "realApplicationAcceptancePerformed": false,
+            "frameFreshnessVerified": false,
+        }),
+    );
+    assert_eq!(metadata["captureOutputCompleted"], json!(true));
+    assert_eq!(metadata["route"], json!("none"));
+    assert_eq!(metadata["captureRoute"], json!("none"));
+    assert_eq!(metadata["captureMethod"], json!("minimized-window-metadata-only"));
+    assert_eq!(metadata["captureReliable"], json!(false));
+    for key in [
+        "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+        "captureOutputDelivered", "printWindowFallbackAttempted",
+    ] {
+        assert_eq!(metadata[key], json!(false), "{key}");
+    }
+    assert!(!metadata.contains_key("captureFrameDimensions"));
+    assert!(!metadata.contains_key("captureFrameByteCount"));
+    assert!(!metadata.contains_key("wgcCleanup"));
+    assert_eq!(metadata["windowMinimizedBefore"], json!(true));
+    assert_eq!(metadata["windowMinimizedAfter"], json!(true));
+    assert_eq!(metadata["windowStateChanged"], json!(false));
+    assert_eq!((placeholder_png.width, placeholder_png.height), (1, 1));
+    assert_eq!(placeholder_png.rgba, vec![0; 4]);
+    assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
 
     args["query"]["minimizedStrategy"] = json!("background_wake");
     let before = SessionSnapshot::capture();
@@ -734,6 +790,17 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     assert_eq!(target["localBounds"]["height"], json!(12));
     assert_eq!(data["captureRoute"], json!("wgc-d3d11"));
     assert_eq!(data["captureReliable"], json!(true));
+    for key in [
+        "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+        "captureOutputDelivered",
+    ] {
+        assert_eq!(data[key], json!(true), "{key}");
+    }
+    assert_eq!(data["printWindowFallbackAttempted"], json!(false));
+    let frame_width = data["captureFrameDimensions"]["width"].as_u64().unwrap();
+    let frame_height = data["captureFrameDimensions"]["height"].as_u64().unwrap();
+    assert!(frame_width > 12 && frame_height > 12, "dimensions must describe the full target frame");
+    assert_eq!(data["captureFrameByteCount"], json!(frame_width * frame_height * 4));
     assert_eq!(data["minimizedStrategy"], json!("background_wake"));
     assert_eq!(data["minimizedWakeAttempted"], json!(true));
     assert_eq!(data["minimizedWakeApplied"], json!(true));
@@ -760,6 +827,9 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell",
         "wakeZOrderBoundary", "wakeZOrderObservationScope", "wakeForegroundPreserved",
         "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+        "captureAttempted", "captureProduced", "printWindowFallbackAttempted",
+        "captureFrameDimensions", "captureFrameByteCount",
+        "captureFrameReadbackCompleted", "captureOutputDelivered",
     ] {
         let value = data.get(key).unwrap_or_else(|| panic!("data is missing {key}"));
         assert_eq!(evidence.get(key), Some(value), "evidence.{key}");
@@ -767,14 +837,11 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     }
     for key in [
         "degradedReason", "sessionObservationReason", "wakeError", "wgcCleanupFailed",
-        "captureAttempted", "captureProduced", "printWindowFallbackAttempted",
-        "captureFrameDimensions", "captureFrameByteCount",
-        "captureFrameReadbackCompleted", "captureOutputDelivered",
     ] {
         assert_eq!(evidence.get(key), data.get(key), "evidence.{key}");
         assert_eq!(target.get(key), data.get(key), "target.{key}");
     }
-    for payload in [report_only_evidence, data, evidence, target] {
+    for payload in [report_only_evidence, &metadata, data, evidence, target] {
         for key in ["foregroundPreserved", "cursorPreserved"] {
             let value = payload.get(key).unwrap();
             assert!(value.is_boolean() || value.is_null(), "{key}");
@@ -877,6 +944,14 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
         HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), None,
     ).unwrap();
     let evidence = frame.capture_evidence();
+    for key in [
+        "captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+    ] {
+        assert_eq!(evidence[key], json!(true), "{key}");
+    }
+    assert_eq!(evidence["printWindowFallbackAttempted"], json!(false));
+    assert_eq!(evidence["captureFrameDimensions"], json!({ "width": 2, "height": 2 }));
+    assert_eq!(evidence["captureFrameByteCount"], json!(16));
     assert_eq!(evidence["wgcCleanup"]["primitiveAttempts"], json!(5));
     assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
     assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
@@ -891,7 +966,83 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
     assert_eq!((image.width, image.height), (2, 2));
     assert_eq!(image.rgba, vec![255; 16]);
+    assert_eq!(outcome.capture_progress, completed_frame_evidence(2, 2, 16, false, true));
     assert_eq!(outcome.wgc_cleanup.unwrap()["apiAcknowledged"], json!(true));
+}
+
+#[test]
+fn completed_native_frames_retain_readback_when_png_output_write_fails() {
+    let (_class, window, outer, _, visible) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-capture-output-blocker-{}.png", crate::result::trace_id(),
+    )));
+    // Own an exclusive file so its child path cannot become an output directory.
+    drop(fs::OpenOptions::new().write(true).create_new(true).open(&output.0).unwrap());
+    let blocked_path = output.0.join("shot.png");
+    let mut black_frame = controlled_wgc_frame();
+    black_frame.rgba.fill(0);
+    let outer_dimensions = ((outer.right - outer.left) as u32, (outer.bottom - outer.top) as u32);
+    for (wgc_result, route, dimensions, fallback, wgc_error) in [
+        (
+            Ok(controlled_wgc_frame()), "wgc-d3d11", (2_u32, 2_u32), false, None,
+        ),
+        (
+            Err("controlled WGC unavailable".to_string().into()), "print-window",
+            outer_dimensions, true, Some("controlled WGC unavailable"),
+        ),
+        (
+            Ok(black_frame), "print-window", outer_dimensions, true,
+            Some("WGC returned an all-black frame."),
+        ),
+    ] {
+        let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+        let before = SessionSnapshot::capture();
+        let mut error = capture_window_background_from_wgc_result(
+            window.0, visible, &blocked_path, wgc_result, controlled_wgc_cleanup(false),
+        ).err().unwrap();
+        // WM_PRINT callbacks are diagnostics, not a count of native PrintWindow invocations.
+        error.payload.insert("fixtureWmPrintCallsBefore".to_string(), json!(print_calls));
+        error.payload.insert(
+            "fixtureWmPrintCallsAfter".to_string(),
+            json!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst)),
+        );
+        record_print_session(before, &mut error.payload);
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.starts_with("create_dir_all failed:"));
+        assert_eq!(error.payload["route"], json!(route));
+        assert_eq!(error.payload["captureStage"], json!("output_write"));
+        assert_eq!(error.payload["degradedReason"], json!("capture_output_write_failed"));
+        for key in ["captureAttempted", "captureProduced", "captureFrameReadbackCompleted"] {
+            assert_eq!(error.payload[key], json!(true), "{key}");
+        }
+        assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        assert_eq!(error.payload["printWindowFallbackAttempted"], json!(fallback));
+        assert_eq!(
+            error.payload["captureFrameDimensions"],
+            json!({ "width": dimensions.0, "height": dimensions.1 }),
+        );
+        assert_eq!(
+            error.payload["captureFrameByteCount"],
+            json!(dimensions.0 as usize * dimensions.1 as usize * 4),
+        );
+        assert_eq!(error.payload["wgcCleanup"]["apiAcknowledged"], json!(true));
+        assert_eq!(error.payload["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        if fallback {
+            assert_eq!(error.payload["wgcError"], json!(wgc_error));
+            assert_eq!(error.payload["printWindowFrameProduced"], json!(true));
+            assert_eq!(error.payload["captureBounds"]["width"], json!(dimensions.0));
+            assert_eq!(error.payload["captureBounds"]["height"], json!(dimensions.1));
+            assert!(error.payload["printWindowSourceDimensions"]["width"].as_u64().unwrap() > 0);
+            assert!(error.payload["printWindowSourceDimensions"]["height"].as_u64().unwrap() > 0);
+        } else {
+            assert!(!error.payload.contains_key("printWindowFrameProduced"));
+            assert!(!error.payload.contains_key("printWindowSourceDimensions"));
+        }
+        assert!(!error.payload.contains_key("path"));
+        assert!(!error.payload.contains_key("captureOutputCompleted"));
+        assert!(!blocked_path.exists());
+        assert_eq!(fs::metadata(&output.0).unwrap().len(), 0);
+    }
 }
 
 #[test]
@@ -969,7 +1120,7 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         .unwrap();
         let image =
             crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
-        let mut evidence = JsonObject::new();
+        let mut evidence = outcome.capture_progress.clone();
         evidence.insert("route".to_string(), json!(outcome.route));
         evidence.insert(
             "actualDimensions".to_string(),
@@ -988,6 +1139,18 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         );
         record_print_session(before, &mut evidence);
         assert_eq!(outcome.route, "print-window");
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted",
+        ] {
+            assert_eq!(evidence[key], json!(true), "{key}");
+        }
+        assert_eq!(
+            evidence["captureFrameDimensions"],
+            json!({ "width": image.width, "height": image.height }),
+        );
+        assert_eq!(evidence["captureFrameByteCount"], json!(image.rgba.len()));
+        assert_eq!(image.rgba.len(), image.width as usize * image.height as usize * 4);
         assert_eq!(
             outcome.wgc_error.as_deref(),
             Some("controlled WGC unavailable")

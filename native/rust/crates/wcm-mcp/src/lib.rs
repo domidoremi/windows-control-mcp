@@ -386,6 +386,158 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn stdio_visual_input_failures_report_no_capture_in_standard_and_summary() {
+        let runtime_dir = WorkflowAuditDir::new();
+        let mut env = runtime_dir.runtime_env();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "manual".to_string());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let cases = [
+            (
+                "image", json!({}),
+                "Image target.resolve requires query.windowHandleHash.", None,
+            ),
+            (
+                "image", json!({ "windowHandleHash": "not-a-visual-window" }),
+                "Image query requires either query.templateBase64 or query.templatePath.", None,
+            ),
+            (
+                "image", json!({ "windowHandleHash": "not-a-visual-window", "templateBase64": "!" }),
+                "Invalid base64 in templateBase64:", Some("base64_decode"),
+            ),
+            (
+                "image", json!({ "windowHandleHash": "not-a-visual-window", "templateBase64": "bm90IGEgcG5n" }),
+                "Invalid PNG template header:", Some("png_validation"),
+            ),
+            (
+                "ocr", json!({ "windowHandleHash": "not-a-visual-window" }),
+                "OCR target.resolve requires query.windowHandleHash and query.text.", None,
+            ),
+            (
+                "text", json!({ "text": "Synthetic text" }),
+                "OCR target.resolve requires query.windowHandleHash and query.text.", None,
+            ),
+        ];
+        for level in ["standard", "summary"] {
+            for (index, (kind, query, message, stage)) in cases.iter().enumerate() {
+                let request = json!({
+                    "jsonrpc": "2.0", "id": index, "method": "tools/call",
+                    "params": {
+                        "name": "target.resolve",
+                        "arguments": { "kind": kind, "query": query, "evidenceLevel": level },
+                    },
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(response["id"], json!(index));
+                assert_eq!(response["result"]["isError"], json!(true));
+                let result = &response["result"]["structuredContent"];
+                assert_eq!(result["ok"], json!(false));
+                assert_eq!(result["evidenceLevel"], json!(level));
+                assert_eq!(result["error"]["code"], json!("validation_failed"));
+                assert!(result["error"]["message"].as_str().unwrap().starts_with(*message));
+                let evidence = result["evidence"].as_object().unwrap();
+                assert_eq!(evidence["captureRoute"], json!("none"));
+                assert_eq!(evidence["route"], json!(if *kind == "image" { "image-template" } else { "winrt-ocr" }));
+                for key in [
+                    "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                    "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable", "verified",
+                ] {
+                    assert_eq!(evidence[key], json!(false), "{kind}/{level}/{key}");
+                }
+                assert_eq!(evidence["observationCompleted"], json!(false));
+                assert_eq!(evidence["observationStatus"], json!("unavailable"));
+                for key in [
+                    "captureFrameDimensions", "captureFrameByteCount", "captureOutputCompleted",
+                    "wgcCleanup", "target",
+                ] {
+                    assert!(!evidence.contains_key(key), "{kind}/{level}/{key}");
+                }
+                if let Some(stage) = stage {
+                    assert_eq!(evidence["templatePngStage"], json!(stage));
+                    assert_eq!(evidence["templatePngSource"], json!("base64"));
+                    assert_eq!(evidence["templatePngValidationAttempted"], json!(*stage == "png_validation"));
+                    assert_eq!(evidence["templatePngDecodeCompleted"], json!(*stage == "png_validation"));
+                    assert!(evidence["templatePngByteBudget"].as_u64().unwrap() > 0);
+                    if *stage == "base64_decode" {
+                        assert_eq!(evidence["templatePngBytesDecoded"], Value::Null);
+                        assert!(result["error"]["nextAction"].as_str().unwrap().contains("templatePngStage"));
+                    } else {
+                        assert_eq!(evidence["templatePngBytesDecoded"], json!(9));
+                    }
+                } else {
+                    assert!(!evidence.contains_key("templatePngStage"));
+                }
+                for key in ["foregroundPreserved", "cursorPreserved"] {
+                    assert!(evidence[key].is_boolean() || evidence[key].is_null(), "{key}");
+                }
+                if evidence["foregroundPreserved"] != json!(true)
+                    || evidence["cursorPreserved"] != json!(true)
+                {
+                    assert_eq!(evidence["backgroundSafe"], json!(false));
+                }
+                assert!(result.get("data").is_none());
+                assert!(std::fs::read_dir(&runtime_dir.path).unwrap().next().is_none());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_unknown_window_capture_reports_no_frame_or_file_in_standard_and_summary() {
+        let runtime_dir = WorkflowAuditDir::new();
+        for level in ["standard", "summary"] {
+            let mut env = runtime_dir.runtime_env();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "manual".to_string());
+            // Each request gets a new runtime; throttling must not replace the target error.
+            let runtime = Runtime::new(env);
+            let server = Server::new(&runtime);
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "screenshot.capture",
+                    "arguments": {
+                        "windowHandleHash": "not-a-stdio-capture-window", "includePixels": true,
+                        "evidenceLevel": level,
+                    },
+                },
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], json!(true));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["evidenceLevel"], json!(level));
+            assert_eq!(result["error"]["code"], json!("target_not_found"));
+            assert_eq!(
+                result["error"]["message"],
+                json!("windowHandleHash did not match a current top-level window."),
+            );
+            let evidence = result["evidence"].as_object().unwrap();
+            assert_eq!(evidence["route"], json!("none"));
+            assert_eq!(evidence["captureRoute"], json!("none"));
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+                "minimizedWakeAttempted", "minimizedWakeApplied",
+            ] {
+                assert_eq!(evidence[key], json!(false), "{level}/{key}");
+            }
+            for key in [
+                "path", "bytes", "captureFrameDimensions", "captureFrameByteCount",
+                "captureOutputCompleted", "pngReadAttempted", "wgcCleanup",
+            ] {
+                assert!(!evidence.contains_key(key), "{level}/{key}");
+            }
+            assert!(result.get("data").is_none());
+            assert!(std::fs::read_dir(&runtime_dir.path).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn stdio_workflow_failure_preserves_step_receipts_in_standard_and_summary() {
         let audit_dir = WorkflowAuditDir::new();
         let runtime = Runtime::new(audit_dir.runtime_env());

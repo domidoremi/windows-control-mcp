@@ -2579,10 +2579,32 @@ mod tests {
         assert_eq!(report["verified"], json!(false));
         assert_eq!(report["backgroundSafe"], json!(false));
         assert_eq!(report["beforeCapture"]["wgcError"], json!("test WGC error"));
+        for (key, dimensions, byte_count) in [
+            ("beforeCapture", json!({ "width": 1, "height": 1 }), 4),
+            ("afterCapture", json!({ "width": 2, "height": 1 }), 8),
+        ] {
+            let capture = report[key].as_object().unwrap();
+            for phase in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+            ] {
+                assert_eq!(capture[phase], json!(true), "{key}.{phase}");
+            }
+            assert_eq!(capture["captureFrameDimensions"], dimensions);
+            assert_eq!(capture["captureFrameByteCount"], json!(byte_count));
+            assert_eq!(capture["printWindowFallbackAttempted"], json!(false));
+            assert_eq!(capture["foregroundPreserved"], Value::Null);
+            assert_eq!(capture["cursorPreserved"], Value::Null);
+            assert_eq!(capture["backgroundSafe"], json!(false));
+        }
+        assert_eq!(report["captureFrameDimensions"], report["afterCapture"]["captureFrameDimensions"]);
+        assert_eq!(report["captureFrameByteCount"], report["afterCapture"]["captureFrameByteCount"]);
 
         let (changed, unchanged) = frame_condition_observation(&baseline, &baseline, 0.01, 16);
         assert!(!changed);
         assert_eq!(unchanged["diff"]["changedRatio"], json!(0.0));
+        assert_eq!(unchanged["verified"], json!(false));
+        assert_eq!(unchanged["beforeCapture"]["captureFrameByteCount"], json!(4));
+        assert_eq!(unchanged["afterCapture"]["captureFrameByteCount"], json!(4));
     }
 
     #[cfg(not(windows))]

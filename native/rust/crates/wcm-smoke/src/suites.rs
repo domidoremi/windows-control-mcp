@@ -649,6 +649,7 @@ fn append_cleanup(
 fn retained_desktop_content(content: &Value) -> Value {
     let fields = [
         "route",
+        "captureRoute",
         "captureMethod",
         "captureReliable",
         "backgroundSafe",
@@ -671,6 +672,8 @@ fn retained_desktop_content(content: &Value) -> Value {
         "wgcCleanupFailed",
         "captureAttempted",
         "captureProduced",
+        "captureFrameDimensions",
+        "captureFrameByteCount",
         "captureFrameReadbackCompleted",
         "captureOutputDelivered",
         "printWindowFallbackAttempted",
@@ -776,6 +779,23 @@ fn capture_fixture(
     {
         return Err(format!(
             "fixture PNG dimensions differ from capture metadata; pixels={pixels:?}; capture={metadata}"
+        ));
+    }
+    for field in [
+        "captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+    ] {
+        if data[field].as_bool() != Some(true) {
+            return Err(format!("fixture capture did not complete native stage {field}; {metadata}"));
+        }
+    }
+    if data["captureRoute"] != data["route"]
+        || data["printWindowFallbackAttempted"].as_bool() != Some(data["route"] == json!("print-window"))
+        || data["captureFrameDimensions"]["width"].as_u64() != Some(u64::from(pixels.width))
+        || data["captureFrameDimensions"]["height"].as_u64() != Some(u64::from(pixels.height))
+        || data["captureFrameByteCount"].as_u64() != Some(u64::from(pixels.width) * u64::from(pixels.height) * 4)
+    {
+        return Err(format!(
+            "fixture native-frame metadata differs from the delivered PNG/route; pixels={pixels:?}; capture={metadata}",
         ));
     }
     Ok((pixels, metadata))
@@ -1058,9 +1078,10 @@ mod tests {
     #[test]
     fn desktop_details_retain_cleanup_and_withheld_delivery_without_including_pixel_data() {
         let evidence = json!({
-            "route": "wgc-d3d11", "captureReliable": false,
+            "route": "wgc-d3d11", "captureRoute": "wgc-d3d11", "captureReliable": false,
             "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
             "wgcCleanupFailed": true, "captureAttempted": true, "captureProduced": true,
+            "captureFrameDimensions": { "width": 3, "height": 2 }, "captureFrameByteCount": 24,
             "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
             "printWindowFallbackAttempted": false,
             "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
