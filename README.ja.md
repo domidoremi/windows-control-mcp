@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.20`。
+Cargo ワークスペースのバージョン: `0.10.21`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -81,6 +81,8 @@ Cargo ワークスペースのバージョン: `0.10.20`。
 - ウィンドウ要約は各ウィンドウのジオメトリ可用性とエラーを保持します。`window_bounds_changed` は二つの既知矩形を必要とし、欠落/復帰は `window_bounds_unavailable` / `window_bounds_observed` と `verified=false` を使用します。メンバー列挙の完全性はジオメトリ完全性を証明せず、欠落/復帰をウィンドウ移動として報告してはなりません。
 - `observe.start(includeUiaEvents=true)` は `windowHandleHash` または `hints.windowHandleHash` で対象を指定し、直接引数を優先します。購読は対象 UIA サブツリーのみで、デスクトップ root へのフォールバック、ウィンドウ復帰、システム入力を行いません。既定の `includeUiaEvents=false` はイベントスレッドを作りません。登録失敗は元のエラー、実経路 `route="uia-native-events"`、セッション/最小化状態観測を返し、暗黙に切り替えません。
 - ネイティブ UIA 登録は必要時に作るプロセス共有の単一 MTA スレッドを使い、全 Add/Remove を同じスレッドで実行します。保持対象と保留コマンドは各 64 件、起動/コマンド確認期限は 2 秒で、COM 呼び出しを強制中断しません。起動失敗をプロセス内で保持し、health 照会は代替スレッドを作りません。最後の購読を閉じた後もスレッドはプロセス終了まで残ります。`provider.health` は登録/清理状態、`inFlightCommand`、停止済みスレッド状態を返し、`heavyProvidersAutoStarted=false` と常駐スレッドの起動状態を分けて報告します。
+- ネイティブ購読の TTL は Worker 初期化と登録の前から計測し、確認によって更新してはなりません。取消確認は `eventStage` に `before_registration`、`before_structure_handler`、`after_structure_handler`、`after_registration`、`registration_reply` を返します。期限切れ/取消済みの確認は失敗とし、購読成功を報告しません。失敗は最後の lease を解放してから清理診断を取得し、元のエラーと登録/削除回数を保持します。清理の予約失敗も観測可能にし、予約成功を handler 削除の証明にしません。登録の再実行、ウィンドウ復帰、入力 fallback は行いません。
+- `nativeUiaEvents.cancellationReason` は最初に観測した取消要因を記録します：`session_ttl_expired`、`subscription_cancelled`、`explicit_close`、`lease_released`、`registration_failed`、`registration_queue_failed`、`registration_outcome_unconfirmed`、`registration_reply_abandoned`、`worker_stopped`、`handler_cleanup`。取消前は `null` です。後続の期限切れ、失敗、清理で上書きしてはなりません。`ttlExpired` と `ttlRemainingMs` は要因とは独立した取得時点の期限状態です。これらの項目はセッション端点の変化を Provider/ユーザーに帰属させず、期待結果や handler 削除を検証しません。
 - ネイティブ callback は最大 256 件の信号を格納するだけで、UIA ツリー、送信者プロパティ、値、runtime ID を読みません。イベントは `uia_structure_changed` / `uia_property_changed`、対象プロパティは Name、IsEnabled、IsOffscreen、ValueValue、`eventSource="uia-native"`、時刻はローカル callback 受信時刻、`verified=false` です。`nativeEventsComplete=false` と `propertyValuesCaptured=false` を維持します。受信は状態変化を証明せず、未受信も無変化や内容不在を証明しません。超過は `eventsDropped` に加算します。
 - `observe.snapshot` / `observe.events` は `refresh=false` でも共通連番、`nativeEventRoute`、前面/カーソル端点観測付きでネイティブ信号を統合し、追加の UIA ツリー走査、画像取得、OCR を開始しません。信号の統合だけで以前のウィンドウサンプルの `lastRefreshedAt` を更新してはなりません。
 - `observe.waitFor(window_present/window_absent)` にウィンドウハッシュを指定すると `route="win32-window-query"` を使い、ハンドルを絞ってからメタデータを読み、追加セレクターも維持します。`count` はハッシュ一致候補の数で、全ウィンドウ数ではありません。ハッシュなしは `win32-window-list` を維持します。両経路は可視トップレベルウィンドウに限定し、列挙失敗や打ち切りを不在の根拠にしません。

@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.20`。
+Cargo 工作区版本：`0.10.21`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -81,6 +81,8 @@ Cargo 工作区版本：`0.10.20`。
 - 窗口摘要保留每个窗口的几何可用性和错误。`window_bounds_changed` 要求两个已知矩形；缺失和恢复使用 `window_bounds_unavailable` / `window_bounds_observed`，保持 `verified=false`。成员枚举完整不代表几何完整，几何缺失／恢复不得报告为窗口移动。
 - `observe.start(includeUiaEvents=true)` 必须通过 `windowHandleHash` 或 `hints.windowHandleHash` 指定目标；直接参数优先。订阅仅覆盖该目标的 UIA 子树，不回退到桌面根、不唤醒窗口、不使用系统输入。默认 `includeUiaEvents=false` 不创建事件线程。注册失败返回原始错误、实际 `route="uia-native-events"` 和会话／最小化状态观测，不静默回退。
 - 原生 UIA 注册使用按需创建、进程共享的单个 MTA 线程；全部 Add/Remove 在该线程执行。最多保留 64 个注册目标和 64 条待处理命令，启动及命令确认期限为 2 秒，不能强制中止 COM 调用。启动失败在进程内缓存；健康查询不得另起线程重试。线程在最后一个订阅关闭后仍保留至进程退出；`provider.health` 返回注册／清理状态、`inFlightCommand` 和已停止的线程状态，`heavyProvidersAutoStarted=false` 与已启动的驻留线程状态分开报告。
+- 原生订阅 TTL 从工作线程初始化及注册前开始计算，确认不得续期。取消检查返回 `eventStage`：`before_registration`、`before_structure_handler`、`after_structure_handler`、`after_registration` 或 `registration_reply`。已过期／取消的确认必须返回失败，不得报告订阅成功。失败先释放最终 lease，再采样清理诊断，保留原始错误和注册／移除计数。清理调度失败必须可观察；调度成功不证明 handler 已移除。不重放注册、不唤醒窗口、不回退输入路由。
+- `nativeUiaEvents.cancellationReason` 记录首次观察到的取消触发：`session_ttl_expired`、`subscription_cancelled`、`explicit_close`、`lease_released`、`registration_failed`、`registration_queue_failed`、`registration_outcome_unconfirmed`、`registration_reply_abandoned`、`worker_stopped` 或 `handler_cleanup`；未取消时为 `null`。后续过期、失败或清理不得覆盖它。`ttlExpired` 与 `ttlRemainingMs` 独立记录快照时的期限状态。这些字段不得将会话端点变化归因于 Provider 或用户，不验证预期结果，也不证明 handler 已移除。
 - 原生回调仅写入最多 256 条信号的缓冲区，不读取 UIA 树、发送者属性、属性值或 runtime ID。事件为 `uia_structure_changed` / `uia_property_changed`，属性范围为 Name、IsEnabled、IsOffscreen、ValueValue；`eventSource="uia-native"`、时间戳为本机收到回调的时间、`verified=false`。`nativeEventsComplete=false` 和 `propertyValuesCaptured=false` 保持不变；事件到达不证明状态改变，未收到事件也不证明没有变化或内容不存在。溢出计入 `eventsDropped`。
 - `observe.snapshot` / `observe.events` 即使 `refresh=false` 也合并原生缓冲，返回统一事件序号、`nativeEventRoute` 和前台／光标端点观测，不新增 UIA 树扫描、截图或 OCR。仅合并信号不得更新此前窗口采样的 `lastRefreshedAt`。
 - `observe.waitFor(window_present/window_absent)` 指定窗口哈希时使用 `route="win32-window-query"`：先筛选句柄，再读取元数据，并保留其他选择条件。`count` 统计哈希筛选后的候选窗口，不是全部窗口；未指定哈希时保留 `win32-window-list`。两条路由均限定可见顶层窗口；枚举失败或截断不得证明不存在。
