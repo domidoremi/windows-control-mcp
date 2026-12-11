@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.3`。
+Cargo 工作区版本：`0.10.4`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -41,6 +41,9 @@ Cargo 工作区版本：`0.10.3`。
 - 光标端点通过调用级 PMv2 线程上下文读取 `GetPhysicalCursorPos`，随后恢复宿主线程原上下文。会话采样不得设置宿主进程默认 DPI 感知。进入、读取或显式恢复失败返回缺失样本，不回退到未声明的坐标空间；栈展开同样尝试恢复。缺失样本不得证明光标保持或后台安全。
 - 窗口外框／客户区几何及物理屏幕／客户区转换使用调用级 PMv2 查询，不依赖宿主继承的线程上下文。`geometryCoordinateSpace="physical_screen"` 与 `dpiAwareness="per_monitor_v2_scoped"` 描述查询路径，不代表目标应用的 DPI 感知。几何缺失时省略对应矩形，返回 `geometryComplete=false` / `geometryErrors`，不得伪造零边界。`window.restore` 在任一边界查询不可用时返回 `boundsChanged=null`。原生可执行文件在启动时声明进程默认值；嵌入式 Provider 路径不得改变宿主进程默认值。
 - 物理客户区边界使用调用级 `GetWindowInfo.rcClient`，由窗口元数据和 Maa 点击边界校验共用。虚拟化 `GetClientRect` 的往返转换不得截掉最后一行／列物理像素。客户端不得对物理坐标输入再次应用 `dpiScale`。
+- `PrintWindow` 回退的 PNG 和内存帧尺寸／原点使用完整的物理 `GetWindowRect` 外框；不得用 DWM 可见边界分配或定位整窗打印。几何查询、位图选择、打印、刷新和清理在同一调用级 PMv2 上下文内执行。空或超限外框在分配位图前返回 `provider_unavailable`、`captureStage="geometry_validation"`、`captureBounds` 和 `captureDimensionLimit=16384`；不得静默夹取或裁剪。
+- 目标原生外框尺寸通过 `PhysicalToLogicalPointForPerMonitorDPI` 得出。Provider 打印到完整原生尺寸 DIB，并在尺寸不同时以最近邻采样显式归一化为物理输出像素；不得仅凭 DC 映射设置认定已归一化。已产生帧报告 `printWindowSourceDimensions` 与 `printWindowResampled`，客户端不得再次应用 `dpiScale`。原生几何查询／校验失败返回 `captureStage="native_geometry_query"` / `"native_geometry_validation"`；无效原生尺寸在 `printWindowNativeBounds` 保留，与物理 `captureBounds` 分开，并采用相同的 16384 像素上限。
+- `PrintWindow` Provider 错误保留实际 `print-window` 路由、`captureStage`、`dpiContextRestored` 及原始 WGC／Provider 错误。已产生帧后恢复失败仍返回错误，并报告 `printWindowFrameProduced=true`、`captureReliable=false` 和 `backgroundSafe=false`；原始采集失败保留原阶段，将额外恢复失败记录在 `dpiContextError`。外围会话端点保持不得覆盖 Provider 的不安全状态。视觉消费者保留这些字段；产生像素不验证应用处理或预期动作。
 - `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
 - `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
@@ -166,6 +169,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 
 自有的隐藏 Win32 DPI 夹具覆盖 PMv2／不感知 DPI 的宿主与目标、物理外框／客户区几何、Maa 最后一行客户区边界、子窗口命中、指针／拖拽／滚轮消息投递及宿主上下文恢复。接收端独立将原生消息点投影回物理屏幕像素。受控失败测试在模拟恢复失败后保留完整派发及原始／清理错误；完成元数据不得覆盖类型化派发进度。这些夹具不得作为真实应用兼容性或严格前台／光标保持验收的通过证据。
+
+自有非激活 `PrintWindow` 夹具组合受控 WGC 失败与实际目标绘制。内存夹具覆盖 PMv2／不感知 DPI 的宿主和目标、独立查询的原生尺寸、物理客户区标记投影、完整外框、边缘像素、源尺寸／重采样元数据及宿主上下文恢复。PNG 夹具在不感知 DPI 的宿主下分别验证两种目标 DPI、输出尺寸及投影后的标记像素。纯重采样检查覆盖通道顺序、不透明 alpha、恒等／放大／缩小和最后一个输出像素。`fixtureSessionObservation` 保留端点样本与比较，并标记 `strictSessionAcceptancePerformed=false`，不得替代严格会话实测。受控测试拒绝空／超限外框，保留采集／恢复错误及 Provider 不安全状态。这些检查不证明真实应用兼容性、最小化唤醒后的新帧或隔离执行。
 
 原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。原生等待检查信号后的独立预期状态读取、不发事件的变更通过定期复查匹配、无关信号必须超时、保留分页事件，以及 stop／TTL 取消。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消、实时清理健康状态、接收／等待竞态、信号合并和无信号的通知。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
 

@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、34 個の制約付きツール（既定公開 19、非公開 14、環境変数明示有効化 1 の `audit.query`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.3`。
+Cargo ワークスペースのバージョン: `0.10.4`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -41,6 +41,9 @@ Cargo ワークスペースのバージョン: `0.10.3`。
 - カーソル端点は呼び出し単位の PMv2 スレッドコンテキストで `GetPhysicalCursorPos` を読み、元のホストコンテキストを復元します。セッション採取はホストプロセスの既定 DPI awareness を設定してはなりません。開始、読み取り、明示的な復元の失敗は欠落サンプルを返し、未宣言の座標系へ切り替えません。unwind 時も復元を試みます。欠落サンプルはカーソル保持やバックグラウンド安全性を証明しません。
 - ウィンドウ外枠/クライアント領域と物理スクリーン/クライアント座標の変換は、継承したホストスレッドではなく呼び出し単位の PMv2 で照会します。`geometryCoordinateSpace="physical_screen"` と `dpiAwareness="per_monitor_v2_scoped"` は照会経路を示し、対象アプリの DPI awareness を保証しません。欠落した矩形は省略し、`geometryComplete=false` / `geometryErrors` を返します。ゼロ境界を捏造してはなりません。`window.restore` は前後いずれかの境界を取得できない場合 `boundsChanged=null` を返します。ネイティブ実行ファイルは起動時にプロセス既定値を宣言し、埋め込み Provider はホストのプロセス既定値を変更してはなりません。
 - 物理クライアント境界はスコープ付き `GetWindowInfo.rcClient` を使用し、ウィンドウ情報と Maa クリック境界検証で共有します。仮想化された `GetClientRect` の往復変換で最終行/列の物理ピクセルを切り捨ててはなりません。クライアントは物理入力座標に `dpiScale` を再適用してはなりません。
+- `PrintWindow` フォールバックの PNG/メモリフレームの寸法と原点は、物理 `GetWindowRect` の完全な外枠を使用します。DWM 可視境界でウィンドウ全体の印刷を割り当てたり位置付けたりしてはなりません。ジオメトリ照会、ビットマップ選択、印刷、フラッシュ、クリーンアップは同じ呼び出し単位 PMv2 コンテキストで実行します。空/上限超過の外枠は割り当て前に `provider_unavailable`、`captureStage="geometry_validation"`、`captureBounds`、`captureDimensionLimit=16384` を返し、暗黙の縮小や切り取りを行いません。
+- 対象のネイティブ外枠寸法は `PhysicalToLogicalPointForPerMonitorDPI` で求めます。Provider は完全なネイティブ寸法の DIB に印刷し、寸法が異なる場合は最近傍サンプリングで物理出力画素に明示的に正規化します。DC のマッピング設定のみを正規化の証明としてはなりません。生成したフレームは `printWindowSourceDimensions` と `printWindowResampled` を返し、クライアントは `dpiScale` を再適用してはなりません。ネイティブジオメトリの照会/検証失敗は `captureStage="native_geometry_query"` / `"native_geometry_validation"` を返します。無効なネイティブ寸法は物理 `captureBounds` と別の `printWindowNativeBounds` に保持し、同じ 16384 画素の上限を使用します。
+- `PrintWindow` Provider エラーは実際の `print-window` 経路、`captureStage`、`dpiContextRestored`、元の WGC/Provider エラーを保持します。フレーム生成後の復元失敗もエラーであり、`printWindowFrameProduced=true`、`captureReliable=false`、`backgroundSafe=false` を返します。元の取得エラーは段階を保持し、追加の復元失敗は `dpiContextError` に残ります。外側のセッション端点保持で Provider の安全でない状態を上書きしてはなりません。視覚消費側もこれらのフィールドを保持し、画素生成はアプリ処理や期待操作を検証しません。
 - `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。索引付き `queryErrorDetails` は要約証拠にも診断を保持します。COM manager 作成失敗は不明メタデータ、元の操作、HRESULT を返します。`queryComplete=true` は問い合わせがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。メタデータの `verified=false` を維持します。
 - `window.isolation(action="move_to_desktop")` は `route="windows-virtual-desktop"` と同じ COM manager で移動前後を照会します。`desktopId` は正規化した要求 ID、`virtualDesktopBefore` と `virtualDesktop` は実際のメタデータです。`desktopChanged` と互換フィールド `moved` は既知の二つの ID を比較し（`true` / `false` / `null`）、API が変化を起こしたとは断定しません。`expectedDesktopObserved` は最終 ID と要求 ID を比較し、この独立確認のみがトップレベル `verified=true` を設定できます。分離実行やアプリ操作を検証しません。
 - API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
@@ -166,6 +169,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、子ウィンドウ間ドラッグの受信座標、ポインター/ホイール範囲外の送信前拒否、Ctrl+Alt の context、最小化中の無操作、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。制御された回帰は符号付き座標境界、ドラッグ補間、最初/後続の拒否、実送信器を呼ばない識別変更、解放阻止、逆順解放、解放エラー、unwind、独立した送信/解放数を確認し、実アプリ受理を証明しません。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
 
 所有する非表示 Win32 DPI フィクスチャは PMv2/DPI unaware のホストと対象、物理外枠/クライアント領域、Maa の最終クライアント行、子ウィンドウのヒットテスト、ポインター/ドラッグ/ホイール送信、ホストコンテキスト復元を確認します。受信側はネイティブ座標を独立に物理スクリーン座標へ投影します。制御された失敗テストは模擬復元失敗後も完全な送信と元の送信/解放エラーを保持し、完了メタデータが型付き送信進捗を上書きしてはなりません。これらを実アプリ互換性や厳密なフォアグラウンド/カーソル保持の合格証拠として扱ってはなりません。
+
+所有する非アクティブ `PrintWindow` フィクスチャは制御された WGC 失敗と実際の対象描画を組み合わせます。メモリ側は PMv2/unaware のホストと対象、独立照会したネイティブ寸法、物理クライアントマーカー投影、完全な外枠、端の画素、元寸法/リサンプリング情報、ホスト復元を確認します。PNG 側は unaware ホストで両方の対象 awareness、出力寸法、投影したマーカー画素を別に検証します。純粋なリサンプリング検査はチャンネル順、不透明 alpha、恒等/拡大/縮小、最後の出力画素を確認します。`fixtureSessionObservation` は端点サンプルと比較を保持し、`strictSessionAcceptancePerformed=false` として厳密な実機セッション検証を代替しません。制御テストは空/上限超過の外枠を拒否し、取得/復元エラーと Provider の安全でない状態を保持します。実アプリ互換性、最小化復帰後の新規フレーム、分離実行を証明しません。
 
 ネイティブ UIA フィクスチャは完全な `IRawElementProviderSimple` と `WM_GETOBJECT` で自有の非アクティブウィンドウを公開し、実際のプロパティ変化と構造無効化の信号を発行します。消費側イベント、独立した期待 Name の読み取り、MCP 連番/ページング、重複登録の所有権、明示的削除、TTL を別々に確認します。ネイティブ待機は信号後の独立した期待状態読み取り、イベントを発行しない変更の定期再確認、無関係信号のタイムアウト、ページング信号の保持、stop/TTL 取消を確認します。host provider は `HostRawElementProvider` にのみ使用し、イベント発行の完全 provider として使いません。制御回帰は null 送信者/値の非格納、遅延 callback 取消、バッファの poison、容量、削除失敗/タイムアウト、最後の lease 解放、観測 clone が残る場合の取消、リアルタイム清理 health、受信/待機競合、信号の合流、受信なしの通知を検証します。MCP 信号は常に未検証であり、合成フィクスチャから WPF、WinUI、その他の実アプリのイベント網羅性を推定しません。
 
