@@ -1543,6 +1543,7 @@ mod tests {
             window_minimized_before: Some(false), window_minimized_after: Some(false),
             minimized_strategy: screenshot::MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
+            frame_byte_budget: None,
         }
     }
 

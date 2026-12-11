@@ -359,12 +359,14 @@ mod imp {
         pub(crate) minimized_strategy: MinimizedStrategy,
         pub(crate) window_wake: Option<BackgroundWakeOutcome>,
         pub(crate) print_window_source_dimensions: Option<(u32, u32)>,
+        pub(crate) frame_byte_budget: Option<FrameByteBudget>,
     }
 
     impl InMemoryFrame {
         pub(crate) fn capture_evidence(&self) -> JsonObject {
             let mut evidence = completed_frame_evidence(
                 self.width, self.height, self.rgba.len(), self.route == "print-window", true,
+                self.frame_byte_budget,
             );
             evidence.insert("route".to_string(), json!(self.route));
             evidence.insert("captureReliable".to_string(), json!(!self.all_black));
@@ -400,6 +402,7 @@ mod imp {
 
     fn completed_frame_evidence(
         width: u32, height: u32, byte_count: usize, print_window_fallback: bool, delivered: bool,
+        frame_budget: Option<FrameByteBudget>,
     ) -> JsonObject {
         let mut evidence = JsonObject::new();
         evidence.insert("captureAttempted".to_string(), json!(true));
@@ -409,10 +412,13 @@ mod imp {
         evidence.insert("printWindowFallbackAttempted".to_string(), json!(print_window_fallback));
         evidence.insert("captureFrameDimensions".to_string(), json!({ "width": width, "height": height }));
         evidence.insert("captureFrameByteCount".to_string(), json!(byte_count));
+        evidence.insert("captureFrameByteBudget".to_string(), json!(frame_budget.map(FrameByteBudget::max_bytes)));
         evidence
     }
 
-    fn capture_failure_progress(error: &mut ProviderError, print_window_fallback: bool) {
+    fn capture_failure_progress(
+        error: &mut ProviderError, print_window_fallback: bool, frame_budget: FrameByteBudget,
+    ) {
         error.payload.entry("captureAttempted".to_string()).or_insert(json!(true));
         let produced = error.payload.get("captureProduced")
             .or_else(|| error.payload.get("printWindowFrameProduced"))
@@ -421,6 +427,7 @@ mod imp {
         error.payload.entry("captureFrameReadbackCompleted".to_string()).or_insert(produced);
         error.payload.insert("captureOutputDelivered".to_string(), json!(false));
         error.payload.insert("printWindowFallbackAttempted".to_string(), json!(print_window_fallback));
+        error.payload.entry("captureFrameByteBudget".to_string()).or_insert(json!(frame_budget.max_bytes()));
     }
 
     fn attach_capture_window_state(
@@ -517,7 +524,7 @@ mod imp {
     }
 
     fn capture_via_print_window_rgba(
-        hwnd: HWND, frame_budget: Option<FrameByteBudget>,
+        hwnd: HWND, frame_budget: FrameByteBudget,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         finish_print_window_dpi_scope(dpi::with_per_monitor_v2_observed(|| {
             let mut outer = windows::Win32::Foundation::RECT::default();
@@ -573,22 +580,20 @@ mod imp {
 
     fn capture_print_window_rgba_in_scope(
         hwnd: HWND, bounds: NormalizedBounds, native_bounds: NormalizedBounds,
-        frame_budget: Option<FrameByteBudget>,
+        frame_budget: FrameByteBudget,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         // PrintWindow's compositor path can ignore the DC mapping mode and render in the
         // target's native DPI units. Capture that complete extent, then resample explicitly.
         let (width, height) = (native_bounds.width, native_bounds.height);
-        if let Some(budget) = frame_budget {
-            for (width, height, stage) in [
-                (bounds.width, bounds.height, "print_window_physical_size"),
-                (width, height, "print_window_native_size"),
-            ] {
-                budget.validate(width, height, stage).map_err(|exceeded| {
-                    let mut error = exceeded.into_provider_error("print-window");
-                    error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
-                    error
-                })?;
-            }
+        for (width, height, stage) in [
+            (bounds.width, bounds.height, "print_window_physical_size"),
+            (width, height, "print_window_native_size"),
+        ] {
+            frame_budget.validate(width, height, stage).map_err(|exceeded| {
+                let mut error = exceeded.into_provider_error("print-window");
+                error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+                error
+            })?;
         }
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
@@ -663,11 +668,11 @@ mod imp {
     pub fn capture_window_rgba_with_options(
         window_handle_hash: &str, options: CaptureOptions,
     ) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_options_and_budget(window_handle_hash, options, None)
+        capture_window_rgba_with_options_and_budget(window_handle_hash, options, FrameByteBudget::default())
     }
 
     pub(crate) fn capture_window_rgba_with_budget(
-        window_handle_hash: &str, frame_budget: Option<FrameByteBudget>,
+        window_handle_hash: &str, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         capture_window_rgba_with_options_and_budget(
             window_handle_hash, CaptureOptions::default(), frame_budget,
@@ -675,7 +680,7 @@ mod imp {
     }
 
     fn capture_window_rgba_with_options_and_budget(
-        window_handle_hash: &str, options: CaptureOptions, frame_budget: Option<FrameByteBudget>,
+        window_handle_hash: &str, options: CaptureOptions, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
         let minimized_before = is_window_minimized(window_handle_hash);
@@ -725,7 +730,7 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(
-        window_handle_hash: &str, options: CaptureOptions, frame_budget: Option<FrameByteBudget>,
+        window_handle_hash: &str, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
@@ -786,6 +791,7 @@ mod imp {
     fn validate_wgc_cleanup(
         result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         cleanup: NativeCleanupReport,
+        frame_budget: FrameByteBudget,
     ) -> Result<(Result<wgc::CapturedFrame, wgc::CaptureError>, JsonObject), ProviderError> {
         let cleanup_payload = cleanup.payload();
         if !cleanup.has_failure() {
@@ -827,15 +833,16 @@ mod imp {
         error.payload.insert("observationStatus".to_string(), json!("unavailable"));
         error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
         error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+        error.payload.entry("captureFrameByteBudget".to_string()).or_insert(json!(frame_budget.max_bytes()));
         Err(error)
     }
 
     fn capture_window_rgba_from_wgc_result(
         hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
-        frame_budget: Option<FrameByteBudget>,
+        frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
-        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup)?;
+        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup, frame_budget)?;
         let (wgc_error, wgc_black) = match wgc_result {
             Ok(frame) => {
                 let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
@@ -858,6 +865,7 @@ mod imp {
                         minimized_strategy: MinimizedStrategy::ReportOnly,
                         window_wake: None,
                         print_window_source_dimensions: None,
+                        frame_byte_budget: Some(frame_budget),
                     });
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
@@ -865,7 +873,7 @@ mod imp {
             Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
                 let mut error = exceeded.into_provider_error("wgc-d3d11");
                 error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                capture_failure_progress(&mut error, false);
+                capture_failure_progress(&mut error, false, frame_budget);
                 return Err(error);
             }
             Err(wgc::CaptureError::Native(err)) => (Some(err), false),
@@ -894,11 +902,13 @@ mod imp {
                 minimized_strategy: MinimizedStrategy::ReportOnly,
                 window_wake: None,
                 print_window_source_dimensions: Some(frame.source_dimensions),
+                frame_byte_budget: Some(frame_budget),
             }),
             other => {
                 let progress = match &other {
                     Ok(Some(frame)) => Some(completed_frame_evidence(
                         frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, false,
+                        Some(frame_budget),
                     )),
                     Ok(None) => Some(JsonObject::from_iter([
                         ("captureProduced".to_string(), json!(false)),
@@ -915,7 +925,7 @@ mod imp {
                 if let Some(progress) = progress {
                     err.payload.extend(progress);
                 }
-                capture_failure_progress(&mut err, true);
+                capture_failure_progress(&mut err, true, frame_budget);
                 err.payload.entry("route".to_string()).or_insert(json!("none"));
                 err.payload.insert("captureReliable".to_string(), json!(false));
                 err.payload.entry(
@@ -934,9 +944,10 @@ mod imp {
         capture_cursor: bool,
         output_path: &Path,
     ) -> Result<CaptureOutcome, ProviderError> {
-        let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, None);
+        let frame_budget = FrameByteBudget::default();
+        let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, frame_budget);
         capture_window_background_from_wgc_result(
-            hwnd, bounds, output_path, attempt.result, attempt.cleanup,
+            hwnd, bounds, output_path, attempt.result, attempt.cleanup, frame_budget,
         )
     }
 
@@ -944,8 +955,9 @@ mod imp {
         hwnd: HWND, bounds: NormalizedBounds, output_path: &Path,
         wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
+        frame_budget: FrameByteBudget,
     ) -> Result<CaptureOutcome, ProviderError> {
-        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup)?;
+        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup, frame_budget)?;
         // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
         let (wgc_error, wgc_returned_black) = match wgc_result {
             Ok(frame) => {
@@ -955,6 +967,7 @@ mod imp {
                         .map_err(|mut err| {
                             err.payload.extend(completed_frame_evidence(
                                 frame.width, frame.height, frame.rgba.len(), false, false,
+                                Some(frame_budget),
                             ));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("captureStage".to_string(), json!("output_write"));
@@ -985,6 +998,7 @@ mod imp {
                         print_window_source_dimensions: None,
                         capture_progress: completed_frame_evidence(
                             frame.width, frame.height, frame.rgba.len(), false, true,
+                            Some(frame_budget),
                         ),
                     });
                 }
@@ -993,7 +1007,7 @@ mod imp {
             Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
                 let mut error = exceeded.into_provider_error("wgc-d3d11");
                 error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                capture_failure_progress(&mut error, false);
+                capture_failure_progress(&mut error, false, frame_budget);
                 return Err(error);
             }
             Err(wgc::CaptureError::Native(err)) => (Some(err), false),
@@ -1001,9 +1015,9 @@ mod imp {
 
         // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
         // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
-        let print_frame = capture_via_print_window_rgba(hwnd, None)
+        let print_frame = capture_via_print_window_rgba(hwnd, frame_budget)
             .map_err(|mut err| {
-                capture_failure_progress(&mut err, true);
+                capture_failure_progress(&mut err, true, frame_budget);
                 err.payload.insert("route".to_string(), json!("print-window"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
                 err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
@@ -1015,6 +1029,7 @@ mod imp {
                 .map_err(|mut error| {
                     error.payload.extend(completed_frame_evidence(
                         frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, false,
+                        Some(frame_budget),
                     ));
                     error.payload.insert("route".to_string(), json!("print-window"));
                     error.payload.insert("captureStage".to_string(), json!("output_write"));
@@ -1035,6 +1050,7 @@ mod imp {
                 true, frame.all_black, frame.bounds, Some(frame.source_dimensions),
                 completed_frame_evidence(
                     frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, true,
+                    Some(frame_budget),
                 ),
             )
         } else {
@@ -1045,6 +1061,7 @@ mod imp {
             for key in ["captureAttempted", "printWindowFallbackAttempted"] {
                 progress.insert(key.to_string(), json!(true));
             }
+            progress.insert("captureFrameByteBudget".to_string(), json!(frame_budget.max_bytes()));
             write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])
                 .map_err(|mut error| {
                     error.payload.extend(progress.clone());
@@ -1455,7 +1472,9 @@ mod imp {
         fn completed_frame_metadata_separates_native_delivery_from_verification() {
             for fallback in [false, true] {
                 for delivered in [false, true] {
-                    let evidence = completed_frame_evidence(3, 2, 24, fallback, delivered);
+                    let evidence = completed_frame_evidence(
+                        3, 2, 24, fallback, delivered, Some(FrameByteBudget::new(32)),
+                    );
                     assert_eq!(evidence["captureAttempted"], json!(true));
                     assert_eq!(evidence["captureProduced"], json!(true));
                     assert_eq!(evidence["captureFrameReadbackCompleted"], json!(true));
@@ -1463,6 +1482,7 @@ mod imp {
                     assert_eq!(evidence["printWindowFallbackAttempted"], json!(fallback));
                     assert_eq!(evidence["captureFrameDimensions"], json!({ "width": 3, "height": 2 }));
                     assert_eq!(evidence["captureFrameByteCount"], json!(24));
+                    assert_eq!(evidence["captureFrameByteBudget"], json!(32));
                     for key in [
                         "verified", "visualChangeObserved", "backgroundSafe",
                         "foregroundPreserved", "cursorPreserved", "windowStateChanged",
@@ -1490,7 +1510,7 @@ mod imp {
                     "wgcCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
                     "captureFrameByteBudget": 16,
                 }).as_object().unwrap().clone());
-                capture_failure_progress(&mut error, true);
+                capture_failure_progress(&mut error, true, FrameByteBudget::default());
                 assert_eq!(error.code, code);
                 assert_eq!(error.message, "original capture failure");
                 assert_eq!(error.payload["captureAttempted"], json!(true));
@@ -1812,6 +1832,7 @@ mod evidence_tests {
             window_minimized_before: None, window_minimized_after: None,
             minimized_strategy: MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
+            frame_byte_budget: None,
         };
         let evidence = frame.capture_evidence();
         assert_eq!(evidence["captureReliable"], json!(false));
@@ -1821,6 +1842,7 @@ mod evidence_tests {
         assert_eq!(evidence["captureOutputDelivered"], json!(true));
         assert_eq!(evidence["captureFrameDimensions"], json!({ "width": 1, "height": 1 }));
         assert_eq!(evidence["captureFrameByteCount"], json!(4));
+        assert_eq!(evidence["captureFrameByteBudget"], serde_json::Value::Null);
         assert_eq!(evidence["backgroundSafe"], json!(false));
         assert_eq!(evidence["foregroundPreserved"], serde_json::Value::Null);
         assert_eq!(evidence["windowStateChanged"], serde_json::Value::Null);

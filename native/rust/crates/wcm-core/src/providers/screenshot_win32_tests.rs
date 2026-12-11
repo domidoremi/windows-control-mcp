@@ -310,7 +310,7 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
                 visible,
                 Err("controlled WGC unavailable".to_string().into()),
                 NativeCleanupReport::default(),
-                None,
+                FrameByteBudget::default(),
             );
             let mut evidence = match &result {
                 Ok(frame) => {
@@ -429,21 +429,43 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
 
 #[test]
 fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
-    let budget = FrameByteBudget::new(16);
-    let exceeded = budget.validate(3, 2, "wgc_frame_content_size").unwrap_err();
-    let error = capture_window_rgba_from_wgc_result(
-        HWND::default(),
-        normalize_capture_bounds(0, 0, 2, 2),
-        Err(wgc::CaptureError::BudgetExceeded(exceeded)),
-        NativeCleanupReport::default(),
-        Some(budget),
-    ).unwrap_err();
-    assert_eq!(error.code, "budget_exceeded");
-    assert_eq!(error.payload["route"], json!("wgc-d3d11"));
-    assert_eq!(error.payload["captureStage"], json!("wgc_frame_content_size"));
-    assert_eq!(error.payload["captureFrameByteCount"], json!(24));
-    assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
-    assert_eq!(error.payload["captureProduced"], json!(false));
+    for (budget, width, height, byte_count) in [
+        (FrameByteBudget::new(16), 3, 2, 24_u64),
+        (FrameByteBudget::default(), 4096, 4097, 67_125_248),
+    ] {
+        let exceeded = budget.validate(width, height, "wgc_frame_content_size").unwrap_err();
+        let output = PrintFixturePng(std::env::temp_dir().join(format!(
+            "wcm-wgc-budget-{}.png", crate::result::trace_id(),
+        )));
+        assert!(!output.0.exists());
+        let memory_error = capture_window_rgba_from_wgc_result(
+            HWND::default(), normalize_capture_bounds(0, 0, 2, 2),
+            Err(wgc::CaptureError::BudgetExceeded(exceeded.clone())),
+            NativeCleanupReport::default(), budget,
+        ).unwrap_err();
+        let file_error = capture_window_background_from_wgc_result(
+            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), &output.0,
+            Err(wgc::CaptureError::BudgetExceeded(exceeded)),
+            NativeCleanupReport::default(), budget,
+        ).err().unwrap();
+        assert!(!output.0.exists());
+        for error in [memory_error, file_error] {
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["route"], json!("wgc-d3d11"));
+            assert_eq!(error.payload["captureStage"], json!("wgc_frame_content_size"));
+            assert_eq!(error.payload["captureFrameDimensions"], json!({ "width": width, "height": height }));
+            assert_eq!(error.payload["captureFrameByteCount"], json!(byte_count));
+            assert_eq!(error.payload["captureFrameByteBudget"], json!(budget.max_bytes()));
+            assert_eq!(error.payload["captureAttempted"], json!(true));
+            for key in [
+                "printWindowFallbackAttempted", "captureProduced",
+                "captureFrameReadbackCompleted", "captureOutputDelivered",
+                "overBudgetFrameAllocationAttempted",
+            ] {
+                assert_eq!(error.payload[key], json!(false), "{key}");
+            }
+        }
+    }
 }
 
 fn controlled_wgc_cleanup(reject_event_removal: bool) -> NativeCleanupReport {
@@ -491,7 +513,7 @@ fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
     for minimized_after in [Some(false), Some(true), None] {
         let frame = capture_window_rgba_from_wgc_result(
             HWND::default(), normalize_capture_bounds(20, 30, 22, 32),
-            Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), None,
+            Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), FrameByteBudget::default(),
         ).unwrap();
         let frame = finish_memory_capture(
             Ok(frame),
@@ -512,6 +534,7 @@ fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
         assert_eq!(evidence["backgroundSafe"], json!(true));
         assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
         assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        assert_eq!(evidence["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
     }
 }
 
@@ -520,15 +543,15 @@ fn memory_capture_failure_preserves_wake_native_budget_and_unsafe_evidence() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let native_error = capture_window_rgba_from_wgc_result(
         HWND::default(), bounds, Err("controlled native failure after wake".to_string().into()),
-        controlled_wgc_cleanup(true), None,
+        controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
-    let budget = FrameByteBudget::new(16);
+    let budget = FrameByteBudget::default();
     let budget_error = capture_window_rgba_from_wgc_result(
         HWND::default(), bounds,
         Err(wgc::CaptureError::BudgetExceeded(
-            budget.validate(3, 2, "wgc_frame_content_size").unwrap_err(),
+            budget.validate(4096, 4097, "wgc_frame_content_size").unwrap_err(),
         )),
-        controlled_wgc_cleanup(true), Some(budget),
+        controlled_wgc_cleanup(true), budget,
     ).unwrap_err();
     for original in [native_error, budget_error] {
         for (foreground, cursor, wake_foreground) in [
@@ -562,6 +585,7 @@ fn memory_capture_failure_preserves_wake_native_budget_and_unsafe_evidence() {
             assert_eq!(error.payload["observationCompleted"], json!(false));
             assert_eq!(error.payload["captureOutputDelivered"], json!(false));
             assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
+            assert_eq!(error.payload["captureFrameByteBudget"], json!(budget.max_bytes()));
         }
     }
 }
@@ -735,6 +759,7 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     }
     assert!(!metadata.contains_key("captureFrameDimensions"));
     assert!(!metadata.contains_key("captureFrameByteCount"));
+    assert!(!metadata.contains_key("captureFrameByteBudget"));
     assert!(!metadata.contains_key("wgcCleanup"));
     assert_eq!(metadata["windowMinimizedBefore"], json!(true));
     assert_eq!(metadata["windowMinimizedAfter"], json!(true));
@@ -801,6 +826,7 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     let frame_height = data["captureFrameDimensions"]["height"].as_u64().unwrap();
     assert!(frame_width > 12 && frame_height > 12, "dimensions must describe the full target frame");
     assert_eq!(data["captureFrameByteCount"], json!(frame_width * frame_height * 4));
+    assert_eq!(data["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
     assert_eq!(data["minimizedStrategy"], json!("background_wake"));
     assert_eq!(data["minimizedWakeAttempted"], json!(true));
     assert_eq!(data["minimizedWakeApplied"], json!(true));
@@ -828,7 +854,7 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
         "wakeZOrderBoundary", "wakeZOrderObservationScope", "wakeForegroundPreserved",
         "foregroundPreserved", "cursorPreserved", "backgroundSafe",
         "captureAttempted", "captureProduced", "printWindowFallbackAttempted",
-        "captureFrameDimensions", "captureFrameByteCount",
+        "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
         "captureFrameReadbackCompleted", "captureOutputDelivered",
     ] {
         let value = data.get(key).unwrap_or_else(|| panic!("data is missing {key}"));
@@ -875,10 +901,11 @@ fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
     )));
     assert!(!output.0.exists());
     let memory_error = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), None,
+        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     let file_error = capture_window_background_from_wgc_result(
         HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
+        FrameByteBudget::default(),
     ).err().unwrap();
     assert!(!output.0.exists());
     for error in [memory_error, file_error] {
@@ -887,6 +914,7 @@ fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
         assert_eq!(error.payload["captureProduced"], json!(true));
         assert_eq!(error.payload["captureFrameReadbackCompleted"], json!(true));
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        assert_eq!(error.payload["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
         assert_eq!(error.payload["captureReliable"], json!(false));
         assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
         assert_eq!(error.payload["observationCompleted"], json!(false));
@@ -907,7 +935,7 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
     let bounds = normalize_capture_bounds(0, 0, 2, 2);
     let native = capture_window_rgba_from_wgc_result(
         HWND::default(), bounds, Err("original controlled capture failure".to_string().into()),
-        controlled_wgc_cleanup(true), None,
+        controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     assert_eq!(native.message, "original controlled capture failure");
     assert_eq!(native.payload["wgcError"], json!("original controlled capture failure"));
@@ -915,7 +943,7 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
     let exceeded = budget.validate(3, 2, "wgc_frame_content_size").unwrap_err();
     let mut budget_error = capture_window_rgba_from_wgc_result(
         HWND::default(), bounds, Err(wgc::CaptureError::BudgetExceeded(exceeded)),
-        controlled_wgc_cleanup(true), Some(budget),
+        controlled_wgc_cleanup(true), budget,
     ).unwrap_err();
     attach_memory_capture_failure(
         &mut budget_error, Some(true), Some(false),
@@ -941,7 +969,7 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
 fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_release() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let frame = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), None,
+        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), FrameByteBudget::default(),
     ).unwrap();
     let evidence = frame.capture_evidence();
     for key in [
@@ -952,6 +980,7 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     assert_eq!(evidence["printWindowFallbackAttempted"], json!(false));
     assert_eq!(evidence["captureFrameDimensions"], json!({ "width": 2, "height": 2 }));
     assert_eq!(evidence["captureFrameByteCount"], json!(16));
+    assert_eq!(evidence["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
     assert_eq!(evidence["wgcCleanup"]["primitiveAttempts"], json!(5));
     assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
     assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
@@ -962,11 +991,15 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     )));
     let outcome = capture_window_background_from_wgc_result(
         HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
+        FrameByteBudget::default(),
     ).unwrap();
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
     assert_eq!((image.width, image.height), (2, 2));
     assert_eq!(image.rgba, vec![255; 16]);
-    assert_eq!(outcome.capture_progress, completed_frame_evidence(2, 2, 16, false, true));
+    assert_eq!(
+        outcome.capture_progress,
+        completed_frame_evidence(2, 2, 16, false, true, Some(FrameByteBudget::default())),
+    );
     assert_eq!(outcome.wgc_cleanup.unwrap()["apiAcknowledged"], json!(true));
 }
 
@@ -999,6 +1032,7 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
         let before = SessionSnapshot::capture();
         let mut error = capture_window_background_from_wgc_result(
             window.0, visible, &blocked_path, wgc_result, controlled_wgc_cleanup(false),
+            FrameByteBudget::default(),
         ).err().unwrap();
         // WM_PRINT callbacks are diagnostics, not a count of native PrintWindow invocations.
         error.payload.insert("fixtureWmPrintCallsBefore".to_string(), json!(print_calls));
@@ -1016,6 +1050,7 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
             assert_eq!(error.payload[key], json!(true), "{key}");
         }
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        assert_eq!(error.payload["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
         assert_eq!(error.payload["printWindowFallbackAttempted"], json!(fallback));
         assert_eq!(
             error.payload["captureFrameDimensions"],
@@ -1047,21 +1082,35 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
 
 #[test]
 fn print_window_budget_checks_both_pixel_planes_before_native_allocation() {
-    let small = normalize_capture_bounds(0, 0, 2, 2);
-    let large = normalize_capture_bounds(0, 0, 3, 2);
-    for (physical, native, stage) in [
-        (large, small, "print_window_physical_size"),
-        (small, large, "print_window_native_size"),
+    for (budget, small, large, byte_count) in [
+        (
+            FrameByteBudget::new(16),
+            normalize_capture_bounds(0, 0, 2, 2),
+            normalize_capture_bounds(0, 0, 3, 2),
+            24_u64,
+        ),
+        (
+            FrameByteBudget::default(),
+            normalize_capture_bounds(0, 0, 4096, 4096),
+            normalize_capture_bounds(0, 0, 4096, 4097),
+            67_125_248,
+        ),
     ] {
-        let error = capture_print_window_rgba_in_scope(
-            HWND::default(), physical, native, Some(FrameByteBudget::new(16)),
-        ).unwrap_err();
-        assert_eq!(error.code, "budget_exceeded");
-        assert_eq!(error.payload["route"], json!("print-window"));
-        assert_eq!(error.payload["captureStage"], json!(stage));
-        assert_eq!(error.payload["captureFrameByteCount"], json!(24));
-        assert_eq!(error.payload["printWindowFrameProduced"], json!(false));
-        assert_eq!(error.payload["overBudgetFrameAllocationAttempted"], json!(false));
+        for (physical, native, stage) in [
+            (large, small, "print_window_physical_size"),
+            (small, large, "print_window_native_size"),
+        ] {
+            let error = capture_print_window_rgba_in_scope(
+                HWND::default(), physical, native, budget,
+            ).unwrap_err();
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["route"], json!("print-window"));
+            assert_eq!(error.payload["captureStage"], json!(stage));
+            assert_eq!(error.payload["captureFrameByteCount"], json!(byte_count));
+            assert_eq!(error.payload["captureFrameByteBudget"], json!(budget.max_bytes()));
+            assert_eq!(error.payload["printWindowFrameProduced"], json!(false));
+            assert_eq!(error.payload["overBudgetFrameAllocationAttempted"], json!(false));
+        }
     }
 }
 
@@ -1076,7 +1125,7 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
         visible,
         Err("controlled WGC unavailable".to_string().into()),
         NativeCleanupReport::default(),
-        Some(FrameByteBudget::new(16)),
+        FrameByteBudget::new(16),
     ).unwrap_err();
     let observation = SessionSnapshot::capture().observation_since(before);
     attach_memory_capture_failure(
@@ -1116,8 +1165,13 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
             &output.0,
             Err("controlled WGC unavailable".to_string().into()),
             NativeCleanupReport::default(),
+            FrameByteBudget::default(),
         )
         .unwrap();
+        assert_eq!(
+            outcome.capture_progress["captureFrameByteBudget"],
+            json!(FrameByteBudget::default().max_bytes()),
+        );
         let image =
             crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
         let mut evidence = outcome.capture_progress.clone();

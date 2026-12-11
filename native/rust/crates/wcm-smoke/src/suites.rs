@@ -674,6 +674,8 @@ fn retained_desktop_content(content: &Value) -> Value {
         "captureProduced",
         "captureFrameDimensions",
         "captureFrameByteCount",
+        "captureFrameByteBudget",
+        "overBudgetFrameAllocationAttempted",
         "captureFrameReadbackCompleted",
         "captureOutputDelivered",
         "printWindowFallbackAttempted",
@@ -793,6 +795,7 @@ fn capture_fixture(
         || data["captureFrameDimensions"]["width"].as_u64() != Some(u64::from(pixels.width))
         || data["captureFrameDimensions"]["height"].as_u64() != Some(u64::from(pixels.height))
         || data["captureFrameByteCount"].as_u64() != Some(u64::from(pixels.width) * u64::from(pixels.height) * 4)
+        || data["captureFrameByteBudget"].as_u64() != Some(64 * 1024 * 1024)
     {
         return Err(format!(
             "fixture native-frame metadata differs from the delivered PNG/route; pixels={pixels:?}; capture={metadata}",
@@ -1082,6 +1085,7 @@ mod tests {
             "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
             "wgcCleanupFailed": true, "captureAttempted": true, "captureProduced": true,
             "captureFrameDimensions": { "width": 3, "height": 2 }, "captureFrameByteCount": 24,
+            "captureFrameByteBudget": 67_108_864, "overBudgetFrameAllocationAttempted": false,
             "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
             "printWindowFallbackAttempted": false,
             "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,

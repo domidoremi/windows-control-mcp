@@ -1055,9 +1055,9 @@ fn execute_owned_capture(
         capture_attempted = true;
         let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
             &target.hash,
-            Some(crate::providers::capture_budget::FrameByteBudget::new(
+            crate::providers::capture_budget::FrameByteBudget::new(
                 MAX_FRAME_BYTES,
-            )),
+            ),
         )?;
         prepare_owned_capture(frame, include_pixels)
     })();
@@ -1294,6 +1294,7 @@ mod tests {
             minimized_strategy: MinimizedStrategy::ReportOnly,
             window_wake: None,
             print_window_source_dimensions: None,
+            frame_byte_budget: None,
         }
     }
 

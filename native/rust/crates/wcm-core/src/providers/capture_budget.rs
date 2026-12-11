@@ -7,6 +7,10 @@ use super::ProviderError;
 /// Encoded PNG bytes before Base64 or MCP result formatting, not total memory.
 pub(crate) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default limit for each native packed pixel plane, not total process or GPU memory.
+#[cfg(windows)]
+pub(crate) const DEFAULT_FRAME_BYTE_BUDGET: u64 = 64 * 1024 * 1024;
+
 /// A limit for each packed four-byte pixel plane, not total process or GPU memory.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy)]
@@ -15,9 +19,20 @@ pub(crate) struct FrameByteBudget {
 }
 
 #[cfg(windows)]
+impl Default for FrameByteBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_FRAME_BYTE_BUDGET)
+    }
+}
+
+#[cfg(windows)]
 impl FrameByteBudget {
     pub(crate) const fn new(max_bytes: u64) -> Self {
         Self { max_bytes }
+    }
+
+    pub(crate) const fn max_bytes(self) -> u64 {
+        self.max_bytes
     }
 
     pub(crate) fn validate(
@@ -92,6 +107,27 @@ impl std::fmt::Display for FrameBudgetExceeded {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_native_frame_budget_accepts_4k_and_exact_limit_without_allocating() {
+        let budget = FrameByteBudget::default();
+        assert_eq!(budget.max_bytes(), 67_108_864);
+        budget.validate(3840, 2160, "test").unwrap();
+        budget.validate(4096, 4096, "test").unwrap();
+        let error = budget
+            .validate(4096, 4097, "test")
+            .unwrap_err()
+            .into_provider_error("test-route");
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["captureFrameByteCount"], json!(67_125_248));
+        assert_eq!(error.payload["captureFrameByteBudget"], json!(67_108_864));
+        assert_eq!(error.payload["captureAttempted"], json!(true));
+        assert_eq!(error.payload["captureProduced"], json!(false));
+        assert_eq!(
+            error.payload["overBudgetFrameAllocationAttempted"],
+            json!(false)
+        );
+    }
 
     #[test]
     fn packed_frame_budget_checks_exact_size_boundary_and_overflow() {

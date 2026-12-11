@@ -344,14 +344,12 @@ mod imp {
         d3d_context: &ID3D11DeviceContext,
         source_texture: &ID3D11Texture2D,
         content_size: SizeInt32,
-        frame_budget: Option<FrameByteBudget>,
+        frame_budget: FrameByteBudget,
     ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source_texture.GetDesc(&mut desc) };
         let (width, height) = validate_frame_content_size(content_size, desc.Width, desc.Height)?;
-        if let Some(budget) = frame_budget {
-            budget.validate(width, height, "wgc_frame_content_size")?;
-        }
+        frame_budget.validate(width, height, "wgc_frame_content_size")?;
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -409,7 +407,7 @@ mod imp {
     /// Capture a single frame from `hwnd` using Windows 11 `Windows.Graphics.Capture` + D3D11.
     /// Reuses a process-wide D3D11 device pool and disables the capture border/cursor by default.
     pub fn capture_window_frame(hwnd: HWND, capture_cursor: bool) -> Result<CapturedFrame, String> {
-        let attempt = capture_window_frame_with_budget(hwnd, capture_cursor, None);
+        let attempt = capture_window_frame_with_budget(hwnd, capture_cursor, FrameByteBudget::default());
         if attempt.cleanup.has_failure() {
             let original = match attempt.result {
                 Ok(_) => "WGC frame readback completed; no frame was delivered".to_string(),
@@ -426,7 +424,7 @@ mod imp {
     pub(crate) fn capture_window_frame_with_budget(
         hwnd: HWND,
         capture_cursor: bool,
-        frame_budget: Option<FrameByteBudget>,
+        frame_budget: FrameByteBudget,
     ) -> CaptureAttempt {
         let cleanup = NativeCleanupLog::default();
         let result = capture_window_frame_dispatch(hwnd, capture_cursor, frame_budget, &cleanup);
@@ -437,7 +435,7 @@ mod imp {
     fn capture_window_frame_dispatch(
         hwnd: HWND,
         capture_cursor: bool,
-        frame_budget: Option<FrameByteBudget>,
+        frame_budget: FrameByteBudget,
         cleanup: &NativeCleanupLog,
     ) -> Result<CapturedFrame, CaptureError> {
         let _apartment = WinRtApartmentGuard::initialize_mta()
@@ -478,9 +476,7 @@ mod imp {
         if size.Width <= 0 || size.Height <= 0 {
             return Err("GraphicsCaptureItem reported non-positive dimensions".to_string().into());
         }
-        if let Some(budget) = frame_budget {
-            budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
-        }
+        frame_budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &*winrt_device,
@@ -640,7 +636,7 @@ mod imp {
             let texture = texture.unwrap();
             let (width, height, rgba) = readback_texture_to_rgba(
                 &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 2, Height: 2 },
-                Some(FrameByteBudget::new(16)),
+                FrameByteBudget::new(16),
             ).unwrap();
             assert_eq!((width, height), (2, 2));
             assert_eq!(rgba, vec![
@@ -649,14 +645,14 @@ mod imp {
             ]);
             let clipped = readback_texture_to_rgba(
                 &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 5, Height: 3 },
-                None,
+                FrameByteBudget::default(),
             ).unwrap_err();
             assert!(clipped.to_string().contains("frame_content_size_exceeds_surface"), "{clipped}");
             // Initial 2x2 bounds fit; the actual 4x3 frame must not allocate a
             // new capture staging texture or RGBA plane beyond that budget.
             let enlarged = readback_texture_to_rgba(
                 &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 4, Height: 3 },
-                Some(FrameByteBudget::new(16)),
+                FrameByteBudget::new(16),
             ).unwrap_err();
             let CaptureError::BudgetExceeded(exceeded) = enlarged else {
                 panic!("Expected a typed budget failure for an enlarged frame: {enlarged}");
@@ -736,7 +732,7 @@ mod imp {
             let raw = window.0.0 as isize;
             let rejected = std::thread::spawn(move || {
                 capture_window_frame_with_budget(
-                    HWND(raw as *mut std::ffi::c_void), false, Some(FrameByteBudget::new(16)),
+                    HWND(raw as *mut std::ffi::c_void), false, FrameByteBudget::new(16),
                 )
             }).join().unwrap();
             let cleanup = rejected.cleanup.payload();
