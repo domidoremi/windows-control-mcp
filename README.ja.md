@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.14`。
+Cargo ワークスペースのバージョン: `0.10.15`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -50,7 +50,7 @@ Cargo ワークスペースのバージョン: `0.10.14`。
 - WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に閉じます。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
-- スクリーンショット取得は最小 1000 ms 間隔で制限し、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）です。`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowStateChanged`、`wokeFromMinimized` を返し、復帰後のキャプチャ失敗でも復帰情報を保持します。
+- スクリーンショット取得は最小 1000 ms 間隔で制限し、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）です。`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowMinimizedBefore/After`、`windowStateChanged`、`wokeFromMinimized` を返します。全取得経路の最小化端点サンプルで `windowStateChanged` を決定し、欠けたサンプルは `null` を返します。`minimizedWakeApplied` と `wokeFromMinimized` は適用済み復元を独立保持し、対象の再最小化や最終サンプル取得不能でも保持します。`windowState` は取得経路の状態であり、最終端点ではありません。復帰後のキャプチャ失敗でも復帰情報を保持し、ホスト端点保持で復帰/Provider の安全でない状態を上書きしてはなりません。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -198,6 +198,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 所有する非表示 Win32 DPI フィクスチャは PMv2/DPI unaware のホストと対象、物理外枠/クライアント領域、Maa の最終クライアント行、子ウィンドウのヒットテスト、ポインター/ドラッグ/ホイール送信、ホストコンテキスト復元を確認します。受信側はネイティブ座標を独立に物理スクリーン座標へ投影します。制御された失敗テストは模擬復元失敗後も完全な送信と元の送信/解放エラーを保持し、完了メタデータが型付き送信進捗を上書きしてはなりません。これらを実アプリ互換性や厳密なフォアグラウンド/カーソル保持の合格証拠として扱ってはなりません。
 
 所有する非アクティブ `PrintWindow` フィクスチャは制御された WGC 失敗と実際の対象描画を組み合わせます。メモリ側は PMv2/unaware のホストと対象、独立照会したネイティブ寸法、物理クライアントマーカー投影、完全な外枠、端の画素、元寸法/リサンプリング情報、ホスト復元を確認します。PNG 側は unaware ホストで両方の対象 awareness、出力寸法、投影したマーカー画素を別に検証します。純粋なリサンプリング検査はチャンネル順、不透明 alpha、恒等/拡大/縮小、最後の出力画素を確認します。`fixtureSessionObservation` は端点サンプルと比較を保持し、`strictSessionAcceptancePerformed=false` として厳密な実機セッション検証を代替しません。制御テストは空/上限超過の外枠を拒否し、取得/復元エラーと Provider の安全でない状態を保持します。実アプリ互換性、最小化復帰後の新規フレーム、分離実行を証明しません。
+
+PNG 結果回帰は適用済み復帰後の最終復元、再最小化、サンプル取得不能を制御値でモデル化し、成功と後続失敗を検査します。過去の復帰項目を保持し、最終 `windowStateChanged` は端点サンプルから true、false、`null` を返します。実際の未知窓 Provider 呼出しは最小化状態を不明とし、未変更を捏造しません。ホスト端点保持で原生の安全でない状態や未知の復帰前景を上書きしてはなりません。MCP 取得証拠は最小化サンプル、方針、Z オーダー読戻しを保持し、PNG 画素を重複しません。結果テストは実アプリの再最小化挙動、復帰後の新規フレーム、連続セッション安全を証明しません。
 
 ネイティブ UIA フィクスチャは完全な `IRawElementProviderSimple` と `WM_GETOBJECT` で自有の非アクティブウィンドウを公開し、実際のプロパティ変化と構造無効化の信号を発行します。消費側イベント、独立した期待 Name の読み取り、MCP 連番/ページング、重複登録の所有権、明示的削除、TTL を別々に確認します。ネイティブ待機は信号後の独立した期待状態読み取り、イベントを発行しない変更の定期再確認、無関係信号のタイムアウト、ページング信号の保持、stop/TTL 取消を確認します。host provider は `HostRawElementProvider` にのみ使用し、イベント発行の完全 provider として使いません。制御回帰は null 送信者/値の非格納、遅延 callback 取消、バッファの poison、容量、削除失敗/タイムアウト、最後の lease 解放、観測 clone が残る場合の取消、リアルタイム清理 health、受信/待機競合、信号の合流、受信なしの通知を検証します。MCP 信号は常に未検証であり、合成フィクスチャから WPF、WinUI、その他の実アプリのイベント網羅性を推定しません。
 

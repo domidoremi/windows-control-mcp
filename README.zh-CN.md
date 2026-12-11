@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.14`。
+Cargo 工作区版本：`0.10.15`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -50,7 +50,7 @@ Cargo 工作区版本：`0.10.14`。
 - WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前关闭，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
 - WGC 仅从 System32 加载 `GraphicsCapture.dll`，并将该模块一次性固定到 Server 进程生命周期，以防止已观测到的 COM 释放后回调执行已卸载代码。`wgcRuntimeLifetime="process_pinned_system_module"` 记录该策略。帧、帧池、会话、位图和事件订阅仍按调用关闭；不得用固定等待或额外常驻进程掩盖竞态。该系统模块保持加载，直到进程退出。
 - WGC 必须解析系统模块的绝对路径，并在 PIN 前验证已加载模块路径。`GetDeviceRemovedReason` 的任何失败均使 D3D11 设备缓存失效。帧回读仅复制 `ContentSize`；内容超出表面时返回 `frame_content_size_exceeds_surface`，不得返回裁剪或未定义像素。现有截图路由必须记录兼容回退。
-- 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowStateChanged` 与 `wokeFromMinimized`。唤醒后的截图失败必须保留唤醒状态。
+- 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowMinimizedBefore/After`、`windowStateChanged` 与 `wokeFromMinimized`。完整截图路径的最小化端点样本决定 `windowStateChanged`；缺少样本返回 `null`。`minimizedWakeApplied` 和 `wokeFromMinimized` 独立保留已应用的恢复，即使目标再次最小化或最终样本不可用。`windowState` 描述采集路径状态，不是最终端点。唤醒后的截图失败必须保留唤醒信息，宿主端点保持不得覆盖唤醒／Provider 的不安全状态。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -198,6 +198,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 自有的隐藏 Win32 DPI 夹具覆盖 PMv2／不感知 DPI 的宿主与目标、物理外框／客户区几何、Maa 最后一行客户区边界、子窗口命中、指针／拖拽／滚轮消息投递及宿主上下文恢复。接收端独立将原生消息点投影回物理屏幕像素。受控失败测试在模拟恢复失败后保留完整派发及原始／清理错误；完成元数据不得覆盖类型化派发进度。这些夹具不得作为真实应用兼容性或严格前台／光标保持验收的通过证据。
 
 自有非激活 `PrintWindow` 夹具组合受控 WGC 失败与实际目标绘制。内存夹具覆盖 PMv2／不感知 DPI 的宿主和目标、独立查询的原生尺寸、物理客户区标记投影、完整外框、边缘像素、源尺寸／重采样元数据及宿主上下文恢复。PNG 夹具在不感知 DPI 的宿主下分别验证两种目标 DPI、输出尺寸及投影后的标记像素。纯重采样检查覆盖通道顺序、不透明 alpha、恒等／放大／缩小和最后一个输出像素。`fixtureSessionObservation` 保留端点样本与比较，并标记 `strictSessionAcceptancePerformed=false`，不得替代严格会话实测。受控测试拒绝空／超限外框，保留采集／恢复错误及 Provider 不安全状态。这些检查不证明真实应用兼容性、最小化唤醒后的新帧或隔离执行。
+
+PNG 结果回归以受控样本模拟已应用唤醒后的最终恢复、再次最小化和样本不可用，分别覆盖成功及较晚失败。历史唤醒字段必须保留，最终 `windowStateChanged` 根据端点样本返回 true、false 或 `null`。实际未知窗口的 Provider 调用返回未知最小化状态，不伪造未变化。宿主端点保持不得覆盖原生不安全状态或未知的唤醒前台。MCP 截图证据保留最小化样本、策略及 Z 序读回，不重复 PNG 像素。这些结果测试不证明真实应用的再次最小化行为、唤醒新帧或连续会话安全。
 
 原生 UIA 夹具通过完整 `IRawElementProviderSimple` 与 `WM_GETOBJECT` 提供自有非激活窗口，发送真实属性变更与结构失效信号，分别检查消费者事件、独立的预期 Name 读取、MCP 事件序号／分页、重复注册所有权、显式移除和 TTL。原生等待检查信号后的独立预期状态读取、不发事件的变更通过定期复查匹配、无关信号必须超时、保留分页事件，以及 stop／TTL 取消。host provider 仅用于 `HostRawElementProvider`，不得直接作为发事件的完整 provider。受控回归覆盖空发送者／属性值不入缓冲、取消后的回调、缓冲中毒、容量、清理失败／超时、最后一个 lease 释放、仍持有观测副本时的取消、实时清理健康状态、接收／等待竞态、信号合并和无信号的通知。所有 MCP 事件保持未验证，不据合成夹具推定 WPF、WinUI 或其他实际应用的事件覆盖率。
 
