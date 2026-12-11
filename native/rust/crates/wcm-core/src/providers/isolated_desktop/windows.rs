@@ -38,6 +38,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use super::{
     ACTIVE_PROCESS_LIMIT, MAX_LAUNCHES, MAX_SESSIONS, ProviderError, Request, evidence, invalid,
 };
+use crate::providers::screenshot::MinimizedStrategy;
 use crate::providers::window::{SessionObservation, SessionSnapshot};
 use crate::types::JsonObject;
 
@@ -136,6 +137,12 @@ impl IsolationSessions {
             err.payload = base;
             err
         })?;
+        let capture_strategy = match &request {
+            Request::Control {
+                command: ControlCommand::Capture { minimized_strategy, .. }, ..
+            } => Some(*minimized_strategy),
+            _ => None,
+        };
         let mut base = evidence(request.action(), request.id());
         let request_id = crate::trace_id();
         base.insert("requestId".to_string(), json!(request_id));
@@ -204,24 +211,39 @@ impl IsolationSessions {
                 payload.insert("requestCompleted".to_string(), json!(true));
                 result
             }
-            Err(err) => {
-                base.insert("requestCompleted".to_string(), json!(false));
-                base.insert("dispatched".to_string(), Value::Null);
-                base.insert("partialDispatchPossible".to_string(), json!(true));
-                base.insert("dispatchPrimitiveAttempts".to_string(), Value::Null);
-                base.insert("dispatchPrimitiveAcknowledgements".to_string(), Value::Null);
-                Err(ProviderError::new(
-                    if matches!(err, mpsc::RecvTimeoutError::Timeout) {
-                        "timeout"
-                    } else {
-                        "provider_unavailable"
-                    },
-                    "Isolation request completion is unknown. Inspect sessionId and lastOperation; do not replay launch.",
-                    base,
-                ))
-            }
+            Err(error) => Err(manager_reply_failure(base, error, capture_strategy)),
         }
     }
+}
+
+fn manager_reply_failure(
+    mut payload: JsonObject,
+    error: mpsc::RecvTimeoutError,
+    capture_strategy: Option<MinimizedStrategy>,
+) -> ProviderError {
+    payload.insert("requestCompleted".to_string(), json!(false));
+    payload.insert("dispatched".to_string(), Value::Null);
+    payload.insert("partialDispatchPossible".to_string(), json!(true));
+    payload.insert("dispatchPrimitiveAttempts".to_string(), Value::Null);
+    payload.insert("dispatchPrimitiveAcknowledgements".to_string(), Value::Null);
+    payload.insert("backgroundSafe".to_string(), json!(false));
+    payload.insert("degradedReason".to_string(), json!("isolation_request_completion_unknown"));
+    let mut failure = ProviderError::new(
+        if matches!(error, mpsc::RecvTimeoutError::Timeout) {
+            "timeout"
+        } else {
+            "provider_unavailable"
+        },
+        "Isolation request completion is unknown. Inspect sessionId and lastOperation; do not replay launch.",
+        payload,
+    );
+    if let Some(strategy) = capture_strategy {
+        // The manager accepted this request, not necessarily the native worker.
+        failure.payload.insert("workerRequestSubmitted".to_string(), Value::Null);
+        failure.payload.insert("captureReliable".to_string(), json!(false));
+        control::attach_failed_worker_capture(&mut failure, strategy);
+    }
+    failure
 }
 
 fn attach_host_session_observation(

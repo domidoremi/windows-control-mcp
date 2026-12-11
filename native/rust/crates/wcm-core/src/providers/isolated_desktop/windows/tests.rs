@@ -8,6 +8,130 @@ fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, Provide
 }
 
 #[test]
+fn owned_manager_unknown_completion_is_not_safe_from_parent_endpoints() {
+    for (receive_error, code) in [
+        (mpsc::RecvTimeoutError::Timeout, "timeout"),
+        (mpsc::RecvTimeoutError::Disconnected, "provider_unavailable"),
+    ] {
+        let mut base = evidence("launch", Some("controlled"));
+        base.insert("requestSubmitted".to_string(), json!(true));
+        base.insert("requestId".to_string(), json!("controlled-request"));
+        let mut error = manager_reply_failure(base, receive_error, None);
+        assert_eq!(error.code, code);
+        assert_eq!(error.payload["requestSubmitted"], json!(true));
+        assert_eq!(error.payload["requestCompleted"], json!(false));
+        assert_eq!(error.payload["requestId"], json!("controlled-request"));
+        assert_eq!(error.payload["dispatched"], Value::Null);
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], Value::Null);
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], Value::Null);
+        assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+        attach_host_session_observation(
+            &mut error.payload,
+            SessionObservation {
+                foreground_preserved: Some(true), cursor_preserved: Some(true),
+            },
+            Some(true),
+        );
+        assert_eq!(error.payload["foregroundPreserved"], json!(true));
+        assert_eq!(error.payload["cursorPreserved"], json!(true));
+        assert_eq!(error.payload["backgroundSafe"], json!(false));
+        assert_eq!(error.payload["degradedReason"], json!("isolation_request_completion_unknown"));
+        assert_eq!(error.payload["verified"], json!(false));
+        for key in [
+            "workerRequestSubmitted", "workerRequestCompleted", "workerCaptureObservationStage",
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "workerCleanup",
+        ] {
+            assert!(!error.payload.contains_key(key), "{key}");
+        }
+    }
+}
+
+#[test]
+fn owned_manager_capture_no_reply_retains_worker_and_native_unknowns() {
+    for strategy in [MinimizedStrategy::ReportOnly, MinimizedStrategy::BackgroundWake] {
+        for receive_error in [mpsc::RecvTimeoutError::Timeout, mpsc::RecvTimeoutError::Disconnected] {
+            let mut base = evidence("capture", Some("controlled"));
+            base.insert("requestSubmitted".to_string(), json!(true));
+            let mut error = manager_reply_failure(base, receive_error, Some(strategy));
+            assert_eq!(error.payload["requestSubmitted"], json!(true));
+            assert_eq!(error.payload["requestCompleted"], json!(false));
+            assert_eq!(error.payload["workerRequestSubmitted"], Value::Null);
+            assert_eq!(error.payload["workerRequestCompleted"], json!(false));
+            assert_eq!(error.payload["workerCaptureObservationStage"], json!("request_submission_unknown"));
+            assert_eq!(error.payload["minimizedStrategy"], json!(strategy.as_str()));
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted",
+                "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+                "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+                "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved",
+                "workerBackgroundSafe",
+            ] {
+                assert_eq!(error.payload.get(key), Some(&Value::Null), "{key}");
+            }
+            attach_host_session_observation(
+                &mut error.payload,
+                SessionObservation {
+                    foreground_preserved: Some(true), cursor_preserved: Some(true),
+                },
+                Some(true),
+            );
+            assert_eq!(error.payload["foregroundPreserved"], json!(true));
+            assert_eq!(error.payload["cursorPreserved"], json!(true));
+            assert_eq!(error.payload["backgroundSafe"], json!(false));
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert_eq!(error.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(error.payload["degradedReason"], json!("isolation_request_completion_unknown"));
+            assert!(!error.payload.contains_key("workerCleanup"));
+            assert!(!error.payload.contains_key("wgcCleanup"));
+        }
+    }
+}
+
+#[test]
+fn owned_manager_disconnected_capture_reply_uses_the_actual_queued_request_path() {
+    let (sender, receive) = mpsc::sync_channel::<Envelope>(1);
+    let manager_thread = thread::spawn(move || {
+        let envelope = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(envelope.request, Request::Control {
+            command: ControlCommand::Capture {
+                minimized_strategy: MinimizedStrategy::BackgroundWake, ..
+            }, ..
+        }));
+        // Exercise reply disconnection without a native worker or input.
+        drop(envelope.reply);
+    });
+    let sessions = IsolationSessions {
+        manager: Mutex::new(Some(Manager {
+            sender, shutdown: Arc::new(AtomicBool::new(false)), thread: Some(manager_thread),
+        })),
+        worker_executable: None,
+    };
+    let error = run(&sessions, json!({
+        "action":"capture", "sessionId":"controlled", "windowHandleHash":"0123456789abcdef",
+        "minimizedStrategy":"background_wake",
+    })).unwrap_err();
+    assert_eq!(error.code, "provider_unavailable");
+    assert_eq!(error.payload["requestSubmitted"], json!(true));
+    assert_eq!(error.payload["requestCompleted"], json!(false));
+    assert_eq!(error.payload["workerRequestSubmitted"], Value::Null);
+    assert_eq!(error.payload["workerRequestCompleted"], json!(false));
+    assert_eq!(error.payload["workerCaptureObservationStage"], json!("request_submission_unknown"));
+    assert_eq!(error.payload["captureAttempted"], Value::Null);
+    assert_eq!(error.payload["minimizedWakeApplied"], Value::Null);
+    assert_eq!(error.payload["windowStateChanged"], Value::Null);
+    assert_eq!(error.payload["minimizedStrategy"], json!("background_wake"));
+    assert_eq!(error.payload["backgroundSafe"], json!(false));
+    assert_eq!(error.payload["captureReliable"], json!(false));
+    assert_eq!(error.payload["verified"], json!(false));
+    assert!(!error.payload.contains_key("workerCleanup"));
+    assert!(!error.payload.contains_key("wgcCleanup"));
+}
+
+#[test]
 fn owned_last_operation_retains_native_stages_and_cleanup_without_pixels() {
     let payload = json!({
         "action": "capture", "sessionId": "controlled", "requestId": "request",

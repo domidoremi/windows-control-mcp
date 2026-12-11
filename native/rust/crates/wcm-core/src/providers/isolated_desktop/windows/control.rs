@@ -572,7 +572,7 @@ fn finish_worker_reply(
     }
 }
 
-fn attach_failed_worker_capture(error: &mut ProviderError, strategy: MinimizedStrategy) {
+pub(super) fn attach_failed_worker_capture(error: &mut ProviderError, strategy: MinimizedStrategy) {
     let submission = error.payload.get("workerRequestSubmitted").map(Value::as_bool);
     let not_submitted = matches!(submission, None | Some(Some(false)));
     if not_submitted {
