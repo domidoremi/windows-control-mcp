@@ -502,7 +502,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": { "type": "string" },
                     "targetId": { "type": "string" },
-                    "includePixels": { "type": "boolean", "default": false },
+                    "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64 with a 16 MiB encoded-byte limit. Read or budget failure returns an error with capture evidence. Use evidenceLevel=standard or debug to retain data; pngInlinePrepared reports local preparation, not client delivery." },
                     "captureCursor": { "type": "boolean", "default": false },
                     "minimizedStrategy": {
                         "type": "string",

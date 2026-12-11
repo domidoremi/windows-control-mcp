@@ -10,6 +10,7 @@ use windows::Win32::System::JobObjects::OpenJobObjectW;
 use windows::Win32::System::StationsAndDesktops::{OpenDesktopW, SetThreadDesktop};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use crate::providers::capture_budget::MAX_PNG_BYTES;
 use crate::providers::screenshot::MinimizedStrategy;
 use crate::providers::window::{BackgroundWakeOutcome, SessionObservation};
 
@@ -21,7 +22,6 @@ use super::*;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 // WinNT.h JOB_OBJECT_QUERY; not emitted by windows 0.61.3 metadata.
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 

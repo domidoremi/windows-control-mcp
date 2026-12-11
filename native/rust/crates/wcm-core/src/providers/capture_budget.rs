@@ -1,13 +1,20 @@
+#[cfg(windows)]
 use serde_json::json;
 
+#[cfg(windows)]
 use super::ProviderError;
 
+/// Encoded PNG bytes before Base64 or MCP result formatting, not total memory.
+pub(crate) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+
 /// A limit for each packed four-byte pixel plane, not total process or GPU memory.
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameByteBudget {
     max_bytes: u64,
 }
 
+#[cfg(windows)]
 impl FrameByteBudget {
     pub(crate) const fn new(max_bytes: u64) -> Self {
         Self { max_bytes }
@@ -35,6 +42,7 @@ impl FrameByteBudget {
     }
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone)]
 pub(crate) struct FrameBudgetExceeded {
     width: u32,
@@ -44,6 +52,7 @@ pub(crate) struct FrameBudgetExceeded {
     max_bytes: u64,
 }
 
+#[cfg(windows)]
 impl FrameBudgetExceeded {
     pub(crate) fn into_provider_error(self, route: &'static str) -> ProviderError {
         let payload = json!({
@@ -69,6 +78,7 @@ impl FrameBudgetExceeded {
     }
 }
 
+#[cfg(windows)]
 impl std::fmt::Display for FrameBudgetExceeded {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -79,7 +89,7 @@ impl std::fmt::Display for FrameBudgetExceeded {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

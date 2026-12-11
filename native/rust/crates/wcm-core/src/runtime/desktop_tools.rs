@@ -1,12 +1,76 @@
+use std::fs::File;
+use std::io::Read;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 
-use crate::providers::{clipboard, dom, input, screenshot, window};
+use crate::providers::capture_budget::MAX_PNG_BYTES;
+use crate::providers::{ProviderError, clipboard, dom, input, screenshot, window};
 use crate::result::{failure, now_ms, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
 use super::{Runtime, SCREENSHOT_MIN_INTERVAL_MS, extract_xy};
+
+const PNG_EVIDENCE_FIELDS: [&str; 8] = [
+    "captureOutputCompleted",
+    "pngReadAttempted",
+    "pngReadCompleted",
+    "pngBytesRead",
+    "pngByteBudget",
+    "pngInlinePrepared",
+    "pngReadError",
+    "pngReadFailureReason",
+];
+
+fn prepare_screenshot_pixels<R: Read>(
+    mut payload: JsonObject,
+    include_pixels: bool,
+    byte_budget: usize,
+    open: impl FnOnce() -> std::io::Result<R>,
+) -> Result<JsonObject, ProviderError> {
+    // Called only after the provider reported a completed PNG output.
+    payload.insert("captureOutputCompleted".to_string(), json!(true));
+    payload.insert("pngReadAttempted".to_string(), json!(include_pixels));
+    payload.insert("pngReadCompleted".to_string(), json!(false));
+    payload.insert("pngBytesRead".to_string(), json!(0));
+    payload.insert("pngByteBudget".to_string(), json!(byte_budget));
+    payload.insert("pngInlinePrepared".to_string(), json!(false));
+    payload.insert("pngReadError".to_string(), Value::Null);
+    payload.insert("pngReadFailureReason".to_string(), Value::Null);
+    if !include_pixels {
+        return Ok(payload);
+    }
+
+    let mut bytes = Vec::new();
+    // One sentinel byte distinguishes an exact-size PNG from an over-budget prefix.
+    let read = open().and_then(|reader| reader.take(byte_budget as u64 + 1).read_to_end(&mut bytes));
+    payload.insert("pngBytesRead".to_string(), json!(bytes.len()));
+    let (code, reason, message) = match read {
+        Err(error) => (
+            "provider_unavailable",
+            "inline_png_read_failed",
+            format!("Reading the captured PNG for inline pixels failed: {error}"),
+        ),
+        Ok(_) if bytes.len() > byte_budget => (
+            "budget_exceeded",
+            "inline_png_budget_exceeded",
+            format!(
+                "Captured PNG exceeds the {byte_budget} byte inline budget; read a {} byte prefix.",
+                bytes.len(),
+            ),
+        ),
+        Ok(_) => {
+            payload.insert("pngReadCompleted".to_string(), json!(true));
+            payload.insert("pngInlinePrepared".to_string(), json!(true));
+            payload.insert("pngBase64".to_string(), json!(BASE64_STANDARD.encode(&bytes)));
+            return Ok(payload);
+        }
+    };
+    payload.insert("pngReadFailureReason".to_string(), json!(reason));
+    payload.insert("pngReadError".to_string(), json!(message));
+    Err(ProviderError::new(code, message, payload))
+}
 
 fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     let mut evidence = JsonObject::new();
@@ -40,7 +104,10 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
         "captureStage",
         "wgcError",
         "wgcRuntimeLifetime",
-    ] {
+    ]
+    .into_iter()
+    .chain(PNG_EVIDENCE_FIELDS)
+    {
         if let Some(value) = payload.get(key) {
             evidence.insert(key.to_string(), value.clone());
         }
@@ -421,22 +488,25 @@ impl Runtime {
                 let before_session = window::SessionSnapshot::capture();
                 return match dom::dom_screenshot(&target, &out_path) {
                     Ok(mut payload) => {
+                        payload.insert("route".to_string(), json!("dom"));
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
                         payload.insert("windowStateChanged".to_string(), Value::Null);
                         payload.insert("wokeFromMinimized".to_string(), json!(false));
                         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         self.set_last_screenshot_timestamp(now_ms());
-                        if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
-                            payload.insert(
-                                "pngBase64".to_string(),
-                                json!(BASE64_STANDARD.encode(&bytes)),
-                            );
-                        }
+                        let payload = match prepare_screenshot_pixels(
+                            payload, include_pixels, MAX_PNG_BYTES, || File::open(&out_path),
+                        ) {
+                            Ok(payload) => payload,
+                            Err(err) => return self.windows_provider_failure(tool, started_at, &err,
+                                "Inspect the completed capture path and pngReadError; use includePixels=false for metadata-only output."),
+                        };
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("dom"));
                         ev.insert("route".to_string(), json!("dom"));
                         for key in ["captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
-                            "sessionObservationReason", "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted"] {
+                            "sessionObservationReason", "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted"]
+                            .into_iter().chain(PNG_EVIDENCE_FIELDS) {
                             if let Some(value) = payload.get(key) {
                                 ev.insert(key.to_string(), value.clone());
                             }
@@ -480,14 +550,15 @@ impl Runtime {
                 capture_cursor,
             },
         ) {
-            Ok(mut payload) => {
+            Ok(payload) => {
                 self.set_last_screenshot_timestamp(now_ms());
-                if include_pixels && let Ok(bytes) = std::fs::read(&out_path) {
-                    payload.insert(
-                        "pngBase64".to_string(),
-                        json!(BASE64_STANDARD.encode(&bytes)),
-                    );
-                }
+                let payload = match prepare_screenshot_pixels(
+                    payload, include_pixels, MAX_PNG_BYTES, || File::open(&out_path),
+                ) {
+                    Ok(payload) => payload,
+                    Err(err) => return self.windows_provider_failure(tool, started_at, &err,
+                        "Inspect the completed capture path and pngReadError; use includePixels=false for metadata-only output."),
+                };
                 let evidence = window_capture_evidence(&payload);
                 success(tool, started_at, payload, evidence)
             }
@@ -504,6 +575,191 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn captured_png_payload(route: &str) -> JsonObject {
+        json!({
+            "route": route,
+            "captureMethod": "controlled-png-output",
+            "captureReliable": false,
+            "backgroundSafe": false,
+            "degradedReason": "wgc_unavailable_print_window_fallback",
+            "wgcError": "Controlled original capture failure.",
+            "intrusiveFallbackRequired": false,
+            "path": "controlled.png",
+            "bytes": 123,
+            "foregroundPreserved": true,
+            "cursorPreserved": false,
+            "sessionObservationReason": "cursor_changed",
+            "windowMinimizedBefore": true,
+            "windowMinimizedAfter": false,
+            "windowStateChanged": true,
+            "minimizedWakeAttempted": true,
+            "minimizedWakeApplied": true,
+            "wokeFromMinimized": true,
+            "wakeZOrderAtBottom": true,
+            "wakeForegroundPreserved": true,
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_reads_an_exact_budget_png_without_claiming_delivery() {
+        let path = std::env::temp_dir().join(format!("wcm-inline-png-{}.png", trace_id()));
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        std::fs::write(&path, &png_bytes).unwrap();
+        let result = prepare_screenshot_pixels(
+            captured_png_payload("print-window"), true, png_bytes.len(), || File::open(&path),
+        );
+        std::fs::remove_file(&path).unwrap();
+        let payload = result.unwrap();
+        assert_eq!(payload["captureOutputCompleted"], json!(true));
+        assert_eq!(payload["pngReadAttempted"], json!(true));
+        assert_eq!(payload["pngReadCompleted"], json!(true));
+        assert_eq!(payload["pngBytesRead"], json!(png_bytes.len()));
+        assert_eq!(payload["pngByteBudget"], json!(png_bytes.len()));
+        assert_eq!(payload["pngInlinePrepared"], json!(true));
+        assert_eq!(payload["pngReadError"], Value::Null);
+        assert_eq!(payload["pngReadFailureReason"], Value::Null);
+        assert_eq!(
+            BASE64_STANDARD.decode(payload["pngBase64"].as_str().unwrap()).unwrap(),
+            png_bytes,
+        );
+        assert!(!payload.contains_key("pixelsDelivered"));
+
+        let evidence = window_capture_evidence(&payload);
+        for key in PNG_EVIDENCE_FIELDS {
+            assert_eq!(evidence[key], payload[key]);
+        }
+        assert!(!evidence.contains_key("pngBase64"));
+        assert!(!evidence.contains_key("path"));
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        let result = success(&tool, now_ms(), payload.clone(), evidence);
+        let standard = crate::result::apply_evidence_level(
+            result.clone(), Some("standard"), Some(&json!(1)),
+        );
+        assert_eq!(standard["data"]["pngBase64"], payload["pngBase64"]);
+        assert_eq!(standard["outputBudget"]["status"], json!("over-budget"));
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert!(!summary.contains_key("data"));
+        assert_eq!(summary["evidence"]["pngInlinePrepared"], json!(true));
+        assert_eq!(summary["evidence"]["captureReliable"], json!(false));
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_disabled_does_not_open_the_file() {
+        let opened = std::cell::Cell::new(false);
+        let missing = std::env::temp_dir().join(format!("wcm-inline-missing-{}.png", trace_id()));
+        let payload = prepare_screenshot_pixels(
+            captured_png_payload("dom"), false, 4, || {
+                opened.set(true);
+                File::open(&missing)
+            },
+        ).unwrap();
+        assert!(!opened.get());
+        assert_eq!(payload["captureOutputCompleted"], json!(true));
+        assert_eq!(payload["pngReadAttempted"], json!(false));
+        assert_eq!(payload["pngReadCompleted"], json!(false));
+        assert_eq!(payload["pngBytesRead"], json!(0));
+        assert_eq!(payload["pngInlinePrepared"], json!(false));
+        assert_eq!(payload["pngReadError"], Value::Null);
+        assert!(!payload.contains_key("pngBase64"));
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_open_failure_retains_capture_and_wake_evidence() {
+        let missing = std::env::temp_dir().join(format!("wcm-inline-missing-{}.png", trace_id()));
+        for route in ["dom", "print-window"] {
+            let original = captured_png_payload(route);
+            let error = prepare_screenshot_pixels(
+                original.clone(), true, 4, || File::open(&missing),
+            ).unwrap_err();
+            for (key, value) in &original {
+                assert_eq!(&error.payload[key], value, "{key}");
+            }
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["captureOutputCompleted"], json!(true));
+            assert_eq!(error.payload["pngReadAttempted"], json!(true));
+            assert_eq!(error.payload["pngReadCompleted"], json!(false));
+            assert_eq!(error.payload["pngBytesRead"], json!(0));
+            assert_eq!(error.payload["pngInlinePrepared"], json!(false));
+            assert_eq!(error.payload["pngReadFailureReason"], json!("inline_png_read_failed"));
+            assert_eq!(error.payload["pngReadError"], json!(error.message));
+            assert!(!error.payload.contains_key("pngBase64"));
+
+            let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+            let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+            let result = runtime.windows_provider_failure(&tool, now_ms(), &error, "Inspect the PNG.");
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+            assert_eq!(result["evidence"]["route"], json!(route));
+            assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
+            assert_eq!(result["evidence"]["minimizedWakeApplied"], json!(true));
+            assert_eq!(result["evidence"]["cursorPreserved"], json!(false));
+            assert_eq!(result["evidence"]["degradedReason"], original["degradedReason"]);
+            assert!(!result.contains_key("data"));
+        }
+    }
+
+    struct LateReadFailure(std::io::Cursor<Vec<u8>>);
+
+    impl Read for LateReadFailure {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.read(buffer)?;
+            if count == 0 {
+                Err(std::io::Error::other("Controlled late PNG read failure."))
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_late_read_failure_reports_the_partial_prefix() {
+        let error = prepare_screenshot_pixels(
+            captured_png_payload("print-window"), true, 8,
+            || Ok(LateReadFailure(std::io::Cursor::new(vec![1, 2, 3]))),
+        ).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["pngReadFailureReason"], json!("inline_png_read_failed"));
+        assert_eq!(error.payload["pngBytesRead"], json!(3));
+        assert_eq!(error.payload["pngReadCompleted"], json!(false));
+        assert_eq!(error.payload["pngInlinePrepared"], json!(false));
+        assert!(error.message.contains("Controlled late PNG read failure."));
+        assert_eq!(error.payload["captureOutputCompleted"], json!(true));
+        assert_eq!(error.payload["wgcError"], json!("Controlled original capture failure."));
+        assert!(!error.payload.contains_key("pngBase64"));
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_over_budget_reads_only_one_sentinel_byte() {
+        let mut original = captured_png_payload("dom");
+        original.insert("captureReliable".to_string(), json!(true));
+        let error = prepare_screenshot_pixels(
+            original, true, 4, || Ok(std::io::Cursor::new(vec![1; 32])),
+        ).unwrap_err();
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["pngReadFailureReason"], json!("inline_png_budget_exceeded"));
+        assert_eq!(error.payload["pngByteBudget"], json!(4));
+        assert_eq!(error.payload["pngBytesRead"], json!(5));
+        assert_eq!(error.payload["pngReadCompleted"], json!(false));
+        assert_eq!(error.payload["pngInlinePrepared"], json!(false));
+        assert_eq!(error.payload["captureOutputCompleted"], json!(true));
+        assert_eq!(error.payload["captureReliable"], json!(true));
+        assert_eq!(error.payload["route"], json!("dom"));
+        assert!(!error.payload.contains_key("pngBase64"));
+    }
 
     #[test]
     fn screenshot_evidence_keeps_final_state_and_wake_diagnostics_without_pixels() {

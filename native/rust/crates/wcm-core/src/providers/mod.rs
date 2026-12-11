@@ -5,7 +5,6 @@ use crate::types::JsonObject;
 
 pub(crate) mod action_evidence;
 pub mod bg_input;
-#[cfg(windows)]
 pub(crate) mod capture_budget;
 pub mod clipboard;
 pub mod dom;
