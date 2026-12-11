@@ -48,12 +48,12 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exact_34_tools_and_profile_gates() {
+    fn catalog_has_exact_35_tools_and_profile_gates() {
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 34);
+        assert_eq!(catalog.len(), 35);
         assert_eq!(DEFAULT_TOOL_NAMES.len(), 19);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
-        assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query"]);
+        assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query", "isolation.session"]);
 
         let manual = RuntimeEnv::new();
         assert_eq!(list_visible_tool_definitions(&manual).len(), 19);
@@ -70,9 +70,12 @@ mod tests {
             .collect();
         assert_eq!(dev_names.len(), 33);
         assert!(!dev_names.contains(&"audit.query"));
+        assert!(!dev_names.contains(&"isolation.session"));
 
         dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
         assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 34);
+        dev_auto.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
+        assert_eq!(list_visible_tool_definitions(&dev_auto).len(), 35);
     }
 
     #[test]

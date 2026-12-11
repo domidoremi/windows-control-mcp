@@ -104,6 +104,48 @@ mod tests {
     }
 
     #[test]
+    fn stdio_owned_desktop_tool_has_exec_metadata_and_explicit_lifecycle_contract() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"inspect\",\"evidenceLevel\":\"standard\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"launch\",\"sessionId\":\"missing\",\"executable\":\"missing.exe\",\"arguments\":[1]}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"launch\",\"sessionId\":\"missing\",\"executable\":\"missing.exe\"}}}\n",
+        );
+        let mut output = Vec::new();
+        server.serve(Cursor::new(input), &mut output).unwrap();
+        let responses: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let tools = responses[0]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 20);
+        let tool = tools.iter().find(|tool| tool["name"] == "isolation.session").unwrap();
+        assert_eq!(tool["_meta"]["windows-control-mcp/risk"], json!("exec"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(tool["annotations"]["idempotentHint"], json!(false));
+        assert_eq!(tool["inputSchema"]["properties"]["memoryLimitMiB"]["default"], json!(512));
+        assert_eq!(tool["inputSchema"]["properties"]["arguments"]["maxItems"], json!(64));
+        let inspected = &responses[1]["result"]["structuredContent"];
+        if cfg!(windows) {
+            assert_eq!(responses[1]["result"]["isError"], json!(false));
+            assert_eq!(inspected["data"]["managerStarted"], json!(false));
+            assert_eq!(inspected["evidence"]["route"], json!("win32-owned-desktop"));
+            assert_eq!(inspected["evidence"]["verified"], json!(false));
+            assert_eq!(inspected["evidence"]["securityBoundary"], json!(false));
+            assert_eq!(inspected["evidence"]["isolatedCaptureImplemented"], json!(false));
+        } else {
+            assert_eq!(inspected["error"]["code"], json!("provider_unavailable"));
+        }
+        assert_eq!(responses[2]["result"]["structuredContent"]["error"]["code"], json!("validation_failed"));
+        let blocked = &responses[3]["result"]["structuredContent"];
+        assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));
+        assert_eq!(blocked["evidence"]["dispatched"], json!(false));
+        assert_eq!(blocked["evidence"]["requestSubmitted"], json!(false));
+    }
+
+    #[test]
     fn stdio_native_observation_validates_opt_in_and_target_before_registration() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

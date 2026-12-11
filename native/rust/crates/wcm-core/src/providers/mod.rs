@@ -10,6 +10,7 @@ pub mod dom;
 pub mod dpi;
 pub mod input;
 pub mod isolation;
+pub(crate) mod isolated_desktop;
 pub mod maa;
 pub mod ocr;
 pub mod screenshot;

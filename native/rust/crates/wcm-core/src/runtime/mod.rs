@@ -1,5 +1,6 @@
 mod core_tools;
 mod desktop_tools;
+mod isolation_tools;
 mod orchestration_tools;
 mod target_tools;
 
@@ -87,6 +88,7 @@ struct RuntimeState {
 pub struct Runtime {
     env: RuntimeEnv,
     state: RwLock<RuntimeState>,
+    isolated_sessions: crate::providers::isolated_desktop::IsolationSessions,
 }
 
 impl Runtime {
@@ -94,6 +96,7 @@ impl Runtime {
         Self {
             env,
             state: RwLock::new(RuntimeState::default()),
+            isolated_sessions: crate::providers::isolated_desktop::IsolationSessions::default(),
         }
     }
 
@@ -354,6 +357,7 @@ impl Runtime {
             "window.list" => self.window_list(&tool, started_at, &args),
             "window.active" => self.window_active(&tool, started_at),
             "window.isolation" => self.window_isolation(&tool, started_at, &args),
+            "isolation.session" => self.isolation_session(&tool, started_at, &args),
             "window.focus" => self.window_focus(&tool, started_at, &args),
             "window.restore" => self.window_restore(&tool, started_at, &args),
             "clipboard.get" => self.clipboard_get(&tool, started_at, &args),

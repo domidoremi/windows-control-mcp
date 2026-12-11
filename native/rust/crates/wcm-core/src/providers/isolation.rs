@@ -1,7 +1,7 @@
 //! Windows 11 virtual-desktop metadata and unvalidated routing hints:
 //! - Virtual Desktop query and migration via `IVirtualDesktopManager`
 //! - UI framework classification (Win32, WPF, WinUI 3, UWP, Electron/Chromium, WebView2, Qt, DirectX)
-//! - An independent input desktop/session execution plane is not implemented here
+//! - Owned desktop process lifecycles are implemented separately; isolated interaction is not
 
 use serde_json::{Value, json};
 
@@ -157,7 +157,7 @@ pub fn framework_capabilities(framework: UiFramework) -> JsonObject {
         UiFramework::DirectXGame => (
             vec!["application-api", "isolated-session"],
             false,
-            "Validate capture and input separately. No general RawInput-compatible private message route or isolated execution session is implemented.",
+            "Validate capture and input separately. Owned desktop process lifecycles require an explicit gate; isolated interaction and a general RawInput-compatible private message route are not implemented.",
         ),
     };
 
@@ -174,7 +174,12 @@ pub fn framework_capabilities(framework: UiFramework) -> JsonObject {
     obj.insert("cdpAttachSupported".to_string(), Value::Null);
     obj.insert("cdpAttachCandidate".to_string(), json!(cdp_candidate));
     obj.insert("virtualDesktopIsolation".to_string(), json!("membership-query-and-move-only"));
-    obj.insert("isolatedExecutionPlane".to_string(), json!("not_implemented"));
+    obj.insert("isolatedExecutionPlane".to_string(), json!("owned-desktop-process-lifecycle-only"));
+    obj.insert("isolatedProcessTool".to_string(), json!("isolation.session"));
+    obj.insert("isolatedProcessEnableEnv".to_string(), json!("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"));
+    obj.insert("isolatedInteraction".to_string(), json!("not_implemented"));
+    obj.insert("isolatedCapture".to_string(), json!("not_implemented"));
+    obj.insert("isolatedSecurityBoundary".to_string(), json!(false));
     obj.insert("windowStateSupport".to_string(), json!({
         "occludedCapture": "requires-target-window-capture-validation",
         "minimizedCapture": "requires-explicit-background-wake-and-new-frame-validation",
@@ -764,7 +769,9 @@ mod tests {
         for profile in matrix.values().filter_map(Value::as_object) {
             assert_eq!(profile.get("validationStatus"), Some(&json!("unvalidated")));
             assert_eq!(profile.get("bgMessageInputReliability"), Some(&json!("unvalidated")));
-            assert_eq!(profile.get("isolatedExecutionPlane"), Some(&json!("not_implemented")));
+            assert_eq!(profile.get("isolatedExecutionPlane"), Some(&json!("owned-desktop-process-lifecycle-only")));
+            assert_eq!(profile.get("isolatedInteraction"), Some(&json!("not_implemented")));
+            assert_eq!(profile.get("isolatedCapture"), Some(&json!("not_implemented")));
         }
     }
 

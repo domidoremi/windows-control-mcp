@@ -1,0 +1,489 @@
+use super::*;
+
+fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, ProviderError> {
+    sessions.execute(value.as_object().unwrap())
+}
+
+#[test]
+fn isolation_command_line_preserves_argument_boundaries() {
+    assert_eq!(
+        command_line(
+            r"C:\a b\app.exe",
+            &[
+                "".to_string(),
+                r#"a"b"#.to_string(),
+                "中文".to_string(),
+                "a b\\".to_string(),
+            ]
+        ),
+        "\"C:\\a b\\app.exe\" \"\" \"a\\\"b\" \"中文\" \"a b\\\\\""
+    );
+}
+
+#[test]
+fn isolation_inspection_and_bad_ids_do_not_start_a_manager() {
+    let sessions = IsolationSessions::default();
+    let overview = run(&sessions, json!({})).unwrap();
+    assert_eq!(overview["managerStarted"], json!(false));
+    assert_eq!(overview["activeSessionCount"], json!(0));
+    let missing = run(&sessions, json!({"action":"close","sessionId":"missing"})).unwrap_err();
+    assert_eq!(missing.code, "target_not_found");
+    assert_eq!(missing.payload["requestSubmitted"], json!(false));
+    assert_eq!(
+        run(&sessions, json!({})).unwrap()["managerStarted"],
+        json!(false)
+    );
+}
+
+#[test]
+fn owned_desktop_session_enforces_capacity_and_releases_handles() {
+    let sessions = IsolationSessions::default();
+    let first = run(&sessions, json!({"action":"create"})).unwrap();
+    let second = run(&sessions, json!({"action":"create"})).unwrap();
+    assert_eq!(first["desktopAdmissionVerified"], json!(true));
+    assert_eq!(first["desktopIsInput"], json!(false));
+    assert_eq!(first["callerDesktopPreserved"], json!(true));
+    assert_eq!(first["securityBoundary"], json!(false));
+    assert_eq!(first["isolatedInteractionImplemented"], json!(false));
+    assert_eq!(first["verified"], json!(false));
+    assert_eq!(
+        run(&sessions, json!({"action":"create"})).unwrap_err().code,
+        "budget_exceeded"
+    );
+    for data in [first, second] {
+        let id = data["sessionId"].as_str().unwrap();
+        let closed = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+        assert_eq!(closed["closed"], json!(true));
+        assert_eq!(closed["cleanupPending"], json!(false));
+        assert_eq!(closed["desktopHandleClosed"], json!(true));
+        assert_eq!(closed["desktopObjectDestroyed"], Value::Null);
+        let repeated = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+        assert_eq!(repeated["alreadyClosed"], json!(true));
+        assert_eq!(repeated["dispatched"], json!(false));
+    }
+    assert_eq!(
+        run(&sessions, json!({})).unwrap()["activeSessionCount"],
+        json!(0)
+    );
+}
+
+#[test]
+fn released_owned_desktop_never_enumerates_the_callers_desktop() {
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    native.close("fixture_close").unwrap();
+    let err = match native.windows() {
+        Err(err) => err,
+        Ok(_) => panic!("released owned desktop must not enumerate any other desktop"),
+    };
+    assert_eq!(err.code, "target_not_found");
+    assert_eq!(err.payload["isolatedCaptureImplemented"], json!(false));
+}
+
+const FIXTURE_TEST: &str = "providers::isolated_desktop::windows::tests::isolated_process_fixture";
+const FIXTURE_TITLE: &str = "Wcm isolated lifecycle ready";
+
+fn launch_fixture(sessions: &IsolationSessions, id: &str) -> JsonObject {
+    let executable = std::env::current_exe().unwrap();
+    run(
+        sessions,
+        json!({
+            "action":"launch", "sessionId":id,
+            "executable":executable.to_string_lossy(),
+            "arguments":["--exact",FIXTURE_TEST,"--nocapture","--test-threads=1"]
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn owned_desktop_window_admission_uses_explicit_desktop_enumeration() {
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let launched = native
+        .launch(
+            &exe.to_string_lossy(),
+            &[
+                "--exact".to_string(),
+                FIXTURE_TEST.to_string(),
+                "--nocapture".to_string(),
+                "--test-threads=1".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+    assert_eq!(launched["processCreationSucceeded"], json!(true));
+    assert_eq!(launched["jobMembershipVerified"], json!(true));
+    assert_eq!(launched["observedProcessDesktop"], Value::Null);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let observation = loop {
+        let observation = native.windows().unwrap();
+        if observation
+            .windows
+            .iter()
+            .any(|window| window["title"] == json!(FIXTURE_TITLE))
+        {
+            break observation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "explicit-desktop window query failed: {:?}; {:?}",
+            observation.windows,
+            observation.errors
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(observation.complete);
+    assert!(observation.errors.is_empty());
+    println!(
+        "owned-desktop-window-query={}",
+        json!({
+            "windowCount": observation.windows.len(),
+            "expectedWindowTitleObserved": true,
+            "desktopVerificationMethod":"EnumDesktopWindows+GetWindowThreadProcessId+IsProcessInJob",
+            "processAdmissionScope":launched["processAdmissionScope"],
+            "processDesktopVerified":launched["processDesktopVerified"],
+            "verified":false
+        })
+    );
+    assert_eq!(
+        native.close("fixture_close").unwrap()["closed"],
+        json!(true)
+    );
+}
+
+#[test]
+fn owned_desktop_launch_reads_back_job_desktop_and_window_then_closes() {
+    let before = SessionSnapshot::capture();
+    let sessions = IsolationSessions::default();
+    let created = run(&sessions, json!({"action":"create"})).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    // A bad path must not launch a process or seal an otherwise usable session.
+    let bad = run(
+        &sessions,
+        json!({"action":"launch","sessionId":id,"executable":"missing.exe"}),
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, "validation_failed");
+    let after_bad = run(&sessions, json!({"sessionId":id})).unwrap();
+    assert_eq!(after_bad["lastOperation"]["action"], json!("launch"));
+    assert_eq!(after_bad["lastOperation"]["sessionId"], json!(id));
+    assert_eq!(
+        after_bad["lastOperation"]["errorCode"],
+        json!("validation_failed")
+    );
+    assert_eq!(after_bad["lastOperation"]["dispatched"], json!(false));
+    assert_eq!(after_bad["state"], json!("ready"));
+    let launched = launch_fixture(&sessions, id);
+    assert_eq!(launched["processCreationSucceeded"], json!(true));
+    assert_eq!(launched["processResumeAcknowledged"], json!(true));
+    assert_eq!(launched["jobMembershipVerified"], json!(true));
+    assert_eq!(launched["processIdMatched"], json!(true));
+    assert_eq!(launched["processImageMatched"], json!(true));
+    assert_eq!(launched["expectedDesktopObserved"], Value::Null);
+    assert_eq!(launched["processDesktopVerified"], Value::Null);
+    assert_eq!(
+        launched["processAdmissionScope"],
+        json!("retained-process-identity-and-owned-job")
+    );
+    assert_eq!(launched["processAdmissionVerified"], json!(true));
+    assert_eq!(launched["dispatched"], json!(true));
+    assert_eq!(launched["verified"], json!(false));
+    let pid = launched["processId"].as_u64().unwrap() as u32;
+    // Independently retained query handle survives closure of the manager's
+    // creation handles; it is used only to observe this exact process object.
+    let query = KernelHandle(Some(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let inspected = loop {
+        let inspected = run(&sessions, json!({"sessionId":id})).unwrap();
+        if inspected["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|window| {
+                window["title"] == json!(FIXTURE_TITLE) && window["processId"] == json!(pid)
+            })
+        {
+            break inspected;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owned fixture window was not observed: {inspected:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(inspected["windowDiscoveryComplete"], json!(true));
+    assert_eq!(inspected["isolatedWindowObserved"], json!(true));
+    assert_eq!(inspected["expectedDesktopObserved"], json!(true));
+    assert_eq!(
+        inspected["expectedDesktopObservationScope"],
+        json!("enumerated-owned-windows")
+    );
+    assert_eq!(
+        inspected["desktopVerificationMethod"],
+        json!("EnumDesktopWindows+GetWindowThreadProcessId+IsProcessInJob")
+    );
+    assert_eq!(
+        inspected["lastOperation"]["processAdmissionVerified"],
+        json!(true)
+    );
+    assert_eq!(inspected["verified"], json!(false));
+    let closed = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+    assert_eq!(closed["processCleanupVerified"], json!(true));
+    assert_eq!(closed["activeJobProcesses"], json!(0));
+    assert!(!process_alive(query.raw()).unwrap());
+    let after = SessionSnapshot::capture();
+    let mut observation = JsonObject::new();
+    after
+        .observation_since(before)
+        .attach(&mut observation, true);
+    observation.insert("foregroundBefore".to_string(), json!(before.foreground));
+    observation.insert("foregroundAfter".to_string(), json!(after.foreground));
+    observation.insert("cursorBefore".to_string(), json!(before.cursor));
+    observation.insert("cursorAfter".to_string(), json!(after.cursor));
+    observation.insert("strictSessionAcceptancePerformed".to_string(), json!(false));
+    observation.insert("isolatedWindowTitleObserved".to_string(), json!(true));
+    observation.insert("appInteractionPerformed".to_string(), json!(false));
+    println!("owned-desktop-lifecycle-evidence={}", json!(observation));
+}
+
+#[test]
+fn owned_desktop_ttl_closes_without_another_request() {
+    let sessions = IsolationSessions::default();
+    let created = run(&sessions, json!({"action":"create","ttlMs":1000})).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let launched = launch_fixture(&sessions, id);
+    let pid = launched["processId"].as_u64().unwrap() as u32;
+    let query = KernelHandle(Some(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_alive(query.raw()).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "TTL did not terminate the owned process"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let receipt = run(&sessions, json!({"sessionId":id})).unwrap();
+    assert_eq!(receipt["closed"], json!(true));
+    assert_eq!(receipt["cleanupReason"], json!("ttl_expired"));
+    assert_eq!(receipt["cleanupPending"], json!(false));
+    assert_eq!(receipt["verified"], json!(false));
+}
+
+#[test]
+fn owned_desktop_runtime_drop_terminates_only_its_owned_process() {
+    let sessions = IsolationSessions::default();
+    let created = run(&sessions, json!({"action":"create"})).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let launched = launch_fixture(&sessions, id);
+    let pid = launched["processId"].as_u64().unwrap() as u32;
+    let query = KernelHandle(Some(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .unwrap(),
+    ));
+    drop(sessions);
+    assert!(!process_alive(query.raw()).unwrap());
+}
+
+#[test]
+fn owned_desktop_nonzero_process_exit_does_not_become_a_verified_app_result() {
+    let sessions = IsolationSessions::default();
+    let created = run(&sessions, json!({"action":"create"})).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let launched = run(
+        &sessions,
+        json!({
+            "action":"launch","sessionId":id,
+            "executable":std::env::current_exe().unwrap().to_string_lossy(),
+            "arguments":["--wcm-isolation-fixture-invalid-argument"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(launched["dispatched"], json!(true));
+    assert_eq!(launched["processAdmissionVerified"], json!(true));
+    assert_eq!(launched["verified"], json!(false));
+    let pid = launched["processId"].clone();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let observed_exit = loop {
+        let snapshot = run(&sessions, json!({"sessionId":id})).unwrap();
+        let process = snapshot["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|process| process["processId"] == pid)
+            .unwrap();
+        if process["alive"] == json!(false) {
+            break process.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "controlled failing process did not exit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_ne!(observed_exit["exitCode"].as_u64().unwrap(), 0);
+    assert_eq!(
+        run(&sessions, json!({"action":"close","sessionId":id})).unwrap()["closed"],
+        json!(true)
+    );
+}
+
+#[test]
+fn owned_desktop_resume_lease_detects_shutdown_or_expiry_after_prior_admission() {
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    native.ensure_launch_lease().unwrap();
+    native.shutdown.store(true, Ordering::Release);
+    let stopping = native.ensure_launch_lease().unwrap_err();
+    assert_eq!(stopping.code, "observation_cancelled");
+    assert_eq!(stopping.payload["runtimeStopping"], json!(true));
+    assert_eq!(stopping.payload["processResumeAttempted"], json!(false));
+    native.shutdown.store(false, Ordering::Release);
+    native.expires = Instant::now();
+    let expired = native.ensure_launch_lease().unwrap_err();
+    assert_eq!(expired.code, "observation_cancelled");
+    assert_eq!(expired.payload["sessionExpired"], json!(true));
+    assert_eq!(expired.payload["processResumeAcknowledged"], json!(false));
+    assert_eq!(
+        native.close("fixture_close").unwrap()["closed"],
+        json!(true)
+    );
+}
+
+#[test]
+fn owned_desktop_close_retains_busy_desktop_failure_for_explicit_retry() {
+    use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    let raw = native.desktop.unwrap().0 as isize;
+    let (ready, received) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let helper = thread::spawn(move || {
+        // Only this short-lived, windowless test thread attaches to our own
+        // non-input desktop. The provider and caller never attach or switch.
+        let result = unsafe { SetThreadDesktop(HDESK(raw as *mut _)) };
+        ready.send(result).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(3));
+    });
+    received
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let failed = native.close("explicit_close").unwrap_err();
+    assert_eq!(failed.payload["closed"], json!(false));
+    assert_eq!(failed.payload["cleanupPending"], json!(true));
+    assert_eq!(failed.payload["processCleanupVerified"], json!(true));
+    assert_eq!(failed.payload["desktopHandleClosed"], json!(false));
+    assert_eq!(failed.payload["api"], json!("CloseDesktop(owned)"));
+    assert!(
+        !failed.payload["cleanupErrorDetails"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    release.send(()).unwrap();
+    helper.join().unwrap();
+    let retried = native.close("explicit_close").unwrap();
+    assert_eq!(retried["closed"], json!(true));
+    assert_eq!(retried["cleanupPending"], json!(false));
+    assert_eq!(retried["processCleanupVerified"], json!(true));
+    assert_eq!(retried["desktopHandleClosed"], json!(true));
+    assert_eq!(retried["cleanupErrors"].as_array().unwrap().len(), 1);
+    println!(
+        "owned-desktop-cleanup-evidence={}",
+        json!({
+            "firstCloseFailed":true, "failedApi":failed.payload["api"],
+            "failedHresult":failed.payload["hresult"], "retryClosed":true,
+            "processCleanupVerified":true, "desktopObjectDestroyed":null, "verified":false
+        })
+    );
+}
+
+#[test]
+fn isolated_process_fixture() {
+    // The normal test run performs no GUI work. Only a process explicitly
+    // created on our non-input desktop enters this controlled fixture.
+    if !thread_desktop_name(unsafe { GetCurrentThreadId() })
+        .unwrap()
+        .starts_with("wcm-isolated-")
+    {
+        return;
+    }
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
+        ShowWindow, TranslateMessage, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+    unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+    }
+    let class = wide("WcmOwnedDesktopLifecycleFixture");
+    let title = wide(FIXTURE_TITLE);
+    let wnd = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&wnd) }, 0);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            120,
+            120,
+            360,
+            220,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    let mut message = MSG::default();
+    loop {
+        let status = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if status.0 <= 0 {
+            break;
+        }
+        let _ = unsafe { TranslateMessage(&message) };
+        let _ = unsafe { DispatchMessageW(&message) };
+    }
+}

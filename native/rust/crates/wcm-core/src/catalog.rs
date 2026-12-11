@@ -60,7 +60,7 @@ pub const AUDIT_REQUIRED_TOOL_NAMES: &[&str] = &[
 
 pub const INTERNAL_QUERY_TOOL_NAMES: &[&str] = &["audit.query"];
 
-pub const EXPLICIT_ENV_ONLY_TOOL_NAMES: &[&str] = &["audit.query"];
+pub const EXPLICIT_ENV_ONLY_TOOL_NAMES: &[&str] = &["audit.query", "isolation.session"];
 
 fn object_schema(properties: Value, required: &[&str]) -> JsonObject {
     let mut schema = JsonObject::new();
@@ -569,6 +569,27 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 }),
                 &[],
             ),
+        },
+        ToolDefinition {
+            name: "isolation.session",
+            title: "Owned Desktop Process Session",
+            description: "Explicitly create, launch processes in, inspect, or close a bounded non-input Win32 desktop and kill-on-close Job Object. Launch requires the exec acknowledgement and reason. This same-user lifecycle plane is not a security sandbox; interaction and capture proxies are not implemented. No desktop switch or system input is used.",
+            capability: "isolation.process",
+            provider: "windows-rust",
+            risk: ToolRisk::Exec,
+            default_visible: false,
+            enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"),
+            input_schema: object_schema(json!({
+                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close"], "default": "inspect" },
+                "sessionId": { "type": "string" },
+                "ttlMs": { "type": "number", "minimum": 1000, "maximum": 600000, "default": 60000 },
+                "memoryLimitMiB": { "type": "number", "minimum": 128, "maximum": 1024, "default": 512 },
+                "executable": { "type": "string", "description": "Absolute local .exe path; no shell or PATH lookup." },
+                "arguments": { "type": "array", "items": { "type": "string" }, "maxItems": 64 },
+                "cwd": { "type": "string" },
+                "acknowledgeIntrusive": { "type": "boolean" },
+                "reason": { "type": "string" }
+            }), &[]),
         },
         ToolDefinition {
             name: "clipboard.get",
