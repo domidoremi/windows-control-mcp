@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.11`。
+Cargo 工作区版本：`0.10.12`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -102,7 +102,7 @@ Cargo 工作区版本：`0.10.11`。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
 - `find` 与 `interact` 强制使用自有会话的窗口作用域，仅接受有界字符串选择器 `name`、`automationId`、`controlType`、`className`、`runtimeIdHash`。语义操作包括 `invoke`、`setValue`、`scroll`、`select`，要求 `executionMode=semantic`，`timeoutMs` 为 0–2000。隔离消息／系统输入、DOM/CDP、OCR、条件等待与事件观察尚未实现。
 - 隔离 `setValue` 要求显式 `text`，接受 `""` 作为清空请求；`select` 要求非空文本。两种文本操作继续拒绝缺失／null、NUL 字符及超过 16,384 UTF-8 字节的输入。UIA 设置值必须为包括空字符串在内的输入分配非空指针 BSTR；分配失败在投递前返回，不执行回退。API 确认保持 `verified=false`，不证明控件的最终值。
-- UIA 容器 `select` 必须将请求值与完整子项 Name 进行区分大小写、保留空白的精确比较（`selectionMatchMode="container-exact-name"`）。一般 UIA `name` 选择器保留 ASCII 大小写不敏感的子串匹配。可直接选择的目标使用 `selectionMatchMode="direct-target"`，选择重新解析的元素本身；该模式不将文本作为子项查找。隔离调用在 `workerResult` 保留原生模式。查找失败保留遍历诊断与此前展开确认，不选择前缀相似项，不重试、不回退。匹配模式不验证最终选择结果。
+- UIA 容器 `select` 必须将请求值与完整后代 Name 进行区分大小写、保留空白的精确比较（`selectionMatchMode="container-exact-name"`、`selectionSearchScope="descendants"`）。即使容器自身同名，也不得匹配容器；遍历预算仍计入根节点。一般 UIA `find` 保留子树范围及 `name` 的 ASCII 大小写不敏感子串匹配。可直接选择的目标使用 `selectionMatchMode="direct-target"` 和 `selectionSearchScope="element"`，选择重新解析的元素本身；该模式不将文本作为子项查找。隔离调用在 `workerResult` 保留这些字段；精确查找和 `SelectionItemPattern` 失败也保留这些字段。查找失败保留遍历诊断与此前展开确认，不选择前缀相似项，不重试、不回退。匹配模式与搜索范围不验证最终选择结果。
 - 窗口枚举失败或截断仍保留资源元数据，返回 `windowDiscoveryComplete=false`、`windowEnumerationSucceeded` 和索引化的 `windowReadErrorDetails`。没有原生错误的 `FALSE` 仍表示不完整，不证明不存在。标题读取失败／进程线程身份变化保留诊断。已释放的桌面句柄不得变成空句柄并枚举调用方桌面。
 - 进程准入不证明持续存活或应用成功。启动／快照保留 `processAlive`／`alive`，独立观测终止后通过保留的进程句柄读取 `processExitCode`／`exitCode`。较晚的观测错误保留已完成的准入及资源元数据，不自动重放或重新封存已准入的进程。
 - 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生会话观测可能未知，必须与父进程端点采样分开保留。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
@@ -208,7 +208,7 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 
 IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等待初始化完成后独立观测到的可见状态。测试专用控制器匹配自有 PID／窗口哈希，并在同一非输入桌面使用有超时的 `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` 读回。Unicode 写入、空值清除、选择索引从 `-1` 变为 `2`、向下滚动位置增加，分别与投递确认和帧变化区分。只读拒绝必须投递零个原语、保持原值并保留上一帧基线。各步骤保留父进程前台／光标端点、Worker 原生未知会话观测及窗口／身份信息；不使用系统输入，不切换桌面，不自动重试。
 
-ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前；选择原语被确认后，必须独立读回索引 `2`，不得接受先遇到的前缀项。请求不存在的精确名称 `Item 0` 必须返回 `target_not_found`、零原语调用，保留原生查找诊断，选择／滚动位置不变，帧基线保持。谓词回归分别检查一般子串选择器不变，以及精确匹配的大小写、空白和 Unicode。这些检查不证明真实应用的列表虚拟化或选择兼容性。
+ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标准 Static 标签使容器自身具有相同的 `Item 02` Name，由一般 UIA `find` 独立读回。容器选择必须搜索后代并独立读回索引 `2`，同时排除容器自身与先遇到的前缀项。请求不存在的精确名称 `Item 0` 必须返回 `target_not_found`、后代范围诊断和零原语调用，选择／滚动位置不变，帧基线保持。直接解析并选择 `Item 03` 必须报告元素范围，独立读回索引 `3`；后续截图必须完成观测，但不要求像素变化。谓词回归分别检查一般子串选择器不变，以及精确匹配的大小写、空白和 Unicode。这些检查不证明真实应用的列表虚拟化或选择兼容性。
 
 受控清理回归保持本任务 Worker I/O 线程，直到有界停止返回超时。首次关闭仍必须终止独立观测的夹具进程、读回自有 Job 活动进程为零，保留 Worker 失败及待清理桌面，并在显式重试后完成关闭。保持的线程为合成夹具，不证明任意应用的管道行为或应用交互。
 
