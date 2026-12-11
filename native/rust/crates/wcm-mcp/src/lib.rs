@@ -21,6 +21,18 @@ mod tests {
 
     use super::*;
 
+    const INTERACT_INTEGER_BOUNDS: [(&str, i64, i64); 9] = [
+        ("x", -2147483648, 2147483647),
+        ("y", -2147483648, 2147483647),
+        ("toX", -2147483648, 2147483647),
+        ("toY", -2147483648, 2147483647),
+        ("deltaX", -2147483648, 2147483647),
+        ("deltaY", -2147483648, 2147483647),
+        ("durationMs", 0, 10000),
+        ("steps", 1, 200),
+        ("verifyDelayMs", 20, 1000),
+    ];
+
     #[test]
     fn mcp_reports_core_version() {
         assert_eq!(server_version(), wcm_core::SERVER_VERSION);
@@ -272,6 +284,154 @@ mod tests {
             assert_eq!(failure["evidence"]["captureAttempted"], json!(false));
             assert_eq!(failure["evidence"]["dispatched"], json!(false));
         }
+    }
+
+    #[test]
+    fn action_interact_integer_schema_preserves_bounds_and_accepts_integral_floats() {
+        let interact = wcm_core::tool_by_name("action.interact").unwrap();
+        for (name, minimum, maximum) in INTERACT_INTEGER_BOUNDS {
+            let property = &interact.input_schema["properties"][name];
+            assert_eq!(property["type"], json!("integer"), "{name}");
+            assert_eq!(property["minimum"], json!(minimum), "{name}");
+            assert_eq!(property["maximum"], json!(maximum), "{name}");
+            for value in [
+                json!(minimum), json!(maximum),
+                json!(minimum as f64), json!(maximum as f64),
+            ] {
+                let mut arguments = json!({ "action": "scroll" });
+                arguments[name] = value;
+                assert!(
+                    schema_validation::validate_mcp_tool_arguments(&interact, &arguments).is_none(),
+                    "{name}: {arguments}",
+                );
+            }
+            for (value, reason) in [
+                (json!(minimum as f64 + 0.5), "type"),
+                (Value::Null, "type"),
+                (json!(true), "type"),
+                (json!("1"), "type"),
+                (json!([]), "type"),
+                (json!({}), "type"),
+                (json!(minimum - 1), "minimum"),
+                (json!(maximum + 1), "maximum"),
+                (json!((minimum - 1) as f64), "minimum"),
+                (json!((maximum + 1) as f64), "maximum"),
+            ] {
+                let mut arguments = json!({ "action": "scroll" });
+                arguments[name] = value;
+                let issue = schema_validation::validate_mcp_tool_arguments(&interact, &arguments).unwrap();
+                assert_eq!(issue.path, format!("$.{name}"), "{arguments}");
+                assert_eq!(issue.reason, reason, "{arguments}");
+            }
+        }
+        let integral_arguments = json!({
+            "action": "drag", "x": 0.0, "y": -1.0, "toX": -10.0, "toY": 20.0,
+            "deltaX": 0.0, "deltaY": 0.0, "durationMs": 0.0, "steps": 10.0,
+            "verifyDelayMs": 80.0,
+        });
+        assert!(
+            schema_validation::validate_mcp_tool_arguments(&interact, &integral_arguments).is_none(),
+        );
+    }
+
+    #[test]
+    fn stdio_action_interact_rejects_invalid_integer_arguments_before_runtime() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let mut cases = Vec::new();
+        for (name, minimum, maximum) in INTERACT_INTEGER_BOUNDS {
+            for (value, reason) in [
+                (json!(minimum as f64 + 0.5), "type"),
+                (Value::Null, "type"),
+                (json!(true), "type"),
+                (json!("1"), "type"),
+                (json!(minimum - 1), "minimum"),
+                (json!(maximum + 1), "maximum"),
+            ] {
+                cases.push((name, value, reason));
+            }
+        }
+        cases.extend([
+            ("unexpectedField", json!(1), "additionalProperties"),
+            ("minimizedStrategy", json!("activate"), "enum"),
+            ("verifyVisualChange", json!("true"), "type"),
+        ]);
+        for (index, (name, value, reason)) in cases.into_iter().enumerate() {
+            let mut arguments = json!({
+                "action": "scroll", "executionMode": "background", "windowHandleHash": "not-a-window",
+                "coordSpace": "screen", "x": 1, "y": 2, "deltaY": -120,
+                "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+                "evidenceLevel": "standard",
+            });
+            arguments[name] = value;
+            let request = json!({
+                "jsonrpc": "2.0", "id": index, "method": "tools/call",
+                "params": { "name": "action.interact", "arguments": arguments },
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["id"], json!(index));
+            assert_eq!(response["result"]["isError"], json!(true), "{name}");
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["ok"], json!(false), "{name}");
+            assert_eq!(failure["error"]["code"], json!("validation_failed"), "{name}");
+            let evidence = failure["evidence"].as_object().unwrap();
+            assert_eq!(evidence["requestedTool"], json!("action.interact"), "{name}");
+            assert_eq!(evidence["inputPath"], json!(format!("$.{name}")), "{name}");
+            assert_eq!(evidence["validationReason"], json!(reason), "{name}");
+            for key in ["dispatched", "captureAttempted", "captureProduced", "verified"] {
+                assert_eq!(evidence[key], json!(false), "{name}/{key}");
+            }
+            for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements"] {
+                assert_eq!(evidence[key], json!(0), "{name}/{key}");
+            }
+            assert_eq!(evidence["visualChangeObserved"], Value::Null, "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_action_interact_integral_floats_reach_screen_wheel_preflight_without_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "action.interact",
+                "arguments": {
+                    "action": "scroll", "executionMode": "background", "windowHandleHash": "not-a-window",
+                    "coordSpace": "screen", "x": 40000.0, "y": -40000.0, "deltaY": -120.0,
+                    "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+                    "evidenceLevel": "standard",
+                },
+            },
+        });
+        let mut output = Vec::new();
+        server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["result"]["isError"], json!(true));
+        let failure = &response["result"]["structuredContent"];
+        assert_eq!(failure["ok"], json!(false));
+        assert_eq!(failure["error"]["code"], json!("validation_failed"));
+        let evidence = failure["evidence"].as_object().unwrap();
+        assert_eq!(evidence["route"], json!("win32-bg-message"));
+        assert_eq!(evidence["degradedReason"], json!("message_coordinate_out_of_range"));
+        assert_eq!(evidence["messagePoint"], json!({ "x": 40000, "y": -40000 }));
+        assert_eq!(evidence["messageCoordSpace"], json!("screen"));
+        for key in ["dispatched", "minimizedWakeAttempted", "verified"] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements"] {
+            assert_eq!(evidence[key], json!(0), "{key}");
+        }
+        for key in ["windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized"] {
+            assert_eq!(evidence[key], Value::Null, "{key}");
+        }
+        let verification = evidence["verification"].as_object().unwrap();
+        assert_eq!(verification["status"], json!("not_performed"));
+        assert_eq!(verification["visualChangeObserved"], Value::Null);
+        assert!(!verification.contains_key("beforeCapture"));
     }
 
     #[test]

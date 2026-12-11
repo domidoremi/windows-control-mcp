@@ -40,6 +40,16 @@ pub fn validation_failure_evidence(
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("captureAttempted".to_string(), json!(false));
     }
+    if tool.name == "action.interact" {
+        // The MCP server rejects these arguments before Runtime::run_tool.
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
     if tool.name == "target.resolve" {
         let kind = args
             .as_object()
