@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.8`。
+Cargo ワークスペースのバージョン: `0.10.9`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -98,6 +98,8 @@ Cargo ワークスペースのバージョン: `0.10.8`。
 - `capture`、`find`、`interact` は同じセッションの inspect が返す十六桁ウィンドウハッシュを要求します。親は専用デスクトップ/Job を確認し、Worker は原生操作前後に PID、スレッド ID、プロセス作成時刻、Job 所属を確認します。操作後の識別検査失敗は完了した送出を保持し、PNG pixels を削除して既存キャプチャを不確実にします。`route="win32-owned-desktop-worker"`、`workerRequestSubmitted`、`workerRequestCompleted`、`workerNativeRoute`、任意の `captureRoute`、完全な `workerResult` は代理完了と原生処理を区別します。アプリ結果は `verified=false` のままで、原語送出やフレーム変化は期待結果を検証しません。
 - `capture` は対象 WGC + D3D11 と明示的 `PrintWindow` fallback を再利用し、現在は `minimizedStrategy=report_only` のみを受けます。各四バイト密詰め画素面は 64 MiB、PNG encoding は 16 MiB に制限します。既定は `includePixels=false`、有効時は `workerResult.pngBase64` を返し、要約証拠に画像を重複しません。幅、高さ、RGBA bytes が `frameHash` を構成し、最初のフレームは `visualChangeObserved=null` です。Worker の寿命内で最大十六の対象/プロセス/スレッド識別ごとに前のハッシュを保持します。変化したハッシュは観測フレーム変化であり、新鮮度/期待結果の検証ではありません。
 - Worker はフレーム予算を原生取得に渡します。WGC はフレームプール作成前に item 寸法を検査し、staging texture/RGBA 分配前に実際の `ContentSize` を検査します。`PrintWindow` は DIB/再サンプリング分配前に物理出力と対象ネイティブ寸法を別々に検査します。型付き WGC 予算拒否は `budget_exceeded` を返し、`PrintWindow` を試行してはなりません。失敗は `captureStage`、`captureFrameDimensions`、`captureFrameByteCount`、`captureFrameByteBudget`、`overBudgetFrameAllocationAttempted=false` とセッション/ウィンドウ観測を保持します。WGC 予算拒否は `printWindowFallbackAttempted=false` を返します。Worker 取得成功は実際の RGBA バイト数と予算を報告します。密詰め画素面上限は総プロセスメモリ、ドライバの行パディング、全 GPU 分配の上限ではありません。
+- 増分観測は、信頼できる取得、要求された PNG encoding、操作後の識別検査がすべて成功してから対象ハッシュを確定しなければなりません。取得失敗は該当対象/プロセス/スレッドの基準だけを消去し（`baselineReset`）、`observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null` を返します。復旧は比較せず `baseline_established` を返し、後続取得は `change_observed` または `no_change_observed` を返します。PNG 失敗は原生取得証拠と `pngEncodingCompleted=false` を保持し、基準を進めてはなりません。他の対象や識別が有効なセマンティック失敗は基準を保持します。操作前後の識別失敗はセマンティック操作でも該当基準を消去します。`preDispatchWindowIdentityVerified` と `postDispatchWindowIdentityVerified` は実際の検査を保持します。観測は期待アプリ結果の検証ではありません。
+- `evidenceLevel=standard` または `debug` の成功原生 payload は `data.workerResult`、失敗 payload は `evidence.workerResult` に保持します。完全な PNG データにはいずれかの応答レベルを指定し、既定の要約レベルは簡潔な診断を保持します。
 - `find` と `interact` は専用セッションのウィンドウ範囲を強制し、有界文字列 selector `name`、`automationId`、`controlType`、`className`、`runtimeIdHash` のみを受けます。セマンティック操作は `invoke`、`setValue`、`scroll`、`select`、`executionMode=semantic`、`timeoutMs` は 0–2000 です。隔離メッセージ/システム入力、DOM/CDP、OCR、条件待機、イベント観測は未実装です。
 - ウィンドウ列挙の失敗/切り詰めは資源情報を保持し、`windowDiscoveryComplete=false`、`windowEnumerationSucceeded`、索引化した `windowReadErrorDetails` を返します。原生エラーのない `FALSE` も未完了であり、不在を証明しません。タイトル読取り失敗/プロセス・スレッド変更は診断を保持します。解放済みデスクトップを null ハンドルにして呼出元デスクトップを列挙してはなりません。
 - プロセス受入れは継続稼働やアプリ成功を証明しません。起動/スナップショットは `processAlive`/`alive` を保持し、終了を独立観測した後に保持プロセスハンドルから `processExitCode`/`exitCode` を読みます。後続観測エラーは完了した受入れと資源情報を保持し、受入れ済みプロセスを自動再生/再封鎖しません。
@@ -205,6 +207,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 制御された清理回帰はタスク所有の Worker I/O スレッドを保持し、有界停止をタイムアウトさせます。最初の閉鎖でも独立観測したフィクスチャプロセスを終了し、専用 Job 活動プロセス数ゼロを読み戻し、Worker 失敗とデスクトップ清理待ちを保持し、明示再試行後に閉鎖を完了しなければなりません。保持スレッドは合成フィクスチャであり、任意アプリの pipe 動作やアプリ操作を証明しません。
 
 フレーム予算回帰は小さい上限を使い、メモリ負荷試験を行いません。境界一致、算術 overflow、実際の WGC item のプール作成前拒否、拡大した D3D11 フレームの回読前拒否、PrintWindow の両画素面、型付き WGC 拒否後の互換 fallback 禁止を検証します。制御された非アクティブ PrintWindow フィクスチャは分配を拒否して描画せず、WGC 失敗、復元済み DPI 範囲、前景/カーソル/ウィンドウ端点証拠を保持します。総メモリ上限や実アプリ受入れを証明しません。
+
+増分 Worker 回帰は有効な合成 32 MiB 画素面で実際の 16 MiB PNG 上限に達し、操作後識別失敗、Provider 取得失敗、無関係なセマンティック失敗、プロセス識別、十六項の保持上限を検証します。取得/識別失敗は元の診断と部分取得証拠を保持し、該当基準を消去し、復旧後に新しい基準を確立しなければなりません。実 IPC test の専用フィクスチャ制御は所有する非入力デスクトップを開き、PID/ハッシュを照合して最小化し、`report_only` 取得拒否を観測後、`SW_SHOWNOACTIVATE` で復元します。独立 inspect/タイトルと緑 marker の decoding は、復旧の `baseline_established`/`null` および後続フレーム不変とともに検証します。これは制御された状態変更であり Worker による復帰ではありません。隔離復帰は未実装で、最小化維持中の実時間描画は証明しません。
 
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
