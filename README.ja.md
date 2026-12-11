@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.26`。
+Cargo ワークスペースのバージョン: `0.10.27`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -38,7 +38,7 @@ Cargo ワークスペースのバージョン: `0.10.26`。
 
 ## デフォルト動作
 
-- ランタイム生成物は既定で `%LOCALAPPDATA%\WindowsControlMcp` に保存されます。
+- 原生スクリーンショット／audit の生成物は既定で `std::env::temp_dir().join("windows-control-mcp")` を使用し、`WINDOWS_CONTROL_MCP_RUNTIME_DIR` がこのパスを上書きします。`audit.query` の可視性 gate は audit 書き込み試行を無効にしません。
 - カーソル端点は呼び出し単位の PMv2 スレッドコンテキストで `GetPhysicalCursorPos` を読み、元のホストコンテキストを復元します。セッション採取はホストプロセスの既定 DPI awareness を設定してはなりません。開始、読み取り、明示的な復元の失敗は欠落サンプルを返し、未宣言の座標系へ切り替えません。unwind 時も復元を試みます。欠落サンプルはカーソル保持やバックグラウンド安全性を証明しません。
 - ウィンドウ外枠/クライアント領域と物理スクリーン/クライアント座標の変換は、継承したホストスレッドではなく呼び出し単位の PMv2 で照会します。`geometryCoordinateSpace="physical_screen"` と `dpiAwareness="per_monitor_v2_scoped"` は照会経路を示し、対象アプリの DPI awareness を保証しません。欠落した矩形は省略し、`geometryComplete=false` / `geometryErrors` を返します。ゼロ境界を捏造してはなりません。`window.restore` は前後いずれかの境界を取得できない場合 `boundsChanged=null` を返します。ネイティブ実行ファイルは起動時にプロセス既定値を宣言し、埋め込み Provider はホストのプロセス既定値を変更してはなりません。
 - 物理クライアント境界はスコープ付き `GetWindowInfo.rcClient` を使用し、ウィンドウ情報と Maa クリック境界検証で共有します。仮想化された `GetClientRect` の往復変換で最終行/列の物理ピクセルを切り捨ててはなりません。クライアントは物理入力座標に `dpiScale` を再適用してはなりません。
@@ -102,6 +102,7 @@ Cargo ワークスペースのバージョン: `0.10.26`。
 - 各ツール呼び出しの既定は `evidenceLevel=summary` + `outputBudget` メタデータであり、完全なデータが必要な場合のみ `standard` または `debug` を指定します。
 - `automation.step` および `workflow.run` は決定的な `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` リプレイ、名前空間単位の上限退避を強制します。
 - `automation.step` は実際の resolve ごとに完全な結果を `evidence.resolveResult`、実際の action ごとに完全な結果を `evidence.actionResult` に保持します。段階別の route、wake、cleanup、前景／カーソル、安全項目は分けて保持し、平坦化して上書きしてはなりません。resolve 失敗は `actionAttempted=false`、`dispatched=false` を返しますが、適用済み復帰を保持できます。段階の成功や API 確認で全工程の `verified=true` を設定してはなりません。`summary` は既存のオブジェクト／長文字列の再帰的簡略化を維持し、配列項目は `<field>Count` と適用可能な文字列プレビューを生成します。`standard`／`debug` は元の結果を保持します。リプレイは観測を追加せず、リプレイロジックは未変更です。
+- `workflow.run` は呼び出した各ステップの `index`、`tool`、`result` を索引オブジェクト `evidence.stepReceipts.<index>` に保持します。結果はトップレベルの `data` だけを除外し、元のエラー、trace ID、送出、復帰、清理、セッション証拠をステップ別に保持します。`summary` でも構造を維持します。`evidence.stepsRun` は失敗した呼び出しを含み、失敗後のステップを実行してはなりません。ワークフローの `verified=false` は各ステップの検証状態を上書きしません。失敗を全工程の `dispatched=false` としてはならず、再試行や復旧パッチは先行送出の受領記録を確認する必要があります。成功時の `data.steps` と冪等キャッシュのデータは未変更です。リプレイは保存済み成功データだけを返し、新しい呼び出しや受領記録を生成しません。
 
 ## 専用デスクトップのライフサイクルと原生 Worker
 
@@ -197,14 +198,14 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 受け入れ基準
 
-0.10.26 の最新の低並列・直列による全テスト実行と、その後の debug smoke の受け入れ記録：
+0.10.27 の最新の低並列・直列による全テスト実行と、その後の debug smoke の受け入れ記録：
 
 - workspace/all-targets Clippy（`-D warnings`）と debug workspace build（`--workspace -j 1`）が合格しました。`workspace-check` と `publication-check` も合格しました（`issueCount=0`）。パッケージングや公開操作は未実行です。
-- 全テスト実行の結果は core `282/288`、MCP `12/12` です。新規回帰 18 件はすべて合格しました（core 16、MCP 2）。core の失敗 6 件は既存の実セッション検査で、背景入力 2、隔離ネイティブ probe 1、OCR 1、UIA イベント／待機 2 です。agent 8、dev 4、smoke 18 件の単体テストと、制御された MCP stdio の 6 cases が合格しました。
-- 独立 owned-worker IPC test は引き続き `owned_worker.rs:631` で失敗しました。`cursorPreserved` の期待値は `true`、実際は `false` です。アサーションは緩和せず、この失敗は未修正です。
-- 最新の実際に最小化したウィンドウの fixture は機能検査に合格しました。既定の `report_only` は `route="none"`、`captureAttempted=false`、`captureProduced=false`、`printWindowFallbackAttempted=false` を返し、独立した `IsIconic` は `true` のままでした。
-- 明示的 `background_wake` は WGC で制御された赤い marker `[240,32,16,255]` を取得しました。独立した `IsIconic` は `false` で、結果は `windowMinimizedBefore=true`、`windowMinimizedAfter=false`、`windowStateChanged=true`、`minimizedWakeApplied=true` を保持しました。`foregroundPreserved=true`、`cursorPreserved=false`、`backgroundSafe=false` は独立サンプルと一致し、`wakeZOrderBoundary="immediate_shell_predecessor"` です。WGC cleanup の確認 5 回は成功しましたが、`resourceReleaseVerified=false` です。
-- CLI core smoke `11/11` と Win32 smoke `13/13` が合格しました。どちらもインストール済み MCP ではなく、明示的な debug `--server-bin` を使用し、`initialize` ステップで実際の `serverVersion=0.10.26` を観測しました。
+- 全テスト実行の結果は core `286/292`、MCP `14/14` です。新規回帰 6 件はすべて合格しました（core 4、MCP 2）。core の失敗 6 件は既存の実セッション検査で、背景入力 2、隔離ネイティブ probe 1、OCR 1、UIA イベント／待機 2 です。agent 8、dev 4、smoke 18 件の単体テストと、制御された MCP stdio の 6 cases が合格しました。全テストの exit code は引き続き 101 です。
+- 独立 owned-worker IPC test は今回の全実行で合格し、独立したタイトル／marker 結果、`providerVerified=false`、`workerSessionObservation="user_session_observation_unavailable"`、観測済み Worker／I/O 清理を保持しました。このサンプルは過去の `owned_worker.rs:631` のカーソル失敗の修正を証明せず、アサーションは未変更です。明示的な隔離復帰は復元と絶対最下位読戻しを保持しますが、`wakeForegroundPreserved=null` により取得を阻止し、`captureAttempted=false`、`captureProduced=false` を維持しました。
+- 新しい実最小化画像 query fixture は実際の `Runtime::run_tool("target.resolve")` に合格しました。既定の `report_only` は `route="none"`、`captureAttempted=false`、`captureProduced=false`、`printWindowFallbackAttempted=false` を返し、独立した `IsIconic` は `true` のままでした。`(foregroundPreserved,cursorPreserved,backgroundSafe)` のサンプルは `(true,false,false)` で独立端点と一致しました。
+- 明示的 `background_wake` は WGC で独立 encoding した赤い `12×12` テンプレートに `score=1.0` で一致し、物理 bounds は独立 client オフセット `(32,64)` と一致しました。独立した `IsIconic` は `false` で、結果は `windowMinimizedBefore=true`、`windowMinimizedAfter=false`、`windowStateChanged=true`、`minimizedWakeApplied=true` を保持しました。端点サンプルは `(true,true,true)` で独立観測と一致し、`wakeZOrderBoundary="immediate_shell_predecessor"` です。WGC cleanup の確認 5 回は成功しましたが、`resourceReleaseVerified=false` です。これらの端点は継続的なセッション保護やフレーム新鮮度を証明しません。
+- CLI core smoke `11/11` と Win32 smoke `13/13` が合格しました。どちらもインストール済み MCP ではなく、明示的な debug `--server-bin` を使用し、`initialize` ステップで実際の `serverVersion=0.10.27` を観測しました。
 - Win32 smoke は `432×266` の WGC 画像 2 枚を返し、制御された marker の 5,329 ピクセルが青から緑へ変化しました。UIA Invoke の確認 1 回は Provider の `verified=false` を維持しました。独立した `Name="Smoke Invoked"` と marker の検査は `verificationScope="synthetic-win32-button-name-and-marker"` の範囲で合格しました。
 - Win32 smoke の段階別 `(foregroundPreserved, cursorPreserved, backgroundSafe)` は before capture `(true,false,false)`、click `(true,true,true)`、after capture `(true,true,true)` でした。WGC 取得 2 回はそれぞれ cleanup の確認 5 回を報告し、`resourceReleaseVerified=false` です。MCP は自然終了の exit code 0、fixture は明示的な強制終了の exit code 1 で、両方の終了を観測しました。PNG 2 枚と本タスクの runtime の清掃は完了しました。
 
@@ -267,6 +268,10 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 増分 Worker 回帰は有効な合成 32 MiB 画素面で実際の 16 MiB PNG 上限に達し、操作後識別失敗、Provider 取得失敗、無関係なセマンティック失敗、プロセス識別、十六項の保持上限を検証します。取得/識別失敗は元の診断と部分取得証拠を保持し、該当基準を消去し、復旧後に新しい基準を確立しなければなりません。実 IPC test の専用フィクスチャ制御は所有する非入力デスクトップを開き、PID/ハッシュを照合して最小化し、`report_only` 取得拒否と最小化維持を独立観測後、`SW_SHOWNOACTIVATE` で復元します。独立 inspect/タイトルと緑 marker の decoding は、復旧の `baseline_established`/`null` および後続フレーム不変とともに検証します。この制御側の状態変更だけでは Worker 復帰や最小化維持中の実時間描画を証明しません。
 
 二度目の最小化 IPC 段階は Worker `background_wake` を明示的に要求します。独立読戻しは復元と非最前面トップレベル窓の最下位を確認し、`zOrderLowered=true` の API 応答と区別します。`wakeZOrderAtBottom=true` は原生サンプルを記録します。`wakeForegroundPreserved=null` は引き続き取得を阻止し、`minimized_wake_failed`、`captureAttempted=false`、`captureProduced=false`、`backgroundSafe=false` を `windowStateChanged=true` とともに保持します。親の前景/カーソル端点は保持され、`lastOperation` は状態と失敗を残します。別の既定 capture は `PrintWindow` で新しい基準を確立し、緑 marker を独立検証します。自有非入力デスクトップの可視・非アクティブ参照窓を使い、追加フィクスチャは `WM_WINDOWPOSCHANGING` で降順を無視します。呼出しは成功しますが、原生と後続の独立読戻しは最下位でないことを確認します。IPC は `zOrderLowered=true`、`wakeZOrderAtBottom=false`、適用済み復元、取得試行ゼロ、無効化基準、失敗回答を保持し、別の取得が新しい基準を確立します。自有デスクトップ原生回帰は両方の配置結果と清理を検査し、厳密なユーザーセッション受入れを主張しません。制御回帰は lease/降順/PNG/識別失敗後の適用済み復帰と、親観測による原生の安全でない状態の上書き禁止も検証します。隔離復帰と取得の同時成功、非入力デスクトップ WGC の新鮮度、連続セッション安全、実アプリ互換性は証明しません。
+
+ワークフロー回帰は後続失敗までの呼び出し済み前置部分、元の Native／Budget エラー、失敗前に完了した送出、清理、false／不明のセッションサンプルを保持しなければなりません。二十個の数字受領記録キーは、ステップのトップレベル data を重複せず summary に残します。制御された MCP テストは standard／summary の失敗と成功リプレイを検証し、各テストは runtime ディレクトリを独占して自身の audit ファイルと空のディレクトリだけを削除します。アプリ効果やセッション保護を証明しません。
+
+最小化画像解決フィクスチャは既知の赤い `12×12` PNG テンプレートを独立 encoding し、実際の `Runtime::run_tool("target.resolve")` を呼びます。既定方針は取得試行ゼロを返し、最小化維持を独立確認します。明示的復帰は data、evidence、target に取得／復帰／清理の証拠を保持し、フィクスチャは完全一致 score と client オフセット `(32,64)` の物理 bounds を独立確認します。実際の false／不明のセッションサンプルは変更しません。合成一致は Provider の `verified=true` を設定せず、厳密なセッション、実アプリ、フレーム新鮮度の受入れは未実施です。
 
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |

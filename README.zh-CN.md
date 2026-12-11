@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.26`。
+Cargo 工作区版本：`0.10.27`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -38,7 +38,7 @@ Cargo 工作区版本：`0.10.26`。
 
 ## 默认行为
 
-- 运行时产物默认写入 `%LOCALAPPDATA%\WindowsControlMcp`。
+- 原生截图／audit 产物默认使用 `std::env::temp_dir().join("windows-control-mcp")`；`WINDOWS_CONTROL_MCP_RUNTIME_DIR` 覆盖此路径。`audit.query` 可见性门控不禁用 audit 写入尝试。
 - 光标端点通过调用级 PMv2 线程上下文读取 `GetPhysicalCursorPos`，随后恢复宿主线程原上下文。会话采样不得设置宿主进程默认 DPI 感知。进入、读取或显式恢复失败返回缺失样本，不回退到未声明的坐标空间；栈展开同样尝试恢复。缺失样本不得证明光标保持或后台安全。
 - 窗口外框／客户区几何及物理屏幕／客户区转换使用调用级 PMv2 查询，不依赖宿主继承的线程上下文。`geometryCoordinateSpace="physical_screen"` 与 `dpiAwareness="per_monitor_v2_scoped"` 描述查询路径，不代表目标应用的 DPI 感知。几何缺失时省略对应矩形，返回 `geometryComplete=false` / `geometryErrors`，不得伪造零边界。`window.restore` 在任一边界查询不可用时返回 `boundsChanged=null`。原生可执行文件在启动时声明进程默认值；嵌入式 Provider 路径不得改变宿主进程默认值。
 - 物理客户区边界使用调用级 `GetWindowInfo.rcClient`，由窗口元数据和 Maa 点击边界校验共用。虚拟化 `GetClientRect` 的往返转换不得截掉最后一行／列物理像素。客户端不得对物理坐标输入再次应用 `dpiScale`。
@@ -102,6 +102,7 @@ Cargo 工作区版本：`0.10.26`。
 - 单次工具调用默认使用 `evidenceLevel=summary` 并附带 `outputBudget` 元数据；需要完整数据时显式传入 `standard` 或 `debug`。
 - `automation.step` 与 `workflow.run` 强制执行确定性 `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` 幂等回放及命名空间上限淘汰。
 - `automation.step` 每次实际 resolve 后在 `evidence.resolveResult` 保留完整结果，每次实际 action 后在 `evidence.actionResult` 保留完整结果。各阶段的 route、wake、cleanup、前台／光标和安全字段必须分开保留，不得扁平化覆盖。resolve 失败返回 `actionAttempted=false`、`dispatched=false`，但可保留已应用的唤醒。阶段成功或 API 确认不得设置全流程 `verified=true`。`summary` 沿用既有对象／长字符串递归精简；数组字段生成 `<field>Count` 和适用的字符串预览。`standard`／`debug` 保留原始结果。回放不新增观测，回放逻辑未改。
+- `workflow.run` 在索引对象 `evidence.stepReceipts.<index>` 保留每个已调用步骤的 `index`、`tool` 和 `result`。结果仅排除顶层 `data`；原始错误、trace ID、派发、唤醒、清理和会话证据保持步骤作用域，`summary` 也保留该结构。`evidence.stepsRun` 计入失败调用；失败后不得执行后续步骤。工作流固定 `verified=false`，不覆盖各步骤的验证状态。失败工作流不得声称全流程 `dispatched=false`；重试和恢复补丁必须先检查前序派发回执。成功 `data.steps` 与幂等缓存的数据保持不变。回放只返回已存成功数据，不新增调用或回执。
 
 ## 自有桌面生命周期与原生 Worker
 
@@ -197,14 +198,14 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
-0.10.26 最新低并发串行完整测试与后续 debug smoke 的验收记录：
+0.10.27 最新低并发串行完整测试与后续 debug smoke 的验收记录：
 
 - workspace/all-targets Clippy（`-D warnings`）及 debug workspace build（`--workspace -j 1`）通过。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）；未打包或发布。
-- 完整 tests 记录 core `282/288`、MCP `12/12`；新增 18 项回归全部通过（core 16、MCP 2）。core 六项失败均为既有真实 session 检查：后台输入 2、隔离原生探针 1、OCR 1、UIA 事件／等待 2。agent 8、dev 4、smoke 18 项单元测试通过，受控 MCP stdio 六个 cases 全部通过。
-- 独立 owned-worker IPC 测试仍在 `owned_worker.rs:631` 失败：`cursorPreserved` 预期 `true`，实际 `false`。断言未放松，此失败未修复。
-- 最新真实最小化窗口夹具通过功能检查。默认 `report_only` 返回 `route="none"`、`captureAttempted=false`、`captureProduced=false`、`printWindowFallbackAttempted=false`，独立 `IsIconic` 仍为 `true`。
-- 显式 `background_wake` 经 WGC 捕到受控红色 marker `[240,32,16,255]`。独立 `IsIconic` 为 `false`，结果保留 `windowMinimizedBefore=true`、`windowMinimizedAfter=false`、`windowStateChanged=true`、`minimizedWakeApplied=true`。`foregroundPreserved=true`、`cursorPreserved=false`、`backgroundSafe=false` 与独立采样一致，`wakeZOrderBoundary="immediate_shell_predecessor"`。五次 WGC cleanup 确认成功，`resourceReleaseVerified=false`。
-- CLI core smoke `11/11`、Win32 smoke `13/13` 通过；均使用显式 debug `--server-bin`，不是安装版 MCP。两者 `initialize` 步骤观测到实际 `serverVersion=0.10.26`。
+- 完整 tests 记录 core `286/292`、MCP `14/14`；新增 6 项回归全部通过（core 4、MCP 2）。core 六项失败仍为既有真实 session 检查：后台输入 2、隔离原生探针 1、OCR 1、UIA 事件／等待 2。agent 8、dev 4、smoke 18 项单元测试通过，受控 MCP stdio 六个 cases 全部通过。完整 tests 退出码仍为 101。
+- 独立 owned-worker IPC 测试本次完整运行通过，保留独立标题／marker 结果、`providerVerified=false`、`workerSessionObservation="user_session_observation_unavailable"` 和已观察的 Worker／I/O 清理。本次样本不证明此前 `owned_worker.rs:631` 的光标失败已修复，断言保持不变。显式隔离唤醒仍保留恢复与绝对底部读回，但因 `wakeForegroundPreserved=null` 阻止捕获，保持 `captureAttempted=false`、`captureProduced=false`。
+- 新增真实最小化图像查询夹具通过实际 `Runtime::run_tool("target.resolve")` 验收。默认 `report_only` 返回 `route="none"`、`captureAttempted=false`、`captureProduced=false`、`printWindowFallbackAttempted=false`，独立 `IsIconic` 仍为 `true`。其 `(foregroundPreserved,cursorPreserved,backgroundSafe)` 样本为 `(true,false,false)`，与独立端点一致。
+- 显式 `background_wake` 经 WGC 匹配独立编码的红色 `12×12` 模板，`score=1.0`，物理 bounds 与独立客户区偏移 `(32,64)` 一致。独立 `IsIconic` 为 `false`，结果保留 `windowMinimizedBefore=true`、`windowMinimizedAfter=false`、`windowStateChanged=true`、`minimizedWakeApplied=true`。端点样本为 `(true,true,true)`，与独立观测一致；`wakeZOrderBoundary="immediate_shell_predecessor"`。五次 WGC cleanup 确认成功，`resourceReleaseVerified=false`。这些端点样本不证明连续会话安全或帧新鲜度。
+- CLI core smoke `11/11`、Win32 smoke `13/13` 通过；均使用显式 debug `--server-bin`，不是安装版 MCP。两者 `initialize` 步骤观测到实际 `serverVersion=0.10.27`。
 - Win32 smoke 交付两张 `432×266` WGC 图，5,329 个受控 marker 像素从蓝变绿。一次 UIA Invoke 确认保持 Provider `verified=false`；独立 `Name="Smoke Invoked"` 与 marker 检查在 `verificationScope="synthetic-win32-button-name-and-marker"` 范围内通过。
 - Win32 smoke 各阶段 `(foregroundPreserved, cursorPreserved, backgroundSafe)` 分别为 before capture `(true,false,false)`、click `(true,true,true)`、after capture `(true,true,true)`。两次 WGC 捕获各有五次 cleanup 确认，`resourceReleaseVerified=false`。MCP 自然退出码为 0，夹具显式强制终止退出码为 1，均已观察退出；两张 PNG 与本任务 runtime 清理完成。
 
@@ -267,6 +268,10 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 增量 Worker 回归使用有效合成 32 MiB 像素平面触发实际 16 MiB PNG 上限，并检查后置身份失败、Provider 捕获失败、无关语义失败、进程身份与十六项保留上限。捕获／身份失败必须保留原始诊断和部分捕获证据，清除对应基线，并在恢复后建立新基线。真实 IPC 测试的专用夹具控制器打开自有非输入桌面，匹配夹具 PID／哈希后最小化夹具，观测 `report_only` 捕获拒绝并独立确认仍处于最小化状态，再使用 `SW_SHOWNOACTIVATE` 恢复。恢复同时检查独立 inspect／标题、解码后的绿色标记，以及 `baseline_established`／`null` 和随后无变化的帧结果。该控制器驱动的状态变化本身不验证 Worker 唤醒或保持最小化时的实时渲染。
 
 第二次最小化 IPC 阶段明确请求 Worker `background_wake`。独立读回验证恢复以及非置顶顶层窗口的底部位置，与 `zOrderLowered=true` 的 API 确认分开；`wakeZOrderAtBottom=true` 记录原生采样。`wakeForegroundPreserved=null` 仍阻止截图：`minimized_wake_failed`、`captureAttempted=false`、`captureProduced=false`、`backgroundSafe=false` 与 `windowStateChanged=true` 同时保留。父进程前台／光标端点保持，`lastOperation` 保留状态与失败。随后单独发起默认 capture，通过 `PrintWindow` 建立新基线并独立验证绿色标记。自有非输入桌面的可见非激活参照窗口支持进一步的夹具：通过 `WM_WINDOWPOSCHANGING` 忽略降序，调用成功，但原生及后续独立读回均确认不在底部。IPC 必须保留 `zOrderLowered=true`、`wakeZOrderAtBottom=false`、已恢复状态、零截图尝试、失效基线及失败回执；后续独立请求建立新基线。自有桌面的原生回归同时检查两种位置结果和清理，不作为严格用户会话验收。受控回归还检查租约／降序／PNG／身份失败后保留已应用的唤醒，以及父进程观测不得覆盖原生不安全状态。这些检查不证明隔离唤醒并截图成功、非输入桌面 WGC 新帧、连续会话安全或真实应用兼容性。
+
+工作流回归必须保留后续失败前的已调用前缀、原始 Native／Budget 错误、失败前已完成的派发、清理与 false／未知会话样本。二十个数字回执键必须在 summary 中保留，不重复步骤的顶层 data。受控 MCP 测试覆盖 standard／summary 失败和成功回放；每项测试独占 runtime 目录，仅删除自身 audit 文件和空目录。这些检查不证明应用效果或会话安全。
+
+最小化图像定位夹具独立编码已知红色 `12×12` PNG 模板，并调用真实 `Runtime::run_tool("target.resolve")`。默认策略必须返回零捕获尝试，并独立确认仍最小化。显式唤醒必须在 data、evidence 和 target 保留采集／唤醒／清理证据；夹具独立检查完整模板得分与客户区偏移 `(32,64)` 的物理 bounds。实际 false／未知会话样本保持不变。合成匹配不得设置 Provider `verified=true`；严格会话、真实应用和帧新鲜度验收仍未执行。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
