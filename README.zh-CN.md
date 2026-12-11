@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.31`。
+Cargo 工作区版本：`0.10.32`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -122,7 +122,8 @@ Cargo 工作区版本：`0.10.31`。
 - 增量观察必须在完整成功、可靠捕获、所请求 PNG 编码完成、后置窗口身份确认后才提交目标哈希。捕获失败仅清除对应目标／进程／线程基线（`baselineReset`），返回 `observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null`。恢复时返回 `baseline_established`，不执行比较；后续捕获返回 `change_observed` 或 `no_change_observed`。PNG 失败保留原生捕获证据及 `pngEncodingCompleted=false`，不得推进基线。其他目标及有效身份的语义操作失败保持原有基线；前置／后置身份检查失效时，即使是语义操作，也清除对应基线。`preDispatchWindowIdentityVerified` 与 `postDispatchWindowIdentityVerified` 保留实际检查。这些观察不验证预期应用结果。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
 - 父级 data/evidence 与 `lastOperation` 必须保留原生捕获阶段、尺寸、字节数／预算、WGC 清理、DPI／回退诊断及已应用的唤醒／状态变化，包括失败。`lastOperation` 不保存像素或完整 `workerResult`。Worker 传输失败返回 `workerCaptureObservationStage`：`not_submitted` 表示明确未入队的新请求，原生阶段为零；`reply_unavailable` 表示已入队但没有可用回执；提交明确未知时返回 `request_submission_unknown`。后两种状态将缺少的原生捕获／交付、尺寸／预算及唤醒／状态样本保留为 `null`，不得覆盖已知的部分证据。Worker 退出／I/O 清理与原生 WinRT／GDI 清理分别记录，不证明原生取消或预期结果验证。父级会话样本不得替代 Worker 原生样本；`verified=false` 保持不变。
-- 已入队的 manager 请求没有可用 manager 回执时，保留 `requestSubmitted=true`、`requestCompleted=false`、`backgroundSafe=false`，即使父级前台／光标端点保持。捕获另返回 `workerRequestSubmitted=null`、`workerRequestCompleted=false`、`workerCaptureObservationStage="request_submission_unknown"`、`captureReliable=false`；缺少的原生阶段、尺寸／预算及唤醒／状态样本保持 `null`，保留已通过类型验证的最小化策略。完成标志描述可用回执，不表示原生调用是否执行。结果不得推断 Worker／原生清理、重放请求或宣称取消。
+- 入队、回执等待和 manager 执行准入共用一个十秒截止时间。准入时已过期的请求必须在进入原生处理前返回 `timeout`、`requestSubmitted=true`、`requestCompleted=true`、`requestExecutionStarted=false`、`requestExpiredBeforeExecution=true`、零投递计数、`partialDispatchPossible=false` 和 `degradedReason="isolation_request_expired_before_execution"`。捕获返回 Worker 提交／完成 `false`、`workerCaptureObservationStage="not_submitted"`、零原生捕获／唤醒阶段及 `captureReliable=false`，不得制造帧尺寸、窗口状态采样或清理证据。拒绝回执必须在发送回复前保留，包括回复丢失，在已有存活／关闭会话的 `lastOperation` 及不带 `sessionId` 的 `inspect` 中按 `requestId` 索引的最多八份 `expiredRequestReceipts` 可检查；该上限独立于会话／关闭回执容量。已准入处理返回 `requestExecutionStarted=true`，不证明原生投递或预期应用效果；截止时间不得取消已经准入的调用。
+- 已入队的 manager 请求没有可用 manager 回执时，保留 `requestSubmitted=true`、`requestCompleted=false`、`requestExecutionStarted=null`、`requestExpiredBeforeExecution=null`、`backgroundSafe=false`，即使父级前台／光标端点保持。捕获另返回 `workerRequestSubmitted=null`、`workerRequestCompleted=false`、`workerCaptureObservationStage="request_submission_unknown"`、`captureReliable=false`；缺少的原生阶段、尺寸／预算及唤醒／状态样本保持 `null`，保留已通过类型验证的最小化策略。完成标志描述可用回执，不表示原生调用是否执行。结果不得推断已执行队列过期拒绝、Worker／原生清理、重放请求或宣称取消。
 - `find` 与 `interact` 强制使用自有会话的窗口作用域，仅接受有界字符串选择器 `name`、`automationId`、`controlType`、`className`、`runtimeIdHash`。语义操作包括 `invoke`、`setValue`、`scroll`、`select`，要求 `executionMode=semantic`，`timeoutMs` 为 0–2000。隔离消息／系统输入、DOM/CDP、OCR、条件等待与事件观察尚未实现。
 - 隔离 `setValue` 要求显式 `text`，接受 `""` 作为清空请求；`select` 要求非空文本。两种文本操作继续拒绝缺失／null、NUL 字符及超过 16,384 UTF-8 字节的输入。UIA 设置值必须为包括空字符串在内的输入分配非空指针 BSTR；分配失败在投递前返回，不执行回退。API 确认保持 `verified=false`，不证明控件的最终值。
 - UIA 容器 `select` 必须将请求值与完整后代 Name 进行区分大小写、保留空白的精确比较（`selectionMatchMode="container-exact-name"`、`selectionSearchScope="descendants"`）。即使容器自身同名，也不得匹配容器；遍历预算仍计入根节点。一般 UIA `find` 保留子树范围及 `name` 的 ASCII 大小写不敏感子串匹配。可直接选择的目标使用 `selectionMatchMode="direct-target"` 和 `selectionSearchScope="element"`，选择重新解析的元素本身；该模式不将文本作为子项查找。隔离调用在 `workerResult` 保留这些字段；精确查找和 `SelectionItemPattern` 失败也保留这些字段。查找失败保留遍历诊断与此前展开确认，不选择前缀相似项，不重试、不回退。匹配模式与搜索范围不验证最终选择结果。
@@ -203,16 +204,16 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
-manager 完成证据与 0.10.31 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+manager 队列准入证据与 0.10.32 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
-- 当前 0.10.31 workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；Cargo 自动更新五个工作区包的锁文件版本。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）。未打包或发布。
-- 当前版本完整串行 workspace tests 记录 core `304/306`（2 项失败）、MCP `16/16`、agent `8/8`、dev `4/4`、smoke `18/18`。受控 MCP stdio 六个 lifecycle cases 全部通过。完整 tests 退出码为 101，core library 与 owned-worker IPC 两个 targets 失败。
-- 新增三项 manager 回归全部通过：超时／断开回执且父级端点保持时仍返回 `backgroundSafe=false`；捕获保留未知的 Worker／原生／唤醒进度及两种类型化最小化策略；实际已入队的请求通道在未启动原生 Worker、未发送输入时返回断开回执。捕获保留 `requestSubmitted=true`、`workerRequestSubmitted=null`、回执完成 `false`，原生阶段／尺寸／预算／状态为 `null`，`captureReliable=false`、`verified=false`。原有 timeout／provider 错误码及完成未知消息保持不变。夹具不证明原生取消或真实应用验收。
-- 两项后台输入既有断言在独立物理光标端点失败。无效坐标 click 保留零投递计数和 Provider 保持样本，但独立光标从 `(1130,715)` 变为 `(1129,716)`；遮挡 scroll 从 `(1129,716)` 变为 `(1130,715)` 并保留不安全样本。前台保持不变。owned-worker IPC 在 `owned_worker.rs:1207` 的最终光标断言失败，记录 `(903,573)` 到 `(904,573)`，前台不变。未证明修复或变化归因；原断言保持不变。
+- 当前 0.10.32 workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；Cargo 自动更新五个工作区包的锁文件版本。`workspace-check` 与 `publication-check` 均通过（`issueCount=0`）。未打包或发布。
+- 当前版本完整串行 workspace tests 记录 core `306/311`（5 项失败）、MCP `16/16`、agent `8/8`、dev `4/4`、smoke `18/18`。受控 MCP stdio 六个 lifecycle cases 全部通过。完整 tests 退出码为 101，core library 与 owned-worker IPC 两个 targets 失败。
+- manager 八项回归全部通过，包括本轮新增五项队列准入回归。四条过期排队 create 未创建原生会话或关闭回执；过期 capture 在两种最小化策略下均阻止 Worker 提交与唤醒；过期 close 保留实际自有桌面／Job 及 ready 状态，随后已准入 close 才释放资源。存活／关闭会话的 `lastOperation` 保留拒绝身份。回执丢失仍保留最近八份拒绝记录，已准入处理与原生投递分别记录。没有回复时继续保留未知准入／过期状态及不安全的完成证据。这些受控队列不验证真实负载竞争或已准入原生调用的取消。
+- 五项既有 core 实测断言在光标端点变化时失败：右键确认三次原语但保留 `cursorPreserved=false`／`backgroundSafe=false`；遮挡截图从 `(1130,716)` 采样到 `(1129,715)`，last-input ticks 从 `263539296` 到 `263539812`；OCR 产出可靠帧但保留不安全的光标证据；UIA 事件与原生 wait 分别从 `(1130,715)` 到 `(1130,716)` 及反向采样。前台保持不变。owned-worker IPC 在 `owned_worker.rs:1207` 的最终 `GetCursorPos` 断言失败，记录受 DPI 影响的光标坐标 `(903,572)` 到 `(904,573)`，不属于独立物理坐标证明。未证明修复或变化归因；原断言保持不变。
 - 该较晚失败之前，生产 IPC 对照 Worker 载荷、父级 data／evidence 和 inspect 回执的原生捕获字段，经显式 PrintWindow 回退解码 `450×275`／495,000 RGBA bytes、67,108,864-byte 预算的受控红／绿 marker，并独立验证预期标题和 12,599 个 marker 像素。Provider 验证仍为 `false`；最终光标检查失败前已独立观察 Worker 退出与 I/O 释放。
 - IPC 显式唤醒应用恢复并确认绝对底部，`wakeForegroundPreserved=null`；捕获正确失败且尝试为零，保留 `windowStateChanged=true`，该操作的父级端点保持与 `workerBackgroundSafe=false`／`backgroundSafe=false` 分开记录。独立拒绝 Z 序的场景也保留恢复／失败／回执证据。恢复捕获建立新基线并解码预期绿色 marker，不证明仍最小化时的帧新鲜度。
-- core smoke `11/11`、Win32 smoke `13/13` 使用显式 debug `--server-bin` 通过，两者均观测到实际 `serverVersion=0.10.31`。Win32 data／evidence 保留两张 `432×266` WGC 帧，每张 459,648 RGBA bytes 与 67,108,864-byte 预算，并对照解码 PNG 检查。原生尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`。清理 API 确认为 `true`，`resourceReleaseVerified=false`。
-- Win32 UIA Invoke 报告一次原语尝试／确认、`dispatched=true`、`visualChangeObserved=null` 与 Provider `verified=false`。独立 `Name="Smoke Invoked"` 和 5,329 个蓝转绿 marker 像素仅在 `synthetic-win32-button-name-and-marker` 范围内建立变化及预期结果。本次 before capture／Invoke／after capture 的前台／光标／后台安全端点均为 `(true,true,true)`。最小化状态保持 `false`，`windowStateChanged=false`；端点保持不得证明连续安全或修复完整 tests 的失败。
+- core smoke `11/11`、Win32 smoke `13/13` 使用显式 debug `--server-bin` 通过，两者均观测到实际 `serverVersion=0.10.32`。Win32 data／evidence 保留两张 `432×266` WGC 帧，每张 459,648 RGBA bytes 与 67,108,864-byte 预算，并对照解码 PNG 检查。原生尝试／产出／回读／本地交付为 `true`，PrintWindow fallback 为 `false`。清理 API 确认为 `true`，`resourceReleaseVerified=false`。
+- Win32 UIA Invoke 报告一次原语尝试／确认、`dispatched=true`、`visualChangeObserved=null` 与 Provider `verified=false`。独立 `Name="Smoke Invoked"` 和 5,329 个蓝转绿 marker 像素仅在 `synthetic-win32-button-name-and-marker` 范围内建立变化及预期结果。前后截图的前台／光标／后台安全端点为 `(true,true,true)`，但 Invoke 及其独立 UIA 预期状态读取保留 `(true,false,false)` 与 `user_session_changed_during_operation`。最小化状态保持 `false`，`windowStateChanged=false`。smoke 步骤成功不得等同于光标端点保持、连续安全或完整 tests 失败已修复。
 - MCP 自然退出码为 0，显式终止的 Win32 夹具退出码为 1，退出与 I/O 释放均已观察。独立路径检查确认两张 PNG 和自有夹具 runtime 已删除；验收后项目验证进程数为零。另行管理的已安装 MCP 服务不在本轮清理范围，未被终止。
 
 上述结果不得声明为全套通过、已修复光标／会话失败、原生硬取消或严格会话／真实应用验收。必须保留 `strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false`。
