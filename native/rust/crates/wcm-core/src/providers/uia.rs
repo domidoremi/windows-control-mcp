@@ -4,7 +4,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocStringLen};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize, SAFEARRAY,
@@ -910,7 +910,7 @@ mod imp {
                 "setValue",
             ));
         }
-        let bstr = BSTR::from(value);
+        let bstr = allocate_set_value_bstr(value)?;
         dispatch.call("ValuePattern.SetValue", true, || unsafe { value_pat.SetValue(&bstr) }.map_err(|e| {
             uia_error(
                 "intrusive_fallback_required",
@@ -928,6 +928,21 @@ mod imp {
         out.insert("valueLength".to_string(), json!(value.len()));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
+    }
+
+    fn allocate_set_value_bstr(value: &str) -> Result<BSTR, ProviderError> {
+        let text: Vec<u16> = value.encode_utf16().collect();
+        // BSTR::from("") uses a null pointer. Keep an allocated zero-length
+        // string so a clear request is not treated as a missing UIA value.
+        let raw = unsafe { SysAllocStringLen(Some(&text)) }.into_raw();
+        if raw.is_null() {
+            return Err(uia_error(
+                "provider_unavailable",
+                "SetValue BSTR allocation failed before dispatch.",
+                "setValue",
+            ));
+        }
+        Ok(unsafe { BSTR::from_raw(raw) })
     }
 
     pub fn uia_select(
@@ -1047,6 +1062,18 @@ mod imp {
             let g2 = ComGuard::init().unwrap();
             drop(g2);
             drop(g1);
+        }
+
+        #[test]
+        fn set_value_allocates_non_null_empty_bstr_and_preserves_unicode() {
+            let empty = allocate_set_value_bstr("").unwrap();
+            let raw = empty.into_raw();
+            assert!(!raw.is_null());
+            let empty = unsafe { BSTR::from_raw(raw) };
+            assert!(empty.is_empty());
+            assert_eq!(empty.to_string(), "");
+            let unicode = allocate_set_value_bstr("Owned value 中文").unwrap();
+            assert_eq!(unicode.to_string(), "Owned value 中文");
         }
 
         #[test]

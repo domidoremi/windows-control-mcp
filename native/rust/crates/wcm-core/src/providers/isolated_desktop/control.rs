@@ -120,10 +120,13 @@ impl ControlCommand {
                         ));
                     }
                 };
-                if matches!(operation, "setValue" | "select")
-                    && text.as_ref().is_none_or(|text| text.is_empty())
-                {
-                    return Err(invalid("setValue and select require non-empty text."));
+                if operation == "setValue" && text.is_none() {
+                    return Err(invalid(
+                        "setValue requires explicit text; an empty string clears the value.",
+                    ));
+                }
+                if operation == "select" && text.as_ref().is_none_or(|text| text.is_empty()) {
+                    return Err(invalid("select requires non-empty text."));
                 }
                 let direction = args
                     .get("direction")
@@ -293,6 +296,40 @@ mod tests {
     }
 
     #[test]
+    fn owned_worker_control_preserves_explicit_empty_set_value() {
+        let command = ControlCommand::parse(
+            "interact",
+            json!({"operation":"setValue","text":""})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            &command,
+            ControlCommand::Interact { text: Some(text), .. } if text.is_empty()
+        ));
+        let encoded = serde_json::to_value(command).unwrap();
+        assert_eq!(encoded["text"], json!(""));
+        let reparsed = ControlCommand::parse("interact", encoded.as_object().unwrap()).unwrap();
+        assert!(matches!(
+            reparsed,
+            ControlCommand::Interact { text: Some(text), .. } if text.is_empty()
+        ));
+        for args in [
+            json!({"operation":"setValue"}),
+            json!({"operation":"setValue","text":null}),
+            json!({"operation":"select","text":""}),
+        ] {
+            assert_eq!(
+                ControlCommand::parse("interact", args.as_object().unwrap())
+                    .unwrap_err()
+                    .code,
+                "validation_failed"
+            );
+        }
+    }
+
+    #[test]
     fn owned_worker_control_rejects_unscoped_and_intrusive_arguments() {
         for (action, value) in [
             ("find", json!({"selectors":{"windowHandleHash":"other"}})),
@@ -301,7 +338,7 @@ mod tests {
             ("capture", json!({"minimizedStrategy":"background_wake"})),
             ("interact", json!({"executionMode":"intrusive"})),
             ("interact", json!({"operation":"typeText"})),
-            ("interact", json!({"operation":"setValue","text":""})),
+            ("interact", json!({"operation":"setValue","text":"\0"})),
             ("interact", json!({"units":1.5})),
         ] {
             assert_eq!(

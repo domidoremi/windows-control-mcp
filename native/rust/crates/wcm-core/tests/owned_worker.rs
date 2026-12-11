@@ -41,15 +41,25 @@ mod windows_test {
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-        GetMessageW, GetWindowThreadProcessId, HMENU, MSG, RegisterClassW, SW_MINIMIZE,
-        SW_SHOWNOACTIVATE, SetWindowTextW, ShowWindow, TranslateMessage, WM_COMMAND, WM_PAINT,
-        WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetCursorPos, GetDlgItem,
+        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HMENU, LB_ADDSTRING,
+        LB_GETCURSEL, LB_GETTOPINDEX, LBS_NOTIFY, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, SW_MINIMIZE, SW_SHOWNOACTIVATE, SendMessageTimeoutW, SendMessageW,
+        SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_COMMAND, WM_GETTEXT,
+        WM_PAINT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{BOOL, PCWSTR};
 
     const TITLE: &str = "Wcm owned worker fixture ready";
     const CLICKED: &str = "Wcm owned worker fixture clicked";
+    const EDIT_ID: i32 = 78;
+    const LIST_ID: i32 = 79;
+    const READ_ONLY_ID: i32 = 80;
+    const EDIT_INITIAL: &str = "Initial owned text";
+    const EDIT_VALUE: &str = "Owned value 中文";
+    const READ_ONLY_VALUE: &str = "Read-only owned text";
+    const SELECTED_INDEX: isize = 2;
 
     fn call(runtime: &Runtime, args: Value) -> Value {
         Value::Object(runtime.run_tool("isolation.session", &args))
@@ -134,6 +144,81 @@ mod windows_test {
             unsafe { CloseDesktop(self.0) }.unwrap();
             self.0 = HDESK::default();
         }
+
+        fn child(&self, parent: HWND, expected_pid: u32, id: i32) -> HWND {
+            let hwnd = unsafe { GetDlgItem(Some(parent), id) }.unwrap();
+            let mut pid = 0;
+            let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            assert_ne!(thread_id, 0);
+            assert_eq!(
+                pid, expected_pid,
+                "Readback is limited to the owned fixture."
+            );
+            hwnd
+        }
+
+        fn text(&self, parent: HWND, expected_pid: u32, id: i32) -> String {
+            let hwnd = self.child(parent, expected_pid, id);
+            let mut buffer = [0u16; 256];
+            let length = read_message(
+                hwnd,
+                WM_GETTEXT,
+                WPARAM(buffer.len()),
+                LPARAM(buffer.as_mut_ptr() as isize),
+            );
+            assert!(
+                length < buffer.len(),
+                "Fixture text must fit the bounded readback."
+            );
+            String::from_utf16(&buffer[..length]).unwrap()
+        }
+
+        fn list_state(&self, parent: HWND, expected_pid: u32) -> (isize, isize) {
+            let hwnd = self.child(parent, expected_pid, LIST_ID);
+            (
+                read_message(hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)) as isize,
+                read_message(hwnd, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)) as isize,
+            )
+        }
+    }
+
+    fn read_message(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> usize {
+        let mut result = 0;
+        let completed = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                message,
+                wp,
+                lp,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1_000,
+                Some(&mut result),
+            )
+        };
+        assert_ne!(completed.0, 0, "Owned fixture readback must complete.");
+        result
+    }
+
+    fn semantic_evidence(result: &Value) -> Value {
+        let data = if result["ok"] == json!(true) {
+            &result["data"]
+        } else {
+            &result["evidence"]
+        };
+        json!({
+            "dispatched":data["dispatched"],
+            "dispatchStage":data["workerResult"]["dispatchStage"],
+            "lastDispatchPrimitive":data["workerResult"]["lastDispatchPrimitive"],
+            "primitiveAcknowledgements":data["dispatchPrimitiveAcknowledgements"],
+            "workerNativeRoute":data["workerNativeRoute"],
+            "providerVerified":data["verified"],
+            "foregroundPreserved":data["foregroundPreserved"],
+            "cursorPreserved":data["cursorPreserved"],
+            "windowStateChanged":data["workerResult"]["windowStateChanged"],
+            "preDispatchWindowIdentityVerified":data["preDispatchWindowIdentityVerified"],
+            "postDispatchWindowIdentityVerified":data["postDispatchWindowIdentityVerified"],
+            "workerSessionObservationReason":data["workerResult"]["sessionObservationReason"],
+        })
     }
 
     impl Drop for FixtureDesktop {
@@ -222,7 +307,7 @@ mod windows_test {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|window| window["title"] == json!(TITLE))
+                .find(|window| window["title"] == json!(TITLE) && window["visible"] == json!(true))
             {
                 break target["windowHandleHash"].as_str().unwrap().to_string();
             }
@@ -451,6 +536,118 @@ mod windows_test {
             recovery_stable["data"]["visualChangeObserved"],
             json!(false)
         );
+        let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
+        let initial_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
+        assert_eq!(initial_value, EDIT_INITIAL);
+        let edit_found = good(
+            &runtime,
+            json!({
+                "action":"find","sessionId":id,"windowHandleHash":hash,
+                "selectors":{"controlType":"Edit","automationId":EDIT_ID.to_string()}
+            }),
+        );
+        let edit_selectors = json!({
+            "controlType":"Edit","automationId":EDIT_ID.to_string(),
+            "runtimeIdHash":edit_found["data"]["workerResult"]["target"]["runtimeIdHash"],
+        });
+        let set_value = good(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"setValue","selectors":edit_selectors,"text":EDIT_VALUE
+            }),
+        );
+        assert_eq!(set_value["data"]["dispatched"], json!(true));
+        assert_eq!(set_value["data"]["verified"], json!(false));
+        let written_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
+        assert_eq!(written_value, EDIT_VALUE);
+        let clear_value = good(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"setValue","selectors":edit_selectors,"text":""
+            }),
+        );
+        assert_eq!(clear_value["data"]["dispatched"], json!(true));
+        assert_eq!(clear_value["data"]["verified"], json!(false));
+        let cleared_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
+        assert_eq!(cleared_value, "");
+
+        let list_found = good(
+            &runtime,
+            json!({
+                "action":"find","sessionId":id,"windowHandleHash":hash,
+                "selectors":{"controlType":"List","automationId":LIST_ID.to_string()}
+            }),
+        );
+        let list_selectors = json!({
+            "controlType":"List","automationId":LIST_ID.to_string(),
+            "runtimeIdHash":list_found["data"]["workerResult"]["target"]["runtimeIdHash"],
+        });
+        let selection_before = desktop.list_state(hwnd, fixture_pid);
+        assert_eq!(selection_before.0, -1);
+        let selected = good(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"select","selectors":list_selectors,"text":"Item 02"
+            }),
+        );
+        assert_eq!(selected["data"]["dispatched"], json!(true));
+        assert_eq!(selected["data"]["verified"], json!(false));
+        let selection_after = desktop.list_state(hwnd, fixture_pid);
+        assert_eq!(selection_after.0, SELECTED_INDEX);
+        let scrolled = good(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"scroll","selectors":list_selectors,"direction":"down","units":2
+            }),
+        );
+        assert_eq!(scrolled["data"]["dispatched"], json!(true));
+        assert_eq!(scrolled["data"]["verified"], json!(false));
+        let scroll_after = desktop.list_state(hwnd, fixture_pid);
+        assert!(
+            scroll_after.1 > selection_after.1,
+            "Expected downward scroll: before={selection_after:?}, after={scroll_after:?}"
+        );
+        assert_eq!(scroll_after.0, SELECTED_INDEX);
+
+        let semantic_frame = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(semantic_frame["data"]["visualChangeObserved"], json!(true));
+        let read_only_before = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
+        assert_eq!(read_only_before, READ_ONLY_VALUE);
+        let read_only_failure = call(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"setValue","text":EDIT_VALUE,
+                "selectors":{"controlType":"Edit","automationId":READ_ONLY_ID.to_string()}
+            }),
+        );
+        assert_eq!(read_only_failure["ok"], json!(false));
+        assert_eq!(
+            read_only_failure["error"]["code"],
+            json!("intrusive_fallback_required")
+        );
+        assert_eq!(read_only_failure["evidence"]["dispatched"], json!(false));
+        assert_eq!(
+            read_only_failure["evidence"]["dispatchPrimitiveAttempts"],
+            json!(0)
+        );
+        let read_only_after = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
+        assert_eq!(read_only_after, read_only_before);
+        let failed_semantic_stable = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(
+            failed_semantic_stable["data"]["visualChangeObserved"],
+            json!(false)
+        );
         desktop.close();
         let closed = good(&runtime, json!({"action":"close","sessionId":id}));
         assert_eq!(closed["data"]["closed"], json!(true));
@@ -466,6 +663,28 @@ mod windows_test {
         let foreground_after = unsafe { GetForegroundWindow() }.0 as isize;
         let mut cursor_after = POINT::default();
         unsafe { GetCursorPos(&mut cursor_after) }.unwrap();
+        let semantic_checks = json!({
+            "setValue":semantic_evidence(&set_value),
+            "setValueObservedText":written_value,
+            "setValueChangeObserved":initial_value != written_value,
+            "setValueExpectedResultVerified":written_value == EDIT_VALUE,
+            "clearValue":semantic_evidence(&clear_value),
+            "clearValueChangeObserved":written_value != cleared_value,
+            "clearValueExpectedResultVerified":cleared_value.is_empty(),
+            "select":semantic_evidence(&selected),
+            "selectionIndexBefore":selection_before.0,"selectionIndexAfter":selection_after.0,
+            "selectionChangeObserved":selection_before.0 != selection_after.0,
+            "selectionExpectedResultVerified":selection_after.0 == SELECTED_INDEX,
+            "scroll":semantic_evidence(&scrolled),
+            "scrollTopIndexBefore":selection_after.1,"scrollTopIndexAfter":scroll_after.1,
+            "scrollChangeObserved":selection_after.1 != scroll_after.1,
+            "scrollExpectedDirectionVerified":scroll_after.1 > selection_after.1,
+            "semanticFrameChangeObserved":semantic_frame["data"]["visualChangeObserved"],
+            "readOnlyFailure":semantic_evidence(&read_only_failure),
+            "readOnlyFailureCode":read_only_failure["error"]["code"],
+            "readOnlyValuePreserved":read_only_before == read_only_after,
+            "failedSemanticStableFrameChangeObserved":failed_semantic_stable["data"]["visualChangeObserved"],
+        });
         println!(
             "owned-worker-ipc-acceptance={}",
             json!({
@@ -492,6 +711,7 @@ mod windows_test {
                 "recoveryVisualChangeObserved":recovered["data"]["visualChangeObserved"],
                 "recoveryStableFrameChangeObserved":recovery_stable["data"]["visualChangeObserved"],
                 "recoveryGreenMarkerPixels":recovery_green,
+                "semanticChecks":semantic_checks,
                 "workerSessionObservation":invoked["data"]["workerResult"]["sessionObservationReason"],
                 "foregroundBefore":foreground_before,"foregroundAfter":foreground_after,
                 "cursorBefore":[cursor_before.x,cursor_before.y],"cursorAfter":[cursor_after.x,cursor_after.y],
@@ -607,6 +827,71 @@ mod windows_test {
             )
         }
         .unwrap();
+        let edit_class: Vec<u16> = "EDIT".encode_utf16().chain(Some(0)).collect();
+        for (id, text, y, extra_style) in [
+            (EDIT_ID, EDIT_INITIAL, 88, WINDOW_STYLE(0)),
+            (
+                READ_ONLY_ID,
+                READ_ONLY_VALUE,
+                124,
+                WINDOW_STYLE(ES_READONLY as u32),
+            ),
+        ] {
+            let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    PCWSTR(edit_class.as_ptr()),
+                    PCWSTR(text.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | extra_style,
+                    16,
+                    y,
+                    144,
+                    28,
+                    Some(hwnd),
+                    Some(HMENU(id as usize as *mut _)),
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+        }
+        let list_class: Vec<u16> = "LISTBOX".encode_utf16().chain(Some(0)).collect();
+        let list = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR(list_class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
+                180,
+                72,
+                140,
+                96,
+                Some(hwnd),
+                Some(HMENU(LIST_ID as usize as *mut _)),
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        for index in 0..40 {
+            let text: Vec<u16> = format!("Item {index:02}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            assert_eq!(
+                unsafe {
+                    SendMessageW(
+                        list,
+                        LB_ADDSTRING,
+                        None,
+                        Some(LPARAM(text.as_ptr() as isize)),
+                    )
+                }
+                .0,
+                index
+            );
+        }
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         let mut message = MSG::default();
         loop {
