@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.23`。
+Cargo 工作区版本：`0.10.24`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -214,7 +214,11 @@ Smoke 的 `--server-bin` 必须只使用所给文件。路径缺失、不可读�
 
 每个 smoke MCP 客户端仅持有一个短生命周期 I/O 线程和一槽命令队列。请求写入与响应等待默认使用 120000 ms 截止时间；响应行预算为 16 MiB，包含存在的分隔符，最多额外读取一个哨兵字节到行缓冲。超时、EOF、读取、JSON 或 ID 失败必须停止 transport，拒绝后续请求且不重放。错误保留 method／ID、`requestQueued`、`requestWrittenAtFailure`、清理后的 `requestWritten`、`responseReceived`、`requestOutcomeUnknown` 与清理证据。请求完整写入不证明应用已处理或预期结果生效。
 
-正常 MCP 清理断开队列，给予 250 ms 自然退出宽限；异常清理不等待宽限。保留子进程的终止／退出观测与 I/O 线程释放共用五秒观测预算，分别保留终止确认、退出查询／终止失败及线程 panic。`core` 与 `win32-fixture` 新增显式 `mcp.shutdown` 步骤，清理未观测完成时必须失败；当前步骤数为 11 和 6。这些证据仅覆盖保留句柄的子进程，不证明 Cargo 后代已退出。无 GUI 的受控 stdio 回归覆盖连续两次匹配回包、静默／部分行超时、EOF、错误 JSON 和错误 ID；不验证应用效果或前台／光标保持。
+正常 MCP 清理断开队列，给予 250 ms 自然退出宽限；异常清理不等待宽限。保留子进程的终止／退出观测与 I/O 线程释放共用五秒观测预算，并报告保留的 `processId`；分别保留终止确认、退出查询／终止失败及线程 panic。`core` 与 `win32-fixture` 包含显式 `mcp.shutdown` 步骤，清理未观测完成时必须失败；成功路径步骤数为 11 和 13。这些证据仅覆盖保留句柄的子进程，不证明 Cargo 后代已退出。无 GUI 的受控 stdio 回归覆盖连续两次匹配回包、静默／部分行超时、EOF、错误 JSON 和错误 ID；不验证应用效果或前台／光标保持。
+
+`win32-fixture` 在服务初始化后创建自有非激活目标及其 owned 遮挡窗口，独立检查 owner 关系、矩形包含、直接 Z 序邻居及目标进程／句柄身份。前后截图必须采用可靠、限定目标的 WGC 或显式 PrintWindow 路由，交付可解码且尺寸一致的内联 PNG，并出现夹具预期的标记颜色转换。UIA 调用确认、夹具按钮处理回执、重新读取预期 Button Name 与预期像素转换分为独立步骤；仅后续观测验证合成夹具的预期结果。报告保留路由、派发、最小化状态、前台／光标和降级元数据，不重复 PNG 数据。必须明确保留 `verificationScope="synthetic-win32-button-name-and-marker"`、`realApplicationAcceptancePerformed=false` 与 `strictSessionAcceptancePerformed=false`；夹具报告通过不证明严格会话保持或任意应用兼容性。
+
+夹具仅持有一个 stdout 读取线程、四槽信号队列，信号行上限 4096 字节、等待期限五秒；清理先断开队列，再复用有界进程／线程清理。初始化后的失败保留已完成步骤与失败的 `win32.failure`，`ok=false` 报告返回退出码 1。清理先在夹具存活时尝试停止 MCP，再独立停止夹具；MCP 清理失败不得阻止夹具清理。Runtime 清理要求目录准备成功且进程清理已观测完成，只预检普通的自有 `screenshots/shot_*.png` 产物，不递归删除目录树；未知条目必须保留并使清理失败。进程清理未完成时，空 Runtime 目录也必须缓存保留结果，`Drop` 不得随后删除。准备失败返回 `runtimePrepared=false`、`cleanupAttempted=false`、`runtimeRemoved=false` 与 `cleanupReason="runtime_not_prepared"`，不得删除既有目录或报告其已移除。
 
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 
