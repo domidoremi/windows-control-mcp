@@ -8,6 +8,46 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::{Runtime, SCREENSHOT_MIN_INTERVAL_MS, extract_xy};
 
+fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
+    let mut evidence = JsonObject::new();
+    evidence.insert("provider".to_string(), json!("windows-rust"));
+    evidence.insert("mode".to_string(), json!("rust-win32"));
+    evidence.insert("hostTransport".to_string(), json!("in-process"));
+    evidence.insert("nativeRuntime".to_string(), json!("rust"));
+    evidence.insert("nativeHostRoute".to_string(), json!(true));
+    for key in [
+        "route",
+        "captureMethod",
+        "captureReliable",
+        "backgroundSafe",
+        "degradedReason",
+        "intrusiveFallbackRequired",
+        "foregroundPreserved",
+        "cursorPreserved",
+        "sessionObservationReason",
+        "windowMinimizedBefore",
+        "windowMinimizedAfter",
+        "windowStateChanged",
+        "minimizedStrategy",
+        "wokeFromMinimized",
+        "minimizedWakeAttempted",
+        "minimizedWakeApplied",
+        "zOrderLowered",
+        "wakeZOrderAtBottom",
+        "wakeZOrderObservationScope",
+        "wakeForegroundPreserved",
+        "wakeError",
+        "captureStage",
+        "wgcError",
+        "wgcRuntimeLifetime",
+    ] {
+        if let Some(value) = payload.get(key) {
+            evidence.insert(key.to_string(), value.clone());
+        }
+    }
+    evidence
+}
+
 impl Runtime {
     pub(super) fn window_list(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
         let limit = args
@@ -448,38 +488,8 @@ impl Runtime {
                         json!(BASE64_STANDARD.encode(&bytes)),
                     );
                 }
-                let mut ev = JsonObject::new();
-                ev.insert("provider".to_string(), json!("windows-rust"));
-                ev.insert("mode".to_string(), json!("rust-win32"));
-                ev.insert("hostTransport".to_string(), json!("in-process"));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                ev.insert("nativeHostRoute".to_string(), json!(true));
-                for key in [
-                    "route",
-                    "captureMethod",
-                    "captureReliable",
-                    "backgroundSafe",
-                    "degradedReason",
-                    "intrusiveFallbackRequired",
-                    "foregroundPreserved",
-                    "cursorPreserved",
-                    "sessionObservationReason",
-                    "windowStateChanged",
-                    "wokeFromMinimized",
-                    "minimizedWakeAttempted",
-                    "minimizedWakeApplied",
-                    "zOrderLowered",
-                    "wakeForegroundPreserved",
-                    "wakeError",
-                    "captureStage",
-                    "wgcError",
-                    "wgcRuntimeLifetime",
-                ] {
-                    if let Some(v) = payload.get(key) {
-                        ev.insert(key.to_string(), v.clone());
-                    }
-                }
-                success(tool, started_at, payload, ev)
+                let evidence = window_capture_evidence(&payload);
+                success(tool, started_at, payload, evidence)
             }
             Err(err) => self.windows_provider_failure(
                 tool,
@@ -488,5 +498,61 @@ impl Runtime {
                 "Verify the target window handle with window.list and retry.",
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_evidence_keeps_final_state_and_wake_diagnostics_without_pixels() {
+        let source = json!({
+            "route":"none",
+            "captureReliable":false,
+            "backgroundSafe":false,
+            "minimizedStrategy":"background_wake",
+            "minimizedWakeAttempted":true,
+            "minimizedWakeApplied":true,
+            "wokeFromMinimized":true,
+            "windowMinimizedBefore":true,
+            "windowMinimizedAfter":null,
+            "windowStateChanged":null,
+            "zOrderLowered":true,
+            "wakeZOrderAtBottom":false,
+            "wakeZOrderObservationScope":"non_topmost_top_level_snapshot",
+            "wakeForegroundPreserved":null,
+            "wakeError":"Controlled final wake observation.",
+            "foregroundPreserved":true,
+            "cursorPreserved":true,
+            "pngBase64":"controlled pixels",
+            "path":"controlled.png",
+        });
+        let evidence = window_capture_evidence(source.as_object().unwrap());
+        let expected = json!({
+            "provider":"windows-rust",
+            "mode":"rust-win32",
+            "hostTransport":"in-process",
+            "nativeRuntime":"rust",
+            "nativeHostRoute":true,
+            "route":"none",
+            "captureReliable":false,
+            "backgroundSafe":false,
+            "minimizedStrategy":"background_wake",
+            "minimizedWakeAttempted":true,
+            "minimizedWakeApplied":true,
+            "wokeFromMinimized":true,
+            "windowMinimizedBefore":true,
+            "windowMinimizedAfter":null,
+            "windowStateChanged":null,
+            "zOrderLowered":true,
+            "wakeZOrderAtBottom":false,
+            "wakeZOrderObservationScope":"non_topmost_top_level_snapshot",
+            "wakeForegroundPreserved":null,
+            "wakeError":"Controlled final wake observation.",
+            "foregroundPreserved":true,
+            "cursorPreserved":true,
+        });
+        assert_eq!(json!(evidence), expected);
     }
 }

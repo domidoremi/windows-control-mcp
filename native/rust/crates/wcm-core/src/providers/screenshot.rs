@@ -325,8 +325,9 @@ mod imp {
             if let Some(source) = self.print_window_source_dimensions {
                 attach_print_window_source_dimensions(&mut evidence, source, (self.width, self.height));
             }
-            attach_memory_window_state(
-                &mut evidence, self.window_minimized_before, self.window_minimized_after
+            attach_capture_window_state(
+                &mut evidence, self.window_minimized_before, self.window_minimized_after,
+                MinimizedStrategy::ReportOnly,
             );
             self.session_observation.attach(&mut evidence, true);
             evidence
@@ -341,13 +342,14 @@ mod imp {
         }
     }
 
-    fn attach_memory_window_state(
+    fn attach_capture_window_state(
         payload: &mut JsonObject, before: Option<bool>, after: Option<bool>,
+        strategy: MinimizedStrategy,
     ) {
         payload.insert("windowMinimizedBefore".to_string(), json!(before));
         payload.insert("windowMinimizedAfter".to_string(), json!(after));
         payload.insert("windowStateChanged".to_string(), json!(before.zip(after).map(|(a, b)| a != b)));
-        payload.insert("minimizedStrategy".to_string(), json!("report_only"));
+        payload.insert("minimizedStrategy".to_string(), json!(strategy.as_str()));
     }
 
     fn print_window_bounds(outer: dpi::ScreenRect) -> Result<NormalizedBounds, ProviderError> {
@@ -608,7 +610,9 @@ mod imp {
         error.payload.insert("observationCompleted".to_string(), json!(false));
         error.payload.insert("observationStatus".to_string(), json!("unavailable"));
         error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-        attach_memory_window_state(&mut error.payload, minimized_before, minimized_after);
+        attach_capture_window_state(
+            &mut error.payload, minimized_before, minimized_after, MinimizedStrategy::ReportOnly,
+        );
         let provider_safe = error.payload.get("backgroundSafe").and_then(serde_json::Value::as_bool).unwrap_or(true);
         observation.attach(&mut error.payload, provider_safe);
     }
@@ -889,9 +893,22 @@ mod imp {
         options: CaptureOptions,
     ) -> Result<JsonObject, ProviderError> {
         let before = SessionSnapshot::capture();
+        let minimized_before = is_window_minimized(window_handle_hash);
         let mut wake = None;
-        let mut result = screenshot_capture_impl(window_handle_hash, output_path, options, &mut wake);
+        let result = screenshot_capture_impl(window_handle_hash, output_path, options, &mut wake);
+        let minimized_after = is_window_minimized(window_handle_hash);
         let observation = SessionSnapshot::capture().observation_since(before);
+        finish_file_capture(result, options, minimized_before, minimized_after, observation, wake)
+    }
+
+    fn finish_file_capture(
+        mut result: Result<JsonObject, ProviderError>,
+        options: CaptureOptions,
+        minimized_before: Option<bool>,
+        minimized_after: Option<bool>,
+        observation: SessionObservation,
+        wake: Option<BackgroundWakeOutcome>,
+    ) -> Result<JsonObject, ProviderError> {
         let payload = match &mut result {
             Ok(payload) => payload,
             Err(err) => &mut err.payload,
@@ -899,15 +916,20 @@ mod imp {
         payload.entry("route".to_string()).or_insert(json!("none"));
         payload.entry("captureReliable".to_string()).or_insert(json!(false));
         payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
-        payload.entry("minimizedStrategy".to_string()).or_insert(json!(options.minimized_strategy.as_str()));
-        payload.entry("windowStateChanged".to_string()).or_insert(json!(false));
         payload.entry("wokeFromMinimized".to_string()).or_insert(json!(false));
         payload.entry("minimizedWakeAttempted".to_string()).or_insert(json!(false));
-        if let Some(wake) = wake {
+        payload.entry("minimizedWakeApplied".to_string()).or_insert(json!(false));
+        if let Some(wake) = &wake {
             wake.attach(payload);
         }
+        // An applied wake is historical evidence; the target can change again
+        // during capture. Missing final samples must not fabricate no change.
+        attach_capture_window_state(
+            payload, minimized_before, minimized_after, options.minimized_strategy,
+        );
         let route_safe = payload.get("backgroundSafe").and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(true)
+            && wake.as_ref().is_none_or(BackgroundWakeOutcome::safe_to_continue);
         observation.attach(payload, route_safe);
         result
     }
@@ -1203,13 +1225,131 @@ mod imp {
                 && err.payload.get("cursorPreserved") == Some(&json!(true));
             assert_eq!(err.payload.get("backgroundSafe"), Some(&json!(observed_preserved)));
             assert_eq!(err.payload.get("route"), Some(&json!("none")));
-            assert_eq!(err.payload.get("windowStateChanged"), Some(&json!(false)));
+            assert_eq!(err.payload.get("windowMinimizedBefore"), Some(&serde_json::Value::Null));
+            assert_eq!(err.payload.get("windowMinimizedAfter"), Some(&serde_json::Value::Null));
+            assert_eq!(err.payload.get("windowStateChanged"), Some(&serde_json::Value::Null));
             assert_eq!(err.payload.get("wokeFromMinimized"), Some(&json!(false)));
+            assert_eq!(err.payload.get("minimizedWakeApplied"), Some(&json!(false)));
             assert_eq!(
                 err.payload.get("degradedReason"),
                 Some(&json!("target_not_found"))
             );
             assert_eq!(err.payload.get("fallbackRequired"), Some(&json!(true)));
+        }
+
+        fn applied_file_wake() -> BackgroundWakeOutcome {
+            BackgroundWakeOutcome {
+                was_minimized: true,
+                still_minimized: false,
+                foreground_preserved: Some(true),
+                applied: true,
+                z_order_lowered: true,
+                z_order_at_bottom: Some(true),
+                error: None,
+            }
+        }
+
+        #[test]
+        fn file_capture_reports_final_samples_separately_from_applied_wake() {
+            for (after, expected_change) in [
+                (Some(false), json!(true)),
+                (Some(true), json!(false)),
+                (None, serde_json::Value::Null),
+            ] {
+                for failed in [false, true] {
+                    let payload = json!({
+                        "route":"print-window",
+                        "captureReliable":!failed,
+                        "backgroundSafe":true,
+                        "windowStateChanged":true,
+                        "wgcError":"Controlled WGC failure",
+                        "degradedReason":"wgc_unavailable_used_print_window",
+                    }).as_object().cloned().unwrap();
+                    let original = if failed {
+                        Err(ProviderError::new(
+                            "provider_unavailable", "Controlled late PNG failure.", payload,
+                        ))
+                    } else {
+                        Ok(payload)
+                    };
+                    let result = finish_file_capture(
+                        original,
+                        CaptureOptions {
+                            minimized_strategy: MinimizedStrategy::BackgroundWake,
+                            ..Default::default()
+                        },
+                        Some(true),
+                        after,
+                        SessionObservation {
+                            foreground_preserved: Some(true),
+                            cursor_preserved: Some(true),
+                        },
+                        Some(applied_file_wake()),
+                    );
+                    let payload = match &result {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            assert_eq!(error.code, "provider_unavailable");
+                            assert_eq!(error.message, "Controlled late PNG failure.");
+                            &error.payload
+                        }
+                    };
+                    assert_eq!(result.is_err(), failed);
+                    assert_eq!(payload["route"], json!("print-window"));
+                    assert_eq!(payload["captureReliable"], json!(!failed));
+                    assert_eq!(payload["wgcError"], json!("Controlled WGC failure"));
+                    assert_eq!(payload["minimizedStrategy"], json!("background_wake"));
+                    assert_eq!(payload["minimizedWakeApplied"], json!(true));
+                    assert_eq!(payload["wokeFromMinimized"], json!(true));
+                    assert_eq!(payload["windowMinimizedBefore"], json!(true));
+                    assert_eq!(payload["windowMinimizedAfter"], json!(after));
+                    assert_eq!(payload["windowStateChanged"], expected_change);
+                    assert_eq!(payload["wakeZOrderAtBottom"], json!(true));
+                    assert_eq!(payload["foregroundPreserved"], json!(true));
+                    assert_eq!(payload["cursorPreserved"], json!(true));
+                }
+            }
+        }
+
+        #[test]
+        fn file_capture_keeps_missing_samples_unknown_and_native_unsafe_state() {
+            let mut wake = applied_file_wake();
+            wake.foreground_preserved = None;
+            wake.error = Some("Controlled missing foreground sample.".to_string());
+            for (provider_safe, outcome) in [
+                (false, None),
+                (true, Some(wake)),
+            ] {
+                let captured = finish_file_capture(
+                    Ok(json!({"route":"wgc-d3d11","backgroundSafe":provider_safe})
+                        .as_object().cloned().unwrap()),
+                    CaptureOptions {
+                        minimized_strategy: MinimizedStrategy::BackgroundWake,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(false),
+                    SessionObservation {
+                        foreground_preserved: Some(true),
+                        cursor_preserved: Some(true),
+                    },
+                    outcome,
+                ).unwrap();
+                assert_eq!(captured["windowMinimizedBefore"], serde_json::Value::Null);
+                assert_eq!(captured["windowMinimizedAfter"], json!(false));
+                assert_eq!(captured["windowStateChanged"], serde_json::Value::Null);
+                assert_eq!(captured["backgroundSafe"], json!(false));
+                assert_eq!(captured["foregroundPreserved"], json!(true));
+                assert_eq!(captured["cursorPreserved"], json!(true));
+                if provider_safe {
+                    assert_eq!(captured["minimizedWakeApplied"], json!(true));
+                    assert_eq!(captured["wakeForegroundPreserved"], serde_json::Value::Null);
+                    assert_eq!(
+                        captured["wakeError"],
+                        json!("Controlled missing foreground sample."),
+                    );
+                }
+            }
         }
     }
 }
