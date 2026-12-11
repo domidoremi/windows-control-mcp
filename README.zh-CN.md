@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.17`。
+Cargo 工作区版本：`0.10.18`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -102,7 +102,7 @@ Cargo 工作区版本：`0.10.17`。
 - `route="win32-owned-desktop"` 分别报告 `requestSubmitted`、原语尝试／确认、`processCreationSucceeded`、`processResumeAcknowledged` 与 `processAdmissionVerified`。启动不等待 GUI 窗口，返回 `expectedDesktopObserved=null`。`inspect` 使用保留的桌面句柄调用 `EnumDesktopWindows`，读取每个窗口的进程／线程身份并独立确认自有 Job 成员。`expectedDesktopObserved=true` 的范围为 `enumerated-owned-windows`；没有观测到窗口时保持未知，不返回已确认的不属于。窗口哈希带有 `windowHandleScope="owned-desktop-session-only"`，不得导入普通桌面工具。
 - `capture`、`find`、`interact` 要求同一会话 inspect 返回的十六位窗口哈希。父进程检查自有桌面与 Job，Worker 在原生操作前后检查 PID、线程 ID、进程创建时间与 Job 成员。后置身份检查失败保留已完成投递和唤醒证据、移除 PNG 像素、将已有捕获标记为不可靠，并使最终窗口状态保持未知。`route="win32-owned-desktop-worker"`、`workerRequestSubmitted`、`workerRequestCompleted`、`workerNativeRoute`、可选 `captureRoute` 和完整 `workerResult` 区分代理完成与原生工作。应用结果保持 `verified=false`；原语已投递或帧变化不验证预期应用结果。
 - `capture` 复用目标窗口 WGC＋D3D11 与显式 `PrintWindow` 回退，接受默认 `minimizedStrategy=report_only` 或显式 `background_wake`。默认策略不得改变最小化状态。每幅四字节紧密像素平面上限 64 MiB，PNG 编码上限 16 MiB。默认 `includePixels=false`；开启时返回 `workerResult.pngBase64`，摘要证据不重复图片。宽、高与 RGBA 字节共同生成 `frameHash`；首帧 `visualChangeObserved=null`。Worker 生命周期内最多保留十六个目标／进程／线程身份的上一帧哈希。哈希变化仅表示观测到帧变化，不证明新鲜度或预期结果。
-- 显式 Worker 唤醒请求非激活的 `SW_SHOWNOACTIVATE` 和 `SetWindowPos(HWND_BOTTOM)`。截图要求观测到窗口已恢复、降序 API 确认（`zOrderLowered`）、`wakeZOrderAtBottom=true` 以及 Worker 前台明确保持。`GetWindow(GW_HWNDLAST)` 配合 `WINDOWINFO` 采样目标是否为非置顶顶层窗口的最底部，`wakeZOrderObservationScope=non_topmost_top_level_snapshot` 标明端点范围，不证明连续 Z 序稳定。调用失败、位置读回为 false／未知、前台未知／变化，必须返回 `minimized_wake_failed` 并阻止截图，即使恢复已经应用。普通目标截图和后台消息复用同一唤醒门控。Worker 唤醒／截图前检查租约，合成等待受 50 ms 和剩余 TTL 上限约束，唤醒后在截图前复验身份。成功与失败保留 `minimizedWakeAttempted/Applied`、`wokeFromMinimized`、`zOrderLowered`、`wakeZOrderAtBottom` 及其范围、`wakeForegroundPreserved`、可选 `wakeError` 及最终 `windowMinimizedBefore/After`／`windowStateChanged`；缺少样本返回 `null`。capture 的输入投递计数保持零，唤醒字段独立报告窗口状态操作。不自动重新最小化、激活、切换桌面或重放。已完成 Worker 回执在 `lastOperation` 保留唤醒／状态／捕获观测，包括失败。较晚的租约、降序、PNG 和身份失败必须保留已经应用的恢复。
+- 显式 Worker 唤醒请求非激活的 `SW_SHOWNOACTIVATE` 和 `SetWindowPos(HWND_BOTTOM)`。截图要求观测到窗口已恢复、降序 API 确认（`zOrderLowered`）、Worker 前台明确保持，以及 `wakeZOrderAtBottom=true`，或同时满足 `wakeZOrderAtBottom=false` 与 `wakeZOrderAboveShell=true`。`GetWindow(GW_HWNDLAST)` 配合 `WINDOWINFO` 保留非置顶顶层窗口的绝对底部采样。第二条路径另要求最末句柄等于实际 `GetShellWindow()` 句柄、目标的下一窗口为该 Shell、Shell 的上一窗口为目标；不得按类名推断位置、忽略任意窗口或移动 Shell。`wakeZOrderBoundary` 返回 `absolute_bottom`、`immediate_shell_predecessor` 或 `unconfirmed`；`wakeZOrderObservationScope=non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot` 标明端点拓扑，不证明连续 Z 序稳定。绝对采样未知时不得通过第二条路径。调用失败、位置未确认、前台未知／变化，必须返回 `minimized_wake_failed` 并阻止截图，即使恢复已经应用。普通目标截图和后台消息复用同一唤醒门控。Worker 唤醒／截图前检查租约，合成等待受 50 ms 和剩余 TTL 上限约束，唤醒后在截图前复验身份。成功与失败保留 `minimizedWakeAttempted/Applied`、`wokeFromMinimized`、`zOrderLowered`、两项 Z 序采样及其边界／范围、`wakeForegroundPreserved`、可选 `wakeError` 及最终 `windowMinimizedBefore/After`／`windowStateChanged`；缺少样本返回 `null`。capture 的输入投递计数保持零，唤醒字段独立报告窗口状态操作。不自动重新最小化、激活、切换桌面或重放。已完成 Worker 回执在 `lastOperation` 保留唤醒／状态／捕获观测，包括失败。较晚的租约、降序、PNG 和身份失败必须保留已经应用的恢复。
 - Worker 将帧预算传入原生捕获。WGC 在创建帧池前检查 item 尺寸，在 staging 纹理／RGBA 分配前检查实际 `ContentSize`；`PrintWindow` 在 DIB／重采样分配前分别检查物理输出和目标原生尺寸。WGC 的类型化预算拒绝必须返回 `budget_exceeded`，不得尝试 `PrintWindow`。失败保留 `captureStage`、`captureFrameDimensions`、`captureFrameByteCount`、`captureFrameByteBudget`、`overBudgetFrameAllocationAttempted=false` 和会话／窗口观测；WGC 预算拒绝返回 `printWindowFallbackAttempted=false`。Worker 捕获成功报告实际 RGBA 字节数和预算。紧密像素平面上限不等同于总进程内存、驱动行填充或全部 GPU 分配上限。
 - 增量观察必须在完整成功、可靠捕获、所请求 PNG 编码完成、后置窗口身份确认后才提交目标哈希。捕获失败仅清除对应目标／进程／线程基线（`baselineReset`），返回 `observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null`。恢复时返回 `baseline_established`，不执行比较；后续捕获返回 `change_observed` 或 `no_change_observed`。PNG 失败保留原生捕获证据及 `pngEncodingCompleted=false`，不得推进基线。其他目标及有效身份的语义操作失败保持原有基线；前置／后置身份检查失效时，即使是语义操作，也清除对应基线。`preDispatchWindowIdentityVerified` 与 `postDispatchWindowIdentityVerified` 保留实际检查。这些观察不验证预期应用结果。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
@@ -185,6 +185,8 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+后台唤醒回归必须保留绝对底部未命中与未知采样，只有明确的绝对底部采样或实际 Shell 的精确相邻拓扑才可通过。小型非激活原生窗口检查恢复，并独立读取最末／下一／上一窗口句柄；不得以 `Progman` 类名匹配替代 Shell 身份。两条位置路径均未确认、降序失败或前台未知／变化时，仍必须阻止截图。普通 MCP 证据和自有 Worker 回执必须保留两项位置采样与选定边界，包括较晚失败。这些检查不证明连续 Z 序稳定、最小化新帧或真实应用验收。
 
 DOM-PNG 回归使用有界回环夹具和小文件，区分目标校验、请求写入前／后的传输失败、缺失数据、无效 Base64、无效／截断 PNG、目录失败和文件写入失败。有效首帧／文件往返及 Runtime 证据复制必须独立于 CDP 确认检查。PNG 解码回归要求首帧已可读取时仍必须具有完整流；共享模板解码保持相同要求。失败必须保留原始错误、已知解码帧元数据、未知原生窗口状态及会话样本，不重放。这些夹具不证明真实浏览器兼容性、最小化新帧或严格会话安全。
 
