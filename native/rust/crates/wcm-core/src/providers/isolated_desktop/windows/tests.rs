@@ -7,6 +7,240 @@ fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, Provide
     sessions.execute(value.as_object().unwrap())
 }
 
+fn run_queued(
+    registry: &mut Registry, request: Request, request_id: &str, deadline: Instant,
+) -> Result<JsonObject, ProviderError> {
+    let (sender, receive) = mpsc::sync_channel(4);
+    let (reply, result) = mpsc::sync_channel(1);
+    sender.try_send(Envelope {
+        request, request_id: request_id.to_string(), deadline, reply,
+    }).unwrap();
+    let envelope = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    let response = registry.handle(envelope.request, &envelope.request_id, envelope.deadline);
+    envelope.reply.send(response).unwrap();
+    result.recv_timeout(Duration::from_secs(3)).unwrap()
+}
+
+#[test]
+fn owned_manager_queue_expiration_prevents_create_and_retains_receipts() {
+    let mut registry = Registry::default();
+    let (sender, receive) = mpsc::sync_channel(4);
+    let deadline = Instant::now();
+    let mut replies = Vec::new();
+    for index in 0..4 {
+        let (reply, result) = mpsc::sync_channel(1);
+        sender.try_send(Envelope {
+            request: Request::Create {
+                id: format!("controlled-{index}"), ttl_ms: 60_000, memory_mib: 128,
+            },
+            request_id: format!("expired-{index}"), deadline, reply,
+        }).unwrap();
+        replies.push(result);
+    }
+    for (index, reply) in replies.into_iter().enumerate() {
+        let envelope = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = registry.handle(envelope.request, &envelope.request_id, envelope.deadline);
+        envelope.reply.send(result).unwrap();
+        let error = reply.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+        assert_eq!(error.code, "timeout");
+        assert_eq!(error.payload["action"], json!("create"));
+        assert_eq!(error.payload["sessionId"], json!(format!("controlled-{index}")));
+        assert_eq!(error.payload["requestId"], json!(format!("expired-{index}")));
+        assert_eq!(error.payload["requestSubmitted"], json!(true));
+        assert_eq!(error.payload["requestCompleted"], json!(true));
+        assert_eq!(error.payload["requestExecutionStarted"], json!(false));
+        assert_eq!(error.payload["requestExpiredBeforeExecution"], json!(true));
+        assert_eq!(error.payload["dispatched"], json!(false));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+        assert_eq!(error.payload["degradedReason"], json!("isolation_request_expired_before_execution"));
+        assert_eq!(error.payload["verified"], json!(false));
+        assert!(!error.payload.contains_key("desktopName"));
+        assert!(!error.payload.contains_key("cleanupReport"));
+    }
+    assert!(registry.sessions.is_empty());
+    assert!(registry.closed.is_empty());
+    let inspected = run_queued(
+        &mut registry, Request::Inspect { id: None }, "inspect-expired",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(inspected["activeSessionCount"], json!(0));
+    assert_eq!(inspected["closedReceiptCount"], json!(0));
+    assert_eq!(inspected["expiredRequestReceiptCount"], json!(4));
+    assert_eq!(inspected["maxExpiredRequestReceipts"], json!(MAX_EXPIRED_REQUEST_RECEIPTS));
+    for index in 0..4 {
+        let receipt = &inspected["expiredRequestReceipts"][format!("expired-{index}")];
+        assert_eq!(receipt["requestId"], json!(format!("expired-{index}")));
+        assert_eq!(receipt["errorCode"], json!("timeout"));
+        assert_eq!(receipt["requestCompleted"], json!(true));
+        assert_eq!(receipt["requestExecutionStarted"], json!(false));
+        assert_eq!(receipt["requestExpiredBeforeExecution"], json!(true));
+        assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(0));
+    }
+}
+
+#[test]
+fn owned_manager_queue_expiration_blocks_capture_without_wake_or_worker_submission() {
+    let mut registry = Registry::default();
+    for strategy in [MinimizedStrategy::ReportOnly, MinimizedStrategy::BackgroundWake] {
+        let request = Request::parse(json!({
+            "action":"capture", "sessionId":"controlled", "windowHandleHash":"0123456789abcdef",
+            "minimizedStrategy":strategy.as_str(),
+        }).as_object().unwrap()).unwrap();
+        let error = run_queued(
+            &mut registry, request, strategy.as_str(), Instant::now(),
+        ).unwrap_err();
+        assert_eq!(error.code, "timeout");
+        assert_eq!(error.payload["requestCompleted"], json!(true));
+        assert_eq!(error.payload["requestExecutionStarted"], json!(false));
+        assert_eq!(error.payload["requestExpiredBeforeExecution"], json!(true));
+        assert_eq!(error.payload["workerRequestSubmitted"], json!(false));
+        assert_eq!(error.payload["workerRequestCompleted"], json!(false));
+        assert_eq!(error.payload["workerCaptureObservationStage"], json!("not_submitted"));
+        assert_eq!(error.payload["minimizedStrategy"], json!(strategy.as_str()));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+        ] {
+            assert_eq!(error.payload[key], json!(false), "{key}");
+        }
+        assert_eq!(error.payload["captureRoute"], json!("none"));
+        assert_eq!(error.payload["captureReliable"], json!(false));
+        assert_eq!(error.payload["observationCompleted"], json!(false));
+        assert_eq!(error.payload["visualChangeObserved"], Value::Null);
+        assert_eq!(error.payload["verified"], json!(false));
+        for key in [
+            "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
+            "workerResult", "workerCleanup", "wgcCleanup",
+            "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+        ] {
+            assert!(!error.payload.contains_key(key), "{key}");
+        }
+        let receipt = &registry.expired_requests.back().unwrap().1;
+        assert_eq!(receipt["workerCaptureObservationStage"], json!("not_submitted"));
+        assert_eq!(receipt["captureAttempted"], json!(false));
+        assert_eq!(receipt["minimizedWakeApplied"], json!(false));
+    }
+}
+
+#[test]
+fn owned_manager_queue_expiration_does_not_close_an_owned_session() {
+    let id = format!("isolated:{}", crate::trace_id());
+    let native = NativeSession::create(&id, 60_000, 128).unwrap();
+    let desktop = native.desktop;
+    let job = native.job.raw();
+    let mut registry = Registry::default();
+    registry.sessions.insert(id.clone(), native);
+    let error = run_queued(
+        &mut registry, Request::Close { id: id.clone() }, "expired-close", Instant::now(),
+    ).unwrap_err();
+    assert_eq!(error.code, "timeout");
+    assert_eq!(error.payload["requestExecutionStarted"], json!(false));
+    assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+    let session = &registry.sessions[&id];
+    assert!(!session.sealed);
+    assert_eq!(session.desktop, desktop);
+    assert_eq!(session.job.raw(), job);
+    assert!(registry.closed.is_empty());
+    let inspected = run_queued(
+        &mut registry, Request::Inspect { id: Some(id.clone()) }, "inspect-close",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(inspected["state"], json!("ready"));
+    assert_eq!(inspected["lastOperation"]["requestId"], json!("expired-close"));
+    assert_eq!(inspected["lastOperation"]["requestExecutionStarted"], json!(false));
+    assert_eq!(inspected["lastOperation"]["errorCode"], json!("timeout"));
+    let closed = run_queued(
+        &mut registry, Request::Close { id: id.clone() }, "close-after-rejection",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(closed["closed"], json!(true));
+    assert_eq!(closed["desktopHandleClosed"], json!(true));
+    assert!(registry.sessions.is_empty());
+
+    let error = run_queued(
+        &mut registry, Request::StartWorker { id: id.clone() }, "expired-closed-session",
+        Instant::now(),
+    ).unwrap_err();
+    assert_eq!(error.code, "timeout");
+    let inspected = run_queued(
+        &mut registry, Request::Inspect { id: Some(id) }, "inspect-closed",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(inspected["closed"], json!(true));
+    assert_eq!(inspected["lastOperation"]["requestId"], json!("expired-closed-session"));
+    assert_eq!(inspected["lastOperation"]["requestExecutionStarted"], json!(false));
+    assert_eq!(inspected["lastOperation"]["errorCode"], json!("timeout"));
+}
+
+#[test]
+fn owned_manager_expired_receipts_survive_lost_replies_and_stay_bounded() {
+    let mut registry = Registry::default();
+    for index in 0..=MAX_EXPIRED_REQUEST_RECEIPTS {
+        let (sender, receive) = mpsc::sync_channel(4);
+        let (reply, result) = mpsc::sync_channel(1);
+        sender.try_send(Envelope {
+            request: Request::Create {
+                id: format!("controlled-{index}"), ttl_ms: 60_000, memory_mib: 128,
+            },
+            request_id: format!("lost-{index}"), deadline: Instant::now(), reply,
+        }).unwrap();
+        drop(result);
+        let envelope = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+        let response = registry.handle(envelope.request, &envelope.request_id, envelope.deadline);
+        assert!(envelope.reply.send(response).is_err());
+    }
+    assert!(registry.sessions.is_empty());
+    assert!(registry.closed.is_empty());
+    let inspected = run_queued(
+        &mut registry, Request::Inspect { id: None }, "inspect-lost",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(inspected["expiredRequestReceiptCount"], json!(MAX_EXPIRED_REQUEST_RECEIPTS));
+    let receipts = inspected["expiredRequestReceipts"].as_object().unwrap();
+    assert_eq!(receipts.len(), MAX_EXPIRED_REQUEST_RECEIPTS);
+    assert!(!receipts.contains_key("lost-0"));
+    for index in 1..=MAX_EXPIRED_REQUEST_RECEIPTS {
+        let receipt = &receipts[&format!("lost-{index}")];
+        assert_eq!(receipt["errorCode"], json!("timeout"));
+        assert_eq!(receipt["requestExecutionStarted"], json!(false));
+        assert_eq!(receipt["requestCompleted"], json!(true));
+        assert_eq!(receipt["requestSubmitted"], json!(true));
+    }
+}
+
+#[test]
+fn owned_manager_admitted_requests_keep_receipt_and_dispatch_states_separate() {
+    let mut registry = Registry::default();
+    let inspected = run_queued(
+        &mut registry, Request::Inspect { id: None }, "admitted-inspect",
+        Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap();
+    assert_eq!(inspected["requestExecutionStarted"], json!(true));
+    assert_eq!(inspected["requestExpiredBeforeExecution"], json!(false));
+    assert_eq!(inspected["requestCompleted"], json!(true));
+    assert_eq!(inspected["dispatched"], json!(false));
+    assert_eq!(inspected["dispatchPrimitiveAttempts"], json!(0));
+    assert_eq!(inspected["verified"], json!(false));
+    let failed = run_queued(
+        &mut registry, Request::Launch {
+            id: "missing".to_string(), executable: "not-used".to_string(),
+            arguments: Vec::new(), cwd: None,
+        }, "admitted-missing-launch", Instant::now() + REQUEST_TIMEOUT,
+    ).unwrap_err();
+    assert_eq!(failed.code, "target_not_found");
+    assert_eq!(failed.payload["action"], json!("launch"));
+    assert_eq!(failed.payload["requestId"], json!("admitted-missing-launch"));
+    assert_eq!(failed.payload["requestExecutionStarted"], json!(true));
+    assert_eq!(failed.payload["requestExpiredBeforeExecution"], json!(false));
+    assert_eq!(failed.payload["requestCompleted"], json!(true));
+    assert_eq!(failed.payload["dispatched"], json!(false));
+    assert_eq!(failed.payload["dispatchPrimitiveAttempts"], json!(0));
+    assert!(registry.expired_requests.is_empty());
+}
+
 #[test]
 fn owned_manager_unknown_completion_is_not_safe_from_parent_endpoints() {
     for (receive_error, code) in [
@@ -20,6 +254,8 @@ fn owned_manager_unknown_completion_is_not_safe_from_parent_endpoints() {
         assert_eq!(error.code, code);
         assert_eq!(error.payload["requestSubmitted"], json!(true));
         assert_eq!(error.payload["requestCompleted"], json!(false));
+        assert_eq!(error.payload["requestExecutionStarted"], Value::Null);
+        assert_eq!(error.payload["requestExpiredBeforeExecution"], Value::Null);
         assert_eq!(error.payload["requestId"], json!("controlled-request"));
         assert_eq!(error.payload["dispatched"], Value::Null);
         assert_eq!(error.payload["dispatchPrimitiveAttempts"], Value::Null);
@@ -56,6 +292,8 @@ fn owned_manager_capture_no_reply_retains_worker_and_native_unknowns() {
             let mut error = manager_reply_failure(base, receive_error, Some(strategy));
             assert_eq!(error.payload["requestSubmitted"], json!(true));
             assert_eq!(error.payload["requestCompleted"], json!(false));
+            assert_eq!(error.payload["requestExecutionStarted"], Value::Null);
+            assert_eq!(error.payload["requestExpiredBeforeExecution"], Value::Null);
             assert_eq!(error.payload["workerRequestSubmitted"], Value::Null);
             assert_eq!(error.payload["workerRequestCompleted"], json!(false));
             assert_eq!(error.payload["workerCaptureObservationStage"], json!("request_submission_unknown"));

@@ -53,6 +53,7 @@ pub(crate) fn serve_worker(desktop: &str, job: &str) -> Result<(), ProviderError
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CLOSED_RECEIPTS: usize = 8;
+const MAX_EXPIRED_REQUEST_RECEIPTS: usize = 8;
 const MAX_WINDOWS: usize = 256;
 
 #[derive(Default)]
@@ -179,10 +180,12 @@ impl IsolationSessions {
             manager.sender.clone()
         };
         let (reply, receive) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         sender
             .try_send(Envelope {
                 request,
                 request_id: request_id.clone(),
+                deadline,
                 reply,
             })
             .map_err(|err| {
@@ -198,7 +201,7 @@ impl IsolationSessions {
                 )
             })?;
         base.insert("requestSubmitted".to_string(), json!(true));
-        match receive.recv_timeout(REQUEST_TIMEOUT) {
+        match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(mut result) => {
                 let payload = match &mut result {
                     Ok(data) => data,
@@ -222,6 +225,8 @@ fn manager_reply_failure(
     capture_strategy: Option<MinimizedStrategy>,
 ) -> ProviderError {
     payload.insert("requestCompleted".to_string(), json!(false));
+    payload.insert("requestExecutionStarted".to_string(), Value::Null);
+    payload.insert("requestExpiredBeforeExecution".to_string(), Value::Null);
     payload.insert("dispatched".to_string(), Value::Null);
     payload.insert("partialDispatchPossible".to_string(), json!(true));
     payload.insert("dispatchPrimitiveAttempts".to_string(), Value::Null);
@@ -269,6 +274,7 @@ fn attach_host_session_observation(
 struct Envelope {
     request: Request,
     request_id: String,
+    deadline: Instant,
     reply: mpsc::SyncSender<Result<JsonObject, ProviderError>>,
 }
 
@@ -301,16 +307,9 @@ impl Manager {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            let action = envelope.request.action();
-                            let id = envelope.request.id().map(ToString::to_string);
-                            let mut result =
-                                registry.handle(envelope.request, &envelope.request_id);
-                            let payload = match &mut result {
-                                Ok(data) => data,
-                                Err(err) => &mut err.payload,
-                            };
-                            payload.insert("action".to_string(), json!(action));
-                            payload.insert("sessionId".to_string(), json!(id));
+                            let result = registry.handle(
+                                envelope.request, &envelope.request_id, envelope.deadline,
+                            );
                             let _ = envelope.reply.send(result);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -357,15 +356,75 @@ impl Drop for Manager {
 struct Registry {
     sessions: HashMap<String, NativeSession>,
     closed: VecDeque<(String, JsonObject)>,
+    expired_requests: VecDeque<(String, JsonObject)>,
     shutdown: Arc<AtomicBool>,
     worker_executable: Option<PathBuf>,
 }
 
 impl Registry {
-    fn handle(&mut self, request: Request, request_id: &str) -> Result<JsonObject, ProviderError> {
+    fn handle(
+        &mut self, request: Request, request_id: &str, deadline: Instant,
+    ) -> Result<JsonObject, ProviderError> {
         let id = request.id().map(ToString::to_string);
         let action = request.action();
-        let mut result = match request {
+        // This is only an admission gate. A request admitted before its deadline
+        // may still finish after the caller stops waiting; native calls are not cancelled.
+        let expired = Instant::now() >= deadline;
+        let mut result = if expired {
+            let mut error = ProviderError::new(
+                "timeout",
+                "Isolation request expired in the manager queue; no native operation was started.",
+                evidence(action, id.as_deref()),
+            );
+            error.payload.insert("partialDispatchPossible".to_string(), json!(false));
+            error.payload.insert(
+                "degradedReason".to_string(), json!("isolation_request_expired_before_execution"),
+            );
+            if let Request::Control {
+                command: ControlCommand::Capture { minimized_strategy, .. }, ..
+            } = &request
+            {
+                error.payload.insert("captureReliable".to_string(), json!(false));
+                control::attach_failed_worker_capture(&mut error, *minimized_strategy);
+            }
+            Err(error)
+        } else {
+            self.handle_request(request, request_id)
+        };
+        let error_code = result.as_ref().err().map(|error| error.code.clone());
+        let payload = match &mut result {
+            Ok(data) => data,
+            Err(err) => &mut err.payload,
+        };
+        payload.insert("action".to_string(), json!(action));
+        payload.insert("sessionId".to_string(), json!(id));
+        payload.insert("requestId".to_string(), json!(request_id));
+        payload.insert("requestSubmitted".to_string(), json!(true));
+        payload.insert("requestCompleted".to_string(), json!(true));
+        payload.insert("requestExecutionStarted".to_string(), json!(!expired));
+        payload.insert("requestExpiredBeforeExecution".to_string(), json!(expired));
+        let operation = last_operation(payload, error_code.as_deref());
+        if action != "inspect"
+            && let Some(id) = id
+        {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.last_operation = Some(operation.clone());
+            } else if let Some((_, receipt)) = self.closed.iter_mut().find(|(key, _)| key == &id) {
+                receipt.insert("lastOperation".to_string(), json!(&operation));
+            }
+        }
+        if expired {
+            self.expired_requests.push_back((request_id.to_string(), operation));
+            while self.expired_requests.len() > MAX_EXPIRED_REQUEST_RECEIPTS {
+                self.expired_requests.pop_front();
+            }
+        }
+        result
+    }
+
+    fn handle_request(&mut self, request: Request, request_id: &str) -> Result<JsonObject, ProviderError> {
+        let action = request.action();
+        match request {
             Request::Create {
                 id,
                 ttl_ms,
@@ -413,6 +472,12 @@ impl Registry {
             }
             Request::Inspect { id: None } => {
                 let mut data = registry_evidence(true, self.sessions.len(), self.closed.len());
+                data.insert("expiredRequestReceiptCount".to_string(), json!(self.expired_requests.len()));
+                data.insert("expiredRequestReceipts".to_string(), json!(
+                    self.expired_requests.iter()
+                        .map(|(id, receipt)| (id.clone(), Value::Object(receipt.clone())))
+                        .collect::<JsonObject>()
+                ));
                 let sessions: Vec<_> = self
                     .sessions
                     .values()
@@ -501,34 +566,7 @@ impl Registry {
                 };
                 session.control(&hash, command, request_id)
             }
-        };
-        let payload = match &mut result {
-            Ok(data) => data,
-            Err(err) => &mut err.payload,
-        };
-        payload.insert("action".to_string(), json!(action));
-        payload.insert("sessionId".to_string(), json!(id));
-        payload.insert("requestId".to_string(), json!(request_id));
-        if action != "inspect" {
-            let payload = match &result {
-                Ok(data) => data,
-                Err(error) => &error.payload,
-            };
-            let operation = last_operation(
-                payload,
-                result.as_ref().err().map(|error| error.code.as_str()),
-            );
-            if let Some(id) = id {
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    session.last_operation = Some(operation.clone());
-                } else if let Some((_, receipt)) =
-                    self.closed.iter_mut().find(|(key, _)| key == &id)
-                {
-                    receipt.insert("lastOperation".to_string(), json!(operation));
-                }
-            }
         }
-        result
     }
 
     fn cleanup_after_failure(
@@ -605,6 +643,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
     let mut operation = JsonObject::new();
     for key in [
         "action", "sessionId", "requestId", "dispatched",
+        "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
         "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "partialDispatchPossible",
         "processId", "processCreationSucceeded", "processResumeAcknowledged",
         "processAdmissionVerified", "expectedDesktopObserved", "closed",
@@ -638,6 +677,9 @@ fn registry_evidence(started: bool, active: usize, closed: usize) -> JsonObject 
     data.insert("activeSessionCount".to_string(), json!(active));
     data.insert("closedReceiptCount".to_string(), json!(closed));
     data.insert("maxSessions".to_string(), json!(MAX_SESSIONS));
+    data.insert("maxExpiredRequestReceipts".to_string(), json!(MAX_EXPIRED_REQUEST_RECEIPTS));
+    data.insert("expiredRequestReceiptCount".to_string(), json!(0));
+    data.insert("expiredRequestReceipts".to_string(), json!({}));
     data
 }
 

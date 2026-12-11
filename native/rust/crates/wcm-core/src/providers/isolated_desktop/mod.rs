@@ -212,6 +212,8 @@ pub(crate) fn evidence(action: &str, id: Option<&str>) -> JsonObject {
         "intrusiveFallbackRequired": false,
         "fallbackAttempted": false,
         "requestSubmitted": false,
+        "requestExecutionStarted": false,
+        "requestExpiredBeforeExecution": false,
         "verificationMethod": "owned-process-and-desktop-readback-only"
     })
     .as_object()
