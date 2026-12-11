@@ -130,7 +130,7 @@ impl Runtime {
                         tool,
                         started_at,
                         &err,
-                        "Verify windowHandleHash and query.text; ensure the window is not minimized.",
+                        "Inspect windowHandleHash, query.text and query.minimizedStrategy; explicit background_wake permits restoration but does not preserve minimized state.",
                     ),
                 }
             }
@@ -178,6 +178,8 @@ impl Runtime {
                     Err(err) => {
                         let next_action = if err.payload.contains_key("templatePngStage") {
                             "Inspect templatePngStage and the original error; verify the input path/encoding and provide a complete PNG within its byte budgets."
+                        } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_strategy_invalid") {
+                            "Set query.minimizedStrategy to report_only (default) or explicitly allow background_wake; no template read or capture was attempted."
                         } else {
                             "Verify windowHandleHash and query.templateBase64/templatePath; lower minScore if needed."
                         };
@@ -1363,6 +1365,35 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn native_visual_resolve_rejects_invalid_strategy_before_capture_or_template_read() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for kind in ["text", "ocr", "image"] {
+            for strategy in [json!(null), json!(true), json!("restore")] {
+                let result = runtime.run_tool("target.resolve", &json!({
+                    "kind": kind,
+                    "query": {
+                        "windowHandleHash": "not-a-window", "text": "expected",
+                        "templateBase64": "invalid", "minimizedStrategy": strategy,
+                    },
+                }));
+                assert_eq!(result["ok"], json!(false));
+                assert_eq!(result["error"]["code"], json!("validation_failed"));
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["degradedReason"], json!("minimized_strategy_invalid"));
+                assert_eq!(evidence["captureAttempted"], json!(false));
+                assert_eq!(evidence["captureProduced"], json!(false));
+                assert_eq!(evidence["dispatched"], json!(false));
+                assert_eq!(evidence["observationCompleted"], json!(false));
+                assert_eq!(evidence["observationStatus"], json!("unavailable"));
+                assert_eq!(evidence["verified"], json!(false));
+                assert!(evidence.get("templatePngStage").is_none());
+                assert!(!result.contains_key("data"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn image_template_input_failure_keeps_stages_session_evidence_and_input_repair_hint() {
         use base64::Engine as _;
 
@@ -1510,6 +1541,7 @@ mod tests {
             all_black: false,
             session_observation: window::SessionObservation::default(),
             window_minimized_before: Some(false), window_minimized_after: Some(false),
+            minimized_strategy: screenshot::MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
         }
     }

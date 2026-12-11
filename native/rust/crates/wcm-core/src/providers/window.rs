@@ -41,6 +41,22 @@ pub(crate) struct SessionObservation {
 }
 
 impl SessionObservation {
+    #[cfg(windows)]
+    pub(crate) fn attach_with_prior(self, payload: &mut JsonObject, route_safe: bool) {
+        let preserved = |key: &str, outer: Option<bool>| match payload.get(key) {
+            None => outer,
+            Some(inner) => match (inner.as_bool(), outer) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+        };
+        Self {
+            foreground_preserved: preserved("foregroundPreserved", self.foreground_preserved),
+            cursor_preserved: preserved("cursorPreserved", self.cursor_preserved),
+        }.attach(payload, route_safe);
+    }
+
     pub fn attach(self, payload: &mut JsonObject, route_safe: bool) {
         payload.insert("foregroundPreserved".to_string(), json!(self.foreground_preserved));
         payload.insert("cursorPreserved".to_string(), json!(self.cursor_preserved));
@@ -981,6 +997,42 @@ mod tests {
         assert_eq!(unknown["foregroundPreserved"], serde_json::Value::Null);
         assert_eq!(unknown["cursorPreserved"], serde_json::Value::Null);
         assert_eq!(unknown["backgroundSafe"], json!(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_session_observations_preserve_prior_false_and_unknown_samples() {
+        for (prior, outer, expected) in [
+            (Some(json!(false)), Some(true), Some(false)),
+            (Some(json!(null)), Some(true), None),
+            (Some(json!(true)), None, None),
+            (Some(json!(true)), Some(false), Some(false)),
+            (None, Some(true), Some(true)),
+        ] {
+            let mut payload = JsonObject::new();
+            if let Some(prior) = prior {
+                payload.insert("foregroundPreserved".to_string(), prior.clone());
+                payload.insert("cursorPreserved".to_string(), prior);
+            }
+            payload.insert("wgcCleanup".to_string(), json!({"resourceReleaseVerified":false}));
+            payload.insert("minimizedWakeApplied".to_string(), json!(true));
+            payload.insert("windowStateChanged".to_string(), json!(true));
+            SessionObservation {
+                foreground_preserved: outer, cursor_preserved: outer,
+            }.attach_with_prior(&mut payload, true);
+            assert_eq!(payload["foregroundPreserved"], json!(expected));
+            assert_eq!(payload["cursorPreserved"], json!(expected));
+            assert_eq!(payload["backgroundSafe"], json!(expected == Some(true)));
+            assert_eq!(payload["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+            assert_eq!(payload["minimizedWakeApplied"], json!(true));
+            assert_eq!(payload["windowStateChanged"], json!(true));
+        }
+        let mut payload = json!({"foregroundPreserved":true,"cursorPreserved":true})
+            .as_object().unwrap().clone();
+        SessionObservation {
+            foreground_preserved: Some(true), cursor_preserved: Some(true),
+        }.attach_with_prior(&mut payload, false);
+        assert_eq!(payload["backgroundSafe"], json!(false));
     }
 
     #[test]

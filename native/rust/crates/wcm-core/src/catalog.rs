@@ -85,6 +85,21 @@ fn bounds_schema() -> Value {
     })
 }
 
+fn visual_query_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "minimizedStrategy": {
+                "type": "string",
+                "enum": ["report_only", "background_wake"],
+                "default": "report_only",
+                "description": "Default report_only does not wake minimized targets. Explicit background_wake permits non-activating restoration for text/OCR/image/frame-change capture only; UIA/DOM queries do not wake. Failures retain actual wake state, foreground/cursor observations and WGC/OCR cleanup. Wake acknowledgement does not verify minimized rendering or a new frame."
+            }
+        },
+        "additionalProperties": true
+    })
+}
+
 fn expected_impact_schema() -> Value {
     json!({
         "type": "array",
@@ -268,7 +283,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent are supported." },
                     "windowHandleHash": { "type": "string" },
-                    "query": { "type": "object", "additionalProperties": true },
+                    "query": visual_query_schema(),
                     "timeoutMs": { "type": "number", "minimum": 50, "maximum": 30000, "default": 3000 },
                     "intervalMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
                     "eventFallbackMs": { "type": "number", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
@@ -298,7 +313,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "object",
                         "properties": {
                             "kind": { "type": "string", "enum": ["uia", "dom", "text", "image", "window-region", "point"] },
-                            "query": { "type": "object", "additionalProperties": true },
+                            "query": visual_query_schema(),
                             "bounds": bounds_schema(),
                             "guardBounds": bounds_schema(),
                             "windowHandleHash": { "type": "string" },
@@ -345,7 +360,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
-                    "query": { "type": "object", "additionalProperties": true },
+                    "query": visual_query_schema(),
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
                     "sessionId": { "type": "string" },
@@ -1140,4 +1155,92 @@ pub fn list_capability_states(env: &RuntimeEnv) -> Vec<JsonObject> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VISUAL_QUERY_PATHS: &[(&str, &str)] = &[
+        ("target.resolve", "/properties/query"),
+        ("observe.waitFor", "/properties/query"),
+        ("automation.step", "/properties/resolve/properties/query"),
+    ];
+
+    #[test]
+    fn visual_queries_advertise_explicit_minimized_strategy() {
+        for &(name, path) in VISUAL_QUERY_PATHS {
+            let tool = tool_by_name(name).unwrap();
+            let schema = Value::Object(tool.input_schema);
+            let query = schema.pointer(path).unwrap();
+            let strategy = &query["properties"]["minimizedStrategy"];
+            assert_eq!(strategy["type"], json!("string"), "{name}");
+            assert_eq!(
+                strategy["enum"],
+                json!(["report_only", "background_wake"]),
+                "{name}",
+            );
+            assert_eq!(strategy["default"], json!("report_only"), "{name}");
+            assert!(
+                strategy["description"]
+                    .as_str()
+                    .is_some_and(|description| !description.is_empty()),
+                "{name}",
+            );
+        }
+    }
+
+    #[test]
+    fn visual_queries_keep_strategy_optional_and_other_fields_open() {
+        for &(name, path) in VISUAL_QUERY_PATHS {
+            let tool = tool_by_name(name).unwrap();
+            let schema = Value::Object(tool.input_schema);
+            let query = schema.pointer(path).unwrap();
+            assert_eq!(query["type"], json!("object"), "{name}");
+            assert_eq!(query["additionalProperties"], json!(true), "{name}");
+            assert!(
+                !query
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|fields| fields.contains(&json!("minimizedStrategy"))),
+                "{name}",
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_catalog_preserves_visual_queries_and_default_tools() {
+        let env = RuntimeEnv::new();
+        let visible = list_visible_tool_definitions(&env);
+        let mcp = list_mcp_tool_definitions(&env);
+        assert_eq!(tool_catalog().len(), 35);
+        assert_eq!(DEFAULT_TOOL_NAMES.len(), 19);
+        assert_eq!(visible.len(), 19);
+        assert_eq!(mcp.len(), 19);
+        let names: Vec<&str> = mcp.iter().map(|tool| tool.name).collect();
+        assert_eq!(names.as_slice(), DEFAULT_TOOL_NAMES);
+        for &(name, path) in VISUAL_QUERY_PATHS {
+            let raw = visible.iter().find(|tool| tool.name == name).unwrap();
+            let exported = mcp.iter().find(|tool| tool.name == name).unwrap();
+            let raw_schema = Value::Object(raw.input_schema.clone());
+            let exported_schema = Value::Object(exported.input_schema.clone());
+            assert_eq!(
+                exported_schema.pointer(path),
+                raw_schema.pointer(path),
+                "{name}",
+            );
+            assert_eq!(
+                exported_schema["additionalProperties"],
+                json!(false),
+                "{name}",
+            );
+        }
+    }
+
+    #[test]
+    fn automation_step_keeps_non_read_only_risk() {
+        let tool = tool_by_name("automation.step").unwrap();
+        assert_eq!(tool.risk, ToolRisk::LowImpact);
+        assert!(!tool.risk.is_read_only());
+    }
 }

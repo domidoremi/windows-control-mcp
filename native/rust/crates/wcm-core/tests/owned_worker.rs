@@ -534,7 +534,17 @@ mod windows_test {
             failed_capture_evidence["minimizedWakeAttempted"],
             json!(false)
         );
-        assert_eq!(failed_capture_evidence["captureAttempted"], json!(true));
+        // The completed IPC request reached the worker, but report_only stopped
+        // before WGC or PrintWindow. Request completion is not a capture attempt.
+        assert_eq!(failed_capture_evidence["captureAttempted"], json!(false));
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["captureAttempted"],
+            json!(false)
+        );
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["printWindowFallbackAttempted"],
+            json!(false)
+        );
         assert_eq!(failed_capture_evidence["captureProduced"], json!(false));
         let default_still_minimized = await_minimized(&runtime, &id, &hash, true);
         assert_eq!(default_still_minimized["minimized"], json!(true));

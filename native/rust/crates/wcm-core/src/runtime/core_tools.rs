@@ -1137,7 +1137,13 @@ impl Runtime {
             }
             #[cfg(windows)]
             {
-                let baseline = match screenshot::capture_window_rgba(&window_hash) {
+                let capture_options = match screenshot::CaptureOptions::for_visual_query(&query) {
+                    Ok(options) => options,
+                    Err(err) => return self.wait_for_provider_failure(
+                        tool, started_at, err, attempts, start_inst, last_observation,
+                    ),
+                };
+                let baseline = match screenshot::capture_window_rgba_with_options(&window_hash, capture_options) {
                     Ok(frame) => frame,
                     Err(err) => {
                         return self.wait_for_provider_failure(
@@ -1164,7 +1170,7 @@ impl Runtime {
                         ),
                     }
                     attempts += 1;
-                    let current = match screenshot::capture_window_rgba(&window_hash) {
+                    let current = match screenshot::capture_window_rgba_with_options(&window_hash, capture_options) {
                         Ok(frame) => frame,
                         Err(mut err) => {
                             err.payload.insert("beforeCapture".to_string(), json!(baseline.capture_evidence()));
@@ -2441,6 +2447,34 @@ mod tests {
         assert_eq!(result["evidence"]["verified"], json!(false));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_wait_rejects_invalid_strategy_without_capture_or_verified_absence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["frame_changed", "text_absent", "image_absent"] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition": condition,
+                "query": {
+                    "windowHandleHash": "not-a-window", "text": "expected",
+                    "templateBase64": "invalid", "minimizedStrategy": "restore",
+                },
+                "timeoutMs": 50, "intervalMs": 20,
+            }));
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["degradedReason"], json!("minimized_strategy_invalid"));
+            assert_eq!(evidence["captureAttempted"], json!(false));
+            assert_eq!(evidence["captureProduced"], json!(false));
+            assert_eq!(evidence["observationCompleted"], json!(false));
+            assert_eq!(evidence["matched"], json!(false));
+            assert_eq!(evidence["conditionVerified"], json!(false));
+            assert_eq!(evidence["verified"], json!(false));
+            assert_eq!(evidence["attempts"], json!(if condition == "frame_changed" { 0 } else { 1 }));
+            assert!(evidence.get("templatePngStage").is_none());
+        }
+    }
+
     #[test]
     fn wait_for_conditions_do_not_verify_the_cause_of_an_observed_result() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
@@ -2532,6 +2566,7 @@ mod tests {
             width: 1, height: 1, left: 0, top: 0, rgba: vec![255; 4], all_black: false,
             session_observation: window::SessionObservation::default(),
             window_minimized_before: Some(false), window_minimized_after: Some(false),
+            minimized_strategy: screenshot::MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
         };
         let mut current = baseline.clone();

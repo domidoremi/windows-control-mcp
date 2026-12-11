@@ -13,7 +13,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowInfo, HWND_BOTTOM,
-    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    IsIconic, RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     ShowWindow, UnregisterClassW, WINDOWINFO, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
 };
@@ -466,6 +466,153 @@ fn controlled_wgc_frame() -> wgc::CapturedFrame {
     }
 }
 
+fn controlled_applied_wake() -> BackgroundWakeOutcome {
+    BackgroundWakeOutcome {
+        was_minimized: true, still_minimized: false,
+        foreground_preserved: Some(true), applied: true, z_order_lowered: true,
+        z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
+    }
+}
+
+#[test]
+fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
+    for minimized_after in [Some(false), Some(true), None] {
+        let frame = capture_window_rgba_from_wgc_result(
+            HWND::default(), normalize_capture_bounds(20, 30, 22, 32),
+            Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), None,
+        ).unwrap();
+        let frame = finish_memory_capture(
+            Ok(frame),
+            CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+            Some(true), minimized_after,
+            SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) },
+            Some(controlled_applied_wake()),
+        ).unwrap();
+        let evidence = frame.capture_evidence();
+        assert_eq!(evidence["minimizedStrategy"], json!("background_wake"));
+        assert_eq!(evidence["minimizedWakeAttempted"], json!(true));
+        assert_eq!(evidence["minimizedWakeApplied"], json!(true));
+        assert_eq!(evidence["wokeFromMinimized"], json!(true));
+        assert_eq!(evidence["windowMinimizedBefore"], json!(true));
+        assert_eq!(evidence["windowMinimizedAfter"], json!(minimized_after));
+        assert_eq!(evidence["windowStateChanged"], json!(minimized_after.map(|after| !after)));
+        assert_eq!(evidence["wakeZOrderAtBottom"], json!(true));
+        assert_eq!(evidence["backgroundSafe"], json!(true));
+        assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
+        assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+    }
+}
+
+#[test]
+fn memory_capture_failure_preserves_wake_native_budget_and_unsafe_evidence() {
+    let bounds = normalize_capture_bounds(20, 30, 22, 32);
+    let native_error = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Err("controlled native failure after wake".to_string().into()),
+        controlled_wgc_cleanup(true), None,
+    ).unwrap_err();
+    let budget = FrameByteBudget::new(16);
+    let budget_error = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds,
+        Err(wgc::CaptureError::BudgetExceeded(
+            budget.validate(3, 2, "wgc_frame_content_size").unwrap_err(),
+        )),
+        controlled_wgc_cleanup(true), Some(budget),
+    ).unwrap_err();
+    for original in [native_error, budget_error] {
+        for (foreground, cursor, wake_foreground) in [
+            (None, Some(true), Some(true)),
+            (Some(true), Some(false), Some(true)),
+            (Some(true), Some(true), None),
+        ] {
+            let mut wake = controlled_applied_wake();
+            wake.foreground_preserved = wake_foreground;
+            wake.error = Some("controlled wake diagnostic".to_string());
+            let error = finish_memory_capture(
+                Err(original.clone()),
+                CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+                Some(true), None,
+                SessionObservation { foreground_preserved: foreground, cursor_preserved: cursor },
+                Some(wake),
+            ).unwrap_err();
+            assert_eq!(error.code, original.code);
+            assert_eq!(error.message, original.message);
+            for (key, value) in &original.payload {
+                assert_eq!(error.payload.get(key), Some(value), "{key}");
+            }
+            assert_eq!(error.payload["minimizedStrategy"], json!("background_wake"));
+            assert_eq!(error.payload["minimizedWakeApplied"], json!(true));
+            assert_eq!(error.payload["wokeFromMinimized"], json!(true));
+            assert_eq!(error.payload["windowStateChanged"], serde_json::Value::Null);
+            assert_eq!(error.payload["wakeError"], json!("controlled wake diagnostic"));
+            assert_eq!(error.payload["foregroundPreserved"], json!(foreground));
+            assert_eq!(error.payload["cursorPreserved"], json!(cursor));
+            assert_eq!(error.payload["backgroundSafe"], json!(false));
+            assert_eq!(error.payload["observationCompleted"], json!(false));
+            assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+            assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
+        }
+    }
+}
+
+#[test]
+fn live_minimized_memory_capture_requires_explicit_wake_and_records_actual_state() {
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    unsafe { let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE); }
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+    let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+    let report_only = capture_window_rgba(&hash).unwrap_err();
+    println!("report_only: {}", json!(report_only.payload));
+    assert_eq!(report_only.payload["route"], json!("none"));
+    assert_eq!(report_only.payload["minimizedStrategy"], json!("report_only"));
+    assert_eq!(report_only.payload["captureAttempted"], json!(false));
+    assert_eq!(report_only.payload["captureProduced"], json!(false));
+    assert_eq!(report_only.payload["printWindowFallbackAttempted"], json!(false));
+    assert_eq!(report_only.payload["minimizedWakeAttempted"], json!(false));
+    assert_eq!(report_only.payload["minimizedWakeApplied"], json!(false));
+    assert_eq!(report_only.payload["windowMinimizedBefore"], json!(true));
+    assert_eq!(report_only.payload["windowMinimizedAfter"], json!(true));
+    assert_eq!(report_only.payload["windowStateChanged"], json!(false));
+    assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+
+    let before = SessionSnapshot::capture();
+    let result = capture_window_rgba_with_options(
+        &hash,
+        CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+    );
+    let external = SessionSnapshot::capture().observation_since(before);
+    let minimized_after = unsafe { IsIconic(window.0) }.as_bool();
+    println!("background_wake: {}", json!({
+        "capture": result.as_ref().map(InMemoryFrame::capture_evidence)
+            .unwrap_or_else(|error| error.payload.clone()),
+        "independentMinimizedAfter": minimized_after,
+        "independentForegroundPreserved": external.foreground_preserved,
+        "independentCursorPreserved": external.cursor_preserved,
+        "strictSessionAcceptancePerformed": false,
+        "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false,
+    }));
+    let frame = result.unwrap();
+    let evidence = frame.capture_evidence();
+    assert!(!minimized_after);
+    assert_eq!(evidence["minimizedWakeApplied"], json!(true));
+    assert_eq!(evidence["wokeFromMinimized"], json!(true));
+    assert_eq!(evidence["windowMinimizedBefore"], json!(true));
+    assert_eq!(evidence["windowMinimizedAfter"], json!(false));
+    assert_eq!(evidence["windowStateChanged"], json!(true));
+    assert_eq!(evidence["captureReliable"], json!(true));
+    assert_eq!(evidence["wakeForegroundPreserved"], json!(true));
+    assert!(matches!(frame.route, "wgc-d3d11" | "print-window"));
+    assert!(frame.rgba.as_chunks::<4>().0.contains(&[240, 32, 16, 255]));
+    if evidence["foregroundPreserved"] != json!(true)
+        || evidence["cursorPreserved"] != json!(true)
+    {
+        assert_eq!(evidence["backgroundSafe"], json!(false));
+    }
+    assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+}
+
 #[test]
 fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
@@ -519,6 +666,7 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
     attach_memory_capture_failure(
         &mut budget_error, Some(true), Some(false),
         SessionObservation { foreground_preserved: None, cursor_preserved: Some(false) },
+        CaptureOptions::default(), None,
     );
     assert_eq!(budget_error.code, "budget_exceeded");
     assert_eq!(budget_error.payload["captureStage"], json!("wgc_frame_content_size"));
@@ -593,7 +741,9 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
         Some(FrameByteBudget::new(16)),
     ).unwrap_err();
     let observation = SessionSnapshot::capture().observation_since(before);
-    attach_memory_capture_failure(&mut error, Some(false), Some(false), observation);
+    attach_memory_capture_failure(
+        &mut error, Some(false), Some(false), observation, CaptureOptions::default(), None,
+    );
     assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
     assert_eq!(error.code, "budget_exceeded");
     assert_eq!(error.payload["captureStage"], json!("print_window_physical_size"));
@@ -794,6 +944,8 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
         Some(true),
         Some(false),
         session.observation_since(session),
+        CaptureOptions::default(),
+        None,
     );
     assert_eq!(error.payload["route"], json!("print-window"));
     assert_eq!(error.payload["captureRoute"], json!("print-window"));

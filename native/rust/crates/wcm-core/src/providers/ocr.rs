@@ -207,7 +207,7 @@ mod imp {
         rgba_to_bgra,
     };
     use crate::providers::ProviderError;
-    use crate::providers::screenshot::capture_window_rgba;
+    use crate::providers::screenshot::{CaptureOptions, capture_window_rgba_with_options};
     use crate::providers::window::SessionObservation;
     use crate::providers::winrt::{
         NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard,
@@ -324,19 +324,7 @@ mod imp {
         observation: SessionObservation,
         route_safe: bool,
     ) {
-        let preserved = |key: &str, outer: Option<bool>| match payload.get(key) {
-            None => outer,
-            Some(inner) => match (inner.as_bool(), outer) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-        };
-        let observation = SessionObservation {
-            foreground_preserved: preserved("foregroundPreserved", observation.foreground_preserved),
-            cursor_preserved: preserved("cursorPreserved", observation.cursor_preserved),
-        };
-        observation.attach(payload, route_safe);
+        observation.attach_with_prior(payload, route_safe);
     }
 
     fn recognize_rgba_buffer_dispatch(
@@ -510,6 +498,7 @@ mod imp {
             ));
         }
 
+        let capture_options = CaptureOptions::for_visual_query(query)?;
         let language = query.get("language").and_then(Value::as_str);
         let mode = OcrMatchMode::parse(query.get("matchMode").and_then(Value::as_str));
         let case_sensitive = query
@@ -521,7 +510,7 @@ mod imp {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let frame = capture_window_rgba(window_hash)?;
+        let frame = capture_window_rgba_with_options(window_hash, capture_options)?;
         let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, frame.width, frame.height, language)
             .map_err(|mut err| {
                 let mut capture_evidence = JsonObject::new();

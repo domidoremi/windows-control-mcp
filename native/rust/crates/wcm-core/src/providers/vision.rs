@@ -9,6 +9,10 @@ use std::time::Instant;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use crate::providers::screenshot::{CaptureOptions, capture_window_rgba_with_options};
+#[cfg(windows)]
+use crate::providers::window::SessionObservation;
 use crate::providers::{ProviderError, bounds_object};
 use crate::result::trace_id;
 use crate::types::JsonObject;
@@ -703,8 +707,16 @@ fn validation_error(message: impl Into<String>) -> ProviderError {
 #[cfg(windows)]
 pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
     let before = crate::providers::window::SessionSnapshot::capture();
-    let mut result = image_find_in_window_dispatch(query);
+    let result = image_find_in_window_dispatch(query);
     let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
+    complete_image_find_in_window(result, observation)
+}
+
+#[cfg(windows)]
+fn complete_image_find_in_window(
+    mut result: Result<JsonObject, ProviderError>,
+    observation: SessionObservation,
+) -> Result<JsonObject, ProviderError> {
     let payload = match &mut result {
         Ok(payload) => payload,
         Err(err) => {
@@ -715,9 +727,9 @@ pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderEr
         }
     };
     let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
-    observation.attach(payload, route_safe);
+    observation.attach_with_prior(payload, route_safe);
     if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
-        observation.attach(target, route_safe);
+        observation.attach_with_prior(target, route_safe);
     }
     result
 }
@@ -735,6 +747,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         ));
     };
 
+    let capture_options = CaptureOptions::for_visual_query(query)?;
     let min_score = query
         .get("minScore")
         .and_then(Value::as_f64)
@@ -743,7 +756,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
     let region = parse_region(query);
     let template = decode_template_from_query(query)?;
 
-    let frame = crate::providers::screenshot::capture_window_rgba(window_handle_hash)?;
+    let frame = capture_window_rgba_with_options(window_handle_hash, capture_options)?;
     let Some(matched) = find_template_in_frame(
         &frame.rgba,
         frame.width,
@@ -830,6 +843,128 @@ pub fn image_find_in_window(_query: &JsonObject) -> Result<JsonObject, ProviderE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn image_completion_keeps_inner_endpoints_and_capture_diagnostics() {
+        for (foreground, cursor) in [
+            (json!(false), Value::Null),
+            (Value::Null, json!(false)),
+            (Value::Null, json!(true)),
+            (json!(true), Value::Null),
+        ] {
+            let prior = json!({
+                "route": "image-template",
+                "foregroundPreserved": foreground,
+                "cursorPreserved": cursor,
+                "backgroundSafe": false,
+                "captureRoute": "wgc-d3d11",
+                "wgcCleanup": {
+                    "apiAcknowledged": true,
+                    "resourceReleaseVerified": false,
+                    "errors": [],
+                },
+                "wgcCleanupFailed": false,
+                "minimizedStrategy": "background_wake",
+                "minimizedWakeAttempted": true,
+                "minimizedWakeApplied": true,
+                "wokeFromMinimized": true,
+                "windowMinimizedBefore": true,
+                "windowMinimizedAfter": false,
+                "windowStateChanged": true,
+                "wakeZOrderAtBottom": null,
+                "wakeForegroundPreserved": null,
+                "wakeError": null,
+                "degradedReason": "prior_capture_diagnostic",
+            }).as_object().cloned().unwrap();
+            let mut payload = prior.clone();
+            payload.insert("target".to_string(), Value::Object(prior.clone()));
+            payload.insert("observationCompleted".to_string(), json!(true));
+            payload.insert("observationStatus".to_string(), json!("found"));
+
+            let completed = complete_image_find_in_window(
+                Ok(payload),
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+            ).unwrap();
+            let target = completed["target"].as_object().unwrap();
+            for (key, value) in prior {
+                assert_eq!(completed.get(&key), Some(&value), "payload.{key}");
+                assert_eq!(target.get(&key), Some(&value), "target.{key}");
+            }
+            assert_eq!(completed["observationCompleted"], json!(true));
+            assert_eq!(completed["observationStatus"], json!("found"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_completion_preserves_capture_failure_and_invalid_strategy_diagnostics() {
+        let mut native_error = ProviderError::unavailable("original capture cleanup failure");
+        native_error.payload.extend(json!({
+            "route": "capture",
+            "captureRoute": "wgc-d3d11",
+            "captureAttempted": true,
+            "captureProduced": false,
+            "captureOutputDelivered": false,
+            "foregroundPreserved": false,
+            "cursorPreserved": null,
+            "backgroundSafe": false,
+            "wgcCleanup": {
+                "apiAcknowledged": false,
+                "resourceReleaseVerified": false,
+                "errors": [{
+                    "resource": "synthetic.Close",
+                    "hresult": "0x80004005",
+                    "message": "original cleanup diagnostic",
+                }],
+            },
+            "wgcCleanupFailed": true,
+            "minimizedStrategy": "background_wake",
+            "minimizedWakeAttempted": true,
+            "minimizedWakeApplied": false,
+            "windowMinimizedBefore": true,
+            "windowMinimizedAfter": true,
+            "windowStateChanged": false,
+            "wakeError": "original wake diagnostic",
+            "observationCompleted": false,
+            "observationStatus": "unavailable",
+            "degradedReason": "wgc_native_cleanup_failed",
+        }).as_object().cloned().unwrap());
+        let invalid_query = json!({
+            "windowHandleHash": "synthetic-window",
+            "minimizedStrategy": "invalid_strategy",
+            "templateBase64": "invalid",
+        }).as_object().cloned().unwrap();
+        let strategy_error = image_find_in_window_dispatch(&invalid_query).unwrap_err();
+        assert_eq!(strategy_error.code, "validation_failed");
+        assert!(strategy_error.message.contains("query.minimizedStrategy"));
+        assert_eq!(strategy_error.payload["captureAttempted"], json!(false));
+        assert_eq!(strategy_error.payload["captureProduced"], json!(false));
+        assert!(!strategy_error.payload.contains_key("templatePngStage"));
+        assert!(!strategy_error.payload.contains_key("templatePngDecodeCompleted"));
+
+        for original in [native_error, strategy_error] {
+            let expected = original.clone();
+            let err = complete_image_find_in_window(
+                Err(original),
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+            ).unwrap_err();
+            assert_eq!(err.code, expected.code);
+            assert_eq!(err.message, expected.message);
+            for (key, value) in expected.payload {
+                assert_eq!(err.payload.get(&key), Some(&value), "{key}");
+            }
+            assert_eq!(err.payload["observationCompleted"], json!(false));
+            assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+            assert!(!err.payload.contains_key("target"));
+        }
+    }
 
     fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

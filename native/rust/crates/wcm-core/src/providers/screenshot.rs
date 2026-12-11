@@ -32,6 +32,33 @@ pub struct CaptureOptions {
     pub capture_cursor: bool,
 }
 
+#[cfg(windows)]
+impl CaptureOptions {
+    pub(crate) fn for_visual_query(
+        query: &crate::types::JsonObject,
+    ) -> Result<Self, crate::providers::ProviderError> {
+        let minimized_strategy = match query.get("minimizedStrategy") {
+            None => MinimizedStrategy::default(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                let message = "query.minimizedStrategy must be report_only or background_wake.";
+                crate::providers::ProviderError::new(
+                    "validation_failed", message,
+                    serde_json::json!({
+                        "route": "none", "captureRoute": "none", "captureAttempted": false,
+                        "captureProduced": false, "dispatched": false,
+                        "captureReliable": false, "observationCompleted": false,
+                        "observationStatus": "unavailable", "intrusiveFallbackRequired": false,
+                        "minimizedWakeAttempted": false, "minimizedWakeApplied": false,
+                        "verified": false,
+                        "degradedReason": "minimized_strategy_invalid",
+                    }).as_object().cloned().unwrap_or_default(),
+                )
+            })?,
+        };
+        Ok(Self { minimized_strategy, capture_cursor: false })
+    }
+}
+
 /// Capture diagnostics shared by visual resolvers and their runtime consumers.
 pub(crate) fn copy_capture_evidence(
     source: &crate::types::JsonObject,
@@ -43,6 +70,9 @@ pub(crate) fn copy_capture_evidence(
         "wgcCleanup", "wgcCleanupFailed", "ocrCleanup", "ocrRecognitionCompleted", "ocrResultDelivered",
         "intrusiveFallbackRequired", "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
+        "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+        "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
+        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
         "dpiContextError", "printWindowFrameProduced", "printWindowSourceDimensions",
         "printWindowResampled", "printWindowNativeBounds",
@@ -313,6 +343,8 @@ mod imp {
         pub(crate) session_observation: SessionObservation,
         pub(crate) window_minimized_before: Option<bool>,
         pub(crate) window_minimized_after: Option<bool>,
+        pub(crate) minimized_strategy: MinimizedStrategy,
+        pub(crate) window_wake: Option<BackgroundWakeOutcome>,
         pub(crate) print_window_source_dimensions: Option<(u32, u32)>,
     }
 
@@ -333,11 +365,12 @@ mod imp {
             if let Some(source) = self.print_window_source_dimensions {
                 attach_print_window_source_dimensions(&mut evidence, source, (self.width, self.height));
             }
-            attach_capture_window_state(
-                &mut evidence, self.window_minimized_before, self.window_minimized_after,
-                MinimizedStrategy::ReportOnly,
+            attach_capture_context(
+                &mut evidence,
+                CaptureOptions { minimized_strategy: self.minimized_strategy, capture_cursor: false },
+                self.window_minimized_before, self.window_minimized_after,
+                self.session_observation, self.window_wake.as_ref(),
             );
-            self.session_observation.attach(&mut evidence, true);
             evidence
         }
 
@@ -584,25 +617,52 @@ mod imp {
     /// Capture an in-memory RGBA frame from a background window without writing a PNG file.
     /// Prefers WGC + D3D11 and falls back to `PrintWindow(PW_RENDERFULLCONTENT)`.
     pub fn capture_window_rgba(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_budget(window_handle_hash, None)
+        capture_window_rgba_with_options(window_handle_hash, CaptureOptions::default())
+    }
+
+    pub fn capture_window_rgba_with_options(
+        window_handle_hash: &str, options: CaptureOptions,
+    ) -> Result<InMemoryFrame, ProviderError> {
+        capture_window_rgba_with_options_and_budget(window_handle_hash, options, None)
     }
 
     pub(crate) fn capture_window_rgba_with_budget(
         window_handle_hash: &str, frame_budget: Option<FrameByteBudget>,
     ) -> Result<InMemoryFrame, ProviderError> {
+        capture_window_rgba_with_options_and_budget(
+            window_handle_hash, CaptureOptions::default(), frame_budget,
+        )
+    }
+
+    fn capture_window_rgba_with_options_and_budget(
+        window_handle_hash: &str, options: CaptureOptions, frame_budget: Option<FrameByteBudget>,
+    ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
         let minimized_before = is_window_minimized(window_handle_hash);
-        let mut result = capture_window_rgba_dispatch(window_handle_hash, frame_budget);
+        let mut wake = None;
+        let result = capture_window_rgba_dispatch(window_handle_hash, options, frame_budget, &mut wake);
         let minimized_after = is_window_minimized(window_handle_hash);
         let observation = SessionSnapshot::capture().observation_since(before);
+        finish_memory_capture(result, options, minimized_before, minimized_after, observation, wake)
+    }
+
+    fn finish_memory_capture(
+        mut result: Result<InMemoryFrame, ProviderError>, options: CaptureOptions,
+        minimized_before: Option<bool>, minimized_after: Option<bool>,
+        observation: SessionObservation, wake: Option<BackgroundWakeOutcome>,
+    ) -> Result<InMemoryFrame, ProviderError> {
         match &mut result {
             Ok(frame) => {
                 frame.session_observation = observation;
                 frame.window_minimized_before = minimized_before;
                 frame.window_minimized_after = minimized_after;
+                frame.minimized_strategy = options.minimized_strategy;
+                frame.window_wake = wake;
             }
             Err(err) => {
-                attach_memory_capture_failure(err, minimized_before, minimized_after, observation);
+                attach_memory_capture_failure(
+                    err, minimized_before, minimized_after, observation, options, wake.as_ref(),
+                );
             }
         }
         result
@@ -610,7 +670,8 @@ mod imp {
 
     fn attach_memory_capture_failure(
         error: &mut ProviderError, minimized_before: Option<bool>, minimized_after: Option<bool>,
-        observation: SessionObservation,
+        observation: SessionObservation, options: CaptureOptions,
+        wake: Option<&BackgroundWakeOutcome>,
     ) {
         let route = error.payload.entry("route".to_string()).or_insert(json!("none")).clone();
         error.payload.entry("captureRoute".to_string()).or_insert(route);
@@ -618,15 +679,14 @@ mod imp {
         error.payload.insert("observationCompleted".to_string(), json!(false));
         error.payload.insert("observationStatus".to_string(), json!("unavailable"));
         error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-        attach_capture_window_state(
-            &mut error.payload, minimized_before, minimized_after, MinimizedStrategy::ReportOnly,
+        attach_capture_context(
+            &mut error.payload, options, minimized_before, minimized_after, observation, wake,
         );
-        let provider_safe = error.payload.get("backgroundSafe").and_then(serde_json::Value::as_bool).unwrap_or(true);
-        observation.attach(&mut error.payload, provider_safe);
     }
 
     fn capture_window_rgba_dispatch(
-        window_handle_hash: &str, frame_budget: Option<FrameByteBudget>,
+        window_handle_hash: &str, options: CaptureOptions, frame_budget: Option<FrameByteBudget>,
+        wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
@@ -642,11 +702,14 @@ mod imp {
                 payload,
             ));
         };
-        if unsafe { IsIconic(hwnd) }.as_bool() {
+        if prepare_minimized_capture(hwnd, options.minimized_strategy, wake)? {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("provider_unavailable"));
             payload.insert("degradedReason".to_string(), json!("minimized_no_frame"));
+            payload.insert("captureAttempted".to_string(), json!(false));
+            payload.insert("captureProduced".to_string(), json!(false));
+            payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
             return Err(ProviderError::new(
                 "provider_unavailable",
                 "Window is minimized and has no active DWM frame.",
@@ -669,7 +732,7 @@ mod imp {
             return Err(ProviderError::unavailable("Window has empty bounds"));
         }
 
-        let attempt = wgc::capture_window_frame_with_budget(hwnd, false, frame_budget);
+        let attempt = wgc::capture_window_frame_with_budget(hwnd, options.capture_cursor, frame_budget);
         capture_window_rgba_from_wgc_result(
             hwnd, bounds, attempt.result, attempt.cleanup, frame_budget,
         )
@@ -747,6 +810,8 @@ mod imp {
                         session_observation: SessionObservation::default(),
                         window_minimized_before: None,
                         window_minimized_after: None,
+                        minimized_strategy: MinimizedStrategy::ReportOnly,
+                        window_wake: None,
                         print_window_source_dimensions: None,
                     });
                 }
@@ -781,6 +846,8 @@ mod imp {
                 session_observation: SessionObservation::default(),
                 window_minimized_before: None,
                 window_minimized_after: None,
+                minimized_strategy: MinimizedStrategy::ReportOnly,
+                window_wake: None,
                 print_window_source_dimensions: Some(frame.source_dimensions),
             }),
             other => {
@@ -1002,13 +1069,24 @@ mod imp {
             Ok(payload) => payload,
             Err(err) => &mut err.payload,
         };
+        attach_capture_context(
+            payload, options, minimized_before, minimized_after, observation, wake.as_ref(),
+        );
+        result
+    }
+
+    fn attach_capture_context(
+        payload: &mut JsonObject, options: CaptureOptions,
+        minimized_before: Option<bool>, minimized_after: Option<bool>,
+        observation: SessionObservation, wake: Option<&BackgroundWakeOutcome>,
+    ) {
         payload.entry("route".to_string()).or_insert(json!("none"));
         payload.entry("captureReliable".to_string()).or_insert(json!(false));
         payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
         payload.entry("wokeFromMinimized".to_string()).or_insert(json!(false));
         payload.entry("minimizedWakeAttempted".to_string()).or_insert(json!(false));
         payload.entry("minimizedWakeApplied".to_string()).or_insert(json!(false));
-        if let Some(wake) = &wake {
+        if let Some(wake) = wake {
             wake.attach(payload);
         }
         // An applied wake is historical evidence; the target can change again
@@ -1018,9 +1096,40 @@ mod imp {
         );
         let route_safe = payload.get("backgroundSafe").and_then(serde_json::Value::as_bool)
             .unwrap_or(true)
-            && wake.as_ref().is_none_or(BackgroundWakeOutcome::safe_to_continue);
+            && wake.is_none_or(BackgroundWakeOutcome::safe_to_continue);
         observation.attach(payload, route_safe);
-        result
+    }
+
+    fn prepare_minimized_capture(
+        hwnd: HWND, strategy: MinimizedStrategy, wake_outcome: &mut Option<BackgroundWakeOutcome>,
+    ) -> Result<bool, ProviderError> {
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        if !minimized || strategy == MinimizedStrategy::ReportOnly {
+            return Ok(minimized);
+        }
+        let wake = wake_minimized_window_background(hwnd);
+        let applied = wake.applied;
+        let safe = wake.safe_to_continue();
+        *wake_outcome = Some(wake);
+        if !safe {
+            let mut error = ProviderError::unavailable(
+                "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
+            );
+            error.payload.insert("route".to_string(), json!("none"));
+            error.payload.insert("captureReliable".to_string(), json!(false));
+            error.payload.insert("backgroundSafe".to_string(), json!(false));
+            error.payload.insert("degradedReason".to_string(), json!("minimized_wake_failed"));
+            error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+            error.payload.insert("captureAttempted".to_string(), json!(false));
+            error.payload.insert("captureProduced".to_string(), json!(false));
+            error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
+            return Err(error);
+        }
+        if applied {
+            // Bounded settling only; the interval does not verify frame freshness.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(unsafe { IsIconic(hwnd) }.as_bool())
     }
 
     fn screenshot_capture_impl(
@@ -1057,30 +1166,10 @@ mod imp {
             ));
         };
 
-        let mut minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        let mut minimized_wake_applied = false;
-        let mut wake_foreground_preserved = true;
-        if minimized && minimized_strategy == MinimizedStrategy::BackgroundWake {
-            let wake = wake_minimized_window_background(hwnd);
-            minimized_wake_applied = wake.applied;
-            wake_foreground_preserved = wake.foreground_preserved == Some(true);
-            let safe = wake.safe_to_continue();
-            *wake_outcome = Some(wake);
-            if !safe {
-                let mut err = ProviderError::unavailable("Background wake did not establish a restored, non-activated window at the bottom of the Z-order.");
-                err.payload.insert("route".to_string(), json!("none"));
-                err.payload.insert("captureReliable".to_string(), json!(false));
-                err.payload.insert("backgroundSafe".to_string(), json!(false));
-                err.payload.insert("degradedReason".to_string(), json!("minimized_wake_failed"));
-                err.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                return Err(err);
-            }
-            if minimized_wake_applied {
-                // Allow DWM one composition interval to produce a valid frame.
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            minimized = unsafe { IsIconic(hwnd) }.as_bool();
-        }
+        let minimized = prepare_minimized_capture(hwnd, minimized_strategy, wake_outcome)?;
+        let minimized_wake_applied = wake_outcome.as_ref().is_some_and(|wake| wake.applied);
+        let wake_foreground_preserved = wake_outcome.as_ref()
+            .is_none_or(|wake| wake.foreground_preserved == Some(true));
 
         let screen_rect = dpi::dwm_extended_frame_bounds(hwnd).or_else(|| {
             window_rect(hwnd)
@@ -1464,7 +1553,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{InMemoryFrame, capture_window_rgba, screenshot_capture, screenshot_capture_with_options};
+pub use imp::{
+    InMemoryFrame, capture_window_rgba, capture_window_rgba_with_options,
+    screenshot_capture, screenshot_capture_with_options,
+};
 
 #[cfg(windows)]
 pub(crate) use imp::capture_window_rgba_with_budget;
@@ -1498,7 +1590,7 @@ mod evidence_tests {
 
     #[test]
     fn visual_consumers_retain_fallback_failure_and_unknown_session_evidence() {
-        let source = json!({
+        let mut source = json!({
             "captureRoute": "print-window",
             "captureReliable": true,
             "backgroundSafe": false,
@@ -1539,6 +1631,18 @@ mod evidence_tests {
             "ocrRecognitionCompleted": true,
             "ocrResultDelivered": false,
         });
+        source.as_object_mut().unwrap().extend(json!({
+            "minimizedWakeAttempted": true,
+            "minimizedWakeApplied": true,
+            "wokeFromMinimized": true,
+            "zOrderLowered": true,
+            "wakeZOrderAtBottom": null,
+            "wakeZOrderAboveShell": false,
+            "wakeZOrderBoundary": "unconfirmed",
+            "wakeZOrderObservationScope": "native_sample",
+            "wakeForegroundPreserved": null,
+            "wakeError": "controlled wake readback failure",
+        }).as_object().unwrap().clone());
         let mut destination = crate::types::JsonObject::new();
         copy_capture_evidence(source.as_object().unwrap(), &mut destination);
         assert_eq!(json!(destination), source);
@@ -1554,6 +1658,7 @@ mod evidence_tests {
             width: 1, height: 1, left: 0, top: 0, rgba: vec![0; 4], all_black: true,
             session_observation: crate::providers::window::SessionObservation::default(),
             window_minimized_before: None, window_minimized_after: None,
+            minimized_strategy: MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
         };
         let evidence = frame.capture_evidence();
@@ -1562,5 +1667,28 @@ mod evidence_tests {
         assert_eq!(evidence["foregroundPreserved"], serde_json::Value::Null);
         assert_eq!(evidence["windowStateChanged"], serde_json::Value::Null);
         assert_eq!(evidence["minimizedStrategy"], json!("report_only"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_query_capture_options_require_an_explicit_valid_wake_strategy() {
+        let defaults = CaptureOptions::for_visual_query(&crate::types::JsonObject::new()).unwrap();
+        assert_eq!(defaults.minimized_strategy, MinimizedStrategy::ReportOnly);
+        assert!(!defaults.capture_cursor);
+        for (value, expected) in [
+            ("report_only", MinimizedStrategy::ReportOnly),
+            ("background_wake", MinimizedStrategy::BackgroundWake),
+        ] {
+            let query = json!({"minimizedStrategy":value}).as_object().unwrap().clone();
+            assert_eq!(CaptureOptions::for_visual_query(&query).unwrap().minimized_strategy, expected);
+        }
+        for value in [json!(null), json!(true), json!("restore"), json!("")] {
+            let query = json!({"minimizedStrategy":value}).as_object().unwrap().clone();
+            let error = CaptureOptions::for_visual_query(&query).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["captureAttempted"], json!(false));
+            assert_eq!(error.payload["captureProduced"], json!(false));
+            assert_eq!(error.payload["observationCompleted"], json!(false));
+        }
     }
 }
