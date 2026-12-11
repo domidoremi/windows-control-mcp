@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.12`。
+Cargo 工作区版本：`0.10.13`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -95,8 +95,9 @@ Cargo 工作区版本：`0.10.12`。
 - `startWorker` 每个会话最多准入一个 Worker 进程，加入同一自有 Job 并计入进程／内存限制。`WINDOWS_CONTROL_MCP_ISOLATED_WORKER_BIN` 接受绝对本地 `.exe`；默认使用当前原生 MCP 可执行文件，Agent 宿主默认使用同目录原生 MCP 可执行文件，不使用 PATH 查找。Worker 在自动化之前等待父进程初始化数据包；只有新建的 Worker 线程调用 `SetThreadDesktop`，随后独立确认非输入桌面、进程身份、Job 成员及服务版本。
 - 私有长度前缀 stdio IPC 不创建网络监听器，请求上限 32 KiB、回复上限 24 MiB、I/O 队列容量一条。每次完成等待最多五秒或剩余 TTL，等待期间每 25 ms 采样关闭／TTL。stderr 保留字节计数、最多 4096 个原始预览字节和读取失败。超时、取消或传输失败保留未知应用投递及 `null` 原语计数，停止 Worker，不重放请求。启动失败保留创建句柄与清理证据，关闭会话前阻止再次启动。
 - `route="win32-owned-desktop"` 分别报告 `requestSubmitted`、原语尝试／确认、`processCreationSucceeded`、`processResumeAcknowledged` 与 `processAdmissionVerified`。启动不等待 GUI 窗口，返回 `expectedDesktopObserved=null`。`inspect` 使用保留的桌面句柄调用 `EnumDesktopWindows`，读取每个窗口的进程／线程身份并独立确认自有 Job 成员。`expectedDesktopObserved=true` 的范围为 `enumerated-owned-windows`；没有观测到窗口时保持未知，不返回已确认的不属于。窗口哈希带有 `windowHandleScope="owned-desktop-session-only"`，不得导入普通桌面工具。
-- `capture`、`find`、`interact` 要求同一会话 inspect 返回的十六位窗口哈希。父进程检查自有桌面与 Job，Worker 在原生操作前后检查 PID、线程 ID、进程创建时间与 Job 成员。后置身份检查失败保留已完成投递、移除 PNG 像素并将已有捕获标记为不可靠。`route="win32-owned-desktop-worker"`、`workerRequestSubmitted`、`workerRequestCompleted`、`workerNativeRoute`、可选 `captureRoute` 和完整 `workerResult` 区分代理完成与原生工作。应用结果保持 `verified=false`；原语已投递或帧变化不验证预期应用结果。
-- `capture` 复用目标窗口 WGC＋D3D11 与显式 `PrintWindow` 回退，目前仅接受 `minimizedStrategy=report_only`。每幅四字节紧密像素平面上限 64 MiB，PNG 编码上限 16 MiB。默认 `includePixels=false`；开启时返回 `workerResult.pngBase64`，摘要证据不重复图片。宽、高与 RGBA 字节共同生成 `frameHash`；首帧 `visualChangeObserved=null`。Worker 生命周期内最多保留十六个目标／进程／线程身份的上一帧哈希。哈希变化仅表示观测到帧变化，不证明新鲜度或预期结果。
+- `capture`、`find`、`interact` 要求同一会话 inspect 返回的十六位窗口哈希。父进程检查自有桌面与 Job，Worker 在原生操作前后检查 PID、线程 ID、进程创建时间与 Job 成员。后置身份检查失败保留已完成投递和唤醒证据、移除 PNG 像素、将已有捕获标记为不可靠，并使最终窗口状态保持未知。`route="win32-owned-desktop-worker"`、`workerRequestSubmitted`、`workerRequestCompleted`、`workerNativeRoute`、可选 `captureRoute` 和完整 `workerResult` 区分代理完成与原生工作。应用结果保持 `verified=false`；原语已投递或帧变化不验证预期应用结果。
+- `capture` 复用目标窗口 WGC＋D3D11 与显式 `PrintWindow` 回退，接受默认 `minimizedStrategy=report_only` 或显式 `background_wake`。默认策略不得改变最小化状态。每幅四字节紧密像素平面上限 64 MiB，PNG 编码上限 16 MiB。默认 `includePixels=false`；开启时返回 `workerResult.pngBase64`，摘要证据不重复图片。宽、高与 RGBA 字节共同生成 `frameHash`；首帧 `visualChangeObserved=null`。Worker 生命周期内最多保留十六个目标／进程／线程身份的上一帧哈希。哈希变化仅表示观测到帧变化，不证明新鲜度或预期结果。
+- 显式 Worker 唤醒请求非激活的 `SW_SHOWNOACTIVATE` 和 `SetWindowPos(HWND_BOTTOM)`。截图要求观测到窗口已恢复、降序 API 确认（`zOrderLowered`，不验证最终 Z 序）以及 Worker 前台明确保持；前台未知或变化返回 `minimized_wake_failed` 并阻止截图，即使恢复已经应用。唤醒／截图前检查租约，合成等待受 50 ms 和剩余 TTL 上限约束，唤醒后在截图前复验身份。成功与失败保留 `minimizedWakeAttempted/Applied`、`wokeFromMinimized`、`zOrderLowered`、`wakeForegroundPreserved`、可选 `wakeError` 及最终 `windowMinimizedBefore/After`／`windowStateChanged`；缺少最终样本返回 `null`。capture 的输入投递计数保持零，唤醒字段独立报告窗口状态操作。不自动重新最小化、激活、切换桌面或重放。已完成 Worker 回执在 `lastOperation` 保留唤醒／状态／捕获观测，包括失败。较晚的租约、降序、PNG 和身份失败必须保留已经应用的恢复。
 - Worker 将帧预算传入原生捕获。WGC 在创建帧池前检查 item 尺寸，在 staging 纹理／RGBA 分配前检查实际 `ContentSize`；`PrintWindow` 在 DIB／重采样分配前分别检查物理输出和目标原生尺寸。WGC 的类型化预算拒绝必须返回 `budget_exceeded`，不得尝试 `PrintWindow`。失败保留 `captureStage`、`captureFrameDimensions`、`captureFrameByteCount`、`captureFrameByteBudget`、`overBudgetFrameAllocationAttempted=false` 和会话／窗口观测；WGC 预算拒绝返回 `printWindowFallbackAttempted=false`。Worker 捕获成功报告实际 RGBA 字节数和预算。紧密像素平面上限不等同于总进程内存、驱动行填充或全部 GPU 分配上限。
 - 增量观察必须在完整成功、可靠捕获、所请求 PNG 编码完成、后置窗口身份确认后才提交目标哈希。捕获失败仅清除对应目标／进程／线程基线（`baselineReset`），返回 `observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null`。恢复时返回 `baseline_established`，不执行比较；后续捕获返回 `change_observed` 或 `no_change_observed`。PNG 失败保留原生捕获证据及 `pngEncodingCompleted=false`，不得推进基线。其他目标及有效身份的语义操作失败保持原有基线；前置／后置身份检查失效时，即使是语义操作，也清除对应基线。`preDispatchWindowIdentityVerified` 与 `postDispatchWindowIdentityVerified` 保留实际检查。这些观察不验证预期应用结果。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
@@ -105,7 +106,7 @@ Cargo 工作区版本：`0.10.12`。
 - UIA 容器 `select` 必须将请求值与完整后代 Name 进行区分大小写、保留空白的精确比较（`selectionMatchMode="container-exact-name"`、`selectionSearchScope="descendants"`）。即使容器自身同名，也不得匹配容器；遍历预算仍计入根节点。一般 UIA `find` 保留子树范围及 `name` 的 ASCII 大小写不敏感子串匹配。可直接选择的目标使用 `selectionMatchMode="direct-target"` 和 `selectionSearchScope="element"`，选择重新解析的元素本身；该模式不将文本作为子项查找。隔离调用在 `workerResult` 保留这些字段；精确查找和 `SelectionItemPattern` 失败也保留这些字段。查找失败保留遍历诊断与此前展开确认，不选择前缀相似项，不重试、不回退。匹配模式与搜索范围不验证最终选择结果。
 - 窗口枚举失败或截断仍保留资源元数据，返回 `windowDiscoveryComplete=false`、`windowEnumerationSucceeded` 和索引化的 `windowReadErrorDetails`。没有原生错误的 `FALSE` 仍表示不完整，不证明不存在。标题读取失败／进程线程身份变化保留诊断。已释放的桌面句柄不得变成空句柄并枚举调用方桌面。
 - 进程准入不证明持续存活或应用成功。启动／快照保留 `processAlive`／`alive`，独立观测终止后通过保留的进程句柄读取 `processExitCode`／`exitCode`。较晚的观测错误保留已完成的准入及资源元数据，不自动重放或重新封存已准入的进程。
-- 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生会话观测可能未知，必须与父进程端点采样分开保留。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
+- 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生观测通过 `workerResult`、`workerBackgroundSafe` 和 `workerSessionObservationReason` 与父进程采样分开保留。顶层 `backgroundSafe` 同时要求原生安全以及父进程／调用方端点保持；父进程明确保持不得覆盖原生 `false`。因此 Worker 观测未知时，父进程 `foregroundPreserved`、`cursorPreserved` 可以为 `true`，而 `backgroundSafe=false`。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
 - TTL、显式关闭及 Runtime 释放只清理自有 Job 和保留的创建句柄，不重新按 PID 打开进程终止。关闭在释放句柄前独立观测 Job 活动进程为零、保留进程已终止。`desktopHandleClosed` 不证明桌面对象销毁（`desktopObjectDestroyed=null`）。失败封存并保留会话、`cleanupPending`、原始／索引诊断及 `cleanupReport`；进程准入失败会关闭整个自有会话，包括此前准入的进程。待清理会话继续占容量。
 - 正常 Worker 关闭先关闭私有输入，最多等待 250 ms 正常退出；异常关闭不保留正常退出等待期。进程终止、I/O 线程释放和 stderr 线程释放分别观测。即使后续读回进程已退出，仍保留终止 API 的失败。
 - Worker 清理失败必须同时保留部分 `workerCleanup` 与 `workerCleanupFailure`，不得阻断独立的自有 Job／进程清理。Job 活动进程为零且保留进程已终止可设置 `processCleanupVerified=true`，但会话仍返回 `closed=false`、`cleanupPending=true`。桌面句柄必须保留，直到显式重试关闭确认 Worker 清理成功；成功重试仍保留首次诊断。
@@ -214,12 +215,14 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 
 帧预算回归使用小预算，不进行内存压力工作负载：检查精确边界、算术溢出、真实 WGC item 的帧池前拒绝、增大的 D3D11 帧在回读前拒绝、PrintWindow 两幅像素平面，以及 WGC 类型化拒绝后不执行兼容回退。受控非激活 PrintWindow 夹具在拒绝分配且不执行绘制时，保留 WGC 失败、已恢复 DPI 范围和前台／光标／窗口端点证据。这些检查不证明总内存上限或真实应用验收。
 
-增量 Worker 回归使用有效合成 32 MiB 像素平面触发实际 16 MiB PNG 上限，并检查后置身份失败、Provider 捕获失败、无关语义失败、进程身份与十六项保留上限。捕获／身份失败必须保留原始诊断和部分捕获证据，清除对应基线，并在恢复后建立新基线。真实 IPC 测试的专用夹具控制器打开自有非输入桌面，匹配夹具 PID／哈希后最小化夹具，观测 `report_only` 捕获拒绝，再使用 `SW_SHOWNOACTIVATE` 恢复。恢复同时检查独立 inspect／标题、解码后的绿色标记，以及 `baseline_established`／`null` 和随后无变化的帧结果。这是受控状态变化，不是 Worker 发起的唤醒；隔离唤醒尚未实现，也不证明保持最小化时的实时渲染。
+增量 Worker 回归使用有效合成 32 MiB 像素平面触发实际 16 MiB PNG 上限，并检查后置身份失败、Provider 捕获失败、无关语义失败、进程身份与十六项保留上限。捕获／身份失败必须保留原始诊断和部分捕获证据，清除对应基线，并在恢复后建立新基线。真实 IPC 测试的专用夹具控制器打开自有非输入桌面，匹配夹具 PID／哈希后最小化夹具，观测 `report_only` 捕获拒绝并独立确认仍处于最小化状态，再使用 `SW_SHOWNOACTIVATE` 恢复。恢复同时检查独立 inspect／标题、解码后的绿色标记，以及 `baseline_established`／`null` 和随后无变化的帧结果。该控制器驱动的状态变化本身不验证 Worker 唤醒或保持最小化时的实时渲染。
+
+第二次最小化 IPC 阶段明确请求 Worker `background_wake`。独立读回验证恢复；`zOrderLowered=true` 仅确认 Z 序底部放置的 API 调用成功，未独立验证最终 Z 序。`wakeForegroundPreserved=null` 阻止截图：`minimized_wake_failed`、`captureAttempted=false`、`captureProduced=false`、`backgroundSafe=false` 与 `windowStateChanged=true` 同时保留。父进程前台／光标端点保持，`lastOperation` 保留状态与失败。随后单独发起默认 capture，通过 `PrintWindow` 建立新基线并独立验证绿色标记。受控回归还检查租约／降序／PNG／身份失败后保留已应用的唤醒，以及父进程观测不得覆盖原生不安全状态。这些检查不证明隔离唤醒并截图成功、非输入桌面 WGC 新帧、连续会话安全或真实应用兼容性。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标通过 `PrintWindow` 捕获；WGC 尺寸被拒绝 | Worker 接受 `report_only`；隔离唤醒尚未实现 | 实际 IPC／UIA Invoke、独立预期标题和标记像素、身份／Job／桌面检查及有界清理；真实应用和连续会话安全仍未验证 |
+| 自有非输入桌面夹具 | 受控目标通过 `PrintWindow` 捕获；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式 Worker 恢复已观测，唤醒截图因原生前台未知被阻止 | 实际 IPC／UIA Invoke、独立标题／标记／状态读回、身份／Job／桌面检查及有界清理；唤醒截图成功、真实应用和连续安全仍未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |
