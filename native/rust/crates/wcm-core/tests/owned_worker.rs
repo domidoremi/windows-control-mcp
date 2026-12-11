@@ -35,14 +35,16 @@ mod windows_test {
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
     };
     use windows::Win32::System::StationsAndDesktops::{
-        GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS, EnumDesktopWindows, GetThreadDesktop, GetUserObjectInformationW,
+        HDESK, OpenDesktopW, UOI_IO,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-        GetMessageW, HMENU, MSG, RegisterClassW, SW_SHOWNOACTIVATE, SetWindowTextW, ShowWindow,
-        TranslateMessage, WM_COMMAND, WM_PAINT, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        GetMessageW, GetWindowThreadProcessId, HMENU, MSG, RegisterClassW, SW_MINIMIZE,
+        SW_SHOWNOACTIVATE, SetWindowTextW, ShowWindow, TranslateMessage, WM_COMMAND, WM_PAINT,
+        WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -57,6 +59,113 @@ mod windows_test {
         let result = call(runtime, args);
         assert_eq!(result["ok"], json!(true), "{result}");
         result
+    }
+
+    struct FixtureDesktop(HDESK);
+
+    impl FixtureDesktop {
+        fn open(name: &str) -> Self {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let desktop = Self(
+                unsafe {
+                    OpenDesktopW(
+                        PCWSTR(name.as_ptr()),
+                        DESKTOP_CONTROL_FLAGS(0),
+                        false,
+                        DESKTOP_ENUMERATE.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
+                    )
+                }
+                .unwrap(),
+            );
+            let mut input = BOOL(0);
+            unsafe {
+                GetUserObjectInformationW(
+                    windows::Win32::Foundation::HANDLE(desktop.0.0),
+                    UOI_IO,
+                    Some((&mut input as *mut BOOL).cast()),
+                    std::mem::size_of::<BOOL>() as u32,
+                    None,
+                )
+            }
+            .unwrap();
+            assert!(
+                !input.as_bool(),
+                "Fixture control must remain on its owned non-input desktop."
+            );
+            desktop
+        }
+
+        fn window(&self, expected_pid: u32, expected_hash: &str) -> HWND {
+            struct Lookup<'a> {
+                expected_pid: u32,
+                expected_hash: &'a str,
+                window: Option<HWND>,
+            }
+            unsafe extern "system" fn enumerate(hwnd: HWND, context: LPARAM) -> BOOL {
+                let lookup = unsafe { &mut *(context.0 as *mut Lookup<'_>) };
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                if pid == lookup.expected_pid
+                    && wcm_core::providers::hash_handle(hwnd.0 as isize) == lookup.expected_hash
+                {
+                    lookup.window = Some(hwnd);
+                }
+                BOOL(1)
+            }
+            let mut lookup = Lookup {
+                expected_pid,
+                expected_hash,
+                window: None,
+            };
+            unsafe {
+                EnumDesktopWindows(
+                    Some(self.0),
+                    Some(enumerate),
+                    LPARAM((&mut lookup as *mut Lookup<'_>) as isize),
+                )
+            }
+            .unwrap();
+            lookup.window.expect(
+                "Only the launched fixture PID and inspected window hash may be controlled.",
+            )
+        }
+
+        fn close(mut self) {
+            unsafe { CloseDesktop(self.0) }.unwrap();
+            self.0 = HDESK::default();
+        }
+    }
+
+    impl Drop for FixtureDesktop {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                let _ = unsafe { CloseDesktop(self.0) };
+            }
+        }
+    }
+
+    fn await_minimized(runtime: &Runtime, id: &str, hash: &str, expected: bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let inspect = good(runtime, json!({"action":"inspect","sessionId":id}));
+            if let Some(window) =
+                inspect["data"]["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|window| {
+                        window["windowHandleHash"] == json!(hash)
+                            && window["minimized"] == json!(expected)
+                    })
+            {
+                return window.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Expected owned fixture minimized={expected}: {inspect}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(super) fn acceptance() {
@@ -147,13 +256,20 @@ mod windows_test {
             Value::Null
         );
         assert_eq!(
+            first["data"]["workerResult"]["observationStatus"],
+            json!("baseline_established")
+        );
+        assert_eq!(
             first["data"]["workerResult"]["captureFrameByteBudget"],
             json!(64 * 1024 * 1024)
         );
         assert_eq!(
             first["data"]["workerResult"]["captureFrameByteCount"],
-            json!(first["data"]["workerResult"]["width"].as_u64().unwrap()
-                * first["data"]["workerResult"]["height"].as_u64().unwrap() * 4)
+            json!(
+                first["data"]["workerResult"]["width"].as_u64().unwrap()
+                    * first["data"]["workerResult"]["height"].as_u64().unwrap()
+                    * 4
+            )
         );
         let before_frame = wcm_core::providers::vision::decode_png_bytes(
             &STANDARD
@@ -241,6 +357,101 @@ mod windows_test {
             red > 32 && green > 32,
             "Expected marker pixels did not change: red={red}, green={green}"
         );
+        let stable = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(stable["data"]["visualChangeObserved"], json!(false));
+        assert_eq!(
+            stable["data"]["observationStatus"],
+            json!("no_change_observed")
+        );
+
+        // A test-only controller opens this session's non-input desktop and
+        // matches the launched fixture PID and inspected hash before state changes.
+        // It never changes the caller's thread desktop or input desktop.
+        let desktop = FixtureDesktop::open(created["data"]["desktopName"].as_str().unwrap());
+        let hwnd = desktop.window(
+            launched["data"]["processId"].as_u64().unwrap() as u32,
+            &hash,
+        );
+        let minimized_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
+        let minimized = await_minimized(&runtime, &id, &hash, true);
+        let failed_capture = call(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(failed_capture["ok"], json!(false));
+        assert_eq!(
+            failed_capture["error"]["code"],
+            json!("provider_unavailable")
+        );
+        let failed_capture_evidence = &failed_capture["evidence"];
+        assert_eq!(
+            failed_capture_evidence["workerRequestCompleted"],
+            json!(true)
+        );
+        assert_eq!(failed_capture_evidence["baselineReset"], json!(true));
+        assert_eq!(
+            failed_capture_evidence["observationStatus"],
+            json!("unavailable")
+        );
+        assert_eq!(failed_capture_evidence["visualChangeObserved"], Value::Null);
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["degradedReason"],
+            json!("minimized_no_frame")
+        );
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["windowMinimizedBefore"],
+            json!(true)
+        );
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["windowMinimizedAfter"],
+            json!(true)
+        );
+        assert_eq!(
+            failed_capture_evidence["workerResult"]["windowStateChanged"],
+            json!(false)
+        );
+        let restored_visible_before = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) }.as_bool();
+        let restored = await_minimized(&runtime, &id, &hash, false);
+        assert_eq!(restored["title"], json!(CLICKED));
+        let recovered = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        assert_eq!(recovered["data"]["visualChangeObserved"], Value::Null);
+        assert_eq!(
+            recovered["data"]["observationStatus"],
+            json!("baseline_established")
+        );
+        let recovery_frame = wcm_core::providers::vision::decode_png_bytes(
+            &STANDARD
+                .decode(
+                    recovered["data"]["workerResult"]["pngBase64"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let recovery_green = recovery_frame
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
+            .count();
+        assert!(recovery_green > 32);
+        let recovery_stable = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(
+            recovery_stable["data"]["visualChangeObserved"],
+            json!(false)
+        );
+        desktop.close();
         let closed = good(&runtime, json!({"action":"close","sessionId":id}));
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
@@ -269,6 +480,18 @@ mod windows_test {
                 "captureFrameByteCount":second["data"]["workerResult"]["captureFrameByteCount"],
                 "wgcError":second["data"]["workerResult"]["wgcError"],
                 "visualChangeObserved":second["data"]["workerResult"]["visualChangeObserved"],
+                "stableFrameChangeObserved":stable["data"]["visualChangeObserved"],
+                "fixtureMinimizeCallIssued":true,"fixtureMinimizePreviouslyVisible":minimized_visible_before,
+                "fixtureMinimizedObserved":minimized["minimized"],
+                "failedCaptureCode":failed_capture["error"]["code"],
+                "failedCaptureBaselineReset":failed_capture_evidence["baselineReset"],
+                "failedCaptureWindowStateChanged":failed_capture_evidence["workerResult"]["windowStateChanged"],
+                "fixtureRestoreCallIssued":true,"fixtureRestorePreviouslyVisible":restored_visible_before,
+                "fixtureRestoredObserved":restored["minimized"] == json!(false),
+                "recoveryBaselineStatus":recovered["data"]["observationStatus"],
+                "recoveryVisualChangeObserved":recovered["data"]["visualChangeObserved"],
+                "recoveryStableFrameChangeObserved":recovery_stable["data"]["visualChangeObserved"],
+                "recoveryGreenMarkerPixels":recovery_green,
                 "workerSessionObservation":invoked["data"]["workerResult"]["sessionObservationReason"],
                 "foregroundBefore":foreground_before,"foregroundAfter":foreground_after,
                 "cursorBefore":[cursor_before.x,cursor_before.y],"cursorAfter":[cursor_after.x,cursor_after.y],

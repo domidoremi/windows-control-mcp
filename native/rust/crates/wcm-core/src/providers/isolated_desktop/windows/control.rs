@@ -357,6 +357,11 @@ impl ControlWorker {
                     "partialDispatchPossible",
                     "captureReliable",
                     "visualChangeObserved",
+                    "observationCompleted",
+                    "observationStatus",
+                    "baselineReset",
+                    "preDispatchWindowIdentityVerified",
+                    "postDispatchWindowIdentityVerified",
                     "degradedReason",
                     "intrusiveFallbackRequired",
                     "windowMinimizedBefore",
@@ -704,7 +709,9 @@ fn run_native_worker(
         .map_err(|err| ProviderError::unavailable(format!("Worker request read failed: {err}")))?
     {
         let id = request.request_id.clone();
-        let result = (|| {
+        let capturing = matches!(&request.command, ControlCommand::Capture { .. });
+        let mut post_identity = None;
+        let mut result = (|| {
             if request.protocol_version != PROTOCOL_VERSION
                 || id.is_empty()
                 || id.len() > 128
@@ -727,7 +734,13 @@ fn run_native_worker(
                 .window
                 .as_ref()
                 .ok_or_else(|| invalid("Native worker requires an owned window identity."))?;
-            verify_window(target, job.raw())?;
+            verify_window(target, job.raw()).map_err(|mut error| {
+                error.payload.insert(
+                    "preDispatchWindowIdentityVerified".to_string(),
+                    json!(false),
+                );
+                error
+            })?;
             let (action, args) = match &request.command {
                 ControlCommand::Capture { .. } => {
                     ("capture", serde_json::to_value(&request.command))
@@ -746,32 +759,19 @@ fn run_native_worker(
                 args.as_object()
                     .ok_or_else(|| invalid("Worker command must be an object."))?,
             )?;
-            let mut result = execute_native(command, target, &mut previous_frames);
-            let identity = verify_window(target, job.raw());
-            let payload = match &mut result {
-                Ok(data) => data,
-                Err(err) => &mut err.payload,
-            };
-            payload.insert(
-                "postDispatchWindowIdentityVerified".to_string(),
-                json!(identity.is_ok()),
-            );
-            if let Err(err) = identity {
-                payload.remove("pngBase64");
-                if payload.contains_key("captureReliable") {
-                    payload.insert("captureReliable".to_string(), json!(false));
-                }
-                payload.insert(
-                    "postDispatchWindowIdentityFailure".to_string(),
-                    json!(error_detail(&err)),
-                );
-                return match result {
-                    Ok(data) => Err(ProviderError::new(err.code, err.message, data)),
-                    Err(original) => Err(original),
-                };
-            }
+            let result = execute_native(command, target);
+            post_identity = Some(verify_window(target, job.raw()));
             result
         })();
+        if let Some(target) = request.window.as_ref() {
+            result = complete_native_operation(
+                target,
+                capturing,
+                &mut previous_frames,
+                result,
+                post_identity,
+            );
+        }
         let mut reply = WireReply::from_result(id, result);
         reply.data.remove("workerReady");
         if reply.data.get("route") == Some(&json!("win32-owned-desktop")) {
@@ -788,6 +788,103 @@ fn run_native_worker(
             .map_err(|err| ProviderError::unavailable(format!("Worker reply failed: {err}")))?;
     }
     Ok(())
+}
+
+fn complete_native_operation(
+    target: &OwnedWindow,
+    capturing: bool,
+    previous: &mut VecDeque<(String, String)>,
+    mut result: Result<JsonObject, ProviderError>,
+    post_identity: Option<Result<HWND, ProviderError>>,
+) -> Result<JsonObject, ProviderError> {
+    if let Some(identity) = post_identity {
+        let payload = match &mut result {
+            Ok(data) => data,
+            Err(error) => &mut error.payload,
+        };
+        payload.insert("preDispatchWindowIdentityVerified".to_string(), json!(true));
+        payload.insert(
+            "postDispatchWindowIdentityVerified".to_string(),
+            json!(identity.is_ok()),
+        );
+        if let Err(error) = identity {
+            payload.remove("pngBase64");
+            if payload.contains_key("captureReliable") {
+                payload.insert("captureReliable".to_string(), json!(false));
+            }
+            payload.insert(
+                "postDispatchWindowIdentityFailure".to_string(),
+                json!(error_detail(&error)),
+            );
+            result = match result {
+                Ok(data) => Err(ProviderError::new(error.code, error.message, data)),
+                Err(original) => Err(original),
+            };
+        }
+    }
+    apply_owned_frame_observation(target, capturing, &mut result, previous);
+    result
+}
+
+fn apply_owned_frame_observation(
+    target: &OwnedWindow,
+    capturing: bool,
+    result: &mut Result<JsonObject, ProviderError>,
+    previous: &mut VecDeque<(String, String)>,
+) {
+    let completed = result.is_ok();
+    let data = match result {
+        Ok(data) => data,
+        Err(error) => &mut error.payload,
+    };
+    let identity_invalid = [
+        "preDispatchWindowIdentityVerified",
+        "postDispatchWindowIdentityVerified",
+    ]
+    .iter()
+    .any(|field| data.get(*field) == Some(&json!(false)));
+    if !capturing && !identity_invalid {
+        return;
+    }
+    let key = owned_frame_key(target);
+    let hash = (capturing
+        && completed
+        && !identity_invalid
+        && data.get("captureReliable") == Some(&json!(true))
+        && data.get("postDispatchWindowIdentityVerified") == Some(&json!(true)))
+    .then(|| data.get("frameHash").and_then(serde_json::Value::as_str))
+    .flatten()
+    .map(str::to_string);
+    let Some(hash) = hash else {
+        let count = previous.len();
+        previous.retain(|(previous, _)| previous != &key);
+        data.insert("baselineReset".to_string(), json!(previous.len() != count));
+        if capturing {
+            data.insert("visualChangeObserved".to_string(), serde_json::Value::Null);
+            data.insert("observationCompleted".to_string(), json!(false));
+            data.insert("observationStatus".to_string(), json!("unavailable"));
+        }
+        return;
+    };
+    let changed = previous
+        .iter()
+        .find(|(previous, _)| previous == &key)
+        .map(|(_, previous)| previous != &hash);
+    previous.retain(|(previous, _)| previous != &key);
+    previous.push_back((key, hash));
+    while previous.len() > 16 {
+        previous.pop_front();
+    }
+    data.insert("visualChangeObserved".to_string(), json!(changed));
+    data.insert("observationCompleted".to_string(), json!(true));
+    data.insert(
+        "observationStatus".to_string(),
+        json!(match changed {
+            None => "baseline_established",
+            Some(true) => "change_observed",
+            Some(false) => "no_change_observed",
+        }),
+    );
 }
 
 fn verify_window(target: &OwnedWindow, job: HANDLE) -> Result<HWND, ProviderError> {
@@ -830,7 +927,6 @@ fn verify_window(target: &OwnedWindow, job: HANDLE) -> Result<HWND, ProviderErro
 fn execute_native(
     command: ControlCommand,
     target: &OwnedWindow,
-    previous: &mut VecDeque<(String, String)>,
 ) -> Result<JsonObject, ProviderError> {
     match command {
         ControlCommand::Capture { include_pixels } => {
@@ -840,57 +936,7 @@ fn execute_native(
                     MAX_FRAME_BYTES,
                 )),
             )?;
-            let mut data = frame.capture_evidence();
-            data.insert("captureAttempted".to_string(), json!(true));
-            data.insert("captureProduced".to_string(), json!(true));
-            data.insert("width".to_string(), json!(frame.width));
-            data.insert("height".to_string(), json!(frame.height));
-            data.insert("captureFrameByteBudget".to_string(), json!(MAX_FRAME_BYTES));
-            data.insert("captureFrameByteCount".to_string(), json!(frame.rgba.len()));
-            data.insert("dispatched".to_string(), json!(false));
-            let hash = hash_owned_frame(frame.width, frame.height, &frame.rgba);
-            let key = format!(
-                "{}:{}:{}:{}",
-                target.hash, target.process_id, target.thread_id, target.process_creation_time
-            );
-            let changed = previous
-                .iter()
-                .find(|(previous, _)| previous == &key)
-                .map(|(_, previous)| previous != &hash);
-            previous.retain(|(previous, _)| previous != &key);
-            previous.push_back((key, hash.clone()));
-            while previous.len() > 16 {
-                previous.pop_front();
-            }
-            data.insert("frameHash".to_string(), json!(hash));
-            data.insert("visualChangeObserved".to_string(), json!(changed));
-            data.insert(
-                "frameComparisonScope".to_string(),
-                json!("window-hash-process-creation-and-thread-within-worker-lifetime"),
-            );
-            if include_pixels {
-                let mut output = LimitedBuffer(Vec::new());
-                let encoded = (|| {
-                    let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
-                    encoder.set_color(png::ColorType::Rgba);
-                    encoder.set_depth(png::BitDepth::Eight);
-                    let mut png = encoder.write_header().map_err(|err| err.to_string())?;
-                    png.write_image_data(&frame.rgba)
-                        .map_err(|err| err.to_string())?;
-                    png.finish().map_err(|err| err.to_string())
-                })();
-                if let Err(err) = encoded {
-                    data.insert("pngEncodingCompleted".to_string(), json!(false));
-                    return Err(ProviderError::new(
-                        "budget_exceeded",
-                        format!("Owned PNG encoding failed: {err}"),
-                        data,
-                    ));
-                }
-                data.insert("pngEncodingCompleted".to_string(), json!(true));
-                data.insert("pngBase64".to_string(), json!(STANDARD.encode(&output.0)));
-            }
-            Ok(data)
+            prepare_owned_capture(frame, include_pixels)
         }
         ControlCommand::Find {
             mut selectors,
@@ -930,6 +976,56 @@ fn execute_native(
     }
 }
 
+fn prepare_owned_capture(
+    frame: crate::providers::screenshot::InMemoryFrame,
+    include_pixels: bool,
+) -> Result<JsonObject, ProviderError> {
+    let mut data = frame.capture_evidence();
+    data.insert("captureAttempted".to_string(), json!(true));
+    data.insert("captureProduced".to_string(), json!(true));
+    data.insert("width".to_string(), json!(frame.width));
+    data.insert("height".to_string(), json!(frame.height));
+    data.insert("captureFrameByteBudget".to_string(), json!(MAX_FRAME_BYTES));
+    data.insert("captureFrameByteCount".to_string(), json!(frame.rgba.len()));
+    data.insert("dispatched".to_string(), json!(false));
+    let hash = hash_owned_frame(frame.width, frame.height, &frame.rgba);
+    data.insert("frameHash".to_string(), json!(hash));
+    data.insert(
+        "frameComparisonScope".to_string(),
+        json!("window-hash-process-creation-and-thread-within-worker-lifetime"),
+    );
+    if include_pixels {
+        let mut output = LimitedBuffer(Vec::new());
+        let encoded = (|| {
+            let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut png = encoder.write_header().map_err(|err| err.to_string())?;
+            png.write_image_data(&frame.rgba)
+                .map_err(|err| err.to_string())?;
+            png.finish().map_err(|err| err.to_string())
+        })();
+        if let Err(error) = encoded {
+            data.insert("pngEncodingCompleted".to_string(), json!(false));
+            return Err(ProviderError::new(
+                "budget_exceeded",
+                format!("Owned PNG encoding failed: {error}"),
+                data,
+            ));
+        }
+        data.insert("pngEncodingCompleted".to_string(), json!(true));
+        data.insert("pngBase64".to_string(), json!(STANDARD.encode(&output.0)));
+    }
+    Ok(data)
+}
+
+fn owned_frame_key(target: &OwnedWindow) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        target.hash, target.process_id, target.thread_id, target.process_creation_time,
+    )
+}
+
 fn hash_owned_frame(width: u32, height: u32, rgba: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(width.to_le_bytes());
@@ -958,6 +1054,386 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame_target(process_id: u32) -> OwnedWindow {
+        OwnedWindow {
+            hash: format!("{process_id:016x}"),
+            process_id,
+            thread_id: 1,
+            process_creation_time: 2,
+        }
+    }
+
+    fn frame_fixture(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> crate::providers::screenshot::InMemoryFrame {
+        crate::providers::screenshot::InMemoryFrame {
+            route: "controlled-frame",
+            degraded_reason: None,
+            wgc_error: None,
+            wgc_runtime_lifetime: None,
+            width,
+            height,
+            left: 0,
+            top: 0,
+            rgba,
+            all_black: false,
+            session_observation: crate::providers::window::SessionObservation::default(),
+            window_minimized_before: Some(false),
+            window_minimized_after: Some(false),
+            print_window_source_dimensions: None,
+        }
+    }
+
+    fn completed_frame(
+        target: &OwnedWindow,
+        previous: &mut VecDeque<(String, String)>,
+        frame: crate::providers::screenshot::InMemoryFrame,
+        include_pixels: bool,
+        identity: Result<HWND, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let result = prepare_owned_capture(frame, include_pixels);
+        complete_native_operation(target, true, previous, result, Some(identity))
+    }
+
+    #[test]
+    fn owned_capture_png_failure_resets_only_its_target_baseline() {
+        let target = frame_target(1);
+        let other = frame_target(2);
+        let mut previous = VecDeque::new();
+        for target in [&target, &other] {
+            completed_frame(
+                target,
+                &mut previous,
+                frame_fixture(1, 1, vec![255, 0, 0, 255]),
+                false,
+                Ok(HWND::default()),
+            )
+            .unwrap();
+        }
+        // Exercise the real 16 MiB PNG cap with a valid synthetic 32 MiB
+        // opaque RGBA plane; no native window or memory-pressure load is used.
+        let (width, height) = (4096, 2048);
+        let mut rgba = vec![0; width * height * 4];
+        let mut state = 0x1234_5678u32;
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            pixel.copy_from_slice(&state.to_le_bytes());
+            pixel[3] = 255;
+        }
+        let changed = frame_fixture(width as u32, height as u32, rgba);
+        let failed = completed_frame(
+            &target,
+            &mut previous,
+            changed.clone(),
+            true,
+            Ok(HWND::default()),
+        )
+        .unwrap_err();
+        assert_eq!(failed.code, "budget_exceeded");
+        assert_eq!(failed.payload["pngEncodingCompleted"], json!(false));
+        assert!(
+            !previous
+                .iter()
+                .any(|(key, _)| key == &owned_frame_key(&target))
+        );
+        assert!(
+            previous
+                .iter()
+                .any(|(key, _)| key == &owned_frame_key(&other))
+        );
+        assert_eq!(failed.payload["baselineReset"], json!(true));
+        assert_eq!(
+            failed.payload["visualChangeObserved"],
+            serde_json::Value::Null
+        );
+        assert_eq!(failed.payload["observationCompleted"], json!(false));
+        assert_eq!(failed.payload["captureReliable"], json!(true));
+        let recovered = completed_frame(
+            &target,
+            &mut previous,
+            changed.clone(),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+        assert_eq!(
+            recovered["observationStatus"],
+            json!("baseline_established")
+        );
+        let stable =
+            completed_frame(&target, &mut previous, changed, false, Ok(HWND::default())).unwrap();
+        assert_eq!(stable["visualChangeObserved"], json!(false));
+    }
+
+    #[test]
+    fn owned_capture_post_identity_failure_resets_baseline_and_discards_pixels() {
+        let target = frame_target(1);
+        let mut previous = VecDeque::new();
+        completed_frame(
+            &target,
+            &mut previous,
+            frame_fixture(1, 1, vec![255, 0, 0, 255]),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        let changed = frame_fixture(1, 1, vec![0, 255, 0, 255]);
+        let failed = completed_frame(
+            &target,
+            &mut previous,
+            changed.clone(),
+            true,
+            Err(ProviderError::new(
+                "stale_target",
+                "Controlled identity failure.",
+                JsonObject::new(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(failed.code, "stale_target");
+        assert_eq!(failed.payload["pngEncodingCompleted"], json!(true));
+        assert_eq!(failed.payload["captureReliable"], json!(false));
+        assert_eq!(
+            failed.payload["postDispatchWindowIdentityVerified"],
+            json!(false)
+        );
+        assert!(!failed.payload.contains_key("pngBase64"));
+        assert!(previous.is_empty());
+        assert_eq!(failed.payload["baselineReset"], json!(true));
+        assert_eq!(
+            failed.payload["visualChangeObserved"],
+            serde_json::Value::Null
+        );
+        let recovered =
+            completed_frame(&target, &mut previous, changed, false, Ok(HWND::default())).unwrap();
+        assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn owned_frame_history_preserves_semantic_failures_but_invalidates_stale_identity() {
+        let target = frame_target(1);
+        let other = frame_target(2);
+        let mut previous = VecDeque::new();
+        let frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        for target in [&target, &other] {
+            completed_frame(
+                target,
+                &mut previous,
+                frame.clone(),
+                false,
+                Ok(HWND::default()),
+            )
+            .unwrap();
+        }
+        let semantic_failure = || {
+            ProviderError::new(
+                "provider_unavailable",
+                "Controlled semantic failure.",
+                json!({"dispatched":true, "dispatchPrimitiveAcknowledgements":1})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )
+        };
+        let ordinary = complete_native_operation(
+            &target,
+            false,
+            &mut previous,
+            Err(semantic_failure()),
+            Some(Ok(HWND::default())),
+        )
+        .unwrap_err();
+        assert_eq!(previous.len(), 2);
+        assert!(!ordinary.payload.contains_key("baselineReset"));
+        assert_eq!(ordinary.payload["dispatched"], json!(true));
+        let unchanged = completed_frame(
+            &target,
+            &mut previous,
+            frame.clone(),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        assert_eq!(unchanged["visualChangeObserved"], json!(false));
+
+        let pre_failed = complete_native_operation(
+            &target,
+            false,
+            &mut previous,
+            Err(ProviderError::new(
+                "stale_target",
+                "Controlled pre-dispatch failure.",
+                json!({"preDispatchWindowIdentityVerified":false,"dispatched":false})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(pre_failed.payload["baselineReset"], json!(true));
+        assert!(
+            !pre_failed
+                .payload
+                .contains_key("postDispatchWindowIdentityVerified")
+        );
+        assert!(!pre_failed.payload.contains_key("visualChangeObserved"));
+        completed_frame(
+            &target,
+            &mut previous,
+            frame.clone(),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        let post_failed = complete_native_operation(
+            &target,
+            false,
+            &mut previous,
+            Err(semantic_failure()),
+            Some(Err(ProviderError::new(
+                "stale_target",
+                "Controlled post-dispatch failure.",
+                JsonObject::new(),
+            ))),
+        )
+        .unwrap_err();
+        assert_eq!(post_failed.code, "provider_unavailable");
+        assert_eq!(post_failed.message, "Controlled semantic failure.");
+        assert_eq!(post_failed.payload["baselineReset"], json!(true));
+        assert_eq!(post_failed.payload["dispatched"], json!(true));
+        assert_eq!(
+            post_failed.payload["postDispatchWindowIdentityFailure"]["errorCode"],
+            json!("stale_target")
+        );
+        let other_unchanged =
+            completed_frame(&other, &mut previous, frame, false, Ok(HWND::default())).unwrap();
+        assert_eq!(other_unchanged["visualChangeObserved"], json!(false));
+    }
+
+    #[test]
+    fn owned_capture_provider_failure_retains_window_state_and_reestablishes_baseline() {
+        let target = frame_target(1);
+        let mut previous = VecDeque::new();
+        let frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        completed_frame(
+            &target,
+            &mut previous,
+            frame.clone(),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        let failure = || {
+            ProviderError::new(
+                "provider_unavailable",
+                "Controlled minimized frame failure.",
+                json!({
+                    "route":"none", "captureReliable":false, "dispatched":false,
+                    "windowMinimizedBefore":true, "windowMinimizedAfter":true,
+                    "windowStateChanged":false, "degradedReason":"minimized_no_frame",
+                    "foregroundPreserved":null, "cursorPreserved":null,
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            )
+        };
+        let failed = complete_native_operation(
+            &target,
+            true,
+            &mut previous,
+            Err(failure()),
+            Some(Ok(HWND::default())),
+        )
+        .unwrap_err();
+        assert_eq!(failed.payload["baselineReset"], json!(true));
+        assert_eq!(
+            failed.payload["visualChangeObserved"],
+            serde_json::Value::Null
+        );
+        assert_eq!(failed.payload["observationStatus"], json!("unavailable"));
+        assert_eq!(
+            failed.payload["degradedReason"],
+            json!("minimized_no_frame")
+        );
+        assert_eq!(failed.payload["windowStateChanged"], json!(false));
+        assert_eq!(
+            failed.payload["foregroundPreserved"],
+            serde_json::Value::Null
+        );
+        let again = complete_native_operation(
+            &target,
+            true,
+            &mut previous,
+            Err(failure()),
+            Some(Ok(HWND::default())),
+        )
+        .unwrap_err();
+        assert_eq!(again.payload["baselineReset"], json!(false));
+        let recovered =
+            completed_frame(&target, &mut previous, frame, false, Ok(HWND::default())).unwrap();
+        assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn owned_frame_history_is_bounded_and_process_identity_scoped() {
+        let mut previous = VecDeque::new();
+        let frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        for process_id in 1..=17 {
+            let target = frame_target(process_id);
+            let captured = completed_frame(
+                &target,
+                &mut previous,
+                frame.clone(),
+                false,
+                Ok(HWND::default()),
+            )
+            .unwrap();
+            assert_eq!(captured["visualChangeObserved"], serde_json::Value::Null);
+        }
+        assert_eq!(previous.len(), 16);
+        let target = frame_target(1);
+        assert!(
+            !previous
+                .iter()
+                .any(|(key, _)| key == &owned_frame_key(&target))
+        );
+        let restored = completed_frame(
+            &target,
+            &mut previous,
+            frame.clone(),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        assert_eq!(restored["visualChangeObserved"], serde_json::Value::Null);
+        let changed = completed_frame(
+            &target,
+            &mut previous,
+            frame_fixture(1, 1, vec![0, 255, 0, 255]),
+            false,
+            Ok(HWND::default()),
+        )
+        .unwrap();
+        assert_eq!(changed["visualChangeObserved"], json!(true));
+        assert_eq!(changed["observationStatus"], json!("change_observed"));
+        let mut newer = frame_target(1);
+        newer.process_creation_time += 1;
+        let fresh_process =
+            completed_frame(&newer, &mut previous, frame, false, Ok(HWND::default())).unwrap();
+        assert_eq!(
+            fresh_process["visualChangeObserved"],
+            serde_json::Value::Null
+        );
+        assert_eq!(previous.len(), 16);
+    }
 
     #[test]
     fn owned_frame_hash_distinguishes_dimensions_and_pixel_changes() {
