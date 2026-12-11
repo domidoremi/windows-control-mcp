@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.16`。
+Cargo 工作区版本：`0.10.17`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -54,6 +54,8 @@ Cargo 工作区版本：`0.10.16`。
 - `screenshot.capture(includePixels=false)` 不打开 PNG 以准备内联输出。`includePixels=true` 时，DOM 与 Win32 路由在 Base64 准备前最多读取 16 MiB 加一个溢出哨兵字节。打开／读取失败返回 `provider_unavailable`；超限前缀返回 `budget_exceeded`，不得重放截图。错误保留已完成输出的路由、可靠性、回退、唤醒及会话证据。`pngReadFailureReason` 与 `pngReadError` 独立于原始 `degradedReason` 和 WGC 错误。
 - `captureOutputCompleted=true` 记录 Provider 已完成 PNG 文件输出，包括仅元数据占位图；不证明目标帧可靠。`pngReadAttempted`、`pngReadCompleted`、`pngBytesRead`、`pngByteBudget` 与 `pngInlinePrepared` 描述本地内联准备。完成要求在预算内读取整个文件；超限的 `pngBytesRead` 是已采样前缀，不是文件总大小。`pngInlinePrepared=true` 不验证客户端交付或应用预期结果。
 - 使用 `evidenceLevel=standard` 或 `debug` 保留完整 `data.pngBase64`；摘要格式可能省略像素或仅提供预览。`maxOutputTokens` 仍是输出估算，不截断 standard 数据。证据复制内联诊断，不重复像素。共享的 16 MiB PNG 上限同时适用于自有 Worker 编码，不是 Provider 采集／CDP 解码、进程总内存或序列化 MCP 回执的上限。
+- DOM 捕获返回 `captureStage`：`target_validation`、`cdp_capture`、`png_response`、`png_base64_decode`、`png_validation`、`output_directory`、`output_write` 或 `complete`。`cdpRequestWriteAttempted` 与 `cdpCaptureAcknowledged` 分开；后者记录匹配的成功 CDP 回应，不证明图像有效。`pngDataReceived` 表示 data 字符串存在；`pngBase64Decoded` 与 `capturePngByteCount` 记录解码后的压缩 PNG 字节。`pngValidationCompleted` 要求解出首幅 RGBA8 帧并检查流结束（`pngValidationScope="first_frame_rgba8_and_stream_end"`）；空、无效或不完整的 PNG 必须在文件输出前失败。后续动画帧、新鲜度及预期动作保持未验证（`verified=false`、`visualChangeObserved=null`）。
+- DOM 创建输出目录的错误不得忽略。`captureOutputDirectoryAttempted/Completed` 与 `captureOutputWriteAttempted` 描述 API 进度；只有写入完成才设置 `captureOutputCompleted=true` 和文件 `bytes`。失败保留原始代码／消息、`captureError`、分阶段的 `degradedReason`、实际 `route="dom"`、已解码尺寸与 PNG 字节数，并返回 `captureReliable=false`。写入失败不证明文件残留字节数。不得重放捕获或改用窗口／系统输入。MCP 证据保留捕获及内联阶段，不重复像素。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -183,6 +185,8 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+DOM-PNG 回归使用有界回环夹具和小文件，区分目标校验、请求写入前／后的传输失败、缺失数据、无效 Base64、无效／截断 PNG、目录失败和文件写入失败。有效首帧／文件往返及 Runtime 证据复制必须独立于 CDP 确认检查。PNG 解码回归要求首帧已可读取时仍必须具有完整流；共享模板解码保持相同要求。失败必须保留原始错误、已知解码帧元数据、未知原生窗口状态及会话样本，不重放。这些夹具不证明真实浏览器兼容性、最小化新帧或严格会话安全。
 
 内联 PNG 回归使用小型有效文件与小预算，验证精确边界的 Base64 往返、禁用请求不打开文件、缺失文件、部分读取失败及单哨兵溢出。本地读取错误必须保留 DOM／Win32 捕获、唤醒、回退及会话证据；即使捕获输出已完成，MCP 结果仍必须失败。standard 格式在超过输出估算时仍保留完整数据；摘要格式保留准备诊断。这些检查不证明客户端交付、真实应用捕获兼容性或连续会话安全。
 

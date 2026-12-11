@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.16`。
+Cargo ワークスペースのバージョン: `0.10.17`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -54,6 +54,8 @@ Cargo ワークスペースのバージョン: `0.10.16`。
 - `screenshot.capture(includePixels=false)` はインライン出力のために PNG を開きません。`includePixels=true` の DOM/Win32 経路は Base64 準備前に最大 16 MiB と一つの超過検出バイトを読みます。open/read 失敗は `provider_unavailable`、超過した前置部分は `budget_exceeded` を返し、取得を再実行しません。完了した出力の経路、信頼性、fallback、復帰、セッション証拠を保持します。`pngReadFailureReason` と `pngReadError` は元の `degradedReason` および WGC エラーと分離します。
 - `captureOutputCompleted=true` はメタデータのみの代替画像を含む Provider の PNG ファイル出力完了を記録し、対象フレームの信頼性を証明しません。`pngReadAttempted`、`pngReadCompleted`、`pngBytesRead`、`pngByteBudget`、`pngInlinePrepared` はローカル準備を表します。完了には予算内の全体読取りを必要とし、超過時の `pngBytesRead` は読取り済みの前置部分で、ファイル全体のサイズではありません。`pngInlinePrepared=true` はクライアントへの配信やアプリの期待結果を検証しません。
 - 完全な `data.pngBase64` を保持するには `evidenceLevel=standard` または `debug` を使用します。要約形式は画素を省略またはプレビューにします。`maxOutputTokens` は出力推定のままで、standard データを切り詰めません。証拠は画素を重複せずインライン診断を保持します。共有の 16 MiB PNG 上限は自有 Worker の符号化にも適用し、Provider 取得/CDP 復号、プロセス総メモリ、シリアライズした MCP 応答の上限ではありません。
+- DOM 取得の `captureStage` は `target_validation`、`cdp_capture`、`png_response`、`png_base64_decode`、`png_validation`、`output_directory`、`output_write`、`complete` です。`cdpRequestWriteAttempted` と `cdpCaptureAcknowledged` は別で、後者は一致する成功 CDP 応答を記録し、画像の有効性を証明しません。`pngDataReceived` は data 文字列の存在、`pngBase64Decoded` と `capturePngByteCount` は復号した圧縮 PNG bytes を表します。`pngValidationCompleted` には最初の RGBA8 フレームとストリーム終端の検査を必要とします（`pngValidationScope="first_frame_rgba8_and_stream_end"`）。空、無効、不完全な PNG はファイル出力前に失敗し、後続アニメーション、新鮮度、期待操作は未検証です（`verified=false`、`visualChangeObserved=null`）。
+- DOM 出力ディレクトリの作成失敗を無視してはなりません。`captureOutputDirectoryAttempted/Completed` と `captureOutputWriteAttempted` は API の進捗で、書込み完了だけが `captureOutputCompleted=true` とファイル `bytes` を設定します。失敗は元のコード/メッセージ、`captureError`、段階別 `degradedReason`、実際の `route="dom"`、復号した寸法/PNG bytes を保持し、`captureReliable=false` を返します。書込み失敗は残存ファイル bytes を証明しません。取得の再実行やウィンドウ/システム入力への切替を行わず、MCP 証拠は画素を重複せず取得/インライン段階を保持します。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -183,6 +185,8 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+DOM-PNG 回帰は有界ループバックと小ファイルで、対象検証、要求書込み前/後の通信失敗、欠落データ、無効 Base64、無効/切断 PNG、ディレクトリ/ファイル書込み失敗を区別します。有効な最初のフレーム/ファイル往復と Runtime 証拠コピーは CDP 応答と別に確認します。PNG 復号は最初のフレームを読めても完全なストリームを必要とし、共有テンプレート復号も同じ要求を保持します。失敗は元のエラー、既知の復号フレーム情報、不明な原生ウィンドウ状態、セッションサンプルを保持し、再実行しません。実ブラウザー互換性、最小化時の新規フレーム、厳密なセッション安全を証明しません。
 
 インライン PNG 回帰は小さい有効ファイルと小さい予算で、上限一致の Base64 往復、無効要求時の非 open、欠落ファイル、部分 read 失敗、一つの超過検出バイトを検査します。ローカル read 失敗でも DOM/Win32 取得、復帰、fallback、セッション証拠を保持し、取得出力が完了していても MCP 結果は失敗です。standard は出力推定超過でも全データを保持し、要約は準備診断を保持します。クライアント配信、実アプリ取得互換性、連続セッション安全を証明しません。
 
