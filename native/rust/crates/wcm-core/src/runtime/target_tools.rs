@@ -175,12 +175,14 @@ impl Runtime {
                         }
                         success(tool, started_at, data, ev)
                     }
-                    Err(err) => self.windows_provider_failure(
-                        tool,
-                        started_at,
-                        &err,
-                        "Verify windowHandleHash and query.templateBase64/templatePath; lower minScore if needed.",
-                    ),
+                    Err(err) => {
+                        let next_action = if err.payload.contains_key("templatePngStage") {
+                            "Inspect templatePngStage and the original error; verify the input path/encoding and provide a complete PNG within its byte budgets."
+                        } else {
+                            "Verify windowHandleHash and query.templateBase64/templatePath; lower minScore if needed."
+                        };
+                        self.windows_provider_failure(tool, started_at, &err, next_action)
+                    }
                 }
             }
             "point" | "window-region" => {
@@ -1358,6 +1360,62 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn image_template_input_failure_keeps_stages_session_evidence_and_input_repair_hint() {
+        use base64::Engine as _;
+
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let missing = std::env::temp_dir()
+            .join(format!("wcm-missing-template-{}.png", crate::result::trace_id()));
+        for (query, source, stage) in [
+            (
+                json!({
+                    "windowHandleHash": "not-a-window",
+                    "templateBase64": base64::engine::general_purpose::STANDARD.encode(b"not PNG"),
+                }),
+                "base64",
+                "png_validation",
+            ),
+            (
+                json!({"windowHandleHash": "not-a-window", "templatePath": missing.display().to_string()}),
+                "file",
+                "file_open",
+            ),
+        ] {
+            let result = runtime.run_tool("target.resolve", &json!({"kind": "image", "query": query}));
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["route"], json!("image-template"));
+            assert_eq!(evidence["templatePngSource"], json!(source));
+            assert_eq!(evidence["templatePngStage"], json!(stage));
+            assert_eq!(evidence["templatePngByteBudget"], json!(16 * 1024 * 1024));
+            assert_eq!(evidence["captureAttempted"], json!(false));
+            assert_eq!(evidence["captureReliable"], json!(false));
+            assert_eq!(evidence["verified"], json!(false));
+            assert_eq!(evidence["intrusiveFallbackRequired"], json!(false));
+            for key in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                assert!(evidence.get(key).is_some(), "{key}");
+            }
+            if source == "base64" {
+                assert_eq!(evidence["templatePngBytesDecoded"], json!(7));
+                assert_eq!(evidence["templatePngDecodeCompleted"], json!(true));
+                assert_eq!(evidence["templatePngValidationAttempted"], json!(true));
+            } else {
+                assert_eq!(evidence["templatePngBytesRead"], json!(0));
+                assert_eq!(evidence["templatePngReadAttempted"], json!(false));
+                assert_eq!(evidence["templatePngValidationAttempted"], json!(false));
+            }
+            let next_action = result["error"]["nextAction"].as_str().unwrap();
+            assert!(next_action.contains("templatePngStage"));
+            assert!(next_action.contains("byte budgets"));
+            assert!(!next_action.contains("lower minScore"));
+            assert!(!result.contains_key("data"));
+        }
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn auto_mode_does_not_fall_back_to_unselected_window_messages() {

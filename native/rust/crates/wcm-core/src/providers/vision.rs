@@ -1,7 +1,8 @@
 //! Background-safe visual template matching and frame-difference engine over
 //! in-memory RGBA frames captured via WGC + D3D11 or `PrintWindow(PW_RENDERFULLCONTENT)`.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Instant;
 
@@ -189,6 +190,13 @@ fn png_plane_budget_error(
 
 /// Load a PNG template from `query.templateBase64` or `query.templatePath`.
 pub fn decode_template_from_query(query: &JsonObject) -> Result<DecodedRgba, ProviderError> {
+    decode_template_from_query_with_png_budget(query, MAX_TEMPLATE_FILE_BYTES as usize)
+}
+
+fn decode_template_from_query_with_png_budget(
+    query: &JsonObject,
+    byte_budget: usize,
+) -> Result<DecodedRgba, ProviderError> {
     if let Some(b64_raw) = query.get("templateBase64").and_then(Value::as_str) {
         let trimmed = b64_raw.trim();
         if trimmed.is_empty() {
@@ -197,10 +205,8 @@ pub fn decode_template_from_query(query: &JsonObject) -> Result<DecodedRgba, Pro
         let payload = trimmed
             .strip_prefix("data:image/png;base64,")
             .unwrap_or(trimmed);
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .map_err(|err| validation_error(format!("Invalid base64 in templateBase64: {err}")))?;
-        return decode_png_bytes(&bytes);
+        let bytes = decode_template_png_base64(payload, byte_budget)?;
+        return validate_template_png(&bytes, "base64", byte_budget);
     }
 
     if let Some(path_str) = query.get("templatePath").and_then(Value::as_str) {
@@ -209,22 +215,211 @@ pub fn decode_template_from_query(query: &JsonObject) -> Result<DecodedRgba, Pro
             return Err(validation_error("query.templatePath must not be empty."));
         }
         let path = Path::new(trimmed);
-        let meta = std::fs::metadata(path).map_err(|err| {
-            validation_error(format!("Unable to read templatePath metadata: {err}"))
+        let file = File::open(path).map_err(|err| {
+            template_png_input_error(
+                "validation_failed",
+                format!("Unable to read templatePath: {err}"),
+                "file",
+                "file_open",
+                byte_budget,
+                json!({
+                    "templatePngReadAttempted": false,
+                    "templatePngReadCompleted": false,
+                    "templatePngBytesRead": 0,
+                }).as_object().cloned().unwrap_or_default(),
+            )
         })?;
-        if meta.len() > MAX_TEMPLATE_FILE_BYTES {
-            return Err(validation_error(format!(
-                "Template file exceeds maximum size ({MAX_TEMPLATE_FILE_BYTES} bytes)."
-            )));
+        let meta = file.metadata().map_err(|err| {
+            template_png_input_error(
+                "validation_failed",
+                format!("Unable to read templatePath metadata: {err}"),
+                "file",
+                "file_metadata",
+                byte_budget,
+                json!({
+                    "templatePngReadAttempted": false,
+                    "templatePngReadCompleted": false,
+                    "templatePngBytesRead": 0,
+                }).as_object().cloned().unwrap_or_default(),
+            )
+        })?;
+        if meta.len() > byte_budget as u64 {
+            return Err(template_png_input_error(
+                "budget_exceeded",
+                format!("Template file exceeds maximum size ({byte_budget} bytes)."),
+                "file",
+                "file_metadata",
+                byte_budget,
+                json!({
+                    "templatePngFileBytesReported": meta.len(),
+                    "templatePngReadAttempted": false,
+                    "templatePngReadCompleted": false,
+                    "templatePngBytesRead": 0,
+                }).as_object().cloned().unwrap_or_default(),
+            ));
         }
-        let bytes = std::fs::read(path)
-            .map_err(|err| validation_error(format!("Unable to read templatePath: {err}")))?;
-        return decode_png_bytes(&bytes);
+        let bytes = read_template_png(file, byte_budget)?;
+        return validate_template_png(&bytes, "file", byte_budget);
     }
 
     Err(validation_error(
         "Image query requires either query.templateBase64 or query.templatePath.",
     ))
+}
+
+fn read_template_png<R: Read>(
+    reader: R,
+    byte_budget: usize,
+) -> Result<Vec<u8>, ProviderError> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take((byte_budget as u64).saturating_add(1))
+        .read_to_end(&mut bytes);
+    let (code, message) = match read {
+        Err(err) => ("validation_failed", format!("Unable to read templatePath: {err}")),
+        Ok(_) if bytes.len() > byte_budget => (
+            "budget_exceeded",
+            format!("Template PNG exceeds the {byte_budget} byte budget; read a {} byte prefix.", bytes.len()),
+        ),
+        Ok(_) => return Ok(bytes),
+    };
+    Err(template_png_input_error(
+        code,
+        message,
+        "file",
+        "file_read",
+        byte_budget,
+        json!({
+            "templatePngReadAttempted": true,
+            "templatePngReadCompleted": false,
+            "templatePngBytesRead": bytes.len(),
+        }).as_object().cloned().unwrap_or_default(),
+    ))
+}
+
+fn decode_template_png_base64(
+    payload: &str,
+    byte_budget: usize,
+) -> Result<Vec<u8>, ProviderError> {
+    let max_encoded_bytes = base64::encoded_len(byte_budget, true)
+        .ok_or_else(|| validation_error("Template PNG byte budget is too large."))?;
+    if payload.len() > max_encoded_bytes {
+        return Err(template_png_input_error(
+            "budget_exceeded",
+            format!("Encoded template PNG exceeds the {byte_budget} byte decoded-data budget."),
+            "base64",
+            "base64_size_check",
+            byte_budget,
+            json!({
+                "templatePngEncodedByteCount": payload.len(),
+                "templatePngDecodeBufferByteCount": 0,
+                "templatePngBytesDecoded": null,
+                "templatePngDecodeCompleted": false,
+            }).as_object().cloned().unwrap_or_default(),
+        ));
+    }
+    // A bounded sentinel also handles padding without rejecting an exact-size input.
+    let buffer_size = base64::decoded_len_estimate(payload.len()).min(byte_budget.saturating_add(1));
+    let mut bytes = vec![0; buffer_size];
+    let (code, message, decoded_count, decode_completed) =
+        match base64::engine::general_purpose::STANDARD.decode_slice(payload, &mut bytes) {
+            Ok(count) if count <= byte_budget => {
+                bytes.truncate(count);
+                return Ok(bytes);
+            }
+            Ok(count) => (
+                "budget_exceeded",
+                format!("Template PNG exceeds the {byte_budget} byte budget; decoded {count} bytes."),
+                Some(count),
+                true,
+            ),
+            Err(base64::DecodeSliceError::OutputSliceTooSmall) => (
+                "budget_exceeded",
+                format!("Template PNG does not fit the {byte_budget} byte decoded-data budget."),
+                None,
+                false,
+            ),
+            Err(base64::DecodeSliceError::DecodeError(err)) => (
+                "validation_failed",
+                format!("Invalid base64 in templateBase64: {err}"),
+                None,
+                false,
+            ),
+        };
+    Err(template_png_input_error(
+        code,
+        message,
+        "base64",
+        "base64_decode",
+        byte_budget,
+        json!({
+            "templatePngEncodedByteCount": payload.len(),
+            "templatePngDecodeBufferByteCount": buffer_size,
+            "templatePngBytesDecoded": decoded_count,
+            "templatePngDecodeCompleted": decode_completed,
+        }).as_object().cloned().unwrap_or_default(),
+    ))
+}
+
+fn template_png_input_error(
+    code: &'static str,
+    message: impl Into<String>,
+    source: &'static str,
+    stage: &'static str,
+    byte_budget: usize,
+    progress: JsonObject,
+) -> ProviderError {
+    let message = message.into();
+    let mut payload = json!({
+        "ok": false,
+        "code": code,
+        "message": message,
+        "route": "image-template",
+        "degradedReason": if code == "budget_exceeded" {
+            "template_png_byte_budget_exceeded"
+        } else {
+            "template_png_input_failed"
+        },
+        "templatePngSource": source,
+        "templatePngStage": stage,
+        "templatePngByteBudget": byte_budget,
+        "templatePngValidationAttempted": false,
+        "captureAttempted": false,
+        "captureReliable": false,
+        "intrusiveFallbackRequired": false,
+        "verified": false,
+    }).as_object().cloned().unwrap_or_default();
+    payload.extend(progress);
+    ProviderError::new(code, message, payload)
+}
+
+fn validate_template_png(
+    bytes: &[u8],
+    source: &'static str,
+    byte_budget: usize,
+) -> Result<DecodedRgba, ProviderError> {
+    decode_png_bytes(bytes).map_err(|mut error| {
+        error.payload.entry("route".to_string()).or_insert(json!("image-template"));
+        error.payload.entry("degradedReason".to_string())
+            .or_insert(json!("template_png_validation_failed"));
+        error.payload.insert("templatePngSource".to_string(), json!(source));
+        error.payload.insert("templatePngStage".to_string(), json!("png_validation"));
+        error.payload.insert("templatePngByteBudget".to_string(), json!(byte_budget));
+        error.payload.insert("templatePngValidationAttempted".to_string(), json!(true));
+        if source == "file" {
+            error.payload.insert("templatePngBytesRead".to_string(), json!(bytes.len()));
+            error.payload.insert("templatePngReadAttempted".to_string(), json!(true));
+            error.payload.insert("templatePngReadCompleted".to_string(), json!(true));
+        } else {
+            error.payload.insert("templatePngBytesDecoded".to_string(), json!(bytes.len()));
+            error.payload.insert("templatePngDecodeCompleted".to_string(), json!(true));
+        }
+        error.payload.insert("captureAttempted".to_string(), json!(false));
+        error.payload.insert("captureReliable".to_string(), json!(false));
+        error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+        error.payload.insert("verified".to_string(), json!(false));
+        error
+    })
 }
 
 /// Coarse-to-fine normalized absolute-difference template matching over RGBA8 buffers.
@@ -810,6 +1005,168 @@ mod tests {
         assert_eq!(frame.width, 3);
         assert_eq!(frame.height, 1);
         assert_eq!(frame.rgba, [10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255]);
+    }
+
+    #[test]
+    fn template_file_read_bounds_growth_after_metadata_preflight() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        let png = encode_rgba_png(2, 1, &[10, 20, 30, 255, 40, 50, 60, 255]);
+        let path = std::env::temp_dir()
+            .join(format!("wcm-template-growth-{}.png", crate::result::trace_id()));
+        std::fs::write(&path, &png).unwrap();
+        let reader = File::open(&path).unwrap();
+        assert_eq!(reader.metadata().unwrap().len(), png.len() as u64);
+        {
+            let mut appended = OpenOptions::new().append(true).open(&path).unwrap();
+            appended.write_all(b"more").unwrap();
+        }
+        let result = read_template_png(reader, png.len());
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["templatePngByteBudget"], json!(png.len()));
+        assert_eq!(error.payload["templatePngBytesRead"], json!(png.len() + 1));
+        assert_eq!(error.payload["templatePngReadCompleted"], json!(false));
+        assert_eq!(error.payload["templatePngValidationAttempted"], json!(false));
+        assert_eq!(error.payload["captureAttempted"], json!(false));
+        assert_eq!(error.payload["templatePngSource"], json!("file"));
+        assert_eq!(error.payload["templatePngStage"], json!("file_read"));
+        assert_eq!(error.payload["degradedReason"], json!("template_png_byte_budget_exceeded"));
+        assert!(!error.payload.contains_key("templatePngFileBytesReported"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn template_file_read_accepts_exact_boundary_and_keeps_partial_io_failure() {
+        struct FailsAfterPrefix(Cursor<&'static [u8]>);
+        impl Read for FailsAfterPrefix {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() == 3 {
+                    return Err(std::io::Error::other("synthetic template read failure"));
+                }
+                self.0.read(output)
+            }
+        }
+        assert_eq!(read_template_png(Cursor::new(b"abc"), 3).unwrap(), b"abc");
+        assert!(read_template_png(Cursor::new(b""), 0).unwrap().is_empty());
+        let error = read_template_png(FailsAfterPrefix(Cursor::new(b"abc")), 8).unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert!(error.message.contains("synthetic template read failure"));
+        assert_eq!(error.payload["templatePngStage"], json!("file_read"));
+        assert_eq!(error.payload["templatePngBytesRead"], json!(3));
+        assert_eq!(error.payload["templatePngReadCompleted"], json!(false));
+        assert_eq!(error.payload["templatePngValidationAttempted"], json!(false));
+        assert_eq!(error.payload["captureAttempted"], json!(false));
+    }
+
+    #[test]
+    fn template_base64_keeps_exact_padding_boundary_and_bounded_decode_failures() {
+        for byte_budget in 0..=8 {
+            let bytes = vec![42; byte_budget];
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            assert_eq!(decode_template_png_base64(&encoded, byte_budget).unwrap(), bytes);
+        }
+        for (bytes, byte_budget, stage, decoded_count, buffer_size, complete) in [
+            (b"ab".as_slice(), 1, "base64_decode", Some(2), 2, true),
+            (b"abc".as_slice(), 1, "base64_decode", None, 2, false),
+            (b"abcd".as_slice(), 1, "base64_size_check", None, 0, false),
+            (b"abc".as_slice(), 2, "base64_decode", Some(3), 3, true),
+            (b"abcd".as_slice(), 3, "base64_size_check", None, 0, false),
+        ] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let error = decode_template_png_base64(&encoded, byte_budget).unwrap_err();
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["templatePngSource"], json!("base64"));
+            assert_eq!(error.payload["templatePngStage"], json!(stage));
+            assert_eq!(error.payload["templatePngByteBudget"], json!(byte_budget));
+            assert_eq!(error.payload["templatePngEncodedByteCount"], json!(encoded.len()));
+            assert_eq!(error.payload["templatePngDecodeBufferByteCount"], json!(buffer_size));
+            assert_eq!(error.payload["templatePngBytesDecoded"], json!(decoded_count));
+            assert_eq!(error.payload["templatePngDecodeCompleted"], json!(complete));
+            assert_eq!(error.payload["templatePngValidationAttempted"], json!(false));
+            assert_eq!(error.payload["captureAttempted"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert!(!error.payload.contains_key("templatePngBytesRead"));
+        }
+        for (encoded, byte_budget) in [("!!!!", 3), ("YQ", 1), ("Zh==", 1)] {
+            let error = decode_template_png_base64(encoded, byte_budget).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["templatePngStage"], json!("base64_decode"));
+            assert_eq!(error.payload["templatePngDecodeCompleted"], json!(false));
+            assert_eq!(error.payload["templatePngValidationAttempted"], json!(false));
+            assert_eq!(error.payload["captureAttempted"], json!(false));
+        }
+    }
+
+    #[test]
+    fn template_query_keeps_source_preparation_and_png_validation_stages() {
+        let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+        let png = encode_rgba_png(2, 1, &pixels);
+        let path = std::env::temp_dir()
+            .join(format!("wcm-template-query-{}.png", crate::result::trace_id()));
+        std::fs::write(&path, &png).unwrap();
+        let file_query = json!({"templatePath": format!("  {}  ", path.display())})
+            .as_object().cloned().unwrap();
+        let b64_query = json!({
+            "templateBase64": format!("  data:image/png;base64,{}  ",
+                base64::engine::general_purpose::STANDARD.encode(&png)),
+        }).as_object().cloned().unwrap();
+        let valid_file = decode_template_from_query_with_png_budget(&file_query, png.len());
+        let valid_base64 = decode_template_from_query_with_png_budget(&b64_query, png.len());
+        let metadata_failure = decode_template_from_query_with_png_budget(&file_query, png.len() - 1);
+        let conflicting_query = json!({"templateBase64": "!", "templatePath": path.display().to_string()})
+            .as_object().cloned().unwrap();
+        let base64_failure = decode_template_from_query_with_png_budget(&conflicting_query, png.len());
+        let invalid = b"not PNG";
+        std::fs::write(&path, invalid).unwrap();
+        let invalid_file = decode_template_from_query_with_png_budget(&file_query, 8);
+        let invalid_base64_query = json!({
+            "templateBase64": base64::engine::general_purpose::STANDARD.encode(invalid),
+        }).as_object().cloned().unwrap();
+        let invalid_base64 = decode_template_from_query_with_png_budget(&invalid_base64_query, 8);
+        std::fs::remove_file(&path).unwrap();
+
+        for result in [valid_file, valid_base64] {
+            let frame = result.unwrap();
+            assert_eq!((frame.width, frame.height), (2, 1));
+            assert_eq!(frame.rgba, pixels);
+        }
+        let error = metadata_failure.unwrap_err();
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["templatePngStage"], json!("file_metadata"));
+        assert_eq!(error.payload["templatePngFileBytesReported"], json!(png.len()));
+        assert_eq!(error.payload["templatePngReadAttempted"], json!(false));
+        assert_eq!(error.payload["templatePngBytesRead"], json!(0));
+        assert_eq!(error.payload["templatePngValidationAttempted"], json!(false));
+        let error = base64_failure.unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert_eq!(error.payload["templatePngSource"], json!("base64"));
+        assert_eq!(error.payload["templatePngStage"], json!("base64_decode"));
+        assert!(!error.payload.contains_key("templatePngReadAttempted"));
+
+        for (result, source, count_field, completed_field) in [
+            (invalid_file, "file", "templatePngBytesRead", "templatePngReadCompleted"),
+            (invalid_base64, "base64", "templatePngBytesDecoded", "templatePngDecodeCompleted"),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["templatePngSource"], json!(source));
+            assert_eq!(error.payload["templatePngStage"], json!("png_validation"));
+            assert_eq!(error.payload["templatePngValidationAttempted"], json!(true));
+            assert_eq!(error.payload["degradedReason"], json!("template_png_validation_failed"));
+            assert_eq!(error.payload[count_field], json!(invalid.len()));
+            assert_eq!(error.payload[completed_field], json!(true));
+            assert_eq!(error.payload["captureAttempted"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+        let missing = decode_template_from_query_with_png_budget(&file_query, 8).unwrap_err();
+        assert_eq!(missing.code, "validation_failed");
+        assert_eq!(missing.payload["templatePngStage"], json!("file_open"));
+        assert_eq!(missing.payload["templatePngReadAttempted"], json!(false));
+        assert_eq!(missing.payload["templatePngValidationAttempted"], json!(false));
+        assert!(!path.exists());
     }
 
     #[test]
