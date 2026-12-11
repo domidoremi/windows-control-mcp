@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.15`。
+Cargo ワークスペースのバージョン: `0.10.16`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -51,6 +51,9 @@ Cargo ワークスペースのバージョン: `0.10.15`。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
 - スクリーンショット取得は最小 1000 ms 間隔で制限し、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）です。`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowMinimizedBefore/After`、`windowStateChanged`、`wokeFromMinimized` を返します。全取得経路の最小化端点サンプルで `windowStateChanged` を決定し、欠けたサンプルは `null` を返します。`minimizedWakeApplied` と `wokeFromMinimized` は適用済み復元を独立保持し、対象の再最小化や最終サンプル取得不能でも保持します。`windowState` は取得経路の状態であり、最終端点ではありません。復帰後のキャプチャ失敗でも復帰情報を保持し、ホスト端点保持で復帰/Provider の安全でない状態を上書きしてはなりません。
+- `screenshot.capture(includePixels=false)` はインライン出力のために PNG を開きません。`includePixels=true` の DOM/Win32 経路は Base64 準備前に最大 16 MiB と一つの超過検出バイトを読みます。open/read 失敗は `provider_unavailable`、超過した前置部分は `budget_exceeded` を返し、取得を再実行しません。完了した出力の経路、信頼性、fallback、復帰、セッション証拠を保持します。`pngReadFailureReason` と `pngReadError` は元の `degradedReason` および WGC エラーと分離します。
+- `captureOutputCompleted=true` はメタデータのみの代替画像を含む Provider の PNG ファイル出力完了を記録し、対象フレームの信頼性を証明しません。`pngReadAttempted`、`pngReadCompleted`、`pngBytesRead`、`pngByteBudget`、`pngInlinePrepared` はローカル準備を表します。完了には予算内の全体読取りを必要とし、超過時の `pngBytesRead` は読取り済みの前置部分で、ファイル全体のサイズではありません。`pngInlinePrepared=true` はクライアントへの配信やアプリの期待結果を検証しません。
+- 完全な `data.pngBase64` を保持するには `evidenceLevel=standard` または `debug` を使用します。要約形式は画素を省略またはプレビューにします。`maxOutputTokens` は出力推定のままで、standard データを切り詰めません。証拠は画素を重複せずインライン診断を保持します。共有の 16 MiB PNG 上限は自有 Worker の符号化にも適用し、Provider 取得/CDP 復号、プロセス総メモリ、シリアライズした MCP 応答の上限ではありません。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -180,6 +183,8 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+インライン PNG 回帰は小さい有効ファイルと小さい予算で、上限一致の Base64 往復、無効要求時の非 open、欠落ファイル、部分 read 失敗、一つの超過検出バイトを検査します。ローカル read 失敗でも DOM/Win32 取得、復帰、fallback、セッション証拠を保持し、取得出力が完了していても MCP 結果は失敗です。standard は出力推定超過でも全データを保持し、要約は準備診断を保持します。クライアント配信、実アプリ取得互換性、連続セッション安全を証明しません。
 
 低並列・直列で以下の検証コマンドを実行します:
 
