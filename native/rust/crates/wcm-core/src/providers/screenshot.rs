@@ -41,6 +41,9 @@ pub(crate) fn copy_capture_evidence(
         "cursorPreserved", "sessionObservationReason", "degradedReason", "wgcError", "wgcRuntimeLifetime",
         "intrusiveFallbackRequired", "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
+        "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
+        "dpiContextError", "printWindowFrameProduced", "printWindowSourceDimensions",
+        "printWindowResampled", "printWindowNativeBounds",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -56,14 +59,15 @@ mod imp {
     use std::time::Duration;
 
     use serde_json::json;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
         SelectObject,
     };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
 
     use super::{CaptureOptions, MinimizedStrategy};
     use crate::providers::ProviderError;
@@ -198,6 +202,40 @@ mod imp {
         rgba
     }
 
+    /// Normalize a complete target-native DIB to physical outer-window pixels.
+    /// Both geometries are validated before allocation; the source covers the entire native DIB.
+    fn bgra_to_physical_rgba(
+        bgra: &[u8], source: (u32, u32), output: (u32, u32),
+    ) -> Vec<u8> {
+        if source == output {
+            return bgra_to_rgba(bgra, (source.0 as usize) * (source.1 as usize));
+        }
+        let (source_width, source_height) = (source.0 as usize, source.1 as usize);
+        let (width, height) = (output.0 as usize, output.1 as usize);
+        let mut rgba = vec![0u8; width * height * 4];
+        for y in 0..height {
+            let source_row = (y * source_height / height) * source_width;
+            for x in 0..width {
+                let src = (source_row + x * source_width / width) * 4;
+                let dst = (y * width + x) * 4;
+                rgba[dst] = bgra[src + 2];
+                rgba[dst + 1] = bgra[src + 1];
+                rgba[dst + 2] = bgra[src];
+                rgba[dst + 3] = 0xff;
+            }
+        }
+        rgba
+    }
+
+    fn attach_print_window_source_dimensions(
+        payload: &mut JsonObject, source: (u32, u32), output: (u32, u32),
+    ) {
+        payload.insert("printWindowSourceDimensions".to_string(), json!({
+            "width": source.0, "height": source.1,
+        }));
+        payload.insert("printWindowResampled".to_string(), json!(source != output));
+    }
+
     fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), ProviderError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -227,6 +265,8 @@ mod imp {
         background_safe: bool,
         width: u32,
         height: u32,
+        left: i32,
+        top: i32,
         warning: Option<&'static str>,
         degraded_reason: Option<&'static str>,
         intrusive_fallback_required: bool,
@@ -236,6 +276,15 @@ mod imp {
         d3d_driver: Option<&'static str>,
         wgc_error: Option<String>,
         wgc_runtime_lifetime: Option<&'static str>,
+        print_window_source_dimensions: Option<(u32, u32)>,
+    }
+
+    #[derive(Debug)]
+    struct PrintWindowFrame {
+        bounds: NormalizedBounds,
+        source_dimensions: (u32, u32),
+        rgba: Vec<u8>,
+        all_black: bool,
     }
 
     /// In-memory RGBA frame captured from a background window via WGC+D3D11 or PrintWindow.
@@ -254,6 +303,7 @@ mod imp {
         pub(crate) session_observation: SessionObservation,
         pub(crate) window_minimized_before: Option<bool>,
         pub(crate) window_minimized_after: Option<bool>,
+        pub(crate) print_window_source_dimensions: Option<(u32, u32)>,
     }
 
     impl InMemoryFrame {
@@ -267,6 +317,9 @@ mod imp {
             evidence.insert("wgcError".to_string(), json!(self.wgc_error));
             evidence.insert("wgcRuntimeLifetime".to_string(), json!(self.wgc_runtime_lifetime));
             evidence.insert("intrusiveFallbackRequired".to_string(), json!(false));
+            if let Some(source) = self.print_window_source_dimensions {
+                attach_print_window_source_dimensions(&mut evidence, source, (self.width, self.height));
+            }
             attach_memory_window_state(
                 &mut evidence, self.window_minimized_before, self.window_minimized_after
             );
@@ -292,11 +345,148 @@ mod imp {
         payload.insert("minimizedStrategy".to_string(), json!("report_only"));
     }
 
-    fn capture_via_print_window_rgba(
-        hwnd: HWND,
-        width: u32,
-        height: u32,
-    ) -> Result<Option<(Vec<u8>, bool)>, ProviderError> {
+    fn print_window_bounds(outer: dpi::ScreenRect) -> Result<NormalizedBounds, ProviderError> {
+        let width = i64::from(outer.right) - i64::from(outer.left);
+        let height = i64::from(outer.bottom) - i64::from(outer.top);
+        let reason = if width <= 0 || height <= 0 {
+            Some("print_window_empty_bounds")
+        } else if width > i64::from(MAX_CAPTURE_DIM) || height > i64::from(MAX_CAPTURE_DIM) {
+            Some("print_window_bounds_exceed_limit")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let mut error = ProviderError::unavailable(format!(
+                "PrintWindow requires complete nonempty outer bounds within {MAX_CAPTURE_DIM} pixels per dimension; requested {width}x{height}.",
+            ));
+            error.payload.insert("route".to_string(), json!("print-window"));
+            error.payload.insert("captureStage".to_string(), json!("geometry_validation"));
+            error.payload.insert("degradedReason".to_string(), json!(reason));
+            error.payload.insert("captureBounds".to_string(), json!({
+                "left": outer.left, "top": outer.top, "width": width, "height": height,
+            }));
+            error.payload.insert("captureDimensionLimit".to_string(), json!(MAX_CAPTURE_DIM));
+            error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+            return Err(error);
+        }
+        Ok(normalize_capture_bounds(outer.left, outer.top, outer.right, outer.bottom))
+    }
+
+    fn finish_print_window_dpi_scope(
+        scoped: Option<(Result<Option<PrintWindowFrame>, ProviderError>, bool)>,
+    ) -> Result<Option<PrintWindowFrame>, ProviderError> {
+        let Some((result, restored)) = scoped else {
+            let mut error = ProviderError::unavailable("Could not establish the PrintWindow PMv2 calling-thread context.");
+            error.payload.insert("route".to_string(), json!("print-window"));
+            error.payload.insert("captureStage".to_string(), json!("dpi_scope_enter"));
+            error.payload.insert("degradedReason".to_string(), json!("print_window_dpi_context_unavailable"));
+            error.payload.insert("dpiContextRestored".to_string(), serde_json::Value::Null);
+            error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+            return Err(error);
+        };
+        if restored {
+            return result.map_err(|mut error| {
+                error.payload.entry("route".to_string()).or_insert(json!("print-window"));
+                error.payload.entry("captureStage".to_string()).or_insert(json!("capture"));
+                error.payload.insert("dpiContextRestored".to_string(), json!(true));
+                error
+            });
+        }
+        let produced = result.as_ref().ok().map(|frame| frame.is_some());
+        let captured_bounds = result.as_ref().ok()
+            .and_then(|frame| frame.as_ref()).map(|frame| frame.bounds);
+        let source_dimensions = result.as_ref().ok()
+            .and_then(|frame| frame.as_ref()).map(|frame| frame.source_dimensions);
+        let mut error = match result {
+            Err(mut error) => {
+                error.payload.entry("captureStage".to_string()).or_insert(json!("capture"));
+                error.payload.insert("dpiContextError".to_string(), json!({
+                    "code": "print_window_dpi_context_restore_failed",
+                    "message": "Could not restore the PrintWindow calling-thread DPI context.",
+                }));
+                error
+            }
+            Ok(_) => {
+                let mut error = ProviderError::unavailable("Could not restore the PrintWindow calling-thread DPI context.");
+                error.payload.insert("captureStage".to_string(), json!("dpi_scope_restore"));
+                error.payload.insert("degradedReason".to_string(), json!("print_window_dpi_context_restore_failed"));
+                error
+            }
+        };
+        error.payload.entry("route".to_string()).or_insert(json!("print-window"));
+        if let Some(bounds) = captured_bounds {
+            error.payload.entry("captureBounds".to_string()).or_insert(json!({
+                "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
+            }));
+            if let Some(source) = source_dimensions {
+                attach_print_window_source_dimensions(&mut error.payload, source, (bounds.width, bounds.height));
+            }
+        }
+        error.payload.insert("dpiContextRestored".to_string(), json!(false));
+        error.payload.insert("printWindowFrameProduced".to_string(), json!(produced));
+        error.payload.insert("backgroundSafe".to_string(), json!(false));
+        Err(error)
+    }
+
+    fn capture_via_print_window_rgba(hwnd: HWND) -> Result<Option<PrintWindowFrame>, ProviderError> {
+        finish_print_window_dpi_scope(dpi::with_per_monitor_v2_observed(|| {
+            let mut outer = windows::Win32::Foundation::RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut outer) }.map_err(|native_error| {
+                let mut error = ProviderError::unavailable(format!(
+                    "Could not query physical PrintWindow outer bounds: {native_error}",
+                ));
+                error.payload.insert("captureStage".to_string(), json!("geometry_query"));
+                error.payload.insert("degradedReason".to_string(), json!("print_window_geometry_unavailable"));
+                error
+            })?;
+            let bounds = print_window_bounds(dpi::ScreenRect::new(
+                outer.left, outer.top, outer.right, outer.bottom,
+            ))?;
+            let mut native_start = POINT { x: outer.left, y: outer.top };
+            let mut native_end = POINT { x: outer.right, y: outer.bottom };
+            if !unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut native_start) }.as_bool()
+                || !unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut native_end) }.as_bool()
+            {
+                let mut error = ProviderError::unavailable("Could not query the PrintWindow target-native outer bounds.");
+                error.payload.insert("captureStage".to_string(), json!("native_geometry_query"));
+                error.payload.insert("degradedReason".to_string(), json!("print_window_native_geometry_unavailable"));
+                error.payload.insert("captureBounds".to_string(), json!({
+                    "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
+                }));
+                error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+                return Err(error);
+            }
+            let native_bounds = print_window_bounds(dpi::ScreenRect::new(
+                native_start.x, native_start.y, native_end.x, native_end.y,
+            )).map_err(|mut error| {
+                if let Some(native_bounds) = error.payload.remove("captureBounds") {
+                    error.payload.insert("printWindowNativeBounds".to_string(), native_bounds);
+                }
+                error.payload.insert("captureStage".to_string(), json!("native_geometry_validation"));
+                error.payload.insert("captureBounds".to_string(), json!({
+                    "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
+                }));
+                error
+            })?;
+            capture_print_window_rgba_in_scope(hwnd, bounds, native_bounds)
+                .map_err(|mut error| {
+                    error.payload.insert("captureBounds".to_string(), json!({
+                        "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
+                    }));
+                    error.payload.insert("printWindowSourceDimensions".to_string(), json!({
+                        "width": native_bounds.width, "height": native_bounds.height,
+                    }));
+                    error
+                })
+        }))
+    }
+
+    fn capture_print_window_rgba_in_scope(
+        hwnd: HWND, bounds: NormalizedBounds, native_bounds: NormalizedBounds,
+    ) -> Result<Option<PrintWindowFrame>, ProviderError> {
+        // PrintWindow's compositor path can ignore the DC mapping mode and render in the
+        // target's native DPI units. Capture that complete extent, then resample explicitly.
+        let (width, height) = (native_bounds.width, native_bounds.height);
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
             return Err(ProviderError::unavailable("GetDC failed"));
@@ -345,16 +535,20 @@ mod imp {
             dc: mem_dc.0,
             prev,
         };
-
         if !unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
             return Ok(None);
         }
-        let _ = unsafe { GdiFlush() };
+        if !unsafe { GdiFlush() }.as_bool() {
+            let mut error = ProviderError::unavailable("GdiFlush reported a failed PrintWindow batch.");
+            error.payload.insert("captureStage".to_string(), json!("gdi_flush"));
+            return Err(error);
+        }
         let pixel_count = (width as usize).saturating_mul(height as usize);
         let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
-        let rgba = bgra_to_rgba(src, pixel_count);
-        let analysis = analyze_frame_reliability(&rgba, width, height);
-        Ok(Some((rgba, analysis.all_black)))
+        let source_dimensions = (width, height);
+        let rgba = bgra_to_physical_rgba(src, source_dimensions, (bounds.width, bounds.height));
+        let analysis = analyze_frame_reliability(&rgba, bounds.width, bounds.height);
+        Ok(Some(PrintWindowFrame { bounds, source_dimensions, rgba, all_black: analysis.all_black }))
     }
 
     /// Capture an in-memory RGBA frame from a background window without writing a PNG file.
@@ -372,17 +566,25 @@ mod imp {
                 frame.window_minimized_after = minimized_after;
             }
             Err(err) => {
-                err.payload.entry("route".to_string()).or_insert(json!("none"));
-                err.payload.entry("captureRoute".to_string()).or_insert(json!("none"));
-                err.payload.insert("captureReliable".to_string(), json!(false));
-                err.payload.insert("observationCompleted".to_string(), json!(false));
-                err.payload.insert("observationStatus".to_string(), json!("unavailable"));
-                err.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                attach_memory_window_state(&mut err.payload, minimized_before, minimized_after);
-                observation.attach(&mut err.payload, true);
+                attach_memory_capture_failure(err, minimized_before, minimized_after, observation);
             }
         }
         result
+    }
+
+    fn attach_memory_capture_failure(
+        error: &mut ProviderError, minimized_before: Option<bool>, minimized_after: Option<bool>,
+        observation: SessionObservation,
+    ) {
+        let route = error.payload.entry("route".to_string()).or_insert(json!("none")).clone();
+        error.payload.entry("captureRoute".to_string()).or_insert(route);
+        error.payload.insert("captureReliable".to_string(), json!(false));
+        error.payload.insert("observationCompleted".to_string(), json!(false));
+        error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+        error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+        attach_memory_window_state(&mut error.payload, minimized_before, minimized_after);
+        let provider_safe = error.payload.get("backgroundSafe").and_then(serde_json::Value::as_bool).unwrap_or(true);
+        observation.attach(&mut error.payload, provider_safe);
     }
 
     fn capture_window_rgba_dispatch(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
@@ -427,7 +629,13 @@ mod imp {
             return Err(ProviderError::unavailable("Window has empty bounds"));
         }
 
-        let (wgc_error, wgc_black) = match wgc::capture_window_frame(hwnd, false) {
+        capture_window_rgba_from_wgc_result(hwnd, bounds, wgc::capture_window_frame(hwnd, false))
+    }
+
+    fn capture_window_rgba_from_wgc_result(
+        hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, String>,
+    ) -> Result<InMemoryFrame, ProviderError> {
+        let (wgc_error, wgc_black) = match wgc_result {
             Ok(frame) => {
                 let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
                 if !analysis.all_black {
@@ -445,15 +653,16 @@ mod imp {
                         session_observation: SessionObservation::default(),
                         window_minimized_before: None,
                         window_minimized_after: None,
+                        print_window_source_dimensions: None,
                     });
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
             }
             Err(err) => (Some(err), false),
         };
-        let fallback = capture_via_print_window_rgba(hwnd, bounds.width, bounds.height);
+        let fallback = capture_via_print_window_rgba(hwnd);
         match fallback {
-            Ok(Some((rgba, false))) => Ok(InMemoryFrame {
+            Ok(Some(frame)) if !frame.all_black => Ok(InMemoryFrame {
                 route: "print-window",
                 degraded_reason: Some(if wgc_black {
                     "wgc_black_frame_used_print_window"
@@ -462,15 +671,16 @@ mod imp {
                 }),
                 wgc_error,
                 wgc_runtime_lifetime: None,
-                width: bounds.width,
-                height: bounds.height,
-                left: bounds.left,
-                top: bounds.top,
-                rgba,
+                width: frame.bounds.width,
+                height: frame.bounds.height,
+                left: frame.bounds.left,
+                top: frame.bounds.top,
+                rgba: frame.rgba,
                 all_black: false,
                 session_observation: SessionObservation::default(),
                 window_minimized_before: None,
                 window_minimized_after: None,
+                print_window_source_dimensions: Some(frame.source_dimensions),
             }),
             other => {
                 let mut err = match other {
@@ -479,97 +689,36 @@ mod imp {
                         "Background capture failed or returned an all-black frame via WGC and PrintWindow.",
                     ),
                 };
-                err.payload.insert("route".to_string(), json!("none"));
+                err.payload.entry("route".to_string()).or_insert(json!("none"));
                 err.payload.insert("captureReliable".to_string(), json!(false));
-                err.payload.insert(
+                err.payload.entry(
                     "degradedReason".to_string(),
-                    json!("background_capture_unavailable_or_black"),
-                );
+                ).or_insert(json!("background_capture_unavailable_or_black"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
                 Err(err)
             }
         }
     }
 
-    fn capture_via_print_window(
-        hwnd: HWND,
-        width: u32,
-        height: u32,
-        output_path: &Path,
-    ) -> Result<(bool, bool), ProviderError> {
-        let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
-        if screen_dc.0.is_invalid() {
-            return Err(ProviderError::unavailable("GetDC failed"));
-        }
-        let mem_dc = CompatDcGuard(unsafe { CreateCompatibleDC(Some(screen_dc.0)) });
-        if mem_dc.0.is_invalid() {
-            return Err(ProviderError::unavailable("CreateCompatibleDC failed"));
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: width.saturating_mul(height).saturating_mul(4),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bitmap = BitmapGuard(
-            unsafe {
-                CreateDIBSection(
-                    Some(mem_dc.0),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut bits,
-                    None,
-                    0,
-                )
-            }
-            .map_err(|e| ProviderError::unavailable(format!("CreateDIBSection failed: {e}")))?,
-        );
-        if bits.is_null() {
-            return Err(ProviderError::unavailable("CreateDIBSection returned null bits"));
-        }
-        let prev = unsafe { SelectObject(mem_dc.0, HGDIOBJ(bitmap.0.0)) };
-        if prev.is_invalid() {
-            return Err(ProviderError::unavailable("SelectObject failed"));
-        }
-        let _select_guard = SelectGuard {
-            dc: mem_dc.0,
-            prev,
-        };
-
-        let pixel_count = (width as usize).saturating_mul(height as usize);
-
-        if !unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
-            return Ok((false, true));
-        }
-        let _ = unsafe { GdiFlush() };
-        let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
-        let rgba = bgra_to_rgba(src, pixel_count);
-        let analysis = analyze_frame_reliability(&rgba, width, height);
-        write_rgba_png(output_path, width, height, &rgba)?;
-        Ok((true, analysis.all_black))
-    }
-
     fn capture_window_background(
         hwnd: HWND,
-        width: u32,
-        height: u32,
+        bounds: NormalizedBounds,
         capture_cursor: bool,
         output_path: &Path,
+    ) -> Result<CaptureOutcome, ProviderError> {
+        capture_window_background_from_wgc_result(
+            hwnd, bounds, output_path, wgc::capture_window_frame(hwnd, capture_cursor),
+        )
+    }
+
+    fn capture_window_background_from_wgc_result(
+        hwnd: HWND, bounds: NormalizedBounds, output_path: &Path,
+        wgc_result: Result<wgc::CapturedFrame, String>,
     ) -> Result<CaptureOutcome, ProviderError> {
         // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
         let mut wgc_error: Option<String> = None;
         let mut wgc_returned_black = false;
-        match wgc::capture_window_frame(hwnd, capture_cursor) {
+        match wgc_result {
             Ok(frame) => {
                 let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
                 if !analysis.all_black || (frame.width <= 1 && frame.height <= 1) {
@@ -588,6 +737,8 @@ mod imp {
                         background_safe: true,
                         width: frame.width,
                         height: frame.height,
+                        left: bounds.left,
+                        top: bounds.top,
                         warning: None,
                         degraded_reason: None,
                         intrusive_fallback_required: false,
@@ -597,6 +748,7 @@ mod imp {
                         d3d_driver: Some(frame.driver_kind),
                         wgc_error: None,
                         wgc_runtime_lifetime: Some(frame.runtime_lifetime),
+                        print_window_source_dimensions: None,
                     });
                 }
                 wgc_returned_black = true;
@@ -608,14 +760,36 @@ mod imp {
 
         // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
         // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
-        let (pw_ok, pw_black) = capture_via_print_window(hwnd, width, height, output_path)
+        let print_frame = capture_via_print_window_rgba(hwnd)
             .map_err(|mut err| {
                 err.payload.insert("route".to_string(), json!("print-window"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
                 err.payload.entry("degradedReason".to_string()).or_insert(json!("print_window_capture_failed"));
                 err
             })?;
-        if pw_ok && (!pw_black || (width <= 1 && height <= 1)) {
+        let (pw_ok, pw_black, captured_bounds, source_dimensions) = if let Some(frame) = print_frame {
+            write_rgba_png(output_path, frame.bounds.width, frame.bounds.height, &frame.rgba)
+                .map_err(|mut error| {
+                    error.payload.insert("route".to_string(), json!("print-window"));
+                    error.payload.insert("captureStage".to_string(), json!("output_write"));
+                    error.payload.insert("wgcError".to_string(), json!(wgc_error));
+                    error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
+                    error.payload.insert("captureBounds".to_string(), json!({
+                        "left": frame.bounds.left, "top": frame.bounds.top,
+                        "width": frame.bounds.width, "height": frame.bounds.height,
+                    }));
+                    error.payload.insert("printWindowFrameProduced".to_string(), json!(true));
+                    attach_print_window_source_dimensions(
+                        &mut error.payload, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
+                    );
+                    error
+                })?;
+            (true, frame.all_black, frame.bounds, Some(frame.source_dimensions))
+        } else {
+            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+            (false, true, bounds, None)
+        };
+        if pw_ok && (!pw_black || (captured_bounds.width <= 1 && captured_bounds.height <= 1)) {
             let degraded = if wgc_returned_black {
                 Some("wgc_black_frame_used_print_window")
             } else {
@@ -626,8 +800,10 @@ mod imp {
                 method: "print-window-render-full-content",
                 reliable: true,
                 background_safe: true,
-                width,
-                height,
+                width: captured_bounds.width,
+                height: captured_bounds.height,
+                left: captured_bounds.left,
+                top: captured_bounds.top,
                 warning: degraded,
                 degraded_reason: degraded,
                 intrusive_fallback_required: false,
@@ -637,19 +813,19 @@ mod imp {
                 d3d_driver: None,
                 wgc_error,
                 wgc_runtime_lifetime: None,
+                print_window_source_dimensions: source_dimensions,
             });
         }
 
-        if !pw_ok {
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
-        }
         Ok(CaptureOutcome {
             route: "none",
             method: "background-capture-failed",
             reliable: false,
             background_safe: true,
-            width,
-            height,
+            width: captured_bounds.width,
+            height: captured_bounds.height,
+            left: captured_bounds.left,
+            top: captured_bounds.top,
             warning: Some("blank_or_black_frame_detected"),
             degraded_reason: Some("background_capture_unavailable_or_black"),
             intrusive_fallback_required: true,
@@ -659,6 +835,7 @@ mod imp {
             d3d_driver: None,
             wgc_error,
             wgc_runtime_lifetime: None,
+            print_window_source_dimensions: source_dimensions,
         })
     }
 
@@ -769,12 +946,15 @@ mod imp {
             screen_rect.right,
             screen_rect.bottom,
         );
+        let mut capture_left = bounds.left;
+        let mut capture_top = bounds.top;
 
         let mut border_disabled: Option<bool> = None;
         let mut cursor_disabled: Option<bool> = None;
         let mut d3d_driver: Option<&'static str> = None;
         let mut wgc_error: Option<String> = None;
         let mut wgc_runtime_lifetime: Option<&'static str> = None;
+        let mut print_window_source_dimensions = None;
 
         let (
             route,
@@ -821,8 +1001,7 @@ mod imp {
         } else {
             let outcome = capture_window_background(
                 hwnd,
-                bounds.width,
-                bounds.height,
+                bounds,
                 options.capture_cursor,
                 output_path,
             )?;
@@ -833,6 +1012,9 @@ mod imp {
             d3d_driver = outcome.d3d_driver;
             wgc_error = outcome.wgc_error;
             wgc_runtime_lifetime = outcome.wgc_runtime_lifetime;
+            print_window_source_dimensions = outcome.print_window_source_dimensions;
+            capture_left = outcome.left;
+            capture_top = outcome.top;
             (
                 outcome.route,
                 outcome.method,
@@ -859,9 +1041,9 @@ mod imp {
         out.insert("bytes".to_string(), json!(bytes));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
-        out.insert("left".to_string(), json!(bounds.left));
-        out.insert("top".to_string(), json!(bounds.top));
-        out.insert("negativeOrigin".to_string(), json!(bounds.negative_origin));
+        out.insert("left".to_string(), json!(capture_left));
+        out.insert("top".to_string(), json!(capture_top));
+        out.insert("negativeOrigin".to_string(), json!(capture_left < 0 || capture_top < 0));
         out.insert("dpi".to_string(), json!(window_dpi));
         out.insert("dpiScale".to_string(), json!(dpi::dpi_scale(window_dpi)));
         out.insert("dpiAwareness".to_string(), json!(dpi_awareness));
@@ -886,6 +1068,9 @@ mod imp {
         }
         if let Some(lifetime) = wgc_runtime_lifetime {
             out.insert("wgcRuntimeLifetime".to_string(), json!(lifetime));
+        }
+        if let Some(source) = print_window_source_dimensions {
+            attach_print_window_source_dimensions(&mut out, source, (cap_w, cap_h));
         }
         out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
@@ -913,6 +1098,8 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        include!("screenshot_win32_tests.rs");
 
         #[test]
         fn normalize_capture_bounds_handles_negative_multimonitor_and_empty_rects() {
@@ -1039,6 +1226,15 @@ mod evidence_tests {
             "minimizedStrategy": "report_only",
             "observationCompleted": false,
             "observationStatus": "unavailable",
+            "captureStage": "dpi_scope_restore",
+            "captureBounds": { "left": 20, "top": 30, "width": 2, "height": 2 },
+            "captureDimensionLimit": 16384,
+            "dpiContextRestored": false,
+            "dpiContextError": { "code": "print_window_dpi_context_restore_failed" },
+            "printWindowFrameProduced": true,
+            "printWindowSourceDimensions": { "width": 2, "height": 2 },
+            "printWindowResampled": false,
+            "printWindowNativeBounds": { "left": 20, "top": 30, "width": 2, "height": 2 },
         });
         let mut destination = crate::types::JsonObject::new();
         copy_capture_evidence(source.as_object().unwrap(), &mut destination);
@@ -1054,6 +1250,7 @@ mod evidence_tests {
             width: 1, height: 1, left: 0, top: 0, rgba: vec![0; 4], all_black: true,
             session_observation: crate::providers::window::SessionObservation::default(),
             window_minimized_before: None, window_minimized_after: None,
+            print_window_source_dimensions: None,
         };
         let evidence = frame.capture_evidence();
         assert_eq!(evidence["captureReliable"], json!(false));

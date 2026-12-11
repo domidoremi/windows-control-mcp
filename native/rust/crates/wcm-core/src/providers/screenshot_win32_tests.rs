@@ -1,0 +1,635 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
+    UpdateWindow,
+};
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+    GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+    LogicalToPhysicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowInfo, HWND_BOTTOM,
+    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    ShowWindow, UnregisterClassW, WINDOWINFO, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+};
+use windows::core::PCWSTR;
+
+static PRINT_WINDOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn print_fixture_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_PRINT {
+        PRINT_WINDOW_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        let mut paint = PAINTSTRUCT::default();
+        let dc = if message == WM_PAINT {
+            unsafe { BeginPaint(hwnd, &mut paint) }
+        } else {
+            HDC(wparam.0 as *mut std::ffi::c_void)
+        };
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+            let width = client.right;
+            let height = client.bottom;
+            for (rect, color) in [
+                (
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    },
+                    COLORREF(0x0030_2010),
+                ),
+                (
+                    RECT {
+                        left: 32,
+                        top: 64,
+                        right: 44,
+                        bottom: 76,
+                    },
+                    COLORREF(0x0010_20F0),
+                ),
+                (
+                    RECT {
+                        left: width - 3,
+                        top: height - 3,
+                        right: width,
+                        bottom: height,
+                    },
+                    COLORREF(0x0020_F010),
+                ),
+            ] {
+                let brush = unsafe { CreateSolidBrush(color) };
+                if !brush.is_invalid() {
+                    let _ = unsafe { FillRect(dc, &rect, brush) };
+                    let _ = unsafe { DeleteObject(brush.into()) };
+                }
+            }
+        }
+        if message == WM_PAINT {
+            let _ = unsafe { EndPaint(hwnd, &paint) };
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+struct PrintFixtureDpi(DPI_AWARENESS_CONTEXT);
+impl PrintFixtureDpi {
+    fn enter(context: DPI_AWARENESS_CONTEXT) -> Self {
+        let previous = unsafe { SetThreadDpiAwarenessContext(context) };
+        assert!(!previous.0.is_null());
+        Self(previous)
+    }
+}
+impl Drop for PrintFixtureDpi {
+    fn drop(&mut self) {
+        let _ = unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+struct PrintFixtureWindow(HWND);
+impl Drop for PrintFixtureWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct PrintFixtureClass(Vec<u16>);
+impl Drop for PrintFixtureClass {
+    fn drop(&mut self) {
+        let _ = unsafe { UnregisterClassW(PCWSTR(self.0.as_ptr()), None) };
+    }
+}
+
+struct PrintFixturePng(std::path::PathBuf);
+impl Drop for PrintFixturePng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn print_fixture(
+    context: DPI_AWARENESS_CONTEXT,
+) -> (
+    PrintFixtureClass,
+    PrintFixtureWindow,
+    RECT,
+    RECT,
+    NormalizedBounds,
+) {
+    let _creation = PrintFixtureDpi::enter(context);
+    let class_name: Vec<u16> = format!("WcmPrintGeometry_{}\0", crate::result::trace_id())
+        .encode_utf16()
+        .collect();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(print_fixture_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+    let class = PrintFixtureClass(class_name);
+    let window = PrintFixtureWindow(
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR(class.0.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap(),
+    );
+    unsafe {
+        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            window.0,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let _ = InvalidateRect(Some(window.0), None, true);
+        let _ = UpdateWindow(window.0);
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let _query = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let mut info = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowInfo(window.0, &mut info) }.unwrap();
+    let visible = dpi::dwm_extended_frame_bounds(window.0).unwrap();
+    let bounds = normalize_capture_bounds(visible.left, visible.top, visible.right, visible.bottom);
+    (class, window, info.rcWindow, info.rcClient, bounds)
+}
+
+fn assert_print_fixture_host(context: DPI_AWARENESS_CONTEXT) {
+    assert!(
+        unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context) }.as_bool()
+    );
+}
+
+fn record_print_session(before: SessionSnapshot, details: &mut JsonObject) {
+    let after = SessionSnapshot::capture();
+    let mut observation = JsonObject::new();
+    after
+        .observation_since(before)
+        .attach(&mut observation, true);
+    observation.insert("foregroundBefore".to_string(), json!(before.foreground));
+    observation.insert("foregroundAfter".to_string(), json!(after.foreground));
+    observation.insert("cursorBefore".to_string(), json!(before.cursor));
+    observation.insert("cursorAfter".to_string(), json!(after.cursor));
+    details.insert("fixtureSessionObservation".to_string(), json!(observation));
+    details.insert("strictSessionAcceptancePerformed".to_string(), json!(false));
+    details.insert(
+        "fixtureWmPrintCalls".to_string(),
+        json!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst)),
+    );
+    eprintln!("print_window_fixture={}", json!(details));
+}
+
+fn print_marker_centers(hwnd: HWND) -> ((i32, i32), (i32, i32)) {
+    let _receiver = PrintFixtureDpi::enter(unsafe { GetWindowDpiAwarenessContext(hwnd) });
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+    let project = |x, y| {
+        let mut point = POINT { x, y };
+        assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+        assert!(
+            unsafe { LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut point) }.as_bool()
+        );
+        (point.x, point.y)
+    };
+    (
+        project(38, 70),
+        project(client.right - 2, client.bottom - 2),
+    )
+}
+
+fn print_pixel_at_screen(rgba: &[u8], width: u32, origin: (i32, i32), point: (i32, i32)) -> &[u8] {
+    let x = u32::try_from(point.0 - origin.0).unwrap();
+    let y = u32::try_from(point.1 - origin.1).unwrap();
+    assert!(x < width);
+    let offset = ((y * width + x) * 4) as usize;
+    &rgba[offset..offset + 4]
+}
+
+fn first_print_marker(rgba: &[u8], width: u32, color: [u8; 4]) -> Option<(i32, i32)> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .position(|pixel| *pixel == color)
+        .map(|index| {
+            (
+                (index % width as usize) as i32,
+                (index / width as usize) as i32,
+            )
+        })
+}
+
+fn print_color_bounds(rgba: &[u8], width: u32, color: [u8; 4]) -> serde_json::Value {
+    let mut bounds: Option<(usize, usize, usize, usize, usize)> = None;
+    for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        if *pixel != color {
+            continue;
+        }
+        let (x, y) = (index % width as usize, index / width as usize);
+        bounds = Some(match bounds {
+            Some((left, top, right, bottom, count)) => (
+                left.min(x),
+                top.min(y),
+                right.max(x),
+                bottom.max(y),
+                count + 1,
+            ),
+            None => (x, y, x, y, 1),
+        });
+    }
+    match bounds {
+        Some((left, top, right, bottom, count)) => json!({
+            "left": left, "top": top, "width": right - left + 1, "height": bottom - top + 1,
+            "pixels": count,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn print_native_geometry(hwnd: HWND) -> serde_json::Value {
+    let context = unsafe { GetWindowDpiAwarenessContext(hwnd) };
+    let _receiver = PrintFixtureDpi::enter(context);
+    let mut outer = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
+    let mut point = POINT { x: 38, y: 70 };
+    assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+    json!({
+        "outer": { "left": outer.left, "top": outer.top, "width": outer.right - outer.left, "height": outer.bottom - outer.top },
+        "markerNativeScreen": { "x": point.x, "y": point.y },
+        "contextMatched": unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context) }.as_bool(),
+    })
+}
+
+#[test]
+fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
+    for target_context in [
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_UNAWARE,
+    ] {
+        let (_class, window, outer, client, visible) = print_fixture(target_context);
+        let (marker_center, edge_center) = print_marker_centers(window.0);
+        for context in [
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_UNAWARE,
+        ] {
+            let _host = PrintFixtureDpi::enter(context);
+            let before = SessionSnapshot::capture();
+            let result = capture_window_rgba_from_wgc_result(
+                window.0,
+                visible,
+                Err("controlled WGC unavailable".to_string()),
+            );
+            let mut evidence = match &result {
+                Ok(frame) => {
+                    let mut evidence = frame.capture_evidence();
+                    evidence.insert("actualBounds".to_string(), json!({
+                    "left": frame.left, "top": frame.top, "width": frame.width, "height": frame.height,
+                }));
+                    evidence.insert(
+                        "redPixelBounds".to_string(),
+                        print_color_bounds(&frame.rgba, frame.width, [240, 32, 16, 255]),
+                    );
+                    evidence.insert(
+                        "greenPixelBounds".to_string(),
+                        print_color_bounds(&frame.rgba, frame.width, [16, 240, 32, 255]),
+                    );
+                    evidence.insert(
+                        "nativeGeometry".to_string(),
+                        print_native_geometry(window.0),
+                    );
+                    evidence.insert("expectedMarkerCenter".to_string(), json!(marker_center));
+                    evidence.insert("expectedEdgeCenter".to_string(), json!(edge_center));
+                    evidence
+                }
+                Err(error) => error.payload.clone(),
+            };
+            evidence.insert(
+                "expectedBounds".to_string(),
+                json!({
+                    "left": outer.left, "top": outer.top,
+                    "width": outer.right - outer.left, "height": outer.bottom - outer.top,
+                }),
+            );
+            record_print_session(before, &mut evidence);
+            let frame = result.unwrap();
+            assert_eq!(
+                evidence["printWindowSourceDimensions"]["width"],
+                evidence["nativeGeometry"]["outer"]["width"]
+            );
+            assert_eq!(
+                evidence["printWindowSourceDimensions"]["height"],
+                evidence["nativeGeometry"]["outer"]["height"]
+            );
+            assert_eq!(
+                evidence["printWindowResampled"],
+                json!(
+                    evidence["printWindowSourceDimensions"]["width"] != json!(frame.width)
+                        || evidence["printWindowSourceDimensions"]["height"] != json!(frame.height)
+                )
+            );
+            assert_eq!(frame.route, "print-window");
+            assert_eq!(
+                frame.degraded_reason,
+                Some("wgc_unavailable_used_print_window")
+            );
+            assert_eq!(
+                frame.wgc_error.as_deref(),
+                Some("controlled WGC unavailable")
+            );
+            if unsafe {
+                AreDpiAwarenessContextsEqual(
+                    target_context,
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                )
+            }
+            .as_bool()
+            {
+                let marker =
+                    first_print_marker(&frame.rgba, frame.width, [240, 32, 16, 255]).unwrap();
+                assert_eq!(
+                    (frame.left + marker.0, frame.top + marker.1),
+                    (client.left + 32, client.top + 64)
+                );
+            }
+            assert_eq!((frame.left, frame.top), (outer.left, outer.top));
+            assert_eq!(
+                (frame.width, frame.height),
+                (
+                    (outer.right - outer.left) as u32,
+                    (outer.bottom - outer.top) as u32,
+                )
+            );
+            assert_eq!(
+                print_pixel_at_screen(
+                    &frame.rgba,
+                    frame.width,
+                    (frame.left, frame.top),
+                    marker_center,
+                ),
+                &[240, 32, 16, 255]
+            );
+            assert_eq!(
+                print_pixel_at_screen(
+                    &frame.rgba,
+                    frame.width,
+                    (frame.left, frame.top),
+                    edge_center,
+                ),
+                &[16, 240, 32, 255]
+            );
+            assert_print_fixture_host(context);
+        }
+    }
+}
+
+#[test]
+fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
+    for target_context in [
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_UNAWARE,
+    ] {
+        let (_class, window, outer, _, visible) = print_fixture(target_context);
+        let (marker_center, edge_center) = print_marker_centers(window.0);
+        let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_UNAWARE);
+        let output = PrintFixturePng(std::env::temp_dir().join(format!(
+            "wcm-print-window-{}.png",
+            crate::result::trace_id(),
+        )));
+        let before = SessionSnapshot::capture();
+        let outcome = capture_window_background_from_wgc_result(
+            window.0,
+            visible,
+            &output.0,
+            Err("controlled WGC unavailable".to_string()),
+        )
+        .unwrap();
+        let image =
+            crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+        let mut evidence = JsonObject::new();
+        evidence.insert("route".to_string(), json!(outcome.route));
+        evidence.insert(
+            "actualDimensions".to_string(),
+            json!({ "width": image.width, "height": image.height }),
+        );
+        evidence.insert(
+            "expectedDimensions".to_string(),
+            json!({
+                "width": outer.right - outer.left, "height": outer.bottom - outer.top,
+            }),
+        );
+        attach_print_window_source_dimensions(
+            &mut evidence,
+            outcome.print_window_source_dimensions.unwrap(),
+            (outcome.width, outcome.height),
+        );
+        record_print_session(before, &mut evidence);
+        assert_eq!(outcome.route, "print-window");
+        assert_eq!(
+            outcome.wgc_error.as_deref(),
+            Some("controlled WGC unavailable")
+        );
+        assert_eq!(
+            (image.width, image.height),
+            (
+                (outer.right - outer.left) as u32,
+                (outer.bottom - outer.top) as u32,
+            )
+        );
+        assert_eq!((outcome.width, outcome.height), (image.width, image.height));
+        assert_eq!((outcome.left, outcome.top), (outer.left, outer.top));
+        assert_eq!(
+            print_pixel_at_screen(
+                &image.rgba,
+                image.width,
+                (outcome.left, outcome.top),
+                marker_center,
+            ),
+            &[240, 32, 16, 255]
+        );
+        assert_eq!(
+            print_pixel_at_screen(
+                &image.rgba,
+                image.width,
+                (outcome.left, outcome.top),
+                edge_center,
+            ),
+            &[16, 240, 32, 255]
+        );
+        assert_print_fixture_host(DPI_AWARENESS_CONTEXT_UNAWARE);
+    }
+}
+
+#[test]
+fn print_window_resampling_preserves_rgba_and_complete_source_extent() {
+    let bgra = [3, 2, 1, 0, 6, 5, 4, 255, 9, 8, 7, 120, 12, 11, 10, 80];
+    assert_eq!(
+        bgra_to_physical_rgba(&bgra, (2, 2), (2, 2)),
+        bgra_to_rgba(&bgra, 4)
+    );
+    let scaled = bgra_to_physical_rgba(&bgra, (2, 2), (4, 6));
+    assert_eq!(scaled.len(), 4 * 6 * 4);
+    for (point, expected) in [
+        ((0, 0), [1, 2, 3, 255]),
+        ((2, 0), [4, 5, 6, 255]),
+        ((0, 3), [7, 8, 9, 255]),
+        ((3, 5), [10, 11, 12, 255]),
+    ] {
+        assert_eq!(print_pixel_at_screen(&scaled, 4, (0, 0), point), &expected);
+    }
+    assert_eq!(bgra_to_physical_rgba(&bgra, (2, 2), (1, 1)), [1, 2, 3, 255]);
+}
+
+#[test]
+fn print_window_bounds_reject_empty_and_oversized_rectangles_without_clipping() {
+    let bounds = print_window_bounds(dpi::ScreenRect::new(-1920, -200, -640, 880)).unwrap();
+    assert_eq!(
+        (bounds.left, bounds.top, bounds.width, bounds.height),
+        (-1920, -200, 1280, 1080)
+    );
+    assert!(bounds.negative_origin);
+    let limit = MAX_CAPTURE_DIM as i32;
+    assert_eq!(
+        print_window_bounds(dpi::ScreenRect::new(0, 0, limit, limit))
+            .unwrap()
+            .width,
+        MAX_CAPTURE_DIM
+    );
+    for outer in [
+        dpi::ScreenRect::new(10, 20, 10, 30),
+        dpi::ScreenRect::new(10, 20, 20, 10),
+        dpi::ScreenRect::new(0, 0, limit + 1, 10),
+        dpi::ScreenRect::new(0, 0, 10, limit + 1),
+        dpi::ScreenRect::new(i32::MIN, 0, i32::MAX, 10),
+    ] {
+        let error = print_window_bounds(outer).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["route"], json!("print-window"));
+        assert_eq!(error.payload["captureStage"], json!("geometry_validation"));
+        assert_eq!(
+            error.payload["captureDimensionLimit"],
+            json!(MAX_CAPTURE_DIM)
+        );
+        assert_eq!(
+            error.payload["captureBounds"]["width"],
+            json!(i64::from(outer.right) - i64::from(outer.left))
+        );
+        assert_eq!(
+            error.payload["captureBounds"]["height"],
+            json!(i64::from(outer.bottom) - i64::from(outer.top))
+        );
+        assert!(
+            error.payload["degradedReason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("print_window_"))
+        );
+    }
+}
+
+#[test]
+fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
+    let unavailable = finish_print_window_dpi_scope(None).unwrap_err();
+    assert_eq!(
+        unavailable.payload["captureStage"],
+        json!("dpi_scope_enter")
+    );
+    assert_eq!(
+        unavailable.payload["dpiContextRestored"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        unavailable.payload["printWindowFrameProduced"],
+        json!(false)
+    );
+
+    let bounds = normalize_capture_bounds(20, 30, 22, 32);
+    let frame = PrintWindowFrame {
+        bounds,
+        source_dimensions: (1, 1),
+        rgba: [1, 2, 3, 255].repeat(4),
+        all_black: false,
+    };
+    let mut error = finish_print_window_dpi_scope(Some((Ok(Some(frame)), false))).unwrap_err();
+    assert_eq!(error.payload["captureStage"], json!("dpi_scope_restore"));
+    assert_eq!(error.payload["printWindowFrameProduced"], json!(true));
+    assert_eq!(error.payload["dpiContextRestored"], json!(false));
+    assert_eq!(error.payload["captureBounds"]["left"], json!(20));
+    assert_eq!(error.payload["printWindowResampled"], json!(true));
+    assert_eq!(
+        error.payload["printWindowSourceDimensions"],
+        json!({ "width": 1, "height": 1 })
+    );
+    let session = SessionSnapshot {
+        foreground: Some(1234),
+        cursor: Some((40, 50)),
+    };
+    attach_memory_capture_failure(
+        &mut error,
+        Some(true),
+        Some(false),
+        session.observation_since(session),
+    );
+    assert_eq!(error.payload["route"], json!("print-window"));
+    assert_eq!(error.payload["captureRoute"], json!("print-window"));
+    assert_eq!(error.payload["captureReliable"], json!(false));
+    assert_eq!(error.payload["backgroundSafe"], json!(false));
+    assert_eq!(error.payload["foregroundPreserved"], json!(true));
+    assert_eq!(error.payload["cursorPreserved"], json!(true));
+    assert_eq!(error.payload["windowStateChanged"], json!(true));
+    assert_eq!(error.payload["observationCompleted"], json!(false));
+
+    let mut original = ProviderError::unavailable("original capture fixture failure");
+    original
+        .payload
+        .insert("captureStage".to_string(), json!("fixture_capture"));
+    original.payload.insert(
+        "degradedReason".to_string(),
+        json!("original_capture_failure"),
+    );
+    let error = finish_print_window_dpi_scope(Some((Err(original), false))).unwrap_err();
+    assert_eq!(error.message, "original capture fixture failure");
+    assert_eq!(error.payload["captureStage"], json!("fixture_capture"));
+    assert_eq!(
+        error.payload["degradedReason"],
+        json!("original_capture_failure")
+    );
+    assert_eq!(error.payload["dpiContextRestored"], json!(false));
+    assert_eq!(
+        error.payload["printWindowFrameProduced"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        error.payload["dpiContextError"]["code"],
+        json!("print_window_dpi_context_restore_failed")
+    );
+}

@@ -1451,6 +1451,7 @@ mod tests {
             all_black: false,
             session_observation: window::SessionObservation::default(),
             window_minimized_before: Some(false), window_minimized_after: Some(false),
+            print_window_source_dimensions: None,
         }
     }
 

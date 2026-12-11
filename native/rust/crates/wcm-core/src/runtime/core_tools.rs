@@ -2504,6 +2504,7 @@ mod tests {
             width: 1, height: 1, left: 0, top: 0, rgba: vec![255; 4], all_black: false,
             session_observation: window::SessionObservation::default(),
             window_minimized_before: Some(false), window_minimized_after: Some(false),
+            print_window_source_dimensions: None,
         };
         let mut current = baseline.clone();
         current.width = 2;
