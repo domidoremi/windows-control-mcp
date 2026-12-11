@@ -883,7 +883,7 @@ impl Runtime {
         {
             let prepared = match BackgroundAction::parse(action, args, target.as_ref()) {
                 Ok(prepared) => prepared,
-                Err(message) => return self.validation_failure(tool, started_at, &message),
+                Err(message) => return self.background_input_validation_failure(tool, started_at, &message),
             };
             let coord_space = bg_input::CoordSpace::parse(
                 args.get("coordSpace").and_then(Value::as_str),
@@ -904,11 +904,10 @@ impl Runtime {
                 .get("verifyVisualChange")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let verify_delay_ms = args
-                .get("verifyDelayMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(80)
-                .clamp(20, 1000);
+            let verify_delay_ms = match background_integer_argument(args, "verifyDelayMs", 80, 20..=1000) {
+                Ok(value) => value as u64,
+                Err(message) => return self.background_input_validation_failure(tool, started_at, &message),
+            };
             let verify_min_ratio = args
                 .get("verifyMinChangeRatio")
                 .and_then(Value::as_f64)
@@ -1082,6 +1081,26 @@ impl Runtime {
         self.windows_provider_failure(tool, started_at, &err, next_action)
     }
 
+    #[cfg(windows)]
+    fn background_input_validation_failure(
+        &self, tool: &ToolDefinition, started_at: i64, message: &str,
+    ) -> JsonObject {
+        let mut result = self.validation_failure(tool, started_at, message);
+        if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+            screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("route".to_string(), json!("none"));
+            evidence.insert("dispatched".to_string(), json!(false));
+            evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            evidence.insert("partialDispatchPossible".to_string(), json!(false));
+            evidence.insert("fallbackAttempted".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        }
+        result
+    }
+
     fn action_interact_intrusive(
         &self,
         tool: &ToolDefinition,
@@ -1154,8 +1173,8 @@ fn extract_point_from_args_or_target(
 ) -> Option<(i32, i32)> {
     if args.contains_key("x") || args.contains_key("y") {
         return Some((
-            i32::try_from(args.get("x")?.as_i64()?).ok()?,
-            i32::try_from(args.get("y")?.as_i64()?).ok()?,
+            interaction_integer_value(args.get("x")?, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32,
+            interaction_integer_value(args.get("y")?, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32,
         ));
     }
     if let Some(bounds) = target
@@ -1175,6 +1194,24 @@ fn extract_point_from_args_or_target(
         ));
     }
     None
+}
+
+fn interaction_integer_value(value: &Value, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
+    let number = value.as_f64()?;
+    (number.fract() == 0.0 && (*range.start() as f64..=*range.end() as f64).contains(&number))
+        .then_some(number as i64)
+}
+
+#[cfg(windows)]
+fn background_integer_argument(
+    args: &JsonObject, name: &str, default: i64, range: std::ops::RangeInclusive<i64>,
+) -> Result<i64, String> {
+    let Some(value) = args.get(name) else {
+        return Ok(default);
+    };
+    interaction_integer_value(value, range.clone()).ok_or_else(|| {
+        format!("action.interact.{name} must be an integer between {} and {}.", range.start(), range.end())
+    })
 }
 
 #[cfg(windows)]
@@ -1233,7 +1270,8 @@ impl<'a> BackgroundAction<'a> {
         } else {
             bg_input::MouseButton::parse(args.get("button").and_then(Value::as_str))
         };
-        let duration = |default| args.get("durationMs").and_then(Value::as_u64).unwrap_or(default);
+        let duration = |default| background_integer_argument(args, "durationMs", default, 0..=10000)
+            .map(|value| value as u64);
         match action {
             "click" | "rightClick" | "doubleClick" => {
                 let (x, y) = point()?;
@@ -1241,7 +1279,7 @@ impl<'a> BackgroundAction<'a> {
             }
             "longPress" => {
                 let (x, y) = point()?;
-                Ok(Self::LongPress(x, y, button, duration(500)))
+                Ok(Self::LongPress(x, y, button, duration(500)?))
             }
             "hover" => {
                 let (x, y) = point()?;
@@ -1249,19 +1287,17 @@ impl<'a> BackgroundAction<'a> {
             }
             "drag" => {
                 let start = point()?;
-                let end = args.get("toX").and_then(Value::as_i64)
-                    .zip(args.get("toY").and_then(Value::as_i64))
-                    .and_then(|(x, y)| i32::try_from(x).ok().zip(i32::try_from(y).ok()))
+                let end = args.get("toX")
+                    .and_then(|value| interaction_integer_value(value, i64::from(i32::MIN)..=i64::from(i32::MAX)))
+                    .zip(args.get("toY").and_then(|value| interaction_integer_value(value, i64::from(i32::MIN)..=i64::from(i32::MAX))))
                     .ok_or("action.interact(drag) requires i32 toX and toY.")?;
-                let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(10).clamp(1, 200) as usize;
-                Ok(Self::Drag(start, end, button, duration(150), steps))
+                let steps = background_integer_argument(args, "steps", 10, 1..=200)? as usize;
+                Ok(Self::Drag(start, (end.0 as i32, end.1 as i32), button, duration(150)?, steps))
             }
             "scroll" => {
                 let (x, y) = point()?;
-                let dx = i32::try_from(args.get("deltaX").and_then(Value::as_i64).unwrap_or(0))
-                    .map_err(|_| "deltaX must fit i32.")?;
-                let dy = i32::try_from(args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120))
-                    .map_err(|_| "deltaY must fit i32.")?;
+                let dx = background_integer_argument(args, "deltaX", 0, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
+                let dy = background_integer_argument(args, "deltaY", -120, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
                 Ok(Self::Scroll(x, y, dx, dy))
             }
             "typeText" => {
@@ -1273,7 +1309,7 @@ impl<'a> BackgroundAction<'a> {
                 let key = args.get("key").and_then(Value::as_str).map(str::trim)
                     .filter(|key| bg_input::parse_virtual_key(key).is_some())
                     .ok_or("action.interact(pressKey) requires a supported key.")?;
-                Ok(Self::PressKey(key, duration(0)))
+                Ok(Self::PressKey(key, duration(0)?))
             }
             "hotkey" => {
                 let keys = extract_hotkey_args(args);
@@ -1594,6 +1630,149 @@ mod tests {
             assert_eq!(observation["visualChangeObserved"], Value::Null);
             assert_eq!(observation["beforeCapture"]["route"], json!(baseline.route));
             assert!(observation.get("afterCapture").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_scroll_integral_zero_delta_remains_no_op() {
+        for value in [json!(0), json!(0.0)] {
+            let args = json!({ "x": 1, "y": 2, "deltaX": value, "deltaY": value });
+            let parsed = BackgroundAction::parse("scroll", args.as_object().unwrap(), None).unwrap();
+            assert!(parsed.is_no_op(), "Integral zero must not select the default wheel delta: {args}");
+            assert!(matches!(parsed, BackgroundAction::Scroll(1, 2, 0, 0)));
+        }
+        let args = json!({ "x": 1, "y": 2, "deltaX": 35.0, "deltaY": -10.0 });
+        let parsed = BackgroundAction::parse("scroll", args.as_object().unwrap(), None).unwrap();
+        assert!(matches!(parsed, BackgroundAction::Scroll(1, 2, 35, -10)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_action_preserves_integral_points_and_drag_endpoints() {
+        for (x, y) in [(-1, 2), (i32::MIN, i32::MAX)] {
+            let args = json!({ "x": f64::from(x), "y": f64::from(y) });
+            let parsed = BackgroundAction::parse("click", args.as_object().unwrap(), None).unwrap();
+            assert!(matches!(parsed, BackgroundAction::Click(px, py, _, false) if (px, py) == (x, y)));
+        }
+        let args = json!({ "x": 1, "y": 2, "toX": 3.0, "toY": 4.0 });
+        let parsed = BackgroundAction::parse("drag", args.as_object().unwrap(), None).unwrap();
+        assert!(matches!(parsed, BackgroundAction::Drag((1, 2), (3, 4), _, 150, 10)));
+        let target = json!({ "bounds": { "left": 10, "top": 20, "width": 8, "height": 6 } });
+        assert_eq!(
+            extract_point_from_args_or_target(&JsonObject::new(), target.as_object()),
+            Some((14, 23)),
+        );
+        let invalid = json!({ "x": 1.5, "y": 2 });
+        assert_eq!(
+            extract_point_from_args_or_target(invalid.as_object().unwrap(), target.as_object()),
+            None,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_action_preserves_integral_timing_and_steps() {
+        let args = json!({ "x": 1, "y": 2, "durationMs": 100.0 });
+        let parsed = BackgroundAction::parse("longPress", args.as_object().unwrap(), None).unwrap();
+        assert!(matches!(parsed, BackgroundAction::LongPress(1, 2, _, 100)));
+        let args = json!({ "x": 1, "y": 2, "toX": 3, "toY": 4, "durationMs": 125.0, "steps": 3.0 });
+        let parsed = BackgroundAction::parse("drag", args.as_object().unwrap(), None).unwrap();
+        assert!(matches!(parsed, BackgroundAction::Drag((1, 2), (3, 4), _, 125, 3)));
+        let args = json!({ "key": "Enter", "durationMs": 10.0 });
+        let parsed = BackgroundAction::parse("pressKey", args.as_object().unwrap(), None).unwrap();
+        assert!(matches!(parsed, BackgroundAction::PressKey("Enter", 10)));
+        for duration in [0, 10000] {
+            let args = json!({ "x": 1, "y": 2, "durationMs": f64::from(duration) });
+            let parsed = BackgroundAction::parse("longPress", args.as_object().unwrap(), None).unwrap();
+            assert!(matches!(parsed, BackgroundAction::LongPress(1, 2, _, ms) if ms == duration as u64));
+        }
+        for steps in [1, 200] {
+            let args = json!({ "x": 1, "y": 2, "toX": 3, "toY": 4, "steps": f64::from(steps) });
+            let parsed = BackgroundAction::parse("drag", args.as_object().unwrap(), None).unwrap();
+            assert!(matches!(parsed, BackgroundAction::Drag((1, 2), (3, 4), _, 150, count) if count == steps as usize));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_action_rejects_invalid_explicit_numeric_settings_before_wake() {
+        for (action, field, values) in [
+            ("scroll", "deltaX", vec![Value::Null, json!(true), json!("0"), json!(0.5), json!(2147483648_i64)]),
+            ("scroll", "deltaY", vec![Value::Null, json!(-0.5), json!(-2147483649_i64)]),
+            ("longPress", "durationMs", vec![Value::Null, json!(true), json!("100"), json!(100.5), json!(-1), json!(10001)]),
+            ("drag", "steps", vec![Value::Null, json!(true), json!("3"), json!(3.5), json!(0), json!(201)]),
+        ] {
+            for value in values {
+                let mut args = json!({ "x": 1, "y": 2, "toX": 3, "toY": 4 }).as_object().cloned().unwrap();
+                args.insert(field.to_string(), value.clone());
+                assert!(
+                    BackgroundAction::parse(action, &args, None).is_err(),
+                    "Explicit invalid {field} must not use a default or clamp: {value}",
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_integer_arguments_preserve_bounds_and_validate_observation_delay() {
+        for (field, default, minimum, maximum) in [
+            ("deltaX", 0, i64::from(i32::MIN), i64::from(i32::MAX)),
+            ("deltaY", -120, i64::from(i32::MIN), i64::from(i32::MAX)),
+            ("durationMs", 500, 0, 10000),
+            ("steps", 10, 1, 200),
+            ("verifyDelayMs", 80, 20, 1000),
+        ] {
+            assert_eq!(
+                background_integer_argument(&JsonObject::new(), field, default, minimum..=maximum).unwrap(),
+                default,
+            );
+            for value in [json!(minimum), json!(maximum), json!(minimum as f64), json!(maximum as f64)] {
+                let mut args = JsonObject::new();
+                args.insert(field.to_string(), value.clone());
+                let parsed = background_integer_argument(&args, field, default, minimum..=maximum).unwrap();
+                assert_eq!(parsed as f64, value.as_f64().unwrap());
+            }
+            for value in [Value::Null, json!(true), json!("100"), json!(minimum as f64 + 0.5), json!(minimum - 1), json!(maximum + 1)] {
+                let mut args = JsonObject::new();
+                args.insert(field.to_string(), value.clone());
+                assert!(background_integer_argument(&args, field, default, minimum..=maximum).is_err(), "{field}: {value}");
+            }
+        }
+        let args = json!({ "verifyDelayMs": 100.0 });
+        assert_eq!(background_integer_argument(args.as_object().unwrap(), "verifyDelayMs", 80, 20..=1000).unwrap(), 100);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_input_validation_marks_no_dispatch_or_capture() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (action, field, value) in [
+            ("longPress", "durationMs", json!(100.5)),
+            ("drag", "steps", json!(3.5)),
+            ("scroll", "deltaY", Value::Null),
+            ("click", "verifyDelayMs", json!(100.5)),
+        ] {
+            let mut args = json!({
+                "action": action, "executionMode": "background", "windowHandleHash": "not-a-window",
+                "x": 1, "y": 2, "toX": 3, "toY": 4,
+                "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+            }).as_object().cloned().unwrap();
+            args.insert(field.to_string(), value);
+            let result = runtime.run_tool("action.interact", &Value::Object(args));
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{result:?}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["dispatched"], json!(false));
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(evidence["captureAttempted"], json!(false));
+            assert_eq!(evidence["captureProduced"], json!(false));
+            assert_eq!(evidence["minimizedWakeAttempted"], json!(false));
+            assert_eq!(evidence["windowStateChanged"], Value::Null);
+            assert_eq!(evidence["visualChangeObserved"], Value::Null);
+            assert_eq!(evidence["verified"], json!(false));
+            assert!(evidence["verification"].get("beforeCapture").is_none());
         }
     }
 
