@@ -60,19 +60,12 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
     // 1. initialize
     let t0 = Instant::now();
     let init_resp = client.initialize()?;
-    let server_name = init_resp
-        .pointer("/result/serverInfo/name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if server_name != "windows-control-mcp-native-rust" {
-        return Err(format!("unexpected serverInfo.name: {server_name:?}"));
-    }
+    let server_info = initialized_server_info(&init_resp)?;
     steps.push(SmokeStep {
         name: "initialize".to_owned(),
         ok: true,
         duration_ms: t0.elapsed().as_millis(),
-        detail: Some(json!({ "serverName": server_name })),
+        detail: Some(server_info),
     });
 
     // 2. ping
@@ -418,6 +411,21 @@ impl Drop for ChildGuard {
 
 pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
     let started = Instant::now();
+    let mut client = McpStdioClient::spawn(
+        options.root.as_deref(),
+        options.server_bin.as_deref(),
+        &[("WINDOWS_CONTROL_MCP_PROFILE", "desktop-auto")],
+    )?;
+    let server_desc = client.server_desc.clone();
+    let initialized_at = Instant::now();
+    let response = client.initialize()?;
+    let server_info = initialized_server_info(&response)?;
+    let mut steps = vec![SmokeStep {
+        name: "initialize".to_string(),
+        ok: true,
+        duration_ms: initialized_at.elapsed().as_millis(),
+        detail: Some(server_info),
+    }];
     let exe = env::current_exe().map_err(|e| format!("resolve smoke exe: {e}"))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -447,16 +455,6 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         return Err(format!("fixture-window did not report READY, got: {ready_line:?}"));
     }
     thread::sleep(Duration::from_millis(120));
-
-    let mut client = McpStdioClient::spawn(
-        options.root.as_deref(),
-        options.server_bin.as_deref(),
-        &[("WINDOWS_CONTROL_MCP_PROFILE", "desktop-auto")],
-    )?;
-    let server_desc = client.server_desc.clone();
-    let mut steps = Vec::new();
-
-    let _ = client.initialize()?;
 
     // 1. Locate fixture window via window.list
     let t0 = Instant::now();
@@ -780,6 +778,21 @@ fn http_exchange(port: u16, request: &str) -> Result<String, String> {
     Ok(buf)
 }
 
+fn initialized_server_info(response: &Value) -> Result<Value, String> {
+    let name = response
+        .pointer("/result/serverInfo/name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if name != "windows-control-mcp-native-rust" {
+        return Err(format!("unexpected serverInfo.name: {name:?}"));
+    }
+    let version = response
+        .pointer("/result/serverInfo/version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "initialize missing serverInfo.version string".to_string())?;
+    Ok(json!({ "serverName": name, "serverVersion": version }))
+}
+
 fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value, String> {
     if let Some(err) = response.get("error") {
         return Err(format!("{label} returned JSON-RPC error: {err}"));
@@ -787,4 +800,33 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
     response
         .pointer("/result/structuredContent")
         .ok_or_else(|| format!("{label} missing result.structuredContent: {response}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialization_records_the_server_version_without_substituting_the_client_version() {
+        let response = json!({"result": {"serverInfo": {
+            "name": "windows-control-mcp-native-rust", "version": "fixture-server-version",
+        }}});
+        let details = initialized_server_info(&response).unwrap();
+        assert_eq!(details["serverVersion"], json!("fixture-server-version"));
+        assert_eq!(
+            details["serverName"],
+            json!("windows-control-mcp-native-rust")
+        );
+    }
+
+    #[test]
+    fn initialization_rejects_wrong_identity_and_missing_or_non_string_versions() {
+        for response in [
+            json!({"result": {"serverInfo": {"name": "another-server", "version": "fixture"}}}),
+            json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust"}}}),
+            json!({"result": {"serverInfo": {"name": "windows-control-mcp-native-rust", "version": 1}}}),
+        ] {
+            assert!(initialized_server_info(&response).is_err());
+        }
+    }
 }

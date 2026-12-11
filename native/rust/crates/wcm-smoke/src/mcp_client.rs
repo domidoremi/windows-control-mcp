@@ -21,27 +21,13 @@ impl McpStdioClient {
         env_vars: &[(&str, &str)],
     ) -> Result<Self, String> {
         let base_root = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-        let resolved_bin = resolve_server_binary(&base_root, server_bin);
+        let resolved_bin = resolve_server_binary(&base_root, server_bin)?;
 
         let (mut cmd, desc) = if let Some(bin) = resolved_bin {
             let label = bin.to_string_lossy().to_string();
             (Command::new(bin), label)
         } else {
-            let manifest = base_root.join("native").join("rust").join("Cargo.toml");
-            let (cargo_cmd, _) = resolve_cargo_command();
-            let mut c = Command::new(&cargo_cmd);
-            c.args([
-                "run",
-                "--quiet",
-                "--manifest-path",
-                &manifest.to_string_lossy(),
-                "--bin",
-                MCP_BIN_NAME,
-            ]);
-            (
-                c,
-                format!("{cargo_cmd} run --manifest-path {} --bin {MCP_BIN_NAME}", manifest.display()),
-            )
+            cargo_server_command(&base_root)
         };
 
         cmd.stdin(Stdio::piped())
@@ -155,11 +141,21 @@ impl Drop for McpStdioClient {
     }
 }
 
-fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit
-        && path.is_file()
-    {
-        return Some(path.to_path_buf());
+fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = explicit {
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            format!(
+                "inspect explicit MCP server binary ({}): {error}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "explicit MCP server binary is not a file: {}",
+                path.display()
+            ));
+        }
+        return Ok(Some(path.to_path_buf()));
     }
     let bin_name = if cfg!(windows) {
         format!("{MCP_BIN_NAME}.exe")
@@ -171,7 +167,7 @@ fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Option<PathBuf
     {
         let sibling = dir.join(&bin_name);
         if sibling.is_file() {
-            return Some(sibling);
+            return Ok(Some(sibling));
         }
     }
     let debug_bin = root
@@ -181,7 +177,7 @@ fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Option<PathBuf
         .join("debug")
         .join(&bin_name);
     if debug_bin.is_file() {
-        return Some(debug_bin);
+        return Ok(Some(debug_bin));
     }
     let release_bin = root
         .join("native")
@@ -190,7 +186,116 @@ fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Option<PathBuf
         .join("release")
         .join(&bin_name);
     if release_bin.is_file() {
-        return Some(release_bin);
+        return Ok(Some(release_bin));
     }
-    None
+    Ok(None)
+}
+
+fn cargo_server_command(root: &Path) -> (Command, String) {
+    let manifest = root.join("native").join("rust").join("Cargo.toml");
+    let (cargo_cmd, _) = resolve_cargo_command();
+    let mut command = Command::new(&cargo_cmd);
+    command
+        .args(["run", "--quiet", "-j", "1", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", MCP_BIN_NAME]);
+    let description = format!(
+        "{cargo_cmd} run --quiet -j 1 --manifest-path {} --bin {MCP_BIN_NAME}",
+        manifest.display(),
+    );
+    (command, description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn explicit_binary_errors_do_not_select_a_fallback_or_spawn_another_server() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("wcm-smoke-binary-{}-{nanos}", std::process::id()));
+        let native = root.join("native");
+        let rust = native.join("rust");
+        let target = rust.join("target");
+        let debug = target.join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        let fallback = debug.join(if cfg!(windows) {
+            format!("{MCP_BIN_NAME}.exe")
+        } else {
+            MCP_BIN_NAME.to_string()
+        });
+        let explicit = root.join("explicit-server");
+        fs::write(&fallback, b"metadata-only fixture; never executed").unwrap();
+        fs::write(&explicit, b"metadata-only fixture; never executed").unwrap();
+        let missing = root.join("missing-server");
+
+        let selected = resolve_server_binary(&root, Some(&explicit));
+        let missing_resolution = resolve_server_binary(&root, Some(&missing));
+        let directory_resolution = resolve_server_binary(&root, Some(&debug));
+        let missing_spawn = McpStdioClient::spawn(Some(&root), Some(&missing), &[]).map(drop);
+        let directory_spawn = McpStdioClient::spawn(Some(&root), Some(&debug), &[]).map(drop);
+        let missing_core = crate::suites::run_core_smoke(crate::suites::CoreSmokeOptions {
+            root: Some(root.clone()),
+            server_bin: Some(missing.clone()),
+        });
+        let missing_fixture =
+            crate::suites::run_win32_fixture_smoke(crate::suites::CoreSmokeOptions {
+                root: Some(root.clone()),
+                server_bin: Some(missing.clone()),
+            });
+
+        fs::remove_file(&explicit).unwrap();
+        fs::remove_file(&fallback).unwrap();
+        for directory in [&debug, &target, &rust, &native, &root] {
+            fs::remove_dir(directory).unwrap();
+        }
+        assert_eq!(selected.unwrap(), Some(explicit));
+        for failure in [
+            missing_resolution.unwrap_err(),
+            missing_spawn.unwrap_err(),
+            missing_core.unwrap_err(),
+            missing_fixture.unwrap_err(),
+        ] {
+            assert!(failure.contains("inspect explicit MCP server binary"));
+            assert!(failure.contains(missing.to_str().unwrap()));
+            assert!(!failure.contains("spawn MCP server"));
+        }
+        for failure in [
+            directory_resolution.unwrap_err(),
+            directory_spawn.unwrap_err(),
+        ] {
+            assert!(failure.contains("explicit MCP server binary is not a file"));
+            assert!(failure.contains(debug.to_str().unwrap()));
+            assert!(!failure.contains("spawn MCP server"));
+        }
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn cargo_fallback_limits_jobs_and_preserves_manifest_argument_boundaries() {
+        let root = Path::new("workspace with spaces");
+        let (command, description) = cargo_server_command(root);
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_owned()).collect();
+        let manifest = root.join("native").join("rust").join("Cargo.toml");
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsString::from("run"),
+                std::ffi::OsString::from("--quiet"),
+                std::ffi::OsString::from("-j"),
+                std::ffi::OsString::from("1"),
+                std::ffi::OsString::from("--manifest-path"),
+                manifest.as_os_str().to_owned(),
+                std::ffi::OsString::from("--bin"),
+                std::ffi::OsString::from(MCP_BIN_NAME),
+            ]
+        );
+        assert!(description.contains("run --quiet -j 1"));
+        assert!(description.contains(&manifest.display().to_string()));
+    }
 }
