@@ -98,6 +98,8 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
         "minimizedWakeApplied",
         "zOrderLowered",
         "wakeZOrderAtBottom",
+        "wakeZOrderAboveShell",
+        "wakeZOrderBoundary",
         "wakeZOrderObservationScope",
         "wakeForegroundPreserved",
         "wakeError",
@@ -594,6 +596,9 @@ mod tests {
             "minimizedWakeApplied": true,
             "wokeFromMinimized": true,
             "wakeZOrderAtBottom": true,
+            "wakeZOrderAboveShell": null,
+            "wakeZOrderBoundary": "absolute_bottom",
+            "wakeZOrderObservationScope": "non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot",
             "wakeForegroundPreserved": true,
         })
         .as_object()
@@ -652,6 +657,12 @@ mod tests {
         assert!(!summary.contains_key("data"));
         assert_eq!(summary["evidence"]["pngInlinePrepared"], json!(true));
         assert_eq!(summary["evidence"]["captureReliable"], json!(false));
+        assert_eq!(summary["evidence"].get("wakeZOrderAboveShell"), Some(&Value::Null));
+        assert_eq!(summary["evidence"]["wakeZOrderBoundary"], json!("absolute_bottom"));
+        assert_eq!(
+            summary["evidence"]["wakeZOrderObservationScope"],
+            json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
+        );
     }
 
     #[test]
@@ -677,8 +688,16 @@ mod tests {
     #[test]
     fn screenshot_inline_pixels_open_failure_retains_capture_and_wake_evidence() {
         let missing = std::env::temp_dir().join(format!("wcm-inline-missing-{}.png", trace_id()));
-        for route in ["dom", "print-window"] {
-            let original = captured_png_payload(route);
+        for (route, at_bottom, above_shell, boundary) in [
+            ("dom", true, None, "absolute_bottom"),
+            ("print-window", true, None, "absolute_bottom"),
+            ("dom", false, Some(true), "immediate_shell_predecessor"),
+            ("print-window", false, Some(true), "immediate_shell_predecessor"),
+        ] {
+            let mut original = captured_png_payload(route);
+            original.insert("wakeZOrderAtBottom".to_string(), json!(at_bottom));
+            original.insert("wakeZOrderAboveShell".to_string(), json!(above_shell));
+            original.insert("wakeZOrderBoundary".to_string(), json!(boundary));
             let error = prepare_screenshot_pixels(
                 original.clone(), true, 4, || File::open(&missing),
             ).unwrap_err();
@@ -703,6 +722,17 @@ mod tests {
             assert_eq!(result["evidence"]["route"], json!(route));
             assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
             assert_eq!(result["evidence"]["minimizedWakeApplied"], json!(true));
+            assert_eq!(result["evidence"]["wakeZOrderAtBottom"], json!(at_bottom));
+            assert_eq!(
+                result["evidence"].get("wakeZOrderAboveShell"),
+                Some(&json!(above_shell)),
+            );
+            assert_eq!(result["evidence"]["wakeZOrderBoundary"], json!(boundary));
+            assert_eq!(
+                result["evidence"]["wakeZOrderObservationScope"],
+                json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
+            );
+            assert_eq!(result["evidence"]["backgroundSafe"], json!(false));
             assert_eq!(result["evidence"]["cursorPreserved"], json!(false));
             assert_eq!(result["evidence"]["degradedReason"], original["degradedReason"]);
             assert!(!result.contains_key("data"));
@@ -773,7 +803,9 @@ mod tests {
             "windowStateChanged":null,
             "zOrderLowered":true,
             "wakeZOrderAtBottom":false,
-            "wakeZOrderObservationScope":"non_topmost_top_level_snapshot",
+            "wakeZOrderAboveShell":null,
+            "wakeZOrderBoundary":"unconfirmed",
+            "wakeZOrderObservationScope":"non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot",
             "wakeForegroundPreserved":null,
             "wakeError":"Controlled final wake observation.",
             "foregroundPreserved":true,
@@ -781,7 +813,6 @@ mod tests {
             "pngBase64":"controlled pixels",
             "path":"controlled.png",
         });
-        let evidence = window_capture_evidence(source.as_object().unwrap());
         let expected = json!({
             "provider":"windows-rust",
             "mode":"rust-win32",
@@ -800,12 +831,27 @@ mod tests {
             "windowStateChanged":null,
             "zOrderLowered":true,
             "wakeZOrderAtBottom":false,
-            "wakeZOrderObservationScope":"non_topmost_top_level_snapshot",
+            "wakeZOrderAboveShell":null,
+            "wakeZOrderBoundary":"unconfirmed",
+            "wakeZOrderObservationScope":"non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot",
             "wakeForegroundPreserved":null,
             "wakeError":"Controlled final wake observation.",
             "foregroundPreserved":true,
             "cursorPreserved":true,
         });
-        assert_eq!(json!(evidence), expected);
+        for (above_shell, boundary) in [
+            (None, "unconfirmed"),
+            (Some(false), "unconfirmed"),
+            (Some(true), "immediate_shell_predecessor"),
+        ] {
+            let mut source = source.clone();
+            let mut expected = expected.clone();
+            source["wakeZOrderAboveShell"] = json!(above_shell);
+            source["wakeZOrderBoundary"] = json!(boundary);
+            expected["wakeZOrderAboveShell"] = json!(above_shell);
+            expected["wakeZOrderBoundary"] = json!(boundary);
+            let evidence = window_capture_evidence(source.as_object().unwrap());
+            assert_eq!(json!(evidence), expected);
+        }
     }
 }

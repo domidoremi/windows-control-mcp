@@ -600,9 +600,11 @@ mod windows_test {
         assert_eq!(wake_data["wokeFromMinimized"], json!(true));
         assert_eq!(wake_data["zOrderLowered"], json!(true));
         assert_eq!(wake_data["wakeZOrderAtBottom"], json!(true));
+        assert_eq!(wake_data["wakeZOrderAboveShell"], Value::Null);
+        assert_eq!(wake_data["wakeZOrderBoundary"], json!("absolute_bottom"));
         assert_eq!(
             wake_data["wakeZOrderObservationScope"],
-            json!("non_topmost_top_level_snapshot")
+            json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot")
         );
         let wake_bottom_readback = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap();
         assert_eq!(wake_bottom_readback, hwnd);
@@ -683,6 +685,8 @@ mod windows_test {
             "windowStateChanged",
             "zOrderLowered",
             "wakeZOrderAtBottom",
+            "wakeZOrderAboveShell",
+            "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeForegroundPreserved",
             "captureAttempted",
@@ -764,6 +768,8 @@ mod windows_test {
         assert_eq!(rejected_data["windowStateChanged"], json!(true));
         assert_eq!(rejected_data["zOrderLowered"], json!(true));
         assert_eq!(rejected_data["wakeZOrderAtBottom"], json!(false), "{rejected_wake}");
+        assert_eq!(rejected_data["wakeZOrderAboveShell"], json!(false), "{rejected_wake}");
+        assert_eq!(rejected_data["wakeZOrderBoundary"], json!("unconfirmed"));
         assert!(rejected_data["wakeError"].as_str().unwrap().contains("Z-order bottom"));
         let rejected_bottom_readback = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap();
         assert_ne!(rejected_bottom_readback, hwnd);
@@ -782,6 +788,8 @@ mod windows_test {
         for key in [
             "zOrderLowered",
             "wakeZOrderAtBottom",
+            "wakeZOrderAboveShell",
+            "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeError",
             "windowStateChanged",
@@ -1079,6 +1087,8 @@ mod windows_test {
             "wakeForegroundPreserved":wake_data["wakeForegroundPreserved"],
             "zOrderLowered":wake_data["zOrderLowered"],
             "wakeZOrderAtBottom":wake_data["wakeZOrderAtBottom"],
+            "wakeZOrderAboveShell":wake_data["wakeZOrderAboveShell"],
+            "wakeZOrderBoundary":wake_data["wakeZOrderBoundary"],
             "wakeZOrderObservationScope":wake_data["wakeZOrderObservationScope"],
             "zOrderBottomReadbackExpectedResultVerified":wake_bottom_readback == hwnd
                 && wake_info.dwExStyle.0 & WS_EX_TOPMOST.0 == 0,
@@ -1108,6 +1118,8 @@ mod windows_test {
             "windowRestoreExpectedResultVerified":rejected_restored["minimized"] == json!(false),
             "zOrderLowered":rejected_data["zOrderLowered"],
             "wakeZOrderAtBottom":rejected_data["wakeZOrderAtBottom"],
+            "wakeZOrderAboveShell":rejected_data["wakeZOrderAboveShell"],
+            "wakeZOrderBoundary":rejected_data["wakeZOrderBoundary"],
             "zOrderBottomRejectionReadbackVerified":rejected_bottom_readback != hwnd,
             "wakeError":rejected_data["wakeError"],
             "wakeForegroundPreserved":rejected_data["wakeForegroundPreserved"],

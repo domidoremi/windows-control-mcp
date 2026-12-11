@@ -94,12 +94,31 @@ fn owned_desktop_wake_distinguishes_z_order_acknowledgment_from_native_readback(
         let rejected = crate::providers::window::wake_minimized_window_background(hwnd);
         assert!(rejected.was_minimized && rejected.applied && rejected.z_order_lowered);
         assert_eq!(rejected.z_order_at_bottom, Some(false));
+        assert_eq!(rejected.z_order_above_shell, Some(false));
         assert_ne!(unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap(), hwnd);
         assert!(!rejected.safe_to_continue());
         let mut accepted_evidence = JsonObject::new();
         accepted.attach(&mut accepted_evidence);
+        assert_eq!(
+            accepted_evidence["wakeZOrderAboveShell"],
+            json!(accepted.z_order_above_shell),
+        );
+        assert_eq!(accepted_evidence["wakeZOrderBoundary"], json!("absolute_bottom"));
+        assert_eq!(
+            accepted_evidence["wakeZOrderObservationScope"],
+            json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
+        );
         let mut rejected_evidence = JsonObject::new();
         rejected.attach(&mut rejected_evidence);
+        assert_eq!(
+            rejected_evidence["wakeZOrderAboveShell"],
+            json!(rejected.z_order_above_shell),
+        );
+        assert_eq!(rejected_evidence["wakeZOrderBoundary"], json!("unconfirmed"));
+        assert_eq!(
+            rejected_evidence["wakeZOrderObservationScope"],
+            json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
+        );
         json!({
             "accepted":accepted_evidence,
             "rejected":rejected_evidence,

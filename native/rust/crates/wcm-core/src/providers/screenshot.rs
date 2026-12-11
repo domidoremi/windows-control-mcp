@@ -1245,6 +1245,7 @@ mod imp {
                 applied: true,
                 z_order_lowered: true,
                 z_order_at_bottom: Some(true),
+                z_order_above_shell: None,
                 error: None,
             }
         }
@@ -1305,6 +1306,8 @@ mod imp {
                     assert_eq!(payload["windowMinimizedAfter"], json!(after));
                     assert_eq!(payload["windowStateChanged"], expected_change);
                     assert_eq!(payload["wakeZOrderAtBottom"], json!(true));
+                    assert_eq!(payload["wakeZOrderAboveShell"], serde_json::Value::Null);
+                    assert_eq!(payload["wakeZOrderBoundary"], json!("absolute_bottom"));
                     assert_eq!(payload["foregroundPreserved"], json!(true));
                     assert_eq!(payload["cursorPreserved"], json!(true));
                 }

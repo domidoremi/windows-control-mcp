@@ -535,6 +535,8 @@ impl Registry {
                 "wokeFromMinimized",
                 "zOrderLowered",
                 "wakeZOrderAtBottom",
+                "wakeZOrderAboveShell",
+                "wakeZOrderBoundary",
                 "wakeZOrderObservationScope",
                 "wakeForegroundPreserved",
                 "wakeError",

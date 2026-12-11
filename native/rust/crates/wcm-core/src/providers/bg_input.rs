@@ -2402,11 +2402,25 @@ mod tests {
         };
         use crate::providers::vision::decode_png_bytes;
         use crate::runtime::Runtime;
-        use crate::types::RuntimeEnv;
+        use crate::types::{JsonObject, RuntimeEnv};
 
         struct PaintState {
             is_occluder: bool,
             clicks: AtomicUsize,
+        }
+
+        fn assert_observed_wake_boundary(payload: &JsonObject) {
+            let absolute = payload.get("wakeZOrderAtBottom") == Some(&json!(true));
+            let above_shell = payload.get("wakeZOrderAtBottom") == Some(&json!(false))
+                && payload.get("wakeZOrderAboveShell") == Some(&json!(true));
+            assert!(absolute || above_shell, "{payload:?}");
+            assert_eq!(payload["wakeZOrderBoundary"], json!(if absolute {
+                "absolute_bottom"
+            } else {
+                "immediate_shell_predecessor"
+            }));
+            assert_eq!(payload["wakeZOrderObservationScope"],
+                json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"));
         }
 
         unsafe extern "system" fn acceptance_wnd_proc(
@@ -2782,6 +2796,7 @@ mod tests {
         assert_eq!(woken_cap.get("windowStateChanged"), Some(&json!(true)));
         assert_eq!(woken_cap.get("captureReliable"), Some(&json!(true)));
         assert_eq!(woken_cap.get("backgroundSafe"), Some(&json!(true)));
+        assert_observed_wake_boundary(&woken_cap);
         assert_live_session_preserved(before_wake, &woken_cap);
         assert_eq!(woken_cap.get("route"), Some(&json!("wgc-d3d11")));
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
@@ -2839,6 +2854,7 @@ mod tests {
         assert_eq!(failed_capture.payload["windowStateChanged"], json!(true));
         assert_eq!(failed_capture.payload["wokeFromMinimized"], json!(true));
         assert_eq!(failed_capture.payload["captureStage"], json!("output_write"));
+        assert_observed_wake_boundary(&failed_capture.payload);
         assert_live_session_preserved(before_failed_capture, &failed_capture.payload);
         assert!(!unsafe { IsIconic(target_hwnd) }.as_bool());
         drop(resources);
