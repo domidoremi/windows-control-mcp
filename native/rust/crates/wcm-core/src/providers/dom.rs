@@ -971,7 +971,7 @@ fn dom_action_dispatch(
     Ok(out)
 }
 
-pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 15] = [
+pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 25] = [
     "captureMethod",
     "captureAttempted",
     "cdpRequestWriteAttempted",
@@ -981,6 +981,16 @@ pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 15] = [
     "capturePngByteCount",
     "pngValidationCompleted",
     "pngValidationScope",
+    "pngDecodeStage",
+    "pngDecodedBufferByteCount",
+    "pngRgbaByteCount",
+    "pngRgbaByteBudget",
+    "pngDimensions",
+    "pngDimensionsScope",
+    "pngFrameDecoded",
+    "pngStreamEndValidated",
+    "pngRgbaNormalizationCompleted",
+    "pngOverBudgetPlaneAllocationAttempted",
     "captureOutputDirectoryAttempted",
     "captureOutputDirectoryCompleted",
     "captureOutputWriteAttempted",
@@ -990,6 +1000,18 @@ pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 15] = [
 ];
 
 pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObject, ProviderError> {
+    dom_screenshot_with_png_budget(
+        target,
+        output_path,
+        super::vision::MAX_PNG_DECODED_PLANE_BYTES,
+    )
+}
+
+fn dom_screenshot_with_png_budget(
+    target: &JsonObject,
+    output_path: &Path,
+    byte_budget: usize,
+) -> Result<JsonObject, ProviderError> {
     let mut out = json!({
         "provider": "dom",
         "route": "dom",
@@ -1003,6 +1025,7 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
         "capturePngByteCount": null,
         "pngValidationCompleted": false,
         "pngValidationScope": "first_frame_rgba8_and_stream_end",
+        "pngRgbaByteBudget": byte_budget,
         "captureOutputDirectoryAttempted": false,
         "captureOutputDirectoryCompleted": false,
         "captureOutputWriteAttempted": false,
@@ -1046,8 +1069,14 @@ pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObj
         out.insert("captureStage".to_string(), json!("png_validation"));
         // Reuse the bounded decoder and release its pixels before file output.
         let (width, height) = {
-            let frame = super::vision::decode_png_bytes(&bytes)
-                .map_err(|error| ProviderError::unavailable(format!("Invalid CDP screenshot PNG: {error}")))?;
+            let frame = super::vision::decode_png_bytes_with_budget(&bytes, byte_budget)
+                .map_err(|error| {
+                    if error.code == "budget_exceeded" {
+                        error
+                    } else {
+                        ProviderError::unavailable(format!("Invalid CDP screenshot PNG: {error}"))
+                    }
+                })?;
             (frame.width, frame.height)
         };
         out.insert("pngValidationCompleted".to_string(), json!(true));
@@ -1548,6 +1577,59 @@ mod tests {
             assert_eq!(error.payload["captureOutputCompleted"], json!(false));
             assert_eq!(error.payload["captureError"], json!(error.message));
             assert!(!error.payload.contains_key("pngBase64"));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_keeps_decoded_plane_budget_failure_without_output_or_replay() {
+        let mut gray_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut gray_png, 3, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30]).unwrap();
+            writer.finish().unwrap();
+        }
+        for (png, byte_budget, raw_size, rgba_size, frame_decoded, stage, scope) in [
+            (gray_png, 8, 3, json!(12), true, "rgba_normalization_budget", "first_frame"),
+            (screenshot_png_fixture(), 7, 8, Value::Null, false, "decoded_buffer_budget", "canvas"),
+        ] {
+            let root = std::env::temp_dir().join(format!("wcm-dom-png-budget-{}", crate::result::trace_id()));
+            let path = root.join("shot.png");
+            let mock = MockCdp::start(vec![Some(json!({"data": BASE64_STANDARD.encode(&png)}))]);
+            let error = dom_screenshot_with_png_budget(&mock.target, &path, byte_budget).unwrap_err();
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], json!("Page.captureScreenshot"));
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["route"], json!("dom"));
+            assert_eq!(error.payload["captureStage"], json!("png_validation"));
+            assert_eq!(error.payload["pngDecodeStage"], json!(stage));
+            assert_eq!(error.payload["pngDimensionsScope"], json!(scope));
+            assert_eq!(error.payload["pngDecodedBufferByteCount"], json!(raw_size));
+            assert_eq!(error.payload["pngRgbaByteCount"], rgba_size);
+            assert_eq!(error.payload["pngRgbaByteBudget"], json!(byte_budget));
+            assert_eq!(error.payload["pngFrameDecoded"], json!(frame_decoded));
+            assert_eq!(error.payload["pngStreamEndValidated"], json!(frame_decoded));
+            assert_eq!(error.payload["pngRgbaNormalizationCompleted"], json!(false));
+            assert_eq!(error.payload["pngOverBudgetPlaneAllocationAttempted"], json!(false));
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["cdpCaptureAcknowledged"], json!(true));
+            assert_eq!(error.payload["pngBase64Decoded"], json!(true));
+            assert_eq!(error.payload["pngValidationCompleted"], json!(false));
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["captureOutputDirectoryAttempted"], json!(false));
+            assert_eq!(error.payload["captureOutputWriteAttempted"], json!(false));
+            assert_eq!(error.payload["captureOutputCompleted"], json!(false));
+            assert_eq!(error.payload["degradedReason"], json!("png_decoded_plane_budget_exceeded"));
+            assert_eq!(error.payload["captureError"], json!(error.message));
+            assert_eq!(error.payload["intrusiveFallbackRequired"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert_eq!(error.payload["visualChangeObserved"], Value::Null);
+            assert!(!error.payload.contains_key("pngBase64"));
+            assert!(!root.exists());
             assert!(!path.exists());
         }
     }

@@ -13,6 +13,7 @@ use crate::result::trace_id;
 use crate::types::JsonObject;
 
 const MAX_TEMPLATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_PNG_DECODED_PLANE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decoded RGBA8 image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,13 @@ pub struct FrameDiff {
 /// Decode the first PNG frame into RGBA8 pixels and validate the stream end.
 /// Later animation frames are not decoded into returned pixels.
 pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
+    decode_png_bytes_with_budget(bytes, MAX_PNG_DECODED_PLANE_BYTES)
+}
+
+pub(crate) fn decode_png_bytes_with_budget(
+    bytes: &[u8],
+    byte_budget: usize,
+) -> Result<DecodedRgba, ProviderError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -52,9 +60,18 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
         .map_err(|err| validation_error(format!("Invalid PNG template header: {err}")))?;
 
     let buffer_size = reader.output_buffer_size();
-    if buffer_size == 0 || buffer_size > (MAX_TEMPLATE_FILE_BYTES as usize) * 4 {
-        return Err(validation_error(
-            "PNG template decoded buffer size is invalid or too large.",
+    if buffer_size == 0 {
+        return Err(validation_error("PNG template decoded buffer size is zero."));
+    }
+    if buffer_size > byte_budget {
+        return Err(png_plane_budget_error(
+            buffer_size,
+            None,
+            byte_budget,
+            (reader.info().width, reader.info().height),
+            "decoded_buffer_budget",
+            "canvas",
+            false,
         ));
     }
     let mut buf = vec![0u8; buffer_size];
@@ -64,24 +81,41 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
     reader
         .finish()
         .map_err(|err| validation_error(format!("Failed to finish PNG template stream: {err}")))?;
-    let raw = &buf[..info.buffer_size()];
-    let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
-    if info.width == 0 || info.height == 0 || pixel_count == 0 {
+    if info.width == 0 || info.height == 0 {
         return Err(validation_error("PNG template has zero width or height."));
     }
+    let rgba_byte_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    let rgba_size = rgba_byte_count
+        .filter(|&size| size <= byte_budget)
+        .ok_or_else(|| {
+            png_plane_budget_error(
+                buffer_size,
+                rgba_byte_count,
+                byte_budget,
+                (info.width, info.height),
+                "rgba_normalization_budget",
+                "first_frame",
+                true,
+            )
+        })?;
+    let raw = &buf[..info.buffer_size()];
+    let pixel_count = rgba_size / 4;
 
     let rgba = match info.color_type {
         png::ColorType::Rgba => {
-            if raw.len() < pixel_count * 4 {
+            if raw.len() < rgba_size {
                 return Err(validation_error("Truncated RGBA PNG frame."));
             }
-            raw[..pixel_count * 4].to_vec()
+            buf.truncate(rgba_size);
+            buf
         }
         png::ColorType::Rgb => {
             if raw.len() < pixel_count * 3 {
                 return Err(validation_error("Truncated RGB PNG frame."));
             }
-            let mut out = Vec::with_capacity(pixel_count * 4);
+            let mut out = Vec::with_capacity(rgba_size);
             for chunk in raw[..pixel_count * 3].as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
@@ -91,7 +125,7 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
             if raw.len() < pixel_count {
                 return Err(validation_error("Truncated grayscale PNG frame."));
             }
-            let mut out = Vec::with_capacity(pixel_count * 4);
+            let mut out = Vec::with_capacity(rgba_size);
             for &g in &raw[..pixel_count] {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
@@ -101,7 +135,7 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
             if raw.len() < pixel_count * 2 {
                 return Err(validation_error("Truncated grayscale-alpha PNG frame."));
             }
-            let mut out = Vec::with_capacity(pixel_count * 4);
+            let mut out = Vec::with_capacity(rgba_size);
             for chunk in raw[..pixel_count * 2].as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
@@ -119,6 +153,38 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
         height: info.height,
         rgba,
     })
+}
+
+fn png_plane_budget_error(
+    buffer_size: usize,
+    rgba_byte_count: Option<usize>,
+    byte_budget: usize,
+    dimensions: (u32, u32),
+    stage: &'static str,
+    dimensions_scope: &'static str,
+    frame_decoded: bool,
+) -> ProviderError {
+    let message = format!("PNG {stage} exceeds the {byte_budget}-byte decoded-plane budget.");
+    let payload = json!({
+        "ok": false,
+        "code": "budget_exceeded",
+        "message": message,
+        "degradedReason": "png_decoded_plane_budget_exceeded",
+        "pngDecodeStage": stage,
+        "pngDecodedBufferByteCount": buffer_size,
+        "pngRgbaByteCount": rgba_byte_count,
+        "pngRgbaByteBudget": byte_budget,
+        "pngDimensions": { "width": dimensions.0, "height": dimensions.1 },
+        "pngDimensionsScope": dimensions_scope,
+        "pngFrameDecoded": frame_decoded,
+        "pngStreamEndValidated": frame_decoded,
+        "pngRgbaNormalizationCompleted": false,
+        "pngOverBudgetPlaneAllocationAttempted": false,
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    ProviderError::new("budget_exceeded", message, payload)
 }
 
 /// Load a PNG template from `query.templateBase64` or `query.templatePath`.
@@ -582,6 +648,24 @@ mod tests {
         out
     }
 
+    fn encode_eight_bit_png(
+        color: png::ColorType,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
     fn make_solid(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         let mut buf = Vec::with_capacity((width * height * 4) as usize);
         for _ in 0..(width * height) {
@@ -628,6 +712,104 @@ mod tests {
             let error = decode_png_bytes(incomplete).unwrap_err();
             assert_eq!(error.code, "validation_failed");
         }
+    }
+
+    #[test]
+    fn png_plane_budget_covers_grayscale_and_rgb_expansion() {
+        for (color, pixels, byte_budget, frame_decoded) in [
+            (png::ColorType::Grayscale, vec![10, 20, 30], 8, true),
+            (png::ColorType::GrayscaleAlpha, vec![10, 255, 20, 128, 30, 64], 8, true),
+            (png::ColorType::Rgb, vec![10, 20, 30, 40, 50, 60, 70, 80, 90], 10, true),
+            (png::ColorType::Rgba, vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255], 11, false),
+        ] {
+            let bytes = encode_eight_bit_png(color, 3, 1, &pixels);
+            let error = decode_png_bytes_with_budget(&bytes, byte_budget).unwrap_err();
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["pngDecodedBufferByteCount"], json!(pixels.len()));
+            assert_eq!(error.payload["pngRgbaByteBudget"], json!(byte_budget));
+            assert_eq!(error.payload["pngFrameDecoded"], json!(frame_decoded));
+            assert_eq!(error.payload["pngStreamEndValidated"], json!(frame_decoded));
+            assert_eq!(error.payload["pngRgbaNormalizationCompleted"], json!(false));
+            assert_eq!(error.payload["pngOverBudgetPlaneAllocationAttempted"], json!(false));
+            if frame_decoded {
+                assert_eq!(error.payload["pngRgbaByteCount"], json!(12));
+                assert_eq!(error.payload["pngDecodeStage"], json!("rgba_normalization_budget"));
+                assert_eq!(error.payload["pngDimensionsScope"], json!("first_frame"));
+            } else {
+                assert_eq!(error.payload["pngRgbaByteCount"], Value::Null);
+                assert_eq!(error.payload["pngDecodeStage"], json!("decoded_buffer_budget"));
+                assert_eq!(error.payload["pngDimensionsScope"], json!("canvas"));
+            }
+        }
+    }
+
+    #[test]
+    fn png_plane_budget_accepts_exact_rgba_boundary_with_correct_color_conversion() {
+        for (color, pixels, expected_rgba) in [
+            (
+                png::ColorType::Grayscale,
+                vec![10, 20, 30],
+                vec![10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255],
+            ),
+            (
+                png::ColorType::GrayscaleAlpha,
+                vec![10, 255, 20, 128, 30, 64],
+                vec![10, 10, 10, 255, 20, 20, 20, 128, 30, 30, 30, 64],
+            ),
+            (
+                png::ColorType::Rgb,
+                vec![10, 20, 30, 40, 50, 60, 70, 80, 90],
+                vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255],
+            ),
+            (
+                png::ColorType::Rgba,
+                vec![10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 64],
+                vec![10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 64],
+            ),
+        ] {
+            let bytes = encode_eight_bit_png(color, 3, 1, &pixels);
+            let frame = decode_png_bytes_with_budget(&bytes, 12).unwrap();
+            assert_eq!(frame.width, 3);
+            assert_eq!(frame.height, 1);
+            assert_eq!(frame.rgba, expected_rgba, "{color:?}");
+        }
+    }
+
+    #[test]
+    fn png_plane_budget_validates_stream_end_before_rgba_expansion() {
+        let bytes = encode_eight_bit_png(png::ColorType::Grayscale, 3, 1, &[10, 20, 30]);
+        let error = decode_png_bytes_with_budget(&bytes[..bytes.len() - 1], 8).unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert!(error.message.contains("Failed to finish PNG template stream"));
+    }
+
+    #[test]
+    fn png_plane_budget_keeps_first_animation_frame_dimensions_and_pixels() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 3, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30]).unwrap();
+            writer.set_frame_dimension(1, 1).unwrap();
+            writer.set_frame_position(2, 0).unwrap();
+            writer.write_image_data(&[90]).unwrap();
+            writer.finish().unwrap();
+        }
+        let error = decode_png_bytes_with_budget(&bytes, 9).unwrap_err();
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["pngDecodeStage"], json!("rgba_normalization_budget"));
+        assert_eq!(error.payload["pngDimensions"], json!({ "width": 3, "height": 1 }));
+        assert_eq!(error.payload["pngDimensionsScope"], json!("first_frame"));
+        assert_eq!(error.payload["pngDecodedBufferByteCount"], json!(3));
+        assert_eq!(error.payload["pngRgbaByteCount"], json!(12));
+        assert_eq!(error.payload["pngStreamEndValidated"], json!(true));
+        let frame = decode_png_bytes_with_budget(&bytes, 12).unwrap();
+        assert_eq!(frame.width, 3);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.rgba, [10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255]);
     }
 
     #[test]
