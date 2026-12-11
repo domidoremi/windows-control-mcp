@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.21`。
+Cargo 工作区版本：`0.10.22`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -209,6 +209,8 @@ native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
+
+Smoke 的 `--server-bin` 必须只使用所给文件。路径缺失、不可读或不是文件时，在 MCP／夹具启动前返回原始检查错误，不自动发现其他二进制或回退 Cargo。未提供该参数时保留自动发现，Cargo 回退使用 `-j 1`。`core` 与 `win32-fixture` 在初始化的 `detail.serverVersion` 记录实际 `serverInfo.version`，不得代填客户端／工作区版本。Win32 夹具必须在服务初始化成功后创建，并新增 `initialize` 步骤；`stepCount` 保持实际步骤数。这些协议／文件检查不证明真实应用捕获、输入或会话安全。
 
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
 

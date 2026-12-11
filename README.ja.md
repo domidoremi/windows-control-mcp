@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.21`。
+Cargo ワークスペースのバージョン: `0.10.22`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -209,6 +209,8 @@ native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
+
+Smoke の `--server-bin` は指定ファイルだけを使用しなければなりません。不在、読取り不能、ファイル以外のパスは MCP/フィクスチャ起動前に元の検査エラーを返し、他のバイナリ探索や Cargo へ切り替えません。省略時は自動探索を保持し、Cargo fallback は `-j 1` を使います。`core` と `win32-fixture` は初期化の `detail.serverVersion` に実際の `serverInfo.version` を記録し、クライアント/Workspace の版で代用してはなりません。Win32 フィクスチャはサーバー初期化成功後に作成し、`initialize` ステップを追加します。`stepCount` は実ステップ数を維持します。これらのプロトコル/ファイル検査は実アプリの取得、入力、セッション安全を証明しません。
 
 実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、子ウィンドウ間ドラッグの受信座標、ポインター/ホイール範囲外の送信前拒否、Ctrl+Alt の context、最小化中の無操作、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。制御された回帰は符号付き座標境界、ドラッグ補間、最初/後続の拒否、実送信器を呼ばない識別変更、解放阻止、逆順解放、解放エラー、unwind、独立した送信/解放数を確認し、実アプリ受理を証明しません。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
 

@@ -4,7 +4,7 @@ Languages: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本�
 
 Windows Control MCP is a Windows 11-first local stdio MCP server for Windows desktop automation written in native Rust. It runs under the same Windows user account as the MCP client and exposes 35 bounded tools (19 default-visible, 14 profile-gateable hidden, 2 explicit-env-only: `audit.query` and `isolation.session`) for target-window capture, compatibility-dependent background input and semantic control, WinRT OCR and image template resolution, incremental observation and condition waiting, virtual desktop membership management, owned-desktop process lifecycles and bounded native capture/semantic control, loopback DOM/CDP automation, optional Maa integration, controlled local execution, and serial workflows.
 
-Cargo workspace version: `0.10.21`.
+Cargo workspace version: `0.10.22`.
 
 The project scope is local automation on trusted Windows desktops. It must not be used as a remote administration service and must not bypass Windows permission boundaries.
 
@@ -209,6 +209,8 @@ native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
+
+Smoke `--server-bin` must use the supplied file only. Missing, unreadable or non-file paths return the original inspection error before MCP/fixture startup, without discovery or Cargo fallback. Omitting the option retains automatic discovery; its Cargo fallback uses `-j 1`. `core` and `win32-fixture` record the actual `serverInfo.version` as initialization `detail.serverVersion`, never the client/workspace version. Win32 fixture creation follows successful server initialization and adds an `initialize` step; `stepCount` remains the actual step count. These protocol/file checks do not establish real-application capture, input or session safety.
 
 Live Win32 fixtures assert target pixels, message-driven state changes, cross-child drag receiver coordinates, pointer/wheel overflow before dispatch, Ctrl+Alt message context, minimized no-op behavior, minimized-state policy, wake failure metadata, and exact foreground/cursor endpoint preservation. Controlled regressions cover signed coordinate limits, drag interpolation, first/later rejection, identity changes without calling the post sender, blocked cleanup, reverse releases, cleanup errors, unwinding, and independent dispatch/cleanup counts; these do not establish real-application acceptance. The session-preservation assertions require a desktop interval without concurrent input. A failed assertion must remain a failed check; input observed during an idle control sample does not establish provider-caused movement. Partial checks must not be reported as a passing full suite.
 
