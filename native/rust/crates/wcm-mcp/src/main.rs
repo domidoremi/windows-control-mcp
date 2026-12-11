@@ -3,6 +3,18 @@
 use std::io;
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--owned-desktop-worker") {
+        if args.len() != 3 {
+            eprintln!("Owned desktop worker requires desktop and job names.");
+            std::process::exit(2);
+        }
+        if let Err(err) = wcm_core::run_owned_desktop_worker(&args[1], &args[2]) {
+            eprintln!("Owned desktop worker failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let _ = wcm_core::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
     let runtime = wcm_core::Runtime::from_os_env();
     let server = wcm_mcp::Server::new(&runtime);

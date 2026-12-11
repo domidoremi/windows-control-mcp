@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::ProviderError;
 use crate::types::JsonObject;
 
+mod control;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -16,7 +17,7 @@ pub(super) const MAX_LAUNCHES: usize = 8;
 pub(super) const ACTIVE_PROCESS_LIMIT: u32 = 16;
 
 #[derive(Debug)]
-pub(super) enum Request {
+enum Request {
     Create {
         id: String,
         ttl_ms: u64,
@@ -33,6 +34,15 @@ pub(super) enum Request {
     },
     Close {
         id: String,
+    },
+    StartWorker {
+        id: String,
+    },
+    Control {
+        id: String,
+        hash: String,
+        action: String,
+        command: control::ControlCommand,
     },
 }
 
@@ -117,15 +127,31 @@ impl Request {
                 },
             }),
             "close" => Ok(Self::Close { id: id()? }),
+            "startWorker" => Ok(Self::StartWorker { id: id()? }),
+            "capture" | "find" | "interact" => {
+                let hash = args.get("windowHandleHash").and_then(Value::as_str)
+                    .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .ok_or_else(|| invalid("Owned control requires the 16-digit windowHandleHash returned by this session's inspect."))?;
+                Ok(Self::Control {
+                    id: id()?,
+                    hash: hash.to_ascii_lowercase(),
+                    action: action.to_string(),
+                    command: control::ControlCommand::parse(action, args)?,
+                })
+            }
             _ => Err(invalid(
-                "isolation.session action must be create, launch, inspect, or close.",
+                "isolation.session action must be create, launch, inspect, close, startWorker, capture, find, or interact.",
             )),
         }
     }
 
     pub(super) fn id(&self) -> Option<&str> {
         match self {
-            Self::Create { id, .. } | Self::Launch { id, .. } | Self::Close { id } => Some(id),
+            Self::Create { id, .. }
+            | Self::Launch { id, .. }
+            | Self::Close { id }
+            | Self::StartWorker { id }
+            | Self::Control { id, .. } => Some(id),
             Self::Inspect { id } => id.as_deref(),
         }
     }
@@ -136,6 +162,12 @@ impl Request {
             Self::Launch { .. } => "launch",
             Self::Inspect { .. } => "inspect",
             Self::Close { .. } => "close",
+            Self::StartWorker { .. } => "startWorker",
+            Self::Control { action, .. } => match action.as_str() {
+                "capture" => "capture",
+                "find" => "find",
+                _ => "interact",
+            },
         }
     }
 }
@@ -161,9 +193,12 @@ pub(crate) fn evidence(action: &str, id: Option<&str>) -> JsonObject {
         "action": action,
         "sessionId": id,
         "route": "win32-owned-desktop",
-        "isolatedExecutionPlane": "owned-desktop-process-lifecycle-only",
-        "isolatedInteractionImplemented": false,
-        "isolatedCaptureImplemented": false,
+        "isolatedExecutionPlane": "owned-desktop-processes-and-bounded-native-worker",
+        "isolatedInteractionImplemented": cfg!(windows),
+        "isolatedCaptureImplemented": cfg!(windows),
+        "isolatedSystemInputImplemented": false,
+        "isolatedMessageInputImplemented": false,
+        "workerReady": false,
         "securityBoundary": false,
         "desktopSwitchAttempted": false,
         "systemInputDispatched": false,
@@ -194,6 +229,10 @@ pub(crate) struct IsolationSessions;
 
 #[cfg(not(windows))]
 impl IsolationSessions {
+    pub(crate) fn with_worker_executable(_executable: Option<std::path::PathBuf>) -> Self {
+        Self
+    }
+
     pub(crate) fn execute(&self, args: &JsonObject) -> Result<JsonObject, ProviderError> {
         let request = Request::parse(args)?;
         Err(ProviderError::new(
@@ -201,6 +240,33 @@ impl IsolationSessions {
             "Owned desktops require Windows.",
             evidence(request.action(), request.id()),
         ))
+    }
+}
+
+pub(crate) fn serve_worker(desktop: &str, job: &str) -> Result<(), ProviderError> {
+    #[cfg(windows)]
+    {
+        windows::serve_worker(desktop, job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (desktop, job);
+        Err(ProviderError::unavailable(
+            "Owned desktop workers require Windows.",
+        ))
+    }
+}
+
+pub(crate) fn default_worker_executable() -> Option<std::path::PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let name = current.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("windows-control-mcp-native.exe") {
+        Some(current)
+    } else if name.eq_ignore_ascii_case("windows-control-agent.exe") {
+        let sibling = current.parent()?.join("windows-control-mcp-native.exe");
+        sibling.is_file().then_some(sibling)
+    } else {
+        None
     }
 }
 

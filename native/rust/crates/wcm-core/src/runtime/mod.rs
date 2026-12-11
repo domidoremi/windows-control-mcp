@@ -93,10 +93,13 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(env: RuntimeEnv) -> Self {
+        let worker_executable = env.get("WINDOWS_CONTROL_MCP_ISOLATED_WORKER_BIN")
+            .map(std::path::PathBuf::from)
+            .or_else(crate::providers::isolated_desktop::default_worker_executable);
         Self {
             env,
             state: RwLock::new(RuntimeState::default()),
-            isolated_sessions: crate::providers::isolated_desktop::IsolationSessions::default(),
+            isolated_sessions: crate::providers::isolated_desktop::IsolationSessions::with_worker_executable(worker_executable),
         }
     }
 

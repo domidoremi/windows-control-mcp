@@ -114,6 +114,8 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"inspect\",\"evidenceLevel\":\"standard\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"launch\",\"sessionId\":\"missing\",\"executable\":\"missing.exe\",\"arguments\":[1]}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"launch\",\"sessionId\":\"missing\",\"executable\":\"missing.exe\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"startWorker\",\"sessionId\":\"missing\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"isolation.session\",\"arguments\":{\"action\":\"interact\",\"sessionId\":\"missing\",\"executionMode\":\"intrusive\"}}}\n",
         );
         let mut output = Vec::new();
         server.serve(Cursor::new(input), &mut output).unwrap();
@@ -127,6 +129,8 @@ mod tests {
         assert_eq!(tool["annotations"]["idempotentHint"], json!(false));
         assert_eq!(tool["inputSchema"]["properties"]["memoryLimitMiB"]["default"], json!(512));
         assert_eq!(tool["inputSchema"]["properties"]["arguments"]["maxItems"], json!(64));
+        assert_eq!(tool["inputSchema"]["properties"]["selectors"]["additionalProperties"], json!(false));
+        assert!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("capture")));
         let inspected = &responses[1]["result"]["structuredContent"];
         if cfg!(windows) {
             assert_eq!(responses[1]["result"]["isError"], json!(false));
@@ -134,7 +138,8 @@ mod tests {
             assert_eq!(inspected["evidence"]["route"], json!("win32-owned-desktop"));
             assert_eq!(inspected["evidence"]["verified"], json!(false));
             assert_eq!(inspected["evidence"]["securityBoundary"], json!(false));
-            assert_eq!(inspected["evidence"]["isolatedCaptureImplemented"], json!(false));
+            assert_eq!(inspected["evidence"]["isolatedCaptureImplemented"], json!(true));
+            assert_eq!(inspected["evidence"]["workerReady"], json!(false));
         } else {
             assert_eq!(inspected["error"]["code"], json!("provider_unavailable"));
         }
@@ -143,6 +148,11 @@ mod tests {
         assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));
         assert_eq!(blocked["evidence"]["dispatched"], json!(false));
         assert_eq!(blocked["evidence"]["requestSubmitted"], json!(false));
+        let worker_blocked = &responses[4]["result"]["structuredContent"];
+        assert_eq!(worker_blocked["error"]["code"], json!("intrusive_ack_required"));
+        assert_eq!(worker_blocked["evidence"]["action"], json!("startWorker"));
+        assert_eq!(worker_blocked["evidence"]["requestSubmitted"], json!(false));
+        assert_eq!(responses[5]["result"]["structuredContent"]["error"]["code"], json!("validation_failed"));
     }
 
     #[test]

@@ -17,3 +17,8 @@ sha2.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-core.workspace = true
+
+[[test]]
+name = "owned-worker"
+path = "tests/owned_worker.rs"
+harness = false

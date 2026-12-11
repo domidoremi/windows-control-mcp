@@ -15,12 +15,16 @@ impl Runtime {
     ) -> JsonObject {
         // Process launch reuses the exec preflight. Closing an already admitted
         // session is explicit cleanup, not a new process execution authorization.
-        if args.get("action").and_then(Value::as_str) == Some("launch")
-            && let Some(mut blocked) = self.intrusive_action_preflight(tool, started_at, args)
+        if matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("launch" | "startWorker")
+        ) && let Some(mut blocked) = self.intrusive_action_preflight(tool, started_at, args)
         {
             if let Some(ev) = blocked.get_mut("evidence").and_then(Value::as_object_mut) {
                 for (key, value) in crate::providers::isolated_desktop::evidence(
-                    "launch",
+                    args.get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("launch"),
                     args.get("sessionId").and_then(Value::as_str),
                 ) {
                     ev.entry(key).or_insert(value);
@@ -31,8 +35,11 @@ impl Runtime {
         match self.isolated_sessions.execute(args) {
             Ok(data) => {
                 let mut ev = data.clone();
+                if let Some(worker) = ev.get_mut("workerResult").and_then(Value::as_object_mut) {
+                    worker.remove("pngBase64");
+                }
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
-                if matches!(data.get("action").and_then(Value::as_str), Some("create" | "launch" | "close")) {
+                if matches!(data.get("action").and_then(Value::as_str), Some("create" | "launch" | "close" | "startWorker" | "interact")) {
                     // Do not persist application titles or command arguments.
                     let mut summary = JsonObject::new();
                     for key in ["action", "sessionId", "dispatched", "processAdmissionVerified", "cleanupPending", "closed", "verified"] {
@@ -52,7 +59,7 @@ impl Runtime {
             }
             Err(err) => self.windows_provider_failure(
                 tool, started_at, &err,
-                "Inspect this sessionId and its lastOperation before retrying. A timeout may follow process creation; do not replay launch automatically. This lifecycle route does not proxy desktop interaction or capture.",
+                "Inspect this sessionId and its lastOperation before retrying. A timeout may follow process creation or an application action; do not replay launch or interaction automatically. Start the explicitly gated owned worker before capture/find/interact. System input, message fallback, and arbitrary-app support are not provided.",
             ),
         }
     }
@@ -92,7 +99,8 @@ mod tests {
         {
             let idle = runtime.run_tool("isolation.session", &json!({}));
             assert_eq!(idle["data"]["managerStarted"], json!(false));
-            assert_eq!(idle["data"]["isolatedInteractionImplemented"], json!(false));
+            assert_eq!(idle["data"]["isolatedInteractionImplemented"], json!(true));
+            assert_eq!(idle["data"]["workerReady"], json!(false));
             assert_eq!(idle["data"]["verified"], json!(false));
         }
     }

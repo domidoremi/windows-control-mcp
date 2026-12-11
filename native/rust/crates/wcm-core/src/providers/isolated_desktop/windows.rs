@@ -41,6 +41,14 @@ use super::{
 use crate::providers::window::SessionSnapshot;
 use crate::types::JsonObject;
 
+mod control;
+use super::control::{ControlCommand, OwnedWindow};
+use control::ControlWorker;
+
+pub(crate) fn serve_worker(desktop: &str, job: &str) -> Result<(), ProviderError> {
+    control::serve(desktop, job)
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CLOSED_RECEIPTS: usize = 8;
@@ -49,9 +57,17 @@ const MAX_WINDOWS: usize = 256;
 #[derive(Default)]
 pub(crate) struct IsolationSessions {
     manager: Mutex<Option<Manager>>,
+    worker_executable: Option<PathBuf>,
 }
 
 impl IsolationSessions {
+    pub(crate) fn with_worker_executable(worker_executable: Option<PathBuf>) -> Self {
+        Self {
+            manager: Mutex::new(None),
+            worker_executable,
+        }
+    }
+
     pub(crate) fn execute(&self, args: &JsonObject) -> Result<JsonObject, ProviderError> {
         let before = SessionSnapshot::capture();
         let caller_before = thread_desktop_name(unsafe { GetCurrentThreadId() });
@@ -160,7 +176,7 @@ impl IsolationSessions {
                         ))
                     };
                 }
-                *guard = Some(Manager::start()?);
+                *guard = Some(Manager::start(self.worker_executable.clone())?);
             }
             let Some(manager) = guard.as_ref() else {
                 return Err(ProviderError::new(
@@ -237,7 +253,7 @@ struct Manager {
 }
 
 impl Manager {
-    fn start() -> Result<Self, ProviderError> {
+    fn start(worker_executable: Option<PathBuf>) -> Result<Self, ProviderError> {
         let (sender, receive) = mpsc::sync_channel::<Envelope>(4);
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
@@ -249,6 +265,7 @@ impl Manager {
                 // uses another short-lived thread; the MCP's threads never attach.
                 let mut registry = Registry {
                     shutdown: Arc::clone(&stop),
+                    worker_executable,
                     ..Default::default()
                 };
                 while !stop.load(Ordering::Acquire) {
@@ -315,6 +332,7 @@ struct Registry {
     sessions: HashMap<String, NativeSession>,
     closed: VecDeque<(String, JsonObject)>,
     shutdown: Arc<AtomicBool>,
+    worker_executable: Option<PathBuf>,
 }
 
 impl Registry {
@@ -435,6 +453,28 @@ impl Registry {
                     Err(missing(&id))
                 }
             }
+            Request::StartWorker { id } => {
+                match (
+                    self.sessions.get_mut(&id),
+                    self.worker_executable.as_deref(),
+                ) {
+                    (Some(session), Some(executable)) => session.start_worker(executable),
+                    (Some(session), None) => Err(ProviderError::new(
+                        "provider_unavailable",
+                        "No owned worker executable is configured for this host.",
+                        session.summary(action),
+                    )),
+                    (None, _) => Err(missing(&id)),
+                }
+            }
+            Request::Control {
+                id, hash, command, ..
+            } => {
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return Err(missing(&id));
+                };
+                session.control(&hash, command, request_id)
+            }
         };
         let payload = match &mut result {
             Ok(data) => data,
@@ -461,6 +501,16 @@ impl Registry {
                 "cleanupPending",
                 "cleanupReason",
                 "verified",
+                "workerReady",
+                "workerRequestSubmitted",
+                "workerRequestCompleted",
+                "workerFailed",
+                "workerProcessId",
+                "workerProcessCreationSucceeded",
+                "workerStartupPrimitiveAttempts",
+                "workerStartupPrimitiveAcknowledgements",
+                "workerTerminationAcknowledged",
+                "captureRoute",
             ] {
                 if let Some(value) = payload.get(key) {
                     operation.insert(key.to_string(), value.clone());
@@ -693,6 +743,8 @@ struct NativeSession {
     last_operation: Option<JsonObject>,
     process_cleanup_verified: bool,
     shutdown: Arc<AtomicBool>,
+    job_name: String,
+    worker: Option<ControlWorker>,
 }
 
 impl NativeSession {
@@ -719,10 +771,20 @@ impl NativeSession {
         let station = unsafe { GetProcessWindowStation() }
             .map_err(|err| native_error("GetProcessWindowStation", err))?;
         let station_name = object_name(HANDLE(station.0))?;
+        let job_name = format!("wcm-owned-job-{}", crate::trace_id());
+        let job_name_wide = wide(&job_name);
+        unsafe { SetLastError(ERROR_SUCCESS) };
         let mut job = KernelHandle(Some(
-            unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+            unsafe { CreateJobObjectW(None, PCWSTR(job_name_wide.as_ptr())) }
                 .map_err(|err| allocation_error(native_error("CreateJobObjectW", err), id, 1, 0))?,
         ));
+        if unsafe { GetLastError() } == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err(ProviderError::new(
+                "verification_failed",
+                "Owned job name already exists; no existing job is admitted.",
+                evidence("create", Some(id)),
+            ));
+        }
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
                 LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -819,6 +881,8 @@ impl NativeSession {
             last_operation: None,
             process_cleanup_verified: false,
             shutdown: Arc::new(AtomicBool::new(false)),
+            job_name,
+            worker: None,
         })
     }
 
@@ -916,7 +980,107 @@ impl NativeSession {
             data.insert("dispatchPrimitiveAttempts".to_string(), json!(3));
             data.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(3));
         }
+        if let Some(worker) = &self.worker {
+            data.extend(worker.summary());
+        }
         data
+    }
+
+    fn start_worker(&mut self, executable: &Path) -> Result<JsonObject, ProviderError> {
+        self.ensure_launch_lease()?;
+        if self.sealed {
+            return Err(ProviderError::new(
+                "observation_cancelled",
+                "Owned session is sealed.",
+                self.summary("startWorker"),
+            ));
+        }
+        self.verify_desktop()?;
+        if let Some(worker) = &self.worker {
+            let mut data = self.summary("startWorker");
+            data.insert("alreadyStarted".to_string(), json!(true));
+            return if worker.is_ready() {
+                Ok(data)
+            } else {
+                Err(ProviderError::new(
+                    "observation_cancelled",
+                    "Worker is no longer ready; close this session instead of replaying work.",
+                    data,
+                ))
+            };
+        }
+        let executable = local_path(&executable.to_string_lossy(), false)?;
+        let (worker, started) = ControlWorker::start(
+            &executable,
+            &self.desktop_name,
+            &self.job_name,
+            self.job.raw(),
+            self.expires,
+            &self.shutdown,
+        )?;
+        self.worker = Some(worker);
+        let mut data = self.summary("startWorker");
+        match started {
+            Ok(started) => {
+                data.extend(started);
+                Ok(data)
+            }
+            Err(err) => {
+                data.extend(err.payload);
+                Err(ProviderError::new(err.code, err.message, data))
+            }
+        }
+    }
+
+    fn control(
+        &mut self,
+        hash: &str,
+        command: ControlCommand,
+        request_id: &str,
+    ) -> Result<JsonObject, ProviderError> {
+        self.ensure_launch_lease()?;
+        if self.sealed {
+            return Err(ProviderError::new(
+                "observation_cancelled",
+                "Owned session is sealed.",
+                self.summary("interact"),
+            ));
+        }
+        self.verify_desktop()?;
+        let observed = self.windows()?;
+        let owned = observed.windows.iter().find(|window| window.get("windowHandleHash") == Some(&json!(hash)))
+            .ok_or_else(|| ProviderError::new(
+                "target_not_found", "No independently observed owned-job window matches this hash.",
+                json!({"windowDiscoveryComplete": observed.complete, "windowReadErrorDetails": indexed_errors(&observed.errors)})
+                    .as_object().cloned().unwrap_or_default(),
+            ))?;
+        let target: OwnedWindow = serde_json::from_value(json!({
+            "hash": hash, "processId": owned["processId"], "threadId": owned["threadId"],
+            "processCreationTime": owned["processCreationTime"]
+        }))
+        .map_err(|err| {
+            ProviderError::new(
+                "verification_failed",
+                format!("Owned window identity was incomplete: {err}"),
+                JsonObject::new(),
+            )
+        })?;
+        let mut data = self.summary("interact");
+        let worker = self.worker.as_mut().ok_or_else(|| ProviderError::new(
+            "provider_unavailable", "Explicitly startWorker with the exec acknowledgement before requesting isolated control.", data.clone(),
+        ))?;
+        let result = worker.execute(command, target, request_id, self.expires);
+        data.extend(worker.summary());
+        match result {
+            Ok(payload) => {
+                data.extend(payload);
+                Ok(data)
+            }
+            Err(err) => {
+                data.extend(err.payload);
+                Err(ProviderError::new(err.code, err.message, data))
+            }
+        }
     }
 
     fn launch(
@@ -1311,6 +1475,7 @@ impl NativeSession {
                     "windowHandleHash": crate::providers::hash_handle(hwnd.0 as isize),
                     "windowHandleScope": "owned-desktop-session-only",
                     "processId": pid, "threadId": tid, "jobMembershipVerified": true,
+                    "processCreationTime": creation_time(process.raw())?,
                     "expectedDesktopObserved": true,
                     "desktopVerificationMethod": "EnumDesktopWindows+GetWindowThreadProcessId+IsProcessInJob",
                     "title": String::from_utf16_lossy(&title[..len]),
@@ -1349,6 +1514,10 @@ impl NativeSession {
         let mut attempts = 0;
         let mut acknowledgements = 0;
         let cleanup = (|| {
+            if let Some(worker) = &mut self.worker {
+                let stopped = worker.stop()?;
+                data.insert("workerCleanup".to_string(), json!(stopped));
+            }
             // Assignment can fail before resume. Never reopen a PID to kill it.
             for process in &self.processes {
                 if process_alive(process.process.raw())?

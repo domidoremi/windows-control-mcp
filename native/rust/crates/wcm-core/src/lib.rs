@@ -33,6 +33,12 @@ pub use types::{EvidenceLevel, JsonObject, RuntimeEnv, TOOL_ERROR_CODES, ToolDef
 /// Current server and protocol implementation version.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Internal native-worker entry point used by the stdio host and controlled
+/// integration fixture. It does not expose a network listener.
+pub fn run_owned_desktop_worker(desktop: &str, job: &str) -> Result<(), providers::ProviderError> {
+    providers::isolated_desktop::serve_worker(desktop, job)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

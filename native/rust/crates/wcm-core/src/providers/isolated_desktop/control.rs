@@ -1,0 +1,315 @@
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{ProviderError, bounded_integer, invalid};
+use crate::types::JsonObject;
+
+pub(super) const WORKER_FLAG: &str = "--owned-desktop-worker";
+pub(super) const MAX_REQUEST_BYTES: usize = 32 * 1024;
+pub(super) const MAX_REPLY_BYTES: usize = 24 * 1024 * 1024;
+pub(super) const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OwnedWindow {
+    pub hash: String,
+    pub process_id: u32,
+    pub thread_id: u32,
+    pub process_creation_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum ControlCommand {
+    Initialize,
+    Capture {
+        include_pixels: bool,
+    },
+    Find {
+        selectors: JsonObject,
+        timeout_ms: u64,
+    },
+    Interact {
+        operation: String,
+        selectors: JsonObject,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        direction: String,
+        units: usize,
+        timeout_ms: u64,
+    },
+}
+
+impl ControlCommand {
+    pub(super) fn parse(action: &str, args: &JsonObject) -> Result<Self, ProviderError> {
+        let selectors = || -> Result<JsonObject, ProviderError> {
+            let source = match args.get("selectors") {
+                None => return Ok(JsonObject::new()),
+                Some(Value::Object(source)) => source,
+                _ => return Err(invalid("selectors must be an object.")),
+            };
+            for (key, value) in source {
+                if !matches!(
+                    key.as_str(),
+                    "name" | "automationId" | "controlType" | "className" | "runtimeIdHash"
+                ) || !value
+                    .as_str()
+                    .is_some_and(|text| text.len() <= 1024 && !text.contains('\0'))
+                {
+                    return Err(invalid(
+                        "selectors only accepts bounded UIA string selectors; the window scope is supplied by the owned session.",
+                    ));
+                }
+            }
+            Ok(source.clone())
+        };
+        match action {
+            "capture" => {
+                if args
+                    .get("minimizedStrategy")
+                    .is_some_and(|value| value.as_str() != Some("report_only"))
+                {
+                    return Err(invalid(
+                        "Isolated worker capture currently requires minimizedStrategy=report_only.",
+                    ));
+                }
+                let include_pixels = match args.get("includePixels") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    _ => return Err(invalid("includePixels must be a boolean.")),
+                };
+                Ok(Self::Capture { include_pixels })
+            }
+            "find" => Ok(Self::Find {
+                selectors: selectors()?,
+                timeout_ms: bounded_integer(args, "timeoutMs", 1_000, 0, 2_000)?,
+            }),
+            "interact" => {
+                if args
+                    .get("executionMode")
+                    .is_some_and(|value| value.as_str() != Some("semantic"))
+                {
+                    return Err(invalid(
+                        "The isolated worker only accepts executionMode=semantic; system input and message fallback are not available.",
+                    ));
+                }
+                let operation = args
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("invoke");
+                if !matches!(operation, "invoke" | "setValue" | "scroll" | "select") {
+                    return Err(invalid(
+                        "Isolated interaction supports invoke, setValue, scroll, or select.",
+                    ));
+                }
+                let text = match args.get("text") {
+                    None => None,
+                    Some(Value::String(text)) if text.len() <= 16_384 && !text.contains('\0') => {
+                        Some(text.clone())
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "text must be a string without NUL characters, at most 16,384 bytes.",
+                        ));
+                    }
+                };
+                if matches!(operation, "setValue" | "select")
+                    && text.as_ref().is_none_or(|text| text.is_empty())
+                {
+                    return Err(invalid("setValue and select require non-empty text."));
+                }
+                let direction = args
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("down");
+                if !matches!(direction, "up" | "down" | "left" | "right") {
+                    return Err(invalid("direction must be up, down, left, or right."));
+                }
+                Ok(Self::Interact {
+                    operation: operation.to_string(),
+                    selectors: selectors()?,
+                    text,
+                    direction: direction.to_string(),
+                    units: bounded_integer(args, "units", 3, 1, 20)? as usize,
+                    timeout_ms: bounded_integer(args, "timeoutMs", 1_000, 0, 2_000)?,
+                })
+            }
+            _ => Err(invalid("Unsupported isolated control action.")),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireRequest {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub remaining_ttl_ms: u64,
+    pub window: Option<OwnedWindow>,
+    pub command: ControlCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireReply {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub data: JsonObject,
+    pub error: Option<WireError>,
+}
+
+impl WireReply {
+    pub(super) fn from_result(
+        request_id: String,
+        result: Result<JsonObject, ProviderError>,
+    ) -> Self {
+        let (data, error) = match result {
+            Ok(data) => (data, None),
+            Err(error) => (
+                error.payload,
+                Some(WireError {
+                    code: error.code,
+                    message: error.message,
+                }),
+            ),
+        };
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            data,
+            error,
+        }
+    }
+}
+
+pub(super) fn write_packet<T: Serialize>(
+    writer: &mut impl Write,
+    value: &T,
+    limit: usize,
+) -> io::Result<()> {
+    let encoded = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if encoded.is_empty() || encoded.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Owned worker packet exceeds its byte budget.",
+        ));
+    }
+    writer.write_all(&(encoded.len() as u32).to_le_bytes())?;
+    writer.write_all(&encoded)?;
+    writer.flush()
+}
+
+pub(super) fn read_packet<T: for<'de> Deserialize<'de>>(
+    reader: &mut impl Read,
+    limit: usize,
+) -> io::Result<Option<T>> {
+    let mut header = [0u8; 4];
+    if reader.read(&mut header[..1])? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..])?;
+    let length = u32::from_le_bytes(header) as usize;
+    if length == 0 || length > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Owned worker packet has an invalid byte length.",
+        ));
+    }
+    let mut encoded = vec![0u8; length];
+    reader.read_exact(&mut encoded)?;
+    serde_json::from_slice(&encoded)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn owned_worker_protocol_preserves_unicode_and_rejects_incomplete_or_oversized_packets() {
+        let request = WireRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "r1".to_string(),
+            remaining_ttl_ms: 1000,
+            window: None,
+            command: ControlCommand::Interact {
+                operation: "setValue".to_string(),
+                selectors: JsonObject::new(),
+                text: Some("中文".to_string()),
+                direction: "down".to_string(),
+                units: 3,
+                timeout_ms: 1000,
+            },
+        };
+        let mut bytes = Vec::new();
+        write_packet(&mut bytes, &request, MAX_REQUEST_BYTES).unwrap();
+        let decoded: WireRequest = read_packet(&mut bytes.as_slice(), MAX_REQUEST_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.request_id, "r1");
+        assert!(
+            matches!(decoded.command, ControlCommand::Interact { text: Some(text), .. } if text == "中文")
+        );
+        assert!(read_packet::<WireRequest>(&mut [1, 0].as_slice(), MAX_REQUEST_BYTES).is_err());
+        assert!(
+            read_packet::<WireRequest>(
+                &mut ((MAX_REQUEST_BYTES + 1) as u32).to_le_bytes().as_slice(),
+                MAX_REQUEST_BYTES
+            )
+            .is_err()
+        );
+        assert!(
+            read_packet::<WireRequest>(&mut [].as_slice(), MAX_REQUEST_BYTES)
+                .unwrap()
+                .is_none()
+        );
+        let no_text = serde_json::to_value(ControlCommand::Interact {
+            operation: "invoke".to_string(),
+            selectors: JsonObject::new(),
+            text: None,
+            direction: "down".to_string(),
+            units: 3,
+            timeout_ms: 1000,
+        })
+        .unwrap();
+        assert!(no_text.get("text").is_none());
+        assert!(ControlCommand::parse("interact", no_text.as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn owned_worker_control_rejects_unscoped_and_intrusive_arguments() {
+        for (action, value) in [
+            ("find", json!({"selectors":{"windowHandleHash":"other"}})),
+            ("find", json!({"selectors":{"name":123}})),
+            ("capture", json!({"includePixels":"yes"})),
+            ("capture", json!({"minimizedStrategy":"background_wake"})),
+            ("interact", json!({"executionMode":"intrusive"})),
+            ("interact", json!({"operation":"typeText"})),
+            ("interact", json!({"operation":"setValue","text":""})),
+            ("interact", json!({"units":1.5})),
+        ] {
+            assert_eq!(
+                ControlCommand::parse(action, value.as_object().unwrap())
+                    .unwrap_err()
+                    .code,
+                "validation_failed"
+            );
+        }
+    }
+}

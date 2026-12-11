@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "control_tests.rs"]
+mod control;
+
 fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, ProviderError> {
     sessions.execute(value.as_object().unwrap())
 }
@@ -36,6 +39,56 @@ fn isolation_inspection_and_bad_ids_do_not_start_a_manager() {
 }
 
 #[test]
+fn owned_worker_start_failure_is_retained_without_automatic_replay() {
+    // The unit-test executable does not implement the native-worker CLI.
+    // Its controlled rejection exercises post-creation/transport cleanup.
+    let sessions =
+        IsolationSessions::with_worker_executable(Some(std::env::current_exe().unwrap()));
+    let created = run(&sessions, json!({"action":"create"})).unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let failed = run(&sessions, json!({"action":"startWorker","sessionId":id})).unwrap_err();
+    assert_eq!(
+        failed.payload["workerProcessCreationSucceeded"],
+        json!(true)
+    );
+    assert_eq!(failed.payload["workerReady"], json!(false));
+    assert_eq!(failed.payload["workerFailed"], json!(true));
+    assert_eq!(
+        failed.payload["workerCleanup"]["workerExitObserved"],
+        json!(true)
+    );
+    assert_eq!(
+        failed.payload["workerCleanup"]["workerIoReleased"],
+        json!(true)
+    );
+    let inspected = run(&sessions, json!({"sessionId":id})).unwrap();
+    assert_eq!(inspected["lastOperation"]["action"], json!("startWorker"));
+    assert_eq!(inspected["lastOperation"]["sessionId"], json!(id));
+    assert_eq!(
+        inspected["workerProcessId"],
+        failed.payload["workerProcessId"]
+    );
+    let again = run(&sessions, json!({"action":"startWorker","sessionId":id})).unwrap_err();
+    assert_eq!(again.code, "observation_cancelled");
+    assert_eq!(
+        again.payload["workerProcessId"],
+        failed.payload["workerProcessId"]
+    );
+    let closed = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+    assert_eq!(closed["closed"], json!(true));
+    println!(
+        "owned-worker-start-failure={}",
+        json!({
+            "errorCode":failed.code,"workerProcessCreationSucceeded":true,
+            "workerExitObserved":failed.payload["workerCleanup"]["workerExitObserved"],
+            "workerIoReleased":failed.payload["workerCleanup"]["workerIoReleased"],
+            "stderrBytesObserved":failed.payload["workerStderrBytesObserved"],
+            "replayBlocked":again.code,"closed":closed["closed"],"verified":false
+        })
+    );
+}
+
+#[test]
 fn owned_desktop_session_enforces_capacity_and_releases_handles() {
     let sessions = IsolationSessions::default();
     let first = run(&sessions, json!({"action":"create"})).unwrap();
@@ -44,7 +97,8 @@ fn owned_desktop_session_enforces_capacity_and_releases_handles() {
     assert_eq!(first["desktopIsInput"], json!(false));
     assert_eq!(first["callerDesktopPreserved"], json!(true));
     assert_eq!(first["securityBoundary"], json!(false));
-    assert_eq!(first["isolatedInteractionImplemented"], json!(false));
+    assert_eq!(first["isolatedInteractionImplemented"], json!(true));
+    assert_eq!(first["workerReady"], json!(false));
     assert_eq!(first["verified"], json!(false));
     assert_eq!(
         run(&sessions, json!({"action":"create"})).unwrap_err().code,
@@ -78,7 +132,7 @@ fn released_owned_desktop_never_enumerates_the_callers_desktop() {
         Ok(_) => panic!("released owned desktop must not enumerate any other desktop"),
     };
     assert_eq!(err.code, "target_not_found");
-    assert_eq!(err.payload["isolatedCaptureImplemented"], json!(false));
+    assert_eq!(err.payload["isolatedCaptureImplemented"], json!(true));
 }
 
 const FIXTURE_TEST: &str = "providers::isolated_desktop::windows::tests::isolated_process_fixture";
