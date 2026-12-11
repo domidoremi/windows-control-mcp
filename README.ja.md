@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.6`。
+Cargo ワークスペースのバージョン: `0.10.7`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -103,6 +103,7 @@ Cargo ワークスペースのバージョン: `0.10.6`。
 - 前景、物理カーソル、呼出元デスクトップの端点観測は不明/失敗を保持し、`continuousSessionSafetyVerified=false` とします。Worker 原生のセッション観測は不明の場合があり、親の端点観測と別々に保持します。Windows の `isolatedInteractionImplemented=true` と `isolatedCaptureImplemented=true` は有界 Worker 能力であり、Worker の準備完了/アプリ受入れを示しません。`securityBoundary=false` であり、同一ユーザーの実行面はファイル、ネットワーク、資格情報、権限のサンドボックスではありません。ブローカー経由のプロセスや通常の `CreateProcess` Job 継承契約に従わないアプリの受入れ/操作は保証しません。
 - TTL、明示閉鎖、Runtime 解放は専用 Job と保持した作成ハンドルだけを清理し、PID を再度開いて終了させません。閉鎖は Job 活動プロセス数ゼロと保持プロセスの終了を独立観測してからハンドルを解放します。`desktopHandleClosed` はオブジェクト破棄を証明しません（`desktopObjectDestroyed=null`）。失敗はセッションを封鎖して保持し、`cleanupPending`、原始/索引診断、`cleanupReport` を返します。プロセス受入れ失敗は先に受け入れたプロセスを含むセッション全体を閉鎖します。清理待ちも容量を消費します。
 - 通常の Worker 閉鎖は私有入力を閉じ、正常終了を最大 250 ms 待ちます。異常閉鎖はこの猶予を持ちません。プロセス終了、I/O スレッド解放、stderr スレッド解放を独立観測します。後続読戻しで終了を観測しても、終了 API の失敗を保持します。
+- Worker 清理失敗は部分的な `workerCleanup` と `workerCleanupFailure` を保持し、独立した専用 Job/プロセス清理を阻止してはなりません。Job 活動プロセスがゼロで保持プロセスが終了していれば `processCleanupVerified=true` としますが、セッションは `closed=false`、`cleanupPending=true` を返します。Worker 清理が明示的閉鎖再試行で成功するまでデスクトップハンドルを保持し、成功後も最初の診断を残します。
 - 完了タイムアウトは変化後に発生する場合があります。既知の `sessionId`、`requestCompleted=false`、不明の送出回数を返し、再試行前に `lastOperation` を検査しなければなりません。起動を自動再生しません。同期原生呼出しは強制キャンセルできず、TTL/解放清理が呼出し完了を待つ場合があります。閉鎖記録には容量上限があり、Runtime をまたいで保持しません。
 - 作成/識別読戻しの後、`ResumeThread` 前に TTL と Runtime 閉鎖状態を再観測します。変化した寿命は `observation_cancelled` を返し、作成/Job の完了応答を保持して再開を阻止します。清理理由は `ttl_expired_during_admission` または `runtime_stopping_during_admission` です。この検査は先行する同期原生呼出しを強制キャンセルしません。
 
@@ -199,6 +200,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 専用デスクトップの Win32 回帰は非入力デスクトップ受入れ、保持プロセスの識別/Job 読戻し、独立列挙したフィクスチャタイトル、容量、追加要求のない TTL、Runtime 解放、非ゼロ終了コードを検証します。ウィンドウのない補助スレッドが専用デスクトップを占有する場合、閉鎖は `0x800700AA`、`cleanupPending=true`、完了したプロセス清理を保持し、明示的再試行成功後も最初の失敗を残さなければなりません。解放済みハンドルは呼出元デスクトップを列挙しません。寿命フィクスチャは前景/カーソル端点と `strictSessionAcceptancePerformed=false`、`appInteractionPerformed=false` を記録し、アプリ操作や実アプリ互換性を証明しません。
 
 専用デスクトップ原生 probe と独立 Worker IPC test は制御 Win32 の赤い marker を取得し、UIA `Invoke` を送出して、期待した変更タイトルを独立読戻しし、緑の marker を取得します。production IPC test は exec gate、Worker デスクトップ/Job/バージョン読戻し、外部対象拒否、PNG decoding、増分ハッシュ、Worker/I/O 清理も検証します。実際の取得経路は `PrintWindow` で、WGC の `GraphicsCaptureItem reported non-positive dimensions` を明示 fallback 証拠として保持します。期待タイトル/marker の結果はフィクスチャの範囲だけで検証し、Provider の `verified=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` を維持します。`setValue`、`scroll`、`select` の経路は実装済みですが、このラウンドで実機フィクスチャ受入れは実施していません。回帰は text 省略の IPC serialization と厳密な null 検査、起動失敗の非再生、同じ RGBA bytes で異なるフレーム寸法を検証します。非入力デスクトップの WGC 描画、最小化フレームの新鮮度、連続セッション安全、任意アプリ対応は証明しません。
+
+制御された清理回帰はタスク所有の Worker I/O スレッドを保持し、有界停止をタイムアウトさせます。最初の閉鎖でも独立観測したフィクスチャプロセスを終了し、専用 Job 活動プロセス数ゼロを読み戻し、Worker 失敗とデスクトップ清理待ちを保持し、明示再試行後に閉鎖を完了しなければなりません。保持スレッドは合成フィクスチャであり、任意アプリの pipe 動作やアプリ操作を証明しません。
 
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |

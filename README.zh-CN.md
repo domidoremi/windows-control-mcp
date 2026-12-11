@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.6`。
+Cargo 工作区版本：`0.10.7`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -103,6 +103,7 @@ Cargo 工作区版本：`0.10.6`。
 - 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生会话观测可能未知，必须与父进程端点采样分开保留。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
 - TTL、显式关闭及 Runtime 释放只清理自有 Job 和保留的创建句柄，不重新按 PID 打开进程终止。关闭在释放句柄前独立观测 Job 活动进程为零、保留进程已终止。`desktopHandleClosed` 不证明桌面对象销毁（`desktopObjectDestroyed=null`）。失败封存并保留会话、`cleanupPending`、原始／索引诊断及 `cleanupReport`；进程准入失败会关闭整个自有会话，包括此前准入的进程。待清理会话继续占容量。
 - 正常 Worker 关闭先关闭私有输入，最多等待 250 ms 正常退出；异常关闭不保留正常退出等待期。进程终止、I/O 线程释放和 stderr 线程释放分别观测。即使后续读回进程已退出，仍保留终止 API 的失败。
+- Worker 清理失败必须同时保留部分 `workerCleanup` 与 `workerCleanupFailure`，不得阻断独立的自有 Job／进程清理。Job 活动进程为零且保留进程已终止可设置 `processCleanupVerified=true`，但会话仍返回 `closed=false`、`cleanupPending=true`。桌面句柄必须保留，直到显式重试关闭确认 Worker 清理成功；成功重试仍保留首次诊断。
 - 完成超时可能发生在状态变更之后；返回已知 `sessionId`、`requestCompleted=false` 和未知的投递计数，重试前必须检查 `lastOperation`。启动不得自动重放。同步原生调用不能强制取消，TTL／释放清理可能等待该调用结束。关闭回执有容量上限，不跨 Runtime 保留。
 - 创建／身份读回结束后、调用 `ResumeThread` 前必须再次采样 TTL 和 Runtime 关闭状态。状态变化返回 `observation_cancelled`，保留已完成的创建／Job 确认并阻止恢复；清理记录 `ttl_expired_during_admission` 或 `runtime_stopping_during_admission`。该检查不强制取消此前的原生调用。
 
@@ -199,6 +200,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 自有桌面 Win32 回归验证非输入桌面准入、保留的进程身份／Job 读回、独立枚举的夹具标题、容量、无需后续请求的 TTL、Runtime 释放及非零退出码。无窗口辅助线程受控占用自有桌面时，关闭必须保留 `0x800700AA`、`cleanupPending=true` 和已完成的进程清理，显式重试成功后仍保留首次失败。已释放句柄不得枚举调用方桌面。生命周期夹具记录前台／光标端点，并标记 `strictSessionAcceptancePerformed=false`、`appInteractionPerformed=false`；这些检查不证明应用交互或真实应用兼容性。
 
 自有桌面原生探针与独立 Worker IPC 测试捕获受控 Win32 红色标记，投递 UIA `Invoke`，独立读取预期变更标题并捕获绿色标记。生产 IPC 测试同时检查 exec 门控、Worker 桌面／Job／版本读回、外部目标拒绝、PNG 解码、增量帧哈希与 Worker／I/O 清理。夹具实际捕获使用 `PrintWindow`；WGC 返回 `GraphicsCaptureItem reported non-positive dimensions`，作为显式回退证据保留。夹具仅验证自己的预期标题／像素结果；Provider `verified=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` 保持不变。`setValue`、`scroll`、`select` 已有实现路由，本轮没有对应的实机夹具验收。回归覆盖缺省 text 的 IPC 序列化且不放宽 null 校验、启动失败不重放，以及相同 RGBA 字节但帧宽高不同的比较。这些检查不证明非输入桌面的 WGC 渲染、最小化帧新鲜度、连续会话安全或任意应用支持。
+
+受控清理回归保持本任务 Worker I/O 线程，直到有界停止返回超时。首次关闭仍必须终止独立观测的夹具进程、读回自有 Job 活动进程为零，保留 Worker 失败及待清理桌面，并在显式重试后完成关闭。保持的线程为合成夹具，不证明任意应用的管道行为或应用交互。
 
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
