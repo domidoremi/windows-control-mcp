@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.24`。
+Cargo 工作区版本：`0.10.25`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -47,7 +47,9 @@ Cargo 工作区版本：`0.10.24`。
 - `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
 - `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
-- WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前关闭，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
+- WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前尝试 `Close`，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
+- `wgcCleanup` 和 `ocrCleanup` 必须在局部资源守卫结束后读取，保留关闭／事件注销尝试数、API 回执、观测完整性及按资源标记的 HRESULT 错误。`apiAcknowledged=null` 表示未尝试或确认不可用；`resourceReleaseVerified=false` 固定不变。清理调用成功不得证明原生回调已全部排空或资源释放已独立验证。
+- WGC 清理失败或清理观测不可用必须阻止内存帧和 PNG 交付，不尝试 `PrintWindow`。回读已完成时返回 `captureFrameReadbackCompleted=true`、`captureProduced=true`、`captureOutputDelivered=false`；原始捕获／预算错误保持不变，清理诊断独立保留。普通 WGC 不可用或黑帧在没有清理失败时仍可使用显式兼容回退。OCR 识别后清理失败返回 `ocrRecognitionCompleted=true`、`ocrResultDelivered=false` 和未完成的目标观测，不得返回成功目标或确认文本不存在。视觉解析和等待必须保留两个清理域及原始窗口／会话证据。
 - WGC 仅从 System32 加载 `GraphicsCapture.dll`，并将该模块一次性固定到 Server 进程生命周期，以防止已观测到的 COM 释放后回调执行已卸载代码。`wgcRuntimeLifetime="process_pinned_system_module"` 记录该策略。帧、帧池、会话、位图和事件订阅仍按调用关闭；不得用固定等待或额外常驻进程掩盖竞态。该系统模块保持加载，直到进程退出。
 - WGC 必须解析系统模块的绝对路径，并在 PIN 前验证已加载模块路径。`GetDeviceRemovedReason` 的任何失败均使 D3D11 设备缓存失效。帧回读仅复制 `ContentSize`；内容超出表面时返回 `frame_content_size_exceeds_surface`，不得返回裁剪或未定义像素。现有截图路由必须记录兼容回退。
 - 截图默认启用 1000 ms 最小间隔节流，必须提供 `targetId` 或 `windowHandleHash`，`minimizedStrategy` 默认为 `report_only`（可选 `background_wake`），输出 `route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowMinimizedBefore/After`、`windowStateChanged` 与 `wokeFromMinimized`。完整截图路径的最小化端点样本决定 `windowStateChanged`；缺少样本返回 `null`。`minimizedWakeApplied` 和 `wokeFromMinimized` 独立保留已应用的恢复，即使目标再次最小化或最终样本不可用。`windowState` 描述采集路径状态，不是最终端点。唤醒后的截图失败必须保留唤醒信息，宿主端点保持不得覆盖唤醒／Provider 的不安全状态。
@@ -243,6 +245,8 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 受控清理回归保持本任务 Worker I/O 线程，直到有界停止返回超时。首次关闭仍必须终止独立观测的夹具进程、读回自有 Job 活动进程为零，保留 Worker 失败及待清理桌面，并在显式重试后完成关闭。保持的线程为合成夹具，不证明任意应用的管道行为或应用交互。
 
 帧预算回归使用小预算，不进行内存压力工作负载：检查精确边界、算术溢出、真实 WGC item 的帧池前拒绝、增大的 D3D11 帧在回读前拒绝、PrintWindow 两幅像素平面，以及 WGC 类型化拒绝后不执行兼容回退。受控非激活 PrintWindow 夹具在拒绝分配且不执行绘制时，保留 WGC 失败、已恢复 DPI 范围和前台／光标／窗口端点证据。这些检查不证明总内存上限或真实应用验收。
+
+受控原生清理回归覆盖先关闭再释放局部引用、关闭拒绝、观测中毒和未尝试时的未知回执。合成 WGC 帧检查回读完成但内存／PNG 不交付且不执行兼容回退；原生／预算失败必须保留原始诊断。合成 OCR 结果区分识别完成与关闭失败后的交付。视觉／等待消费者必须保留清理记录，不得将未知或已变化的会话观测提升为安全成功或动作验证。这些检查不证明真实应用清理、原生回调排空或严格会话验收。
 
 增量 Worker 回归使用有效合成 32 MiB 像素平面触发实际 16 MiB PNG 上限，并检查后置身份失败、Provider 捕获失败、无关语义失败、进程身份与十六项保留上限。捕获／身份失败必须保留原始诊断和部分捕获证据，清除对应基线，并在恢复后建立新基线。真实 IPC 测试的专用夹具控制器打开自有非输入桌面，匹配夹具 PID／哈希后最小化夹具，观测 `report_only` 捕获拒绝并独立确认仍处于最小化状态，再使用 `SW_SHOWNOACTIVATE` 恢复。恢复同时检查独立 inspect／标题、解码后的绿色标记，以及 `baseline_established`／`null` 和随后无变化的帧结果。该控制器驱动的状态变化本身不验证 Worker 唤醒或保持最小化时的实时渲染。
 

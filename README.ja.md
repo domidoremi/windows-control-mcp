@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.24`。
+Cargo ワークスペースのバージョン: `0.10.25`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -47,7 +47,9 @@ Cargo ワークスペースのバージョン: `0.10.24`。
 - `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。索引付き `queryErrorDetails` は要約証拠にも診断を保持します。COM manager 作成失敗は不明メタデータ、元の操作、HRESULT を返します。`queryComplete=true` は問い合わせがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。メタデータの `verified=false` を維持します。
 - `window.isolation(action="move_to_desktop")` は `route="windows-virtual-desktop"` と同じ COM manager で移動前後を照会します。`desktopId` は正規化した要求 ID、`virtualDesktopBefore` と `virtualDesktop` は実際のメタデータです。`desktopChanged` と互換フィールド `moved` は既知の二つの ID を比較し（`true` / `false` / `null`）、API が変化を起こしたとは断定しません。`expectedDesktopObserved` は最終 ID と要求 ID を比較し、この独立確認のみがトップレベル `verified=true` を設定できます。分離実行やアプリ操作を検証しません。
 - API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
-- WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に閉じます。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
+- WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に `Close` を試行します。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
+- `wgcCleanup` と `ocrCleanup` は局所リソース guard の終了後に読み取り、close/イベント解除の試行数、API 応答、観測完全性とリソース名付き HRESULT エラーを保持します。`apiAcknowledged=null` は未試行または確認不能を示し、`resourceReleaseVerified=false` は固定です。成功応答は、原生コールバックの完全排出や独立した解放検証を証明してはなりません。
+- WGC のクリーンアップ失敗または観測不能は、メモリフレーム/PNG の受渡しを禁止し、`PrintWindow` を試行しません。回読完了時は `captureFrameReadbackCompleted=true`、`captureProduced=true`、`captureOutputDelivered=false` を返し、元の取得/予算エラーと独立したクリーンアップ診断を保持します。通常の WGC 不可用/黒フレームは、クリーンアップ失敗がなければ明示的な互換 fallback を使用できます。OCR 認識後のクリーンアップ失敗は `ocrRecognitionCompleted=true`、`ocrResultDelivered=false` と未完了の対象観測を返し、成功 target やテキスト不在を確定してはなりません。視覚解決と待機は両クリーンアップ領域および元のウィンドウ/セッション証拠を保持します。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
 - スクリーンショット取得は最小 1000 ms 間隔で制限し、`targetId` または `windowHandleHash` が必須です。`minimizedStrategy` の既定は `report_only`（オプションで `background_wake`）です。`route`、`captureReliable`、`backgroundSafe`、`degradedReason`、`intrusiveFallbackRequired`、`foregroundPreserved`、`cursorPreserved`、`windowMinimizedBefore/After`、`windowStateChanged`、`wokeFromMinimized` を返します。全取得経路の最小化端点サンプルで `windowStateChanged` を決定し、欠けたサンプルは `null` を返します。`minimizedWakeApplied` と `wokeFromMinimized` は適用済み復元を独立保持し、対象の再最小化や最終サンプル取得不能でも保持します。`windowState` は取得経路の状態であり、最終端点ではありません。復帰後のキャプチャ失敗でも復帰情報を保持し、ホスト端点保持で復帰/Provider の安全でない状態を上書きしてはなりません。
@@ -243,6 +245,8 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 制御された清理回帰はタスク所有の Worker I/O スレッドを保持し、有界停止をタイムアウトさせます。最初の閉鎖でも独立観測したフィクスチャプロセスを終了し、専用 Job 活動プロセス数ゼロを読み戻し、Worker 失敗とデスクトップ清理待ちを保持し、明示再試行後に閉鎖を完了しなければなりません。保持スレッドは合成フィクスチャであり、任意アプリの pipe 動作やアプリ操作を証明しません。
 
 フレーム予算回帰は小さい上限を使い、メモリ負荷試験を行いません。境界一致、算術 overflow、実際の WGC item のプール作成前拒否、拡大した D3D11 フレームの回読前拒否、PrintWindow の両画素面、型付き WGC 拒否後の互換 fallback 禁止を検証します。制御された非アクティブ PrintWindow フィクスチャは分配を拒否して描画せず、WGC 失敗、復元済み DPI 範囲、前景/カーソル/ウィンドウ端点証拠を保持します。総メモリ上限や実アプリ受入れを証明しません。
+
+制御された原生クリーンアップ回帰は、局所参照解放前の close、close 拒否、観測の poison、未試行時の未確認応答を検査します。合成 WGC フレームは、回読完了後のメモリ/PNG 受渡し禁止と互換 fallback 禁止、原生/予算エラーの元診断保持を検査します。合成 OCR 結果は認識完了と close 失敗後の受渡しを分離します。視覚/待機 consumer はクリーンアップ記録を保持し、未確認/変化済みセッション観測を安全成功や操作検証へ昇格させてはなりません。実アプリの解放、原生コールバック排出や厳密なセッション受入れを証明しません。
 
 増分 Worker 回帰は有効な合成 32 MiB 画素面で実際の 16 MiB PNG 上限に達し、操作後識別失敗、Provider 取得失敗、無関係なセマンティック失敗、プロセス識別、十六項の保持上限を検証します。取得/識別失敗は元の診断と部分取得証拠を保持し、該当基準を消去し、復旧後に新しい基準を確立しなければなりません。実 IPC test の専用フィクスチャ制御は所有する非入力デスクトップを開き、PID/ハッシュを照合して最小化し、`report_only` 取得拒否と最小化維持を独立観測後、`SW_SHOWNOACTIVATE` で復元します。独立 inspect/タイトルと緑 marker の decoding は、復旧の `baseline_established`/`null` および後続フレーム不変とともに検証します。この制御側の状態変更だけでは Worker 復帰や最小化維持中の実時間描画を証明しません。
 
