@@ -79,20 +79,10 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     evidence.insert("hostTransport".to_string(), json!("in-process"));
     evidence.insert("nativeRuntime".to_string(), json!("rust"));
     evidence.insert("nativeHostRoute".to_string(), json!(true));
+    screenshot::copy_capture_evidence(payload, &mut evidence);
     for key in [
         "route",
         "captureMethod",
-        "captureReliable",
-        "backgroundSafe",
-        "degradedReason",
-        "intrusiveFallbackRequired",
-        "foregroundPreserved",
-        "cursorPreserved",
-        "sessionObservationReason",
-        "windowMinimizedBefore",
-        "windowMinimizedAfter",
-        "windowStateChanged",
-        "minimizedStrategy",
         "wokeFromMinimized",
         "minimizedWakeAttempted",
         "minimizedWakeApplied",
@@ -103,9 +93,6 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
         "wakeZOrderObservationScope",
         "wakeForegroundPreserved",
         "wakeError",
-        "captureStage",
-        "wgcError",
-        "wgcRuntimeLifetime",
     ]
     .into_iter()
     .chain(PNG_EVIDENCE_FIELDS)
@@ -574,6 +561,25 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_capture_evidence_retains_cleanup_and_withheld_output_without_promoting_session_state() {
+        let payload = json!({
+            "route": "wgc-d3d11", "captureReliable": false,
+            "wgcCleanup": {
+                "apiAcknowledged": false, "resourceReleaseVerified": false,
+                "errors": [{ "resource": "Direct3D11CaptureFramePool.RemoveFrameArrived" }],
+            },
+            "wgcCleanupFailed": true, "captureProduced": true,
+            "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
+            "printWindowFallbackAttempted": false,
+            "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
+        }).as_object().unwrap().clone();
+        let evidence = window_capture_evidence(&payload);
+        for (key, value) in payload {
+            assert_eq!(evidence.get(&key), Some(&value), "{key}");
+        }
+    }
 
     fn captured_png_payload(route: &str) -> JsonObject {
         json!({

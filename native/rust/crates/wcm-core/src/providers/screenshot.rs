@@ -40,6 +40,7 @@ pub(crate) fn copy_capture_evidence(
     for key in [
         "captureRoute", "captureReliable", "backgroundSafe", "foregroundPreserved",
         "cursorPreserved", "sessionObservationReason", "degradedReason", "wgcError", "wgcRuntimeLifetime",
+        "wgcCleanup", "wgcCleanupFailed", "ocrCleanup", "ocrRecognitionCompleted", "ocrResultDelivered",
         "intrusiveFallbackRequired", "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
@@ -48,6 +49,7 @@ pub(crate) fn copy_capture_evidence(
         "captureAttempted", "captureProduced", "captureFrameDimensions",
         "captureFrameByteCount", "captureFrameByteBudget",
         "overBudgetFrameAllocationAttempted", "printWindowFallbackAttempted",
+        "captureFrameReadbackCompleted", "captureOutputDelivered",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -78,6 +80,7 @@ mod imp {
     use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::dpi;
     use crate::providers::wgc;
+    use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
         BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
         is_window_minimized,
@@ -281,6 +284,7 @@ mod imp {
         d3d_driver: Option<&'static str>,
         wgc_error: Option<String>,
         wgc_runtime_lifetime: Option<&'static str>,
+        wgc_cleanup: Option<JsonObject>,
         print_window_source_dimensions: Option<(u32, u32)>,
     }
 
@@ -299,6 +303,7 @@ mod imp {
         pub degraded_reason: Option<&'static str>,
         pub wgc_error: Option<String>,
         pub wgc_runtime_lifetime: Option<&'static str>,
+        pub(crate) wgc_cleanup: Option<JsonObject>,
         pub width: u32,
         pub height: u32,
         pub left: i32,
@@ -321,6 +326,9 @@ mod imp {
             }
             evidence.insert("wgcError".to_string(), json!(self.wgc_error));
             evidence.insert("wgcRuntimeLifetime".to_string(), json!(self.wgc_runtime_lifetime));
+            if let Some(cleanup) = &self.wgc_cleanup {
+                evidence.insert("wgcCleanup".to_string(), json!(cleanup));
+            }
             evidence.insert("intrusiveFallbackRequired".to_string(), json!(false));
             if let Some(source) = self.print_window_source_dimensions {
                 attach_print_window_source_dimensions(&mut evidence, source, (self.width, self.height));
@@ -661,16 +669,65 @@ mod imp {
             return Err(ProviderError::unavailable("Window has empty bounds"));
         }
 
+        let attempt = wgc::capture_window_frame_with_budget(hwnd, false, frame_budget);
         capture_window_rgba_from_wgc_result(
-            hwnd, bounds, wgc::capture_window_frame_with_budget(hwnd, false, frame_budget),
-            frame_budget,
+            hwnd, bounds, attempt.result, attempt.cleanup, frame_budget,
         )
+    }
+
+    fn validate_wgc_cleanup(
+        result: Result<wgc::CapturedFrame, wgc::CaptureError>,
+        cleanup: NativeCleanupReport,
+    ) -> Result<(Result<wgc::CapturedFrame, wgc::CaptureError>, JsonObject), ProviderError> {
+        let cleanup_payload = cleanup.payload();
+        if !cleanup.has_failure() {
+            return Ok((result, cleanup_payload));
+        }
+        let readback_completed = result.is_ok();
+        let mut error = match result {
+            Ok(frame) => {
+                let mut error = ProviderError::unavailable(
+                    "WGC frame readback completed but native cleanup failed; capture output was not delivered.",
+                );
+                error.payload.insert("captureFrameDimensions".to_string(), json!({
+                    "width": frame.width, "height": frame.height,
+                }));
+                error.payload.insert("captureFrameByteCount".to_string(), json!(frame.rgba.len()));
+                error.payload.insert("wgcRuntimeLifetime".to_string(), json!(frame.runtime_lifetime));
+                error
+            }
+            Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
+                exceeded.into_provider_error("wgc-d3d11")
+            }
+            Err(wgc::CaptureError::Native(message)) => {
+                let mut error = ProviderError::unavailable(message.clone());
+                error.payload.insert("wgcError".to_string(), json!(message));
+                error
+            }
+        };
+        error.payload.insert("route".to_string(), json!("wgc-d3d11"));
+        error.payload.insert("wgcCleanup".to_string(), json!(cleanup_payload));
+        error.payload.insert("wgcCleanupFailed".to_string(), json!(true));
+        error.payload.entry("captureStage".to_string()).or_insert(json!("native_cleanup"));
+        error.payload.entry("degradedReason".to_string()).or_insert(json!("wgc_native_cleanup_failed"));
+        error.payload.insert("captureAttempted".to_string(), json!(true));
+        error.payload.insert("captureProduced".to_string(), json!(readback_completed));
+        error.payload.insert("captureFrameReadbackCompleted".to_string(), json!(readback_completed));
+        error.payload.insert("captureOutputDelivered".to_string(), json!(false));
+        error.payload.insert("captureReliable".to_string(), json!(false));
+        error.payload.insert("observationCompleted".to_string(), json!(false));
+        error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+        error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
+        error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+        Err(error)
     }
 
     fn capture_window_rgba_from_wgc_result(
         hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
+        wgc_cleanup: NativeCleanupReport,
         frame_budget: Option<FrameByteBudget>,
     ) -> Result<InMemoryFrame, ProviderError> {
+        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup)?;
         let (wgc_error, wgc_black) = match wgc_result {
             Ok(frame) => {
                 let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
@@ -680,6 +737,7 @@ mod imp {
                         degraded_reason: None,
                         wgc_error: None,
                         wgc_runtime_lifetime: Some(frame.runtime_lifetime),
+                        wgc_cleanup: Some(wgc_cleanup),
                         width: frame.width,
                         height: frame.height,
                         left: bounds.left,
@@ -696,6 +754,7 @@ mod imp {
             }
             Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
                 let mut error = exceeded.into_provider_error("wgc-d3d11");
+                error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
                 error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
                 return Err(error);
             }
@@ -712,6 +771,7 @@ mod imp {
                 }),
                 wgc_error,
                 wgc_runtime_lifetime: None,
+                wgc_cleanup: Some(wgc_cleanup),
                 width: frame.bounds.width,
                 height: frame.bounds.height,
                 left: frame.bounds.left,
@@ -736,6 +796,7 @@ mod imp {
                     "degradedReason".to_string(),
                 ).or_insert(json!("background_capture_unavailable_or_black"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
+                err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
                 Err(err)
             }
         }
@@ -747,15 +808,18 @@ mod imp {
         capture_cursor: bool,
         output_path: &Path,
     ) -> Result<CaptureOutcome, ProviderError> {
+        let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, None);
         capture_window_background_from_wgc_result(
-            hwnd, bounds, output_path, wgc::capture_window_frame(hwnd, capture_cursor),
+            hwnd, bounds, output_path, attempt.result, attempt.cleanup,
         )
     }
 
     fn capture_window_background_from_wgc_result(
         hwnd: HWND, bounds: NormalizedBounds, output_path: &Path,
-        wgc_result: Result<wgc::CapturedFrame, String>,
+        wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
+        wgc_cleanup: NativeCleanupReport,
     ) -> Result<CaptureOutcome, ProviderError> {
+        let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup)?;
         // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
         let mut wgc_error: Option<String> = None;
         let mut wgc_returned_black = false;
@@ -768,6 +832,11 @@ mod imp {
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("captureStage".to_string(), json!("output_write"));
                             err.payload.insert("wgcRuntimeLifetime".to_string(), json!(frame.runtime_lifetime));
+                            err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
+                            err.payload.insert("captureFrameReadbackCompleted".to_string(), json!(true));
+                            err.payload.insert("captureProduced".to_string(), json!(true));
+                            err.payload.insert("captureOutputDelivered".to_string(), json!(false));
+                            err.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
                             err.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
                             err
                         })?;
@@ -789,12 +858,19 @@ mod imp {
                         d3d_driver: Some(frame.driver_kind),
                         wgc_error: None,
                         wgc_runtime_lifetime: Some(frame.runtime_lifetime),
+                        wgc_cleanup: Some(wgc_cleanup),
                         print_window_source_dimensions: None,
                     });
                 }
                 wgc_returned_black = true;
             }
-            Err(err) => {
+            Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
+                let mut error = exceeded.into_provider_error("wgc-d3d11");
+                error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
+                error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
+                return Err(error);
+            }
+            Err(wgc::CaptureError::Native(err)) => {
                 wgc_error = Some(err);
             }
         }
@@ -805,6 +881,7 @@ mod imp {
             .map_err(|mut err| {
                 err.payload.insert("route".to_string(), json!("print-window"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
+                err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
                 err.payload.entry("degradedReason".to_string()).or_insert(json!("print_window_capture_failed"));
                 err
             })?;
@@ -814,6 +891,7 @@ mod imp {
                     error.payload.insert("route".to_string(), json!("print-window"));
                     error.payload.insert("captureStage".to_string(), json!("output_write"));
                     error.payload.insert("wgcError".to_string(), json!(wgc_error));
+                    error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
                     error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
                     error.payload.insert("captureBounds".to_string(), json!({
                         "left": frame.bounds.left, "top": frame.bounds.top,
@@ -827,7 +905,16 @@ mod imp {
                 })?;
             (true, frame.all_black, frame.bounds, Some(frame.source_dimensions))
         } else {
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])?;
+            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])
+                .map_err(|mut error| {
+                    error.payload.insert("route".to_string(), json!("none"));
+                    error.payload.insert("captureStage".to_string(), json!("output_write"));
+                    error.payload.insert("wgcError".to_string(), json!(wgc_error));
+                    error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
+                    error.payload.insert("captureOutputDelivered".to_string(), json!(false));
+                    error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
+                    error
+                })?;
             (false, true, bounds, None)
         };
         if pw_ok && (!pw_black || (captured_bounds.width <= 1 && captured_bounds.height <= 1)) {
@@ -854,6 +941,7 @@ mod imp {
                 d3d_driver: None,
                 wgc_error,
                 wgc_runtime_lifetime: None,
+                wgc_cleanup: Some(wgc_cleanup),
                 print_window_source_dimensions: source_dimensions,
             });
         }
@@ -876,6 +964,7 @@ mod imp {
             d3d_driver: None,
             wgc_error,
             wgc_runtime_lifetime: None,
+            wgc_cleanup: Some(wgc_cleanup),
             print_window_source_dimensions: source_dimensions,
         })
     }
@@ -1013,6 +1102,7 @@ mod imp {
         let mut d3d_driver: Option<&'static str> = None;
         let mut wgc_error: Option<String> = None;
         let mut wgc_runtime_lifetime: Option<&'static str> = None;
+        let mut wgc_cleanup = None;
         let mut print_window_source_dimensions = None;
 
         let (
@@ -1071,6 +1161,7 @@ mod imp {
             d3d_driver = outcome.d3d_driver;
             wgc_error = outcome.wgc_error;
             wgc_runtime_lifetime = outcome.wgc_runtime_lifetime;
+            wgc_cleanup = outcome.wgc_cleanup;
             print_window_source_dimensions = outcome.print_window_source_dimensions;
             capture_left = outcome.left;
             capture_top = outcome.top;
@@ -1090,7 +1181,19 @@ mod imp {
         };
 
         let bytes = fs::metadata(output_path)
-            .map_err(|err| ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}")))?.len();
+            .map_err(|err| {
+                let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
+                error.payload.insert("route".to_string(), json!(route));
+                error.payload.insert("captureStage".to_string(), json!("output_metadata"));
+                error.payload.insert("captureOutputDelivered".to_string(), json!(false));
+                if let Some(cleanup) = &wgc_cleanup {
+                    error.payload.insert("wgcCleanup".to_string(), json!(cleanup));
+                }
+                if let Some(message) = &wgc_error {
+                    error.payload.insert("wgcError".to_string(), json!(message));
+                }
+                error
+            })?.len();
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
@@ -1127,6 +1230,9 @@ mod imp {
         }
         if let Some(lifetime) = wgc_runtime_lifetime {
             out.insert("wgcRuntimeLifetime".to_string(), json!(lifetime));
+        }
+        if let Some(cleanup) = wgc_cleanup {
+            out.insert("wgcCleanup".to_string(), json!(cleanup));
         }
         if let Some(source) = print_window_source_dimensions {
             attach_print_window_source_dimensions(&mut out, source, (cap_w, cap_h));
@@ -1425,6 +1531,13 @@ mod evidence_tests {
             "captureFrameByteBudget": 16,
             "overBudgetFrameAllocationAttempted": false,
             "printWindowFallbackAttempted": false,
+            "captureFrameReadbackCompleted": true,
+            "captureOutputDelivered": false,
+            "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+            "wgcCleanupFailed": true,
+            "ocrCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
+            "ocrRecognitionCompleted": true,
+            "ocrResultDelivered": false,
         });
         let mut destination = crate::types::JsonObject::new();
         copy_capture_evidence(source.as_object().unwrap(), &mut destination);
@@ -1437,6 +1550,7 @@ mod evidence_tests {
         let frame = InMemoryFrame {
             route: "test-frame", degraded_reason: None, wgc_error: None,
             wgc_runtime_lifetime: None,
+            wgc_cleanup: None,
             width: 1, height: 1, left: 0, top: 0, rgba: vec![0; 4], all_black: true,
             session_observation: crate::providers::window::SessionObservation::default(),
             window_minimized_before: None, window_minimized_after: None,

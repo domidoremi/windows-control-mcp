@@ -23,6 +23,13 @@ pub(crate) enum CaptureError {
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct CaptureAttempt {
+    pub result: Result<CapturedFrame, CaptureError>,
+    pub cleanup: super::winrt::NativeCleanupReport,
+}
+
+#[cfg(windows)]
 impl From<String> for CaptureError {
     fn from(error: String) -> Self {
         Self::Native(error)
@@ -118,9 +125,9 @@ mod imp {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::core::{IInspectable, Interface};
 
-    use super::{CaptureError, CapturedFrame, copy_bgra_pitched_to_rgba};
+    use super::{CaptureAttempt, CaptureError, CapturedFrame, copy_bgra_pitched_to_rgba};
     use crate::providers::capture_budget::FrameByteBudget;
-    use crate::providers::winrt::{WinRtApartmentGuard, WinRtCloseGuard};
+    use crate::providers::winrt::{NativeCleanupLog, WinRtApartmentGuard, WinRtCloseGuard};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -284,11 +291,15 @@ mod imp {
     struct FrameArrivedGuard<'a> {
         frame_pool: &'a Direct3D11CaptureFramePool,
         token: i64,
+        cleanup: NativeCleanupLog,
     }
 
     impl Drop for FrameArrivedGuard<'_> {
         fn drop(&mut self) {
-            let _ = self.frame_pool.RemoveFrameArrived(self.token);
+            self.cleanup.record(
+                "Direct3D11CaptureFramePool.RemoveFrameArrived",
+                self.frame_pool.RemoveFrameArrived(self.token),
+            );
         }
     }
 
@@ -398,13 +409,36 @@ mod imp {
     /// Capture a single frame from `hwnd` using Windows 11 `Windows.Graphics.Capture` + D3D11.
     /// Reuses a process-wide D3D11 device pool and disables the capture border/cursor by default.
     pub fn capture_window_frame(hwnd: HWND, capture_cursor: bool) -> Result<CapturedFrame, String> {
-        capture_window_frame_with_budget(hwnd, capture_cursor, None).map_err(|error| error.to_string())
+        let attempt = capture_window_frame_with_budget(hwnd, capture_cursor, None);
+        if attempt.cleanup.has_failure() {
+            let original = match attempt.result {
+                Ok(_) => "WGC frame readback completed; no frame was delivered".to_string(),
+                Err(error) => error.to_string(),
+            };
+            return Err(format!(
+                "{original}; WGC native cleanup failed: {}",
+                serde_json::Value::Object(attempt.cleanup.payload()),
+            ));
+        }
+        attempt.result.map_err(|error| error.to_string())
     }
 
     pub(crate) fn capture_window_frame_with_budget(
         hwnd: HWND,
         capture_cursor: bool,
         frame_budget: Option<FrameByteBudget>,
+    ) -> CaptureAttempt {
+        let cleanup = NativeCleanupLog::default();
+        let result = capture_window_frame_dispatch(hwnd, capture_cursor, frame_budget, &cleanup);
+        // Dispatch has released all local guards, including the event registration and apartment.
+        CaptureAttempt { result, cleanup: cleanup.snapshot() }
+    }
+
+    fn capture_window_frame_dispatch(
+        hwnd: HWND,
+        capture_cursor: bool,
+        frame_budget: Option<FrameByteBudget>,
+        cleanup: &NativeCleanupLog,
     ) -> Result<CapturedFrame, CaptureError> {
         let _apartment = WinRtApartmentGuard::initialize_mta()
             .map_err(|e| format!("WGC RoInitialize(MTA) failed: {e}"))?;
@@ -433,6 +467,8 @@ mod imp {
         let winrt_device = WinRtCloseGuard::new(
             create_winrt_device(&ctx.d3d_device)?,
             IDirect3DDevice::Close,
+            "IDirect3DDevice.Close",
+            cleanup,
         );
 
         let item = create_capture_item_for_window(hwnd)?;
@@ -453,12 +489,17 @@ mod imp {
             size,
         )
         .map_err(|e| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"))?;
-        let frame_pool = WinRtCloseGuard::new(frame_pool, Direct3D11CaptureFramePool::Close);
+        let frame_pool = WinRtCloseGuard::new(
+            frame_pool, Direct3D11CaptureFramePool::Close,
+            "Direct3D11CaptureFramePool.Close", cleanup,
+        );
 
         let session = frame_pool
             .CreateCaptureSession(&item)
             .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
-        let session = WinRtCloseGuard::new(session, GraphicsCaptureSession::Close);
+        let session = WinRtCloseGuard::new(
+            session, GraphicsCaptureSession::Close, "GraphicsCaptureSession.Close", cleanup,
+        );
 
         // Disable the yellow capture border on Windows 11 (best-effort; ignored on older builds).
         let border_disabled = session.SetIsBorderRequired(false).is_ok();
@@ -488,6 +529,7 @@ mod imp {
         let _event_guard = FrameArrivedGuard {
             frame_pool: &frame_pool,
             token,
+            cleanup: cleanup.clone(),
         };
 
         session
@@ -500,7 +542,9 @@ mod imp {
         let frame = frame_pool
             .TryGetNextFrame()
             .map_err(|e| format!("TryGetNextFrame failed: {e}"))?;
-        let frame = WinRtCloseGuard::new(frame, Direct3D11CaptureFrame::Close);
+        let frame = WinRtCloseGuard::new(
+            frame, Direct3D11CaptureFrame::Close, "Direct3D11CaptureFrame.Close", cleanup,
+        );
         let content_size = frame.ContentSize()
             .map_err(|e| format!("Direct3D11CaptureFrame::ContentSize failed: {e}"))?;
         let surface = frame
@@ -634,12 +678,15 @@ mod imp {
 
         #[test]
         fn native_device_can_be_rewrapped_after_winrt_apartment_teardown() {
+            let cleanup = NativeCleanupLog::default();
             let ctx = {
                 let _apartment = WinRtApartmentGuard::initialize_mta().unwrap();
                 let ctx = create_d3d11_for_driver(D3D_DRIVER_TYPE_WARP, "warp").unwrap();
                 let wrapper = WinRtCloseGuard::new(
                     create_winrt_device(&ctx.d3d_device).unwrap(),
                     IDirect3DDevice::Close,
+                    "IDirect3DDevice.Close",
+                    &cleanup,
                 );
                 wrapper.Trim().unwrap();
                 ctx
@@ -648,6 +695,8 @@ mod imp {
             let wrapper = WinRtCloseGuard::new(
                 create_winrt_device(&ctx.d3d_device).unwrap(),
                 IDirect3DDevice::Close,
+                "IDirect3DDevice.Close",
+                &cleanup,
             );
             wrapper.Trim().unwrap();
             unsafe { ctx.d3d_device.GetDeviceRemovedReason() }.unwrap();
@@ -689,9 +738,14 @@ mod imp {
                 capture_window_frame_with_budget(
                     HWND(raw as *mut std::ffi::c_void), false, Some(FrameByteBudget::new(16)),
                 )
-            }).join().unwrap().unwrap_err();
-            let CaptureError::BudgetExceeded(exceeded) = rejected else {
-                panic!("Expected the owned window item size to exceed the frame budget: {rejected}");
+            }).join().unwrap();
+            let cleanup = rejected.cleanup.payload();
+            assert_eq!(cleanup["primitiveAttempts"], serde_json::json!(1));
+            assert_eq!(cleanup["apiAcknowledged"], serde_json::json!(true));
+            assert_eq!(cleanup["resourceReleaseVerified"], serde_json::json!(false));
+            let error = rejected.result.unwrap_err();
+            let CaptureError::BudgetExceeded(exceeded) = error else {
+                panic!("Expected the owned window item size to exceed the frame budget: {error}");
             };
             let error = exceeded.into_provider_error("test-wgc");
             assert_eq!(error.payload["captureStage"], serde_json::json!("wgc_item_size"));

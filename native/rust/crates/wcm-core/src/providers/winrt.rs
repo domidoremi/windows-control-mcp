@@ -3,8 +3,12 @@
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use serde_json::json;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+use crate::types::JsonObject;
 
 /// Declare this guard before WinRT objects so they are released before apartment teardown.
 /// An incompatible apartment remains the caller's responsibility and returns an error.
@@ -28,15 +32,110 @@ impl Drop for WinRtApartmentGuard {
     }
 }
 
-/// Close an acquired WinRT resource on normal return and on subsequent errors.
+#[derive(Debug, Clone)]
+struct NativeCleanupFailure {
+    resource: &'static str,
+    hresult: i32,
+    message: String,
+}
+
+/// Native cleanup acknowledgements do not independently verify resource release.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NativeCleanupReport {
+    attempts: u32,
+    acknowledgements: u32,
+    failures: Vec<NativeCleanupFailure>,
+    observation_failed: bool,
+}
+
+impl NativeCleanupReport {
+    pub(crate) fn has_failure(&self) -> bool {
+        self.observation_failed || !self.failures.is_empty()
+    }
+
+    pub(crate) fn payload(&self) -> JsonObject {
+        let acknowledged = if !self.failures.is_empty() {
+            Some(false)
+        } else if self.observation_failed || self.attempts == 0 {
+            None
+        } else {
+            Some(self.attempts == self.acknowledgements)
+        };
+        let mut payload = JsonObject::new();
+        payload.insert("attempted".to_string(), json!(self.attempts > 0));
+        payload.insert("primitiveAttempts".to_string(), json!(self.attempts));
+        payload.insert(
+            "primitiveAcknowledgements".to_string(),
+            json!(self.acknowledgements),
+        );
+        payload.insert("apiAcknowledged".to_string(), json!(acknowledged));
+        payload.insert("observationComplete".to_string(), json!(!self.observation_failed));
+        payload.insert("resourceReleaseVerified".to_string(), json!(false));
+        payload.insert(
+            "verificationScope".to_string(),
+            json!("native_cleanup_api_acknowledgements"),
+        );
+        payload.insert("errors".to_string(), json!(self.failures.iter().map(|failure| {
+            json!({
+                "resource": failure.resource,
+                "hresult": format!("0x{:08X}", failure.hresult as u32),
+                "message": failure.message,
+            })
+        }).collect::<Vec<_>>()));
+        payload
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NativeCleanupLog(Arc<Mutex<NativeCleanupReport>>);
+
+impl NativeCleanupLog {
+    fn lock(&self) -> MutexGuard<'_, NativeCleanupReport> {
+        match self.0.lock() {
+            Ok(report) => report,
+            Err(poisoned) => {
+                let mut report = poisoned.into_inner();
+                report.observation_failed = true;
+                report
+            }
+        }
+    }
+
+    pub(crate) fn record(&self, resource: &'static str, result: windows::core::Result<()>) {
+        let mut report = self.lock();
+        report.attempts += 1;
+        match result {
+            Ok(()) => report.acknowledgements += 1,
+            Err(error) => report.failures.push(NativeCleanupFailure {
+                resource,
+                hresult: error.code().0,
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Read only after the operation's resource guards have left their scope.
+    pub(crate) fn snapshot(&self) -> NativeCleanupReport {
+        self.lock().clone()
+    }
+}
+
+/// Close once on normal return and errors, retaining the native acknowledgement.
 pub(crate) struct WinRtCloseGuard<T> {
     value: T,
     close: fn(&T) -> windows::core::Result<()>,
+    resource: &'static str,
+    cleanup: NativeCleanupLog,
 }
 
 impl<T> WinRtCloseGuard<T> {
-    pub(crate) fn new(value: T, close: fn(&T) -> windows::core::Result<()>) -> Self {
-        Self { value, close }
+    pub(crate) fn new(
+        value: T,
+        close: fn(&T) -> windows::core::Result<()>,
+        resource: &'static str,
+        cleanup: &NativeCleanupLog,
+    ) -> Self {
+        Self { value, close, resource, cleanup: cleanup.clone() }
     }
 }
 
@@ -50,8 +149,8 @@ impl<T> Deref for WinRtCloseGuard<T> {
 
 impl<T> Drop for WinRtCloseGuard<T> {
     fn drop(&mut self) {
-        // Teardown must not replace the original provider error or panic.
-        let _ = (self.close)(&self.value);
+        // Record separately; teardown must not replace the original error or panic.
+        self.cleanup.record(self.resource, (self.close)(&self.value));
     }
 }
 
@@ -130,15 +229,88 @@ mod tests {
 
     #[test]
     fn early_error_closes_resource_before_releasing_its_reference() {
-        fn fail_after_acquisition(log: Rc<RefCell<Vec<&'static str>>>) -> Result<(), &'static str> {
-            let _resource = WinRtCloseGuard::new(TestResource(log), close);
+        fn fail_after_acquisition(
+            log: Rc<RefCell<Vec<&'static str>>>,
+            cleanup: &NativeCleanupLog,
+        ) -> Result<(), &'static str> {
+            let _resource = WinRtCloseGuard::new(TestResource(log), close, "TestResource.Close", cleanup);
             Err("original provider failure")
         }
         let log = Rc::new(RefCell::new(Vec::new()));
+        let cleanup = NativeCleanupLog::default();
         assert_eq!(
-            fail_after_acquisition(log.clone()),
+            fail_after_acquisition(log.clone(), &cleanup),
             Err("original provider failure")
         );
         assert_eq!(*log.borrow(), vec!["closed", "released"]);
+        let report = cleanup.snapshot().payload();
+        assert_eq!(report["primitiveAttempts"], json!(1));
+        assert_eq!(report["primitiveAcknowledgements"], json!(1));
+        assert_eq!(report["apiAcknowledged"], json!(true));
+        assert_eq!(report["resourceReleaseVerified"], json!(false));
+    }
+
+    fn reject_close(resource: &TestResource) -> windows::core::Result<()> {
+        resource.0.borrow_mut().push("close_rejected");
+        Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "controlled native close failure",
+        ))
+    }
+
+    #[test]
+    fn rejected_close_retains_original_failure_and_releases_the_local_reference_once() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let cleanup = NativeCleanupLog::default();
+        let result: Result<(), &str> = {
+            let _resource = WinRtCloseGuard::new(
+                TestResource(log.clone()), reject_close, "TestResource.Close", &cleanup,
+            );
+            Err("original provider failure")
+        };
+        assert_eq!(result, Err("original provider failure"));
+        assert_eq!(*log.borrow(), vec!["close_rejected", "released"]);
+        let report = cleanup.snapshot();
+        assert!(report.has_failure());
+        let payload = report.payload();
+        assert_eq!(payload["primitiveAttempts"], json!(1));
+        assert_eq!(payload["primitiveAcknowledgements"], json!(0));
+        assert_eq!(payload["apiAcknowledged"], json!(false));
+        assert_eq!(payload["errors"][0]["resource"], json!("TestResource.Close"));
+        assert_eq!(payload["errors"][0]["hresult"], json!("0x80004005"));
+        assert!(payload["errors"][0]["message"].as_str().unwrap()
+            .contains("controlled native close failure"));
+        assert_eq!(payload["resourceReleaseVerified"], json!(false));
+    }
+
+    #[test]
+    fn no_native_cleanup_attempt_does_not_claim_acknowledgement() {
+        let report = NativeCleanupLog::default().snapshot();
+        assert!(!report.has_failure());
+        let payload = report.payload();
+        assert_eq!(payload["attempted"], json!(false));
+        assert_eq!(payload["apiAcknowledged"], json!(null));
+        assert_eq!(payload["resourceReleaseVerified"], json!(false));
+    }
+
+    #[test]
+    fn poisoned_cleanup_observation_retains_close_failure_without_panicking_during_drop() {
+        let cleanup = NativeCleanupLog::default();
+        let poison = std::panic::catch_unwind(|| {
+            let _report = cleanup.0.lock().unwrap();
+            panic!("controlled cleanup observer poison");
+        });
+        assert!(poison.is_err());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        drop(WinRtCloseGuard::new(
+            TestResource(log.clone()), reject_close, "TestResource.Close", &cleanup,
+        ));
+        let report = cleanup.snapshot();
+        assert!(report.has_failure());
+        let payload = report.payload();
+        assert_eq!(payload["observationComplete"], json!(false));
+        assert_eq!(payload["apiAcknowledged"], json!(false));
+        assert_eq!(payload["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(*log.borrow(), vec!["close_rejected", "released"]);
     }
 }

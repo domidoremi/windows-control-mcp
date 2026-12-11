@@ -309,6 +309,7 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
                 window.0,
                 visible,
                 Err("controlled WGC unavailable".to_string().into()),
+                NativeCleanupReport::default(),
                 None,
             );
             let mut evidence = match &result {
@@ -422,6 +423,7 @@ fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
         HWND::default(),
         normalize_capture_bounds(0, 0, 2, 2),
         Err(wgc::CaptureError::BudgetExceeded(exceeded)),
+        NativeCleanupReport::default(),
         Some(budget),
     ).unwrap_err();
     assert_eq!(error.code, "budget_exceeded");
@@ -430,6 +432,131 @@ fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
     assert_eq!(error.payload["captureFrameByteCount"], json!(24));
     assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
     assert_eq!(error.payload["captureProduced"], json!(false));
+}
+
+fn controlled_wgc_cleanup(reject_event_removal: bool) -> NativeCleanupReport {
+    let cleanup = crate::providers::winrt::NativeCleanupLog::default();
+    for resource in [
+        "Direct3D11CaptureFrame.Close",
+        "GraphicsCaptureSession.Close",
+        "Direct3D11CaptureFramePool.Close",
+        "IDirect3DDevice.Close",
+    ] {
+        cleanup.record(resource, Ok(()));
+    }
+    cleanup.record(
+        "Direct3D11CaptureFramePool.RemoveFrameArrived",
+        if reject_event_removal {
+            Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "controlled event removal failure",
+            ))
+        } else {
+            Ok(())
+        },
+    );
+    cleanup.snapshot()
+}
+
+fn controlled_wgc_frame() -> wgc::CapturedFrame {
+    wgc::CapturedFrame {
+        width: 2, height: 2, rgba: vec![255; 16],
+        border_disabled: true, cursor_disabled: true,
+        driver_kind: "controlled", runtime_lifetime: "controlled",
+    }
+}
+
+#[test]
+fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
+    let bounds = normalize_capture_bounds(20, 30, 22, 32);
+    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-wgc-cleanup-{}.png", crate::result::trace_id(),
+    )));
+    assert!(!output.0.exists());
+    let memory_error = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), None,
+    ).unwrap_err();
+    let file_error = capture_window_background_from_wgc_result(
+        HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
+    ).err().unwrap();
+    assert!(!output.0.exists());
+    for error in [memory_error, file_error] {
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["route"], json!("wgc-d3d11"));
+        assert_eq!(error.payload["captureProduced"], json!(true));
+        assert_eq!(error.payload["captureFrameReadbackCompleted"], json!(true));
+        assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        assert_eq!(error.payload["captureReliable"], json!(false));
+        assert_eq!(error.payload["printWindowFallbackAttempted"], json!(false));
+        assert_eq!(error.payload["observationCompleted"], json!(false));
+        assert_eq!(error.payload["wgcCleanup"]["primitiveAttempts"], json!(5));
+        assert_eq!(error.payload["wgcCleanup"]["primitiveAcknowledgements"], json!(4));
+        assert_eq!(error.payload["wgcCleanup"]["apiAcknowledged"], json!(false));
+        assert_eq!(error.payload["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        assert_eq!(
+            error.payload["wgcCleanup"]["errors"][0]["resource"],
+            json!("Direct3D11CaptureFramePool.RemoveFrameArrived"),
+        );
+        assert_eq!(error.payload["wgcCleanup"]["errors"][0]["hresult"], json!("0x80004005"));
+    }
+}
+
+#[test]
+fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
+    let bounds = normalize_capture_bounds(0, 0, 2, 2);
+    let native = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Err("original controlled capture failure".to_string().into()),
+        controlled_wgc_cleanup(true), None,
+    ).unwrap_err();
+    assert_eq!(native.message, "original controlled capture failure");
+    assert_eq!(native.payload["wgcError"], json!("original controlled capture failure"));
+    let budget = FrameByteBudget::new(16);
+    let exceeded = budget.validate(3, 2, "wgc_frame_content_size").unwrap_err();
+    let mut budget_error = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Err(wgc::CaptureError::BudgetExceeded(exceeded)),
+        controlled_wgc_cleanup(true), Some(budget),
+    ).unwrap_err();
+    attach_memory_capture_failure(
+        &mut budget_error, Some(true), Some(false),
+        SessionObservation { foreground_preserved: None, cursor_preserved: Some(false) },
+    );
+    assert_eq!(budget_error.code, "budget_exceeded");
+    assert_eq!(budget_error.payload["captureStage"], json!("wgc_frame_content_size"));
+    assert_eq!(budget_error.payload["degradedReason"], json!("capture_frame_budget_exceeded"));
+    assert_eq!(budget_error.payload["captureFrameByteCount"], json!(24));
+    assert_eq!(budget_error.payload["captureFrameByteBudget"], json!(16));
+    assert_eq!(budget_error.payload["wgcCleanupFailed"], json!(true));
+    assert_eq!(budget_error.payload["captureFrameReadbackCompleted"], json!(false));
+    assert_eq!(budget_error.payload["captureOutputDelivered"], json!(false));
+    assert_eq!(budget_error.payload["printWindowFallbackAttempted"], json!(false));
+    assert_eq!(budget_error.payload["windowStateChanged"], json!(true));
+    assert_eq!(budget_error.payload["foregroundPreserved"], json!(null));
+    assert_eq!(budget_error.payload["cursorPreserved"], json!(false));
+    assert_eq!(budget_error.payload["backgroundSafe"], json!(false));
+}
+
+#[test]
+fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_release() {
+    let bounds = normalize_capture_bounds(20, 30, 22, 32);
+    let frame = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), None,
+    ).unwrap();
+    let evidence = frame.capture_evidence();
+    assert_eq!(evidence["wgcCleanup"]["primitiveAttempts"], json!(5));
+    assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
+    assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+    assert_eq!(evidence["foregroundPreserved"], json!(null));
+    assert_eq!(evidence["backgroundSafe"], json!(false));
+    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-wgc-cleanup-ack-{}.png", crate::result::trace_id(),
+    )));
+    let outcome = capture_window_background_from_wgc_result(
+        HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
+    ).unwrap();
+    let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.rgba, vec![255; 16]);
+    assert_eq!(outcome.wgc_cleanup.unwrap()["apiAcknowledged"], json!(true));
 }
 
 #[test]
@@ -462,6 +589,7 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
         window.0,
         visible,
         Err("controlled WGC unavailable".to_string().into()),
+        NativeCleanupReport::default(),
         Some(FrameByteBudget::new(16)),
     ).unwrap_err();
     let observation = SessionSnapshot::capture().observation_since(before);
@@ -498,7 +626,8 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
             window.0,
             visible,
             &output.0,
-            Err("controlled WGC unavailable".to_string()),
+            Err("controlled WGC unavailable".to_string().into()),
+            NativeCleanupReport::default(),
         )
         .unwrap();
         let image =

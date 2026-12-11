@@ -1505,6 +1505,7 @@ mod tests {
         screenshot::InMemoryFrame {
             route: "wgc-d3d11", degraded_reason: None, wgc_error: None,
             wgc_runtime_lifetime: None,
+            wgc_cleanup: None,
             width, height, left: 0, top: 0, rgba: color.repeat((width * height) as usize),
             all_black: false,
             session_observation: window::SessionObservation::default(),

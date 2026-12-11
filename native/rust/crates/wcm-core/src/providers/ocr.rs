@@ -208,7 +208,10 @@ mod imp {
     };
     use crate::providers::ProviderError;
     use crate::providers::screenshot::capture_window_rgba;
-    use crate::providers::winrt::{WinRtApartmentGuard, WinRtCloseGuard};
+    use crate::providers::window::SessionObservation;
+    use crate::providers::winrt::{
+        NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard,
+    };
     use crate::result::trace_id;
     use crate::types::JsonObject;
 
@@ -265,6 +268,84 @@ mod imp {
         height: u32,
         language_tag: Option<&str>,
     ) -> Result<OcrFrameResult, ProviderError> {
+        recognize_rgba_buffer_with_cleanup(rgba, width, height, language_tag)
+            .map(|(result, _)| result)
+    }
+
+    fn recognize_rgba_buffer_with_cleanup(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        language_tag: Option<&str>,
+    ) -> Result<(OcrFrameResult, JsonObject), ProviderError> {
+        let cleanup = NativeCleanupLog::default();
+        let result = recognize_rgba_buffer_dispatch(rgba, width, height, language_tag, &cleanup);
+        // All resource guards have left the dispatch scope before cleanup is sampled.
+        complete_ocr_recognition(result, cleanup.snapshot())
+    }
+
+    fn complete_ocr_recognition(
+        result: Result<OcrFrameResult, ProviderError>,
+        cleanup: NativeCleanupReport,
+    ) -> Result<(OcrFrameResult, JsonObject), ProviderError> {
+        let cleanup_failed = cleanup.has_failure();
+        let cleanup_payload = cleanup.payload();
+        match result {
+            Err(mut err) => {
+                err.payload.insert("ocrCleanup".to_string(), Value::Object(cleanup_payload));
+                err.payload.entry("ocrRecognitionCompleted".to_string()).or_insert(json!(false));
+                err.payload.entry("ocrResultDelivered".to_string()).or_insert(json!(false));
+                Err(err)
+            }
+            Ok(_) if cleanup_failed => {
+                let mut err = ProviderError::unavailable(
+                    "OCR recognition completed, but native cleanup failed or could not be observed.",
+                );
+                err.payload.insert("ocrCleanup".to_string(), Value::Object(cleanup_payload));
+                err.payload.insert("ocrRecognitionCompleted".to_string(), json!(true));
+                err.payload.insert("ocrResultDelivered".to_string(), json!(false));
+                err.payload.insert("observationCompleted".to_string(), json!(false));
+                err.payload.insert("observationStatus".to_string(), json!("unavailable"));
+                err.payload.insert("degradedReason".to_string(), json!("ocr_native_cleanup_failed"));
+                Err(err)
+            }
+            Ok(result) => Ok((result, cleanup_payload)),
+        }
+    }
+
+    fn attach_ocr_recognition_evidence(payload: &mut JsonObject, cleanup: &JsonObject) {
+        payload.insert("ocrCleanup".to_string(), Value::Object(cleanup.clone()));
+        payload.insert("ocrRecognitionCompleted".to_string(), json!(true));
+        payload.insert("ocrResultDelivered".to_string(), json!(true));
+    }
+
+    fn attach_ocr_session_observation(
+        payload: &mut JsonObject,
+        observation: SessionObservation,
+        route_safe: bool,
+    ) {
+        let preserved = |key: &str, outer: Option<bool>| match payload.get(key) {
+            None => outer,
+            Some(inner) => match (inner.as_bool(), outer) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+        };
+        let observation = SessionObservation {
+            foreground_preserved: preserved("foregroundPreserved", observation.foreground_preserved),
+            cursor_preserved: preserved("cursorPreserved", observation.cursor_preserved),
+        };
+        observation.attach(payload, route_safe);
+    }
+
+    fn recognize_rgba_buffer_dispatch(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        language_tag: Option<&str>,
+        cleanup: &NativeCleanupLog,
+    ) -> Result<OcrFrameResult, ProviderError> {
         if width == 0 || height == 0 || rgba.len() < (width as usize).saturating_mul(height as usize).saturating_mul(4) {
             return Err(ProviderError::unavailable("Invalid RGBA frame buffer for OCR."));
         }
@@ -275,7 +356,7 @@ mod imp {
         let bgra = rgba_to_bgra(rgba);
         let writer = DataWriter::new()
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::new failed: {e}")))?;
-        let writer = WinRtCloseGuard::new(writer, DataWriter::Close);
+        let writer = WinRtCloseGuard::new(writer, DataWriter::Close, "DataWriter.Close", cleanup);
         writer
             .WriteBytes(&bgra)
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::WriteBytes failed: {e}")))?;
@@ -290,7 +371,7 @@ mod imp {
             height as i32,
         )
         .map_err(|e| ProviderError::unavailable(format!("SoftwareBitmap creation failed: {e}")))?;
-        let bitmap = WinRtCloseGuard::new(bitmap, SoftwareBitmap::Close);
+        let bitmap = WinRtCloseGuard::new(bitmap, SoftwareBitmap::Close, "SoftwareBitmap.Close", cleanup);
 
         let op = engine
             .RecognizeAsync(&*bitmap)
@@ -394,9 +475,9 @@ mod imp {
             }
         };
         let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
-        observation.attach(payload, route_safe);
+        attach_ocr_session_observation(payload, observation, route_safe);
         if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
-            observation.attach(target, route_safe);
+            attach_ocr_session_observation(target, observation, route_safe);
         }
         result
     }
@@ -441,9 +522,13 @@ mod imp {
             .unwrap_or(0) as usize;
 
         let frame = capture_window_rgba(window_hash)?;
-        let ocr = recognize_rgba_buffer(&frame.rgba, frame.width, frame.height, language)
+        let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, frame.width, frame.height, language)
             .map_err(|mut err| {
-                frame.attach_capture_evidence(&mut err.payload);
+                let mut capture_evidence = JsonObject::new();
+                frame.attach_capture_evidence(&mut capture_evidence);
+                for (key, value) in capture_evidence {
+                    err.payload.entry(key).or_insert(value);
+                }
                 err
             })?;
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
@@ -453,6 +538,7 @@ mod imp {
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
             frame.attach_capture_evidence(&mut payload);
+            attach_ocr_recognition_evidence(&mut payload, &cleanup);
             payload.insert("observationCompleted".to_string(), json!(true));
             payload.insert("observationStatus".to_string(), json!("not_found"));
             payload.insert("language".to_string(), json!(ocr.language));
@@ -484,6 +570,7 @@ mod imp {
         target.insert("score".to_string(), json!(chosen.score));
         target.insert("language".to_string(), json!(ocr.language));
         frame.attach_capture_evidence(&mut target);
+        attach_ocr_recognition_evidence(&mut target, &cleanup);
         target.insert("bounds".to_string(), Value::Object(screen_rect.to_bounds_object()));
         target.insert(
             "frameBounds".to_string(),
@@ -495,6 +582,7 @@ mod imp {
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("route".to_string(), json!("winrt-ocr"));
         frame.attach_capture_evidence(&mut out);
+        attach_ocr_recognition_evidence(&mut out, &cleanup);
         out.insert("observationCompleted".to_string(), json!(true));
         out.insert("observationStatus".to_string(), json!("found"));
         out.insert("language".to_string(), json!(ocr.language));
@@ -502,6 +590,146 @@ mod imp {
         out.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
         out.insert("target".to_string(), Value::Object(target));
         Ok(out)
+    }
+
+    #[cfg(test)]
+    mod cleanup_tests {
+        use super::*;
+
+        fn acknowledge_close(_: &()) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn reject_close(_: &()) -> windows::core::Result<()> {
+            Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "synthetic OCR close refusal",
+            ))
+        }
+
+        fn sample_recognition() -> OcrFrameResult {
+            OcrFrameResult {
+                language: "en-US".to_string(),
+                full_text: "Save".to_string(),
+                lines: Vec::new(),
+            }
+        }
+
+        fn complete_with_fake_closes(
+            recognition: Result<OcrFrameResult, ProviderError>,
+            reject_bitmap: bool,
+        ) -> Result<(OcrFrameResult, JsonObject), ProviderError> {
+            let cleanup = NativeCleanupLog::default();
+            let result = {
+                let _writer = WinRtCloseGuard::new(
+                    (), acknowledge_close, "DataWriter.Close", &cleanup,
+                );
+                let bitmap_close: fn(&()) -> windows::core::Result<()> = if reject_bitmap {
+                    reject_close
+                } else {
+                    acknowledge_close
+                };
+                let _bitmap = WinRtCloseGuard::new(
+                    (), bitmap_close, "SoftwareBitmap.Close", &cleanup,
+                );
+                recognition
+            };
+            complete_ocr_recognition(result, cleanup.snapshot())
+        }
+
+        #[test]
+        fn original_ocr_error_retains_cleanup_failure_and_session_evidence() {
+            let mut original = ProviderError::unavailable("original OCR read failure");
+            original.payload.insert("captureRoute".to_string(), json!("printwindow"));
+            original.payload.insert("wgcCleanup".to_string(), json!({
+                "apiAcknowledged": true,
+                "resourceReleaseVerified": false,
+            }));
+            original.payload.insert("foregroundPreserved".to_string(), json!(false));
+            original.payload.insert("cursorPreserved".to_string(), Value::Null);
+            original.payload.insert("backgroundSafe".to_string(), json!(false));
+            original.payload.insert("observationStatus".to_string(), json!("unavailable"));
+            let expected = original.clone();
+
+            let mut err = complete_with_fake_closes(Err(original), true).unwrap_err();
+            assert_eq!(err.code, expected.code);
+            assert_eq!(err.message, expected.message);
+            for (key, value) in expected.payload {
+                assert_eq!(err.payload.get(&key), Some(&value), "{key}");
+            }
+            assert_eq!(err.payload["ocrRecognitionCompleted"], json!(false));
+            assert_eq!(err.payload["ocrResultDelivered"], json!(false));
+            let cleanup = &err.payload["ocrCleanup"];
+            assert_eq!(cleanup["primitiveAttempts"], json!(2));
+            assert_eq!(cleanup["primitiveAcknowledgements"], json!(1));
+            assert_eq!(cleanup["apiAcknowledged"], json!(false));
+            assert_eq!(cleanup["errors"][0]["resource"], json!("SoftwareBitmap.Close"));
+            assert_eq!(cleanup["errors"][0]["hresult"], json!("0x80004005"));
+            assert_eq!(cleanup["resourceReleaseVerified"], json!(false));
+
+            attach_ocr_session_observation(
+                &mut err.payload,
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+                true,
+            );
+            assert_eq!(err.payload["foregroundPreserved"], json!(false));
+            assert_eq!(err.payload["cursorPreserved"], Value::Null);
+            assert_eq!(err.payload["backgroundSafe"], json!(false));
+        }
+
+        #[test]
+        fn completed_recognition_with_rejected_close_is_not_delivered() {
+            let err = complete_with_fake_closes(Ok(sample_recognition()), true).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["ocrRecognitionCompleted"], json!(true));
+            assert_eq!(err.payload["ocrResultDelivered"], json!(false));
+            assert_eq!(err.payload["observationCompleted"], json!(false));
+            assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(err.payload["degradedReason"], json!("ocr_native_cleanup_failed"));
+            assert_eq!(err.payload["ocrCleanup"]["apiAcknowledged"], json!(false));
+            assert_eq!(err.payload["ocrCleanup"]["resourceReleaseVerified"], json!(false));
+            assert!(!err.payload.contains_key("target"));
+            assert!(!err.payload.contains_key("captureOutputDelivered"));
+        }
+
+        #[test]
+        fn acknowledged_cleanup_delivers_recognition_without_verifying_release() {
+            let (recognition, cleanup) =
+                complete_with_fake_closes(Ok(sample_recognition()), false).unwrap();
+            assert_eq!(recognition, sample_recognition());
+            assert_eq!(cleanup["primitiveAttempts"], json!(2));
+            assert_eq!(cleanup["primitiveAcknowledgements"], json!(2));
+            assert_eq!(cleanup["apiAcknowledged"], json!(true));
+            assert_eq!(cleanup["observationComplete"], json!(true));
+            assert_eq!(cleanup["resourceReleaseVerified"], json!(false));
+            assert_eq!(cleanup["verificationScope"], json!("native_cleanup_api_acknowledgements"));
+            assert_eq!(cleanup["errors"], json!([]));
+
+            let mut payload = JsonObject::new();
+            let wgc_cleanup = json!({"apiAcknowledged": null, "resourceReleaseVerified": false});
+            payload.insert("wgcCleanup".to_string(), wgc_cleanup.clone());
+            payload.insert("foregroundPreserved".to_string(), Value::Null);
+            attach_ocr_recognition_evidence(&mut payload, &cleanup);
+            assert_eq!(payload["ocrCleanup"], Value::Object(cleanup));
+            assert_eq!(payload["ocrRecognitionCompleted"], json!(true));
+            assert_eq!(payload["ocrResultDelivered"], json!(true));
+            assert_eq!(payload["wgcCleanup"], wgc_cleanup);
+
+            attach_ocr_session_observation(
+                &mut payload,
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+                true,
+            );
+            assert_eq!(payload["foregroundPreserved"], Value::Null);
+            assert_eq!(payload["cursorPreserved"], json!(true));
+            assert_eq!(payload["backgroundSafe"], json!(false));
+        }
     }
 }
 

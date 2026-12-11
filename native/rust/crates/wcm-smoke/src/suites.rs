@@ -667,6 +667,13 @@ fn retained_desktop_content(content: &Value) -> Value {
         "wakeError",
         "wgcError",
         "wgcRuntimeLifetime",
+        "wgcCleanup",
+        "wgcCleanupFailed",
+        "captureAttempted",
+        "captureProduced",
+        "captureFrameReadbackCompleted",
+        "captureOutputDelivered",
+        "printWindowFallbackAttempted",
         "captureStage",
         "captureOutputCompleted",
         "pngReadAttempted",
@@ -1047,6 +1054,26 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_details_retain_cleanup_and_withheld_delivery_without_including_pixel_data() {
+        let evidence = json!({
+            "route": "wgc-d3d11", "captureReliable": false,
+            "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+            "wgcCleanupFailed": true, "captureAttempted": true, "captureProduced": true,
+            "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
+            "printWindowFallbackAttempted": false,
+            "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
+        });
+        let mut data = evidence.clone();
+        data["pngBase64"] = json!("must not be retained");
+        let content = json!({"ok":false, "data":data, "evidence":evidence});
+        let retained = retained_desktop_content(&content);
+        for section in ["data", "evidence"] {
+            assert_eq!(retained[section], content["evidence"]);
+            assert!(retained[section].get("pngBase64").is_none());
+        }
+    }
 
     #[test]
     fn initialization_records_the_server_version_without_substituting_the_client_version() {

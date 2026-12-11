@@ -2455,6 +2455,33 @@ mod tests {
         assert_eq!(result["data"]["lastObservation"]["observationStatus"], json!("not_found"));
     }
 
+    #[test]
+    fn wait_for_retains_native_cleanup_without_promoting_session_or_action_verification() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let payload = json!({
+            "observationCompleted": true, "observationStatus": "not_found",
+            "wgcCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
+            "ocrCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
+            "ocrRecognitionCompleted": true, "ocrResultDelivered": true,
+            "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
+        });
+        let result = runtime.wait_for_matched(
+            &tool, now_ms(), "text_absent", 1, Instant::now(), payload.as_object().unwrap().clone(),
+        );
+        for destination in ["data", "evidence"] {
+            assert_eq!(result[destination]["wgcCleanup"], payload["wgcCleanup"]);
+            assert_eq!(result[destination]["ocrCleanup"], payload["ocrCleanup"]);
+            assert_eq!(result[destination]["ocrRecognitionCompleted"], json!(true));
+            assert_eq!(result[destination]["ocrResultDelivered"], json!(true));
+            assert_eq!(result[destination]["foregroundPreserved"], json!(null));
+            assert_eq!(result[destination]["cursorPreserved"], json!(false));
+            assert_eq!(result[destination]["backgroundSafe"], json!(false));
+            assert_eq!(result[destination]["conditionVerified"], json!(true));
+            assert_eq!(result[destination]["verified"], json!(false));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn requested_frame_failure_is_returned_and_buffered_without_cached_retries() {
@@ -2501,6 +2528,7 @@ mod tests {
         let baseline = screenshot::InMemoryFrame {
             route: "test-frame", degraded_reason: Some("test-fallback"), wgc_error: Some("test WGC error".to_string()),
             wgc_runtime_lifetime: None,
+            wgc_cleanup: None,
             width: 1, height: 1, left: 0, top: 0, rgba: vec![255; 4], all_black: false,
             session_observation: window::SessionObservation::default(),
             window_minimized_before: Some(false), window_minimized_after: Some(false),
