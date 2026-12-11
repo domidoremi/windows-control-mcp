@@ -59,6 +59,7 @@ mod windows_test {
     const EDIT_INITIAL: &str = "Initial owned text";
     const EDIT_VALUE: &str = "Owned value 中文";
     const READ_ONLY_VALUE: &str = "Read-only owned text";
+    const LIST_NAME: &str = "Item 02";
     const SELECTED_INDEX: isize = 2;
 
     fn call(runtime: &Runtime, args: Value) -> Value {
@@ -369,6 +370,22 @@ mod windows_test {
             .iter()
             .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80)
             .count();
+        let root_found = good(
+            &runtime,
+            json!({
+                "action":"find","sessionId":id,"windowHandleHash":hash,
+                "selectors":{"controlType":"Window","name":TITLE}
+            }),
+        );
+        assert_eq!(
+            root_found["data"]["workerResult"]["target"]["name"],
+            json!(TITLE),
+            "General UIA find must continue to include its window root."
+        );
+        assert_eq!(
+            root_found["data"]["workerResult"]["target"]["windowHandleHash"],
+            json!(hash)
+        );
         let found = good(
             &runtime,
             json!({
@@ -446,7 +463,13 @@ mod windows_test {
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
         );
-        assert_eq!(stable["data"]["visualChangeObserved"], json!(false));
+        assert_eq!(
+            stable["data"]["visualChangeObserved"],
+            json!(false),
+            "An unchanged fixture must retain its frame hash: before={}, after={}.",
+            second["data"]["workerResult"]["frameHash"],
+            stable["data"]["workerResult"]["frameHash"],
+        );
         assert_eq!(
             stable["data"]["observationStatus"],
             json!("no_change_observed")
@@ -577,8 +600,13 @@ mod windows_test {
             &runtime,
             json!({
                 "action":"find","sessionId":id,"windowHandleHash":hash,
-                "selectors":{"controlType":"List","automationId":LIST_ID.to_string()}
+                "selectors":{"controlType":"List","automationId":LIST_ID.to_string(),"name":LIST_NAME}
             }),
+        );
+        assert_eq!(
+            list_found["data"]["workerResult"]["target"]["name"],
+            json!(LIST_NAME),
+            "The controlled container must have the same Name as its exact child."
         );
         let list_selectors = json!({
             "controlType":"List","automationId":LIST_ID.to_string(),
@@ -606,6 +634,10 @@ mod windows_test {
             selected["data"]["workerResult"]["selectionMatchMode"],
             json!("container-exact-name")
         );
+        assert_eq!(
+            selected["data"]["workerResult"]["selectionSearchScope"],
+            json!("descendants")
+        );
         let selection_frame = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
@@ -631,6 +663,10 @@ mod windows_test {
         assert_eq!(
             missing_selection["evidence"]["workerResult"]["selectionMatchMode"],
             json!("container-exact-name")
+        );
+        assert_eq!(
+            missing_selection["evidence"]["workerResult"]["selectionSearchScope"],
+            json!("descendants")
         );
         let selection_after_missing = desktop.list_state(hwnd, fixture_pid);
         assert_eq!(selection_after_missing, selection_after);
@@ -693,6 +729,44 @@ mod windows_test {
             failed_semantic_stable["data"]["visualChangeObserved"],
             json!(false)
         );
+        let direct_found = good(
+            &runtime,
+            json!({
+                "action":"find","sessionId":id,"windowHandleHash":hash,
+                "selectors":{"controlType":"ListItem","name":"Item 03"}
+            }),
+        );
+        let direct_selected = good(
+            &runtime,
+            json!({
+                "action":"interact","sessionId":id,"windowHandleHash":hash,
+                "operation":"select","text":"Item 03","selectors":{
+                    "controlType":"ListItem","name":"Item 03",
+                    "runtimeIdHash":direct_found["data"]["workerResult"]["target"]["runtimeIdHash"]
+                }
+            }),
+        );
+        assert_eq!(direct_selected["data"]["dispatched"], json!(true));
+        assert_eq!(direct_selected["data"]["verified"], json!(false));
+        assert_eq!(
+            direct_selected["data"]["workerResult"]["selectionMatchMode"],
+            json!("direct-target")
+        );
+        assert_eq!(
+            direct_selected["data"]["workerResult"]["selectionSearchScope"],
+            json!("element")
+        );
+        let direct_selection_after = desktop.list_state(hwnd, fixture_pid);
+        assert_eq!(direct_selection_after.0, 3);
+        let direct_selection_frame = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(
+            direct_selection_frame["data"]["observationCompleted"],
+            json!(true)
+        );
+        assert!(direct_selection_frame["data"]["visualChangeObserved"].is_boolean());
         desktop.close();
         let closed = good(&runtime, json!({"action":"close","sessionId":id}));
         assert_eq!(closed["data"]["closed"], json!(true));
@@ -709,6 +783,8 @@ mod windows_test {
         let mut cursor_after = POINT::default();
         unsafe { GetCursorPos(&mut cursor_after) }.unwrap();
         let semantic_checks = json!({
+            "generalFindWindowRootName":root_found["data"]["workerResult"]["target"]["name"],
+            "generalFindWindowRootObserved":root_found["data"]["workerResult"]["target"]["windowHandleHash"] == json!(hash),
             "setValue":semantic_evidence(&set_value),
             "setValueObservedText":written_value,
             "setValueChangeObserved":initial_value != written_value,
@@ -717,7 +793,9 @@ mod windows_test {
             "clearValueChangeObserved":written_value != cleared_value,
             "clearValueExpectedResultVerified":cleared_value.is_empty(),
             "select":semantic_evidence(&selected),
+            "selectionContainerName":list_found["data"]["workerResult"]["target"]["name"],
             "selectionMatchMode":selected["data"]["workerResult"]["selectionMatchMode"],
+            "selectionSearchScope":selected["data"]["workerResult"]["selectionSearchScope"],
             "selectionIndexBefore":selection_before.0,"selectionIndexAfter":selection_after.0,
             "selectionChangeObserved":selection_before.0 != selection_after.0,
             "selectionExpectedResultVerified":selection_after.0 == SELECTED_INDEX,
@@ -725,6 +803,7 @@ mod windows_test {
             "missingSelection":semantic_evidence(&missing_selection),
             "missingSelectionCode":missing_selection["error"]["code"],
             "missingSelectionMatchMode":missing_selection["evidence"]["workerResult"]["selectionMatchMode"],
+            "missingSelectionSearchScope":missing_selection["evidence"]["workerResult"]["selectionSearchScope"],
             "missingSelectionIndexAfter":selection_after_missing.0,
             "missingSelectionPreservedState":selection_after_missing == selection_after,
             "missingSelectionStableFrameChangeObserved":missing_selection_stable["data"]["visualChangeObserved"],
@@ -737,6 +816,12 @@ mod windows_test {
             "readOnlyFailureCode":read_only_failure["error"]["code"],
             "readOnlyValuePreserved":read_only_before == read_only_after,
             "failedSemanticStableFrameChangeObserved":failed_semantic_stable["data"]["visualChangeObserved"],
+            "directSelect":semantic_evidence(&direct_selected),
+            "directSelectionMatchMode":direct_selected["data"]["workerResult"]["selectionMatchMode"],
+            "directSelectionSearchScope":direct_selected["data"]["workerResult"]["selectionSearchScope"],
+            "directSelectionIndexAfter":direct_selection_after.0,
+            "directSelectionExpectedResultVerified":direct_selection_after.0 == 3,
+            "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
         println!(
             "owned-worker-ipc-acceptance={}",
@@ -909,6 +994,25 @@ mod windows_test {
             }
             .unwrap();
         }
+        let label_class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let list_name: Vec<u16> = LIST_NAME.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR(label_class.as_ptr()),
+                PCWSTR(list_name.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                180,
+                60,
+                140,
+                12,
+                Some(hwnd),
+                Some(HMENU(81usize as *mut _)),
+                None,
+                None,
+            )
+        }
+        .unwrap();
         let list_class: Vec<u16> = "LISTBOX".encode_utf16().chain(Some(0)).collect();
         let list = unsafe {
             CreateWindowExW(

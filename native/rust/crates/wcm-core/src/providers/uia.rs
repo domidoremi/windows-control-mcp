@@ -474,10 +474,26 @@ mod imp {
         })
     }
 
+    #[derive(Clone, Copy)]
+    enum UiaSearchScope {
+        Subtree,
+        Descendants,
+    }
+
+    impl UiaSearchScope {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Subtree => "subtree",
+                Self::Descendants => "descendants",
+            }
+        }
+    }
+
     fn walk_and_find(
         walker: &IUIAutomationTreeWalker,
         root: IUIAutomationElement,
         query: &UiaQuery<'_>,
+        scope: UiaSearchScope,
         deadline: Instant,
     ) -> WalkOutcome {
         let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
@@ -502,11 +518,15 @@ mod imp {
             visited += 1;
             max_depth_reached = max_depth_reached.max(depth);
 
-            let matched = match query.matches(&node) {
-                Ok(matched) => matched,
-                Err(err) => {
-                    read_error = Some(err);
-                    break;
+            let matched = if depth == 0 && matches!(scope, UiaSearchScope::Descendants) {
+                false
+            } else {
+                match query.matches(&node) {
+                    Ok(matched) => matched,
+                    Err(err) => {
+                        read_error = Some(err);
+                        break;
+                    }
                 }
             };
             if matched {
@@ -586,7 +606,9 @@ mod imp {
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
         let deadline = started + Duration::from_millis(timeout_ms.clamp(50, 5000));
-        let mut outcome = walk_and_find(&walker, root, &query, deadline);
+        let mut outcome = walk_and_find(
+            &walker, root, &query, UiaSearchScope::Subtree, deadline,
+        );
         if let Some(error) = &outcome.read_error {
             let mut error = error.clone();
             outcome.insert_evidence(&mut error.payload);
@@ -956,6 +978,18 @@ mod imp {
         Ok(unsafe { BSTR::from_raw(raw) })
     }
 
+    fn selection_error(
+        code: &str,
+        message: impl Into<String>,
+        match_mode: &'static str,
+        search_scope: &'static str,
+    ) -> ProviderError {
+        let mut error = uia_error(code, message, "select");
+        error.payload.insert("selectionMatchMode".to_string(), json!(match_mode));
+        error.payload.insert("selectionSearchScope".to_string(), json!(search_scope));
+        error
+    }
+
     pub fn uia_select(
         target: &JsonObject,
         value: &str,
@@ -976,17 +1010,18 @@ mod imp {
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "select", timeout_ms)?;
 
-        let selection_match_mode = if let Ok(sel) = unsafe {
+        let (selection_match_mode, selection_search_scope) = if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
             dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
-                uia_error(
+                selection_error(
                     "intrusive_fallback_required",
                     format!("SelectionItemPattern.Select failed: {e}"),
-                    "select",
+                    "direct-target",
+                    "element",
                 )
             }))?;
-            "direct-target"
+            ("direct-target", "element")
         } else {
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
@@ -1021,17 +1056,15 @@ mod imp {
             let mut q = UiaQuery::from_object(&child_query);
             q.name = Some(value);
             q.exact_name = true;
+            let search_scope = UiaSearchScope::Descendants;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5000));
-            let mut outcome = walk_and_find(&walker, el, &q, deadline);
+            let mut outcome = walk_and_find(&walker, el, &q, search_scope, deadline);
             let Some(item_el) = outcome.found.take() else {
-                let mut err = uia_error(
+                let mut err = selection_error(
                     "target_not_found",
                     format!("No selectable child item exactly matched '{value}'."),
-                    "select",
-                );
-                err.payload.insert(
-                    "selectionMatchMode".to_string(),
-                    json!("container-exact-name"),
+                    "container-exact-name",
+                    search_scope.as_str(),
                 );
                 outcome.insert_evidence(&mut err.payload);
                 return Err(err);
@@ -1041,20 +1074,22 @@ mod imp {
                     .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             }
             .map_err(|_| {
-                uia_error(
+                selection_error(
                     "intrusive_fallback_required",
                     "Matched UIA child item does not expose SelectionItemPattern.",
-                    "select",
+                    "container-exact-name",
+                    search_scope.as_str(),
                 )
             })?;
             dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
-                uia_error(
+                selection_error(
                     "intrusive_fallback_required",
                     format!("SelectionItemPattern.Select failed: {e}"),
-                    "select",
+                    "container-exact-name",
+                    search_scope.as_str(),
                 )
             }))?;
-            "container-exact-name"
+            ("container-exact-name", search_scope.as_str())
         };
 
         let mut out = JsonObject::new();
@@ -1065,6 +1100,7 @@ mod imp {
         out.insert("action".to_string(), json!("select"));
         out.insert("pattern".to_string(), json!("SelectionItemPattern"));
         out.insert("selectionMatchMode".to_string(), json!(selection_match_mode));
+        out.insert("selectionSearchScope".to_string(), json!(selection_search_scope));
         out.insert("valueLength".to_string(), json!(value.len()));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
