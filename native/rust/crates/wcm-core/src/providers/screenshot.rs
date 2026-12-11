@@ -1,5 +1,6 @@
 /// Policy for handling minimized windows during background screenshot capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MinimizedStrategy {
     /// Never alter window state; report `minimized_no_frame` cleanly.
     #[default]

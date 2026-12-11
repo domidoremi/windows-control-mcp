@@ -8,6 +8,51 @@ fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, Provide
 }
 
 #[test]
+fn owned_native_session_safety_is_not_replaced_by_parent_endpoints() {
+    let preserved = SessionObservation {
+        foreground_preserved: Some(true),
+        cursor_preserved: Some(true),
+    };
+    let mut failed = json!({
+        "backgroundSafe":false, "workerBackgroundSafe":false,
+        "degradedReason":"minimized_wake_failed", "minimizedWakeApplied":true,
+        "wakeForegroundPreserved":null,
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    attach_host_session_observation(&mut failed, preserved, Some(true));
+    assert_eq!(failed["foregroundPreserved"], json!(true));
+    assert_eq!(failed["cursorPreserved"], json!(true));
+    assert_eq!(failed["backgroundSafe"], json!(false));
+    assert_eq!(failed["workerBackgroundSafe"], json!(false));
+    assert_eq!(failed["minimizedWakeApplied"], json!(true));
+    assert_eq!(failed["degradedReason"], json!("minimized_wake_failed"));
+    for (native_safe, observation, caller, expected) in [
+        (Some(true), preserved, Some(true), true),
+        (None, preserved, Some(true), true),
+        (Some(true), preserved, None, false),
+        (Some(true), SessionObservation::default(), Some(true), false),
+        (
+            Some(true),
+            SessionObservation {
+                foreground_preserved: Some(false),
+                ..preserved
+            },
+            Some(true),
+            false,
+        ),
+    ] {
+        let mut data = JsonObject::new();
+        if let Some(safe) = native_safe {
+            data.insert("backgroundSafe".to_string(), json!(safe));
+        }
+        attach_host_session_observation(&mut data, observation, caller);
+        assert_eq!(data["backgroundSafe"], json!(expected));
+    }
+}
+
+#[test]
 fn isolation_command_line_preserves_argument_boundaries() {
     assert_eq!(
         command_line(

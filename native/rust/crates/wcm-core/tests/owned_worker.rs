@@ -215,6 +215,8 @@ mod windows_test {
             "providerVerified":data["verified"],
             "foregroundPreserved":data["foregroundPreserved"],
             "cursorPreserved":data["cursorPreserved"],
+            "backgroundSafe":data["backgroundSafe"],
+            "workerBackgroundSafe":data["workerBackgroundSafe"],
             "windowStateChanged":data["workerResult"]["windowStateChanged"],
             "preDispatchWindowIdentityVerified":data["preDispatchWindowIdentityVerified"],
             "postDispatchWindowIdentityVerified":data["postDispatchWindowIdentityVerified"],
@@ -521,6 +523,18 @@ mod windows_test {
             failed_capture_evidence["workerResult"]["windowStateChanged"],
             json!(false)
         );
+        assert_eq!(
+            failed_capture_evidence["minimizedStrategy"],
+            json!("report_only")
+        );
+        assert_eq!(
+            failed_capture_evidence["minimizedWakeAttempted"],
+            json!(false)
+        );
+        assert_eq!(failed_capture_evidence["captureAttempted"], json!(true));
+        assert_eq!(failed_capture_evidence["captureProduced"], json!(false));
+        let default_still_minimized = await_minimized(&runtime, &id, &hash, true);
+        assert_eq!(default_still_minimized["minimized"], json!(true));
         let restored_visible_before = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) }.as_bool();
         let restored = await_minimized(&runtime, &id, &hash, false);
         assert_eq!(restored["title"], json!(CLICKED));
@@ -559,6 +573,141 @@ mod windows_test {
             recovery_stable["data"]["visualChangeObserved"],
             json!(false)
         );
+        let explicit_minimize_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
+        let explicit_minimized = await_minimized(&runtime, &id, &hash, true);
+        let explicit_wake = call(
+            &runtime,
+            json!({
+                "action":"capture","sessionId":id,"windowHandleHash":hash,
+                "minimizedStrategy":"background_wake","includePixels":true
+            }),
+        );
+        let wake_succeeded = explicit_wake["ok"] == json!(true);
+        let wake_data = if wake_succeeded {
+            &explicit_wake["data"]
+        } else {
+            &explicit_wake["evidence"]
+        };
+        let wake_native = &wake_data["workerResult"];
+        assert_eq!(wake_data["workerRequestCompleted"], json!(true));
+        assert_eq!(wake_data["verified"], json!(false));
+        assert_eq!(wake_data["minimizedStrategy"], json!("background_wake"));
+        assert_eq!(wake_data["minimizedWakeAttempted"], json!(true));
+        assert_eq!(wake_data["minimizedWakeApplied"], json!(true));
+        assert_eq!(wake_data["wokeFromMinimized"], json!(true));
+        assert_eq!(wake_data["zOrderLowered"], json!(true));
+        assert_eq!(wake_data["windowMinimizedBefore"], json!(true));
+        assert_eq!(wake_data["windowMinimizedAfter"], json!(false));
+        assert_eq!(wake_data["windowStateChanged"], json!(true));
+        assert_eq!(wake_data["foregroundPreserved"], json!(true));
+        assert_eq!(wake_data["cursorPreserved"], json!(true));
+        assert_eq!(
+            wake_native["preDispatchWindowIdentityVerified"],
+            json!(true)
+        );
+        assert_eq!(
+            wake_native["postDispatchWindowIdentityVerified"],
+            json!(true)
+        );
+        assert_eq!(wake_data["dispatched"], json!(false));
+        assert_eq!(wake_data["dispatchPrimitiveAttempts"], json!(0));
+        let mut explicit_wake_green = None;
+        if wake_succeeded {
+            assert_eq!(wake_data["wakeForegroundPreserved"], json!(true));
+            assert_eq!(wake_data["postWakeWindowIdentityVerified"], json!(true));
+            assert_eq!(wake_data["captureAttempted"], json!(true));
+            assert_eq!(wake_data["captureProduced"], json!(true));
+            assert_eq!(wake_data["captureReliable"], json!(true));
+            assert_eq!(wake_data["observationCompleted"], json!(true));
+            let frame = wcm_core::providers::vision::decode_png_bytes(
+                &STANDARD
+                    .decode(wake_native["pngBase64"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let count = frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
+                .count();
+            assert!(count > 32);
+            explicit_wake_green = Some(count);
+        } else {
+            assert_eq!(
+                explicit_wake["error"]["code"],
+                json!("provider_unavailable")
+            );
+            assert_eq!(wake_data["degradedReason"], json!("minimized_wake_failed"));
+            assert_ne!(wake_data["wakeForegroundPreserved"], json!(true));
+            assert_eq!(wake_data["backgroundSafe"], json!(false));
+            assert_eq!(wake_data["workerBackgroundSafe"], json!(false));
+            assert_eq!(wake_data["captureAttempted"], json!(false));
+            assert_eq!(wake_data["captureProduced"], json!(false));
+            assert_eq!(wake_data["captureReliable"], json!(false));
+            assert_eq!(wake_data["observationCompleted"], json!(false));
+            assert_eq!(wake_data["baselineReset"], json!(true));
+            assert_eq!(wake_data["visualChangeObserved"], Value::Null);
+            assert!(wake_native.get("pngBase64").is_none());
+        }
+        let worker_restored = await_minimized(&runtime, &id, &hash, false);
+        assert_eq!(worker_restored["title"], json!(CLICKED));
+        let wake_inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
+        assert_eq!(
+            wake_inspected["data"]["lastOperation"]["action"],
+            json!("capture")
+        );
+        for key in [
+            "minimizedStrategy",
+            "minimizedWakeAttempted",
+            "minimizedWakeApplied",
+            "windowMinimizedBefore",
+            "windowMinimizedAfter",
+            "windowStateChanged",
+            "wakeForegroundPreserved",
+            "captureAttempted",
+            "captureProduced",
+            "captureReliable",
+        ] {
+            assert_eq!(wake_inspected["data"]["lastOperation"][key], wake_data[key]);
+        }
+        if !wake_succeeded {
+            assert_eq!(
+                wake_inspected["data"]["lastOperation"]["errorCode"],
+                explicit_wake["error"]["code"]
+            );
+        }
+        let wake_followup = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        assert_eq!(wake_followup["data"]["observationCompleted"], json!(true));
+        if !wake_succeeded {
+            assert_eq!(
+                wake_followup["data"]["observationStatus"],
+                json!("baseline_established")
+            );
+            assert_eq!(wake_followup["data"]["visualChangeObserved"], Value::Null);
+        }
+        let wake_followup_frame = wcm_core::providers::vision::decode_png_bytes(
+            &STANDARD
+                .decode(
+                    wake_followup["data"]["workerResult"]["pngBase64"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let wake_followup_green = wake_followup_frame
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
+            .count();
+        assert!(wake_followup_green > 32);
         let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
         let initial_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
         assert_eq!(initial_value, EDIT_INITIAL);
@@ -823,6 +972,36 @@ mod windows_test {
             "directSelectionExpectedResultVerified":direct_selection_after.0 == 3,
             "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
+        let wake_checks = json!({
+            "fixtureMinimizeCallIssued":true,
+            "fixtureMinimizePreviouslyVisible":explicit_minimize_visible_before,
+            "fixtureMinimizedObserved":explicit_minimized["minimized"],
+            "captureSucceeded":wake_succeeded,
+            "failureCode":explicit_wake["error"]["code"],
+            "minimizedStrategy":wake_data["minimizedStrategy"],
+            "minimizedWakeAttempted":wake_data["minimizedWakeAttempted"],
+            "minimizedWakeApplied":wake_data["minimizedWakeApplied"],
+            "windowMinimizedBefore":wake_data["windowMinimizedBefore"],
+            "windowMinimizedAfter":wake_data["windowMinimizedAfter"],
+            "windowStateChanged":wake_data["windowStateChanged"],
+            "windowRestoreExpectedResultVerified":worker_restored["minimized"] == json!(false),
+            "wakeForegroundPreserved":wake_data["wakeForegroundPreserved"],
+            "zOrderLowered":wake_data["zOrderLowered"],
+            "captureAttempted":wake_data["captureAttempted"],
+            "captureProduced":wake_data["captureProduced"],
+            "captureReliable":wake_data["captureReliable"],
+            "captureRoute":wake_data["captureRoute"],
+            "explicitFrameExpectedMarkerVerified":explicit_wake_green.map(|count| count > 32),
+            "workerBackgroundSafe":wake_data["workerBackgroundSafe"],
+            "backgroundSafe":wake_data["backgroundSafe"],
+            "foregroundPreserved":wake_data["foregroundPreserved"],
+            "cursorPreserved":wake_data["cursorPreserved"],
+            "baselineReset":wake_data["baselineReset"],
+            "followupBaselineStatus":wake_followup["data"]["observationStatus"],
+            "followupVisualChangeObserved":wake_followup["data"]["visualChangeObserved"],
+            "followupExpectedMarkerVerified":wake_followup_green > 32,
+            "lastOperationStateRetained":true,
+        });
         println!(
             "owned-worker-ipc-acceptance={}",
             json!({
@@ -850,6 +1029,7 @@ mod windows_test {
                 "recoveryStableFrameChangeObserved":recovery_stable["data"]["visualChangeObserved"],
                 "recoveryGreenMarkerPixels":recovery_green,
                 "semanticChecks":semantic_checks,
+                "isolatedWakeChecks":wake_checks,
                 "workerSessionObservation":invoked["data"]["workerResult"]["sessionObservationReason"],
                 "foregroundBefore":foreground_before,"foregroundAfter":foreground_after,
                 "cursorBefore":[cursor_before.x,cursor_before.y],"cursorAfter":[cursor_after.x,cursor_after.y],

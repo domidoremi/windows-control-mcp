@@ -10,6 +10,9 @@ use windows::Win32::System::JobObjects::OpenJobObjectW;
 use windows::Win32::System::StationsAndDesktops::{OpenDesktopW, SetThreadDesktop};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use crate::providers::screenshot::MinimizedStrategy;
+use crate::providers::window::{BackgroundWakeOutcome, SessionObservation};
+
 use super::super::control::{
     ControlCommand, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OwnedWindow, PROTOCOL_VERSION, WORKER_FLAG,
     WireReply, WireRequest, read_packet, write_packet,
@@ -355,7 +358,10 @@ impl ControlWorker {
                     "dispatchPrimitiveAttempts",
                     "dispatchPrimitiveAcknowledgements",
                     "partialDispatchPossible",
+                    "backgroundSafe",
                     "captureReliable",
+                    "captureAttempted",
+                    "captureProduced",
                     "visualChangeObserved",
                     "observationCompleted",
                     "observationStatus",
@@ -367,10 +373,24 @@ impl ControlWorker {
                     "windowMinimizedBefore",
                     "windowMinimizedAfter",
                     "windowStateChanged",
+                    "minimizedStrategy",
+                    "minimizedWakeAttempted",
+                    "minimizedWakeApplied",
+                    "wokeFromMinimized",
+                    "zOrderLowered",
+                    "wakeForegroundPreserved",
+                    "wakeError",
+                    "postWakeWindowIdentityVerified",
                 ] {
                     if let Some(value) = reply.data.get(key) {
                         data.insert(key.to_string(), value.clone());
                     }
+                }
+                if let Some(value) = reply.data.get("backgroundSafe") {
+                    data.insert("workerBackgroundSafe".to_string(), value.clone());
+                }
+                if let Some(value) = reply.data.get("sessionObservationReason") {
+                    data.insert("workerSessionObservationReason".to_string(), value.clone());
                 }
                 if let Some(route) = reply.data.get("route") {
                     data.insert("workerNativeRoute".to_string(), route.clone());
@@ -734,7 +754,7 @@ fn run_native_worker(
                 .window
                 .as_ref()
                 .ok_or_else(|| invalid("Native worker requires an owned window identity."))?;
-            verify_window(target, job.raw()).map_err(|mut error| {
+            let hwnd = verify_window(target, job.raw()).map_err(|mut error| {
                 error.payload.insert(
                     "preDispatchWindowIdentityVerified".to_string(),
                     json!(false),
@@ -759,7 +779,7 @@ fn run_native_worker(
                 args.as_object()
                     .ok_or_else(|| invalid("Worker command must be an object."))?,
             )?;
-            let result = execute_native(command, target);
+            let result = execute_native(command, target, hwnd, job.raw(), lease);
             post_identity = Some(verify_window(target, job.raw()));
             result
         })();
@@ -809,8 +829,13 @@ fn complete_native_operation(
         );
         if let Err(error) = identity {
             payload.remove("pngBase64");
+            payload.insert("backgroundSafe".to_string(), json!(false));
             if payload.contains_key("captureReliable") {
                 payload.insert("captureReliable".to_string(), json!(false));
+            }
+            if payload.contains_key("windowMinimizedAfter") {
+                payload.insert("windowMinimizedAfter".to_string(), serde_json::Value::Null);
+                payload.insert("windowStateChanged".to_string(), serde_json::Value::Null);
             }
             payload.insert(
                 "postDispatchWindowIdentityFailure".to_string(),
@@ -927,17 +952,15 @@ fn verify_window(target: &OwnedWindow, job: HANDLE) -> Result<HWND, ProviderErro
 fn execute_native(
     command: ControlCommand,
     target: &OwnedWindow,
+    hwnd: HWND,
+    job: HANDLE,
+    lease: Instant,
 ) -> Result<JsonObject, ProviderError> {
     match command {
-        ControlCommand::Capture { include_pixels } => {
-            let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
-                &target.hash,
-                Some(crate::providers::capture_budget::FrameByteBudget::new(
-                    MAX_FRAME_BYTES,
-                )),
-            )?;
-            prepare_owned_capture(frame, include_pixels)
-        }
+        ControlCommand::Capture {
+            include_pixels,
+            minimized_strategy,
+        } => execute_owned_capture(target, hwnd, include_pixels, minimized_strategy, job, lease),
         ControlCommand::Find {
             mut selectors,
             timeout_ms,
@@ -974,6 +997,174 @@ fn execute_native(
         }
         ControlCommand::Initialize => Err(invalid("Initialize is not a native window operation.")),
     }
+}
+
+fn execute_owned_capture(
+    target: &OwnedWindow,
+    hwnd: HWND,
+    include_pixels: bool,
+    minimized_strategy: MinimizedStrategy,
+    job: HANDLE,
+    lease: Instant,
+) -> Result<JsonObject, ProviderError> {
+    let before = SessionSnapshot::capture();
+    let minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
+    let mut wake = None;
+    let mut post_wake_identity = None;
+    let mut capture_attempted = false;
+    let result = (|| {
+        check_owned_capture_lease(lease)?;
+        if minimized_strategy == MinimizedStrategy::BackgroundWake && minimized_before == Some(true)
+        {
+            let outcome = crate::providers::window::wake_minimized_window_background(hwnd);
+            let safe = outcome.safe_to_continue();
+            let applied = outcome.applied;
+            wake = Some(outcome);
+            if !safe {
+                return Err(ProviderError::new(
+                    "provider_unavailable",
+                    "Owned background wake did not establish a restored, non-activated window at the bottom of the Z-order; capture was not attempted.",
+                    json!({
+                        "backgroundSafe":false,
+                        "degradedReason":"minimized_wake_failed",
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                ));
+            }
+            if applied {
+                thread::sleep(
+                    Duration::from_millis(50).min(lease.saturating_duration_since(Instant::now())),
+                );
+            }
+            let identity = verify_window(target, job);
+            post_wake_identity = Some(identity.is_ok());
+            identity?;
+        }
+        check_owned_capture_lease(lease)?;
+        capture_attempted = true;
+        let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
+            &target.hash,
+            Some(crate::providers::capture_budget::FrameByteBudget::new(
+                MAX_FRAME_BYTES,
+            )),
+        )?;
+        prepare_owned_capture(frame, include_pixels)
+    })();
+    let minimized_after = crate::providers::window::is_window_minimized(&target.hash);
+    let observation = SessionSnapshot::capture().observation_since(before);
+    let mut result = finish_owned_capture(
+        result,
+        minimized_strategy,
+        minimized_before,
+        minimized_after,
+        observation,
+        wake,
+        capture_attempted,
+    );
+    let payload = match &mut result {
+        Ok(data) => data,
+        Err(error) => &mut error.payload,
+    };
+    payload.insert(
+        "postWakeWindowIdentityVerified".to_string(),
+        json!(post_wake_identity),
+    );
+    result
+}
+
+fn check_owned_capture_lease(lease: Instant) -> Result<(), ProviderError> {
+    if Instant::now() >= lease {
+        Err(ProviderError::new(
+            "observation_cancelled",
+            "Worker lease expired before owned wake or frame capture.",
+            json!({"sessionExpired":true})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn finish_owned_capture(
+    mut result: Result<JsonObject, ProviderError>,
+    minimized_strategy: MinimizedStrategy,
+    minimized_before: Option<bool>,
+    minimized_after: Option<bool>,
+    observation: SessionObservation,
+    wake: Option<BackgroundWakeOutcome>,
+    capture_attempted: bool,
+) -> Result<JsonObject, ProviderError> {
+    let payload = match &mut result {
+        Ok(data) => data,
+        Err(error) => &mut error.payload,
+    };
+    let route = payload
+        .entry("route".to_string())
+        .or_insert_with(|| json!("none"))
+        .clone();
+    payload.entry("captureRoute".to_string()).or_insert(route);
+    payload
+        .entry("captureAttempted".to_string())
+        .or_insert_with(|| json!(capture_attempted));
+    payload
+        .entry("captureProduced".to_string())
+        .or_insert_with(|| json!(false));
+    payload
+        .entry("captureReliable".to_string())
+        .or_insert_with(|| json!(false));
+    payload
+        .entry("intrusiveFallbackRequired".to_string())
+        .or_insert_with(|| json!(false));
+    payload
+        .entry("dispatched".to_string())
+        .or_insert_with(|| json!(false));
+    payload
+        .entry("dispatchPrimitiveAttempts".to_string())
+        .or_insert_with(|| json!(0));
+    payload
+        .entry("dispatchPrimitiveAcknowledgements".to_string())
+        .or_insert_with(|| json!(0));
+    payload
+        .entry("partialDispatchPossible".to_string())
+        .or_insert_with(|| json!(false));
+    payload.insert(
+        "minimizedStrategy".to_string(),
+        json!(minimized_strategy.as_str()),
+    );
+    payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+    payload.insert("minimizedWakeApplied".to_string(), json!(false));
+    payload.insert("wokeFromMinimized".to_string(), json!(false));
+    payload.insert("zOrderLowered".to_string(), json!(false));
+    payload.insert(
+        "wakeForegroundPreserved".to_string(),
+        serde_json::Value::Null,
+    );
+    if let Some(wake) = &wake {
+        wake.attach(payload);
+    }
+    payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
+    payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
+    payload.insert(
+        "windowStateChanged".to_string(),
+        json!(
+            minimized_before
+                .zip(minimized_after)
+                .map(|(before, after)| before != after)
+        ),
+    );
+    let route_safe = payload
+        .get("backgroundSafe")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+        && wake
+            .as_ref()
+            .is_none_or(BackgroundWakeOutcome::safe_to_continue);
+    observation.attach(payload, route_safe);
+    result
 }
 
 fn prepare_owned_capture(
@@ -1098,6 +1289,186 @@ mod tests {
         complete_native_operation(target, true, previous, result, Some(identity))
     }
 
+    fn successful_wake() -> BackgroundWakeOutcome {
+        BackgroundWakeOutcome {
+            was_minimized: true,
+            still_minimized: false,
+            foreground_preserved: Some(true),
+            applied: true,
+            z_order_lowered: true,
+            error: None,
+        }
+    }
+
+    fn woken_capture(
+        result: Result<JsonObject, ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        finish_owned_capture(
+            result,
+            MinimizedStrategy::BackgroundWake,
+            Some(true),
+            Some(false),
+            SessionObservation {
+                foreground_preserved: Some(true),
+                cursor_preserved: Some(true),
+            },
+            Some(successful_wake()),
+            true,
+        )
+    }
+
+    #[test]
+    fn owned_capture_wake_failure_keeps_applied_restore_and_final_state() {
+        let target = frame_target(1);
+        for (after, expected_change) in [
+            (Some(false), json!(true)),
+            (Some(true), json!(false)),
+            (None, serde_json::Value::Null),
+        ] {
+            let mut previous = VecDeque::new();
+            completed_frame(
+                &target,
+                &mut previous,
+                frame_fixture(1, 1, vec![255, 0, 0, 255]),
+                false,
+                Ok(HWND::default()),
+            )
+            .unwrap();
+            let wake = BackgroundWakeOutcome {
+                foreground_preserved: None,
+                ..successful_wake()
+            };
+            assert!(!wake.safe_to_continue());
+            let result = finish_owned_capture(
+                Err(ProviderError::new(
+                    "provider_unavailable",
+                    "Controlled unknown foreground after restore.",
+                    json!({"backgroundSafe":false,"degradedReason":"minimized_wake_failed"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                )),
+                MinimizedStrategy::BackgroundWake,
+                Some(true),
+                after,
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+                Some(wake),
+                false,
+            );
+            let failed = complete_native_operation(
+                &target,
+                true,
+                &mut previous,
+                result,
+                Some(Ok(HWND::default())),
+            )
+            .unwrap_err();
+            assert_eq!(
+                failed.payload["minimizedStrategy"],
+                json!("background_wake")
+            );
+            assert_eq!(failed.payload["minimizedWakeAttempted"], json!(true));
+            assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
+            assert_eq!(failed.payload["wokeFromMinimized"], json!(true));
+            assert_eq!(failed.payload["zOrderLowered"], json!(true));
+            assert_eq!(
+                failed.payload["wakeForegroundPreserved"],
+                serde_json::Value::Null
+            );
+            assert_eq!(failed.payload["windowMinimizedBefore"], json!(true));
+            assert_eq!(failed.payload["windowMinimizedAfter"], json!(after));
+            assert_eq!(failed.payload["windowStateChanged"], expected_change);
+            assert_eq!(failed.payload["captureAttempted"], json!(false));
+            assert_eq!(failed.payload["captureProduced"], json!(false));
+            assert_eq!(failed.payload["captureReliable"], json!(false));
+            assert_eq!(failed.payload["backgroundSafe"], json!(false));
+            assert_eq!(failed.payload["dispatched"], json!(false));
+            assert_eq!(failed.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(failed.payload["baselineReset"], json!(true));
+            assert_eq!(failed.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(
+                failed.payload["visualChangeObserved"],
+                serde_json::Value::Null
+            );
+            assert!(previous.is_empty());
+        }
+    }
+
+    #[test]
+    fn owned_capture_lease_and_late_failure_preserve_wake_diagnostics() {
+        let expired =
+            check_owned_capture_lease(Instant::now() - Duration::from_millis(1)).unwrap_err();
+        assert_eq!(expired.code, "observation_cancelled");
+        assert_eq!(expired.payload["sessionExpired"], json!(true));
+        check_owned_capture_lease(Instant::now() + Duration::from_secs(1)).unwrap();
+        let cancelled = finish_owned_capture(
+            Err(expired),
+            MinimizedStrategy::BackgroundWake,
+            Some(true),
+            Some(false),
+            SessionObservation::default(),
+            Some(successful_wake()),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(cancelled.payload["minimizedWakeApplied"], json!(true));
+        assert_eq!(cancelled.payload["windowStateChanged"], json!(true));
+        assert_eq!(cancelled.code, "observation_cancelled");
+        let wake = BackgroundWakeOutcome {
+            z_order_lowered: false,
+            error: Some("Controlled Z-order rejection.".to_string()),
+            ..successful_wake()
+        };
+        let failed = finish_owned_capture(
+            Err(ProviderError::new(
+                "provider_unavailable",
+                "Controlled Z-order failure after restore.",
+                json!({"backgroundSafe":false,"degradedReason":"minimized_wake_failed"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )),
+            MinimizedStrategy::BackgroundWake,
+            Some(true),
+            Some(false),
+            SessionObservation::default(),
+            Some(wake),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            failed.payload["wakeError"],
+            json!("Controlled Z-order rejection.")
+        );
+        assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
+        assert_eq!(failed.payload["zOrderLowered"], json!(false));
+        assert_eq!(failed.payload["windowStateChanged"], json!(true));
+        assert_eq!(failed.payload["backgroundSafe"], json!(false));
+        assert_eq!(failed.code, "provider_unavailable");
+    }
+
+    #[test]
+    fn owned_capture_success_retains_budgeted_frame_and_wake_observation() {
+        let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        frame.session_observation = SessionObservation {
+            foreground_preserved: Some(true),
+            cursor_preserved: Some(true),
+        };
+        let captured = woken_capture(prepare_owned_capture(frame, false)).unwrap();
+        assert_eq!(captured["captureReliable"], json!(true));
+        assert_eq!(captured["captureProduced"], json!(true));
+        assert_eq!(captured["captureFrameByteCount"], json!(4));
+        assert_eq!(captured["captureFrameByteBudget"], json!(MAX_FRAME_BYTES));
+        assert_eq!(captured["minimizedWakeApplied"], json!(true));
+        assert_eq!(captured["windowStateChanged"], json!(true));
+        assert_eq!(captured["backgroundSafe"], json!(true));
+        assert_eq!(captured["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(captured["captureRoute"], json!("controlled-frame"));
+    }
+
     #[test]
     fn owned_capture_png_failure_resets_only_its_target_baseline() {
         let target = frame_target(1);
@@ -1126,12 +1497,12 @@ mod tests {
             pixel[3] = 255;
         }
         let changed = frame_fixture(width as u32, height as u32, rgba);
-        let failed = completed_frame(
+        let failed = complete_native_operation(
             &target,
-            &mut previous,
-            changed.clone(),
             true,
-            Ok(HWND::default()),
+            &mut previous,
+            woken_capture(prepare_owned_capture(changed.clone(), true)),
+            Some(Ok(HWND::default())),
         )
         .unwrap_err();
         assert_eq!(failed.code, "budget_exceeded");
@@ -1153,6 +1524,8 @@ mod tests {
         );
         assert_eq!(failed.payload["observationCompleted"], json!(false));
         assert_eq!(failed.payload["captureReliable"], json!(true));
+        assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
+        assert_eq!(failed.payload["windowStateChanged"], json!(true));
         let recovered = completed_frame(
             &target,
             &mut previous,
@@ -1184,21 +1557,32 @@ mod tests {
         )
         .unwrap();
         let changed = frame_fixture(1, 1, vec![0, 255, 0, 255]);
-        let failed = completed_frame(
+        let failed = complete_native_operation(
             &target,
-            &mut previous,
-            changed.clone(),
             true,
-            Err(ProviderError::new(
+            &mut previous,
+            woken_capture(prepare_owned_capture(changed.clone(), true)),
+            Some(Err(ProviderError::new(
                 "stale_target",
                 "Controlled identity failure.",
                 JsonObject::new(),
-            )),
+            ))),
         )
         .unwrap_err();
         assert_eq!(failed.code, "stale_target");
         assert_eq!(failed.payload["pngEncodingCompleted"], json!(true));
         assert_eq!(failed.payload["captureReliable"], json!(false));
+        assert_eq!(failed.payload["backgroundSafe"], json!(false));
+        assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
+        assert_eq!(failed.payload["windowMinimizedBefore"], json!(true));
+        assert_eq!(
+            failed.payload["windowMinimizedAfter"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            failed.payload["windowStateChanged"],
+            serde_json::Value::Null
+        );
         assert_eq!(
             failed.payload["postDispatchWindowIdentityVerified"],
             json!(false)

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ProviderError, bounded_integer, invalid};
+use crate::providers::screenshot::MinimizedStrategy;
 use crate::types::JsonObject;
 
 pub(super) const WORKER_FLAG: &str = "--owned-desktop-worker";
@@ -31,6 +32,8 @@ pub(super) enum ControlCommand {
     Initialize,
     Capture {
         include_pixels: bool,
+        #[serde(default)]
+        minimized_strategy: MinimizedStrategy,
     },
     Find {
         selectors: JsonObject,
@@ -72,20 +75,29 @@ impl ControlCommand {
         };
         match action {
             "capture" => {
-                if args
-                    .get("minimizedStrategy")
-                    .is_some_and(|value| value.as_str() != Some("report_only"))
-                {
-                    return Err(invalid(
-                        "Isolated worker capture currently requires minimizedStrategy=report_only.",
-                    ));
-                }
+                let minimized_strategy = match args.get("minimizedStrategy") {
+                    None => MinimizedStrategy::ReportOnly,
+                    Some(Value::String(value)) if value == "report_only" => {
+                        MinimizedStrategy::ReportOnly
+                    }
+                    Some(Value::String(value)) if value == "background_wake" => {
+                        MinimizedStrategy::BackgroundWake
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "minimizedStrategy must be report_only or background_wake.",
+                        ));
+                    }
+                };
                 let include_pixels = match args.get("includePixels") {
                     None => false,
                     Some(Value::Bool(value)) => *value,
                     _ => return Err(invalid("includePixels must be a boolean.")),
                 };
-                Ok(Self::Capture { include_pixels })
+                Ok(Self::Capture {
+                    include_pixels,
+                    minimized_strategy,
+                })
             }
             "find" => Ok(Self::Find {
                 selectors: selectors()?,
@@ -330,12 +342,60 @@ mod tests {
     }
 
     #[test]
+    fn owned_worker_capture_strategy_is_explicit_and_survives_wire_validation() {
+        for (args, expected) in [
+            (json!({}), MinimizedStrategy::ReportOnly),
+            (
+                json!({"minimizedStrategy":"report_only"}),
+                MinimizedStrategy::ReportOnly,
+            ),
+            (
+                json!({"minimizedStrategy":"background_wake","includePixels":true}),
+                MinimizedStrategy::BackgroundWake,
+            ),
+        ] {
+            let command = ControlCommand::parse("capture", args.as_object().unwrap()).unwrap();
+            let request = WireRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "capture".to_string(),
+                remaining_ttl_ms: 1000,
+                window: None,
+                command,
+            };
+            let mut bytes = Vec::new();
+            write_packet(&mut bytes, &request, MAX_REQUEST_BYTES).unwrap();
+            let decoded: WireRequest = read_packet(&mut bytes.as_slice(), MAX_REQUEST_BYTES)
+                .unwrap()
+                .unwrap();
+            let encoded = serde_json::to_value(&decoded.command).unwrap();
+            assert_eq!(encoded["minimizedStrategy"], json!(expected.as_str()));
+            let reparsed = ControlCommand::parse("capture", encoded.as_object().unwrap()).unwrap();
+            assert!(
+                matches!(reparsed, ControlCommand::Capture { minimized_strategy, .. } if minimized_strategy == expected)
+            );
+        }
+        let legacy: ControlCommand = serde_json::from_value(json!({
+            "kind":"capture","includePixels":false,
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            ControlCommand::Capture {
+                minimized_strategy: MinimizedStrategy::ReportOnly,
+                ..
+            },
+        ));
+    }
+
+    #[test]
     fn owned_worker_control_rejects_unscoped_and_intrusive_arguments() {
         for (action, value) in [
             ("find", json!({"selectors":{"windowHandleHash":"other"}})),
             ("find", json!({"selectors":{"name":123}})),
             ("capture", json!({"includePixels":"yes"})),
-            ("capture", json!({"minimizedStrategy":"background_wake"})),
+            ("capture", json!({"minimizedStrategy":"restore"})),
+            ("capture", json!({"minimizedStrategy":null})),
+            ("capture", json!({"minimizedStrategy":true})),
             ("interact", json!({"executionMode":"intrusive"})),
             ("interact", json!({"operation":"typeText"})),
             ("interact", json!({"operation":"setValue","text":"\0"})),

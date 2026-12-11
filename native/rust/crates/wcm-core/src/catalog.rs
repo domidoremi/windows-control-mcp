@@ -573,7 +573,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "isolation.session",
             title: "Owned Desktop Control Session",
-            description: "Own a bounded non-input Win32 desktop and kill-on-close Job. Explicit startWorker requires the exec acknowledgement and reason, then capture/find/interact use a private native worker and independently scoped owned-job windows. UIA invoke/value/scroll/select and target capture are compatibility-dependent; WGC/PrintWindow failures are retained. No desktop switch, system input, message fallback or arbitrary-app guarantee is provided. This same-user plane is not a security sandbox.",
+            description: "Own a bounded non-input Win32 desktop and kill-on-close Job. Explicit startWorker requires the exec acknowledgement and reason, then capture/find/interact use a private native worker and independently scoped owned-job windows. UIA invoke/value/scroll/select and target capture are compatibility-dependent. Capture defaults to report_only; explicit background_wake can change window state and retains failed safety checks and capture failures. No desktop switch, system input, message fallback or arbitrary-app guarantee is provided. This same-user plane is not a security sandbox.",
             capability: "isolation.process",
             provider: "windows-rust",
             risk: ToolRisk::Exec,
@@ -589,7 +589,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "arguments": { "type": "array", "items": { "type": "string" }, "maxItems": 64 },
                 "cwd": { "type": "string" },
                 "includePixels": { "type": "boolean", "default": false },
-                "minimizedStrategy": { "type": "string", "enum": ["report_only"], "default": "report_only" },
+                "minimizedStrategy": { "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only", "description": "Capture only. Explicit background_wake may restore the target without activation; failed safety checks retain the resulting state and do not continue capture." },
                 "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke" },
                 "executionMode": { "type": "string", "enum": ["semantic"], "default": "semantic" },
                 "selectors": { "type": "object", "properties": {

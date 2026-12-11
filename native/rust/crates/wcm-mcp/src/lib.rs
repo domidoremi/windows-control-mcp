@@ -130,6 +130,14 @@ mod tests {
         assert_eq!(tool["inputSchema"]["properties"]["memoryLimitMiB"]["default"], json!(512));
         assert_eq!(tool["inputSchema"]["properties"]["arguments"]["maxItems"], json!(64));
         assert_eq!(tool["inputSchema"]["properties"]["selectors"]["additionalProperties"], json!(false));
+        assert_eq!(
+            tool["inputSchema"]["properties"]["minimizedStrategy"]["enum"],
+            json!(["report_only", "background_wake"]),
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["minimizedStrategy"]["default"],
+            json!("report_only"),
+        );
         assert!(tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("capture")));
         let inspected = &responses[1]["result"]["structuredContent"];
         if cfg!(windows) {

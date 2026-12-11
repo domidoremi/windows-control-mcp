@@ -60,6 +60,15 @@ mod tests {
         assert_eq!(DEFAULT_TOOL_NAMES.len(), 19);
         assert_eq!(HIDDEN_TOOL_NAMES.len(), 14);
         assert_eq!(EXPLICIT_ENV_ONLY_TOOL_NAMES, &["audit.query", "isolation.session"]);
+        let isolation = catalog.iter().find(|tool| tool.name == "isolation.session").unwrap();
+        assert_eq!(
+            isolation.input_schema["properties"]["minimizedStrategy"]["enum"],
+            json!(["report_only", "background_wake"]),
+        );
+        assert_eq!(
+            isolation.input_schema["properties"]["minimizedStrategy"]["default"],
+            json!("report_only"),
+        );
 
         let manual = RuntimeEnv::new();
         assert_eq!(list_visible_tool_definitions(&manual).len(), 19);

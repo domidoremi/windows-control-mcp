@@ -38,7 +38,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use super::{
     ACTIVE_PROCESS_LIMIT, MAX_LAUNCHES, MAX_SESSIONS, ProviderError, Request, evidence, invalid,
 };
-use crate::providers::window::SessionSnapshot;
+use crate::providers::window::{SessionObservation, SessionSnapshot};
 use crate::types::JsonObject;
 
 mod control;
@@ -84,23 +84,7 @@ impl IsolationSessions {
             .zip(caller_after.as_ref().ok())
             .map(|(before, after)| before == after);
         let host_observation = after.observation_since(before);
-        host_observation.attach(payload, caller_preserved == Some(true));
-        payload.insert(
-            "foregroundChanged".to_string(),
-            json!(
-                host_observation
-                    .foreground_preserved
-                    .map(|preserved| !preserved)
-            ),
-        );
-        payload.insert(
-            "pointerMoved".to_string(),
-            json!(
-                host_observation
-                    .cursor_preserved
-                    .map(|preserved| !preserved)
-            ),
-        );
+        attach_host_session_observation(payload, host_observation, caller_preserved);
         payload.insert(
             "callerDesktopBefore".to_string(),
             json!(caller_before.as_ref().ok()),
@@ -238,6 +222,26 @@ impl IsolationSessions {
             }
         }
     }
+}
+
+fn attach_host_session_observation(
+    payload: &mut JsonObject,
+    observation: SessionObservation,
+    caller_preserved: Option<bool>,
+) {
+    let native_safe = payload
+        .get("backgroundSafe")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    observation.attach(payload, native_safe && caller_preserved == Some(true));
+    payload.insert(
+        "foregroundChanged".to_string(),
+        json!(observation.foreground_preserved.map(|preserved| !preserved)),
+    );
+    payload.insert(
+        "pointerMoved".to_string(),
+        json!(observation.cursor_preserved.map(|preserved| !preserved)),
+    );
 }
 
 struct Envelope {
@@ -511,6 +515,28 @@ impl Registry {
                 "workerStartupPrimitiveAcknowledgements",
                 "workerTerminationAcknowledged",
                 "captureRoute",
+                "workerNativeRoute",
+                "workerBackgroundSafe",
+                "workerSessionObservationReason",
+                "degradedReason",
+                "captureAttempted",
+                "captureProduced",
+                "captureReliable",
+                "visualChangeObserved",
+                "observationCompleted",
+                "observationStatus",
+                "baselineReset",
+                "windowMinimizedBefore",
+                "windowMinimizedAfter",
+                "windowStateChanged",
+                "minimizedStrategy",
+                "minimizedWakeAttempted",
+                "minimizedWakeApplied",
+                "wokeFromMinimized",
+                "zOrderLowered",
+                "wakeForegroundPreserved",
+                "wakeError",
+                "postWakeWindowIdentityVerified",
             ] {
                 if let Some(value) = payload.get(key) {
                     operation.insert(key.to_string(), value.clone());
@@ -1521,7 +1547,10 @@ impl NativeSession {
                 }
                 Err(err) => {
                     data.insert("workerCleanup".to_string(), json!(err.payload));
-                    data.insert("workerCleanupFailure".to_string(), json!(error_detail(&err)));
+                    data.insert(
+                        "workerCleanupFailure".to_string(),
+                        json!(error_detail(&err)),
+                    );
                     Some(err)
                 }
             }
