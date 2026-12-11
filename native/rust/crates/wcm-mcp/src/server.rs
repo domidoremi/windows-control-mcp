@@ -178,7 +178,12 @@ impl<'a> Server<'a> {
 }
 
 pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
-    let read_only = tool.risk.is_read_only();
+    let risk_read_only = tool.risk.is_read_only();
+    let read_only = risk_read_only
+        && !matches!(
+            tool.name,
+            "target.resolve" | "observe.waitFor" | "screenshot.capture"
+        );
     let mut meta = serde_json::Map::new();
     meta.insert(
         "windows-control-mcp/capability".to_string(),
@@ -208,7 +213,7 @@ pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
         "_meta": Value::Object(meta),
         "annotations": {
             "readOnlyHint": read_only,
-            "destructiveHint": !read_only,
+            "destructiveHint": !risk_read_only,
             "idempotentHint": read_only,
             "openWorldHint": tool.provider != "core"
         }

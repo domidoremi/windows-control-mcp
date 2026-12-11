@@ -32,6 +32,14 @@ pub fn validation_failure_evidence(
     evidence.insert("validationReason".to_string(), json!(issue.reason));
     evidence.insert("expected".to_string(), issue.expected.clone());
     evidence.insert("actual".to_string(), json!(issue.actual));
+    if matches!(
+        tool.name,
+        "target.resolve" | "observe.waitFor" | "automation.step" | "screenshot.capture"
+    ) {
+        // The MCP server returns validation failures before Runtime::run_tool.
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+    }
     if tool.name == "target.resolve" {
         let kind = args
             .as_object()
@@ -412,6 +420,77 @@ mod tests {
         let issue = validate_against_schema(&json!({ "k": 42 }), &schema, "$").unwrap();
         assert_eq!(issue.path, "$.k");
         assert_eq!(issue.reason, "type");
+    }
+
+    #[test]
+    fn visual_minimized_strategies_validate_before_dispatch_and_capture() {
+        let query = json!({ "text": "synthetic", "futureQueryField": { "enabled": true } });
+        for (name, args, query_path, error_path) in [
+            (
+                "target.resolve",
+                json!({ "kind": "text", "query": query.clone() }),
+                "/query",
+                "$.query.minimizedStrategy",
+            ),
+            (
+                "observe.waitFor",
+                json!({ "condition": "text_present", "query": query.clone() }),
+                "/query",
+                "$.query.minimizedStrategy",
+            ),
+            (
+                "automation.step",
+                json!({ "resolve": { "kind": "text", "query": query } }),
+                "/resolve/query",
+                "$.resolve.query.minimizedStrategy",
+            ),
+            (
+                "screenshot.capture",
+                json!({ "windowHandleHash": "synthetic" }),
+                "",
+                "$.minimizedStrategy",
+            ),
+        ] {
+            let tool = wcm_core::tool_by_name(name).unwrap();
+            assert!(validate_mcp_tool_arguments(&tool, &args).is_none(), "{name}");
+            for strategy in ["report_only", "background_wake"] {
+                let mut valid = args.clone();
+                valid
+                    .pointer_mut(query_path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("minimizedStrategy".to_string(), json!(strategy));
+                assert!(
+                    validate_mcp_tool_arguments(&tool, &valid).is_none(),
+                    "{name}: {strategy}",
+                );
+            }
+            for (strategy, reason) in [
+                (Value::Null, "type"),
+                (json!(true), "type"),
+                (json!(false), "type"),
+                (json!("activate"), "enum"),
+            ] {
+                let mut invalid = args.clone();
+                invalid
+                    .pointer_mut(query_path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("minimizedStrategy".to_string(), strategy);
+                let issue = validate_mcp_tool_arguments(&tool, &invalid).unwrap();
+                assert_eq!(issue.path, error_path, "{name}");
+                assert_eq!(issue.reason, reason, "{name}");
+                let evidence = validation_failure_evidence(&tool, &invalid, &issue);
+                assert_eq!(evidence["inputPath"], json!(error_path), "{name}");
+                assert_eq!(evidence["dispatched"], json!(false), "{name}");
+                assert_eq!(evidence["captureAttempted"], json!(false), "{name}");
+                let summary = wcm_core::summarize_evidence(Some(&Value::Object(evidence)));
+                assert_eq!(summary["dispatched"], json!(false), "{name}");
+                assert_eq!(summary["captureAttempted"], json!(false), "{name}");
+            }
+        }
     }
 
     #[test]

@@ -24,6 +24,56 @@ mod tests {
     }
 
     #[test]
+    fn mcp_default_annotations_preserve_risk_for_explicit_background_wake() {
+        let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
+        let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
+        assert_eq!(tools.len(), 19);
+        for (name, risk, read_only, destructive) in [
+            ("health", "read", true, false),
+            ("capabilities.list", "read", true, false),
+            ("provider.health", "read", true, false),
+            ("observe.start", "observe", true, false),
+            ("observe.snapshot", "observe", true, false),
+            ("observe.events", "observe", true, false),
+            ("observe.stop", "observe", true, false),
+            ("observe.waitFor", "observe", false, false),
+            ("automation.step", "low-impact", false, true),
+            ("target.resolve", "observe", false, false),
+            ("target.preview", "observe", true, false),
+            ("action.click", "low-impact", false, true),
+            ("action.scroll", "low-impact", false, true),
+            ("action.interact", "low-impact", false, true),
+            ("screenshot.capture", "observe", false, false),
+            ("window.list", "read", true, false),
+            ("window.active", "read", true, false),
+            ("window.isolation", "low-impact", false, true),
+            ("clipboard.get", "read", true, false),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(
+                tool["_meta"]["windows-control-mcp/risk"],
+                json!(risk),
+                "{name}",
+            );
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(read_only),
+                "{name}",
+            );
+            assert_eq!(
+                tool["annotations"]["idempotentHint"],
+                json!(read_only),
+                "{name}",
+            );
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(destructive),
+                "{name}",
+            );
+        }
+    }
+
+    #[test]
     fn stdio_initialize_ping_tools_list_and_call() {
         let mut env = RuntimeEnv::new();
         env.insert(
