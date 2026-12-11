@@ -2,20 +2,20 @@
 
 语言: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 34 个受边界约束的工具（19 个默认可见、14 个隐藏、1 个仅环境变量显式启用的 `audit.query`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
+Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.4`。
+Cargo 工作区版本：`0.10.5`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
 ## 架构
 
 - `native/rust/Cargo.toml` 是仓库唯一的 Cargo Workspace 边界（Rust Edition 2024）。
-- `crates/wcm-core`：实现 34 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
+- `crates/wcm-core`：实现 35 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
   - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），使用调用级 Per-Monitor V2 物理几何查询与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
   - **后台输入与语义控制**：`action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、依赖应用支持的键鼠消息原语（`bg_input`）、COM `IUIAutomation` 模式及本地回环 CDP `Input.*` 与 DOM 选择器分发。Provider 确认不等于预期结果已验证。
   - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`，可显式复用会话的 UIA 信号唤醒）、有界的窗口/帧差分及显式选择的原生 UIA 结构/属性事件（`observe.start` / `observe.snapshot` / `observe.events`）。
-  - **虚拟桌面元数据与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。尚未实现独立输入桌面或隔离会话执行平面。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
+  - **虚拟桌面元数据与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。独立门控的 `isolation.session` 管理非输入 Win32 桌面、Job Object 与进程生命周期；隔离内交互／截图代理尚未实现。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）：实现 JSON-RPC 2.0 stdio MCP 服务端（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 校验、`outputSchema`、`structuredContent`、`annotations`）。
 - `crates/wcm-agent`（`windows-control-agent`）：实现可选本地 HTTP Agent（`127.0.0.1:43127`，`/health`、`/tools`、`/call` + Bearer 鉴权）与 `start` / `status` / `stop` / `serve` 生命周期管理，使用原生 Win32 `OpenProcess` + `GetExitCodeProcess` 检测进程存活。
 - `crates/wcm-dev`（`windows-control-dev`）：实现 JSON `mcpServers` 客户端安装、卸载、回滚、只读 Codex TOML 配置检查、`workspace-check`、`publication-check`、`client-config-check` 与 `smoke-run`。
@@ -86,6 +86,19 @@ Cargo 工作区版本：`0.10.4`。
 - 剪贴板读取默认仅返回元数据；仅在 `includeText=true` 时返回文本，且剪贴板文本不会写入审计或证据日志。
 - 单次工具调用默认使用 `evidenceLevel=summary` 并附带 `outputBudget` 元数据；需要完整数据时显式传入 `standard` 或 `debug`。
 - `automation.step` 与 `workflow.run` 强制执行确定性 `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` 幂等回放及命名空间上限淘汰。
+
+## 自有桌面进程生命周期
+
+- `isolation.session` 风险为 `exec`，必须设置 `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1`，任何自动化 Profile 均不得自动开启。动作包括 `create`、`launch`、`inspect`、`close`。不带 `sessionId` 的 `inspect` 只返回注册表状态，不启动管理线程。启动进程复用 exec 前置检查，要求 `acknowledgeIntrusive=true` 和非空 `reason`。
+- `create` 默认 `ttlMs=60000`（1000–600000）、`memoryLimitMiB=512`（128–1024）。最多保留两个存活／待清理会话、每个 Job 十六个活动进程、每个会话八次启动及八份已关闭回执。准入要求可用物理内存不低于预算加 2 GiB。单个按需管理线程串行执行原生操作，队列容量为四条命令，完成等待最多十秒。
+- 桌面创建使用短生命周期辅助线程，不在调用方线程执行。Provider 不调用 `SwitchDesktop`、`SetThreadDesktop` 或系统输入。启动仅接受绝对本地 `.exe`、最多 64 个字符串参数及可选绝对本地 `cwd`，不自动使用 Shell 或 PATH 查找。`STARTUPINFO.lpDesktop` 请求自有桌面；进程以挂起状态创建，恢复前独立读取 Job 成员、创建句柄的 PID／创建时间及可执行文件身份。`processAdmissionScope="retained-process-identity-and-owned-job"` 不验证主线程桌面（`processDesktopVerified=null`）。父进程句柄不得继承；自有 Job 不允许 breakaway，使用 kill-on-close。
+- `route="win32-owned-desktop"` 分别报告 `requestSubmitted`、原语尝试／确认、`processCreationSucceeded`、`processResumeAcknowledged` 与 `processAdmissionVerified`。启动不等待 GUI 窗口，返回 `expectedDesktopObserved=null`。`inspect` 使用保留的桌面句柄调用 `EnumDesktopWindows`，读取每个窗口的进程／线程身份并独立确认自有 Job 成员。`expectedDesktopObserved=true` 的范围为 `enumerated-owned-windows`；没有观测到窗口时保持未知，不返回已确认的不属于。`isolatedWindowObserved` 不验证应用动作；顶层 `verified=false`、`isolatedInteractionImplemented=false`、`isolatedCaptureImplemented=false` 保持不变。窗口哈希带有 `windowHandleScope="owned-desktop-session-only"`，不得导入普通桌面工具。
+- 窗口枚举失败或截断仍保留资源元数据，返回 `windowDiscoveryComplete=false`、`windowEnumerationSucceeded` 和索引化的 `windowReadErrorDetails`。没有原生错误的 `FALSE` 仍表示不完整，不证明不存在。标题读取失败／进程线程身份变化保留诊断。已释放的桌面句柄不得变成空句柄并枚举调用方桌面。
+- 进程准入不证明持续存活或应用成功。启动／快照保留 `processAlive`／`alive`，独立观测终止后通过保留的进程句柄读取 `processExitCode`／`exitCode`。较晚的观测错误保留已完成的准入及资源元数据，不自动重放或重新封存已准入的进程。
+- 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
+- TTL、显式关闭及 Runtime 释放只清理自有 Job 和保留的创建句柄，不重新按 PID 打开进程终止。关闭在释放句柄前独立观测 Job 活动进程为零、保留进程已终止。`desktopHandleClosed` 不证明桌面对象销毁（`desktopObjectDestroyed=null`）。失败封存并保留会话、`cleanupPending`、原始／索引诊断及 `cleanupReport`；进程准入失败会关闭整个自有会话，包括此前准入的进程。待清理会话继续占容量。
+- 完成超时可能发生在状态变更之后；返回已知 `sessionId`、`requestCompleted=false` 和未知的投递计数，重试前必须检查 `lastOperation`。启动不得自动重放。同步原生调用不能强制取消，TTL／释放清理可能等待该调用结束。关闭回执有容量上限，不跨 Runtime 保留。
+- 创建／身份读回结束后、调用 `ResumeThread` 前必须再次采样 TTL 和 Runtime 关闭状态。状态变化返回 `observation_cancelled`，保留已完成的创建／Job 确认并阻止恢复；清理记录 `ttl_expired_during_admission` 或 `runtime_stopping_during_admission`。该检查不强制取消此前的原生调用。
 
 ## 环境要求
 
@@ -176,12 +189,15 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 
 受控桌面位置回归必须区分 API 确认、最终 ID 未变化／错误／未知、无操作读回竞态，以及 API 失败但观测到变化。摘要证据必须保留查询 HRESULT 与会话字段。这些回归不迁移真实用户窗口，不证明实机跨桌面迁移支持。
 
+自有桌面 Win32 回归验证非输入桌面准入、保留的进程身份／Job 读回、独立枚举的夹具标题、容量、无需后续请求的 TTL、Runtime 释放及非零退出码。无窗口辅助线程受控占用自有桌面时，关闭必须保留 `0x800700AA`、`cleanupPending=true` 和已完成的进程清理，显式重试成功后仍保留首次失败。已释放句柄不得枚举调用方桌面。生命周期夹具记录前台／光标端点，并标记 `strictSessionAcceptancePerformed=false`、`appInteractionPerformed=false`；这些检查不证明隔离截图／输入或真实应用兼容性。
+
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
+| 自有非输入桌面夹具 | 隔离截图尚未实现 | 隔离唤醒／采集代理尚未实现 | 进程／Job 及实际窗口桌面归属、有界清理与失败保留；不包含隔离内应用交互 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
-| 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API 或另行提供的隔离会话；尚未实现通用私有输入及隔离执行平面 |
+| 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；自有桌面进程生命周期须显式门控，通用私有输入、隔离交互／截图尚未实现，应用兼容性尚未验证 |
 
 ## 贡献边界
 

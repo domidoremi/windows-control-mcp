@@ -2,20 +2,20 @@
 
 言語: [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
-Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、34 個の制約付きツール（既定公開 19、非公開 14、環境変数明示有効化 1 の `audit.query`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
+Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.4`。
+Cargo ワークスペースのバージョン: `0.10.5`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
 ## アーキテクチャ
 
 - `native/rust/Cargo.toml` を唯一の Cargo Workspace 境界（Rust Edition 2024）とします。
-- `crates/wcm-core`: 34 ツールカタログ、Profile ゲート、`evidenceLevel`（`summary` / `standard` / `debug`）および `outputBudget` 制御、`RwLock` 同期の `Runtime`、決定的な `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、監査ログに加え、Windows 11 バックグラウンド優先のネイティブプロバイダーを実装します:
+- `crates/wcm-core`: 35 ツールカタログ、Profile ゲート、`evidenceLevel`（`summary` / `standard` / `debug`）および `outputBudget` 制御、`RwLock` 同期の `Runtime`、決定的な `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、監査ログに加え、Windows 11 バックグラウンド優先のネイティブプロバイダーを実装します:
   - **キャプチャ & DPI**: `Windows.Graphics.Capture`（WGC）+ D3D11 を主経路、明示的に記録する `PrintWindow(PW_RENDERFULLCONTENT)` をフォールバックとし、画面コピー `BitBlt` は使用しません。呼び出し単位の Per-Monitor V2 物理ジオメトリ、DWM 拡張境界、明示指定の最小化復帰（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）と状態/セッション観測を扱います。
   - **バックグラウンド入力 & セマンティック制御**: `action.interact`（`executionMode`: `auto` / `background` / `semantic` / `intrusive`）、アプリ依存のメッセージ入力プリミティブ（`bg_input`）、COM `IUIAutomation` パターン、ループバック CDP `Input.*`・DOM セレクター。Provider の応答は意図した結果の検証ではありません。
   - **視覚認識 & 増分観測**: WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 照合（`target.resolve(kind="image")`）、フレーム差分・条件待機（`observe.waitFor`、明示的な session ベースの UIA 信号起床）、有界のウィンドウ/フレーム比較と明示選択のネイティブ UIA 構造/プロパティ信号（`observe.start` / `observe.snapshot` / `observe.events`）。
-  - **仮想デスクトップ情報 & 経路候補**: `window.isolation` は `IVirtualDesktopManager` 照会/移動と未検証のフレームワーク経路候補を返します。独立入力デスクトップ/分離セッション実行プレーンは未実装です。明示有効化した CDP 検出は設定/既定のループバックポートのみを調べ、プロセス単位の自動接続ではありません。
+  - **仮想デスクトップ情報 & 経路候補**: `window.isolation` は `IVirtualDesktopManager` 照会/移動と未検証のフレームワーク経路候補を返します。独立ゲートの `isolation.session` は非入力 Win32 デスクトップ、Job Object とプロセスの寿命を管理します。隔離内の操作/キャプチャ代理は未実装です。明示有効化した CDP 検出は設定/既定のループバックポートのみを調べ、プロセス単位の自動接続ではありません。
 - `crates/wcm-mcp`（`windows-control-mcp-native`）: JSON-RPC 2.0 stdio MCP サーバー（`initialize`、`ping`、`tools/list`、`tools/call`、`inputSchema` 検証、`outputSchema`、`structuredContent`、`annotations`）を実装します。
 - `crates/wcm-agent`（`windows-control-agent`）: `127.0.0.1:43127` のローカル HTTP Agent（`/health`、`/tools`、`/call` + Bearer 認証）および Win32 `OpenProcess` + `GetExitCodeProcess` による生存確認付きの `start` / `status` / `stop` / `serve` ライフサイクル管理を実装します。
 - `crates/wcm-dev`（`windows-control-dev`）: JSON `mcpServers` クライアント設定のインストール、アンインストール、ロールバック、Codex TOML 読み取り専用検査、`workspace-check`、`publication-check`、`client-config-check`、`smoke-run` を実装します。
@@ -86,6 +86,19 @@ Cargo ワークスペースのバージョン: `0.10.4`。
 - クリップボード読み取りは既定でメタデータのみを返し、`includeText=true` 指定時のみテキストを返します（テキストは証跡ログに記録しません）。
 - 各ツール呼び出しの既定は `evidenceLevel=summary` + `outputBudget` メタデータであり、完全なデータが必要な場合のみ `standard` または `debug` を指定します。
 - `automation.step` および `workflow.run` は決定的な `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` リプレイ、名前空間単位の上限退避を強制します。
+
+## 専用デスクトップのプロセスライフサイクル
+
+- `isolation.session` のリスクは `exec` で、`WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1` が必須です。自動化 Profile だけでは有効化しません。アクションは `create`、`launch`、`inspect`、`close` です。`sessionId` のない `inspect` は管理状態だけを返し、管理スレッドを起動しません。起動は既存 exec の事前検査を再利用し、`acknowledgeIntrusive=true` と空でない `reason` を要求します。
+- `create` の既定値は `ttlMs=60000`（1000–600000）、`memoryLimitMiB=512`（128–1024）です。稼働/清理待ちセッションは二つ、Job の活動プロセスは十六、セッションの起動回数は八、閉鎖済み受領記録は八に制限します。受入れには予算に 2 GiB を加えた空き物理メモリが必要です。単一のオンデマンド管理スレッドが原生処理を直列化し、キューは四件、完了待機は最大十秒です。
+- デスクトップ作成は短命の補助スレッドで行い、呼出元スレッドでは実行しません。Provider は `SwitchDesktop`、`SetThreadDesktop`、システム入力を呼びません。起動は絶対ローカル `.exe`、最大 64 個の文字列引数と任意の絶対ローカル `cwd` のみを受け、Shell/PATH 検索を自動実行しません。`STARTUPINFO.lpDesktop` は専用デスクトップを要求します。プロセスは停止状態で作成し、再開前に Job 所属、保持した作成ハンドルの PID/作成時刻、実行ファイルを読み戻します。`processAdmissionScope="retained-process-identity-and-owned-job"` は主スレッドのデスクトップを検証しません（`processDesktopVerified=null`）。親ハンドルを継承せず、Job は breakaway を許可せず kill-on-close を使用します。
+- `route="win32-owned-desktop"` は `requestSubmitted`、原語の試行/応答、`processCreationSucceeded`、`processResumeAcknowledged`、`processAdmissionVerified` を区別します。起動は GUI ウィンドウを待たず、`expectedDesktopObserved=null` を返します。`inspect` は保持したデスクトップハンドルで `EnumDesktopWindows` を呼び、各ウィンドウのプロセス/スレッドを読み、専用 Job 所属を独立確認します。`expectedDesktopObserved=true` の範囲は `enumerated-owned-windows` であり、ウィンドウ未観測時は不明のままです。`isolatedWindowObserved` はアプリ操作を検証せず、最上位の `verified=false`、`isolatedInteractionImplemented=false`、`isolatedCaptureImplemented=false` は固定です。ウィンドウハッシュは `windowHandleScope="owned-desktop-session-only"` を持ち、通常のデスクトップツールに取り込みません。
+- ウィンドウ列挙の失敗/切り詰めは資源情報を保持し、`windowDiscoveryComplete=false`、`windowEnumerationSucceeded`、索引化した `windowReadErrorDetails` を返します。原生エラーのない `FALSE` も未完了であり、不在を証明しません。タイトル読取り失敗/プロセス・スレッド変更は診断を保持します。解放済みデスクトップを null ハンドルにして呼出元デスクトップを列挙してはなりません。
+- プロセス受入れは継続稼働やアプリ成功を証明しません。起動/スナップショットは `processAlive`/`alive` を保持し、終了を独立観測した後に保持プロセスハンドルから `processExitCode`/`exitCode` を読みます。後続観測エラーは完了した受入れと資源情報を保持し、受入れ済みプロセスを自動再生/再封鎖しません。
+- 前景、物理カーソル、呼出元デスクトップの端点観測は不明/失敗を保持し、`continuousSessionSafetyVerified=false` とします。`securityBoundary=false` であり、同一ユーザーの実行面はファイル、ネットワーク、資格情報、権限のサンドボックスではありません。ブローカー経由のプロセスや通常の `CreateProcess` Job 継承契約に従わないアプリの受入れ/操作は保証しません。
+- TTL、明示閉鎖、Runtime 解放は専用 Job と保持した作成ハンドルだけを清理し、PID を再度開いて終了させません。閉鎖は Job 活動プロセス数ゼロと保持プロセスの終了を独立観測してからハンドルを解放します。`desktopHandleClosed` はオブジェクト破棄を証明しません（`desktopObjectDestroyed=null`）。失敗はセッションを封鎖して保持し、`cleanupPending`、原始/索引診断、`cleanupReport` を返します。プロセス受入れ失敗は先に受け入れたプロセスを含むセッション全体を閉鎖します。清理待ちも容量を消費します。
+- 完了タイムアウトは変化後に発生する場合があります。既知の `sessionId`、`requestCompleted=false`、不明の送出回数を返し、再試行前に `lastOperation` を検査しなければなりません。起動を自動再生しません。同期原生呼出しは強制キャンセルできず、TTL/解放清理が呼出し完了を待つ場合があります。閉鎖記録には容量上限があり、Runtime をまたいで保持しません。
+- 作成/識別読戻しの後、`ResumeThread` 前に TTL と Runtime 閉鎖状態を再観測します。変化した寿命は `observation_cancelled` を返し、作成/Job の完了応答を保持して再開を阻止します。清理理由は `ttl_expired_during_admission` または `runtime_stopping_during_admission` です。この検査は先行する同期原生呼出しを強制キャンセルしません。
 
 ## 要件
 
@@ -176,12 +189,15 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 
 制御された配置回帰は API 応答、最終 ID の不変/不一致/不明、無操作時の読み出し競合、API 失敗後の観測変化を区別しなければなりません。要約証拠は照会 HRESULT とセッション情報を保持します。これらの回帰は実ユーザーのウィンドウを移動せず、実機のデスクトップ間移動対応を証明しません。
 
+専用デスクトップの Win32 回帰は非入力デスクトップ受入れ、保持プロセスの識別/Job 読戻し、独立列挙したフィクスチャタイトル、容量、追加要求のない TTL、Runtime 解放、非ゼロ終了コードを検証します。ウィンドウのない補助スレッドが専用デスクトップを占有する場合、閉鎖は `0x800700AA`、`cleanupPending=true`、完了したプロセス清理を保持し、明示的再試行成功後も最初の失敗を残さなければなりません。解放済みハンドルは呼出元デスクトップを列挙しません。寿命フィクスチャは前景/カーソル端点と `strictSessionAcceptancePerformed=false`、`appInteractionPerformed=false` を記録し、隔離キャプチャ/入力や実アプリ互換性を証明しません。
+
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
+| 専用非入力デスクトップのフィクスチャ | 隔離キャプチャは未実装 | 隔離復帰/取得代理は未実装 | プロセス/Job と実ウィンドウの所属、有界清理と失敗保持。隔離内アプリ操作は含まない |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 公開ループバック CDP エンドポイントが必要。実アプリ互換性は未検証 |
-| 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API または別途提供する分離セッション。汎用私有入力/分離実行プレーンは未実装 |
+| 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。専用デスクトップのプロセス管理は明示ゲートが必要。汎用私有入力、隔離操作/キャプチャは未実装、アプリ互換性は未検証 |
 
 ## コントリビューション境界
 
