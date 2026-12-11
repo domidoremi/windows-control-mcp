@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.10`。
+Cargo ワークスペースのバージョン: `0.10.11`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -102,6 +102,7 @@ Cargo ワークスペースのバージョン: `0.10.10`。
 - `evidenceLevel=standard` または `debug` の成功原生 payload は `data.workerResult`、失敗 payload は `evidence.workerResult` に保持します。完全な PNG データにはいずれかの応答レベルを指定し、既定の要約レベルは簡潔な診断を保持します。
 - `find` と `interact` は専用セッションのウィンドウ範囲を強制し、有界文字列 selector `name`、`automationId`、`controlType`、`className`、`runtimeIdHash` のみを受けます。セマンティック操作は `invoke`、`setValue`、`scroll`、`select`、`executionMode=semantic`、`timeoutMs` は 0–2000 です。隔離メッセージ/システム入力、DOM/CDP、OCR、条件待機、イベント観測は未実装です。
 - 隔離 `setValue` は明示的 `text` を要求し、`""` を空値設定要求として受け付けます。`select` は空でない文字列を要求します。両操作は省略/null、NUL 文字、16,384 UTF-8 バイトを超える入力を拒否します。UIA 値設定は空文字列にも非 null ポインタの BSTR を割り当てなければなりません。割り当て失敗は送出前に返り、fallback を実行しません。API 応答は `verified=false` を維持し、コントロールの最終値を証明しません。
+- UIA コンテナの `select` は要求値と子項の完全な Name を、大文字小文字を区別し空白を保持して一致判定しなければなりません（`selectionMatchMode="container-exact-name"`）。一般 UIA `name` selector は ASCII 大文字小文字を区別しない部分文字列照合を維持します。直接選択可能な対象は `selectionMatchMode="direct-target"` で再解決した要素自体を選び、このモードでは text による子項検索を行いません。隔離呼出しは `workerResult` に原生モードを保持します。検索失敗は走査診断と先行する展開応答を保持し、接頭辞一致の項目選択、再試行、fallback を実行しません。照合モードは最終選択結果を検証しません。
 - ウィンドウ列挙の失敗/切り詰めは資源情報を保持し、`windowDiscoveryComplete=false`、`windowEnumerationSucceeded`、索引化した `windowReadErrorDetails` を返します。原生エラーのない `FALSE` も未完了であり、不在を証明しません。タイトル読取り失敗/プロセス・スレッド変更は診断を保持します。解放済みデスクトップを null ハンドルにして呼出元デスクトップを列挙してはなりません。
 - プロセス受入れは継続稼働やアプリ成功を証明しません。起動/スナップショットは `processAlive`/`alive` を保持し、終了を独立観測した後に保持プロセスハンドルから `processExitCode`/`exitCode` を読みます。後続観測エラーは完了した受入れと資源情報を保持し、受入れ済みプロセスを自動再生/再封鎖しません。
 - 前景、物理カーソル、呼出元デスクトップの端点観測は不明/失敗を保持し、`continuousSessionSafetyVerified=false` とします。Worker 原生のセッション観測は不明の場合があり、親の端点観測と別々に保持します。Windows の `isolatedInteractionImplemented=true` と `isolatedCaptureImplemented=true` は有界 Worker 能力であり、Worker の準備完了/アプリ受入れを示しません。`securityBoundary=false` であり、同一ユーザーの実行面はファイル、ネットワーク、資格情報、権限のサンドボックスではありません。ブローカー経由のプロセスや通常の `CreateProcess` Job 継承契約に従わないアプリの受入れ/操作は保証しません。
@@ -206,6 +207,8 @@ native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 専用デスクトップ原生 probe と独立 Worker IPC test は制御 Win32 の赤い marker を取得し、UIA `Invoke` を送出して、期待した変更タイトルを独立読戻しし、緑の marker を取得します。production IPC test は exec gate、Worker デスクトップ/Job/バージョン読戻し、外部対象拒否、PNG decoding、増分ハッシュ、Worker/I/O 清理も検証します。実際の取得経路は `PrintWindow` で、WGC の `GraphicsCaptureItem reported non-positive dimensions` を明示 fallback 証拠として保持します。期待結果は制御フィクスチャの範囲だけで検証し、Provider の `verified=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` を維持します。回帰は text 省略の IPC serialization と厳密な null 検査、起動失敗の非再生、同じ RGBA bytes で異なるフレーム寸法を検証します。非入力デスクトップの WGC 描画、最小化フレームの新鮮度、連続セッション安全、任意アプリ対応は証明しません。
 
 IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も提供し、初期化後に独立観測した可視状態を待たなければなりません。テスト専用コントローラは所有 PID/ウィンドウハッシュを照合し、同じ非入力デスクトップで有界 timeout の `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` を読み戻します。Unicode 書込み、空値設定、選択索引 `-1` から `2`、下方向スクロール位置の増加を、送出応答とフレーム変化から分離して検査します。読取り専用の拒否は送出原語ゼロ、元の値、直前フレーム基準を保持しなければなりません。各段階は親の前景/カーソル端点、Worker 原生の不明セッション観測、ウィンドウ/識別証拠を保持します。システム入力、デスクトップ切替、自動再試行は行いません。
+
+ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suffix` を配置します。選択原語の応答後も独立した読戻しは索引 `2` を要求し、先行する接頭辞一致の項目を受け入れません。完全一致項目のない `Item 0` は `target_not_found`、原語呼出しゼロ、原生検索診断を返し、選択/スクロール位置とフレーム基準を保持しなければなりません。述語回帰は一般部分文字列 selector の維持、厳密な大文字小文字、空白、Unicode 照合を別々に検査します。実アプリのリスト仮想化や選択互換性は証明しません。
 
 制御された清理回帰はタスク所有の Worker I/O スレッドを保持し、有界停止をタイムアウトさせます。最初の閉鎖でも独立観測したフィクスチャプロセスを終了し、専用 Job 活動プロセス数ゼロを読み戻し、Worker 失敗とデスクトップ清理待ちを保持し、明示再試行後に閉鎖を完了しなければなりません。保持スレッドは合成フィクスチャであり、任意アプリの pipe 動作やアプリ操作を証明しません。
 
