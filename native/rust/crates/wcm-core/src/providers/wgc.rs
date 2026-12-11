@@ -15,6 +15,37 @@ pub struct CapturedFrame {
     pub runtime_lifetime: &'static str,
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum CaptureError {
+    Native(String),
+    BudgetExceeded(super::capture_budget::FrameBudgetExceeded),
+}
+
+#[cfg(windows)]
+impl From<String> for CaptureError {
+    fn from(error: String) -> Self {
+        Self::Native(error)
+    }
+}
+
+#[cfg(windows)]
+impl From<super::capture_budget::FrameBudgetExceeded> for CaptureError {
+    fn from(error: super::capture_budget::FrameBudgetExceeded) -> Self {
+        Self::BudgetExceeded(error)
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(error) => formatter.write_str(error),
+            Self::BudgetExceeded(error) => error.fmt(formatter),
+        }
+    }
+}
+
 /// Convert a row-pitched BGRA surface buffer (such as a D3D11 staging texture) into a tightly
 /// packed RGBA buffer of `width * height * 4` bytes with opaque alpha.
 pub fn copy_bgra_pitched_to_rgba(
@@ -87,7 +118,8 @@ mod imp {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::core::{IInspectable, Interface};
 
-    use super::{CapturedFrame, copy_bgra_pitched_to_rgba};
+    use super::{CaptureError, CapturedFrame, copy_bgra_pitched_to_rgba};
+    use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::winrt::{WinRtApartmentGuard, WinRtCloseGuard};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -301,10 +333,14 @@ mod imp {
         d3d_context: &ID3D11DeviceContext,
         source_texture: &ID3D11Texture2D,
         content_size: SizeInt32,
-    ) -> Result<(u32, u32, Vec<u8>), String> {
+        frame_budget: Option<FrameByteBudget>,
+    ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source_texture.GetDesc(&mut desc) };
         let (width, height) = validate_frame_content_size(content_size, desc.Width, desc.Height)?;
+        if let Some(budget) = frame_budget {
+            budget.validate(width, height, "wgc_frame_content_size")?;
+        }
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -350,7 +386,7 @@ mod imp {
             .filter(|bytes| *bytes > 0 && *bytes <= isize::MAX as usize)
             .ok_or_else(|| "Mapped staging texture byte length is invalid".to_string())?;
         if mapped.pData.is_null() {
-            return Err("Mapped staging texture returned null pointer".to_string());
+            return Err("Mapped staging texture returned null pointer".to_string().into());
         }
         let slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes) };
         let rgba =
@@ -362,12 +398,20 @@ mod imp {
     /// Capture a single frame from `hwnd` using Windows 11 `Windows.Graphics.Capture` + D3D11.
     /// Reuses a process-wide D3D11 device pool and disables the capture border/cursor by default.
     pub fn capture_window_frame(hwnd: HWND, capture_cursor: bool) -> Result<CapturedFrame, String> {
+        capture_window_frame_with_budget(hwnd, capture_cursor, None).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn capture_window_frame_with_budget(
+        hwnd: HWND,
+        capture_cursor: bool,
+        frame_budget: Option<FrameByteBudget>,
+    ) -> Result<CapturedFrame, CaptureError> {
         let _apartment = WinRtApartmentGuard::initialize_mta()
             .map_err(|e| format!("WGC RoInitialize(MTA) failed: {e}"))?;
         ensure_capture_runtime_pinned()?;
 
         if !is_wgc_supported()? {
-            return Err("Windows.Graphics.Capture is not supported on this OS session".to_string());
+            return Err("Windows.Graphics.Capture is not supported on this OS session".to_string().into());
         }
 
         let pool_mutex = D3D_POOL.get_or_init(|| Mutex::new(None));
@@ -396,7 +440,10 @@ mod imp {
             .Size()
             .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
         if size.Width <= 0 || size.Height <= 0 {
-            return Err("GraphicsCaptureItem reported non-positive dimensions".to_string());
+            return Err("GraphicsCaptureItem reported non-positive dimensions".to_string().into());
+        }
+        if let Some(budget) = frame_budget {
+            budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
         }
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -465,7 +512,9 @@ mod imp {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
             .map_err(|e| format!("IDirect3DDxgiInterfaceAccess::GetInterface failed: {e}"))?;
 
-        let readback = readback_texture_to_rgba(&ctx.d3d_device, &ctx.d3d_context, &texture, content_size);
+        let readback = readback_texture_to_rgba(
+            &ctx.d3d_device, &ctx.d3d_context, &texture, content_size, frame_budget,
+        );
 
         let (width, height, rgba) = match readback {
             Ok(v) => v,
@@ -547,6 +596,7 @@ mod imp {
             let texture = texture.unwrap();
             let (width, height, rgba) = readback_texture_to_rgba(
                 &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 2, Height: 2 },
+                Some(FrameByteBudget::new(16)),
             ).unwrap();
             assert_eq!((width, height), (2, 2));
             assert_eq!(rgba, vec![
@@ -555,8 +605,23 @@ mod imp {
             ]);
             let clipped = readback_texture_to_rgba(
                 &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 5, Height: 3 },
+                None,
             ).unwrap_err();
-            assert!(clipped.contains("frame_content_size_exceeds_surface"), "{clipped}");
+            assert!(clipped.to_string().contains("frame_content_size_exceeds_surface"), "{clipped}");
+            // Initial 2x2 bounds fit; the actual 4x3 frame must not allocate a
+            // new capture staging texture or RGBA plane beyond that budget.
+            let enlarged = readback_texture_to_rgba(
+                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 4, Height: 3 },
+                Some(FrameByteBudget::new(16)),
+            ).unwrap_err();
+            let CaptureError::BudgetExceeded(exceeded) = enlarged else {
+                panic!("Expected a typed budget failure for an enlarged frame: {enlarged}");
+            };
+            let error = exceeded.into_provider_error("test-wgc");
+            assert_eq!(error.code, "budget_exceeded");
+            assert_eq!(error.payload["captureFrameByteCount"], serde_json::json!(48));
+            assert_eq!(error.payload["captureStage"], serde_json::json!("wgc_frame_content_size"));
+            assert_eq!(error.payload["overBudgetFrameAllocationAttempted"], serde_json::json!(false));
             unsafe { ctx.d3d_device.GetDeviceRemovedReason() }.unwrap();
         }
 
@@ -620,6 +685,17 @@ mod imp {
             }.unwrap();
             let _ = unsafe { UpdateWindow(window.0) };
             let raw = window.0.0 as isize;
+            let rejected = std::thread::spawn(move || {
+                capture_window_frame_with_budget(
+                    HWND(raw as *mut std::ffi::c_void), false, Some(FrameByteBudget::new(16)),
+                )
+            }).join().unwrap().unwrap_err();
+            let CaptureError::BudgetExceeded(exceeded) = rejected else {
+                panic!("Expected the owned window item size to exceed the frame budget: {rejected}");
+            };
+            let error = exceeded.into_provider_error("test-wgc");
+            assert_eq!(error.payload["captureStage"], serde_json::json!("wgc_item_size"));
+            assert_eq!(error.payload["overBudgetFrameAllocationAttempted"], serde_json::json!(false));
             let frame = std::thread::spawn(move || {
                 capture_window_frame(HWND(raw as *mut std::ffi::c_void), false)
             }).join().unwrap().unwrap();
@@ -641,6 +717,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::capture_window_frame;
+
+#[cfg(windows)]
+pub(crate) use imp::capture_window_frame_with_budget;
 
 #[cfg(test)]
 mod tests {

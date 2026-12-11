@@ -146,6 +146,15 @@ mod windows_test {
             first["data"]["workerResult"]["visualChangeObserved"],
             Value::Null
         );
+        assert_eq!(
+            first["data"]["workerResult"]["captureFrameByteBudget"],
+            json!(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            first["data"]["workerResult"]["captureFrameByteCount"],
+            json!(first["data"]["workerResult"]["width"].as_u64().unwrap()
+                * first["data"]["workerResult"]["height"].as_u64().unwrap() * 4)
+        );
         let before_frame = wcm_core::providers::vision::decode_png_bytes(
             &STANDARD
                 .decode(first["data"]["workerResult"]["pngBase64"].as_str().unwrap())
@@ -256,6 +265,8 @@ mod windows_test {
                 "expectedTitleObserved":true,"expectedMarkerResultVerified":true,
                 "redMarkerPixels":red,"greenMarkerPixels":green,
                 "captureRoute":second["data"]["workerNativeRoute"],
+                "captureFrameByteBudget":second["data"]["workerResult"]["captureFrameByteBudget"],
+                "captureFrameByteCount":second["data"]["workerResult"]["captureFrameByteCount"],
                 "wgcError":second["data"]["workerResult"]["wgcError"],
                 "visualChangeObserved":second["data"]["workerResult"]["visualChangeObserved"],
                 "workerSessionObservation":invoked["data"]["workerResult"]["sessionObservationReason"],

@@ -1,0 +1,116 @@
+use serde_json::json;
+
+use super::ProviderError;
+
+/// A limit for each packed four-byte pixel plane, not total process or GPU memory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameByteBudget {
+    max_bytes: u64,
+}
+
+impl FrameByteBudget {
+    pub(crate) const fn new(max_bytes: u64) -> Self {
+        Self { max_bytes }
+    }
+
+    pub(crate) fn validate(
+        self,
+        width: u32,
+        height: u32,
+        stage: &'static str,
+    ) -> Result<(), FrameBudgetExceeded> {
+        let frame_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if frame_bytes.is_some_and(|bytes| bytes <= self.max_bytes) {
+            return Ok(());
+        }
+        Err(FrameBudgetExceeded {
+            width,
+            height,
+            stage,
+            frame_bytes,
+            max_bytes: self.max_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FrameBudgetExceeded {
+    width: u32,
+    height: u32,
+    stage: &'static str,
+    frame_bytes: Option<u64>,
+    max_bytes: u64,
+}
+
+impl FrameBudgetExceeded {
+    pub(crate) fn into_provider_error(self, route: &'static str) -> ProviderError {
+        let payload = json!({
+            "route": route,
+            "captureAttempted": true,
+            "captureProduced": false,
+            "captureReliable": false,
+            "dispatched": false,
+            "observationCompleted": false,
+            "observationStatus": "unavailable",
+            "degradedReason": "capture_frame_budget_exceeded",
+            "intrusiveFallbackRequired": false,
+            "captureStage": self.stage,
+            "captureFrameDimensions": { "width": self.width, "height": self.height },
+            "captureFrameByteCount": self.frame_bytes,
+            "captureFrameByteBudget": self.max_bytes,
+            "overBudgetFrameAllocationAttempted": false,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        ProviderError::new("budget_exceeded", self.to_string(), payload)
+    }
+}
+
+impl std::fmt::Display for FrameBudgetExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Capture {}x{} at {} exceeds the {} byte packed-frame budget.",
+            self.width, self.height, self.stage, self.max_bytes,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_frame_budget_checks_exact_size_boundary_and_overflow() {
+        let budget = FrameByteBudget::new(16);
+        budget.validate(2, 2, "test").unwrap();
+        let error = budget
+            .validate(3, 2, "test")
+            .unwrap_err()
+            .into_provider_error("test-route");
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["captureFrameByteCount"], json!(24));
+        assert_eq!(error.payload["captureFrameByteBudget"], json!(16));
+        assert_eq!(
+            error.payload["overBudgetFrameAllocationAttempted"],
+            json!(false)
+        );
+        assert_eq!(error.payload["captureProduced"], json!(false));
+
+        let overflow = budget
+            .validate(u32::MAX, u32::MAX, "test")
+            .unwrap_err()
+            .into_provider_error("test-route");
+        assert_eq!(
+            overflow.payload["captureFrameByteCount"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            overflow.payload["captureFrameDimensions"]["width"],
+            json!(u32::MAX)
+        );
+    }
+}

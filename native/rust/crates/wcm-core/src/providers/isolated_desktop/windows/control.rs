@@ -727,7 +727,7 @@ fn run_native_worker(
                 .window
                 .as_ref()
                 .ok_or_else(|| invalid("Native worker requires an owned window identity."))?;
-            let hwnd = verify_window(target, job.raw())?;
+            verify_window(target, job.raw())?;
             let (action, args) = match &request.command {
                 ControlCommand::Capture { .. } => {
                     ("capture", serde_json::to_value(&request.command))
@@ -746,7 +746,7 @@ fn run_native_worker(
                 args.as_object()
                     .ok_or_else(|| invalid("Worker command must be an object."))?,
             )?;
-            let mut result = execute_native(command, target, hwnd, &mut previous_frames);
+            let mut result = execute_native(command, target, &mut previous_frames);
             let identity = verify_window(target, job.raw());
             let payload = match &mut result {
                 Ok(data) => data,
@@ -830,39 +830,23 @@ fn verify_window(target: &OwnedWindow, job: HANDLE) -> Result<HWND, ProviderErro
 fn execute_native(
     command: ControlCommand,
     target: &OwnedWindow,
-    hwnd: HWND,
     previous: &mut VecDeque<(String, String)>,
 ) -> Result<JsonObject, ProviderError> {
     match command {
         ControlCommand::Capture { include_pixels } => {
-            let bounds = crate::providers::dpi::dwm_extended_frame_bounds(hwnd)
-                .or_else(|| {
-                    crate::providers::window::window_rect(hwnd).map(|rect| {
-                        crate::providers::dpi::ScreenRect::new(
-                            rect.left,
-                            rect.top,
-                            rect.right,
-                            rect.bottom,
-                        )
-                    })
-                })
-                .ok_or_else(|| {
-                    ProviderError::unavailable("Owned capture bounds could not be read.")
-                })?;
-            let bytes = u64::from(bounds.width())
-                .saturating_mul(u64::from(bounds.height()))
-                .saturating_mul(4);
-            if bytes > MAX_FRAME_BYTES {
-                return Err(ProviderError::new("budget_exceeded", "Owned capture exceeds the 64 MiB frame budget.",
-                    json!({"captureAttempted":false,"captureReliable":false,"captureFrameByteBudget":MAX_FRAME_BYTES})
-                        .as_object().cloned().unwrap_or_default()));
-            }
-            let frame = crate::providers::screenshot::capture_window_rgba(&target.hash)?;
+            let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
+                &target.hash,
+                Some(crate::providers::capture_budget::FrameByteBudget::new(
+                    MAX_FRAME_BYTES,
+                )),
+            )?;
             let mut data = frame.capture_evidence();
             data.insert("captureAttempted".to_string(), json!(true));
             data.insert("captureProduced".to_string(), json!(true));
             data.insert("width".to_string(), json!(frame.width));
             data.insert("height".to_string(), json!(frame.height));
+            data.insert("captureFrameByteBudget".to_string(), json!(MAX_FRAME_BYTES));
+            data.insert("captureFrameByteCount".to_string(), json!(frame.rgba.len()));
             data.insert("dispatched".to_string(), json!(false));
             let hash = hash_owned_frame(frame.width, frame.height, &frame.rgba);
             let key = format!(

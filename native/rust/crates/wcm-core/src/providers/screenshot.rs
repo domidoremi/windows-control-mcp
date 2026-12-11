@@ -44,6 +44,9 @@ pub(crate) fn copy_capture_evidence(
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
         "dpiContextError", "printWindowFrameProduced", "printWindowSourceDimensions",
         "printWindowResampled", "printWindowNativeBounds",
+        "captureAttempted", "captureProduced", "captureFrameDimensions",
+        "captureFrameByteCount", "captureFrameByteBudget",
+        "overBudgetFrameAllocationAttempted", "printWindowFallbackAttempted",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -71,6 +74,7 @@ mod imp {
 
     use super::{CaptureOptions, MinimizedStrategy};
     use crate::providers::ProviderError;
+    use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::dpi;
     use crate::providers::wgc;
     use crate::providers::window::{
@@ -428,7 +432,9 @@ mod imp {
         Err(error)
     }
 
-    fn capture_via_print_window_rgba(hwnd: HWND) -> Result<Option<PrintWindowFrame>, ProviderError> {
+    fn capture_via_print_window_rgba(
+        hwnd: HWND, frame_budget: Option<FrameByteBudget>,
+    ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         finish_print_window_dpi_scope(dpi::with_per_monitor_v2_observed(|| {
             let mut outer = windows::Win32::Foundation::RECT::default();
             unsafe { GetWindowRect(hwnd, &mut outer) }.map_err(|native_error| {
@@ -468,7 +474,7 @@ mod imp {
                 }));
                 error
             })?;
-            capture_print_window_rgba_in_scope(hwnd, bounds, native_bounds)
+            capture_print_window_rgba_in_scope(hwnd, bounds, native_bounds, frame_budget)
                 .map_err(|mut error| {
                     error.payload.insert("captureBounds".to_string(), json!({
                         "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
@@ -483,10 +489,23 @@ mod imp {
 
     fn capture_print_window_rgba_in_scope(
         hwnd: HWND, bounds: NormalizedBounds, native_bounds: NormalizedBounds,
+        frame_budget: Option<FrameByteBudget>,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         // PrintWindow's compositor path can ignore the DC mapping mode and render in the
         // target's native DPI units. Capture that complete extent, then resample explicitly.
         let (width, height) = (native_bounds.width, native_bounds.height);
+        if let Some(budget) = frame_budget {
+            for (width, height, stage) in [
+                (bounds.width, bounds.height, "print_window_physical_size"),
+                (width, height, "print_window_native_size"),
+            ] {
+                budget.validate(width, height, stage).map_err(|exceeded| {
+                    let mut error = exceeded.into_provider_error("print-window");
+                    error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+                    error
+                })?;
+            }
+        }
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
             return Err(ProviderError::unavailable("GetDC failed"));
@@ -554,9 +573,15 @@ mod imp {
     /// Capture an in-memory RGBA frame from a background window without writing a PNG file.
     /// Prefers WGC + D3D11 and falls back to `PrintWindow(PW_RENDERFULLCONTENT)`.
     pub fn capture_window_rgba(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
+        capture_window_rgba_with_budget(window_handle_hash, None)
+    }
+
+    pub(crate) fn capture_window_rgba_with_budget(
+        window_handle_hash: &str, frame_budget: Option<FrameByteBudget>,
+    ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
         let minimized_before = is_window_minimized(window_handle_hash);
-        let mut result = capture_window_rgba_dispatch(window_handle_hash);
+        let mut result = capture_window_rgba_dispatch(window_handle_hash, frame_budget);
         let minimized_after = is_window_minimized(window_handle_hash);
         let observation = SessionSnapshot::capture().observation_since(before);
         match &mut result {
@@ -587,7 +612,9 @@ mod imp {
         observation.attach(&mut error.payload, provider_safe);
     }
 
-    fn capture_window_rgba_dispatch(window_handle_hash: &str) -> Result<InMemoryFrame, ProviderError> {
+    fn capture_window_rgba_dispatch(
+        window_handle_hash: &str, frame_budget: Option<FrameByteBudget>,
+    ) -> Result<InMemoryFrame, ProviderError> {
         let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
@@ -629,11 +656,15 @@ mod imp {
             return Err(ProviderError::unavailable("Window has empty bounds"));
         }
 
-        capture_window_rgba_from_wgc_result(hwnd, bounds, wgc::capture_window_frame(hwnd, false))
+        capture_window_rgba_from_wgc_result(
+            hwnd, bounds, wgc::capture_window_frame_with_budget(hwnd, false, frame_budget),
+            frame_budget,
+        )
     }
 
     fn capture_window_rgba_from_wgc_result(
-        hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, String>,
+        hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
+        frame_budget: Option<FrameByteBudget>,
     ) -> Result<InMemoryFrame, ProviderError> {
         let (wgc_error, wgc_black) = match wgc_result {
             Ok(frame) => {
@@ -658,9 +689,14 @@ mod imp {
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
             }
-            Err(err) => (Some(err), false),
+            Err(wgc::CaptureError::BudgetExceeded(exceeded)) => {
+                let mut error = exceeded.into_provider_error("wgc-d3d11");
+                error.payload.insert("printWindowFallbackAttempted".to_string(), json!(false));
+                return Err(error);
+            }
+            Err(wgc::CaptureError::Native(err)) => (Some(err), false),
         };
-        let fallback = capture_via_print_window_rgba(hwnd);
+        let fallback = capture_via_print_window_rgba(hwnd, frame_budget);
         match fallback {
             Ok(Some(frame)) if !frame.all_black => Ok(InMemoryFrame {
                 route: "print-window",
@@ -760,7 +796,7 @@ mod imp {
 
         // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
         // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
-        let print_frame = capture_via_print_window_rgba(hwnd)
+        let print_frame = capture_via_print_window_rgba(hwnd, None)
             .map_err(|mut err| {
                 err.payload.insert("route".to_string(), json!("print-window"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
@@ -1180,6 +1216,9 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{InMemoryFrame, capture_window_rgba, screenshot_capture, screenshot_capture_with_options};
 
+#[cfg(windows)]
+pub(crate) use imp::capture_window_rgba_with_budget;
+
 #[cfg(not(windows))]
 pub fn screenshot_capture(
     _window_handle_hash: &str,
@@ -1235,6 +1274,13 @@ mod evidence_tests {
             "printWindowSourceDimensions": { "width": 2, "height": 2 },
             "printWindowResampled": false,
             "printWindowNativeBounds": { "left": 20, "top": 30, "width": 2, "height": 2 },
+            "captureAttempted": true,
+            "captureProduced": false,
+            "captureFrameDimensions": { "width": 3, "height": 2 },
+            "captureFrameByteCount": 24,
+            "captureFrameByteBudget": 16,
+            "overBudgetFrameAllocationAttempted": false,
+            "printWindowFallbackAttempted": false,
         });
         let mut destination = crate::types::JsonObject::new();
         copy_capture_evidence(source.as_object().unwrap(), &mut destination);
