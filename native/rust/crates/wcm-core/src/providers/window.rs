@@ -72,7 +72,10 @@ pub struct BackgroundWakeOutcome {
     pub still_minimized: bool,
     pub foreground_preserved: Option<bool>,
     pub applied: bool,
+    /// Acknowledgment of the lowering API, not a readback of the resulting Z-order.
     pub z_order_lowered: bool,
+    /// Snapshot of non-topmost, top-level bottom placement. Missing samples are unknown.
+    pub z_order_at_bottom: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -83,6 +86,11 @@ impl BackgroundWakeOutcome {
         payload.insert("wokeFromMinimized".to_string(), json!(self.applied));
         payload.insert("windowStateChanged".to_string(), json!(self.applied));
         payload.insert("zOrderLowered".to_string(), json!(self.z_order_lowered));
+        payload.insert("wakeZOrderAtBottom".to_string(), json!(self.z_order_at_bottom));
+        payload.insert(
+            "wakeZOrderObservationScope".to_string(),
+            json!("non_topmost_top_level_snapshot"),
+        );
         payload.insert("wakeForegroundPreserved".to_string(), json!(self.foreground_preserved));
         if let Some(error) = &self.error {
             payload.insert("wakeError".to_string(), json!(error));
@@ -92,7 +100,8 @@ impl BackgroundWakeOutcome {
     pub(crate) fn safe_to_continue(&self) -> bool {
         !self.still_minimized
             && self.foreground_preserved == Some(true)
-            && (!self.was_minimized || self.z_order_lowered)
+            && (!self.was_minimized
+                || (self.z_order_lowered && self.z_order_at_bottom == Some(true)))
     }
 }
 
@@ -109,10 +118,12 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
+        EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow, GetWindow,
+        GetWindowInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        GW_HWNDLAST, HWND_BOTTOM, IsIconic,
         IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWINFO,
+        WS_CHILD, WS_EX_TOPMOST,
     };
     use windows::core::{BOOL, PWSTR};
 
@@ -326,8 +337,22 @@ mod imp {
         Some(obj)
     }
 
-    /// Wake a minimized window without activating or stealing foreground focus by
-    /// showing it with `SW_SHOWNOACTIVATE` and placing it at the bottom of the Z-order.
+    fn non_topmost_bottom_snapshot(hwnd: HWND) -> Option<bool> {
+        let last = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.ok()?;
+        let mut info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowInfo(hwnd, &mut info) }.ok()?;
+        Some(
+            last == hwnd
+                && info.dwStyle.0 & WS_CHILD.0 == 0
+                && info.dwExStyle.0 & WS_EX_TOPMOST.0 == 0,
+        )
+    }
+
+    /// Request a non-activated restore and bottom placement, then read back its endpoints.
+    /// The Z-order snapshot is limited to non-topmost top-level windows, not continuous safety.
     pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
         let before_fg = unsafe { GetForegroundWindow() };
         let was_minimized = unsafe { IsIconic(hwnd) }.as_bool();
@@ -338,6 +363,7 @@ mod imp {
                 foreground_preserved: (!before_fg.is_invalid()).then_some(true),
                 applied: false,
                 z_order_lowered: false,
+                z_order_at_bottom: None,
                 error: None,
             };
         }
@@ -354,7 +380,18 @@ mod imp {
             )
         };
         let still_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let z_order_at_bottom = non_topmost_bottom_snapshot(hwnd);
         let after_fg = unsafe { GetForegroundWindow() };
+        let z_order_lowered = lowered.is_ok();
+        let error = lowered.err().map(|err| format!("SetWindowPos(HWND_BOTTOM) failed: {err}"))
+            .or_else(|| match z_order_at_bottom {
+                Some(true) => None,
+                Some(false) => Some(
+                    "Window was not observed at the non-topmost top-level Z-order bottom."
+                        .to_string(),
+                ),
+                None => Some("Background wake Z-order readback was unavailable.".to_string()),
+            });
         BackgroundWakeOutcome {
             was_minimized: true,
             still_minimized,
@@ -362,8 +399,9 @@ mod imp {
                 .zip((!after_fg.is_invalid()).then_some(after_fg))
                 .map(|(before, after)| before == after),
             applied: !still_minimized,
-            z_order_lowered: lowered.is_ok(),
-            error: lowered.err().map(|err| format!("SetWindowPos(HWND_BOTTOM) failed: {err}")),
+            z_order_lowered,
+            z_order_at_bottom,
+            error,
         }
     }
 
@@ -913,7 +951,8 @@ mod tests {
     fn wake_failure_retains_already_changed_window_state() {
         let wake = BackgroundWakeOutcome {
             was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
-            applied: true, z_order_lowered: false, error: Some("Z-order failure".to_string()),
+            applied: true, z_order_lowered: false, z_order_at_bottom: Some(true),
+            error: Some("Z-order failure".to_string()),
         };
         assert!(!wake.safe_to_continue());
         let mut payload = JsonObject::new();
@@ -921,6 +960,7 @@ mod tests {
         assert_eq!(payload["windowStateChanged"], json!(true));
         assert_eq!(payload["wokeFromMinimized"], json!(true));
         assert_eq!(payload["zOrderLowered"], json!(false));
+        assert_eq!(payload["wakeZOrderAtBottom"], json!(true));
         assert_eq!(payload["wakeError"], json!("Z-order failure"));
     }
 
@@ -928,7 +968,7 @@ mod tests {
     fn wake_requires_observed_foreground_preservation() {
         let mut wake = BackgroundWakeOutcome {
             was_minimized: true, still_minimized: false, foreground_preserved: None,
-            applied: true, z_order_lowered: true, error: None,
+            applied: true, z_order_lowered: true, z_order_at_bottom: Some(true), error: None,
         };
         assert!(!wake.safe_to_continue());
         let mut payload = JsonObject::new();
@@ -939,5 +979,30 @@ mod tests {
         assert!(!wake.safe_to_continue());
         wake.foreground_preserved = Some(true);
         assert!(wake.safe_to_continue());
+    }
+
+    #[test]
+    fn wake_requires_z_order_readback_in_addition_to_api_acknowledgment() {
+        let mut wake = BackgroundWakeOutcome {
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
+            applied: true, z_order_lowered: true, z_order_at_bottom: None, error: None,
+        };
+        for observed in [None, Some(false)] {
+            wake.z_order_at_bottom = observed;
+            assert!(!wake.safe_to_continue());
+            let mut payload = JsonObject::new();
+            wake.attach(&mut payload);
+            assert_eq!(payload["zOrderLowered"], json!(true));
+            assert_eq!(payload["wakeZOrderAtBottom"], json!(observed));
+            assert_eq!(
+                payload["wakeZOrderObservationScope"],
+                json!("non_topmost_top_level_snapshot"),
+            );
+            assert_eq!(payload["minimizedWakeApplied"], json!(true));
+        }
+        wake.z_order_at_bottom = Some(true);
+        assert!(wake.safe_to_continue());
+        wake.still_minimized = true;
+        assert!(!wake.safe_to_continue());
     }
 }

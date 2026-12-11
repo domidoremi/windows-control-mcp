@@ -6,6 +6,123 @@ const CONTROL_FIXTURE: &str =
     "providers::isolated_desktop::windows::tests::control::isolated_control_fixture";
 
 #[test]
+fn owned_desktop_wake_distinguishes_z_order_acknowledgment_from_native_readback() {
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowLongPtrW,
+        GW_HWNDLAST, GWLP_USERDATA, HWND_BOTTOM, HWND_TOP, RegisterClassW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, UnregisterClassW, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if message == WM_WINDOWPOSCHANGING && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0 {
+            let position = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+            if position.hwndInsertAfter == HWND_BOTTOM {
+                position.flags |= SWP_NOZORDER;
+                return LRESULT(0);
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+    }
+
+    struct Windows {
+        class: Vec<u16>,
+        handles: Vec<HWND>,
+    }
+    impl Drop for Windows {
+        fn drop(&mut self) {
+            for hwnd in self.handles.drain(..).rev() {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            let _ = unsafe { UnregisterClassW(PCWSTR(self.class.as_ptr()), None) };
+        }
+    }
+
+    let before = SessionSnapshot::capture();
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    let raw = native.desktop.unwrap().0 as isize;
+    let worker = thread::spawn(move || {
+        // All windows and this fresh thread belong to the non-input desktop.
+        unsafe { SetThreadDesktop(HDESK(raw as *mut _)) }.unwrap();
+        let mut windows = Windows {
+            class: wide(&format!("WcmOwnedWakeZOrder-{}", crate::trace_id())),
+            handles: Vec::new(),
+        };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: PCWSTR(windows.class.as_ptr()),
+            ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        for title in ["owned Z-order anchor", "owned wake target"] {
+            let title = wide(title);
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    PCWSTR(windows.class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    0, 0, 120, 80, None, None, None, None,
+                )
+            }
+            .unwrap();
+            windows.handles.push(hwnd);
+        }
+        let hwnd = windows.handles[1];
+        let _ = unsafe { ShowWindow(windows.handles[0], SW_SHOWNOACTIVATE) };
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        let accepted = crate::providers::window::wake_minimized_window_background(hwnd);
+        assert!(accepted.was_minimized && accepted.applied && accepted.z_order_lowered);
+        assert_eq!(accepted.z_order_at_bottom, Some(true));
+        assert_eq!(unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap(), hwnd);
+
+        unsafe {
+            SetWindowPos(
+                hwnd, Some(HWND_TOP), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }.unwrap();
+        assert_ne!(unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap(), hwnd);
+        let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1) };
+        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        let rejected = crate::providers::window::wake_minimized_window_background(hwnd);
+        assert!(rejected.was_minimized && rejected.applied && rejected.z_order_lowered);
+        assert_eq!(rejected.z_order_at_bottom, Some(false));
+        assert_ne!(unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap(), hwnd);
+        assert!(!rejected.safe_to_continue());
+        let mut accepted_evidence = JsonObject::new();
+        accepted.attach(&mut accepted_evidence);
+        let mut rejected_evidence = JsonObject::new();
+        rejected.attach(&mut rejected_evidence);
+        json!({
+            "accepted":accepted_evidence,
+            "rejected":rejected_evidence,
+            "acceptedBottomReadbackVerified":true,
+            "rejectedBottomReadbackVerified":true,
+            "strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,
+        })
+    });
+    let result = worker.join();
+    let cleanup = native.close("z_order_readback_probe_finished");
+    let mut observation = JsonObject::new();
+    SessionSnapshot::capture().observation_since(before).attach(&mut observation, true);
+    println!("owned-wake-z-order-readback={}", json!({
+        "nativeResult":result.as_ref().ok(),
+        "sessionObservation":observation,
+        "cleanup":cleanup.as_ref().ok(),
+    }));
+    result.unwrap();
+    assert_eq!(cleanup.unwrap()["closed"], json!(true));
+}
+
+#[test]
 fn owned_desktop_native_capture_and_semantic_probe() {
     use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
 

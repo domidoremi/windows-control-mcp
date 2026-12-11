@@ -42,12 +42,14 @@ mod windows_test {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetCursorPos, GetDlgItem,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HMENU, LB_ADDSTRING,
+        GetForegroundWindow, GetMessageW, GetWindow, GetWindowInfo, GetWindowThreadProcessId,
+        GW_HWNDLAST, HMENU, HWND_BOTTOM, HWND_TOP, LB_ADDSTRING,
         LB_GETCURSEL, LB_GETTOPINDEX, LBS_NOTIFY, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, SW_MINIMIZE, SW_SHOWNOACTIVATE, SendMessageTimeoutW, SendMessageW,
-        SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_COMMAND, WM_GETTEXT,
-        WM_PAINT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
-        WS_VISIBLE, WS_VSCROLL,
+        SMTO_BLOCK, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
+        TranslateMessage, WINDOW_STYLE, WM_COMMAND, WM_GETTEXT,
+        WM_APP, WM_PAINT, WM_WINDOWPOSCHANGING, WINDOWINFO, WINDOWPOS, WNDCLASSW, WS_BORDER,
+        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -61,6 +63,7 @@ mod windows_test {
     const READ_ONLY_VALUE: &str = "Read-only owned text";
     const LIST_NAME: &str = "Item 02";
     const SELECTED_INDEX: isize = 2;
+    const REJECT_BOTTOM_MESSAGE: u32 = WM_APP + 49;
 
     fn call(runtime: &Runtime, args: Value) -> Value {
         Value::Object(runtime.run_tool("isolation.session", &args))
@@ -596,6 +599,19 @@ mod windows_test {
         assert_eq!(wake_data["minimizedWakeApplied"], json!(true));
         assert_eq!(wake_data["wokeFromMinimized"], json!(true));
         assert_eq!(wake_data["zOrderLowered"], json!(true));
+        assert_eq!(wake_data["wakeZOrderAtBottom"], json!(true));
+        assert_eq!(
+            wake_data["wakeZOrderObservationScope"],
+            json!("non_topmost_top_level_snapshot")
+        );
+        let wake_bottom_readback = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap();
+        assert_eq!(wake_bottom_readback, hwnd);
+        let mut wake_info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowInfo(hwnd, &mut wake_info) }.unwrap();
+        assert_eq!(wake_info.dwExStyle.0 & WS_EX_TOPMOST.0, 0);
         assert_eq!(wake_data["windowMinimizedBefore"], json!(true));
         assert_eq!(wake_data["windowMinimizedAfter"], json!(false));
         assert_eq!(wake_data["windowStateChanged"], json!(true));
@@ -665,6 +681,9 @@ mod windows_test {
             "windowMinimizedBefore",
             "windowMinimizedAfter",
             "windowStateChanged",
+            "zOrderLowered",
+            "wakeZOrderAtBottom",
+            "wakeZOrderObservationScope",
             "wakeForegroundPreserved",
             "captureAttempted",
             "captureProduced",
@@ -708,6 +727,78 @@ mod windows_test {
             .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
             .count();
         assert!(wake_followup_green > 32);
+        // Only our own fixture rejects the requested bottom position. The API can
+        // still acknowledge success; neither endpoint readback may report bottom.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap();
+        let rejected_initial_bottom = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap();
+        assert_ne!(rejected_initial_bottom, hwnd);
+        assert_eq!(
+            read_message(hwnd, REJECT_BOTTOM_MESSAGE, WPARAM(1), LPARAM(0)),
+            1
+        );
+        let rejected_minimize_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
+        let rejected_minimized = await_minimized(&runtime, &id, &hash, true);
+        let rejected_wake = call(
+            &runtime,
+            json!({
+                "action":"capture","sessionId":id,"windowHandleHash":hash,
+                "minimizedStrategy":"background_wake","includePixels":true
+            }),
+        );
+        assert_eq!(rejected_wake["ok"], json!(false));
+        assert_eq!(rejected_wake["error"]["code"], json!("provider_unavailable"));
+        let rejected_data = &rejected_wake["evidence"];
+        assert_eq!(rejected_data["workerRequestCompleted"], json!(true));
+        assert_eq!(rejected_data["minimizedWakeApplied"], json!(true));
+        assert_eq!(rejected_data["windowStateChanged"], json!(true));
+        assert_eq!(rejected_data["zOrderLowered"], json!(true));
+        assert_eq!(rejected_data["wakeZOrderAtBottom"], json!(false), "{rejected_wake}");
+        assert!(rejected_data["wakeError"].as_str().unwrap().contains("Z-order bottom"));
+        let rejected_bottom_readback = unsafe { GetWindow(hwnd, GW_HWNDLAST) }.unwrap();
+        assert_ne!(rejected_bottom_readback, hwnd);
+        let rejected_restored = await_minimized(&runtime, &id, &hash, false);
+        assert_eq!(rejected_data["backgroundSafe"], json!(false));
+        assert_eq!(rejected_data["workerBackgroundSafe"], json!(false));
+        assert_eq!(rejected_data["captureAttempted"], json!(false));
+        assert_eq!(rejected_data["captureProduced"], json!(false));
+        assert_eq!(rejected_data["captureReliable"], json!(false));
+        assert_eq!(rejected_data["baselineReset"], json!(true));
+        assert_eq!(rejected_data["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(rejected_data["foregroundPreserved"], json!(true));
+        assert_eq!(rejected_data["cursorPreserved"], json!(true));
+        assert!(rejected_data["workerResult"].get("pngBase64").is_none());
+        let rejected_inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
+        for key in [
+            "zOrderLowered",
+            "wakeZOrderAtBottom",
+            "wakeZOrderObservationScope",
+            "wakeError",
+            "windowStateChanged",
+            "captureAttempted",
+        ] {
+            assert_eq!(rejected_inspected["data"]["lastOperation"][key], rejected_data[key]);
+        }
+        assert_eq!(
+            read_message(hwnd, REJECT_BOTTOM_MESSAGE, WPARAM(0), LPARAM(0)),
+            1
+        );
+        let rejected_recovery = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+        );
+        assert_eq!(rejected_recovery["data"]["observationStatus"], json!("baseline_established"));
+        assert_eq!(rejected_recovery["data"]["visualChangeObserved"], Value::Null);
         let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
         let initial_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
         assert_eq!(initial_value, EDIT_INITIAL);
@@ -972,7 +1063,7 @@ mod windows_test {
             "directSelectionExpectedResultVerified":direct_selection_after.0 == 3,
             "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
-        let wake_checks = json!({
+        let mut wake_checks = json!({
             "fixtureMinimizeCallIssued":true,
             "fixtureMinimizePreviouslyVisible":explicit_minimize_visible_before,
             "fixtureMinimizedObserved":explicit_minimized["minimized"],
@@ -987,6 +1078,10 @@ mod windows_test {
             "windowRestoreExpectedResultVerified":worker_restored["minimized"] == json!(false),
             "wakeForegroundPreserved":wake_data["wakeForegroundPreserved"],
             "zOrderLowered":wake_data["zOrderLowered"],
+            "wakeZOrderAtBottom":wake_data["wakeZOrderAtBottom"],
+            "wakeZOrderObservationScope":wake_data["wakeZOrderObservationScope"],
+            "zOrderBottomReadbackExpectedResultVerified":wake_bottom_readback == hwnd
+                && wake_info.dwExStyle.0 & WS_EX_TOPMOST.0 == 0,
             "captureAttempted":wake_data["captureAttempted"],
             "captureProduced":wake_data["captureProduced"],
             "captureReliable":wake_data["captureReliable"],
@@ -1002,6 +1097,31 @@ mod windows_test {
             "followupExpectedMarkerVerified":wake_followup_green > 32,
             "lastOperationStateRetained":true,
         });
+        let rejected_wake_checks = json!({
+            "fixtureBottomRejectionEnabled":true,
+            "fixtureInitialBottomReadbackVerified":rejected_initial_bottom != hwnd,
+            "fixtureMinimizePreviouslyVisible":rejected_minimize_visible_before,
+            "fixtureMinimizedObserved":rejected_minimized["minimized"],
+            "failureCode":rejected_wake["error"]["code"],
+            "minimizedWakeApplied":rejected_data["minimizedWakeApplied"],
+            "windowStateChanged":rejected_data["windowStateChanged"],
+            "windowRestoreExpectedResultVerified":rejected_restored["minimized"] == json!(false),
+            "zOrderLowered":rejected_data["zOrderLowered"],
+            "wakeZOrderAtBottom":rejected_data["wakeZOrderAtBottom"],
+            "zOrderBottomRejectionReadbackVerified":rejected_bottom_readback != hwnd,
+            "wakeError":rejected_data["wakeError"],
+            "wakeForegroundPreserved":rejected_data["wakeForegroundPreserved"],
+            "captureAttempted":rejected_data["captureAttempted"],
+            "captureProduced":rejected_data["captureProduced"],
+            "captureReliable":rejected_data["captureReliable"],
+            "backgroundSafe":rejected_data["backgroundSafe"],
+            "foregroundPreserved":rejected_data["foregroundPreserved"],
+            "cursorPreserved":rejected_data["cursorPreserved"],
+            "baselineReset":rejected_data["baselineReset"],
+            "followupBaselineStatus":rejected_recovery["data"]["observationStatus"],
+            "lastOperationStateRetained":true,
+        });
+        wake_checks["rejectedZOrderChecks"] = rejected_wake_checks;
         println!(
             "owned-worker-ipc-acceptance={}",
             json!({
@@ -1063,12 +1183,27 @@ mod windows_test {
         assert!(!input.as_bool());
         static CLICKED_STATE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static REJECT_BOTTOM: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         unsafe extern "system" fn proc(
             hwnd: HWND,
             message: u32,
             wp: WPARAM,
             lp: LPARAM,
         ) -> LRESULT {
+            if message == REJECT_BOTTOM_MESSAGE {
+                REJECT_BOTTOM.store(wp.0 != 0, std::sync::atomic::Ordering::Release);
+                return LRESULT(1);
+            }
+            if message == WM_WINDOWPOSCHANGING
+                && REJECT_BOTTOM.load(std::sync::atomic::Ordering::Acquire)
+            {
+                let position = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                if position.hwndInsertAfter == HWND_BOTTOM && position.flags.0 & SWP_NOZORDER.0 == 0 {
+                    position.flags |= SWP_NOZORDER;
+                    return LRESULT(0);
+                }
+            }
             if message == WM_COMMAND && wp.0 & 0xffff == 77 {
                 CLICKED_STATE.store(true, std::sync::atomic::Ordering::Release);
                 let title: Vec<u16> = CLICKED.encode_utf16().chain(Some(0)).collect();
@@ -1109,6 +1244,28 @@ mod windows_test {
             ..Default::default()
         };
         assert_ne!(unsafe { RegisterClassW(&wnd) }, 0);
+        let anchor_class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let anchor_title: Vec<u16> = "Wcm owned Z-order anchor".encode_utf16().chain(Some(0)).collect();
+        // An unowned top-level window provides a stable bottom comparison.
+        // Both visible windows remain confined to this non-input desktop.
+        let anchor = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR(anchor_class.as_ptr()),
+                PCWSTR(anchor_title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let _ = unsafe { ShowWindow(anchor, SW_SHOWNOACTIVATE) };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,

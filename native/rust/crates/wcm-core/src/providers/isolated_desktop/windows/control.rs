@@ -378,6 +378,8 @@ impl ControlWorker {
                     "minimizedWakeApplied",
                     "wokeFromMinimized",
                     "zOrderLowered",
+                    "wakeZOrderAtBottom",
+                    "wakeZOrderObservationScope",
                     "wakeForegroundPreserved",
                     "wakeError",
                     "postWakeWindowIdentityVerified",
@@ -1139,6 +1141,11 @@ fn finish_owned_capture(
     payload.insert("minimizedWakeApplied".to_string(), json!(false));
     payload.insert("wokeFromMinimized".to_string(), json!(false));
     payload.insert("zOrderLowered".to_string(), json!(false));
+    payload.insert("wakeZOrderAtBottom".to_string(), serde_json::Value::Null);
+    payload.insert(
+        "wakeZOrderObservationScope".to_string(),
+        json!("non_topmost_top_level_snapshot"),
+    );
     payload.insert(
         "wakeForegroundPreserved".to_string(),
         serde_json::Value::Null,
@@ -1296,6 +1303,7 @@ mod tests {
             foreground_preserved: Some(true),
             applied: true,
             z_order_lowered: true,
+            z_order_at_bottom: Some(true),
             error: None,
         }
     }
@@ -1374,6 +1382,7 @@ mod tests {
             assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
             assert_eq!(failed.payload["wokeFromMinimized"], json!(true));
             assert_eq!(failed.payload["zOrderLowered"], json!(true));
+            assert_eq!(failed.payload["wakeZOrderAtBottom"], json!(true));
             assert_eq!(
                 failed.payload["wakeForegroundPreserved"],
                 serde_json::Value::Null
@@ -1445,9 +1454,49 @@ mod tests {
         );
         assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
         assert_eq!(failed.payload["zOrderLowered"], json!(false));
+        assert_eq!(failed.payload["wakeZOrderAtBottom"], json!(true));
         assert_eq!(failed.payload["windowStateChanged"], json!(true));
         assert_eq!(failed.payload["backgroundSafe"], json!(false));
         assert_eq!(failed.code, "provider_unavailable");
+    }
+
+    #[test]
+    fn owned_capture_keeps_unconfirmed_z_order_unsafe_even_when_host_is_preserved() {
+        for observed in [None, Some(false)] {
+            let result = finish_owned_capture(
+                Err(ProviderError::new(
+                    "provider_unavailable",
+                    "Controlled unconfirmed bottom placement after restore.",
+                    json!({"backgroundSafe":false,"degradedReason":"minimized_wake_failed"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                )),
+                MinimizedStrategy::BackgroundWake,
+                Some(true),
+                Some(false),
+                SessionObservation {
+                    foreground_preserved: Some(true),
+                    cursor_preserved: Some(true),
+                },
+                Some(BackgroundWakeOutcome {
+                    z_order_at_bottom: observed,
+                    ..successful_wake()
+                }),
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(result.payload["zOrderLowered"], json!(true));
+            assert_eq!(result.payload["wakeZOrderAtBottom"], json!(observed));
+            assert_eq!(result.payload["minimizedWakeApplied"], json!(true));
+            assert_eq!(result.payload["windowStateChanged"], json!(true));
+            assert_eq!(result.payload["backgroundSafe"], json!(false));
+            assert_eq!(result.payload["foregroundPreserved"], json!(true));
+            assert_eq!(result.payload["cursorPreserved"], json!(true));
+            assert_eq!(result.payload["captureAttempted"], json!(false));
+            assert_eq!(result.payload["captureProduced"], json!(false));
+            assert_eq!(result.payload["dispatchPrimitiveAttempts"], json!(0));
+        }
     }
 
     #[test]
