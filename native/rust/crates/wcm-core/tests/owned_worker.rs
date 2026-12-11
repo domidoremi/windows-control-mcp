@@ -12,6 +12,7 @@ fn main() {
             }
         }
         Some("--owned-control-fixture") => windows_test::fixture(),
+        Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         _ => windows_test::acceptance(),
     }
 }
@@ -40,8 +41,13 @@ mod windows_test {
         HDESK, OpenDesktopW, UOI_IO,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_UNAWARE,
+        GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetCursorPos, GetDlgItem,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetPhysicalCursorPos, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindow, GetWindowInfo, GetWindowThreadProcessId,
         GW_HWNDLAST, HMENU, HWND_BOTTOM, HWND_TOP, LB_ADDSTRING,
         LB_GETCURSEL, LB_GETTOPINDEX, LBS_NOTIFY, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
@@ -261,8 +267,8 @@ mod windows_test {
 
     pub(super) fn acceptance() {
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
-        let mut cursor_before = POINT::default();
-        unsafe { GetCursorPos(&mut cursor_before) }.unwrap();
+        assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
+        let cursor_before = sample_physical_cursor();
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1060,8 +1066,7 @@ mod windows_test {
             json!(true)
         );
         let foreground_after = unsafe { GetForegroundWindow() }.0 as isize;
-        let mut cursor_after = POINT::default();
-        unsafe { GetCursorPos(&mut cursor_after) }.unwrap();
+        let cursor_after = sample_physical_cursor();
         let semantic_checks = json!({
             "generalFindWindowRootName":root_found["data"]["workerResult"]["target"]["name"],
             "generalFindWindowRootObserved":root_found["data"]["workerResult"]["target"]["windowHandleHash"] == json!(hash),
@@ -1166,9 +1171,7 @@ mod windows_test {
             "lastOperationStateRetained":true,
         });
         wake_checks["rejectedZOrderChecks"] = rejected_wake_checks;
-        println!(
-            "owned-worker-ipc-acceptance={}",
-            json!({
+        let mut acceptance = json!({
                 "workerReadyObserved":started["data"]["workerReady"],
                 "workerDesktopVerified":started["data"]["workerDesktopVerified"],
                 "processResumeAcknowledged":launched["data"]["processResumeAcknowledged"],
@@ -1201,13 +1204,88 @@ mod windows_test {
                 "workerIoReleased":closed["data"]["workerCleanup"]["workerIoReleased"],
                 "systemInputDispatched":false,"desktopSwitchAttempted":false,
                 "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false
-            })
-        );
+            });
+        acceptance["cursorCoordinateUnits"] = json!("physical_pixels");
+        acceptance["cursorSampleDpiAwareness"] = json!("per_monitor_v2");
+        acceptance["cursorSamplingApi"] = json!("GetPhysicalCursorPos");
+        println!("owned-worker-ipc-acceptance={acceptance}");
         assert_eq!(foreground_before, foreground_after);
         assert_eq!(
             (cursor_before.x, cursor_before.y),
             (cursor_after.x, cursor_after.y)
         );
+    }
+
+    fn sample_physical_cursor() -> POINT {
+        // Keep both independent endpoints in PMv2 physical pixels, then restore the host.
+        let previous = unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        };
+        assert!(!previous.0.is_null(), "independent cursor DPI entry failed");
+        let mut point = POINT::default();
+        let read = unsafe { GetPhysicalCursorPos(&mut point) };
+        let restored = unsafe { SetThreadDpiAwarenessContext(previous) };
+        assert!(!restored.0.is_null(), "independent cursor DPI restoration failed");
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous)
+        }.as_bool(), "independent cursor sampling did not restore its host context");
+        read.unwrap();
+        point
+    }
+
+    pub(super) fn cursor_fixture() {
+        struct HostDpi {
+            previous: DPI_AWARENESS_CONTEXT,
+            restore_pending: bool,
+        }
+        impl HostDpi {
+            fn restore(mut self) {
+                self.restore_pending = false;
+                assert!(!unsafe { SetThreadDpiAwarenessContext(self.previous) }.0.is_null());
+            }
+        }
+        impl Drop for HostDpi {
+            fn drop(&mut self) {
+                if self.restore_pending {
+                    let _ = unsafe { SetThreadDpiAwarenessContext(self.previous) };
+                }
+            }
+        }
+        let foreground_before = unsafe { GetForegroundWindow() };
+        assert!(!foreground_before.0.is_null(), "cursor fixture foreground sample unavailable");
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        assert!(!previous.0.is_null());
+        let host = HostDpi { previous, restore_pending: true };
+        let first = sample_physical_cursor();
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_UNAWARE)
+        }.as_bool());
+        assert!(!unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        }.0.is_null());
+        let second = sample_physical_cursor();
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            )
+        }.as_bool());
+        host.restore();
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous)
+        }.as_bool());
+        let foreground_after = unsafe { GetForegroundWindow() };
+        println!("owned-cursor-fixture={}", json!({
+            "fixtureVersion":env!("CARGO_PKG_VERSION"),
+            "cursorBefore":[first.x,first.y],"cursorAfter":[second.x,second.y],
+            "cursorCoordinateUnits":"physical_pixels","cursorSampleDpiAwareness":"per_monitor_v2",
+            "cursorSamplingApi":"GetPhysicalCursorPos","hostDpiRestored":true,
+            "foregroundPreserved":foreground_before == foreground_after,
+            "cursorPreserved":(first.x,first.y) == (second.x,second.y),
+            "nativeInputDispatched":false,"foregroundSwitchAttempted":false,
+            "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
+        }));
+        assert_eq!(foreground_before, foreground_after);
+        assert_eq!((first.x, first.y), (second.x, second.y));
     }
 
     pub(super) fn fixture() {

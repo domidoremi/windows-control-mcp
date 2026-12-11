@@ -2067,13 +2067,21 @@ mod tests {
         use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::UI::WindowsAndMessaging::{
             CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-            GetCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
+            GetPhysicalCursorPos, GetForegroundWindow, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
             RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK,
             WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
             WM_RBUTTONDOWN, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
         use windows::core::PCWSTR;
+
+        let sample_physical_cursor = || {
+            crate::providers::dpi::with_per_monitor_v2(|| {
+                let mut point = POINT::default();
+                unsafe { GetPhysicalCursorPos(&mut point) }.unwrap();
+                point
+            }).unwrap()
+        };
 
         static EVENTS: std::sync::OnceLock<Mutex<Vec<(u32, usize, isize)>>> =
             std::sync::OnceLock::new();
@@ -2115,8 +2123,7 @@ mod tests {
 
         let before_fg = unsafe { GetForegroundWindow() };
         let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
-        let mut before_cursor = POINT::default();
-        unsafe { GetCursorPos(&mut before_cursor) }.unwrap();
+        let before_cursor = sample_physical_cursor();
 
         let (tx, rx) = mpsc::channel::<(isize, isize, isize)>();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2340,8 +2347,7 @@ mod tests {
             "background test window must never become the foreground window"
         );
         assert_eq!(after_fg, before_fg, "foreground changed during background input suite");
-        let mut after_cursor = POINT::default();
-        unsafe { GetCursorPos(&mut after_cursor) }.unwrap();
+        let after_cursor = sample_physical_cursor();
         assert_eq!((after_cursor.x, after_cursor.y), (before_cursor.x, before_cursor.y));
         assert_eq!(shot.get("foregroundPreserved"), Some(&json!(true)));
         assert_eq!(shot.get("cursorPreserved"), Some(&json!(true)));
