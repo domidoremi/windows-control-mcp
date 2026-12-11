@@ -271,6 +271,15 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         detail: None,
     });
 
+    let t0 = Instant::now();
+    let cleanup = client.finish()?;
+    steps.push(SmokeStep {
+        name: "mcp.shutdown".to_string(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(cleanup),
+    });
+
     Ok(SmokeReport {
         ok: true,
         suite: "core".to_owned(),
@@ -553,6 +562,15 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         ok: true,
         duration_ms: t0.elapsed().as_millis(),
         detail: None,
+    });
+
+    let t0 = Instant::now();
+    let cleanup = client.finish()?;
+    steps.push(SmokeStep {
+        name: "mcp.shutdown".to_string(),
+        ok: true,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(cleanup),
     });
 
     Ok(SmokeReport {

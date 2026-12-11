@@ -1,15 +1,34 @@
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wcm_dev::client_entry::{MCP_BIN_NAME, default_root, resolve_cargo_command};
 
+pub const MAX_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_GRACE: Duration = Duration::from_millis(250);
+
+struct IoCommand {
+    serialized: String,
+    method: String,
+    id: u64,
+    written: Arc<AtomicBool>,
+    reply: mpsc::SyncSender<Result<String, String>>,
+}
+
 pub struct McpStdioClient {
     child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    sender: Option<mpsc::SyncSender<IoCommand>>,
+    io_thread: Option<thread::JoinHandle<()>>,
+    cleanup_report: Option<Value>,
+    response_timeout: Duration,
     next_id: u64,
     pub server_desc: String,
 }
@@ -19,6 +38,15 @@ impl McpStdioClient {
         root: Option<&Path>,
         server_bin: Option<&Path>,
         env_vars: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        Self::spawn_with_timeout(root, server_bin, env_vars, RESPONSE_TIMEOUT)
+    }
+
+    pub fn spawn_with_timeout(
+        root: Option<&Path>,
+        server_bin: Option<&Path>,
+        env_vars: &[(&str, &str)],
+        response_timeout: Duration,
     ) -> Result<Self, String> {
         let base_root = root.map(Path::to_path_buf).unwrap_or_else(default_root);
         let resolved_bin = resolve_server_binary(&base_root, server_bin)?;
@@ -37,28 +65,53 @@ impl McpStdioClient {
             cmd.env(key, value);
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|err| format!("spawn MCP server ({desc}): {err}"))?;
-        let stdin = child
+        let mut client = Self {
+            child,
+            sender: None,
+            io_thread: None,
+            cleanup_report: None,
+            response_timeout,
+            next_id: 1,
+            server_desc: desc,
+        };
+        if let Err(error) = client.start_io() {
+            let cleanup = client.shutdown(true);
+            return Err(format!("{error}; cleanup={cleanup}"));
+        }
+        Ok(client)
+    }
+
+    fn start_io(&mut self) -> Result<(), String> {
+        let stdin = self
+            .child
             .stdin
             .take()
             .ok_or_else(|| "MCP server stdin pipe unavailable".to_owned())?;
-        let stdout = child
+        let stdout = self
+            .child
             .stdout
             .take()
             .ok_or_else(|| "MCP server stdout pipe unavailable".to_owned())?;
-
-        Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            next_id: 1,
-            server_desc: desc,
-        })
+        let (sender, receive) = mpsc::sync_channel(1);
+        self.io_thread = Some(
+            thread::Builder::new()
+                .name("wcm-smoke-stdio".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || run_io(stdin, stdout, receive))
+                .map_err(|error| format!("start MCP server I/O thread: {error}"))?,
+        );
+        self.sender = Some(sender);
+        Ok(())
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| "MCP server transport is stopped; request not queued".to_string())?;
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -69,33 +122,111 @@ impl McpStdioClient {
         });
         let serialized =
             serde_json::to_string(&payload).map_err(|err| format!("serialize request: {err}"))?;
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "MCP server stdin already closed".to_owned())?;
-        stdin
-            .write_all(serialized.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|err| format!("write request {method}: {err}"))?;
-
-        let mut line = String::new();
-        let read = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|err| format!("read response for {method}: {err}"))?;
-        if read == 0 {
-            return Err(format!("MCP server closed stdout before replying to {method}"));
+        let written = Arc::new(AtomicBool::new(false));
+        let (reply, receive) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + self.response_timeout;
+        if let Err(error) = sender.try_send(IoCommand {
+            serialized,
+            method: method.to_string(),
+            id,
+            written: Arc::clone(&written),
+            reply,
+        }) {
+            return Err(self.request_failure(
+                method,
+                id,
+                &written,
+                false,
+                false,
+                format!("queue MCP request: {error}"),
+            ));
         }
-        let response: Value = serde_json::from_str(line.trim())
-            .map_err(|err| format!("parse response JSON for {method}: {err}"))?;
+        let line = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(line)) if Instant::now() < deadline => line,
+            Ok(Err(error)) => {
+                return Err(self.request_failure(method, id, &written, true, false, error));
+            }
+            Ok(Ok(_)) => {
+                return Err(self.request_failure(
+                    method,
+                    id,
+                    &written,
+                    true,
+                    true,
+                    "timed out waiting: MCP response was received after the waiting deadline"
+                        .to_string(),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(self.request_failure(
+                    method,
+                    id,
+                    &written,
+                    true,
+                    false,
+                    format!(
+                        "timed out waiting for MCP response after {} ms",
+                        self.response_timeout.as_millis()
+                    ),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(self.request_failure(
+                    method,
+                    id,
+                    &written,
+                    true,
+                    false,
+                    "MCP server I/O thread stopped before replying".to_string(),
+                ));
+            }
+        };
+        let response: Value = match serde_json::from_str(line.trim()) {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(self.request_failure(
+                    method,
+                    id,
+                    &written,
+                    true,
+                    true,
+                    format!("parse response JSON for {method}: {error}"),
+                ));
+            }
+        };
         if response.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(format!(
-                "mismatched JSON-RPC response id for {method}: expected {id}, got {:?}",
-                response.get("id")
+            return Err(self.request_failure(
+                method,
+                id,
+                &written,
+                true,
+                true,
+                format!(
+                    "mismatched JSON-RPC response id for {method}: expected {id}, got {:?}",
+                    response.get("id")
+                ),
             ));
         }
         Ok(response)
+    }
+
+    fn request_failure(
+        &mut self,
+        method: &str,
+        id: u64,
+        written: &AtomicBool,
+        queued: bool,
+        received: bool,
+        error: String,
+    ) -> String {
+        let written_at_failure = written.load(Ordering::Acquire);
+        let cleanup = self.shutdown(true);
+        let request_written = written.load(Ordering::Acquire);
+        format!(
+            "{error}; method={method}; id={id}; requestQueued={queued}; \
+             requestWrittenAtFailure={written_at_failure}; requestWritten={request_written}; \
+             responseReceived={received}; requestOutcomeUnknown={queued}; cleanup={cleanup}"
+        )
     }
 
     pub fn initialize(&mut self) -> Result<Value, String> {
@@ -129,16 +260,167 @@ impl McpStdioClient {
             }),
         )
     }
+
+    pub fn finish(&mut self) -> Result<Value, String> {
+        let report = self.shutdown(false);
+        if cleanup_complete(&report) {
+            Ok(report)
+        } else {
+            Err(format!("MCP server cleanup is not complete; cleanup={report}"))
+        }
+    }
+
+    fn shutdown(&mut self, force: bool) -> Value {
+        if let Some(report) = &self.cleanup_report {
+            return report.clone();
+        }
+        self.sender.take();
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        let graceful_deadline = if force {
+            Instant::now()
+        } else {
+            Instant::now() + EXIT_GRACE
+        };
+        let mut query_failure = None;
+        let mut status = match self.child.try_wait() {
+            Ok(status) => status,
+            Err(error) => {
+                query_failure = Some(error.to_string());
+                None
+            }
+        };
+        while status.is_none() && query_failure.is_none() && Instant::now() < graceful_deadline {
+            thread::sleep(Duration::from_millis(10));
+            match self.child.try_wait() {
+                Ok(observed) => status = observed,
+                Err(error) => query_failure = Some(error.to_string()),
+            }
+        }
+        let termination_attempted = status.is_none();
+        let mut termination_acknowledged = None;
+        let mut termination_failure = None;
+        if termination_attempted {
+            // The retained Child handle identifies only the process we spawned.
+            match self.child.kill() {
+                Ok(()) => termination_acknowledged = Some(true),
+                Err(error) => {
+                    termination_acknowledged = Some(false);
+                    termination_failure = Some(error.to_string());
+                }
+            }
+        }
+        while status.is_none() {
+            match self.child.try_wait() {
+                Ok(observed) => status = observed,
+                Err(error) => {
+                    query_failure.get_or_insert_with(|| error.to_string());
+                    break;
+                }
+            }
+            if status.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        while self.io_thread.as_ref().is_some_and(|thread| !thread.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut io_panicked = false;
+        if self
+            .io_thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+            && let Some(thread) = self.io_thread.take()
+        {
+            io_panicked = thread.join().is_err();
+        }
+        let report = json!({
+            "serverExitObserved": status.is_some(),
+            "serverExitCode": status.as_ref().and_then(|status| status.code()),
+            "serverTerminationAttempted": termination_attempted,
+            "serverTerminationAcknowledged": termination_acknowledged,
+            "serverTerminationFailure": termination_failure,
+            "serverExitQueryFailure": query_failure,
+            "ioThreadReleased": self.io_thread.is_none(),
+            "ioThreadPanicked": io_panicked,
+            "cleanupTimeoutMs": CLEANUP_TIMEOUT.as_millis(),
+        });
+        self.cleanup_report = Some(report.clone());
+        report
+    }
 }
 
 impl Drop for McpStdioClient {
     fn drop(&mut self) {
-        let _ = self.stdin.take();
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
+        if self.cleanup_report.is_none() {
+            let report = self.shutdown(false);
+            if !cleanup_complete(&report) {
+                eprintln!("MCP smoke cleanup is not complete: {report}");
+            }
         }
-        let _ = self.child.wait();
     }
+}
+
+fn cleanup_complete(report: &Value) -> bool {
+    report["serverExitObserved"] == true
+        && report["ioThreadReleased"] == true
+        && report["ioThreadPanicked"] == false
+}
+
+fn run_io(
+    mut stdin: ChildStdin,
+    stdout: ChildStdout,
+    receive: mpsc::Receiver<IoCommand>,
+) {
+    let mut stdout = BufReader::new(stdout);
+    while let Ok(command) = receive.recv() {
+        let result = stdin
+            .write_all(command.serialized.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|error| {
+                format!("write request {} id={}: {error}", command.method, command.id)
+            })
+            .and_then(|()| {
+                command.written.store(true, Ordering::Release);
+                read_response_line(&mut stdout, MAX_RESPONSE_LINE_BYTES)
+                    .and_then(|line| {
+                        line.ok_or_else(|| {
+                            format!(
+                                "MCP server closed stdout before replying to {}",
+                                command.method
+                            )
+                        })
+                    })
+                    .map_err(|error| {
+                        format!("read response for {} id={}: {error}", command.method, command.id)
+                    })
+            });
+        let failed = result.is_err();
+        if command.reply.send(result).is_err() || failed {
+            break;
+        }
+    }
+}
+
+fn read_response_line<R: BufRead>(reader: &mut R, maximum: usize) -> Result<Option<String>, String> {
+    let mut bytes = Vec::new();
+    let size = reader
+        .by_ref()
+        .take((maximum + 1) as u64)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| error.to_string())?;
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > maximum {
+        return Err(format!("MCP response line exceeds {maximum} byte limit"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("MCP response line is not UTF-8: {error}"))
 }
 
 fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
@@ -210,7 +492,61 @@ fn cargo_server_command(root: &Path) -> (Command, String) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::{self, Cursor, Read};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn response_line_budget_includes_delimiter_and_preserves_the_next_line() {
+        let first = b"{\"id\":1}\n";
+        let second = b"{\"id\":2}\n";
+        let mut bytes = first.to_vec();
+        bytes.extend_from_slice(second);
+        let mut reader = BufReader::with_capacity(1, Cursor::new(bytes));
+        assert_eq!(
+            read_response_line(&mut reader, first.len()).unwrap(),
+            Some(String::from_utf8(first.to_vec()).unwrap())
+        );
+        assert_eq!(
+            read_response_line(&mut reader, second.len()).unwrap(),
+            Some(String::from_utf8(second.to_vec()).unwrap())
+        );
+    }
+
+    #[test]
+    fn oversized_response_stops_after_one_sentinel_without_draining_the_line() {
+        let mut reader = Cursor::new(b"abcdef\n");
+        let error = read_response_line(&mut reader, 4).unwrap_err();
+        assert!(error.contains("exceeds 4 byte limit"));
+        assert_eq!(reader.position(), 5);
+    }
+
+    #[test]
+    fn response_line_reader_retains_eof_utf8_and_io_failures() {
+        let mut empty = Cursor::new([]);
+        assert_eq!(read_response_line(&mut empty, 16).unwrap(), None);
+        let mut invalid_utf8 = Cursor::new([0xff, b'\n']);
+        assert!(
+            read_response_line(&mut invalid_utf8, 16)
+                .unwrap_err()
+                .contains("not UTF-8")
+        );
+        struct FailedRead;
+        impl Read for FailedRead {
+            fn read(&mut self, _bytes: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("controlled stdout read failure"))
+            }
+        }
+        let mut failed = BufReader::new(FailedRead);
+        assert_eq!(
+            read_response_line(&mut failed, 16).unwrap_err(),
+            "controlled stdout read failure"
+        );
+        let mut final_line = Cursor::new(b"{\"id\":1}");
+        assert_eq!(
+            read_response_line(&mut final_line, 8).unwrap(),
+            Some("{\"id\":1}".to_string())
+        );
+    }
 
     #[test]
     fn explicit_binary_errors_do_not_select_a_fallback_or_spawn_another_server() {
