@@ -614,6 +614,193 @@ fn live_minimized_memory_capture_requires_explicit_wake_and_records_actual_state
 }
 
 #[test]
+fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidence() {
+    use base64::Engine as _;
+
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+
+    // Encode the known paint color, not pixels read from the target.
+    let template_rgba = [240_u8, 32, 16, 255].repeat(12 * 12);
+    let mut template_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut template_png, 12, 12);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&template_rgba).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut args = json!({
+        "kind": "image",
+        "evidenceLevel": "debug",
+        "query": {
+            "windowHandleHash": hash,
+            "templateBase64": base64::engine::general_purpose::STANDARD.encode(&template_png),
+            "minScore": 1.0,
+        },
+    });
+
+    unsafe {
+        let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+    }
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+    let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+    let before = SessionSnapshot::capture();
+    let report_only = runtime.run_tool("target.resolve", &args);
+    let external = SessionSnapshot::capture().observation_since(before);
+    let report_only_minimized = unsafe { IsIconic(window.0) }.as_bool();
+    println!(
+        "minimized_image_query_report_only={}",
+        json!({
+            "result": &report_only,
+            "independentMinimizedAfter": report_only_minimized,
+            "independentForegroundPreserved": external.foreground_preserved,
+            "independentCursorPreserved": external.cursor_preserved,
+            "fixtureWmPrintCallsBefore": print_calls,
+            "fixtureWmPrintCallsAfter": PRINT_WINDOW_CALLS.load(Ordering::SeqCst),
+            "strictSessionAcceptancePerformed": false,
+            "realApplicationAcceptancePerformed": false,
+            "frameFreshnessVerified": false,
+        })
+    );
+    assert_eq!(report_only["ok"], json!(false));
+    assert_eq!(report_only["error"]["code"], json!("provider_unavailable"));
+    let report_only_evidence = report_only["evidence"].as_object().unwrap();
+    assert_eq!(report_only_evidence["degradedReason"], json!("minimized_no_frame"));
+    assert_eq!(report_only_evidence["route"], json!("none"));
+    assert_eq!(report_only_evidence["captureRoute"], json!("none"));
+    assert_eq!(report_only_evidence["minimizedStrategy"], json!("report_only"));
+    assert_eq!(report_only_evidence["captureAttempted"], json!(false));
+    assert_eq!(report_only_evidence["captureProduced"], json!(false));
+    assert_eq!(report_only_evidence["printWindowFallbackAttempted"], json!(false));
+    assert_eq!(report_only_evidence["minimizedWakeAttempted"], json!(false));
+    assert_eq!(report_only_evidence["minimizedWakeApplied"], json!(false));
+    assert_eq!(report_only_evidence["windowMinimizedBefore"], json!(true));
+    assert_eq!(report_only_evidence["windowMinimizedAfter"], json!(true));
+    assert_eq!(report_only_evidence["windowStateChanged"], json!(false));
+    assert_eq!(report_only_evidence["observationCompleted"], json!(false));
+    assert!(!report_only_evidence.contains_key("wgcCleanup"));
+    assert!(!report_only_evidence.contains_key("target"));
+    assert!(!report_only.contains_key("data"));
+    assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
+    assert!(report_only_minimized);
+
+    args["query"]["minimizedStrategy"] = json!("background_wake");
+    let before = SessionSnapshot::capture();
+    let background_wake = runtime.run_tool("target.resolve", &args);
+    let external = SessionSnapshot::capture().observation_since(before);
+    let minimized_after = unsafe { IsIconic(window.0) }.as_bool();
+    let mut info = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowInfo(window.0, &mut info) }.unwrap();
+    let expected_bounds = json!({
+        "left": info.rcClient.left + 32,
+        "top": info.rcClient.top + 64,
+        "width": 12,
+        "height": 12,
+    });
+    println!(
+        "minimized_image_query_background_wake={}",
+        json!({
+            "result": &background_wake,
+            "expectedPhysicalBounds": &expected_bounds,
+            "independentMinimizedAfter": minimized_after,
+            "independentForegroundPreserved": external.foreground_preserved,
+            "independentCursorPreserved": external.cursor_preserved,
+            "fixtureWmPrintCallsAfter": PRINT_WINDOW_CALLS.load(Ordering::SeqCst),
+            "strictSessionAcceptancePerformed": false,
+            "realApplicationAcceptancePerformed": false,
+            "frameFreshnessVerified": false,
+        })
+    );
+    assert_eq!(background_wake["ok"], json!(true));
+    assert!(!minimized_after);
+    let data = background_wake["data"].as_object().unwrap();
+    let evidence = background_wake["evidence"].as_object().unwrap();
+    let target = data["target"].as_object().unwrap();
+    assert_eq!(data["kind"], json!("image"));
+    assert_eq!(target["kind"], json!("image"));
+    assert_eq!(evidence["route"], json!("image-template"));
+    assert_eq!(target["route"], json!("image-template"));
+    assert_eq!(data["score"], json!(1.0));
+    assert_eq!(target["score"], data["score"]);
+    assert_eq!(target["bounds"], expected_bounds);
+    assert_eq!(target["localBounds"]["width"], json!(12));
+    assert_eq!(target["localBounds"]["height"], json!(12));
+    assert_eq!(data["captureRoute"], json!("wgc-d3d11"));
+    assert_eq!(data["captureReliable"], json!(true));
+    assert_eq!(data["minimizedStrategy"], json!("background_wake"));
+    assert_eq!(data["minimizedWakeAttempted"], json!(true));
+    assert_eq!(data["minimizedWakeApplied"], json!(true));
+    assert_eq!(data["wokeFromMinimized"], json!(true));
+    assert_eq!(data["windowMinimizedBefore"], json!(true));
+    assert_eq!(data["windowMinimizedAfter"], json!(false));
+    assert_eq!(data["windowStateChanged"], json!(true));
+    assert_eq!(data["zOrderLowered"], json!(true));
+    assert_eq!(data["wakeForegroundPreserved"], json!(true));
+    assert!(matches!(
+        data["wakeZOrderBoundary"].as_str(),
+        Some("absolute_bottom" | "immediate_shell_predecessor")
+    ));
+    assert_eq!(data["observationCompleted"], json!(true));
+    assert_eq!(data["observationStatus"], json!("found"));
+    assert_eq!(evidence["observationCompleted"], data["observationCompleted"]);
+    assert_eq!(evidence["observationStatus"], data["observationStatus"]);
+
+    for key in [
+        "captureRoute", "captureReliable", "intrusiveFallbackRequired",
+        "wgcError", "wgcRuntimeLifetime", "wgcCleanup",
+        "minimizedStrategy", "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
+        "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+        "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell",
+        "wakeZOrderBoundary", "wakeZOrderObservationScope", "wakeForegroundPreserved",
+        "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+    ] {
+        let value = data.get(key).unwrap_or_else(|| panic!("data is missing {key}"));
+        assert_eq!(evidence.get(key), Some(value), "evidence.{key}");
+        assert_eq!(target.get(key), Some(value), "target.{key}");
+    }
+    for key in [
+        "degradedReason", "sessionObservationReason", "wakeError", "wgcCleanupFailed",
+        "captureAttempted", "captureProduced", "printWindowFallbackAttempted",
+        "captureFrameDimensions", "captureFrameByteCount",
+        "captureFrameReadbackCompleted", "captureOutputDelivered",
+    ] {
+        assert_eq!(evidence.get(key), data.get(key), "evidence.{key}");
+        assert_eq!(target.get(key), data.get(key), "target.{key}");
+    }
+    for payload in [report_only_evidence, data, evidence, target] {
+        for key in ["foregroundPreserved", "cursorPreserved"] {
+            let value = payload.get(key).unwrap();
+            assert!(value.is_boolean() || value.is_null(), "{key}");
+        }
+        if payload["foregroundPreserved"] != json!(true)
+            || payload["cursorPreserved"] != json!(true)
+        {
+            assert_eq!(payload["backgroundSafe"], json!(false));
+        }
+        assert_ne!(payload.get("verified"), Some(&json!(true)));
+    }
+    let cleanup = &data["wgcCleanup"];
+    assert_eq!(cleanup["attempted"], json!(true));
+    assert_eq!(cleanup["apiAcknowledged"], json!(true));
+    assert_eq!(cleanup["observationComplete"], json!(true));
+    assert!(cleanup["primitiveAttempts"].as_u64().unwrap() > 0);
+    assert_eq!(cleanup["primitiveAcknowledgements"], cleanup["primitiveAttempts"]);
+    assert_eq!(cleanup["errors"], json!([]));
+    assert_eq!(cleanup["resourceReleaseVerified"], json!(false));
+    assert_eq!(
+        cleanup["verificationScope"],
+        json!("native_cleanup_api_acknowledgements")
+    );
+}
+
+#[test]
 fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let output = PrintFixturePng(std::env::temp_dir().join(format!(
