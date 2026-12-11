@@ -42,7 +42,8 @@ pub struct FrameDiff {
     pub changed_bounds: Option<(u32, u32, u32, u32)>,
 }
 
-/// Decode a PNG byte slice into normalized RGBA8 pixels.
+/// Decode the first PNG frame into RGBA8 pixels and validate the stream end.
+/// Later animation frames are not decoded into returned pixels.
 pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -60,6 +61,9 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<DecodedRgba, ProviderError> {
     let info = reader
         .next_frame(&mut buf)
         .map_err(|err| validation_error(format!("Failed to decode PNG template frame: {err}")))?;
+    reader
+        .finish()
+        .map_err(|err| validation_error(format!("Failed to finish PNG template stream: {err}")))?;
     let raw = &buf[..info.buffer_size()];
     let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
     if info.width == 0 || info.height == 0 || pixel_count == 0 {
@@ -613,6 +617,17 @@ mod tests {
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 3);
         assert_eq!(decoded.rgba, pixels);
+    }
+
+    #[test]
+    fn decode_png_bytes_requires_complete_png_stream_after_the_first_frame() {
+        let png_bytes = encode_rgba_png(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(&png_bytes[png_bytes.len() - 8..png_bytes.len() - 4], b"IEND");
+        for removed in [1, 4, 12] {
+            let incomplete = &png_bytes[..png_bytes.len() - removed];
+            let error = decode_png_bytes(incomplete).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+        }
     }
 
     #[test]

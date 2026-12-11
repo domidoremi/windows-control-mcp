@@ -971,35 +971,128 @@ fn dom_action_dispatch(
     Ok(out)
 }
 
+pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 15] = [
+    "captureMethod",
+    "captureAttempted",
+    "cdpRequestWriteAttempted",
+    "cdpCaptureAcknowledged",
+    "pngDataReceived",
+    "pngBase64Decoded",
+    "capturePngByteCount",
+    "pngValidationCompleted",
+    "pngValidationScope",
+    "captureOutputDirectoryAttempted",
+    "captureOutputDirectoryCompleted",
+    "captureOutputWriteAttempted",
+    "captureStage",
+    "verified",
+    "visualChangeObserved",
+];
+
 pub fn dom_screenshot(target: &JsonObject, output_path: &Path) -> Result<JsonObject, ProviderError> {
-    let ws_url = target
-        .get("wsUrl")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
-    let res = ws_cdp_call(ws_url, "Page.captureScreenshot", json!({ "format": "png" }))?;
-    let b64 = res
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ProviderError::unavailable("CDP Page.captureScreenshot returned no data"))?;
-    let bytes = BASE64_STANDARD
-        .decode(b64)
-        .map_err(|e| ProviderError::unavailable(format!("Invalid base64 PNG from CDP: {e}")))?;
-    if let Some(parent) = output_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let mut out = json!({
+        "provider": "dom",
+        "route": "dom",
+        "captureMethod": "cdp-page-capture",
+        "path": output_path.display().to_string(),
+        "captureAttempted": false,
+        "cdpRequestWriteAttempted": false,
+        "cdpCaptureAcknowledged": false,
+        "pngDataReceived": false,
+        "pngBase64Decoded": false,
+        "capturePngByteCount": null,
+        "pngValidationCompleted": false,
+        "pngValidationScope": "first_frame_rgba8_and_stream_end",
+        "captureOutputDirectoryAttempted": false,
+        "captureOutputDirectoryCompleted": false,
+        "captureOutputWriteAttempted": false,
+        "captureOutputCompleted": false,
+        "captureStage": "target_validation",
+        "captureReliable": false,
+        "backgroundSafe": true,
+        "intrusiveFallbackRequired": false,
+        "fallbackRequired": false,
+        "verified": false,
+        "visualChangeObserved": null,
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    let result = (|| {
+        let ws_url = target
+            .get("wsUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
+        out.insert("captureStage".to_string(), json!("cdp_capture"));
+        out.insert("captureAttempted".to_string(), json!(true));
+        let res = ws_cdp_call(ws_url, "Page.captureScreenshot", json!({ "format": "png" }))
+            .inspect_err(|error| {
+                out.insert("cdpRequestWriteAttempted".to_string(),
+                    error.payload.get("cdpRequestWriteAttempted").cloned().unwrap_or(Value::Null));
+            })?;
+        out.insert("cdpRequestWriteAttempted".to_string(), json!(true));
+        out.insert("cdpCaptureAcknowledged".to_string(), json!(true));
+        out.insert("captureStage".to_string(), json!("png_response"));
+        let b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::unavailable("CDP Page.captureScreenshot returned no data"))?;
+        out.insert("pngDataReceived".to_string(), json!(true));
+        out.insert("captureStage".to_string(), json!("png_base64_decode"));
+        let bytes = BASE64_STANDARD.decode(b64)
+            .map_err(|error| ProviderError::unavailable(format!("Invalid base64 PNG from CDP: {error}")))?;
+        out.insert("pngBase64Decoded".to_string(), json!(true));
+        out.insert("capturePngByteCount".to_string(), json!(bytes.len()));
+        out.insert("captureStage".to_string(), json!("png_validation"));
+        // Reuse the bounded decoder and release its pixels before file output.
+        let (width, height) = {
+            let frame = super::vision::decode_png_bytes(&bytes)
+                .map_err(|error| ProviderError::unavailable(format!("Invalid CDP screenshot PNG: {error}")))?;
+            (frame.width, frame.height)
+        };
+        out.insert("pngValidationCompleted".to_string(), json!(true));
+        out.insert("width".to_string(), json!(width));
+        out.insert("height".to_string(), json!(height));
+        out.insert("captureStage".to_string(), json!("output_directory"));
+        if let Some(parent) = output_path.parent() {
+            out.insert("captureOutputDirectoryAttempted".to_string(), json!(true));
+            std::fs::create_dir_all(parent)
+                .map_err(|error| ProviderError::unavailable(format!("Failed creating DOM screenshot directory: {error}")))?;
+            out.insert("captureOutputDirectoryCompleted".to_string(), json!(true));
+        }
+        out.insert("captureStage".to_string(), json!("output_write"));
+        out.insert("captureOutputWriteAttempted".to_string(), json!(true));
+        std::fs::write(output_path, &bytes)
+            .map_err(|error| ProviderError::unavailable(format!("Failed writing DOM screenshot: {error}")))?;
+        out.insert("captureOutputCompleted".to_string(), json!(true));
+        out.insert("bytes".to_string(), json!(bytes.len()));
+        Ok::<(), ProviderError>(())
+    })();
+    match result {
+        Ok(()) => {
+            out.insert("ok".to_string(), json!(true));
+            out.insert("captureStage".to_string(), json!("complete"));
+            out.insert("captureReliable".to_string(), json!(true));
+            Ok(out)
+        }
+        Err(mut error) => {
+            let reason = match out.get("captureStage").and_then(Value::as_str) {
+                Some("target_validation") => "dom_capture_target_invalid",
+                Some("cdp_capture") => "dom_capture_response_failed",
+                Some("png_response") => "dom_capture_png_missing",
+                Some("png_base64_decode") => "dom_capture_png_base64_failed",
+                Some("png_validation") => "dom_capture_png_invalid",
+                Some("output_directory") => "dom_capture_output_directory_failed",
+                Some("output_write") => "dom_capture_output_write_failed",
+                _ => "dom_capture_failed",
+            };
+            out.insert("ok".to_string(), json!(false));
+            out.insert("captureError".to_string(), json!(error.message));
+            error.payload.extend(out);
+            error.payload.entry("degradedReason".to_string()).or_insert(json!(reason));
+            Err(error)
+        }
     }
-    std::fs::write(output_path, &bytes)
-        .map_err(|e| ProviderError::unavailable(format!("Failed writing DOM screenshot: {e}")))?;
-    let mut out = JsonObject::new();
-    out.insert("ok".to_string(), json!(true));
-    out.insert("provider".to_string(), json!("dom"));
-    out.insert("captureMethod".to_string(), json!("cdp-page-capture"));
-    out.insert("captureReliable".to_string(), json!(true));
-    out.insert("backgroundSafe".to_string(), json!(true));
-    out.insert("intrusiveFallbackRequired".to_string(), json!(false));
-    out.insert("fallbackRequired".to_string(), json!(false));
-    out.insert("path".to_string(), json!(output_path.display().to_string()));
-    out.insert("bytes".to_string(), json!(bytes.len()));
-    Ok(out)
 }
 
 /// Dispatch a native CDP `Input.*` background mouse/keyboard interaction to a DOM target.
@@ -1372,6 +1465,239 @@ mod tests {
                 let _ = worker.join();
             }
         }
+    }
+
+    fn screenshot_png_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn dom_screenshot_target_and_transport_failures_distinguish_request_write() {
+        let path = std::env::temp_dir().join(format!("wcm-dom-shot-{}.png", crate::result::trace_id()));
+        let missing = dom_screenshot(&JsonObject::new(), &path).unwrap_err();
+        assert_eq!(missing.payload["captureStage"], json!("target_validation"));
+        assert_eq!(missing.payload["captureAttempted"], json!(false));
+        assert_eq!(missing.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(missing.payload["captureOutputCompleted"], json!(false));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let target = json!({ "wsUrl": format!("ws://{address}/page/fixture") }).as_object().cloned().unwrap();
+        let closed = dom_screenshot(&target, &path).unwrap_err();
+        assert_eq!(closed.payload["captureStage"], json!("cdp_capture"));
+        assert_eq!(closed.payload["captureAttempted"], json!(true));
+        assert_eq!(closed.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(closed.payload["cdpCaptureAcknowledged"], json!(false));
+
+        let mock = MockCdp::start(vec![None]);
+        let disconnected = dom_screenshot(&mock.target, &path).unwrap_err();
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], json!("Page.captureScreenshot"));
+        assert_eq!(disconnected.payload["cdpRequestWriteAttempted"], json!(true));
+        assert_eq!(disconnected.payload["cdpCaptureAcknowledged"], json!(false));
+        for error in [missing, closed, disconnected] {
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["route"], json!("dom"));
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["captureOutputWriteAttempted"], json!(false));
+            assert_eq!(error.payload["captureError"], json!(error.message));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_rejects_missing_invalid_and_truncated_png_before_file_output() {
+        let png = screenshot_png_fixture();
+        for (response, stage, decoded) in [
+            (json!({}), "png_response", false),
+            (json!({"data":"!"}), "png_base64_decode", false),
+            (json!({"data":""}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(b"not a PNG")}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()/2])}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()-1])}), "png_validation", true),
+            (json!({"data":BASE64_STANDARD.encode(&png[..png.len()-12])}), "png_validation", true),
+        ] {
+            let path = std::env::temp_dir().join(format!("wcm-dom-shot-{}.png", crate::result::trace_id()));
+            let mock = MockCdp::start(vec![Some(response)]);
+            let error = dom_screenshot(&mock.target, &path).unwrap_err();
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["captureStage"], json!(stage));
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["cdpCaptureAcknowledged"], json!(true));
+            assert_eq!(error.payload["pngDataReceived"], json!(stage != "png_response"));
+            assert_eq!(error.payload["pngBase64Decoded"], json!(decoded));
+            assert_eq!(error.payload["pngValidationCompleted"], json!(false));
+            assert_eq!(error.payload["pngValidationScope"], json!("first_frame_rgba8_and_stream_end"));
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["captureOutputDirectoryAttempted"], json!(false));
+            assert_eq!(error.payload["captureOutputWriteAttempted"], json!(false));
+            assert_eq!(error.payload["captureOutputCompleted"], json!(false));
+            assert_eq!(error.payload["captureError"], json!(error.message));
+            assert!(!error.payload.contains_key("pngBase64"));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_success_records_validated_first_frame_and_completed_file() {
+        let png = screenshot_png_fixture();
+        let path = std::env::temp_dir().join(format!("wcm-dom-shot-{}.png", crate::result::trace_id()));
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let result = dom_screenshot(&mock.target, &path);
+        let requests = mock.finish();
+        let file_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let payload = result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(file_bytes, png);
+        assert_eq!(payload["route"], json!("dom"));
+        assert_eq!(payload["captureStage"], json!("complete"));
+        assert_eq!(payload["captureReliable"], json!(true));
+        for key in ["captureAttempted", "cdpRequestWriteAttempted", "cdpCaptureAcknowledged",
+            "pngDataReceived", "pngBase64Decoded", "pngValidationCompleted",
+            "captureOutputDirectoryAttempted", "captureOutputDirectoryCompleted",
+            "captureOutputWriteAttempted", "captureOutputCompleted"] {
+            assert_eq!(payload[key], json!(true), "{key}");
+        }
+        assert_eq!(payload["capturePngByteCount"], json!(png.len()));
+        assert_eq!(payload["bytes"], json!(png.len()));
+        assert_eq!(payload["width"], json!(2));
+        assert_eq!(payload["height"], json!(1));
+        assert_eq!(payload["verified"], json!(false));
+        assert_eq!(payload["visualChangeObserved"], Value::Null);
+    }
+
+    #[test]
+    fn dom_screenshot_directory_and_write_failures_keep_acknowledgment_and_decoded_frame() {
+        let root = std::env::temp_dir().join(format!("wcm-dom-output-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        let blocked_parent = root.join("blocked-parent");
+        let directory_file = root.join("directory.png");
+        std::fs::write(&blocked_parent, b"unchanged fixture").unwrap();
+        std::fs::create_dir(&directory_file).unwrap();
+        let png = screenshot_png_fixture();
+        let mut results = Vec::new();
+        for (path, stage, directory_completed, write_attempted) in [
+            (blocked_parent.join("shot.png"), "output_directory", false, false),
+            (directory_file.clone(), "output_write", true, true),
+        ] {
+            let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+            let result = dom_screenshot(&mock.target, &path);
+            let requests = mock.finish();
+            results.push((result, requests, path, stage, directory_completed, write_attempted));
+        }
+        let retained_parent = std::fs::read(&blocked_parent).unwrap();
+        std::fs::remove_file(&blocked_parent).unwrap();
+        std::fs::remove_dir(&directory_file).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(retained_parent, b"unchanged fixture");
+        for (result, requests, path, stage, directory_completed, write_attempted) in results {
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["captureStage"], json!(stage));
+            assert_eq!(error.payload["path"], json!(path.display().to_string()));
+            assert_eq!(error.payload["cdpCaptureAcknowledged"], json!(true));
+            assert_eq!(error.payload["pngBase64Decoded"], json!(true));
+            assert_eq!(error.payload["pngValidationCompleted"], json!(true));
+            assert_eq!(error.payload["capturePngByteCount"], json!(png.len()));
+            assert_eq!(error.payload["width"], json!(2));
+            assert_eq!(error.payload["height"], json!(1));
+            assert_eq!(error.payload["captureOutputDirectoryAttempted"], json!(true));
+            assert_eq!(error.payload["captureOutputDirectoryCompleted"], json!(directory_completed));
+            assert_eq!(error.payload["captureOutputWriteAttempted"], json!(write_attempted));
+            assert_eq!(error.payload["captureOutputCompleted"], json!(false));
+            assert_eq!(error.payload["captureReliable"], json!(false));
+            assert_eq!(error.payload["captureError"], json!(error.message));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert!(!error.payload.contains_key("bytes"));
+            assert!(!error.payload.contains_key("pngBase64"));
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_runtime_copies_capture_stages_without_duplicating_inline_pixels() {
+        let root = std::env::temp_dir().join(format!("wcm-dom-runtime-{}", crate::result::trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), root.display().to_string());
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let runtime = crate::runtime::Runtime::new(env);
+        runtime.set_target("fixture", mock.target.clone());
+        let result = runtime.run_tool("screenshot.capture", &json!({"targetId":"fixture","includePixels":true}));
+        let requests = mock.finish();
+        let path = std::path::PathBuf::from(result["data"]["path"].as_str().unwrap());
+        let file_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(root.join("screenshots")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(file_bytes, png);
+        assert_eq!(BASE64_STANDARD.decode(result["data"]["pngBase64"].as_str().unwrap()).unwrap(), png);
+        for key in SCREENSHOT_EVIDENCE_FIELDS {
+            assert_eq!(result["data"][key], result["evidence"][key], "{key}");
+        }
+        assert_eq!(result["evidence"]["pngValidationCompleted"], json!(true));
+        assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
+        assert_eq!(result["evidence"]["pngReadCompleted"], json!(true));
+        assert_eq!(result["evidence"]["pngInlinePrepared"], json!(true));
+        assert_eq!(result["evidence"]["verified"], json!(false));
+        assert!(!result["evidence"].as_object().unwrap().contains_key("pngBase64"));
+        for key in ["foregroundPreserved", "cursorPreserved", "sessionObservationReason"] {
+            assert_eq!(result["data"][key], result["evidence"][key], "{key}");
+        }
+    }
+
+    #[test]
+    fn dom_screenshot_runtime_output_failure_retains_stage_and_unknown_window_state() {
+        let blocked = std::env::temp_dir().join(format!("wcm-dom-blocked-{}", crate::result::trace_id()));
+        std::fs::write(&blocked, b"unchanged fixture").unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), blocked.display().to_string());
+        let png = screenshot_png_fixture();
+        let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
+        let runtime = crate::runtime::Runtime::new(env);
+        runtime.set_target("fixture", mock.target.clone());
+        let result = runtime.run_tool("screenshot.capture", &json!({"targetId":"fixture","includePixels":true}));
+        let requests = mock.finish();
+        let unchanged = std::fs::read(&blocked).unwrap();
+        std::fs::remove_file(&blocked).unwrap();
+        assert_eq!(unchanged, b"unchanged fixture");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["route"], json!("dom"));
+        assert_eq!(evidence["captureStage"], json!("output_directory"));
+        assert_eq!(evidence["cdpCaptureAcknowledged"], json!(true));
+        assert_eq!(evidence["pngValidationCompleted"], json!(true));
+        assert_eq!(evidence["captureOutputWriteAttempted"], json!(false));
+        assert_eq!(evidence["captureOutputCompleted"], json!(false));
+        assert_eq!(evidence["captureReliable"], json!(false));
+        assert_eq!(evidence["degradedReason"], json!("dom_capture_output_directory_failed"));
+        assert_eq!(evidence["captureError"], result["error"]["message"]);
+        assert_eq!(evidence["windowStateChanged"], Value::Null);
+        assert_eq!(evidence["minimizedWakeAttempted"], json!(false));
+        assert_eq!(evidence["verified"], json!(false));
+        assert!(evidence.get("foregroundPreserved").is_some());
+        assert!(evidence.get("cursorPreserved").is_some());
+        assert!(!result.contains_key("data"));
+        assert!(result["error"]["nextAction"].as_str().unwrap().contains("captureStage"));
     }
 
     #[test]

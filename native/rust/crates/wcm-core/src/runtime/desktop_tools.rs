@@ -488,7 +488,6 @@ impl Runtime {
                 let before_session = window::SessionSnapshot::capture();
                 return match dom::dom_screenshot(&target, &out_path) {
                     Ok(mut payload) => {
-                        payload.insert("route".to_string(), json!("dom"));
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
                         payload.insert("windowStateChanged".to_string(), Value::Null);
                         payload.insert("wokeFromMinimized".to_string(), json!(false));
@@ -506,7 +505,7 @@ impl Runtime {
                         ev.insert("route".to_string(), json!("dom"));
                         for key in ["captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
                             "sessionObservationReason", "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted"]
-                            .into_iter().chain(PNG_EVIDENCE_FIELDS) {
+                            .into_iter().chain(PNG_EVIDENCE_FIELDS).chain(dom::SCREENSHOT_EVIDENCE_FIELDS) {
                             if let Some(value) = payload.get(key) {
                                 ev.insert(key.to_string(), value.clone());
                             }
@@ -515,14 +514,12 @@ impl Runtime {
                         success(tool, started_at, payload, ev)
                     }
                     Err(mut err) => {
-                        err.payload.insert("route".to_string(), json!("dom"));
-                        err.payload.insert("captureReliable".to_string(), json!(false));
                         err.payload.insert("windowStateChanged".to_string(), Value::Null);
                         err.payload.insert("wokeFromMinimized".to_string(), json!(false));
                         err.payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut err.payload, true);
                         self.windows_provider_failure(tool, started_at, &err,
-                            "Verify CDP page connection and retry.")
+                            "Inspect captureStage and the original error; verify the CDP endpoint or output path before retrying.")
                     },
                 };
             }
