@@ -4,18 +4,21 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use serde::Serialize;
 use wcm_smoke::fixture_window::run_fixture_window;
 use wcm_smoke::suites::{
-    CoreSmokeOptions, run_agent_lifecycle_smoke, run_core_smoke, run_install_rollback_smoke,
-    run_win32_fixture_smoke,
+    CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
+    run_install_rollback_smoke, run_win32_fixture_smoke,
 };
 
-fn print_json<T: Serialize>(value: &T) -> ExitCode {
+fn print_json(value: &SmokeReport) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(rendered) => {
             println!("{rendered}");
-            ExitCode::SUCCESS
+            if value.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(err) => {
             eprintln!("encode smoke report: {err}");
@@ -196,6 +199,7 @@ fn run() -> ExitCode {
             match run_fixture_window(&title) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
+                    println!("FIXTURE_FAILED:{err}");
                     eprintln!("fixture-window: {err}");
                     ExitCode::from(1)
                 }

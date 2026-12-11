@@ -98,6 +98,10 @@ fn spawn_fixture(mode: &str) -> McpStdioClient {
 }
 
 fn assert_cleanup(cleanup: &Value) {
+    assert!(
+        cleanup["processId"].as_u64().is_some_and(|id| id > 0),
+        "{cleanup}"
+    );
     assert_eq!(cleanup["serverExitObserved"], json!(true), "{cleanup}");
     assert_eq!(cleanup["ioThreadReleased"], json!(true), "{cleanup}");
     assert_eq!(cleanup["ioThreadPanicked"], json!(false), "{cleanup}");
@@ -118,7 +122,9 @@ fn assert_elapsed(mode: &str, elapsed: Duration, request_count: u32) {
 }
 
 fn cleanup_from_timeout(error: &str) -> Value {
-    let start = error.find('{').expect("timeout error must include cleanup JSON");
+    let start = error
+        .find('{')
+        .expect("timeout error must include cleanup JSON");
     serde_json::Deserializer::from_str(&error[start..])
         .into_iter::<Value>()
         .next()

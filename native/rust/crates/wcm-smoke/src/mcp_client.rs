@@ -266,7 +266,9 @@ impl McpStdioClient {
         if cleanup_complete(&report) {
             Ok(report)
         } else {
-            Err(format!("MCP server cleanup is not complete; cleanup={report}"))
+            Err(format!(
+                "MCP server cleanup is not complete; cleanup={report}"
+            ))
         }
     }
 
@@ -275,78 +277,11 @@ impl McpStdioClient {
             return report.clone();
         }
         self.sender.take();
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        let graceful_deadline = if force {
-            Instant::now()
-        } else {
-            Instant::now() + EXIT_GRACE
-        };
-        let mut query_failure = None;
-        let mut status = match self.child.try_wait() {
-            Ok(status) => status,
-            Err(error) => {
-                query_failure = Some(error.to_string());
-                None
-            }
-        };
-        while status.is_none() && query_failure.is_none() && Instant::now() < graceful_deadline {
-            thread::sleep(Duration::from_millis(10));
-            match self.child.try_wait() {
-                Ok(observed) => status = observed,
-                Err(error) => query_failure = Some(error.to_string()),
-            }
-        }
-        let termination_attempted = status.is_none();
-        let mut termination_acknowledged = None;
-        let mut termination_failure = None;
-        if termination_attempted {
-            // The retained Child handle identifies only the process we spawned.
-            match self.child.kill() {
-                Ok(()) => termination_acknowledged = Some(true),
-                Err(error) => {
-                    termination_acknowledged = Some(false);
-                    termination_failure = Some(error.to_string());
-                }
-            }
-        }
-        while status.is_none() {
-            match self.child.try_wait() {
-                Ok(observed) => status = observed,
-                Err(error) => {
-                    query_failure.get_or_insert_with(|| error.to_string());
-                    break;
-                }
-            }
-            if status.is_some() || Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        while self.io_thread.as_ref().is_some_and(|thread| !thread.is_finished())
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let mut io_panicked = false;
-        if self
-            .io_thread
-            .as_ref()
-            .is_some_and(thread::JoinHandle::is_finished)
-            && let Some(thread) = self.io_thread.take()
-        {
-            io_panicked = thread.join().is_err();
-        }
-        let report = json!({
-            "serverExitObserved": status.is_some(),
-            "serverExitCode": status.as_ref().and_then(|status| status.code()),
-            "serverTerminationAttempted": termination_attempted,
-            "serverTerminationAcknowledged": termination_acknowledged,
-            "serverTerminationFailure": termination_failure,
-            "serverExitQueryFailure": query_failure,
-            "ioThreadReleased": self.io_thread.is_none(),
-            "ioThreadPanicked": io_panicked,
-            "cleanupTimeoutMs": CLEANUP_TIMEOUT.as_millis(),
-        });
+        let report = shutdown_stdio_child(
+            &mut self.child,
+            &mut self.io_thread,
+            if force { Duration::ZERO } else { EXIT_GRACE },
+        );
         self.cleanup_report = Some(report.clone());
         report
     }
@@ -363,17 +298,90 @@ impl Drop for McpStdioClient {
     }
 }
 
-fn cleanup_complete(report: &Value) -> bool {
+pub(crate) fn cleanup_complete(report: &Value) -> bool {
     report["serverExitObserved"] == true
         && report["ioThreadReleased"] == true
         && report["ioThreadPanicked"] == false
 }
 
-fn run_io(
-    mut stdin: ChildStdin,
-    stdout: ChildStdout,
-    receive: mpsc::Receiver<IoCommand>,
-) {
+pub(crate) fn shutdown_stdio_child(
+    child: &mut Child,
+    io_thread: &mut Option<thread::JoinHandle<()>>,
+    grace: Duration,
+) -> Value {
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let graceful_deadline = Instant::now() + grace;
+    let mut query_failure = None;
+    let mut status = match child.try_wait() {
+        Ok(status) => status,
+        Err(error) => {
+            query_failure = Some(error.to_string());
+            None
+        }
+    };
+    while status.is_none() && query_failure.is_none() && Instant::now() < graceful_deadline {
+        thread::sleep(Duration::from_millis(10));
+        match child.try_wait() {
+            Ok(observed) => status = observed,
+            Err(error) => query_failure = Some(error.to_string()),
+        }
+    }
+    let termination_attempted = status.is_none();
+    let mut termination_acknowledged = None;
+    let mut termination_failure = None;
+    if termination_attempted {
+        // The retained Child handle identifies only the process we spawned.
+        match child.kill() {
+            Ok(()) => termination_acknowledged = Some(true),
+            Err(error) => {
+                termination_acknowledged = Some(false);
+                termination_failure = Some(error.to_string());
+            }
+        }
+    }
+    while status.is_none() {
+        match child.try_wait() {
+            Ok(observed) => status = observed,
+            Err(error) => {
+                query_failure.get_or_insert_with(|| error.to_string());
+                break;
+            }
+        }
+        if status.is_some() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    while io_thread
+        .as_ref()
+        .is_some_and(|thread| !thread.is_finished())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut io_panicked = false;
+    if io_thread
+        .as_ref()
+        .is_some_and(thread::JoinHandle::is_finished)
+        && let Some(thread) = io_thread.take()
+    {
+        io_panicked = thread.join().is_err();
+    }
+    json!({
+        "processId": child.id(),
+        "serverExitObserved": status.is_some(),
+        "serverExitCode": status.as_ref().and_then(|status| status.code()),
+        "serverTerminationAttempted": termination_attempted,
+        "serverTerminationAcknowledged": termination_acknowledged,
+        "serverTerminationFailure": termination_failure,
+        "serverExitQueryFailure": query_failure,
+        "ioThreadReleased": io_thread.is_none(),
+        "ioThreadPanicked": io_panicked,
+        "cleanupTimeoutMs": CLEANUP_TIMEOUT.as_millis(),
+    })
+}
+
+fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<IoCommand>) {
     let mut stdout = BufReader::new(stdout);
     while let Ok(command) = receive.recv() {
         let result = stdin
@@ -381,7 +389,10 @@ fn run_io(
             .and_then(|_| stdin.write_all(b"\n"))
             .and_then(|_| stdin.flush())
             .map_err(|error| {
-                format!("write request {} id={}: {error}", command.method, command.id)
+                format!(
+                    "write request {} id={}: {error}",
+                    command.method, command.id
+                )
             })
             .and_then(|()| {
                 command.written.store(true, Ordering::Release);
@@ -395,7 +406,10 @@ fn run_io(
                         })
                     })
                     .map_err(|error| {
-                        format!("read response for {} id={}: {error}", command.method, command.id)
+                        format!(
+                            "read response for {} id={}: {error}",
+                            command.method, command.id
+                        )
                     })
             });
         let failed = result.is_err();
@@ -405,7 +419,18 @@ fn run_io(
     }
 }
 
-fn read_response_line<R: BufRead>(reader: &mut R, maximum: usize) -> Result<Option<String>, String> {
+fn read_response_line<R: BufRead>(
+    reader: &mut R,
+    maximum: usize,
+) -> Result<Option<String>, String> {
+    read_stdio_line(reader, maximum, "MCP response")
+}
+
+pub(crate) fn read_stdio_line<R: BufRead>(
+    reader: &mut R,
+    maximum: usize,
+    label: &str,
+) -> Result<Option<String>, String> {
     let mut bytes = Vec::new();
     let size = reader
         .by_ref()
@@ -416,11 +441,11 @@ fn read_response_line<R: BufRead>(reader: &mut R, maximum: usize) -> Result<Opti
         return Ok(None);
     }
     if size > maximum {
-        return Err(format!("MCP response line exceeds {maximum} byte limit"));
+        return Err(format!("{label} line exceeds {maximum} byte limit"));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|error| format!("MCP response line is not UTF-8: {error}"))
+        .map_err(|error| format!("{label} line is not UTF-8: {error}"))
 }
 
 fn resolve_server_binary(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {

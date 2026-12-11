@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod fixture_pixels;
+mod fixture_process;
 pub mod fixture_window;
 pub mod mcp_client;
 pub mod suites;
