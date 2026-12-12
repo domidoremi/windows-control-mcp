@@ -1262,19 +1262,20 @@ fn background_integer_argument(
 }
 
 #[cfg(windows)]
-fn extract_hotkey_args(args: &JsonObject) -> Vec<String> {
-    if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+fn extract_hotkey_args(args: &JsonObject) -> Result<Vec<String>, String> {
+    if let Some(value) = args.get("keys") {
+        let invalid = || "action.interact(hotkey).keys must be an array of non-empty strings.".to_string();
+        let arr = value.as_array().ok_or_else(invalid)?;
         return arr
             .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|value| value.as_str().map(str::trim).filter(|key| !key.is_empty())
+                .map(str::to_string).ok_or_else(invalid))
             .collect();
     }
     if let Some(combo) = args.get("combo").and_then(Value::as_str) {
-        return bg_input::parse_hotkey_combo(combo);
+        return Ok(bg_input::parse_hotkey_combo(combo));
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 #[cfg(windows)]
@@ -1359,7 +1360,7 @@ impl<'a> BackgroundAction<'a> {
                 Ok(Self::PressKey(key, duration(0)?))
             }
             "hotkey" => {
-                let keys = extract_hotkey_args(args);
+                let keys = extract_hotkey_args(args)?;
                 if keys.is_empty() || keys.iter().any(|key| bg_input::parse_virtual_key(key).is_none()) {
                     return Err("action.interact(hotkey) requires supported keys or a combo string.".to_string());
                 }
@@ -1915,6 +1916,50 @@ mod tests {
             assert_eq!(evidence["visualChangeObserved"], Value::Null);
             assert_eq!(evidence["verified"], json!(false));
             assert!(evidence["verification"].get("beforeCapture").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_hotkeys_validate_complete_arguments_before_wake_or_capture() {
+        for args in [
+            json!({ "keys": [" Ctrl ", " a "] }),
+            json!({ "combo": " Ctrl + a " }),
+            json!({ "keys": ["Ctrl", "a"], "combo": "unsupported" }),
+        ] {
+            let action = BackgroundAction::parse("hotkey", args.as_object().unwrap(), None).unwrap();
+            assert!(matches!(action, BackgroundAction::Hotkey(keys) if keys == ["Ctrl", "a"]));
+        }
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for args in [
+            json!({ "keys": ["Ctrl", "", "a"] }),
+            json!({ "keys": ["Ctrl", " ", "a"] }),
+            json!({ "keys": ["Ctrl", 1, "a"] }),
+            json!({ "keys": "Ctrl+a", "combo": "Ctrl+a" }),
+            json!({ "keys": null, "combo": "Ctrl+a" }),
+            json!({ "keys": [] }),
+            json!({ "combo": "+Ctrl+a" }),
+            json!({ "combo": "Ctrl++a" }),
+            json!({ "combo": "Ctrl+a+" }),
+            json!({ "combo": "Ctrl+  +a" }),
+        ] {
+            assert!(BackgroundAction::parse("hotkey", args.as_object().unwrap(), None).is_err(), "{args}");
+            let mut args = args.as_object().cloned().unwrap();
+            args.extend(json!({
+                "action": "hotkey", "executionMode": "background", "windowHandleHash": "not-a-window",
+                "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+            }).as_object().cloned().unwrap());
+            let result = runtime.run_tool("action.interact", &Value::Object(args));
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{result:?}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["dispatched"], json!(false));
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(evidence["captureAttempted"], json!(false));
+            assert_eq!(evidence["captureProduced"], json!(false));
+            assert_eq!(evidence["minimizedWakeAttempted"], json!(false));
+            assert_eq!(evidence["windowStateChanged"], Value::Null);
+            assert_eq!(evidence["verified"], json!(false));
         }
     }
 

@@ -2426,6 +2426,34 @@ mod tests {
     }
 
     #[test]
+    fn cdp_keyboard_combo_segments_are_validated_before_focus() {
+        for combo in ["+Ctrl+a", "Ctrl++a", "Ctrl+a+", "Ctrl+  +a", "", " "] {
+            let mock = MockCdp::start(Vec::new());
+            let result = dom_input_dispatch(&mock.target, "hotkey", json!({ "combo": combo }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert!(requests.is_empty(), "{combo:?}");
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["domFocusRequestAttempted"], json!(false));
+            assert_eq!(error.payload["domFocusCallAttempted"], json!(false));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+        let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)),
+            Some(json!({})), Some(json!({})), Some(json!({})), Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "hotkey", json!({ "combo": "  Ctrl + a  " }).as_object().unwrap());
+        let requests = mock.finish();
+        result.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[1]["params"]["key"], json!("Control"));
+        assert_eq!(requests[2]["params"]["key"], json!("a"));
+        assert_eq!(requests[2]["params"]["code"], json!("KeyA"));
+        assert_eq!(requests[4]["params"]["modifiers"], json!(0));
+    }
+
+    #[test]
     fn cdp_keyboard_validation_precedes_any_focus_request() {
         for (action, args) in [
             ("typeText", json!({ "text": "" })),

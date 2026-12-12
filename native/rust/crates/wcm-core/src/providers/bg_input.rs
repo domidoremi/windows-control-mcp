@@ -258,11 +258,11 @@ pub fn parse_virtual_key(raw: &str) -> Option<VirtualKeySpec> {
 }
 
 /// Parse a hotkey combo string like `"Ctrl+Shift+S"` or `"Ctrl+A"` into individual key tokens.
+/// Retain every trimmed segment, including empty ones, for validation before focus or wake.
 pub fn parse_hotkey_combo(combo: &str) -> Vec<String> {
     combo
         .split('+')
         .map(|part| part.trim().to_string())
-        .filter(|part| !part.is_empty())
         .collect()
 }
 
@@ -2046,6 +2046,21 @@ mod tests {
             parse_hotkey_combo("Ctrl + Shift + S"),
             vec!["Ctrl".to_string(), "Shift".to_string(), "S".to_string()]
         );
+    }
+
+    #[test]
+    fn parse_hotkey_combo_retains_empty_segments_for_complete_validation() {
+        for (combo, expected) in [
+            ("Ctrl++A", vec!["Ctrl", "", "A"]),
+            ("+Ctrl+A", vec!["", "Ctrl", "A"]),
+            ("Ctrl+A+", vec!["Ctrl", "A", ""]),
+            ("Ctrl+  +A", vec!["Ctrl", "", "A"]),
+            ("", vec![""]),
+            (" + ", vec!["", ""]),
+            ("\tCtrl + Shift + S\t", vec!["Ctrl", "Shift", "S"]),
+        ] {
+            assert_eq!(parse_hotkey_combo(combo), expected, "{combo:?}");
+        }
     }
 
     #[cfg(windows)]
