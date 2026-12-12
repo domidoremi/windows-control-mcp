@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.58`。
+Cargo ワークスペースのバージョン: `0.10.59`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -69,6 +69,7 @@ Cargo ワークスペースのバージョン: `0.10.58`。
 - `Content-Length` 付き CDP HTTP 応答は宣言した本文 bytes の読取り後に完了し、peer の閉鎖を待ってはなりません。ヘッダーと本文は既存 16 MiB 応答予算を共有します。不正/競合する長さ、本文欠落と予算超過宣言は `provider_unavailable` を返し、操作や取得の fallback を開始してはなりません。長さなし/既存 chunked 応答は EOF 読取りと既存復号を保持します。HTTP 完了はアプリ結果、取得やセッション安全の検証ではありません。
 - DOM/CDP キーボード操作（`typeText`、`pressKey`、`hotkey`）はフォーカス要求前に必須引数を検証します。一回の値返却 `Runtime.evaluate` で selector/text/role を再照合し、選択要素の `focus({preventScroll:true})` を呼び、`document.activeElement` を確認してから `Input.*` を送ります。`domFocusRequestAttempted` は評価試行、`domFocusResultReceived` は成功したプロトコル結果（スクリプト例外を含む）、`domFocusCallAttempted` は既知の JavaScript フォーカス呼出し、`domTargetFocused` は対象一致のサンプル、`domFocusChanged` はアクティブ要素の端点比較を記録します。不明な観測は `null` を保持します。対象欠落/フォーカス不可、フォーカス転送、不正/不明な応答はキーボード原語を阻止し、元のエラーを保持します。click やシステム入力へ fallback しません。フォーカス確認後の入力失敗は部分/未確認送信を保持し、ゼロ送信と報告してはなりません。サンプルと後続 CDP 入力は原子的ではなく、永続的ノード同一性や編集/ショートカット結果を証明しません。操作は `verified=false` を保持し、独立した状態読取りを必要とします。
 - DOM/CDP `pressKey` と `hotkey` は focus 要求前に完全なキー一覧を変換します。有界 Windows キー名語彙は正規 DOM `key`、物理 `code`、Windows/native 仮想キーコードと左右 `location` を供給します。非対応名、非文字列／空の配列要素は focus／入力前に `validation_failed` を返し、不正要素を黙って除去してはなりません。修飾ビットは要求 prefix と逆順解放に従い、四つの計数が左右重複／同一 token を保持して prefix の再走査を避けます。対応済み印字 ASCII と Enter は text を持つ `keyDown` を使い、Shift は固定 US 位置で key と text を調整し、`unmodifiedText` は Shift を保持します。Ctrl／Alt／Meta 組合せと非印字キーは `rawKeyDown` のままで、`keyUp` は text を持ちません。現在のキー配列、CapsLock 状態、IME は検出せず、任意 Unicode 挿入は `typeText` を使います。応答、キー metadata、focus 採取は期待する編集／ショートカット結果や連続 session 安全を検証しません。
+- Hotkey combo 解析は trim 済みの全 `+` 分割片を保持します。DOM/CDP と Win32 背景 `action.interact` は focus／wake 前の完全キー検証で空片を拒否します。Win32 背景 `keys` は空でない文字列の配列を要求し、不正要素を除去せず、不正な `keys` から `combo` に fallback しません。検証は `validation_failed` を返し、keyboard 送出、取得、wake を試みません。結果 field と tool schema は変えません。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -224,6 +225,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.59 作業記録：
+
+- 修正前 baseline は実 MCP 0.10.58 と Chrome `158.0.8127.109` を使用しました。先頭、重複分割、末尾、空白だけの combo 片は黙って除去され、全不正要求が target を focus して Ctrl+A として `[0,15]` を選択しました。確認は五回、送出 true、Provider 検証 false です。Target／decoy text は不変ですが、四つの期待拒否、状態保持、入力なし比較はすべて失敗しました。診断完了／script 終了 0 は機能受入れではありません。
+- Baseline 四操作の前景 `54005850` は保持され、カーソルは二つだけ保持されました。第一は `(1238,250)` → `(1187,237)`、tick `324158906` → `324158937`、第四は `(1121,196)` → `(1121,195)`、tick `324159140` → `324159156` です。全体カーソル `(1378,606)` → `(1121,195)`、tick `324157062` → `324159218` は変化し、厳密 session 受入れは false でした。移動源／連続 session 安全は未検証で、窓状態／取得受入れはありません。
+- 共有 parser は空片を保持して caller が検証します。Win32 背景の配列解析は wake 前に非文字列／空要素と不正 `keys` を拒否し、除去や `combo` fallback を行いません。新規三回帰は片の保持、DOM focus 前拒否、Win32 wake／取得前拒否、正常空白と有効 keys 優先を対象とします。結果／schema field、キー変換、解放動作は変えません。新しい不正配列検査は実ウィンドウなしの制御 Runtime 入力で、実ウィンドウ専用受入れは未実行です。
+- Baseline MCP PID `35868` と Chrome PID `50908` は自然終了 0、MCP I/O 解放済み、終了要求なしでした。独立検査は記録 12 PID、profile、project target process の不存在を確認しました。Scratch tree は 107 directory、207 file／5,502,576 bytes、link／read-only 零でした。最初の清理は `Get-Item` で失敗し削除は未実行、元報告の正確なパスを復元して再検査・削除し不存在を確認しました。既存無視 helper は `MalformedCombosOnly` を追加して期待拒否と Provider 成功を分離します。
+- 窄回帰は 19/19 合格：CDP keyboard 16、共有 combo 二、Win32 Runtime 一です。Workspace/all-targets Clippy（`-j 1 -- -D warnings`）、完全直列 workspace tests、debug workspace build は終了 0。ライブラリは agent 8/8、core 373/373、dev 4/4、MCP 34/34、smoke 20/20。Owned-worker IPC target は完了し、最終記録は worker 終了と I/O 解放を示しました。実 stdio 入口は六寿命ケース合格を明示しました。実 Cargo 四バイナリは 0.10.59、現行 debug 読取り専用二検査は `issueCount=0`。Lockfile は五 workspace 版だけを更新し依存変更はありません。今回合格は以前の未帰属原生 session 失敗の修復を証明しません。
+- 空きメモリ 3.22 GiB では重検査を開始せず、その後の読取りは 3.05 GiB でした。Cargo PID `34436` は別 project の test と独立確認し、触れていません。Clippy、完全 tests、debug build はそれぞれ 4.37、5.10、5.25 GiB で開始し、各開始前 project target／活動 compiler process は零でした。無関係な process は終了していません。
+- 修正後 Chrome `158.0.8127.109` は新規 task-owned profile と実 MCP 0.10.59 を使用しました。四不正 combo は focus 前に `validation_failed`、送出試行／確認零、`dispatched=false`、target focus 状態 null、`verified=false` を返しました。独立読取りは decoy focus、四 field text と target selection `[15,15]` の不変、focus／keyboard／input event 不在を確認しました。期待拒否、状態保持、入力なし、未送出は各 4/4 合格。Provider 成功 false は正しい拒否です。
+- 四操作と全体の端点は前景 `5378014`、カーソル `(1456,1002)`、input tick `326255562` を保持しました。機能と厳密端点受入れは合格、script 終了 0。連続 session 安全は未検証で、実ウィンドウ状態／取得や Win32 不正配列専用受入れは未実行です。
+- 修正後 MCP PID `37252`、Chrome PID `33640` は自然終了 0、MCP I/O 解放済み、終了試行なしでした。独立検査は記録 15 PID、profile、project target process の不存在を確認しました。新規 scratch tree は root を含む 121 directory、232 file／7,603,480 bytes、link／read-only／範囲外 entry 零。検査済みの正確なパスを削除し、別検査で baseline／修正後の両 scratch パス不存在、42,089-byte helper、35,253-byte describe file と Rust cache の保持を確認しました。
+- 三 README の保持事実を確認後、正確な `.codex/tmp/validation-0.10.59.log`（350,092 bytes）だけを非再帰で削除し、不存在を確認しました。Helper、describe file と Rust cache は保持します。Packaging、publication、導入済み service の更新／終了はありません。既存自動承認 push 拒否は継続し、同等再試行／remote 同期はありません。
 
 2026-12-12（Asia/Tokyo）の 0.10.58 作業記録：
 

@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.58`。
+Cargo 工作区版本：`0.10.59`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -69,6 +69,7 @@ Cargo 工作区版本：`0.10.58`。
 - 带 `Content-Length` 的 CDP HTTP 响应必须在读取声明的正文字节后完成，不等待对端关闭连接；头部与正文共用既有 16 MiB 响应预算。非法／冲突长度、正文截断及超预算声明返回 `provider_unavailable`，不得触发操作或捕获回退。无长度及既有 chunked 响应保留按 EOF 读取和现有解码。HTTP 响应完成不建立应用结果、捕获或会话安全验证。
 - DOM/CDP 键盘动作（`typeText`、`pressKey`、`hotkey`）必须在请求聚焦前校验必需参数。单次按值返回的 `Runtime.evaluate` 重新匹配 selector/text/role，调用选中元素的 `focus({preventScroll:true})` 并读取 `document.activeElement`，确认后才发送 `Input.*`。`domFocusRequestAttempted` 记录求值尝试，`domFocusResultReceived` 记录成功协议结果（可含脚本异常），`domFocusCallAttempted` 记录已知 JavaScript 聚焦调用，`domTargetFocused` 记录目标聚焦采样，`domFocusChanged` 比较活动元素端点；未知观测保持 `null`。目标缺失／不可聚焦、焦点重定向及非法／未知聚焦结果必须阻止键盘原语并保留错误，不回退点击或系统输入。聚焦确认后输入失败保持部分／未确认派发，不得报告零派发。采样与后续 CDP 输入不是原子操作，不证明节点身份持续不变或编辑／快捷键结果；动作保持 `verified=false`，必须独立读回状态。
 - DOM/CDP `pressKey`、`hotkey` 必须在请求聚焦前映射完整键列表。有界 Windows 键名词表提供规范 DOM `key`、物理 `code`、Windows／native 虚拟键码和左右 `location`。不支持的键名及非字符串／空数组成员在聚焦或输入前返回 `validation_failed`，不得静默丢弃非法成员。修饰位跟随请求前缀及逆序释放；四组计数保留重叠左右键或重复 token，不重新扫描前缀。已映射可打印 ASCII 与 Enter 使用携带文本的 `keyDown`，Shift 按固定 US 键位调整 key 及文本，`unmodifiedText` 保留 Shift。Ctrl／Alt／Meta 组合及非打印键保持 `rawKeyDown`，`keyUp` 不得携带文本。本路径不检测当前键盘布局、CapsLock 状态或 IME；任意 Unicode 插入使用 `typeText`。确认、键元数据及聚焦采样不验证预期编辑／快捷键结果或持续会话安全。
+- Hotkey combo 解析保留每个经 trim 的 `+` 分隔片段。DOM/CDP 及 Win32 后台 `action.interact` 必须在聚焦或唤醒前通过完整键列表校验拒绝空片段。Win32 后台 `keys` 必须为非空字符串数组，不得丢弃非法成员，提供了非法 `keys` 时不得回退到 `combo`。校验返回 `validation_failed`，不尝试键盘派发、捕获或唤醒，结果字段及工具 schema 不变。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -224,6 +225,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.59 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 修复前基线使用实际 MCP 0.10.58 与 Chrome `158.0.8127.109`。前导、重复分隔、末尾及仅空白的 combo 片段均被静默移除；每个非法请求都聚焦 target 并按 Ctrl+A 选择 `[0,15]`，确认五次、派发 true、Provider 验证 false。Target／decoy 文本不变，但四项预期拒绝、状态不变及无键盘输入比较均失败。诊断完成／脚本退出 0 不等于功能验收。
+- 四项基线动作前台 `54005850` 均保持，光标仅两项保持：第一项 `(1238,250)` → `(1187,237)`、tick `324158906` → `324158937`；第四项 `(1121,196)` → `(1121,195)`、tick `324159140` → `324159156`。整体光标 `(1378,606)` → `(1121,195)`、tick `324157062` → `324159218` 变化，严格会话验收 false。移动来源及会话持续安全未验证，未执行窗口状态／捕获验收。
+- 共享解析器现保留空片段供调用方校验；Win32 后台数组解析在唤醒前拒绝非字符串／空成员及非法 `keys`，不再丢弃成员或改用 `combo`。三项新回归覆盖保留片段、DOM 聚焦前拒绝及 Win32 唤醒／捕获前拒绝，包含合法空白及合法 keys 优先级。未改变结果／schema 字段、键映射或按键释放行为。新增非法数组检查使用无真实窗口的受控 Runtime 输入，尚未执行真实窗口非法数组专项验收。
+- 基线 MCP PID `35868`、Chrome PID `50908` 自然退出 0，MCP I/O 已释放，未尝试终止。独立检查确认 12 个记录 PID、profile 及项目 target 进程均不存在。Scratch 树为 107 目录、207 文件／5,502,576 字节，无链接或只读项；初次清理在 `Get-Item` 失败，未执行删除，随后从原始报告恢复精确路径、重新检查树并删除，确认不存在。既有忽略 helper 增加 `MalformedCombosOnly`，区分预期拒绝与 Provider 成功。
+- 窄回归通过 19/19：CDP 键盘 16 项、共享 combo 两项、Win32 Runtime 一项。Workspace/all-targets Clippy（`-j 1 -- -D warnings`）、完整串行 workspace tests 及 debug workspace build 均退出 0。库测试为 agent 8/8、core 373/373、dev 4/4、MCP 34/34、smoke 20/20；owned-worker IPC target 完成，其最终记录确认 worker 退出及 I/O 释放；真实 stdio 入口明确报告六项生命周期案例通过。四个实际 Cargo 二进制产物均属 0.10.59，当前 debug 两项只读检查均 `issueCount=0`。锁文件仅更新五个 workspace 版本，无依赖变化。本次通过不证明此前未归因的原生会话失败已修复。
+- 可用内存 3.22 GiB 时未启动重检查，随后只读检查为 3.05 GiB。独立确认 Cargo PID `34436` 属其他项目测试，未触及该进程。Clippy、完整测试及 debug build 分别在 4.37、5.10、5.25 GiB 开始，各阶段启动前本项目 target 及活动编译进程均为零；未终止无关进程。
+- 修复后 Chrome `158.0.8127.109` 使用新的自有 profile 与实际 MCP 0.10.59。四种非法 combo 均在聚焦前返回 `validation_failed`，派发尝试／确认零、`dispatched=false`、目标聚焦状态 null、`verified=false`。独立读取确认 decoy 仍聚焦，四个字段文本及目标选区 `[15,15]` 不变，无聚焦或键盘／输入事件；预期拒绝、状态保持、无输入及未尝试派发分别通过 4/4。Provider 成功保持 false，属于正确拒绝。
+- 四项动作及整体端点均保持前台 `5378014`、光标 `(1456,1002)` 及输入 tick `326255562`；功能验收与严格端点验收通过，脚本退出 0。会话持续安全仍未验证，未执行真实窗口状态／捕获或 Win32 非法数组专项验收。
+- 修复后 MCP PID `37252`、Chrome PID `33640` 自然退出 0，MCP I/O 已释放，未尝试终止；独立检查确认 15 个记录 PID、profile 与项目 target 进程均不存在。新 scratch 树含根目录共 121 目录、232 文件／7,603,480 字节，无链接、只读或越界项；删除检查过的精确路径后，另行确认基线与修复后两个 scratch 路径均不存在，并保留 42,089 字节 helper、35,253 字节 describe 文件及 Rust 缓存。
+- 核对三个 README 的保留事实后，仅非递归删除精确的 `.codex/tmp/validation-0.10.59.log`（350,092 字节），并确认不存在；helper、describe 文件及 Rust 缓存保持。本轮无打包、发布或已安装服务更新／终止；既有自动审批推送拒绝仍有效，未等价重试或同步远端。
 
 0.10.58 在 2026-12-12（Asia/Tokyo）的本轮记录：
 
