@@ -758,6 +758,7 @@ fn retained_desktop_content(content: &Value) -> Value {
         "inputPath",
         "timeoutMs",
         "timeoutScope",
+        "uiaSearchTiming",
         "resolverAttempted",
         "targetStored",
         "requestedIndex",
@@ -1192,7 +1193,10 @@ mod tests {
     #[test]
     fn desktop_details_retain_resolver_timeout_scope_and_unattempted_stages() {
         for evidence in [
-            json!({"timeoutMs":50,"timeoutScope":"uia_search","route":"uia"}),
+            json!({"timeoutMs":50,"timeoutScope":"uia_search","route":"uia",
+                "uiaSearchTiming":{"budgetMs":50,"rootResolutionMs":60,
+                    "walkerInitializationMs":0,"traversalMs":0,"elapsedMs":60,
+                    "budgetExpiredBeforeTraversal":true,"scope":"synthetic"}}),
             json!({"timeoutMs":800,"timeoutScope":"not_applied","route":"point"}),
             json!({"inputPath":"$.timeoutMs","route":"none",
                 "resolverAttempted":false,"targetStored":false,"targetResolved":false,

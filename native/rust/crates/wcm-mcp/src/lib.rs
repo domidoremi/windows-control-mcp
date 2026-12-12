@@ -389,6 +389,32 @@ mod tests {
     }
 
     #[test]
+    fn uia_search_timing_survives_summary_and_standard_failure_formatting() {
+        let tool = wcm_core::tool_by_name("target.resolve").unwrap();
+        let timing = json!({
+            "budgetMs":50,"rootResolutionMs":60,"walkerInitializationMs":0,
+            "traversalMs":0,"elapsedMs":60,"budgetExpiredBeforeTraversal":true,
+            "scope":"synthetic",
+        });
+        let raw = wcm_core::failure(
+            &tool, wcm_core::now_ms(), "target_not_found", "Synthetic bounded search.",
+            "Inspect the retained search budget.",
+            json!({"route":"uia","uiaSearchTiming":timing,"observationCompleted":false,
+                "observationStatus":"incomplete","verified":false})
+                .as_object().cloned().unwrap(),
+            true,
+        );
+        for level in ["summary", "standard"] {
+            let formatted = wcm_core::apply_evidence_level(raw.clone(), Some(level), None);
+            assert_eq!(formatted["error"]["code"], json!("target_not_found"));
+            assert_eq!(formatted["evidence"]["uiaSearchTiming"], timing);
+            assert_eq!(formatted["evidence"]["observationCompleted"], json!(false));
+            assert_eq!(formatted["evidence"]["observationStatus"], json!("incomplete"));
+            assert_eq!(formatted["evidence"]["verified"], json!(false));
+        }
+    }
+
+    #[test]
     fn stdio_target_resolve_timeout_rejection_retains_non_resolution_evidence() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
