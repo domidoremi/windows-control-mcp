@@ -975,6 +975,13 @@ fn complete_native_operation(
                 Err(original) => Err(original),
             };
         }
+    } else if capturing {
+        // The worker schedules this check only after execute_native returns.
+        let payload = match &mut result {
+            Ok(data) => data,
+            Err(error) => &mut error.payload,
+        };
+        crate::providers::screenshot::mark_capture_not_attempted(payload);
     }
     apply_owned_frame_observation(target, capturing, &mut result, previous);
     result
@@ -2166,6 +2173,14 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(failed.payload["captureAttempted"], json!(true));
+            let failed = complete_native_operation(
+                &frame_target(1),
+                true,
+                &mut VecDeque::new(),
+                Err(failed),
+                Some(Ok(HWND::default())),
+            )
+            .unwrap_err();
             let relayed = finish_worker_reply(
                 JsonObject::new(),
                 WireReply::from_result("controlled-capture-unknown".to_string(), Err(failed)),
@@ -2379,6 +2394,111 @@ mod tests {
     }
 
     #[test]
+    fn owned_capture_pre_dispatch_rejection_reports_zero_attempts_through_relay() {
+        for (code, pre_identity) in [
+            ("stale_target", Some(false)),
+            ("observation_cancelled", None),
+        ] {
+            let target = frame_target(1);
+            let other = frame_target(2);
+            let mut previous = VecDeque::new();
+            let frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+            for target in [&target, &other] {
+                completed_frame(
+                    target, &mut previous, frame.clone(), false, Ok(HWND::default()),
+                )
+                .unwrap();
+            }
+            let mut payload = json!({
+                "dispatched":false, "dispatchPrimitiveAttempts":0,
+                "dispatchPrimitiveAcknowledgements":0, "partialDispatchPossible":false,
+                "originalDiagnostic":"retained",
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            if let Some(value) = pre_identity {
+                payload.insert("preDispatchWindowIdentityVerified".to_string(), json!(value));
+            }
+            let failed = complete_native_operation(
+                &target,
+                true,
+                &mut previous,
+                Err(ProviderError::new(code, "Controlled pre-executor rejection.", payload)),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(failed.code, code);
+            assert_eq!(failed.message, "Controlled pre-executor rejection.");
+            assert_eq!(failed.payload["originalDiagnostic"], json!("retained"));
+            assert_eq!(failed.payload["baselineReset"], json!(true));
+            assert_eq!(previous.len(), 1);
+            assert_eq!(previous[0].0, owned_frame_key(&other));
+            let relayed = finish_worker_reply(
+                json!({
+                    "foregroundPreserved":true, "cursorPreserved":true,
+                    "sessionObservationReason":"parent_sample", "backgroundSafe":false,
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+                WireReply::from_result("controlled-pre-executor-rejection".to_string(), Err(failed)),
+                true,
+            )
+            .unwrap_err();
+            let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+            for data in [&relayed.payload, &recorded] {
+                for key in [
+                    "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                    "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+                ] {
+                    assert_eq!(data.get(key), Some(&json!(false)), "{key}: {code}");
+                    assert_eq!(relayed.payload["workerResult"].get(key), Some(&json!(false)), "{key}: {code}");
+                }
+                assert_eq!(data.get("captureRoute"), Some(&json!("none")));
+                assert_eq!(data.get("workerRequestSubmitted"), Some(&json!(true)));
+                assert_eq!(data.get("workerRequestCompleted"), Some(&json!(true)));
+                assert_eq!(data.get("workerCaptureObservationStage"), Some(&json!("reply_received")));
+                assert_eq!(data.get("observationStatus"), Some(&json!("unavailable")));
+                assert_eq!(data.get("observationCompleted"), Some(&json!(false)));
+                assert_eq!(data.get("visualChangeObserved"), Some(&serde_json::Value::Null));
+                assert_eq!(
+                    data.get("preDispatchWindowIdentityVerified"), pre_identity.map(|value| json!(value)).as_ref(),
+                );
+                for key in [
+                    "postDispatchWindowIdentityVerified", "postDispatchWindowIdentityFailure",
+                    "pngBase64", "pngEncodingCompleted", "captureFrameDimensions",
+                    "captureFrameByteCount", "windowMinimizedBefore", "windowMinimizedAfter",
+                    "minimizedWakeApplied", "windowStateChanged",
+                ] {
+                    assert!(!data.contains_key(key), "{key}: {code}");
+                    assert!(relayed.payload["workerResult"].get(key).is_none(), "{key}: {code}");
+                }
+            }
+            assert_eq!(relayed.code, code);
+            assert_eq!(relayed.message, "Controlled pre-executor rejection.");
+            assert_eq!(recorded["errorCode"], json!(code));
+            assert_eq!(relayed.payload["foregroundPreserved"], json!(true));
+            assert_eq!(relayed.payload["cursorPreserved"], json!(true));
+            assert_eq!(relayed.payload["sessionObservationReason"], json!("parent_sample"));
+            assert_eq!(relayed.payload["backgroundSafe"], json!(false));
+            assert_eq!(relayed.payload["verified"], json!(false));
+            assert!(relayed.payload["workerResult"].get("foregroundPreserved").is_none());
+            let other_stable = completed_frame(
+                &other, &mut previous, frame.clone(), false, Ok(HWND::default()),
+            )
+            .unwrap();
+            assert_eq!(other_stable["observationStatus"], json!("no_change_observed"));
+            let recovered = completed_frame(
+                &target, &mut previous, frame, false, Ok(HWND::default()),
+            )
+            .unwrap();
+            assert_eq!(recovered["observationStatus"], json!("baseline_established"));
+            assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
     fn owned_capture_post_identity_failure_resets_baseline_and_discards_pixels() {
         let target = frame_target(1);
         let mut previous = VecDeque::new();
@@ -2530,6 +2650,26 @@ mod tests {
                 .contains_key("postDispatchWindowIdentityVerified")
         );
         assert!(!pre_failed.payload.contains_key("visualChangeObserved"));
+        let pre_failed = finish_worker_reply(
+            JsonObject::new(),
+            WireReply::from_result("controlled-semantic-pre-identity-failure".to_string(), Err(pre_failed)),
+            false,
+        )
+        .unwrap_err();
+        let pre_recorded = super::super::last_operation(&pre_failed.payload, Some(&pre_failed.code));
+        assert_eq!(pre_failed.code, "stale_target");
+        assert_eq!(pre_failed.message, "Controlled pre-dispatch failure.");
+        for data in [&pre_failed.payload, &pre_recorded] {
+            assert_eq!(data.get("preDispatchWindowIdentityVerified"), Some(&json!(false)));
+            for key in [
+                "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+                "postDispatchWindowIdentityVerified", "postDispatchWindowIdentityFailure",
+            ] {
+                assert!(!data.contains_key(key), "{key}");
+                assert!(pre_failed.payload["workerResult"].get(key).is_none(), "{key}");
+            }
+        }
         completed_frame(
             &target,
             &mut previous,

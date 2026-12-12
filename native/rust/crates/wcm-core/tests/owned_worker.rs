@@ -153,7 +153,8 @@ mod windows_test {
         let mut parent_capture = serde_json::Map::new();
         for key in [
             "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
-            "captureOutputDelivered", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+            "captureOutputDelivered", "printWindowFallbackAttempted",
+            "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
             "wokeFromMinimized", "minimizedWakeAttempted", "minimizedWakeApplied",
         ] {
             parent_capture.insert(key.to_string(), parent[key].clone());
@@ -436,8 +437,63 @@ mod windows_test {
         assert_eq!(record["fixtureSessionObservation"]["foregroundPreserved"], Value::Null);
         assert_eq!(record["fixtureSessionObservation"]["lastInputTickBefore"], Value::Null);
         assert_eq!(record["error"]["message"], json!("original missing reply"));
+
+        let mut pre_identity = json!({"ok":false,
+            "error":{"code":"stale_target","message":"original pre-executor identity rejection"},
+            "data":{"captureRoute":"wrong-section"},
+            "evidence":{"route":"win32-owned-desktop-worker","captureRoute":"none",
+                "workerRequestSubmitted":true,"workerRequestCompleted":true,
+                "workerCaptureObservationStage":"reply_received",
+                "preDispatchWindowIdentityVerified":false,"verified":false,"backgroundSafe":false,
+                "dispatched":false,"dispatchPrimitiveAttempts":0,"dispatchPrimitiveAcknowledgements":0,
+                "workerResult":{"captureRoute":"none","preDispatchWindowIdentityVerified":false}}
+        });
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+        ] {
+            pre_identity["evidence"][key] = json!(false);
+            pre_identity["evidence"]["workerResult"][key] = json!(false);
+        }
+        let record = wake_capture_record(&pre_identity, before, before);
+        assert_eq!(record["responseSection"], json!("evidence"));
+        assert_eq!(record["error"]["code"], json!("stale_target"));
+        assert_eq!(record["error"]["message"], json!("original pre-executor identity rejection"));
+        assert_eq!(record["capture"]["route"], json!("none"));
+        assert_eq!(record["capture"]["providerVerified"], json!(false));
+        assert_eq!(record["capture"]["workerRequestSubmitted"], json!(true));
+        assert_eq!(record["capture"]["workerRequestCompleted"], json!(true));
+        assert_eq!(record["capture"]["workerCaptureObservationStage"], json!("reply_received"));
+        assert_eq!(record["capture"]["preDispatchWindowIdentityVerified"], json!(false));
+        assert_eq!(record["capture"]["workerPreDispatchWindowIdentityVerified"], json!(false));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+        ] {
+            assert_eq!(record["capture"][key], json!(false), "{key}");
+            assert_eq!(record["capture"]["parentCapture"][key], json!(false), "{key}");
+        }
+        for key in [
+            "postDispatchWindowIdentityVerified", "postDispatchWindowIdentityFailure",
+            "workerPostDispatchWindowIdentityVerified", "workerPostDispatchWindowIdentityFailure",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged",
+            "windowMinimizedBefore", "windowMinimizedAfter", "workerForegroundPreserved",
+            "workerCursorPreserved",
+        ] {
+            assert_eq!(record["capture"][key], Value::Null, "{key}");
+        }
+        assert_eq!(record["decodedFrame"]["pngAvailable"], json!(false));
+        assert_eq!(record["decodedFrame"]["decodeAttempted"], json!(false));
+        assert_eq!(record["decodedFrame"]["greenMarkerObserved"], Value::Null);
+        for key in [
+            "strictSessionAcceptancePerformed", "realApplicationAcceptancePerformed",
+            "frameFreshnessVerified",
+        ] {
+            assert_eq!(record[key], json!(false), "{key}");
+        }
+        assert!(!record.to_string().contains("wrong-section"));
         println!("owned-wake-receipt-fixture={}", json!({
-            "ok":true,"caseCount":3,"comparisonScope":"synthetic-worker-capture-receipts",
+            "ok":true,"caseCount":4,"comparisonScope":"synthetic-worker-capture-receipts",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
