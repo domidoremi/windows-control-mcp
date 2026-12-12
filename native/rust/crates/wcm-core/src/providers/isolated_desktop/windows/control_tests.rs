@@ -205,7 +205,21 @@ fn owned_desktop_native_capture_and_semantic_probe() {
             let button = found["target"].as_object().ok_or_else(|| {
                 ProviderError::unavailable("Controlled UIA query did not return a target.")
             })?;
-            let invoked = crate::providers::uia::uia_invoke(button, 1_000)?;
+            let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+            let mut legacy_target = button.clone();
+            legacy_target.insert("route".to_string(), json!("uia"));
+            runtime.set_target("owned-control-button", legacy_target);
+            let legacy_action = runtime.run_tool("action.click", &json!({
+                "targetId": "owned-control-button", "timeoutMs": 1_000,
+            }));
+            if legacy_action["ok"] != json!(true) {
+                let code = legacy_action["error"]["code"].as_str()
+                    .unwrap_or("provider_action_failed").to_string();
+                let message = legacy_action["error"]["message"].as_str()
+                    .unwrap_or("Controlled legacy action failed.").to_string();
+                return Err(ProviderError::new(code, message, legacy_action));
+            }
+            let invoked = legacy_action["data"].clone();
             let hwnd = crate::providers::window::find_window_by_hash(&hash)
                 .ok_or_else(|| ProviderError::unavailable("Controlled window disappeared."))?;
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -238,6 +252,7 @@ fn owned_desktop_native_capture_and_semantic_probe() {
                 "beforeMarkerPixels": first_marker,
                 "afterMarkerPixels": second_marker,
                 "invoke": invoked,
+                "legacyActionResult": legacy_action,
                 "expectedTitleObserved": title == CLICKED_TITLE,
                 "visualChangeObserved": first.rgba != second.rgba,
                 "expectedMarkerResultVerified": first_marker > 32 && second_marker > 32
@@ -282,6 +297,17 @@ fn owned_desktop_native_capture_and_semantic_probe() {
     let result = result.unwrap();
     assert_eq!(result["invoke"]["dispatched"], json!(true));
     assert_eq!(result["invoke"]["verified"], json!(false));
+    assert_eq!(result["legacyActionResult"]["ok"], json!(true));
+    for key in ["data", "evidence"] {
+        let action = &result["legacyActionResult"][key];
+        assert_eq!(action["route"], json!("uia-semantic"));
+        assert_eq!(action["dispatched"], json!(true));
+        assert_eq!(action["verified"], json!(false));
+        assert!(action.get("foregroundPreserved").is_some());
+        assert!(action.get("cursorPreserved").is_some());
+        assert!(action.get("windowMinimizedBefore").is_some());
+        assert!(action.get("windowMinimizedAfter").is_some());
+    }
     assert_eq!(result["expectedTitleObserved"], json!(true));
     assert_eq!(result["visualChangeObserved"], json!(true));
     assert_eq!(result["expectedMarkerResultVerified"], json!(true));

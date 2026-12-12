@@ -97,7 +97,8 @@ pub(crate) fn attach_session(
     minimized_after: Option<bool>,
 ) {
     let observation = after.observation_since(before);
-    let route_safe = payload.get("dpiContextRestored") != Some(&json!(false));
+    let route_safe = payload.get("dpiContextRestored") != Some(&json!(false))
+        && payload.get("backgroundSafe") != Some(&json!(false));
     observation.attach(payload, route_safe);
     payload.insert(
         "foregroundChanged".to_string(),
@@ -341,6 +342,21 @@ mod tests {
         attach_session(&mut unchanged, before, before, Some(false), Some(false));
         retain_provider_observation(&mut unchanged, outer, Some(false), Some(false));
         assert!(!unchanged.contains_key("providerObservation"));
+    }
+
+    #[test]
+    fn legacy_action_session_does_not_promote_known_provider_unsafety() {
+        let outer = SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let mut payload = json!({
+            "backgroundSafe": false, "dpiContextRestored": true,
+            "sessionObservationReason": "user_session_observation_unavailable",
+        }).as_object().unwrap().clone();
+        attach_session(&mut payload, outer, outer, Some(false), Some(false));
+        println!("legacy-action-safety-probe={}", json!({"payload": payload}));
+        assert_eq!(payload["foregroundPreserved"], json!(true));
+        assert_eq!(payload["cursorPreserved"], json!(true));
+        assert_eq!(payload["backgroundSafe"], json!(false));
+        assert_eq!(payload["sessionObservationReason"], json!("user_session_observation_unavailable"));
     }
 
     #[test]

@@ -641,32 +641,10 @@ impl Runtime {
         let hash = target.as_ref().and_then(|t| t.get("windowHandleHash")).and_then(Value::as_str);
         let before = window::SessionSnapshot::capture();
         let minimized_before = minimized_state(hash);
-        let mut result = dispatch();
+        let result = dispatch();
         let minimized_after = minimized_state(hash);
         let after = window::SessionSnapshot::capture();
-        let source = result.get("data").and_then(Value::as_object).cloned();
-        if let Some(source) = source
-            && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
-        {
-            copy_action_evidence(&source, evidence);
-        }
-        // Provider failures already carry precise dispatch progress. A router failure
-        // without provider evidence occurs before any action primitive.
-        for key in ["data", "evidence"] {
-            if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
-                payload.entry("route".to_string()).or_insert(json!("none"));
-                payload.entry("dispatched".to_string()).or_insert(json!(false));
-                payload.entry("dispatchStage".to_string()).or_insert(json!("before_dispatch"));
-                payload.entry("partialDispatchPossible".to_string()).or_insert(json!(false));
-                payload.entry("verified".to_string()).or_insert(json!(false));
-                payload.entry("visualChangeObserved".to_string()).or_insert(Value::Null);
-                payload.entry("fallbackAttempted".to_string()).or_insert(json!(false));
-                if !payload.contains_key("foregroundPreserved") {
-                    attach_session(payload, before, after, minimized_before, minimized_after);
-                }
-            }
-        }
-        result
+        finish_legacy_action_observation(result, before, after, minimized_before, minimized_after)
     }
 
     pub(super) fn action_interact(
@@ -1216,6 +1194,38 @@ impl Runtime {
     }
 }
 
+fn finish_legacy_action_observation(
+    mut result: JsonObject,
+    before: window::SessionSnapshot,
+    after: window::SessionSnapshot,
+    minimized_before: Option<bool>,
+    minimized_after: Option<bool>,
+) -> JsonObject {
+    let source = result.get("data").and_then(Value::as_object).cloned();
+    if let Some(source) = source
+        && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+    {
+        copy_action_evidence(&source, evidence);
+    }
+    let observation = after.observation_since(before);
+    // Provider failures already carry precise dispatch progress. A router failure
+    // without provider evidence occurs before any action primitive.
+    for key in ["data", "evidence"] {
+        if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+            payload.entry("route".to_string()).or_insert(json!("none"));
+            payload.entry("dispatched".to_string()).or_insert(json!(false));
+            payload.entry("dispatchStage".to_string()).or_insert(json!("before_dispatch"));
+            payload.entry("partialDispatchPossible".to_string()).or_insert(json!(false));
+            payload.entry("verified".to_string()).or_insert(json!(false));
+            payload.entry("visualChangeObserved".to_string()).or_insert(Value::Null);
+            payload.entry("fallbackAttempted".to_string()).or_insert(json!(false));
+            retain_provider_observation(payload, observation, minimized_before, minimized_after);
+            attach_session(payload, before, after, minimized_before, minimized_after);
+        }
+    }
+    result
+}
+
 fn extract_point_from_args_or_target(
     args: &JsonObject,
     target: Option<&JsonObject>,
@@ -1730,6 +1740,175 @@ mod tests {
             assert_eq!(result["evidence"]["verified"], json!(false));
             assert_eq!(result["error"]["message"], json!("fixture failure"));
         }
+    }
+
+    fn legacy_observed_result(
+        before: window::SessionSnapshot,
+        after: window::SessionSnapshot,
+        minimized_before: Option<bool>,
+        minimized_after: Option<bool>,
+    ) -> JsonObject {
+        let mut provider = json!({
+            "route": "win32-bg-message", "dispatched": true, "dispatchStage": "acknowledged",
+            "dispatchPrimitiveAttempts": 2, "dispatchPrimitiveAcknowledgements": 2,
+            "partialDispatchPossible": false, "verified": false, "visualChangeObserved": null,
+            "fallbackAttempted": false, "dpiContextRestored": true,
+        }).as_object().unwrap().clone();
+        attach_session(&mut provider, before, after, minimized_before, minimized_after);
+        json!({"ok": true, "data": provider, "evidence": {"provider": "fixture"}})
+            .as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn legacy_action_session_observes_outer_changes_after_provider_acknowledgement() {
+        let before = window::SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let after = window::SessionSnapshot { foreground: Some(22), cursor: Some((11, 20)) };
+        let result = finish_legacy_action_observation(
+            legacy_observed_result(before, before, Some(false), Some(false)),
+            before, after, Some(false), Some(false),
+        );
+        println!("legacy-action-outer-probe={}", json!({"result": result}));
+        assert_eq!(result["ok"], json!(true));
+        for key in ["data", "evidence"] {
+            let payload = result[key].as_object().unwrap();
+            assert_eq!(payload["foregroundPreserved"], json!(false), "{key}");
+            assert_eq!(payload["cursorPreserved"], json!(false), "{key}");
+            assert_eq!(payload["foregroundChanged"], json!(true), "{key}");
+            assert_eq!(payload["pointerMoved"], json!(true), "{key}");
+            assert_eq!(payload["backgroundSafe"], json!(false), "{key}");
+            assert_eq!(payload["providerObservation"]["foregroundPreserved"], json!(true));
+            assert_eq!(payload["providerObservation"]["cursorPreserved"], json!(true));
+            assert_eq!(payload["dispatched"], json!(true));
+            assert_eq!(payload["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(payload["verified"], json!(false));
+            assert_eq!(payload["visualChangeObserved"], Value::Null);
+        }
+        for level in ["summary", "standard", "debug"] {
+            let formatted = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+            assert_eq!(formatted["evidence"]["cursorPreserved"], json!(false));
+            assert_eq!(formatted["evidence"]["backgroundSafe"], json!(false));
+            assert_eq!(formatted["evidence"]["providerObservation"]["cursorPreserved"], json!(true));
+            assert_eq!(formatted["evidence"]["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(formatted["evidence"]["verified"], json!(false));
+            assert_eq!(formatted.contains_key("data"), level != "summary");
+        }
+    }
+
+    #[test]
+    fn legacy_action_session_retains_changed_and_unknown_provider_intervals() {
+        let outer = window::SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let changed = window::SessionSnapshot { foreground: Some(22), cursor: Some((11, 20)) };
+        for (provider_before, provider_after) in [
+            (outer, changed), (window::SessionSnapshot::default(), window::SessionSnapshot::default()),
+        ] {
+            let provider_observation = provider_after.observation_since(provider_before);
+            let result = finish_legacy_action_observation(
+                legacy_observed_result(provider_before, provider_after, Some(true), Some(false)),
+                outer, outer, Some(false), Some(false),
+            );
+            println!("legacy-action-provider-probe={}", json!({"result": result}));
+            for key in ["data", "evidence"] {
+                let payload = result[key].as_object().unwrap();
+                assert_eq!(payload["foregroundPreserved"], json!(true), "{key}");
+                assert_eq!(payload["cursorPreserved"], json!(true), "{key}");
+                assert_eq!(payload["backgroundSafe"], json!(false), "{key}");
+                assert_eq!(payload["providerObservation"]["foregroundPreserved"],
+                    json!(provider_observation.foreground_preserved));
+                assert_eq!(payload["providerObservation"]["cursorPreserved"],
+                    json!(provider_observation.cursor_preserved));
+                assert_eq!(payload["providerObservation"]["windowStateChanged"], json!(true));
+                assert_eq!(payload["providerObservation"]["wokeFromMinimized"], json!(true));
+                assert_eq!(payload["dispatched"], json!(true));
+                assert_eq!(payload["verified"], json!(false));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_action_session_reports_outer_minimized_state_change() {
+        let outer = window::SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let result = finish_legacy_action_observation(
+            legacy_observed_result(outer, outer, Some(false), Some(false)),
+            outer, outer, Some(true), Some(false),
+        );
+        println!("legacy-action-minimized-probe={}", json!({"result": result}));
+        for key in ["data", "evidence"] {
+            let payload = result[key].as_object().unwrap();
+            assert_eq!(payload["windowMinimizedBefore"], json!(true), "{key}");
+            assert_eq!(payload["windowMinimizedAfter"], json!(false), "{key}");
+            assert_eq!(payload["windowStateChanged"], json!(true), "{key}");
+            assert_eq!(payload["wokeFromMinimized"], json!(true), "{key}");
+            assert_eq!(payload["minimizedWakeAttempted"], json!(false));
+            assert_eq!(payload["providerObservation"]["windowStateChanged"], json!(false));
+            assert_eq!(payload["foregroundPreserved"], json!(true));
+            assert_eq!(payload["cursorPreserved"], json!(true));
+            assert_eq!(payload["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn legacy_action_session_preserves_failed_partial_dispatch_and_cleanup() {
+        let before = window::SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let after = window::SessionSnapshot { foreground: Some(11), cursor: Some((11, 20)) };
+        let mut provider = legacy_observed_result(before, before, Some(false), Some(false));
+        let mut evidence = provider.remove("data").unwrap().as_object().unwrap().clone();
+        evidence.insert("dispatched".to_string(), Value::Null);
+        evidence.insert("dispatchStage".to_string(), json!("partial_or_unconfirmed"));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(1));
+        evidence.insert("partialDispatchPossible".to_string(), json!(true));
+        evidence.insert("cleanupPrimitiveAttempts".to_string(), json!(1));
+        evidence.insert("cleanupPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("pendingReleaseCount".to_string(), json!(1));
+        evidence.insert("cleanupErrors".to_string(), json!([{"code": "target_not_found"}]));
+        provider.insert("ok".to_string(), json!(false));
+        let original_error = json!({"code": "provider_action_failed", "message": "queue rejected"});
+        provider.insert("error".to_string(), original_error.clone());
+        provider.insert("evidence".to_string(), Value::Object(evidence));
+        let result = finish_legacy_action_observation(provider, before, after, Some(false), Some(false));
+        println!("legacy-action-failure-probe={}", json!({"result": result}));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"], original_error);
+        assert!(!result.contains_key("data"));
+        let evidence = result["evidence"].as_object().unwrap();
+        assert_eq!(evidence["cursorPreserved"], json!(false));
+        assert_eq!(evidence["backgroundSafe"], json!(false));
+        assert_eq!(evidence["providerObservation"]["cursorPreserved"], json!(true));
+        assert_eq!(evidence["dispatched"], Value::Null);
+        assert_eq!(evidence["dispatchStage"], json!("partial_or_unconfirmed"));
+        assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(evidence["partialDispatchPossible"], json!(true));
+        assert_eq!(evidence["cleanupPrimitiveAttempts"], json!(1));
+        assert_eq!(evidence["pendingReleaseCount"], json!(1));
+        assert_eq!(evidence["cleanupErrors"][0]["code"], json!("target_not_found"));
+        assert_eq!(evidence["verified"], json!(false));
+    }
+
+    #[test]
+    fn legacy_action_session_keeps_stable_control_and_router_failure_defaults() {
+        let outer = window::SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        let stable = finish_legacy_action_observation(
+            legacy_observed_result(outer, outer, Some(false), Some(false)),
+            outer, outer, Some(false), Some(false),
+        );
+        for key in ["data", "evidence"] {
+            let payload = stable[key].as_object().unwrap();
+            assert_eq!(payload["backgroundSafe"], json!(true));
+            assert_eq!(payload["dispatched"], json!(true));
+            assert_eq!(payload["verified"], json!(false));
+            assert!(!payload.contains_key("providerObservation"));
+        }
+        let original_error = json!({"code": "target_not_found", "message": "missing target"});
+        let rejected = finish_legacy_action_observation(
+            json!({"ok": false, "error": original_error, "evidence": {}}).as_object().unwrap().clone(),
+            outer, outer, None, None,
+        );
+        assert_eq!(rejected["error"], original_error);
+        assert!(!rejected.contains_key("data"));
+        assert_eq!(rejected["evidence"]["route"], json!("none"));
+        assert_eq!(rejected["evidence"]["dispatched"], json!(false));
+        assert_eq!(rejected["evidence"]["verified"], json!(false));
+        assert_eq!(rejected["evidence"]["windowStateChanged"], Value::Null);
+        assert!(!rejected["evidence"].as_object().unwrap().contains_key("providerObservation"));
     }
 
     #[test]
