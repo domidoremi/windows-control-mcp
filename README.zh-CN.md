@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.42`。
+Cargo 工作区版本：`0.10.43`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -86,6 +86,7 @@ Cargo 工作区版本：`0.10.42`。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
 - 原生 UIA 的 `query.index` 为匹配项的零基索引，仅缺省时使用默认值 0。`1` 与 `1.0` 必须选择相同索引，显式值必须是可由宿主 `usize` 表示的非负整数。非法值在 COM 初始化／窗口查找前返回 `validation_failed`，保留 `inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、已访问节点 0 及未采集／投递／验证证据。standard 保留原始 `requestedIndex`，summary 保留类型并按既有规则将数组转换为 `requestedIndexCount`。规范化后的 `requestedIndex` 在成功及初始化／查找失败中保持，`target.resolve(kind="uia")` 将成功值同步到 data／evidence。共享 query Schema 保持开放，其他路由不新增索引语义，遍历上限保持不变；保留索引不验证应用结果。
 - `target.resolve.timeoutMs` 与 `automation.step.resolve.timeoutMs` 使用整数 Schema，范围为 50–5000 ms，仅缺省时使用默认值 800 ms。`50.0` 等整值 JSON 必须保留请求预算。显式非法值在解析器查找、模板读取／解码、采集、唤醒或目标存储前返回 `validation_failed`，保留 `inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false` 及未采集／投递／验证阶段。直接 `target.resolve` 的成功／失败 evidence 和成功 data 保留规范化 `timeoutMs` 与 `timeoutScope`：`uia_search` 表示 UIA 遍历预算，其他路由显式标记 `not_applied`，其既有 Provider 预算保持不变。不得将该设置表述为端到端截止时间或同步 COM／原生调用的取消能力。
+- 原生 UIA 搜索在 root 解析及 walker 初始化完成后保留可选 `uiaSearchTiming`：`budgetMs`、`rootResolutionMs`、`walkerInitializationMs`、`traversalMs`、`elapsedMs`、`budgetExpiredBeforeTraversal`。其 `scope` 不含 COM 初始化与目标读回；早期初始化／root 失败不得伪造已完成阶段耗时。耗时为完整毫秒数，阶段求和不得作为精确截止时间判断；`budgetExpiredBeforeTraversal` 比较实际遍历入口时刻。Runtime data／evidence、summary／standard 格式及 smoke 详情保留已知零耗时和预算耗尽状态。计时不证明此前失败原因、应用结果或硬取消。窗口哈希查找必须匹配哈希及可见性，不读取未使用的标题、几何、进程或虚拟桌面元数据；显式 window-info／list 消费者保持这些读取。
 - `observe.waitFor.timeoutMs`、`intervalMs`、`eventFallbackMs` 与 `channelThreshold` 使用整数 Schema，范围与默认值保持不变。`100.0` 等数值为整数的 JSON 必须保留原值，仅缺省字段使用默认值。非整数值、null、错误类型或越界设置在等待／采集前返回 `validation_failed`，不得截断、夹取或改用默认值。原生 `eventFallbackMs` 仍要求不小于 `intervalMs`；`minChangeRatio` 保持小数比例。
 - `observe.start.ttlMs` 使用整数 Schema，范围为 1000–1800000 ms，仅缺省时使用默认值 300000 ms。`1000.0` 等整值 JSON 必须保留请求寿命。小数、错误类型及越界值在窗口枚举、原生订阅和会话存储前返回 `validation_failed`；拒绝保留 `inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` 及未采集／投递／验证阶段。
 - `window.list.limit` 使用整数 Schema，范围为 1–200，仅缺省时使用默认值 50。`1.0` 等整值 JSON 保留请求枚举预算；显式非法值在枚举前返回 `validation_failed`，保留 `inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未采集／投递／验证阶段及 `visualChangeObserved=null`。成功结果将原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` 同步到 data 与 evidence，summary 响应保留这些标量。枚举完成不验证应用结果，必须保留 `dispatched=false`、`verified=false`；失败或截断不得证明窗口不存在。
@@ -212,6 +213,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.43 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 原生 UIA 新增可选 root／walker／遍历耗时证据，不改变搜索预算与遍历断言。窗口哈希查找仅在哈希匹配后读取可见性，不再请求未使用的窗口元数据。受控回归通过：完整性证据 1/1、解析预算 2/2、哈希／可见性谓词 1/1、MCP 计时格式 1/1；这些结果不是真实应用验收。
+- workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最终 debug workspace build 及两项静态检查通过；`workspace-check` 与 `publication-check` 均返回 `issueCount=0`。完整串行 workspace tests 退出 101：core 335/336、MCP 32/32、agent 8/8、dev 4/4、smoke 20/20；owned-worker IPC target 另有失败。未放宽原生断言，未为取得通过而重跑原生用例。
+- 剩余 core 原生属性事件用例已收到事件、独立读到预期名称并移除 handler，但严格光标端点断言失败：初始 `(1129,715)`，cleanup 前后均为 `(1129,716)`。前台保持 `10617728`；last-input ticks 为 `281950078 → 281950312 → 281950312`；cleanup 前目标不在前台。原因未归属。
+- owned-worker IPC 在显式非激活恢复后的 recovery-stable 断言失败：恢复基线状态及解码后的绿色标记检查（`>32`）通过，随后 `visualChangeObserved=true` 与预期 `false` 冲突。此阶段未保留恢复帧对的原始字节／尺寸／哈希／差分诊断，未到显式最小化唤醒、后续语义／只读检查及最终 IPC 验收／cleanup 记录；此前匹配帧对不得用于解释本次后续失败。
+- 此前 IPC stable 帧对的独立比较通过：两帧均为 450×275、495,000 RGBA bytes，哈希均为 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`，变化 RGB／alpha 像素为零，`visualChangeObserved=false`。调用者前台／光标样本保持；Worker 样本为 null，原因 `user_session_observation_unavailable`，`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false`。此帧对不构成恢复阶段或严格会话验收。
+- 哈希查找改动前的一次有界 Win32 诊断为 13/13：初次 UIA root 35 ms、walker 0 ms、遍历 15 ms、总计 50 ms，保留请求预算 50 ms，访问 3 节点；预期名称读回 root 3 ms、walker 0 ms、遍历 6 ms、总计 9 ms。两帧 WGC 均为 432×266、459,648 RGBA bytes，初始／变更标记各 5,329 像素，每帧 33 项共享 data／evidence 字段一致。Invoke 确认仍保留 Provider `verified=false`；独立变更名称／标记检查仅建立合成预期结果。前台／光标端点保持，真实应用与严格会话验收仍为 false；该诊断不证明修复 0.10.42。
+- 最终改动后的 Win32 smoke 退出 1，8 个已记录步骤中 7 个通过。首帧为可靠 WGC，尺寸／字节数同前，初始标记 5,329 像素，35 项共享 data／evidence 字段一致，但 `foregroundPreserved=true`、`cursorPreserved=false`、`backgroundSafe=false`，原因 `user_session_changed_during_operation`。初次 UIA 搜索保留 50 ms 请求：root 36 ms、walker 0 ms、遍历 13 ms、总计 50 ms，访问 1 节点，`budgetExpiredBeforeTraversal=false`、超时截断且观察不完整。Invoke、第二帧及变更名称／标记验证未执行；未提高预算或进行等价原生重试。
+- 诊断 MCP／fixture PID `58232/43020` 与最终 smoke PID `64288/62400` 记录 I/O 释放；MCP 自然退出 0，fixture 被终止并观测退出 1。诊断两 PNG、最终 smoke 一 PNG 及各自 owned runtime 已移除。独立检查确认四 PID、三 PNG、两 runtime 均不存在；core-smoke PID `37524` 也不存在。独立的失败后进程扫描未发现项目验收二进制，但缺少最终 IPC 记录，不能建立完整 owned job／desktop 生命周期验收。
+- 核对后的最终 debug 可执行文件 core smoke 11/11 通过；此前误写的显式可执行文件名在启动及验收步骤之前被拒绝。历史失败保持未归属；计时及只读可见性的哈希查找不建立任意应用支持、持续会话安全或仍保持最小化时的实时交互能力。未打包、发布或更新已安装服务。
 
 0.10.42 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
