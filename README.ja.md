@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.69`。
+Cargo ワークスペースのバージョン: `0.10.70`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -23,6 +23,7 @@ Cargo ワークスペースのバージョン: `0.10.69`。
 
 ## 能力境界
 
+- Image `query.minScore` は任意で、明示値は `[0.1, 1.0]` 内の number を要求し、省略時のみ `0.9` を使用します。明示 null、誤 type、範囲外値を default／clamp してはなりません。Runtime image validation は template 処理／capture／wake 前に `image_min_score_invalid` を返します。`target.resolve`、`observe.waitFor`、`automation.step.resolve` の共有 visual-query schema は同じ境界を宣言；schema 拒否は Runtime 前で、session 端点は未観測です。両 failure は dispatch/capture/wake なし、unavailable/incomplete 観測を保持し、image wait で存在／不存在を検証してはなりません。
 - PNG 画像 template は decode 後 alpha ≥128 の pixel を一つ以上含まなければなりません。空の matching mask は target capture／最小化 wake 前に `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"` を返し、入力 source 処理を保持、`captureRoute="none"`、`observationCompleted=false` とします。存在／不存在 wait は `matched=false`、`conditionVerified=false`、`verified=false` を保持し、無効 template で `image_absent` を確定してはなりません。制約は template validation のみに属し、共有 PNG decoder を変更せず、入力を許可せず、session 保持を検証しません。
 - Alpha ≥128 の pixel を一つ以上含む PNG テンプレートの粗候補は、正確な mask score の高速化にのみ使用します。精密化で満点を得た場合を除き、最高 score または `target_not_found` を返す前に、選択領域の全合法整数 pixel 起点を検査しなければなりません。粗格子、疎な sample score、上位八候補で不存在を確定してはなりません。追加 exact scan は alpha mask（`alpha < 128`）、score threshold、取得 route、MCP schema を変更せず、入力操作や frame freshness を検証しません。非満点／未一致検索は長くなる場合があり、検索全体の時間・process memory 上限は追加しません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
@@ -237,6 +238,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.70 作業記録：
+
+- Image-score validation は明示 null、誤 type、`[0.1,1.0]` 外の値を拒否し、置換／clamp せず、省略のみ 0.9 を使用します。Runtime は template 処理／window capture／wake 前に拒否し、採取した session evidence を保持。三つの共有 visual-query schema は同じ任意 number 境界を宣言；schema failure は未実行／未完了観測 evidence を返し、session 端点を採取しません。Region validation は共有 image-query error builder で既存診断を保持。Matcher score、capture/input route、依存は不変；workspace 五 package version を更新しました。
+- 旧 production baseline は 40.82 秒後に終了 101（7.56 GiB、build/project-target process 零）、0/5 合格：core 0/3、MCP 0/2。最初の null score は base64 decode に入り、score input path なしで `template_png_input_failed`／`base64_decode` を返しました。Score schema は未宣言、最初の MCP schema／serve assertion が失敗。各 loop の後続無効値は未実行；baseline は実 window wake や誤不存在を確定しません。
+- 修正 focused checks は 97.77 秒後に終了 0（8.59 GiB、両 count 零）、core 5/5、MCP 2/2。省略 default、number 境界、十一 Runtime 無効入力、共有 schema 境界、`Server.serve` memory stream 拒否 evidence を検査。Filter 後の zero-test entry は全 suite や外部 stdio acceptance を証明しません。
+- Focused owned-window fixture は opaque PNG、string score `"0.9"`、明示 `background_wake` を使用。Resolution と両 image wait は `validation_failed`／`image_min_score_invalid`、`route="none"`、`captureRoute="none"`、template 処理/capture/wake/dispatch なし、unavailable/incomplete 観測を返しました。三呼出し後も最小化を保持、cleanup 後の独立 lookup で window 不在を確認。前景 `104402658`、cursor `(1168,733)`、input tick `349116343` は cleanup 後まで不変。Strict-session/real-application/freshness flag は false、最小化 rendering や入力 action の acceptance を確定しません。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）は 26.35 秒後に終了 0（8.45 GiB、両 process count 零）、先行の有界 resource wait は 32.1 秒。Warning 抑制や無関係 process 終了は行いません。
+- 全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 84.31 秒後に終了 0（8.81 GiB、開始時両 count 零）：core 436/436、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。独立 owned-worker target は完了、stdio-client lifecycle entry は六件合格；zero-test entry はこれらを証明しません。
+- 全 suite native score／空 mask 拒否 fixture は全呼出し後も最小化、capture/wake/dispatch なし、cleanup 後の独立 window 不在を保持。Image fixture は既知 576 pixels を独立比較、score 1／bounds `(122,155,24,24)`、存在条件を検証し、不存在 timeout で found 最後観測を保持。成功 resolution verification は未提供、wait は `verified=false`、WGC cleanup は `resourceReleaseVerified=false`。Native UIA target `f64860062f9efc10` は property/readback/handler/event-source と strict 端点検査に合格；全 fixture 端点は前景 `104402658`、cursor `(1168,733)`、tick `349116343` を保持。UIA code/test は不変、歴史的 0.10.68 failure は未帰属；実 app／新 frame acceptance を確定しません。
+- 既存 owned-worker IPC は ready/desktop/exit/I/O 確認、system input なし、WGC 非正 size error と明示 `print-window` fallback／495,000-byte frame を保持。Set-value/select/scroll は acknowledgement 1/1、1/1、2/2、観測変化と独立 fixture 期待値検査を保持。`providerVerified=false`、worker session sample 不可、`backgroundSafe=false` は不変；parent 観測で worker session safety を確定しません。
+- 直列 debug build は 6.68 秒後に終了 0（8.02 GiB、両 count 零）、実 artifact 四つが存在し、package ID は `#0.10.70` で終了。Debug `workspace-check`／`publication-check` は 1.07／0.39 秒後に終了 0、`ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。Release package、導入済み service 置換、publication は行いません。
+- 実 native `core` smoke は 3.83 秒後に終了 0（8.72 GiB、開始時両 count 零）、14/14 steps、server version 0.10.70。新 stdio 三件は `target.resolve`、`observe.waitFor`、`automation.step` の schema 拒否を検査；拒否結果は `validation_failed`、正確な input path、capture/wake/dispatch なし、unavailable/incomplete 観測、`verified=false` を保持。Wait match/condition verification は false、未提供/null session 端点は未観測。Child PID `35500` は termination なしで自然終了 0、I/O 解放、独立 lookup は不在/project-target process 零を確認。旧 private stdio harness は再作成せず、歴史的 failure 記録を保持しました。
+- Cleanup 検査で元の live-fixture PNG 五 path が不在でした。`bg-live` の not-found／`removeAcknowledged=false` receipt は不変、他四 file は removal acknowledgement を保持。関連 receipt を上記に記録後、非 link と確認した 388,320-byte log と空 native-smoke runtime directory を recursive/force なしで削除；独立 lookup で両元 path の不在を確認。既存 acceptance file 二つ、debug cache、実行 artifact 四つは保持しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.69 作業記録：
 

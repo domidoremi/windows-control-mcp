@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.69`。
+Cargo 工作区版本：`0.10.70`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -23,6 +23,7 @@ Cargo 工作区版本：`0.10.69`。
 
 ## 能力边界
 
+- 图像 `query.minScore` 可选，显式值必须是 `[0.1, 1.0]` 内的数字，仅缺失时使用 `0.9`；显式 null、错误类型和越界值不得静默默认或裁剪。Runtime 图像验证在模板处理／捕获／唤醒前返回 `image_min_score_invalid`。`target.resolve`、`observe.waitFor` 和 `automation.step.resolve` 的共享视觉查询 Schema 声明相同边界；Schema 拒绝先于 Runtime，会话端点未被观测。两类失败均保留无派发／捕获／唤醒及不可用／未完成观测，图像等待不得验证存在或不存在。
 - PNG 图像模板必须至少包含一个解码后 alpha ≥128 的像素。空匹配掩码在目标捕获或最小化唤醒前返回 `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"`；保留输入来源处理记录，`captureRoute="none"`、`observationCompleted=false`。存在／不存在等待保持 `matched=false`、`conditionVerified=false`、`verified=false`，无效模板不得建立 `image_absent`。约束仅属于模板验证层，不改变共享 PNG 解码器，不授权输入，也不验证会话保持。
 - 对至少包含一个 alpha ≥128 像素的模板，PNG 匹配仅使用粗候选加速精确掩码评分。除非精修得到满分匹配，返回最高分或 `target_not_found` 前必须检查所选区域内每个合法整像素起点；粗网格对齐、稀疏样本分数及前八候选不得建立内容不存在。追加精确搜索不改变 alpha 掩码（`alpha < 128`）、分数阈值、捕获路由或 MCP Schema，不验证输入动作或帧新鲜度。非满分／未命中搜索可能耗时更长；不新增完整搜索耗时或进程内存上限。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
@@ -237,6 +238,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.70 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 图像阈值验证拒绝显式 null、错误类型和 `[0.1,1.0]` 外的值，不再替换／裁剪，仅缺失时采用 0.9。Runtime 在模板处理／窗口捕获／唤醒前拒绝并保持已采样的会话证据。三处共享视觉查询 Schema 声明相同可选数字边界；Schema 失败返回未执行／未完成观测证据，不采样会话端点。区域验证通过共享图像查询错误构造器保持既有诊断。匹配分数、捕获／输入路由及依赖不变；更新五个 workspace 包版本。
+- 旧生产实现基线在 40.82 秒后退出 101（7.56 GiB、构建／项目 target 进程零），0/5 通过：core 0/3、MCP 0/2。首个 null 阈值进入 base64 解码，返回 `template_png_input_failed`／`base64_decode`，没有阈值输入路径；阈值 Schema 缺失，首个 MCP Schema／serve 断言失败。对应循环后续非法值变体未执行；未建立基线真实窗口唤醒或错误不存在结果。
+- 修复后聚焦检查在 97.77 秒后退出 0（8.59 GiB、两类进程零），core 5/5、MCP 2/2。覆盖缺失默认、数字边界、十一类 Runtime 非法输入、共享 Schema 边界及 `Server.serve` 内存流的拒绝证据；其他过滤后零测试入口不建立完整套件或外部 stdio 验收。
+- 聚焦自有窗口夹具使用不透明 PNG、字符串阈值 `"0.9"` 和显式 `background_wake`。定位和两项图像等待返回 `validation_failed`／`image_min_score_invalid`、`route="none"`、`captureRoute="none"`，无模板处理／捕获／唤醒／派发，观测不可用／未完成。三次调用后均保持最小化，清理后独立确认窗口不存在；前台 `104402658`、光标 `(1168,733)` 和输入 tick `349116343` 保持至清理后。严格会话／真实应用／新鲜度标志仍为 false，该拒绝夹具不建立最小化渲染或输入动作验收。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）在 26.35 秒后退出 0（8.45 GiB、两类进程零），此前有界资源等待 32.1 秒；未抑制告警，未终止无关进程。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）在 84.31 秒后退出 0（8.81 GiB、启动时两类进程零）：core 436/436、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。独立 owned-worker target 完成，stdio 客户端生命周期入口报告六项通过；零测试入口不建立这些检查。
+- 完整套件的原生阈值／空掩码拒绝夹具在所有调用后保持最小化，无捕获／唤醒／派发，清理后独立确认窗口不存在。图像夹具独立比较 576 个已知像素，返回分数 1／bounds `(122,155,24,24)`，验证存在条件；不存在等待返回超时，最后观测为 found。成功定位 verification 仍缺失，wait 保持 `verified=false`，WGC 清理保持 `resourceReleaseVerified=false`。原生 UIA 目标 `f64860062f9efc10` 的属性／读回／处理器／event-source 及严格端点检查通过；这些夹具端点均保持前台 `104402658`、光标 `(1168,733)` 和 tick `349116343`。UIA 代码和测试未修改，历史 0.10.68 失败仍未归因；不建立真实应用或新帧验收。
+- 既有 owned-worker IPC 保留 ready／desktop／exit／I/O 确认、无系统输入，以及 WGC 非正尺寸错误和明确的 `print-window` 回退／495,000 字节帧。设值／选择／滚动保留 1/1、1/1、2/2 确认、观察到变化和独立检查的夹具预期结果；`providerVerified=false`、Worker 会话采样不可用和 `backgroundSafe=false` 保持，父进程观测不建立 Worker 会话安全。
+- 串行 debug build 在 6.68 秒后退出 0（8.02 GiB、两类进程零），四个实际产物存在，package ID 均以 `#0.10.70` 结束。Debug `workspace-check`／`publication-check` 在 1.07／0.39 秒后退出 0，`ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 为空。未打包、替换已安装服务或发布。
+- 实际原生 `core` smoke 在 3.83 秒后退出 0（8.72 GiB、启动时两类进程零），14/14 步骤通过，服务器版本 0.10.70。新增三项 stdio 检查验证 `target.resolve`、`observe.waitFor` 和 `automation.step` 的 Schema 拒绝；原始回复保持 `validation_failed`、精确输入路径、无捕获／唤醒／派发、不可用／未完成观测及 `verified=false`。Wait 匹配／条件 verification 为 false，缺失／null 会话端点保持未观测。子进程 PID `35500` 自然退出 0，未执行终止，I/O 已释放；独立查询确认不存在、项目 target 进程零。未重建旧私有 stdio harness，历史失败记录保持。
+- 清理检查确认五个原始实测 PNG 路径均不存在。`bg-live` 的 not-found／`removeAcknowledged=false` 收据保持，另四个文件保留删除确认。关键收据写入上述记录后，已检查无链接的 388,320 字节日志和空原生 smoke runtime 目录以非递归、非 Force 方式删除；独立查询确认两个原始路径不存在。两个既有验收文件、debug 缓存及四个可执行产物保留。
 
 0.10.69 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
