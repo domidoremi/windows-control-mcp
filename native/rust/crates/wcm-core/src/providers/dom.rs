@@ -1177,8 +1177,123 @@ pub fn dom_input_dispatch(
     args: &JsonObject,
 ) -> Result<JsonObject, ProviderError> {
     observe_action(target, "cdp-input", "cdp_ack_only", |dispatch| {
-        dom_input_dispatch_inner(target, action, args, dispatch)
+        let mut focus = if matches!(action, "typeText" | "pressKey" | "hotkey") {
+            json!({
+                "domFocusRequestAttempted": false,
+                "domFocusResultReceived": false,
+                "domFocusCallAttempted": false,
+                "domTargetFocused": null,
+                "domFocusChanged": null,
+            }).as_object().cloned().unwrap_or_default()
+        } else {
+            JsonObject::new()
+        };
+        let mut result = dom_input_dispatch_inner(target, action, args, dispatch, &mut focus);
+        match &mut result {
+            Ok(payload) => payload.extend(focus),
+            Err(error) => error.payload.extend(focus),
+        }
+        result
     })
+}
+
+fn focus_dom_keyboard_target(
+    target: &JsonObject,
+    ws_url: &str,
+    dispatch: &mut DispatchProgress,
+    focus: &mut JsonObject,
+) -> Result<(), ProviderError> {
+    let selector = target.get("selector").and_then(Value::as_str).unwrap_or("");
+    let text = target.get("text").and_then(Value::as_str).unwrap_or("");
+    let role = target.get("role").and_then(Value::as_str).unwrap_or("");
+    if selector.is_empty() && text.is_empty() && role.is_empty() {
+        return Err(ProviderError::new(
+            "validation_failed",
+            "DOM keyboard input requires a target selector, text, or role.",
+            json_err("validation_failed", "DOM keyboard target query is missing."),
+        ));
+    }
+    let expression = format!(
+        r#"(() => {{
+  const sel = {sel};
+  const txt = {txt};
+  const role = {role};
+  const list = sel ? Array.from(document.querySelectorAll(sel)) : Array.from(document.querySelectorAll('*'));
+  const el = list.find(el => {{
+    if (role && (el.getAttribute('role') || '').toLowerCase() !== role.toLowerCase()) return false;
+    if (txt && !(el.innerText || el.textContent || '').toLowerCase().includes(txt.toLowerCase())) return false;
+    return true;
+  }});
+  if (!el) return {{ ok: false, reason: 'stale_target', focusAttempted: false, focused: false, focusChanged: false, dispatched: false }};
+  if (typeof el.focus !== 'function') return {{ ok: false, reason: 'unsupported_target', focusAttempted: false, focused: false, focusChanged: false, dispatched: false }};
+  const before = document.activeElement;
+  el.focus({{ preventScroll: true }});
+  const focused = document.activeElement === el;
+  return {{ ok: focused, reason: focused ? null : 'target_focus_failed', focusAttempted: true, focused, focusChanged: before !== document.activeElement }};
+}})()"#,
+        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
+        txt = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
+        role = serde_json::to_string(role).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    focus.insert("domFocusRequestAttempted".to_string(), json!(true));
+    focus.insert("domFocusCallAttempted".to_string(), Value::Null);
+    let result = dispatch.call("Runtime.evaluate", true, || {
+        let response = ws_cdp_call(
+            ws_url,
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )?;
+        focus.insert("domFocusResultReceived".to_string(), json!(true));
+        if let Some(exception) = response.get("exceptionDetails") {
+            let mut payload = JsonObject::new();
+            payload.insert("providerScriptError".to_string(), exception.clone());
+            return Err(ProviderError::new(
+                "provider_action_failed",
+                "DOM keyboard target focus raised a JavaScript exception.",
+                payload,
+            ));
+        }
+        let value = response.get("result").and_then(|result| result.get("value"));
+        for (field, key) in [
+            ("domFocusCallAttempted", "focusAttempted"),
+            ("domTargetFocused", "focused"),
+            ("domFocusChanged", "focusChanged"),
+        ] {
+            focus.insert(
+                field.to_string(),
+                value.and_then(|value| value.get(key)).filter(|value| value.is_boolean())
+                    .cloned().unwrap_or(Value::Null),
+            );
+        }
+        if value.and_then(|value| value.get("ok")) == Some(&json!(true))
+            && focus.get("domFocusCallAttempted") == Some(&json!(true))
+            && focus.get("domTargetFocused") == Some(&json!(true))
+            && focus.get("domFocusChanged").is_some_and(Value::is_boolean)
+        {
+            return Ok(());
+        }
+        let reason = value
+            .filter(|value| value.get("ok") == Some(&json!(false)))
+            .and_then(|value| value.get("reason")).and_then(Value::as_str)
+            .unwrap_or("provider_response_invalid");
+        let mut payload = json_err(reason, "DOM keyboard target focus was not confirmed.");
+        if focus.get("domFocusCallAttempted") == Some(&json!(false))
+            && value.and_then(|value| value.get("dispatched")) == Some(&json!(false))
+        {
+            payload.insert("dispatched".to_string(), json!(false));
+        }
+        Err(ProviderError::new(
+            reason,
+            format!("DOM keyboard target focus failed ({reason})."),
+            payload,
+        ))
+    });
+    if result.as_ref().is_err_and(|error| {
+        error.payload.get("cdpRequestWriteAttempted") == Some(&json!(false))
+    }) {
+        focus.insert("domFocusCallAttempted".to_string(), json!(false));
+    }
+    result
 }
 
 fn dom_input_dispatch_inner(
@@ -1186,6 +1301,7 @@ fn dom_input_dispatch_inner(
     action: &str,
     args: &JsonObject,
     dispatch: &mut DispatchProgress,
+    focus: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
     let ws_url = target
         .get("wsUrl")
@@ -1332,7 +1448,10 @@ fn dom_input_dispatch_inner(
                     json_err("validation_failed", "typeText requires non-empty text."),
                 ));
             }
-            send("Input.insertText", json!({ "text": text }))?;
+            focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
+            dispatch.call("Input.insertText", true, || {
+                ws_cdp_call(ws_url, "Input.insertText", json!({ "text": text }))
+            })?;
         }
         "pressKey" => {
             let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
@@ -1344,17 +1463,16 @@ fn dom_input_dispatch_inner(
                 ));
             }
             let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
-            send(
-                "Input.dispatchKeyEvent",
-                json!({ "type": "rawKeyDown", "key": key }),
-            )?;
+            focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
+            dispatch.call("Input.dispatchKeyEvent", true, || {
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", json!({ "type": "rawKeyDown", "key": key }))
+            })?;
             if hold_ms > 0 {
                 std::thread::sleep(Duration::from_millis(hold_ms));
             }
-            send(
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyUp", "key": key }),
-            )?;
+            dispatch.call("Input.dispatchKeyEvent", true, || {
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }))
+            })?;
         }
         "hotkey" => {
             let keys = extract_hotkey_list(args);
@@ -1375,17 +1493,18 @@ fn dom_input_dispatch_inner(
                     _ => {}
                 }
             }
+            focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             for k in &keys {
-                send(
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "rawKeyDown", "key": k, "modifiers": modifiers }),
-                )?;
+                dispatch.call("Input.dispatchKeyEvent", true, || {
+                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent",
+                        json!({ "type": "rawKeyDown", "key": k, "modifiers": modifiers }))
+                })?;
             }
             for k in keys.iter().rev() {
-                send(
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "keyUp", "key": k, "modifiers": modifiers }),
-                )?;
+                dispatch.call("Input.dispatchKeyEvent", true, || {
+                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent",
+                        json!({ "type": "keyUp", "key": k, "modifiers": modifiers }))
+                })?;
             }
         }
         other => {
@@ -1886,6 +2005,237 @@ mod tests {
             assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(0));
             if exception {
                 assert_eq!(err.payload["providerScriptError"]["text"], json!("fixture JavaScript failure"));
+            }
+        }
+    }
+
+    fn keyboard_focus_acknowledgement(changed: bool) -> Value {
+        json!({
+            "result": { "value": {
+                "ok": true, "focusAttempted": true, "focused": true, "focusChanged": changed
+            } }
+        })
+    }
+
+    #[test]
+    fn cdp_keyboard_focus_selected_target_before_input() {
+        for (action, args, input_methods) in [
+            ("typeText", json!({ "text": " #goal 中文" }), vec!["Input.insertText"]),
+            ("pressKey", json!({ "key": "Enter" }), vec!["Input.dispatchKeyEvent"; 2]),
+            ("hotkey", json!({ "keys": ["Control", "a"] }), vec!["Input.dispatchKeyEvent"; 4]),
+        ] {
+            let mut responses = vec![Some(keyboard_focus_acknowledgement(true))];
+            responses.extend(input_methods.iter().map(|_| Some(json!({}))));
+            let mock = MockCdp::start(responses);
+            let result = dom_input_dispatch(&mock.target, action, args.as_object().unwrap());
+            let requests = mock.finish();
+            let payload = result.unwrap();
+            assert_eq!(requests[0]["method"], json!("Runtime.evaluate"), "{action}");
+            assert_eq!(requests[0]["params"]["returnByValue"], json!(true));
+            let expression = requests[0]["params"]["expression"].as_str().unwrap();
+            assert!(expression.contains("\"#fixture\""));
+            assert!(expression.contains("preventScroll: true"));
+            assert_eq!(requests.len(), input_methods.len() + 1);
+            for (request, method) in requests.iter().skip(1).zip(&input_methods) {
+                assert_eq!(request["method"], json!(method));
+            }
+            assert_eq!(payload["domFocusRequestAttempted"], json!(true));
+            assert_eq!(payload["domFocusResultReceived"], json!(true));
+            assert_eq!(payload["domFocusCallAttempted"], json!(true));
+            assert_eq!(payload["domTargetFocused"], json!(true));
+            assert_eq!(payload["domFocusChanged"], json!(true));
+            assert_eq!(payload["dispatchPrimitiveAcknowledgements"], json!(requests.len()));
+            assert_eq!(payload["dispatched"], json!(true));
+            assert_eq!(payload["verified"], json!(false));
+            assert_eq!(payload["visualChangeObserved"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_validation_precedes_any_focus_request() {
+        for (action, args) in [
+            ("typeText", json!({ "text": "" })),
+            ("pressKey", json!({ "key": " " })),
+            ("hotkey", json!({ "keys": [] })),
+        ] {
+            let mock = MockCdp::start(Vec::new());
+            let result = dom_input_dispatch(&mock.target, action, args.as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert!(requests.is_empty(), "{action}");
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["domFocusRequestAttempted"], json!(false));
+            assert_eq!(error.payload["domFocusCallAttempted"], json!(false));
+            assert_eq!(error.payload["domTargetFocused"], Value::Null);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["dispatchStage"], json!("before_dispatch"));
+        }
+        let mut mock = MockCdp::start(Vec::new());
+        mock.target.remove("selector");
+        let result = dom_input_dispatch(&mock.target, "typeText", json!({ "text": "fixture" }).as_object().unwrap());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert!(requests.is_empty());
+        assert_eq!(error.code, "validation_failed");
+        assert_eq!(error.payload["domFocusRequestAttempted"], json!(false));
+        assert_eq!(error.payload["dispatched"], json!(false));
+    }
+
+    #[test]
+    fn cdp_keyboard_focus_connection_failure_is_before_mutation() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let target = json!({ "selector": "#fixture", "wsUrl": format!("ws://{address}/page/fixture") })
+            .as_object().cloned().unwrap();
+        let error = dom_input_dispatch(&target, "typeText", json!({ "text": "fixture" }).as_object().unwrap()).unwrap_err();
+        assert_eq!(error.payload["domFocusRequestAttempted"], json!(true));
+        assert_eq!(error.payload["domFocusResultReceived"], json!(false));
+        assert_eq!(error.payload["domFocusCallAttempted"], json!(false));
+        assert_eq!(error.payload["domTargetFocused"], Value::Null);
+        assert_eq!(error.payload["domFocusChanged"], Value::Null);
+        assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(1));
+        assert_eq!(error.payload["dispatched"], json!(false));
+        assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+    }
+
+    #[test]
+    fn cdp_keyboard_focus_preserves_text_and_role_queries() {
+        let mut mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(false)), Some(json!({}))]);
+        mock.target.insert("selector".to_string(), json!(""));
+        mock.target.insert("text".to_string(), json!("needle \"中文\""));
+        mock.target.insert("role".to_string(), json!("TeXtBoX"));
+        let result = dom_input_dispatch(&mock.target, "typeText", json!({ "text": "fixture" }).as_object().unwrap());
+        let requests = mock.finish();
+        let payload = result.unwrap();
+        assert_eq!(requests.len(), 2);
+        let expression = requests[0]["params"]["expression"].as_str().unwrap();
+        assert!(expression.contains("const sel = \"\""));
+        assert!(expression.contains("const txt = \"needle \\\"中文\\\"\""));
+        assert!(expression.contains("const role = \"TeXtBoX\""));
+        assert!(expression.contains("document.querySelectorAll('*')"));
+        assert!(expression.contains("role.toLowerCase()"));
+        assert!(expression.contains("includes(txt.toLowerCase())"));
+        assert_eq!(payload["domFocusChanged"], json!(false));
+        assert_eq!(payload["domTargetFocused"], json!(true));
+    }
+
+    #[test]
+    fn cdp_keyboard_pre_focus_rejections_do_not_dispatch_input() {
+        for reason in ["stale_target", "unsupported_target"] {
+            let mock = MockCdp::start(vec![Some(json!({
+                "result": { "value": {
+                    "ok": false, "reason": reason, "focusAttempted": false,
+                    "focused": false, "focusChanged": false, "dispatched": false
+                } }
+            }))]);
+            let result = dom_input_dispatch(&mock.target, "typeText", json!({ "text": "fixture" }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], json!("Runtime.evaluate"));
+            assert_eq!(error.code, reason);
+            assert_eq!(error.payload["domFocusRequestAttempted"], json!(true));
+            assert_eq!(error.payload["domFocusResultReceived"], json!(true));
+            assert_eq!(error.payload["domFocusCallAttempted"], json!(false));
+            assert_eq!(error.payload["domTargetFocused"], json!(false));
+            assert_eq!(error.payload["domFocusChanged"], json!(false));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["dispatchStage"], json!("not_dispatched"));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_unconfirmed_focus_blocks_input_and_retains_uncertainty() {
+        for response in [
+            Some(json!({ "result": { "value": {
+                "ok": false, "reason": "target_focus_failed", "focusAttempted": true,
+                "focused": false, "focusChanged": true
+            } } })),
+            Some(json!({ "result": { "value": { "ok": true } } })),
+            Some(json!({ "exceptionDetails": { "text": "fixture focus exception" } })),
+            None,
+        ] {
+            let returned = response.is_some();
+            let rejected = response.as_ref().is_some_and(|value| value.get("result")
+                .and_then(|result| result.get("value")).and_then(|value| value.get("ok")) == Some(&json!(false)));
+            let exception = response.as_ref().is_some_and(|value| value.get("exceptionDetails").is_some());
+            let mock = MockCdp::start(vec![response]);
+            let result = dom_input_dispatch(&mock.target, "typeText", json!({ "text": "fixture" }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], json!("Runtime.evaluate"));
+            assert_eq!(error.payload["domFocusRequestAttempted"], json!(true));
+            assert_eq!(error.payload["domFocusResultReceived"], json!(returned));
+            assert_eq!(error.payload["domFocusCallAttempted"], if rejected { json!(true) } else { Value::Null });
+            assert_eq!(error.payload["domTargetFocused"], if rejected { json!(false) } else { Value::Null });
+            assert_eq!(error.payload["domFocusChanged"], if rejected { json!(true) } else { Value::Null });
+            assert_eq!(error.payload["dispatched"], Value::Null);
+            assert_eq!(error.payload["dispatchStage"], json!("partial_or_unconfirmed"));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["verified"], json!(false));
+            if rejected {
+                assert_eq!(error.code, "target_focus_failed");
+            }
+            if exception {
+                assert_eq!(error.payload["providerScriptError"]["text"], json!("fixture focus exception"));
+            }
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_input_failure_keeps_confirmed_focus_as_partial_dispatch() {
+        let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)), None]);
+        let result = dom_input_dispatch(&mock.target, "typeText", json!({ "text": "fixture" }).as_object().unwrap());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["method"], json!("Input.insertText"));
+        assert_eq!(error.payload["domFocusCallAttempted"], json!(true));
+        assert_eq!(error.payload["domTargetFocused"], json!(true));
+        assert_eq!(error.payload["domFocusChanged"], json!(true));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(2));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(error.payload["dispatched"], Value::Null);
+        assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+        assert_eq!(error.payload["verified"], json!(false));
+        assert!(error.payload.contains_key("foregroundPreserved"));
+        assert!(error.payload.contains_key("cursorPreserved"));
+    }
+
+    #[test]
+    fn cdp_keyboard_runtime_retains_focus_evidence_on_success_and_failure() {
+        for complete in [true, false] {
+            let mock = MockCdp::start(vec![
+                Some(keyboard_focus_acknowledgement(true)),
+                if complete { Some(json!({})) } else { None },
+            ]);
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.interact", &json!({
+                "targetId": "fixture", "action": "typeText", "text": "fixture",
+                "executionMode": "background",
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(result["ok"], json!(complete), "{result:?}");
+            for section in if complete { vec!["data", "evidence"] } else { vec!["evidence"] } {
+                assert_eq!(result[section]["domFocusRequestAttempted"], json!(true));
+                assert_eq!(result[section]["domFocusResultReceived"], json!(true));
+                assert_eq!(result[section]["domFocusCallAttempted"], json!(true));
+                assert_eq!(result[section]["domTargetFocused"], json!(true));
+                assert_eq!(result[section]["domFocusChanged"], json!(true));
+                assert_eq!(result[section]["dispatched"], if complete { json!(true) } else { Value::Null });
+                assert_eq!(result[section]["verified"], json!(false));
+                assert!(result[section].get("foregroundPreserved").is_some());
+                assert!(result[section].get("cursorPreserved").is_some());
             }
         }
     }
