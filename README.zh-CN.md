@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.45`。
+Cargo 工作区版本：`0.10.46`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -215,6 +215,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
+0.10.46 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 现有实机矩阵在严格断言前保留原采集结果／错误、采集／唤醒／清理字段、独立解码的原 PNG 尺寸／字节／中心像素、独立会话端点和输入 ticks；不重新采集，不改变生产路由／验证。owned 遮挡窗口在 Z 序中显示于降低后的目标直接上方，不显式置顶；API 确认与 owner、包含、双向直接邻居、可见性及非 topmost 读回保持分离。窗口销毁、线程 join 和临时文件清理现在保留实际观测结果。
+- 三个受控采集记录回归通过，覆盖原生／独立样本分离、唤醒后错误、缺失样本、错误像素／尺寸和解码失败。工作区／全部 targets Clippy（`-j 1 -- -D warnings`）、最终 debug 工作区构建及两项静态检查（`issueCount=0`）通过。显式 debug core smoke 原生报告 11/11、实际版本 0.10.46；包装脚本最初误查 `version` 而非报告的 `serverVersion`，随后直接核对原生报告，未重新运行 smoke。
+- 完整串行工作区测试退出 101：core 338/342、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20，owned-worker IPC 另有失败。四项 core 及 IPC 均为严格光标／安全检查失败；未重试原生用例，未放宽断言。
+- 矩阵准备验证 owned 遮挡窗口包含、双向直接邻居、可见性与非 topmost 样式；两个物理外框均为 `(140,140)` 处的 320×240。准备前后前台均为 `10617728`、光标 `(1276,719)`、输入 tick `287029093`。遮挡 WGC 截图通过原有断言：独立解码 304×232／282,112 RGBA 字节，PNG 9,046 字节，中心 RGB `(20,200,20)`，尺寸一致，无 PrintWindow 回退，窗口状态未变化，前台／光标端点保持；输入 ticks `287029093 → 287029265`。最小化前两个点击通过独立点击数 1/2 和预期蓝色标记检查，Provider 仍为 `verified=false`。
+- 最小化 `report_only` 保留未尝试采集／未产生帧、`minimized_no_frame`、最小化状态未变和会话端点保持。1×1 占位 PNG 与报告的最小化窗口边界不同，不是实时帧。显式 `background_wake` 返回可解码的绿色 304×232 WGC 帧、已恢复／状态变化、`wakeZOrderAtBottom=false`、`wakeZOrderAboveShell=true` 及 `wakeZOrderBoundary="immediate_shell_predecessor"`。前台仍为 `10617728`，但原生与独立光标观测均为 false：`(1276,719) → (1284,716)`，输入 ticks `287029687 → 287029843`，`backgroundSafe=false`。原安全断言在 `bg_input.rs:2880` 失败，后续唤醒边界断言、唤醒后点击及输出失败验收未执行。目标像素不证明最小化帧新鲜度或严格会话验收通过。
+- owned-desktop probe 在 `control_tests.rs:289` 失败：调用方光标 `(1279,720) → (1280,719)`，前台保持。保留 Invoke 确认、独立预期标题及红／绿标记各 12,599 像素，Provider 仍为 `verified=false`。WGC 非正尺寸后 PrintWindow 帧为 450×275／495,000 RGBA 字节，从 360×220 重采样；worker 样本为 null，`backgroundSafe=false`。清理记录 Job 活跃进程零、桌面句柄已关闭，桌面对象销毁未知。
+- OCR 在 `ocr.rs:1004` 失败，前台保持，但 `cursorPreserved=false`、`backgroundSafe=false`；未保留精确光标端点。识别到 `text="H ELLO"`、一项匹配及语言 `zh-Hans-CN`，WGC 帧 344×152／209,152 RGBA 字节，识别／交付完成。OCR／WGC 清理分别记录 2/5 次确认，资源释放未验证。原生 wait 在 `uia_events_live_tests.rs:687` 失败：清理前光标 `(1280,720) → (1280,719)`，清理后未再变化，ticks `287047953 → 287050500 → 287050500`，前台保持，清理前目标非前台。匹配／无关唤醒各一次、周期复查一次、stop／TTL 取消与 handler 移除完成；未归因变化原因。
+- IPC post-invoke 和 recovery 帧对独立匹配，均为 450×275／495,000 RGBA 字节、RGB／alpha 变化零、第二帧 `visualChangeObserved=false`。两对哈希分别为 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`、`eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e`。两对调用方光标样本均为 false；worker 样本仍为 null，`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false`。显式唤醒通过请求完成、恢复／状态变化、独立非 topmost 绝对底部及前台断言，随后在 `owned_worker.rs:826` 因 `cursorPreserved=false` 失败，分支专属采集结果、刻意 Z 序拒绝、后续语义／只读及最终 IPC 验收／清理未执行。
+- 矩阵清理记录两个窗口销毁确认及不存在读回、worker join 成功、三个 PNG 删除确认。独立检查确认四个已记录实机 PNG 均不存在，最终构建前项目验证进程零、可用内存 8.70 GiB。Core-smoke PID `41516` 自然退出 0、报告 I/O 释放并独立确认不存在。缺少最终 IPC 记录，不证明完整 Job／桌面生命周期验收。历史失败仍未归因；未打包、发布、更新已安装服务或等价重试未修改的 Win32 smoke。
+
 0.10.45 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
 - 隔离会话 TTL、内存、units 及 find／interact timeout 现在接受整值 JSON 表示，拒绝显式小数、错误类型及越界值，范围与缺省默认值不变。原生失败保留 `inputPath` 及未尝试采集／唤醒证据；MCP Schema 在 Runtime／manager／worker 提交前拒绝，保留 `route="none"`、原语计数零、不可用观察及 null 视觉变化。未新增采集截止时间、硬取消或输入路由。
@@ -345,6 +357,10 @@ Smoke 的 `--server-bin` 必须只使用所给文件。路径缺失、不可读�
 夹具仅持有一个 stdout 读取线程、四槽信号队列，信号行上限 4096 字节、等待期限五秒；清理先断开队列，再复用有界进程／线程清理。初始化后的失败保留已完成步骤与失败的 `win32.failure`，`ok=false` 报告返回退出码 1。清理先在夹具存活时尝试停止 MCP，再独立停止夹具；MCP 清理失败不得阻止夹具清理。Runtime 清理要求目录准备成功且进程清理已观测完成，只预检普通的自有 `screenshots/shot_*.png` 产物，不递归删除目录树；未知条目必须保留并使清理失败。进程清理未完成时，空 Runtime 目录也必须缓存保留结果，`Drop` 不得随后删除。准备失败返回 `runtimePrepared=false`、`cleanupAttempted=false`、`runtimeRemoved=false` 与 `cleanupReason="runtime_not_prepared"`，不得删除既有目录或报告其已移除。
 
 实机 Win32 夹具断言目标像素、消息驱动的状态变化、跨子控件拖拽接收坐标、指针/滚轮越界在派发前拒绝、Ctrl+Alt 消息 context、最小化无操作行为、最小化策略、唤醒失败元数据，以及前台／光标端点的精确保持。受控回归覆盖有符号坐标边界、拖拽插值、首次／后续拒绝、身份变化不调用实际投递器、清理受阻、逆序释放、清理错误、栈展开和独立的派发／清理计数；这些检查不证明真实应用接受操作。会话保持断言要求不存在并发输入的桌面时间段。断言失败必须保留为失败；空闲对照采样中观测到输入不证明移动由 Provider 引起。局部检查不得报告为全量测试通过。
+
+现有遮挡／最小化矩阵必须以非激活方式在底层显示目标，将 owned 遮挡窗口显示于目标直接上方，不显式置于 Z 序顶部。准备阶段必须保留 API 确认，并独立检查 owner、物理矩形包含、双向直接邻居、可见性和非 topmost 样式。这些快照不证明持续位置或会话保持。
+
+原有采集／会话断言前，`[live-capture-evidence]` 必须保留 `resultKind`、原 Provider 错误、白名单采集／唤醒／清理元数据，以及同次采集的 `originalPng` 解码结果，不重新采集、不输出原始 PNG／RGBA。尺寸、字节数、中心 RGB 与绿色中心观测必须独立于 Provider 成功状态。`fixtureSessionObservation` 单独保留物理光标／前台端点和最后输入 ticks；false／不可用样本不得覆盖 Provider 样本或被其覆盖。解码失败与严格断言失败必须仍为失败。`[live-window-cleanup]` 和 `[live-fixture-cleanup]` 保留销毁确认／读回、worker join，以及精确临时文件的删除／不存在观测。这些诊断不得提升 Provider 验证、严格会话／真实应用验收或帧新鲜度结论。
 
 自有的隐藏 Win32 DPI 夹具覆盖 PMv2／不感知 DPI 的宿主与目标、物理外框／客户区几何、Maa 最后一行客户区边界、子窗口命中、指针／拖拽／滚轮消息投递及宿主上下文恢复。接收端独立将原生消息点投影回物理屏幕像素。受控失败测试在模拟恢复失败后保留完整派发及原始／清理错误；完成元数据不得覆盖类型化派发进度。这些夹具不得作为真实应用兼容性或严格前台／光标保持验收的通过证据。
 

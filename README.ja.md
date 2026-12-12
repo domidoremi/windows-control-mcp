@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.45`。
+Cargo ワークスペースのバージョン: `0.10.46`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -215,6 +215,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 受け入れ基準
 
+2026-12-12（Asia/Tokyo）の 0.10.46 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- 既存の実機マトリクスは厳密検証前に元の取得結果/エラー、取得/復帰/解放情報、同じ PNG の独立デコード寸法/bytes/中心画素、別のセッション端点と入力 ticks を保持します。再取得や本番経路/検証変更はありません。所有する遮蔽ウィンドウは下げた対象の Z 順序直上に表示し、明示的に最上部へ置きません。API 確認と owner、包含、双方向の直接隣接、可視性、非 topmost 読戻しは別に保持します。ウィンドウ破棄、thread join、一時ファイル清掃も観測結果を記録します。
+- 制御された取得記録の回帰 3 件が合格し、ネイティブ/独立サンプルの分離、復帰後エラー、欠落サンプル、誤画素/寸法、デコード失敗を確認しました。workspace/all-targets Clippy（`-j 1 -- -D warnings`）、最終 debug workspace build、二つの静的検査（`issueCount=0`）が合格しました。明示的 debug core smoke のネイティブ報告は 11/11、実バージョン 0.10.46 です。wrapper が最初に報告の `serverVersion` ではなく `version` を検査したため失敗しましたが、元の報告を確認し smoke は再実行していません。
+- 完全な直列 workspace test は終了 101：core 338/342、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20、owned-worker IPC も失敗しました。core 4 件と IPC は厳密カーソル/安全性検証の失敗です。ネイティブケースの再試行やアサーション緩和はありません。
+- 準備は所有する遮蔽ウィンドウの包含、両方向の直接隣接、可視性、非 topmost を確認し、物理外枠は両方とも `(140,140)` の 320×240 でした。準備前後のフォアグラウンドは `10617728`、カーソル `(1276,719)`、入力 tick `287029093` です。遮蔽 WGC 取得は元の検証に合格し、独立デコードは 304×232/282,112 RGBA bytes、PNG 9,046 bytes、中心 RGB `(20,200,20)`、寸法一致、PrintWindow fallback なし、状態不変、フォアグラウンド/カーソル端点保持でした。入力 ticks は `287029093 → 287029265` です。最小化前の二回のクリックは独立クリック数 1/2 と期待する青マーカー検証に到達し、Provider の `verified=false` は変わりません。
+- 最小化 `report_only` は取得試行/生成フレームなし、`minimized_no_frame`、最小化状態不変、セッション端点保持を記録しました。1×1 placeholder PNG と報告の最小化ウィンドウ境界の違いは live frame ではありません。明示的 `background_wake` はデコード可能な緑の 304×232 WGC frame、復元/状態変更、`wakeZOrderAtBottom=false`、`wakeZOrderAboveShell=true`、`wakeZOrderBoundary="immediate_shell_predecessor"` を返しました。フォアグラウンドは `10617728` でしたが、ネイティブ/独立カーソル観測は false：`(1276,719) → (1284,716)`、入力 ticks `287029687 → 287029843`、`backgroundSafe=false` です。元の安全性検証が `bg_input.rs:2880` で失敗し、後続の復帰境界検証、復帰後クリック、出力失敗検証は未実行です。対象画素は最小化フレーム鮮度や厳密セッション合格を証明しません。
+- owned-desktop probe は `control_tests.rs:289` で失敗し、呼出側カーソルは `(1279,720) → (1280,719)`、フォアグラウンドは保持しました。Invoke 確認、期待タイトル、赤/緑各 12,599 マーカー画素を独立に記録し、Provider は `verified=false` のままです。WGC の非正寸法後に PrintWindow 450×275/495,000 RGBA bytes を 360×220 からリサンプルし、worker サンプルは null、`backgroundSafe=false` でした。清掃は Job active 0 と desktop handle closed を記録し、desktop object 破棄は不明です。
+- OCR は `ocr.rs:1004` でフォアグラウンド保持、`cursorPreserved=false`、`backgroundSafe=false` により失敗し、正確なカーソル端点は未記録です。`text="H ELLO"`、一件、言語 `zh-Hans-CN` を WGC 344×152/209,152 RGBA bytes から認識し、認識/配信は完了しました。OCR/WGC 清掃は 2/5 確認で resource release は未検証です。native wait は `uia_events_live_tests.rs:687` で失敗し、清掃前 `(1280,720) → (1280,719)`、清掃後は不変、ticks `287047953 → 287050500 → 287050500`、フォアグラウンド保持、清掃前対象は非前面でした。一回ずつの matched/unrelated wakeup、periodic recheck、stop/TTL cancellation、handler removal が完了し、原因は帰属していません。
+- IPC post-invoke/recovery pair は独立に一致し、450×275/495,000 RGBA bytes、RGB/alpha 変化 0、二枚目 `visualChangeObserved=false` でした。pair hash はそれぞれ `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`、`eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e` です。両 pair の呼出側カーソルサンプルは false、worker は null、`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false` でした。明示的復帰は request completion、復元/状態変更、独立した非 topmost absolute bottom、フォアグラウンド検証を通過し、`owned_worker.rs:826` の `cursorPreserved=false` で失敗しました。分岐固有の取得結果、意図的 Z 順序拒否、後続 semantic/read-only、最終 IPC 受け入れ/清掃は未実行です。
+- マトリクス清掃は二つの破棄確認と不存在読戻し、worker join 成功、PNG 3 件の削除確認を記録しました。独立検査で記録済み live PNG 4 件が不存在、最終 build 前に project validation process 0、利用可能メモリ 8.70 GiB を確認しました。Core-smoke PID `41516` は自然終了 0、I/O release を報告し、独立に不存在でした。最終 IPC 記録がないため完全な Job/desktop lifecycle 合格は未確認です。過去の失敗は未帰属で、package、release、導入済みサービス更新、未変更 Win32 smoke の同等再試行は行っていません。
+
 2026-12-12（Asia/Tokyo）の 0.10.45 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
 - isolation TTL、memory、units、find／interact timeout は整数値 JSON を受け付け、明示的小数、型違い、範囲外を拒否し、範囲／省略時既定値を維持します。原生失敗は `inputPath` と未取得／wake 証拠を保持します。MCP schema は Runtime／manager／worker 送信前に拒否し、`route="none"`、原語数零、不可用 observation、null visual change を保持します。capture 期限、hard cancel、新 input route は追加しません。
@@ -345,6 +357,10 @@ Smoke の `--server-bin` は指定ファイルだけを使用しなければな�
 フィクスチャは stdout 読取りスレッドを一つ、4 スロットの信号キューを保持し、信号行は 4096 bytes、待機期限は 5 秒です。清掃はキュー切断後に共通の有界プロセス/スレッド清掃を使います。初期化後の失敗は完了済みステップと失敗の `win32.failure` を保持し、`ok=false` の報告は終了コード 1 を返します。フィクスチャを生存させたまま MCP 清掃を先に試み、その後にフィクスチャを独立に停止します。MCP 清掃失敗でもフィクスチャ清掃を阻止してはなりません。Runtime 清掃はディレクトリ準備成功とプロセス清掃の観測を必要とし、通常の自有 `screenshots/shot_*.png` だけを事前検査して再帰削除しません。不明な項目は保持して失敗します。プロセス清掃未完了の場合、空 Runtime も保持結果を記録し、後続の `Drop` で削除してはなりません。準備失敗は `runtimePrepared=false`、`cleanupAttempted=false`、`runtimeRemoved=false`、`cleanupReason="runtime_not_prepared"` を返し、既存ディレクトリを削除または削除済みと報告してはなりません。
 
 実機 Win32 フィクスチャは対象ピクセル、メッセージによる状態変化、子ウィンドウ間ドラッグの受信座標、ポインター/ホイール範囲外の送信前拒否、Ctrl+Alt の context、最小化中の無操作、最小化ポリシー、復帰失敗情報、フォアグラウンド/カーソル端点の厳密な保持を検証します。制御された回帰は符号付き座標境界、ドラッグ補間、最初/後続の拒否、実送信器を呼ばない識別変更、解放阻止、逆順解放、解放エラー、unwind、独立した送信/解放数を確認し、実アプリ受理を証明しません。セッション保持の検証には同時入力のないデスクトップ時間帯が必要です。失敗したアサーションは失敗として保持し、アイドル対照での入力観測のみから Provider が移動させたと断定してはなりません。部分チェックを全テスト成功として報告してはなりません。
+
+既存の遮蔽/最小化マトリクスは対象を非アクティブで最下部に表示し、所有する遮蔽ウィンドウを対象の直上に表示しなければなりません。明示的な Z 順序最上部配置は禁止します。準備は API 確認と、owner、物理矩形包含、両方向の直接隣接、可視性、非 topmost スタイルの独立読戻しを保持します。これらのスナップショットは継続的配置やセッション保持を証明しません。
+
+元のキャプチャ/セッション検証前に、`[live-capture-evidence]` は `resultKind`、元の Provider エラー、許可したキャプチャ/復帰/解放情報、同じ取得の `originalPng` デコードを保持しなければなりません。再取得や生 PNG/RGBA 出力は禁止します。寸法、bytes、中心 RGB、緑中心の観測は Provider 成功と独立に保持します。`fixtureSessionObservation` は物理カーソル/フォアグラウンド端点と最終入力 ticks を別に記録し、false/取得不能値と Provider サンプルを相互に上書きしてはなりません。デコード失敗と厳密アサーション失敗は失敗のまま保持します。`[live-window-cleanup]` と `[live-fixture-cleanup]` は破棄確認/読戻し、worker join、正確な一時ファイルの削除/不存在観測を保持します。診断は Provider 検証、厳密セッション/実アプリ受け入れ、フレーム鮮度の結論を昇格させてはなりません。
 
 所有する非表示 Win32 DPI フィクスチャは PMv2/DPI unaware のホストと対象、物理外枠/クライアント領域、Maa の最終クライアント行、子ウィンドウのヒットテスト、ポインター/ドラッグ/ホイール送信、ホストコンテキスト復元を確認します。受信側はネイティブ座標を独立に物理スクリーン座標へ投影します。制御された失敗テストは模擬復元失敗後も完全な送信と元の送信/解放エラーを保持し、完了メタデータが型付き送信進捗を上書きしてはなりません。これらを実アプリ互換性や厳密なフォアグラウンド/カーソル保持の合格証拠として扱ってはなりません。
 
