@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.62`。
+Cargo ワークスペースのバージョン: `0.10.63`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -74,7 +74,8 @@ Cargo ワークスペースのバージョン: `0.10.62`。
 
 - CDP `click`、`rightClick`、`doubleClick`、`longPress`、`drag` は、この操作で確認済み／書込みの可能性がある button-down、最後の位置と `clickCount` だけを保持します。左／右／中の押下 mask は `1`／`2`／`4`、解放は `buttons=0` です。明示的な命令書込み前失敗は pending button の作成や位置更新を行いません。主系列失敗時、保持位置、元 button と `clickCount` で最大一回解放し、drag／double-click 続行、focus 要求、system input は行いません。既存清理 field は元エラー／主送出計数と分離します。`pendingReleaseCount=0` は未確認解放が残らない意味であり、独立した入力状態検証ではありません。`inputStateVerified=false`、`verified=false` を保持し、時長、step、default button 動作は不変です。
 
-- CDP WebSocket primitive は、address 試行、upgrade、command write、notification、fragment、Ping/Pong で一つの単調 2500 ms transport deadline を共有します。原生 read／write は残り予算を使い、既存 byte／header／frame／message 上限も保持します。原生命令 write 前の deadline／設定失敗は `cdpRequestWriteAttempted=false`、試行済み write は部分送出の可能性を保持します。失敗 call は元エラーと `cdpCallTimeoutMs`、`cdpCallElapsedMs`、`cdpCallDeadlineExceeded` を記録し、最後の field は単調 deadline 到達の観測であり元エラー原因の特定ではありません。これらは失敗 primitive の情報で、action／清理全体の時長、期待アプリ結果、連続 session 安全ではありません。後続清理は独立した有界 call を使い、pointer／key 清理失敗は自身の call field を `cleanupErrors` に保持し、主 call 証拠を置換しません。Scheduling／CPU／resolver の hard deadline や HTTP discovery の end-to-end deadline は証明しません。
+- CDP WebSocket primitive は、address 試行、upgrade、command write、notification、fragment、Ping/Pong で一つの単調 2500 ms transport deadline を共有します。原生 read／write は残り予算を使い、既存 byte／header／frame／message 上限も保持します。原生命令 write 前の deadline／設定失敗は `cdpRequestWriteAttempted=false`、試行済み write は部分送出の可能性を保持します。失敗 call は元エラーと `cdpCallTimeoutMs`、`cdpCallElapsedMs`、`cdpCallDeadlineExceeded` を記録し、最後の field は単調 deadline 到達の観測であり元エラー原因の特定ではありません。これらは失敗 primitive の情報で、action／清理全体の時長、期待アプリ結果、連続 session 安全ではありません。後続清理は独立した有界 call を使い、pointer／key 清理失敗は自身の call field を `cleanupErrors` に保持し、主 call 証拠を置換しません。Scheduling／CPU／resolver の hard deadline や多 primitive action 全体の上限は証明しません。
+- CDP HTTP JSON GET は address 試行、request write、header、Content-Length／chunked／EOF body read で一つの単調 deadline を共有します。原生 read／write は残り予算を使い、parse 成功も最終 deadline 検査を要求します。通常 request は 2500 ms、discovery は呼出元の単 request timeout を `/json/version` と `/json/list` へ独立適用し、全 port scan 共通期限ではありません。既存 16 MiB response 上限、status／framing 検査は不変です。HTTP 失敗は元エラーと `cdpHttpRequestWriteAttempted`、`cdpHttpTimeoutMs`、`cdpHttpElapsedMs`、`cdpHttpDeadlineExceeded` を保持し、最後の field は時刻観測であり原因特定ではありません。Write flag は原生 GET write 前に false、true は部分 network delivery の可能性であり WebSocket command やアプリ変化を意味しません。これらは一つの失敗 GET の情報で、discovery 全体、DOM action や検証済みアプリ結果ではありません。Deadline は scheduling、resolver、CPU 作業を中断せず、連続 session 安全を証明しません。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -230,6 +231,43 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.63 作業記録：
+
+- HTTP JSON discovery は既存 `CdpDeadline`／`CdpStream` を再利用し、各原生 read／write の固定 timeout を保持しません。Parse 成功後の最終検査も buffer read／JSON parse 後の予算消費を拒否します。元 HTTP エラーと response 上限は不変で、HTTP GET 試行／計時 field は WebSocket command／清理証拠と分離します。Production 参照がなくなった timeout connector wrapper を除去し、既存 closed-port test は deadline connector を直接呼びます。依存や MCP schema 変更はありません。
+- 最初の baseline resource gate は空き 5.53 GiB、project／build process 零を記録し、test 起動や process 終了は行いませんでした。資源回復後、実 baseline は空き 6.93 GiB、両計数零で開始しました。
+- Core 0.10.62 の遅延四 call は 500 ms 予算を超えて期待 JSON `{"ok":true}` を成功返却しました。有界の自有 peer は `GET /json/list HTTP/1.1` を独立観測し、六 part 全 write を確認し、peer エラーはありません。四 mode の適時対照は順に 106/103/105/104 ms で合格しました。有効 baseline は 1/5、22.69 秒後に終了 101 で、四失敗は共有 deadline 欠落を確認し、無効 fixture やアプリ操作失敗ではありません。
+
+- Core 0.10.63 の新規窄回帰七件はすべて合格し、50.28 秒後に終了 0 でした。開始時の空きは 6.75 GiB、project／build process は零です。遅延四 call は元の原生 timeout 10060、`cdpHttpRequestWriteAttempted=true`、`cdpHttpDeadlineExceeded=true` を保持して失敗しました。各 peer は GET を独立観測し、reply 未完了とエラー 10053 を保持しました。実 call と peer 送信 sample：
+
+| 遅延 HTTP mode | 設定予算 | 0.10.62 成功 call | 0.10.63 失敗 call | 0.10.63 peer 送信 part |
+| --- | --- | --- | --- | --- |
+| 分割 header | 500 ms | 804 ms | 515 ms | 4 |
+| Content-Length body | 500 ms | 804 ms | 514 ms | 5 |
+| Chunked body | 500 ms | 804 ms | 516 ms | 5 |
+| EOF body | 500 ms | 805 ms | 501 ms | 5 |
+
+- 修正後の適時対照は四 mode が 112/106/105/104 ms で合格しました。零予算 case は GET write 試行なし、非 blocking listener は accepted connection なしを独立観測しました。有界 HTTP-500 fixture は元エラーを `dom.find` Runtime evidence に保持し、HTTP write 試行、timeout 2500 ms、時長 1 ms、deadline 未到達を記録しました。WebSocket command 試行／call field は欠落を保持し、失敗 mapper／schema 変更は不要でした。
+- この窄回帰は HTTP delivery 試行、JSON parse と設定共有予算を検証します。送信 part は全受信を証明せず、GET 観測はアプリ操作や期待アプリ結果の独立検証ではありません。Browser HWND／取得、実遮蔽／最小化受入れ、独立前景／cursor sample は実行していません。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 55.06 秒後に終了 0 でした。最初の gate は空き 6.87 GiB、既存 build process 一件を記録して Clippy 起動を阻止し、実 run は空き 8.00 GiB、project／build process 零で開始しました。
+- 完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）は 147.33 秒後に終了 101、開始時は空き 7.80 GiB、project／build process 零でした。Core 392/397、実際の五失敗は以下の通りです。他 test の捕捉済み予定 unwind／poison panic は追加失敗ではありません。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 は合格し、原生 stdio は六寿命ケース合格を明示しました。Owned-worker integration は最終 receipt 前に失敗しました。HTTP 回帰失敗、条件緩和や結果置換の実測 replay はありません。
+- 失敗した core 五 test の前景 endpoint はすべて `104402658` を保持しました。Cursor sample は物理 pixel、UIA の中間 sample は fixture 清理前です。Native-control receipt に最終入力 tick はありません。
+
+| 失敗した実 test | 物理 cursor sample | 最終入力 tick sample |
+| --- | --- | --- |
+| `bg_input::live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus` | `(1279,719)` → `(1279,720)` | `337525750` → `337526515` |
+| `bg_input::live_windows11_occluded_and_minimized_acceptance_matrix` | `(1280,720)` → `(1279,720)` | `337526671` → `337526734` |
+| `isolated_desktop::owned_desktop_native_capture_and_semantic_probe` | `(1054,737)` → `(1280,720)` | 未記録 |
+| `uia_events::native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_result` | `(1279,719)` → `(1280,720)` → `(1280,720)` | `337569125` → `337569406` → `337569421` |
+| `uia_events::native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session` | `(1280,720)` → `(1279,720)` → `(1279,720)` | `337569421` → `337571468` → `337571468` |
+
+- 最初の背景 input test は `bg_input.rs:2365` の screenshot 前後 snapshot 一致 assertion で失敗し、後続 capture／session assertion は未実行です。この run は最初の click 失敗ではありません。遮蔽 matrix は最初の capture 後、`bg_input.rs:2683` で失敗し、後続 click／最小化ケースは未実行です。同じ元 PNG は 304×232、282,112 RGBA byte、中心 RGB `[20,200,20]` に decode され、報告寸法と期待緑中心が一致しました。原生証拠は信頼できる WGC、readback／delivery 完了、wake／状態変化なし、前景保持／cursor 非保持を保持し、freshness／厳密 session／実アプリ受入れは false です。
+- UIA provider fixture は property event、独立した期待 name 読取り、handler 除去を観測後、session assertion に失敗しました。Native wait は matched wakeup 一回、periodic recheck 一回、unrelated wakeup 一回、stop／TTL 取消と handler 除去を観測しましたが、session assertion は失敗しました。これらは連続 session 安全を証明しません。
+- Native-control probe は `invoke.route=uia-semantic`、`dispatched=true`、`verified=false` を返し、先行 assertion は自有 fixture の期待 title、visual change、`expectedMarkerResultVerified=true` を確認しました。両原生 capture は WGC item 非正寸法後、信頼できる `print-window` を使用しました。所有 desktop は確認済みですが、`productionIsolatedProxyExercised=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` で、cursor assertion が `control_tests.rs:289` で失敗しました。清理は `closed=true`、Job 活動 process 零、`desktopHandleClosed=true`、`desktopObjectDestroyed=null` を独立報告しました。この有界 fixture は production isolation proxy 受入れではありません。
+- 所有 explicit-wake receipt は `resultOk=true`、最小化 `true→false`、`wakeZOrderBoundary=absolute_bottom` を観測しました。WGC 非正寸法後、`print-window` readback／delivery が完了し、同じ PNG は 450×275、緑 marker 12,420 pixel に decode されました。独立前景は `104402658`、cursor は `(1280,719)→(1279,719)`、tick は `337575578→337575718` です。親 cursor 保持は false、Worker 原生前景／cursor sample は未知、`backgroundSafe=false` で、cursor assertion が `owned_worker.rs:1508` で失敗しました。後続の意図的拒否 wake case と最終 `owned-worker-ipc-acceptance` ready／desktop／exit／I/O receipt は未実行／未生成で、freshness／厳密 session／実アプリ受入れは false です。
+- Test 後 `2026-12-13T03:51:28.1997652+09:00` の process sample は空き 8.37 GiB、project target／build process 零を記録し、process 終了操作は行いませんでした。これは欠けた owned-worker 寿命 receipt を置換しません。Cursor 変化の原因は未確定で、本 round は過去の記録済み実測失敗を修復しません。
+- Debug workspace build（`-j 1`）は 4.91 秒後に終了 0、開始時は空き 7.34 GiB、project／build process 零でした。実 executable 四 artifact の Cargo package ID はすべて `#0.10.63` で終わり、packaging、release、tag 作成やインストール済み MCP 置換は行いませんでした。
+- 文書更新後、確認済み 0.10.63 debug dev executable で只読 `workspace-check` と `publication-check` を直列実行し、両方終了 0、`ok=true`、`issueCount=0` でした。
 
 2026-12-13（Asia/Tokyo）の 0.10.62 作業記録：
 

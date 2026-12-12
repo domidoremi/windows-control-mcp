@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.62`。
+Cargo 工作区版本：`0.10.63`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -74,7 +74,8 @@ Cargo 工作区版本：`0.10.62`。
 
 - CDP `click`、`rightClick`、`doubleClick`、`longPress`、`drag` 必须仅跟踪本动作已确认或可能写入的按钮按下、最后指针位置及 `clickCount`。左／右／中键按住掩码为 `1`／`2`／`4`，释放使用 `buttons=0`；明确的命令写入前失败不得创建待释放按钮或更新其位置。主序列失败时，使用保留位置、原按钮及 `clickCount` 至多尝试一次释放，不得继续拖拽／双击、请求聚焦或采用系统输入。既有清理字段与原始错误、主派发计数分开；`pendingReleaseCount=0` 仅表示没有未确认的释放，不表示独立验证了输入状态，仍保持 `inputStateVerified=false`、`verified=false`。时长、步数及默认按钮行为不变。
 
-- 每个 CDP WebSocket 原语在地址尝试、升级握手、命令写入、通知、分片及 Ping/Pong 间共享一个单调 2500 ms 传输截止时间。底层读写使用剩余预算，既有字节、header、frame、message 上限仍生效；底层命令写入前的截止／配置失败返回 `cdpRequestWriteAttempted=false`，已尝试写入仍允许部分派发。失败调用证据保留原始错误，并添加 `cdpCallTimeoutMs`、`cdpCallElapsedMs`、`cdpCallDeadlineExceeded`；最后一项仅记录单调截止是否到达，不认定原始错误的原因。这些字段表示失败原语，不表示整个动作／清理耗时、预期应用结果或持续会话安全；后续清理使用独立有界调用，失败的指针／键盘清理在 `cleanupErrors` 内保留自身调用字段，不覆盖主调用证据。本策略不构成调度／CPU／地址解析的硬截止，也不证明 HTTP 发现具有端到端截止时间。
+- 每个 CDP WebSocket 原语在地址尝试、升级握手、命令写入、通知、分片及 Ping/Pong 间共享一个单调 2500 ms 传输截止时间。底层读写使用剩余预算，既有字节、header、frame、message 上限仍生效；底层命令写入前的截止／配置失败返回 `cdpRequestWriteAttempted=false`，已尝试写入仍允许部分派发。失败调用证据保留原始错误，并添加 `cdpCallTimeoutMs`、`cdpCallElapsedMs`、`cdpCallDeadlineExceeded`；最后一项仅记录单调截止是否到达，不认定原始错误的原因。这些字段表示失败原语，不表示整个动作／清理耗时、预期应用结果或持续会话安全；后续清理使用独立有界调用，失败的指针／键盘清理在 `cleanupErrors` 内保留自身调用字段，不覆盖主调用证据。本策略不构成调度／CPU／地址解析的硬截止，也不限制整个多原语动作。
+- 每个 CDP HTTP JSON GET 在地址尝试、请求写入、header 及 Content-Length／chunked／EOF body 读取间共享一个单调截止时间。底层读写使用剩余预算，解析成功也必须通过最终截止检查；普通请求为 2500 ms，发现对 `/json/version` 和 `/json/list` 分别使用调用方提供的单请求超时，不是一次全端口扫描的总截止。既有 16 MiB 响应上限、状态码及 framing 检查不变。HTTP 失败保留原始错误以及 `cdpHttpRequestWriteAttempted`、`cdpHttpTimeoutMs`、`cdpHttpElapsedMs`、`cdpHttpDeadlineExceeded`，最后一项仅观测时钟，不认定错误原因。写入标志在底层 GET 写入前为 false；true 允许部分网络交付，不表示发生了 WebSocket 命令或应用变更。这些字段描述一次失败 GET，不表示完整发现扫描、DOM 动作或已验证的应用结果；截止不会中断调度、地址解析或 CPU 工作，也不证明持续会话安全。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -230,6 +231,43 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.63 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- HTTP JSON 发现现在复用既有 `CdpDeadline`／`CdpStream`，不再为每次底层读写保留固定超时；解析成功后的最终检查也会拒绝缓冲读取／JSON 解析后耗尽预算的结果。原始 HTTP 错误、响应上限不变，HTTP GET 尝试／计时字段与 WebSocket 命令／清理证据分离。删除已失去生产引用的 timeout connector wrapper，既有关闭端口测试直接使用 deadline connector；没有依赖或 MCP schema 变化。
+- 首次基线资源门控记录可用内存 5.53 GiB、项目／构建进程均为零，没有启动测试，也没有终止进程；资源回升后，实际基线以 6.93 GiB、两类计数均为零开始。
+- Core 0.10.62 的四个迟到调用均超过 500 ms 预算成功返回预期 `{"ok":true}`。有限的自有 peer 独立观察到 `GET /json/list HTTP/1.1`，确认写入全部六个分段且无 peer 错误；四种模式的及时对照分别在 106/103/105/104 ms 通过。有效基线为 1/5，在 22.69 秒后退出 101；四项失败确认共享截止时间缺失，不是无效夹具或应用交互失败。
+
+- Core 0.10.63 的七项新增窄回归全部通过，在 50.28 秒后退出 0，开始时可用内存 6.75 GiB、项目／构建进程均为零。四个迟到调用均失败，保留原生超时错误 10060、`cdpHttpRequestWriteAttempted=true`、`cdpHttpDeadlineExceeded=true`；各 peer 独立观察到 GET，未完成回复并保留错误 10053。实际调用及 peer 发送样本如下：
+
+| 迟到 HTTP 模式 | 配置预算 | 0.10.62 成功调用 | 0.10.63 失败调用 | 0.10.63 peer 已发分段 |
+| --- | --- | --- | --- | --- |
+| 分段 header | 500 ms | 804 ms | 515 ms | 4 |
+| Content-Length body | 500 ms | 804 ms | 514 ms | 5 |
+| Chunked body | 500 ms | 804 ms | 516 ms | 5 |
+| EOF body | 500 ms | 805 ms | 501 ms | 5 |
+
+- 修正后的及时对照四种模式分别在 112/106/105/104 ms 通过；零预算案例没有 GET 写入尝试，非阻塞 listener 独立观察到没有已接受连接。有限 HTTP-500 夹具在 `dom.find` Runtime evidence 保留原始错误，记录 HTTP 写入已尝试、超时 2500 ms、耗时 1 ms、截止未到达，WebSocket 命令尝试／调用字段仍缺省；无需失败 mapper 或 schema 变化。
+- 本窄回归验证 HTTP 交付尝试计数、JSON 解析和配置的共享预算。已发送分段不证明全部已接收，已观察到 GET 不等于应用交互或独立验证了预期应用结果；这些夹具没有执行浏览器 HWND／采集、真实遮挡／最小化验收或独立前台／光标采样。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 55.06 秒后退出 0；首次门控记录 6.87 GiB 及一个既有构建进程，未启动 Clippy，实际运行开始时为 8.00 GiB、项目／构建进程均为零。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）在 147.33 秒后退出 101，开始时为 7.80 GiB、项目／构建进程均为零。Core 392/397，五项实际失败如下；其他测试中被捕获的预期 unwind／poison panic 不计为额外失败。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 通过，原生 stdio 明确报告六项生命周期案例通过；owned-worker integration 在最终收据前失败。HTTP 回归没有失败，未降低条件，也未重放实测替换结果。
+- 五项失败的 core 测试所记录的前台端点均保持 `104402658`。光标样本为物理像素，UIA 中间样本为夹具清理前；native-control 收据没有记录最近输入 tick。
+
+| 失败的真实测试 | 物理光标样本 | 最近输入 tick 样本 |
+| --- | --- | --- |
+| `bg_input::live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus` | `(1279,719)` → `(1279,720)` | `337525750` → `337526515` |
+| `bg_input::live_windows11_occluded_and_minimized_acceptance_matrix` | `(1280,720)` → `(1279,720)` | `337526671` → `337526734` |
+| `isolated_desktop::owned_desktop_native_capture_and_semantic_probe` | `(1054,737)` → `(1280,720)` | 未记录 |
+| `uia_events::native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_result` | `(1279,719)` → `(1280,720)` → `(1280,720)` | `337569125` → `337569406` → `337569421` |
+| `uia_events::native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session` | `(1280,720)` → `(1279,720)` → `(1279,720)` | `337569421` → `337571468` → `337571468` |
+
+- 首项后台输入测试在 `bg_input.rs:2365` 的截图前后快照相等断言失败，后续采集／会话断言未执行，本次不是首次点击失败。遮挡 matrix 在 `bg_input.rs:2683` 的首次采集后失败，后续点击／最小化案例未执行。同次原始 PNG 解码为 304×232、282,112 RGBA 字节，中心 RGB `[20,200,20]`，报告尺寸及预期绿色中心一致。原生证据保留可靠 WGC、回读／交付完成、无唤醒／状态变化、前台保持和光标未保持；新帧／严格会话／真实应用验收仍为 false。
+- UIA provider 夹具已观察到属性事件、独立读取预期名称并移除 handler，随后会话断言失败。Native wait 观察到一次匹配唤醒、一次周期重查、一次无关唤醒，以及 stop／TTL 取消和 handler 移除，但会话断言失败；这些观测不证明持续会话安全。
+- Native-control probe 返回 `invoke.route=uia-semantic`、`dispatched=true`、`verified=false`，此前断言确认受控夹具的预期标题、视觉变化及 `expectedMarkerResultVerified=true`。两次原生采集均在 WGC 报告 item 尺寸非正值后使用可靠 `print-window`；自有桌面已验证，但 `productionIsolatedProxyExercised=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false`，光标断言在 `control_tests.rs:289` 失败。其清理独立报告 `closed=true`、Job 活动进程零、`desktopHandleClosed=true`，`desktopObjectDestroyed=null`；此有界夹具不是生产隔离代理验收。
+- 自有显式唤醒收据返回 `resultOk=true`，最小化状态 `true→false`，观察到 `wakeZOrderBoundary=absolute_bottom`；WGC 报告尺寸非正值后，`print-window` 回读／交付完成，同次 PNG 解码为 450×275、12,420 个绿色标记像素。独立前台保持 `104402658`，光标为 `(1280,719)→(1279,719)`，tick 为 `337575578→337575718`。父级光标保持为 false，Worker 原生前台／光标样本仍未知，`backgroundSafe=false`；光标断言在 `owned_worker.rs:1508` 失败，后续故意拒绝唤醒案例及最终 `owned-worker-ipc-acceptance` ready／desktop／exit／I/O 收据未执行／产生，新帧／严格会话／真实应用验收仍为 false。
+- 测试后 `2026-12-13T03:51:28.1997652+09:00` 的进程采样记录可用内存 8.37 GiB、项目 target／构建进程均为零，没有终止进程；这不能替代缺失的 owned-worker 生命周期收据。光标变化原因仍未确定，本轮不修复此前已记录的实测失败。
+- Debug workspace build（`-j 1`）在 4.91 秒后退出 0，开始时为 7.34 GiB、项目／构建进程均为零；四个实际可执行产物的 Cargo 包标识均以 `#0.10.63` 结尾。没有打包、发布、创建 tag 或替换已安装 MCP。
+- 文档更新后使用已核验的 0.10.63 debug dev 可执行文件串行运行只读 `workspace-check` 和 `publication-check`，两项均退出 0、`ok=true`、`issueCount=0`。
 
 0.10.62 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
