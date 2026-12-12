@@ -2825,6 +2825,42 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn image_region_validation_wait_does_not_verify_presence_or_absence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["image_present", "image_absent"] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition": condition, "timeoutMs": 50, "intervalMs": 50,
+                "query": {
+                    "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+                    "region": null, "templateBase64": "!",
+                }
+            }));
+            let evidence = &result["evidence"];
+            println!("image-region-wait-probe={}", json!({
+                "condition": condition, "ok": result["ok"], "error": result["error"],
+                "evidence": evidence,
+            }));
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(evidence["degradedReason"], json!("image_region_invalid"));
+            assert_eq!(evidence["inputPath"], json!("$.query.region"));
+            assert_eq!(evidence["route"], json!("none"));
+            assert_eq!(evidence["attempts"], json!(1));
+            for key in [
+                "regionValidated", "captureAttempted", "captureProduced", "templatePngDecodeAttempted",
+                "minimizedWakeAttempted", "dispatched", "observationCompleted", "matched",
+                "conditionVerified", "verified",
+            ] {
+                assert_eq!(evidence[key], json!(false), "{key}");
+            }
+            assert!(evidence.get("templatePngStage").is_none());
+            assert!(!result.contains_key("data"));
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
     #[test]
     fn wait_for_conditions_do_not_verify_the_cause_of_an_observed_result() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());

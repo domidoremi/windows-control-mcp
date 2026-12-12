@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 
 #[cfg(windows)]
 use crate::providers::screenshot::{
-    CaptureOptions, capture_window_rgba_with_options, mark_capture_not_attempted,
+    CaptureOptions, capture_window_rgba_with_options,
 };
+use crate::providers::screenshot::mark_capture_not_attempted;
 #[cfg(windows)]
 use crate::providers::window::SessionObservation;
 use crate::providers::{ProviderError, bounds_object};
@@ -685,16 +686,51 @@ pub fn compute_frame_diff(
     }
 }
 
-fn parse_region(query: &JsonObject) -> Option<(u32, u32, u32, u32)> {
-    let reg = query.get("region").and_then(Value::as_object)?;
-    let left = reg.get("left").and_then(Value::as_u64)? as u32;
-    let top = reg.get("top").and_then(Value::as_u64)? as u32;
-    let width = reg.get("width").and_then(Value::as_u64)? as u32;
-    let height = reg.get("height").and_then(Value::as_u64)? as u32;
-    if width == 0 || height == 0 {
-        return None;
+fn parse_region(
+    query: &JsonObject,
+) -> Result<Option<(u32, u32, u32, u32)>, ProviderError> {
+    let Some(value) = query.get("region") else {
+        return Ok(None);
+    };
+    let region = value.as_object().ok_or_else(|| {
+        image_region_validation_error(
+            "$.query.region",
+            "query.region must be an object with left, top, width and height.",
+        )
+    })?;
+    let read = |field: &str, minimum: u32| -> Result<u32, ProviderError> {
+        region.get(field)
+            .and_then(Value::as_u64)
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| *number >= minimum)
+            .ok_or_else(|| image_region_validation_error(
+                &format!("$.query.region.{field}"),
+                format!("query.region.{field} must be an integer between {minimum} and {}.", u32::MAX),
+            ))
+    };
+    Ok(Some((read("left", 0)?, read("top", 0)?, read("width", 1)?, read("height", 1)?)))
+}
+
+fn image_region_validation_error(
+    input_path: &str,
+    message: impl Into<String>,
+) -> ProviderError {
+    let mut error = validation_error(message);
+    error.payload.insert("inputPath".to_string(), json!(input_path));
+    error.payload.insert("degradedReason".to_string(), json!("image_region_invalid"));
+    error.payload.insert("regionValidationAttempted".to_string(), json!(true));
+    error.payload.insert("regionValidated".to_string(), json!(false));
+    error.payload.insert("route".to_string(), json!("none"));
+    error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+    for key in [
+        "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+        "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+        "observationCompleted", "intrusiveFallbackRequired",
+    ] {
+        error.payload.insert(key.to_string(), json!(false));
     }
-    Some((left, top, width, height))
+    mark_capture_not_attempted(&mut error.payload);
+    error
 }
 
 fn validation_error(message: impl Into<String>) -> ProviderError {
@@ -758,7 +794,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         .and_then(Value::as_f64)
         .unwrap_or(0.90)
         .clamp(0.1, 1.0);
-    let region = parse_region(query);
+    let region = parse_region(query)?;
     let template = decode_template_from_query(query).map_err(|mut error| {
         mark_capture_not_attempted(&mut error.payload);
         error.payload.insert("verified".to_string(), json!(false));
@@ -1311,6 +1347,152 @@ mod tests {
         assert_eq!(missing.payload["templatePngReadAttempted"], json!(false));
         assert_eq!(missing.payload["templatePngValidationAttempted"], json!(false));
         assert!(!path.exists());
+    }
+
+    fn assert_image_region_rejection(error: &ProviderError, input_path: &str) {
+        assert_eq!(error.code, "validation_failed");
+        assert_eq!(error.payload["inputPath"], json!(input_path));
+        assert_eq!(error.payload["degradedReason"], json!("image_region_invalid"));
+        assert_eq!(error.payload["regionValidationAttempted"], json!(true));
+        assert_eq!(error.payload["regionValidated"], json!(false));
+        assert_eq!(error.payload["route"], json!("none"));
+        assert_eq!(error.payload["captureRoute"], json!("none"));
+        assert_eq!(error.payload["observationStatus"], json!("unavailable"));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+            "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+            "observationCompleted", "intrusiveFallbackRequired",
+        ] {
+            assert_eq!(error.payload[key], json!(false), "{key}: {error:?}");
+        }
+        assert!(!error.payload.contains_key("templatePngStage"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_region_validation_rejects_malformed_input_before_template_decode() {
+        let cases = [
+            ("null", json!(null), "$.query.region"),
+            ("array", json!([]), "$.query.region"),
+            ("string", json!("region"), "$.query.region"),
+            ("boolean", json!(true), "$.query.region"),
+            ("empty", json!({}), "$.query.region.left"),
+            ("negative-left", json!({"left": -1, "top": 0, "width": 2, "height": 2}), "$.query.region.left"),
+            ("fractional-height", json!({"left": 0, "top": 0, "width": 2, "height": 1.5}), "$.query.region.height"),
+            ("missing-height", json!({"left": 0, "top": 0, "width": 2}), "$.query.region.height"),
+            ("string-width", json!({"left": 0, "top": 0, "width": "2", "height": 2}), "$.query.region.width"),
+        ];
+        for (case, region, input_path) in &cases {
+            let query = json!({
+                "windowHandleHash": "not-a-window",
+                "minimizedStrategy": "background_wake",
+                "templateBase64": "!",
+                "region": region,
+            }).as_object().unwrap().clone();
+            let error = image_find_in_window_dispatch(&query).unwrap_err();
+            println!("image-region-validation-probe={}", json!({
+                "case": case,
+                "regionRejected": error.payload.get("degradedReason") == Some(&json!("image_region_invalid")),
+                "code": error.code, "message": error.message,
+                "inputPath": error.payload.get("inputPath"),
+                "templatePngStage": error.payload.get("templatePngStage"),
+                "captureAttempted": error.payload.get("captureAttempted"),
+                "minimizedWakeAttempted": error.payload.get("minimizedWakeAttempted"),
+            }));
+            assert_image_region_rejection(&error, input_path);
+        }
+    }
+
+    #[test]
+    fn image_region_validation_rejects_wrapped_coordinates_instead_of_matching() {
+        for field in ["left", "top", "width", "height"] {
+            for number in [u64::from(u32::MAX) + 1, u64::MAX] {
+                let mut region = json!({"left": 0, "top": 0, "width": 2, "height": 2});
+                region[field] = json!(number);
+                let query = json!({"region": region}).as_object().unwrap().clone();
+                let error = parse_region(&query).unwrap_err();
+                println!("image-region-wrapped-probe={}", json!({
+                    "field": field, "requested": number, "code": error.code,
+                    "inputPath": error.payload.get("inputPath"),
+                    "captureAttempted": error.payload.get("captureAttempted"),
+                }));
+                assert_image_region_rejection(&error, &format!("$.query.region.{field}"));
+            }
+        }
+    }
+
+    #[test]
+    fn image_region_validation_rejects_zero_extent_instead_of_full_frame_matching() {
+        for field in ["width", "height"] {
+            let mut region = json!({"left": 0, "top": 0, "width": 2, "height": 2});
+            region[field] = json!(0);
+            let query = json!({"region": region}).as_object().unwrap().clone();
+            let error = parse_region(&query).unwrap_err();
+            println!("image-region-zero-probe={}", json!({
+                "field": field, "code": error.code, "inputPath": error.payload.get("inputPath"),
+                "captureAttempted": error.payload.get("captureAttempted"),
+            }));
+            assert_image_region_rejection(&error, &format!("$.query.region.{field}"));
+        }
+    }
+
+    #[test]
+    fn image_region_validation_keeps_omitted_and_valid_region_search() {
+        assert_eq!(parse_region(&JsonObject::new()).unwrap(), None);
+        let query = json!({"region": {"left": 2, "top": 1, "width": 6, "height": 6}})
+            .as_object().unwrap().clone();
+        let region = parse_region(&query).unwrap();
+        assert_eq!(region, Some((2, 1, 6, 6)));
+        let mut frame = make_solid(8, 8, [0, 0, 0, 255]);
+        let template = make_solid(2, 2, [220, 30, 40, 255]);
+        blit(&mut frame, 8, 4, 3, &template, 2, 2);
+        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).unwrap();
+        assert_eq!((matched.left, matched.top, matched.score), (4, 3, 1.0));
+        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, Some((0, 0, 2, 2))).is_none());
+    }
+
+    #[test]
+    fn image_region_validation_keeps_u32_boundary_and_frame_intersection() {
+        let mut frame = make_solid(8, 8, [0, 0, 0, 255]);
+        let template = make_solid(2, 2, [220, 30, 40, 255]);
+        blit(&mut frame, 8, 4, 3, &template, 2, 2);
+        let query = json!({"region": {"left": 4, "top": 3, "width": u32::MAX, "height": u32::MAX}})
+            .as_object().unwrap().clone();
+        let region = parse_region(&query).unwrap();
+        assert_eq!(region, Some((4, 3, u32::MAX, u32::MAX)));
+        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).unwrap();
+        assert_eq!((matched.left, matched.top, matched.score), (4, 3, 1.0));
+        let query = json!({"region": {"left": u32::MAX, "top": u32::MAX, "width": 1, "height": 1}})
+            .as_object().unwrap().clone();
+        let region = parse_region(&query).unwrap();
+        assert_eq!(region, Some((u32::MAX, u32::MAX, 1, 1)));
+        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_region_validation_preserves_required_target_strategy_and_template_order() {
+        let mut query = json!({
+            "windowHandleHash": "", "minimizedStrategy": "restore",
+            "region": null, "templateBase64": "!",
+        }).as_object().unwrap().clone();
+        let error = image_find_in_window_dispatch(&query).unwrap_err();
+        assert!(error.message.contains("query.windowHandleHash"));
+        assert_eq!(error.payload["captureAttempted"], json!(false));
+        assert!(!error.payload.contains_key("regionValidationAttempted"));
+        query.insert("windowHandleHash".to_string(), json!("not-a-window"));
+        let error = image_find_in_window_dispatch(&query).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], json!("minimized_strategy_invalid"));
+        assert_eq!(error.payload["captureAttempted"], json!(false));
+        assert!(!error.payload.contains_key("regionValidationAttempted"));
+        query.insert("minimizedStrategy".to_string(), json!("report_only"));
+        query.insert("region".to_string(), json!({"left": 0, "top": 0, "width": 2, "height": 2}));
+        let error = image_find_in_window_dispatch(&query).unwrap_err();
+        assert_eq!(error.payload["templatePngStage"], json!("base64_decode"));
+        assert_eq!(error.payload["captureAttempted"], json!(false));
+        assert!(!error.payload.contains_key("regionValidationAttempted"));
     }
 
     #[test]

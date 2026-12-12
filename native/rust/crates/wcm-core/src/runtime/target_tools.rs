@@ -215,6 +215,8 @@ impl Runtime {
                     Err(err) => {
                         let next_action = if err.payload.contains_key("templatePngStage") {
                             "Inspect templatePngStage and the original error; verify the input path/encoding and provide a complete PNG within its byte budgets."
+                        } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_region_invalid") {
+                            "Correct query.region: left/top must be nonnegative u32 integers and width/height positive u32 integers; no template read, matching or capture was attempted."
                         } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_strategy_invalid") {
                             "Set query.minimizedStrategy to report_only (default) or explicitly allow background_wake; no template read or capture was attempted."
                         } else {
@@ -1625,6 +1627,43 @@ mod tests {
             assert!(!result.contains_key("data"));
         }
         assert!(!missing.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_region_validation_runtime_retains_repair_hint_without_storing_a_target() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let result = runtime.run_tool("target.resolve", &json!({
+            "kind": "image", "query": {
+                "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+                "region": {"left": 4294967296u64, "top": 0, "width": 2, "height": 2},
+                "templateBase64": "!",
+            }
+        }));
+        let evidence = &result["evidence"];
+        println!("image-region-runtime-probe={}", json!({
+            "ok": result["ok"], "error": result["error"], "evidence": evidence,
+            "targetStored": !runtime.state.read().unwrap().targets.is_empty(),
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("validation_failed"));
+        assert_eq!(evidence["degradedReason"], json!("image_region_invalid"));
+        assert_eq!(evidence["inputPath"], json!("$.query.region.left"));
+        assert_eq!(evidence["regionValidationAttempted"], json!(true));
+        assert_eq!(evidence["regionValidated"], json!(false));
+        assert_eq!(evidence["route"], json!("none"));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
+            "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+        ] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        let hint = result["error"]["nextAction"].as_str().unwrap();
+        assert!(hint.contains("Correct query.region"));
+        assert!(!hint.contains("lower minScore"));
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+        assert!(!result.contains_key("data"));
     }
 
     #[test]

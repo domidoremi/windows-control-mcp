@@ -931,6 +931,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn image_region_validation_automation_step_skips_action() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let result = runtime.run_tool("automation.step", &json!({
+            "resolve": {
+                "kind": "image", "query": {
+                    "windowHandleHash": "not-a-window", "templateBase64": "!",
+                    "minimizedStrategy": "background_wake",
+                    "region": {"left": 0, "top": 0, "width": 0, "height": 2},
+                }
+            },
+            "action": {"type": "click"},
+        }));
+        let evidence = &result["evidence"];
+        let resolve = &evidence["resolveResult"];
+        println!("image-region-automation-probe={}", json!({
+            "ok": result["ok"], "error": result["error"],
+            "failedStep": evidence["failedStep"], "actionAttempted": evidence["actionAttempted"],
+            "dispatched": evidence["dispatched"], "resolveResult": resolve,
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("validation_failed"));
+        assert_eq!(evidence["failedStep"], json!("target.resolve"));
+        assert_eq!(evidence["actionAttempted"], json!(false));
+        assert_eq!(evidence["dispatched"], json!(false));
+        assert!(evidence.get("actionResult").is_none());
+        assert_eq!(resolve["error"]["code"], json!("validation_failed"));
+        assert_eq!(resolve["evidence"]["degradedReason"], json!("image_region_invalid"));
+        assert_eq!(resolve["evidence"]["inputPath"], json!("$.query.region.width"));
+        for key in ["regionValidated", "captureAttempted", "templatePngDecodeAttempted", "minimizedWakeAttempted", "verified"] {
+            assert_eq!(resolve["evidence"][key], json!(false), "{key}");
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn automation_step_invalid_image_strategy_skips_action() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let result = runtime.run_tool("automation.step", &json!({
