@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.40`。
+Cargo 工作区版本：`0.10.41`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -84,6 +84,7 @@ Cargo 工作区版本：`0.10.40`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
+- 原生 UIA 的 `query.index` 为匹配项的零基索引，仅缺省时使用默认值 0。`1` 与 `1.0` 必须选择相同索引，显式值必须是可由宿主 `usize` 表示的非负整数。非法值在 COM 初始化／窗口查找前返回 `validation_failed`，保留 `inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、已访问节点 0 及未采集／投递／验证证据。standard 保留原始 `requestedIndex`，summary 保留类型并按既有规则将数组转换为 `requestedIndexCount`。规范化后的 `requestedIndex` 在成功及初始化／查找失败中保持，`target.resolve(kind="uia")` 将成功值同步到 data／evidence。共享 query Schema 保持开放，其他路由不新增索引语义，遍历上限保持不变；保留索引不验证应用结果。
 - `observe.waitFor.timeoutMs`、`intervalMs`、`eventFallbackMs` 与 `channelThreshold` 使用整数 Schema，范围与默认值保持不变。`100.0` 等数值为整数的 JSON 必须保留原值，仅缺省字段使用默认值。非整数值、null、错误类型或越界设置在等待／采集前返回 `validation_failed`，不得截断、夹取或改用默认值。原生 `eventFallbackMs` 仍要求不小于 `intervalMs`；`minChangeRatio` 保持小数比例。
 - `observe.start.ttlMs` 使用整数 Schema，范围为 1000–1800000 ms，仅缺省时使用默认值 300000 ms。`1000.0` 等整值 JSON 必须保留请求寿命。小数、错误类型及越界值在窗口枚举、原生订阅和会话存储前返回 `validation_failed`；拒绝保留 `inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` 及未采集／投递／验证阶段。
 - `window.list.limit` 使用整数 Schema，范围为 1–200，仅缺省时使用默认值 50。`1.0` 等整值 JSON 保留请求枚举预算；显式非法值在枚举前返回 `validation_failed`，保留 `inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未采集／投递／验证阶段及 `visualChangeObserved=null`。成功结果将原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` 同步到 data 与 evidence，summary 响应保留这些标量。枚举完成不验证应用结果，必须保留 `dispatched=false`、`verified=false`；失败或截断不得证明窗口不存在。
@@ -211,7 +212,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
-0.10.40 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+0.10.41 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- Workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；`workspace-check`、`publication-check` 均为 `issueCount=0`。锁文件仅变更五个工作区包版本。未打包或发布。
+- 修复前两项 core 回归及一项 MCP 拒绝回归退出 101：`query.index:1.0` 选择 0，null 进入查找并返回 `target_not_found` 而非 `validation_failed`。修复后 focused core `2/2`、MCP `2/2` 通过；完整运行中的新增 smoke 保留回归也通过。覆盖整数／整值浮点选择、宿主大小边界及拒绝证据，未修改生产捕获、物理光标采样或原有严格会话断言。
+- 完整串行 workspace run 退出 101：core `329/333`（4 项原生失败）、MCP `28/28`、agent `8/8`、dev `4/4`、smoke `19/19`。Owned-worker IPC 最终光标断言也失败；受控 MCP stdio lifecycle 六项通过。未重试原生用例或放宽断言以取得通过。
+- 后台动作综合用例在 `bg_input.rs:2233` 的首次 click 断言失败：三次消息尝试／确认和已完成序列保留 `dispatched=true`、`cursorPreserved=false`、`backgroundSafe=false`、前台保持、`verified=false`、`visualChangeObserved=null`。该 payload 未记录精确光标端点，后续动作阶段未到达。遮挡／最小化矩阵在 `bg_input.rs:2602`、目标像素解码前失败：光标 `(1129,715)` 到 `(1129,716)`，前台 `10617728` 保持，last-input ticks `278915796` 到 `278916671`；未到最小化阶段。
+- 自有桌面原生探针独立验证预期标题及红／绿 marker 各 12,599 像素，清理记录关闭、Job 活跃进程 0、native／cleanup failure 均为 null。最终 `control_tests.rs:289` 严格光标断言失败：`(1130,715)` 到 `(1130,716)`，前台保持。原生 UIA 属性事件／名称读回和 native-wait 本次通过；这些样本不归因或修复历史失败。
+- OCR 观察到 `text="H ELLO"`、命中 1、语言 `zh-Hans-CN`，WGC 帧为 `344×152`／209,152 RGBA bytes，识别／结果完成。`ocr.rs:1004` 断言保留 `cursorPreserved=false`、`backgroundSafe=false` 和前台保持，未记录精确光标端点。OCR 清理为两次尝试／确认、WGC 为五次，`resourceReleaseVerified=false`。后续 bounds 断言未到达，观察到识别不等于严格 OCR 验收通过。
+- IPC 稳定帧原始 PNG 均解码为 `450×275`／495,000 RGBA bytes，哈希均为 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`。RGBA 一致，RGB 阈值 1／alpha 差异为 0，变化 bounds／首像素为 null，原生未变化标记一致。父级光标保持为前帧 false、后帧 true，Worker 安全未知且 `backgroundSafe=false`。最终 `owned_worker.rs:1334` 光标断言失败：`(1129,715)` 到 `(1129,716)`，前台 `10617728` 保持；标题／红绿 marker 各 12,599 像素及 Worker 退出／I/O 释放已独立观察。
+- IPC 只读拒绝保留零投递、值／ListBox `[2,2]` 保持、RGBA／哈希 `ed4ed0a35bed88419aa22678853c3d923641d8ca616c5d76c35bb1dd2dc15462` 一致、RGB 差异 0、null bounds 及父级端点保持，未提升未知 Worker 安全。Scroll 保留两次尝试／确认，独立验证预期 ListBox `0→2` 方向，Provider `verified=false`。隔离唤醒恢复目标并独立确认绝对底部，但 `wakeForegroundPreserved=null` 阻止捕获，attempt／production 为 false，`windowStateChanged=true`。刻意非底部放置保留失败读回／状态变化；后续独立捕获建立新基线。`systemInputDispatched=false`、`desktopSwitchAttempted=false` 和严格会话／真实应用／新鲜度验收 false 必须保持。
+- Core smoke `11/11` 使用显式 debug `--server-bin`、实际版本 0.10.41 通过，保留 `limit:5.0` 预算／count 5 和未完成枚举／非法 limit 证据。Win32 smoke `13/13` 的功能检查使用实际版本 0.10.41 通过：两张限定目标 WGC 帧均为 `432×266`／459,648 RGBA bytes，预算 67,108,864 bytes；marker 尺寸及每帧全部 35 项共享 data／evidence 字段独立一致。两次 UIA 查找均保留 data／evidence `requestedIndex=0`、访问节点 3、完成／found 状态。非零索引的真实窗口选择未单独实测。
+- UIA Invoke 保留一次尝试／确认、`dispatched=true`、生产 `verified=false`、`visualChangeObserved=null`；新 `Name="Smoke Invoked"` 及 5,329 个蓝转绿像素独立验证合成预期结果。两次 smoke 捕获均保留 `cursorPreserved=false`、`backgroundSafe=false`、`sessionObservationReason="user_session_changed_during_operation"`，前台保持且窗口状态未变化。查找／Invoke 的端点保持不得覆盖捕获不安全样本。PrintWindow fallback 为 false，每帧清理为五次尝试／确认、`resourceReleaseVerified=false`。功能 smoke 通过不等于严格无打扰验收通过。
+- Core 和 Win32 MCP PID 14060、60128 自然退出 0，夹具 PID 55192 终止后观察到退出 1；退出／I/O 释放均已观察。三 PID、两 PNG 及自有临时 runtime 独立确认不存在。完整 tests 后／debug build 前可用内存 8.41 GiB、Win32 smoke 前 9.2 GiB、最终检查 9.4 GiB，本项目验证进程为 0。已安装 MCP 服务未更新或终止。
+
+0.10.40 在 2026-12-12（Asia/Tokyo）的历史验收记录保留如下；三项原生光标失败不得由后续通过样本覆盖：
 
 - Workspace/all-targets Clippy（`-D warnings`）和 debug workspace build 均以 `-j 1` 通过；`workspace-check`、`publication-check` 均为 `issueCount=0`。Cargo 同步五个工作区包的锁文件版本。未打包或发布。
 - 新增只读光标／宿主 DPI 对照。此前 focused run `1/1` 通过：16 组三点样本、32 个归一化端点、两个不同归一化点 `(1130,715)`／`(1129,716)`，相邻端点序列变化 1 次。三点内光标变化 0 次、前台保持 16 组、last-input ticks 变化 0 次；这些 ticks 比较只覆盖每组三点，不证明整个序列无输入。16 组原始宿主坐标均与归一化坐标不同，原始示例 `(904,572)` 不得作为物理像素。上下文读回及恢复通过；未投递输入、操作窗口、截图或调用 UIA。原有严格会话断言和生产采样保持不变，诊断通过不宣告原因或修复。
