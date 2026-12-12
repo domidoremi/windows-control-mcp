@@ -128,8 +128,11 @@ impl BackgroundWakeOutcome {
     }
 
     pub(crate) fn safe_to_continue(&self) -> bool {
+        self.restored_at_background_boundary() && self.foreground_preserved == Some(true)
+    }
+
+    pub(crate) fn restored_at_background_boundary(&self) -> bool {
         !self.still_minimized
-            && self.foreground_preserved == Some(true)
             && (!self.was_minimized
                 || (self.z_order_lowered
                     && (self.z_order_at_bottom == Some(true)

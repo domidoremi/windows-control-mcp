@@ -25,6 +25,76 @@ const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 // WinNT.h JOB_OBJECT_QUERY; not emitted by windows 0.61.3 metadata.
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 
+#[derive(Clone, Copy)]
+struct OwnedDesktopContext<'a> {
+    desktop: HDESK,
+    expected_name: &'a str,
+}
+
+impl OwnedDesktopContext<'_> {
+    fn check(self, checks: &mut JsonObject, stage: &str) -> Result<(), ProviderError> {
+        let result = verify_owned_capture_desktop(
+            self.expected_name,
+            thread_desktop_name(unsafe { GetCurrentThreadId() }),
+            object_name(HANDLE(self.desktop.0)),
+            desktop_is_input(self.desktop),
+        );
+        let data = match &result {
+            Ok(data) => data,
+            Err(error) => &error.payload,
+        };
+        checks.insert(stage.to_string(), json!(data));
+        result.map(|_| ())
+    }
+}
+
+fn verify_owned_capture_desktop(
+    expected: &str,
+    thread_name: Result<String, ProviderError>,
+    owned_name: Result<String, ProviderError>,
+    input: Result<bool, ProviderError>,
+) -> Result<JsonObject, ProviderError> {
+    let mut data = json!({
+        "expectedDesktopName": expected,
+        "threadDesktopName": thread_name.as_ref().ok(),
+        "ownedDesktopName": owned_name.as_ref().ok(),
+        "desktopIsInput": input.as_ref().ok(),
+        "queryErrors": {
+            "threadDesktopName": thread_name.as_ref().err().map(error_detail),
+            "ownedDesktopName": owned_name.as_ref().err().map(error_detail),
+            "desktopIsInput": input.as_ref().err().map(error_detail),
+        },
+    }).as_object().cloned().unwrap_or_default();
+    let checked = (|| {
+        let thread_name = thread_name?;
+        let owned_name = owned_name?;
+        let input = input?;
+        if thread_name != expected || owned_name != expected || input {
+            return Err(ProviderError::new(
+                "verification_failed",
+                "Owned wake capture requires the worker thread and retained handle to name the expected non-input desktop.",
+                JsonObject::new(),
+            ));
+        }
+        Ok(())
+    })();
+    data.insert("checkPassed".to_string(), json!(checked.is_ok()));
+    match checked {
+        Ok(()) => Ok(data),
+        Err(mut error) => {
+            data.insert("failure".to_string(), json!(error_detail(&error)));
+            error.payload.extend(data);
+            Err(error)
+        }
+    }
+}
+
+/// This admits a capture route on a separately checked owned non-input desktop.
+/// It does not turn an unavailable foreground sample into proof of preservation.
+fn owned_wake_boundary_confirmed(wake: &BackgroundWakeOutcome) -> bool {
+    wake.restored_at_background_boundary() && wake.foreground_preserved != Some(false)
+}
+
 struct IoCommand {
     request: WireRequest,
     reply: mpsc::SyncSender<Result<WireReply, String>>,
@@ -551,7 +621,8 @@ fn finish_worker_reply(
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
         "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
-        "postWakeWindowIdentityVerified",
+        "postWakeWindowIdentityVerified", "wakeCapturePolicy", "wakeCaptureAdmitted",
+        "ownedWakeDesktopChecks",
     ] {
         if let Some(value) = reply.data.get(key) {
             data.insert(key.to_string(), value.clone());
@@ -601,7 +672,7 @@ pub(super) fn attach_failed_worker_capture(error: &mut ProviderError, strategy: 
             "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
             "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved",
-            "postWakeWindowIdentityVerified",
+            "postWakeWindowIdentityVerified", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
         ] {
             error.payload.entry(key.to_string()).or_insert(Value::Null);
         }
@@ -619,6 +690,9 @@ pub(super) fn attach_failed_worker_capture(error: &mut ProviderError, strategy: 
     }
     error.payload.entry("workerRequestCompleted".to_string()).or_insert(json!(false));
     error.payload.entry("minimizedStrategy".to_string()).or_insert(json!(strategy.as_str()));
+    error.payload.entry("wakeCapturePolicy".to_string()).or_insert(Value::Null);
+    error.payload.entry("wakeCaptureAdmitted".to_string()).or_insert(Value::Null);
+    error.payload.entry("ownedWakeDesktopChecks".to_string()).or_insert(Value::Null);
     error.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
     error.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
     error.payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
@@ -772,6 +846,7 @@ fn run_native_worker(
         ProviderError::unavailable(format!("Worker initialization reply failed: {err}"))
     })?;
     let job = admitted?;
+    let owned_desktop = OwnedDesktopContext { desktop, expected_name: expected_desktop };
     let mut lease = Instant::now() + Duration::from_millis(initial.remaining_ttl_ms);
     let mut previous_frames = VecDeque::<(String, String)>::new();
     let mut stdin = std::io::stdin().lock();
@@ -829,7 +904,7 @@ fn run_native_worker(
                 args.as_object()
                     .ok_or_else(|| invalid("Worker command must be an object."))?,
             )?;
-            let result = execute_native(command, target, hwnd, job.raw(), lease);
+            let result = execute_native(command, target, hwnd, job.raw(), lease, owned_desktop);
             post_identity = Some(verify_window(target, job.raw()));
             result
         })();
@@ -1005,12 +1080,15 @@ fn execute_native(
     hwnd: HWND,
     job: HANDLE,
     lease: Instant,
+    owned_desktop: OwnedDesktopContext<'_>,
 ) -> Result<JsonObject, ProviderError> {
     match command {
         ControlCommand::Capture {
             include_pixels,
             minimized_strategy,
-        } => execute_owned_capture(target, hwnd, include_pixels, minimized_strategy, job, lease),
+        } => execute_owned_capture(
+            target, hwnd, include_pixels, minimized_strategy, job, lease, owned_desktop,
+        ),
         ControlCommand::Find {
             mut selectors,
             timeout_ms,
@@ -1056,24 +1134,32 @@ fn execute_owned_capture(
     minimized_strategy: MinimizedStrategy,
     job: HANDLE,
     lease: Instant,
+    owned_desktop: OwnedDesktopContext<'_>,
 ) -> Result<JsonObject, ProviderError> {
     let before = SessionSnapshot::capture();
     let minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
     let mut wake = None;
     let mut post_wake_identity = None;
     let mut capture_attempted = false;
+    let owned_wake = minimized_strategy == MinimizedStrategy::BackgroundWake
+        && minimized_before == Some(true);
+    let mut admitted = None;
+    let mut desktop_checks = json!({
+        "beforeWake": null, "beforeCapture": null, "afterOperation": null,
+    }).as_object().cloned().unwrap_or_default();
     let result = (|| {
         check_owned_capture_lease(lease)?;
-        if minimized_strategy == MinimizedStrategy::BackgroundWake && minimized_before == Some(true)
-        {
+        if owned_wake {
+            admitted = Some(false);
+            owned_desktop.check(&mut desktop_checks, "beforeWake")?;
             let outcome = crate::providers::window::wake_minimized_window_background(hwnd);
-            let safe = outcome.safe_to_continue();
+            let boundary_confirmed = owned_wake_boundary_confirmed(&outcome);
             let applied = outcome.applied;
             wake = Some(outcome);
-            if !safe {
+            if !boundary_confirmed {
                 return Err(ProviderError::new(
                     "provider_unavailable",
-                    "Owned background wake did not establish a restored, non-activated window at the absolute bottom or immediately above the shell in the Z-order; capture was not attempted.",
+                    "Owned background wake did not establish a restored window at the confirmed background Z-order boundary, or observed a foreground change; capture was not attempted.",
                     json!({
                         "backgroundSafe":false,
                         "degradedReason":"minimized_wake_failed",
@@ -1093,6 +1179,10 @@ fn execute_owned_capture(
             identity?;
         }
         check_owned_capture_lease(lease)?;
+        if owned_wake {
+            owned_desktop.check(&mut desktop_checks, "beforeCapture")?;
+            admitted = Some(true);
+        }
         capture_attempted = true;
         let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
             &target.hash,
@@ -1121,6 +1211,42 @@ fn execute_owned_capture(
         "postWakeWindowIdentityVerified".to_string(),
         json!(post_wake_identity),
     );
+    let post_desktop = owned_wake.then(|| {
+        owned_desktop.check(&mut desktop_checks, "afterOperation")
+    });
+    finish_owned_wake_capture_policy(result, owned_wake, admitted, desktop_checks, post_desktop)
+}
+
+fn finish_owned_wake_capture_policy(
+    mut result: Result<JsonObject, ProviderError>,
+    owned_wake: bool,
+    admitted: Option<bool>,
+    desktop_checks: JsonObject,
+    post_desktop: Option<Result<(), ProviderError>>,
+) -> Result<JsonObject, ProviderError> {
+    let payload = match &mut result {
+        Ok(data) => data,
+        Err(error) => &mut error.payload,
+    };
+    payload.insert(
+        "wakeCapturePolicy".to_string(),
+        json!(owned_wake.then_some("owned_non_input_desktop")),
+    );
+    // Historical route admission is independent of a later frame or desktop failure.
+    payload.insert("wakeCaptureAdmitted".to_string(), json!(admitted));
+    payload.insert("ownedWakeDesktopChecks".to_string(), json!(desktop_checks));
+    if let Some(Err(error)) = post_desktop {
+        payload.remove("pngBase64");
+        payload.insert("captureReliable".to_string(), json!(false));
+        payload.insert("captureOutputDelivered".to_string(), json!(false));
+        payload.insert("backgroundSafe".to_string(), json!(false));
+        payload.entry("degradedReason".to_string())
+            .or_insert(json!("owned_wake_desktop_unconfirmed"));
+        result = match result {
+            Ok(data) => Err(ProviderError::new(error.code, error.message, data)),
+            Err(original) => Err(original),
+        };
+    }
     result
 }
 
@@ -1322,7 +1448,7 @@ mod tests {
     #[test]
     fn worker_capture_reply_preserves_native_evidence_on_success_and_late_failure() {
         for code in [None, Some("budget_exceeded"), Some("png_encode_failed"), Some("wgc_cleanup_failed")] {
-            let native = json!({
+            let mut native = json!({
                 "route": "wgc", "captureRoute": "wgc", "captureReliable": false,
                 "captureAttempted": true, "captureProduced": false,
                 "captureFrameReadbackCompleted": true, "captureOutputDelivered": false,
@@ -1347,6 +1473,15 @@ mod tests {
                 "windowStateChanged": true, "minimizedWakeApplied": true,
                 "visualChangeObserved": null, "verified": true, "pngBase64": "worker-only",
             }).as_object().unwrap().clone();
+            native.extend(json!({
+                "wakeCapturePolicy": "owned_non_input_desktop", "wakeCaptureAdmitted": true,
+                "ownedWakeDesktopChecks": {
+                    "beforeWake": {"checkPassed":true,"desktopIsInput":false},
+                    "beforeCapture": {"checkPassed":true,"desktopIsInput":false},
+                    "afterOperation": {"checkPassed":false,"desktopIsInput":null,
+                        "failure":{"code":"controlled_desktop_query_failure"}},
+                },
+            }).as_object().unwrap().clone());
             let result = finish_worker_reply(
                 json!({"foregroundPreserved":true,"cursorPreserved":true,
                     "sessionObservationReason":"parent_sample"}).as_object().unwrap().clone(),
@@ -1378,6 +1513,7 @@ mod tests {
                 "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
                 "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
                 "minimizedWakeApplied", "visualChangeObserved",
+                "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
             ] {
                 assert_eq!(data.get(key), native.get(key), "{key}: {code:?}");
                 assert_eq!(data["workerResult"].get(key), native.get(key), "{key}: {code:?}");
@@ -1539,6 +1675,223 @@ mod tests {
             z_order_at_bottom: Some(true),
             z_order_above_shell: None,
             error: None,
+        }
+    }
+
+    fn owned_desktop_check() -> JsonObject {
+        verify_owned_capture_desktop(
+            "wcm-isolated-controlled",
+            Ok("wcm-isolated-controlled".to_string()),
+            Ok("wcm-isolated-controlled".to_string()),
+            Ok(false),
+        ).unwrap()
+    }
+
+    #[test]
+    fn owned_wake_desktop_requires_matching_names_and_non_input_readback() {
+        for thread_matches in [false, true] {
+            for handle_matches in [false, true] {
+                for input in [false, true] {
+                    let result = verify_owned_capture_desktop(
+                        "wcm-isolated-controlled",
+                        Ok(if thread_matches { "wcm-isolated-controlled" } else { "other-thread" }.to_string()),
+                        Ok(if handle_matches { "wcm-isolated-controlled" } else { "other-handle" }.to_string()),
+                        Ok(input),
+                    );
+                    let passed = thread_matches && handle_matches && !input;
+                    let data = if passed {
+                        result.unwrap()
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, "verification_failed");
+                        error.payload
+                    };
+                    assert_eq!(data["checkPassed"], json!(passed));
+                    assert_eq!(data["desktopIsInput"], json!(input));
+                    assert_eq!(data["expectedDesktopName"], json!("wcm-isolated-controlled"));
+                    assert_eq!(data["queryErrors"]["threadDesktopName"], Value::Null);
+                    assert_eq!(data["queryErrors"]["ownedDesktopName"], Value::Null);
+                    assert_eq!(data["queryErrors"]["desktopIsInput"], Value::Null);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_wake_desktop_query_failures_preserve_partial_samples_and_original_errors() {
+        for failed_query in 0..3 {
+            let error = ProviderError::new(
+                "controlled_desktop_query_failure",
+                format!("Original desktop query {failed_query}."),
+                json!({"api":"controlled-query","hresult":"0x80070005","nativeError":"original error"})
+                    .as_object().unwrap().clone(),
+            );
+            let failed = verify_owned_capture_desktop(
+                "wcm-isolated-controlled",
+                if failed_query == 0 { Err(error.clone()) } else { Ok("wcm-isolated-controlled".to_string()) },
+                if failed_query == 1 { Err(error.clone()) } else { Ok("wcm-isolated-controlled".to_string()) },
+                if failed_query == 2 { Err(error.clone()) } else { Ok(false) },
+            ).unwrap_err();
+            assert_eq!(failed.code, error.code);
+            assert_eq!(failed.message, error.message);
+            for key in ["api", "hresult", "nativeError"] {
+                assert_eq!(failed.payload.get(key), error.payload.get(key), "{key}");
+            }
+            assert_eq!(failed.payload["checkPassed"], json!(false));
+            for (index, key, sample) in [
+                (0, "threadDesktopName", json!("wcm-isolated-controlled")),
+                (1, "ownedDesktopName", json!("wcm-isolated-controlled")),
+                (2, "desktopIsInput", json!(false)),
+            ] {
+                assert_eq!(failed.payload[key], if index == failed_query { Value::Null } else { sample });
+                assert_eq!(
+                    failed.payload["queryErrors"][key],
+                    if index == failed_query { json!(error_detail(&error)) } else { Value::Null },
+                );
+            }
+        }
+        let first = ProviderError::unavailable("Original thread query failure.");
+        let second = ProviderError::unavailable("Original handle query failure.");
+        let failed = verify_owned_capture_desktop(
+            "wcm-isolated-controlled", Err(first.clone()), Err(second.clone()), Ok(false),
+        ).unwrap_err();
+        assert_eq!(failed.message, first.message);
+        assert_eq!(failed.payload["queryErrors"]["ownedDesktopName"], json!(error_detail(&second)));
+        assert_eq!(failed.payload["desktopIsInput"], json!(false));
+    }
+
+    #[test]
+    fn owned_wake_boundary_keeps_geometry_and_known_foreground_change_guards() {
+        for foreground in [None, Some(false), Some(true)] {
+            for (at_bottom, above_shell, confirmed) in [
+                (Some(true), None, true),
+                (Some(false), Some(true), true),
+                (Some(false), Some(false), false),
+                (Some(false), None, false),
+                (None, Some(true), false),
+                (None, None, false),
+            ] {
+                for lowered in [false, true] {
+                    for minimized in [false, true] {
+                        let wake = BackgroundWakeOutcome {
+                            foreground_preserved: foreground,
+                            still_minimized: minimized,
+                            z_order_lowered: lowered,
+                            z_order_at_bottom: at_bottom,
+                            z_order_above_shell: above_shell,
+                            ..successful_wake()
+                        };
+                        assert_eq!(
+                            owned_wake_boundary_confirmed(&wake),
+                            confirmed && lowered && !minimized && foreground != Some(false),
+                        );
+                        assert_eq!(
+                            wake.safe_to_continue(),
+                            confirmed && lowered && !minimized && foreground == Some(true),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_wake_capture_admission_preserves_unknown_session_and_observed_frame() {
+        let wake = BackgroundWakeOutcome { foreground_preserved: None, ..successful_wake() };
+        assert!(owned_wake_boundary_confirmed(&wake));
+        assert!(!wake.safe_to_continue());
+        let result = finish_owned_capture(
+            prepare_owned_capture(frame_fixture(1, 1, vec![20, 200, 20, 255]), true),
+            MinimizedStrategy::BackgroundWake, Some(true), Some(false),
+            SessionObservation::default(), Some(wake), true,
+        );
+        let check = owned_desktop_check();
+        let checks = json!({"beforeWake":check,"beforeCapture":check,"afterOperation":check})
+            .as_object().unwrap().clone();
+        let result = finish_owned_wake_capture_policy(result, true, Some(true), checks.clone(), Some(Ok(())));
+        let captured = complete_native_operation(
+            &frame_target(1), true, &mut VecDeque::new(), result, Some(Ok(HWND::default())),
+        ).unwrap();
+        assert_eq!(captured["wakeCapturePolicy"], json!("owned_non_input_desktop"));
+        assert_eq!(captured["wakeCaptureAdmitted"], json!(true));
+        assert_eq!(captured["ownedWakeDesktopChecks"], json!(checks));
+        for key in ["wakeForegroundPreserved", "foregroundPreserved", "cursorPreserved"] {
+            assert_eq!(captured[key], Value::Null, "{key}");
+        }
+        assert_eq!(captured["backgroundSafe"], json!(false));
+        assert_eq!(captured["captureReliable"], json!(true));
+        assert_eq!(captured["captureOutputDelivered"], json!(true));
+        assert_eq!(captured["captureProduced"], json!(true));
+        assert!(captured["pngBase64"].is_string());
+        assert_eq!(captured["windowStateChanged"], json!(true));
+        assert_eq!(captured["observationStatus"], json!("baseline_established"));
+        assert_eq!(captured["visualChangeObserved"], Value::Null);
+        assert_eq!(captured["dispatchPrimitiveAttempts"], json!(0));
+    }
+
+    #[test]
+    fn owned_wake_late_desktop_failure_withdraws_output_and_resets_only_its_baseline() {
+        let target = frame_target(1);
+        let other = frame_target(2);
+        for original_code in [None, Some("png_encode_failed")] {
+            for query_failed in [false, true] {
+                let mut previous = VecDeque::new();
+                for window in [&target, &other] {
+                    completed_frame(window, &mut previous, frame_fixture(1, 1, vec![255, 0, 0, 255]),
+                        false, Ok(HWND::default())).unwrap();
+                }
+                let mut prepared = finish_owned_capture(
+                    prepare_owned_capture(frame_fixture(1, 1, vec![20, 200, 20, 255]), true),
+                    MinimizedStrategy::BackgroundWake, Some(true), Some(false),
+                    SessionObservation::default(),
+                    Some(BackgroundWakeOutcome { foreground_preserved: None, ..successful_wake() }),
+                    true,
+                ).unwrap();
+                let result = if let Some(code) = original_code {
+                    prepared.remove("pngBase64");
+                    Err(ProviderError::new(code, "Original frame failure.", prepared))
+                } else {
+                    Ok(prepared)
+                };
+                let post = verify_owned_capture_desktop(
+                    "wcm-isolated-controlled",
+                    Ok("wcm-isolated-controlled".to_string()),
+                    Ok("wcm-isolated-controlled".to_string()),
+                    if query_failed {
+                        Err(ProviderError::unavailable("Original non-input desktop query failure."))
+                    } else {
+                        Ok(true)
+                    },
+                ).unwrap_err();
+                let check = owned_desktop_check();
+                let checks = json!({
+                    "beforeWake":check,"beforeCapture":check,"afterOperation":post.payload,
+                }).as_object().unwrap().clone();
+                let result = finish_owned_wake_capture_policy(
+                    result, true, Some(true), checks, Some(Err(post.clone())),
+                );
+                let failed = complete_native_operation(
+                    &target, true, &mut previous, result, Some(Ok(HWND::default())),
+                ).unwrap_err();
+                assert_eq!(failed.code, original_code.unwrap_or(&post.code));
+                assert_eq!(failed.message, if original_code.is_some() { "Original frame failure." } else { &post.message });
+                assert_eq!(failed.payload["wakeCaptureAdmitted"], json!(true));
+                assert_eq!(failed.payload["ownedWakeDesktopChecks"]["afterOperation"]["checkPassed"], json!(false));
+                assert_eq!(failed.payload["captureProduced"], json!(true));
+                assert_eq!(failed.payload["captureFrameReadbackCompleted"], json!(true));
+                assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
+                assert_eq!(failed.payload["windowStateChanged"], json!(true));
+                assert_eq!(failed.payload["wakeForegroundPreserved"], Value::Null);
+                assert_eq!(failed.payload["captureReliable"], json!(false));
+                assert_eq!(failed.payload["captureOutputDelivered"], json!(false));
+                assert_eq!(failed.payload["backgroundSafe"], json!(false));
+                assert!(!failed.payload.contains_key("pngBase64"));
+                assert_eq!(failed.payload["baselineReset"], json!(true));
+                assert_eq!(failed.payload["visualChangeObserved"], Value::Null);
+                assert_eq!(failed.payload["observationCompleted"], json!(false));
+                assert_eq!(previous.len(), 1);
+                assert_eq!(previous[0].0, owned_frame_key(&other));
+            }
         }
     }
 

@@ -121,7 +121,7 @@ mod windows_test {
             "workerBackgroundSafe", "minimizedStrategy", "minimizedWakeAttempted", "minimizedWakeApplied",
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
             "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError", "degradedReason",
-            "sessionObservationReason",
+            "sessionObservationReason", "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
         ] {
             capture.insert(key.to_string(), parent[key].clone());
         }
@@ -289,7 +289,7 @@ mod windows_test {
     pub(super) fn wake_receipt_fixture() {
         let before = SessionEndpoint { foreground: Some(7), cursor: Some((-100,20)), input_tick: Some(9) };
         let after = SessionEndpoint { foreground: Some(7), cursor: Some((-99,20)), input_tick: Some(10) };
-        let success = json!({"ok":true, "data":{
+        let mut success = json!({"ok":true, "data":{
             "route":"win32-owned-desktop-worker", "captureRoute":"print-window", "workerNativeRoute":"print-window",
             "workerRequestSubmitted":true, "workerRequestCompleted":true, "workerCaptureObservationStage":"reply_received",
             "captureAttempted":true, "captureProduced":true, "captureReliable":true,
@@ -302,6 +302,12 @@ mod windows_test {
                 "windowStateChanged":true, "foregroundPreserved":null, "cursorPreserved":null,
                 "pngBase64":"should-not-leak", "applicationTitle":"should-not-leak", "verified":true},
         }, "evidence":{"captureRoute":"wrong-section"}});
+        success["data"]["wakeCapturePolicy"] = json!("owned_non_input_desktop");
+        success["data"]["wakeCaptureAdmitted"] = json!(true);
+        success["data"]["ownedWakeDesktopChecks"] = json!({
+            "beforeWake":{"checkPassed":true}, "beforeCapture":{"checkPassed":true},
+            "afterOperation":{"checkPassed":true},
+        });
         let record = wake_capture_record(&success, before, after);
         assert_eq!(record["responseSection"], json!("data"));
         assert_eq!(record["capture"]["route"], json!("print-window"));
@@ -311,6 +317,9 @@ mod windows_test {
         assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], json!(false));
         assert_eq!(record["fixtureSessionObservation"]["cursorBefore"], json!([-100,20]));
         assert_eq!(record["capture"]["workerCursorPreserved"], Value::Null);
+        for key in ["wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks"] {
+            assert_eq!(record["capture"][key], success["data"][key], "{key}");
+        }
         assert!(!record.to_string().contains("should-not-leak"));
         assert_eq!(record["strictSessionAcceptancePerformed"], json!(false));
         assert_eq!(record["realApplicationAcceptancePerformed"], json!(false));
@@ -936,12 +945,18 @@ mod windows_test {
         let explicit_wake_receipt = wake_capture_record(&explicit_wake, explicit_wake_before, explicit_wake_after);
         println!("owned-explicit-wake-capture-receipt={explicit_wake_receipt}");
         let wake_succeeded = explicit_wake["ok"] == json!(true);
-        let wake_data = if wake_succeeded {
-            &explicit_wake["data"]
-        } else {
-            &explicit_wake["evidence"]
-        };
+        assert!(wake_succeeded, "A checked owned non-input desktop must admit this restored bottom fixture: {explicit_wake_receipt}");
+        let wake_data = &explicit_wake["data"];
         let wake_native = &wake_data["workerResult"];
+        assert_eq!(wake_data["wakeCapturePolicy"], json!("owned_non_input_desktop"));
+        assert_eq!(wake_data["wakeCaptureAdmitted"], json!(true));
+        for stage in ["beforeWake", "beforeCapture", "afterOperation"] {
+            let check = &wake_data["ownedWakeDesktopChecks"][stage];
+            assert_eq!(check["checkPassed"], json!(true), "{stage}: {explicit_wake_receipt}");
+            assert_eq!(check["desktopIsInput"], json!(false));
+            assert_eq!(check["threadDesktopName"], check["expectedDesktopName"]);
+            assert_eq!(check["ownedDesktopName"], check["expectedDesktopName"]);
+        }
         assert_eq!(wake_data["workerRequestCompleted"], json!(true));
         assert_eq!(wake_data["workerCaptureObservationStage"], json!("reply_received"));
         assert_eq!(wake_data["verified"], json!(false));
@@ -980,46 +995,23 @@ mod windows_test {
         );
         assert_eq!(wake_data["dispatched"], json!(false));
         assert_eq!(wake_data["dispatchPrimitiveAttempts"], json!(0));
-        let mut explicit_wake_green = None;
-        if wake_succeeded {
-            assert_eq!(wake_data["wakeForegroundPreserved"], json!(true));
-            assert_eq!(wake_data["postWakeWindowIdentityVerified"], json!(true));
-            assert_eq!(wake_data["captureAttempted"], json!(true));
-            assert_eq!(wake_data["captureProduced"], json!(true));
-            assert_eq!(wake_data["captureReliable"], json!(true));
-            assert_eq!(wake_data["observationCompleted"], json!(true));
-            let frame = wcm_core::providers::vision::decode_png_bytes(
-                &STANDARD
-                    .decode(wake_native["pngBase64"].as_str().unwrap())
-                    .unwrap(),
-            )
-            .unwrap();
-            let count = frame
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
-                .count();
-            assert!(count > 32);
-            explicit_wake_green = Some(count);
-        } else {
-            assert_eq!(
-                explicit_wake["error"]["code"],
-                json!("provider_unavailable")
-            );
-            assert_eq!(wake_data["degradedReason"], json!("minimized_wake_failed"));
-            assert_ne!(wake_data["wakeForegroundPreserved"], json!(true));
+        assert_ne!(wake_data["wakeForegroundPreserved"], json!(false));
+        if wake_data["wakeForegroundPreserved"].is_null() {
             assert_eq!(wake_data["backgroundSafe"], json!(false));
             assert_eq!(wake_data["workerBackgroundSafe"], json!(false));
-            assert_eq!(wake_data["captureAttempted"], json!(false));
-            assert_eq!(wake_data["captureProduced"], json!(false));
-            assert_eq!(wake_data["captureReliable"], json!(false));
-            assert_eq!(wake_data["observationCompleted"], json!(false));
-            assert_eq!(wake_data["baselineReset"], json!(true));
-            assert_eq!(wake_data["visualChangeObserved"], Value::Null);
-            assert!(wake_native.get("pngBase64").is_none());
         }
+        assert_eq!(wake_data["postWakeWindowIdentityVerified"], json!(true));
+        assert_eq!(wake_data["captureAttempted"], json!(true));
+        assert_eq!(wake_data["captureProduced"], json!(true));
+        assert_eq!(wake_data["captureReliable"], json!(true));
+        assert_eq!(wake_data["observationCompleted"], json!(true));
+        let frame = wcm_core::providers::vision::decode_png_bytes(
+            &STANDARD.decode(wake_native["pngBase64"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+        let count = frame.rgba.as_chunks::<4>().0.iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count();
+        assert!(count > 32);
+        let explicit_wake_green = Some(count);
         let worker_restored = await_minimized(&runtime, &id, &hash, false);
         assert_eq!(worker_restored["title"], json!(CLICKED));
         let wake_inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
@@ -1041,6 +1033,9 @@ mod windows_test {
             "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeForegroundPreserved",
+            "wakeCapturePolicy",
+            "wakeCaptureAdmitted",
+            "ownedWakeDesktopChecks",
             "captureAttempted",
             "captureProduced",
             "captureReliable",
@@ -1056,24 +1051,11 @@ mod windows_test {
         ] {
             assert_eq!(wake_inspected["data"]["lastOperation"].get(key), wake_data.get(key), "{key}");
         }
-        if !wake_succeeded {
-            assert_eq!(
-                wake_inspected["data"]["lastOperation"]["errorCode"],
-                explicit_wake["error"]["code"]
-            );
-        }
         let wake_followup = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(wake_followup["data"]["observationCompleted"], json!(true));
-        if !wake_succeeded {
-            assert_eq!(
-                wake_followup["data"]["observationStatus"],
-                json!("baseline_established")
-            );
-            assert_eq!(wake_followup["data"]["visualChangeObserved"], Value::Null);
-        }
         let wake_followup_frame = wcm_core::providers::vision::decode_png_bytes(
             &STANDARD
                 .decode(
@@ -1128,6 +1110,11 @@ mod windows_test {
         assert_eq!(rejected_wake["ok"], json!(false));
         assert_eq!(rejected_wake["error"]["code"], json!("provider_unavailable"));
         let rejected_data = &rejected_wake["evidence"];
+        assert_eq!(rejected_data["wakeCapturePolicy"], json!("owned_non_input_desktop"));
+        assert_eq!(rejected_data["wakeCaptureAdmitted"], json!(false));
+        assert_eq!(rejected_data["ownedWakeDesktopChecks"]["beforeWake"]["checkPassed"], json!(true));
+        assert_eq!(rejected_data["ownedWakeDesktopChecks"]["beforeCapture"], Value::Null);
+        assert_eq!(rejected_data["ownedWakeDesktopChecks"]["afterOperation"]["checkPassed"], json!(true));
         assert_eq!(rejected_data["workerRequestCompleted"], json!(true));
         assert_eq!(rejected_data["workerCaptureObservationStage"], json!("reply_received"));
         assert_eq!(rejected_data["minimizedWakeApplied"], json!(true));
@@ -1159,6 +1146,9 @@ mod windows_test {
             "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeError",
+            "wakeCapturePolicy",
+            "wakeCaptureAdmitted",
+            "ownedWakeDesktopChecks",
             "windowStateChanged",
             "captureAttempted",
         ] {
@@ -1542,6 +1532,11 @@ mod windows_test {
             "followupBaselineStatus":rejected_recovery["data"]["observationStatus"],
             "lastOperationStateRetained":true,
         });
+        let mut rejected_wake_checks = rejected_wake_checks;
+        for key in ["wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks"] {
+            wake_checks[key] = wake_data[key].clone();
+            rejected_wake_checks[key] = rejected_data[key].clone();
+        }
         wake_checks["rejectedZOrderChecks"] = rejected_wake_checks;
         let mut acceptance = json!({
                 "workerReadyObserved":started["data"]["workerReady"],

@@ -659,6 +659,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",
         "wakeZOrderAboveShell", "wakeZOrderBoundary", "wakeZOrderObservationScope",
         "wakeForegroundPreserved", "wakeError", "postWakeWindowIdentityVerified",
+        "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
     ] {
         if let Some(value) = payload.get(key) {
             operation.insert(key.to_string(), value.clone());
