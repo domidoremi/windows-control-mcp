@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.68`。
+Cargo 工作区版本：`0.10.69`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -23,6 +23,7 @@ Cargo 工作区版本：`0.10.68`。
 
 ## 能力边界
 
+- PNG 图像模板必须至少包含一个解码后 alpha ≥128 的像素。空匹配掩码在目标捕获或最小化唤醒前返回 `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"`；保留输入来源处理记录，`captureRoute="none"`、`observationCompleted=false`。存在／不存在等待保持 `matched=false`、`conditionVerified=false`、`verified=false`，无效模板不得建立 `image_absent`。约束仅属于模板验证层，不改变共享 PNG 解码器，不授权输入，也不验证会话保持。
 - 对至少包含一个 alpha ≥128 像素的模板，PNG 匹配仅使用粗候选加速精确掩码评分。除非精修得到满分匹配，返回最高分或 `target_not_found` 前必须检查所选区域内每个合法整像素起点；粗网格对齐、稀疏样本分数及前八候选不得建立内容不存在。追加精确搜索不改变 alpha 掩码（`alpha < 128`）、分数阈值、捕获路由或 MCP Schema，不验证输入动作或帧新鲜度。非满分／未命中搜索可能耗时更长；不新增完整搜索耗时或进程内存上限。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
 - `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
@@ -236,6 +237,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.69 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 模板输入验证在窗口查找／捕获／唤醒前拒绝空 alpha 掩码，返回 `validation_failed`、`template_mask_empty`、`templatePngStage="mask_validation"`、阈值 128 与有效像素数零，并保留已完成的来源处理。`target.resolve` 和两项图像等待保留不可用／未完成观测，不制造不存在、输入成功或 verification。共享 PNG 解码、匹配分数、捕获／输入路由、Schema 和依赖不变；锁文件更新五个 workspace 包版本。
+- 旧生产实现基线在 22.87 秒后退出 101（10.85 GiB、构建／项目 target 进程零），1/4 通过。RGBA alpha 0 和展开后的灰度 alpha 0/127 被接受，首个 Runtime 断言收到 `target_not_found`，不是 `validation_failed`。首个 RGBA 循环失败使后续 alpha-127 变体未执行；基线未建立真实窗口误判或唤醒。通用 PNG 透明度与 alpha-128 纳入检查通过。
+- 修复后聚焦检查在 88.97 秒后 5/5 通过（10.66 GiB、两类进程零）。自有最小化窗口在定位、存在等待和不存在等待后均保持最小化；三个调用返回输入校验失败、`captureRoute="none"`，无捕获／唤醒／派发，也无已验证观测。前台 `104402658`、光标 `(1168,733)` 和输入 tick `349116343` 保持至清理后，独立查询确认窗口不存在。严格会话／真实应用／新鲜度标志保持 false。该命令还执行了既有独立 owned-worker target；整体退出 0 不建立真实应用或后台安全验收。
+- 首次 Clippy 因本轮常量尺寸的 `chunks_exact` 用法在 8.15 秒后退出 101（10.04 GiB、两类进程零）；实现改为 `as_chunks::<4>()`，未抑制告警。修复后的 workspace/all-targets Clippy（`-j 1 -- -D warnings`）在 23.60 秒后退出 0（11.18 GiB、两类进程零）。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）在 143.93 秒后退出 0（10.16 GiB、启动时两类进程零）：core 431/431、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20，覆盖最终实现。独立 owned-worker target 完成，实际 stdio 生命周期入口报告六项通过；零测试入口不建立这些检查。
+- 既有原生 UIA 严格会话测试本次通过：目标 `0ab3c0a79e99af1e` 在清理前及清理后均保持前台 `104402658`、光标 `(1168,733)` 和输入 tick `349116343`，`targetWasForegroundBeforeCleanup=false`。属性回执、独立预期名称读回、处理器移除及最后 event-source 断言通过。UIA 生产代码和测试未修改，0.10.68 的失败仍未归因，不得标记为已修复。
+- 完整套件原生图像匹配再次独立检查 576 个已知像素，返回分数 1／bounds `(122,155,24,24)`；不存在等待超时，最后观测保持 found。图像和空掩码夹具均保持相同前台／光标／输入 tick 端点；后者所有调用后仍最小化，清理后独立确认窗口不存在。成功匹配的定位 verification 仍缺失，两项 wait 保持 `verified=false`，WGC 清理保持 `resourceReleaseVerified=false`；两种夹具均不建立真实应用或帧新鲜度验收。
+- 既有 owned-worker IPC 保留 ready／desktop／exit／I/O 确认、无系统输入、原 WGC 非正尺寸错误及 `print-window` 回退／495,000 字节帧。语义设值／选择／滚动保留 1/1、1/1、2/2 派发确认、观察到变化与独立检查的预期结果；`providerVerified=false`、Worker 会话采样不可用及 `backgroundSafe=false` 保持。父进程前台／光标观测不建立 Worker 会话安全或任意应用兼容性。
+- 串行 debug workspace build 在 5.56 秒后退出 0（8.15 GiB、两类进程零）；四个实际可执行产物存在，Cargo package ID 均以 `#0.10.69` 结束。Debug `workspace-check`／`publication-check` 在 1.12／0.39 秒后退出 0，均 `ok=true`／`issueCount=0`，catalog 35/35、tracked internal paths 为空。未构建发布包或替换已安装服务。未重建旧私有 stdio harness，0.10.68 两次失败记录保持；六项生命周期通过不覆盖它们。
+- 独立清理检查确认项目 target 进程零、live-fixture 五个原文件路径均不存在。`bg-live` 的 not-found／`removeAcknowledged=false` 收据保持，其他四个文件保留删除确认。本轮创建且已检查无链接的 356,676 字节日志在上述关键收据记录后删除，未使用递归／Force；另一次查询确认不存在。两个既有验收文件、debug 缓存和四个可执行产物保留。
 
 0.10.68 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

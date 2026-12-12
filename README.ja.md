@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.68`。
+Cargo ワークスペースのバージョン: `0.10.69`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -23,6 +23,7 @@ Cargo ワークスペースのバージョン: `0.10.68`。
 
 ## 能力境界
 
+- PNG 画像 template は decode 後 alpha ≥128 の pixel を一つ以上含まなければなりません。空の matching mask は target capture／最小化 wake 前に `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"` を返し、入力 source 処理を保持、`captureRoute="none"`、`observationCompleted=false` とします。存在／不存在 wait は `matched=false`、`conditionVerified=false`、`verified=false` を保持し、無効 template で `image_absent` を確定してはなりません。制約は template validation のみに属し、共有 PNG decoder を変更せず、入力を許可せず、session 保持を検証しません。
 - Alpha ≥128 の pixel を一つ以上含む PNG テンプレートの粗候補は、正確な mask score の高速化にのみ使用します。精密化で満点を得た場合を除き、最高 score または `target_not_found` を返す前に、選択領域の全合法整数 pixel 起点を検査しなければなりません。粗格子、疎な sample score、上位八候補で不存在を確定してはなりません。追加 exact scan は alpha mask（`alpha < 128`）、score threshold、取得 route、MCP schema を変更せず、入力操作や frame freshness を検証しません。非満点／未一致検索は長くなる場合があり、検索全体の時間・process memory 上限は追加しません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
@@ -236,6 +237,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.69 作業記録：
+
+- Template 入力 validation は window 検索／capture／wake 前に空 alpha mask を拒否し、`validation_failed`、`template_mask_empty`、`templatePngStage="mask_validation"`、threshold 128、included pixels 零を返し、完了した source 処理を保持します。`target.resolve` と両 image wait は unavailable/incomplete 観測を保持し、不存在、入力成功、verification を作りません。共有 PNG decode、matching score、capture/input route、schema、依存は不変；lockfile は workspace 五 package version を更新しました。
+- 旧 production baseline は 22.87 秒後に終了 101（10.85 GiB、build/project-target process 零）、1/4 合格。RGBA alpha 0 と展開した grayscale-alpha 0/127 は受理され、最初の Runtime assertion は `validation_failed` でなく `target_not_found` を受けました。最初の RGBA loop failure で後の alpha-127 variant は未実行；baseline は実 window の誤判定や wake を確定しません。共有 PNG 透明度と alpha-128 inclusion は合格しました。
+- 修正 focused checks は 88.97 秒後に 5/5 合格（10.66 GiB、両 count 零）。Owned 最小化 window は resolution、存在 wait、不存在 wait の後も最小化を保持；三呼出しは validation failure、`captureRoute="none"`、capture/wake/dispatch なし、verified observation なしを返しました。前景 `104402658`、cursor `(1168,733)`、input tick `349116343` は cleanup 後まで保持、独立 lookup は window 不在を確認しました。Strict-session/real-application/freshness flag は false のままです。既存独立 owned-worker target も実行され、全体終了 0 は実 app／background safety acceptance を確定しません。
+- 初回 Clippy は今回の定数 size `chunks_exact` で 8.15 秒後に終了 101（10.04 GiB、両 count 零）。実装を `as_chunks::<4>()` に変更し、warning を抑制しませんでした。修正 workspace/all-targets Clippy（`-j 1 -- -D warnings`）は 23.60 秒後に終了 0（11.18 GiB、両 count 零）。
+- 全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 143.93 秒後に終了 0（10.16 GiB、開始時両 count 零）：core 431/431、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20、最終実装を検査しました。独立 owned-worker target は完了し、実 stdio lifecycle entry は六件合格を報告；zero-test entry はこれらを証明しません。
+- 既存 native UIA strict-session test は今回合格：target `0ab3c0a79e99af1e` は cleanup 前後に前景 `104402658`、cursor `(1168,733)`、input tick `349116343` を保持、`targetWasForegroundBeforeCleanup=false`。Property receipt、独立 expected-name 読戻し、handler 除去、最後の event-source assertion は合格。UIA production/test code は変更せず、0.10.68 failure は未帰属のままで、修復済みとしてはなりません。
+- 全 suite native image matching は再び既知 576 pixels を独立検査、score 1／bounds `(122,155,24,24)`、不存在 timeout で found 最後観測を保持。Image と空 mask fixture は同じ前景/cursor/input-tick 端点を保持；後者は全呼出し後も最小化、cleanup 後に独立 window 不在を確認。成功 match の resolution verification は未提供、両 wait は `verified=false`、WGC cleanup は `resourceReleaseVerified=false`；実 app や frame freshness の acceptance を確定しません。
+- 既存 owned-worker IPC は ready/desktop/exit/I/O 確認、system input なし、元 WGC 非正 size error、`print-window` fallback／495,000-byte frame を保持。Semantic set-value/select/scroll は dispatch acknowledgement 1/1、1/1、2/2、観測変化と別途確認した expected result を保持；`providerVerified=false`、worker session sample 不可、`backgroundSafe=false` は不変。Parent foreground/cursor 観測で worker session safety や任意 app 互換性を確定しません。
+- 直列 debug workspace build は 5.56 秒後に終了 0（8.15 GiB、両 count 零）；実 executable 四つが存在し、Cargo package ID は `#0.10.69` で終了。Debug `workspace-check`／`publication-check` は 1.12／0.39 秒後に終了 0、両方 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。Release package や導入済み service 置換は行いません。旧 private stdio harness は再作成せず、0.10.68 二回の failure を保持；六 lifecycle pass で上書きしません。
+- 独立 cleanup 検査は project-target process 零、live-fixture の元 file path 五つの不在を確認。`bg-live` not-found／`removeAcknowledged=false` receipt は保持、他四 file は removal acknowledgement を保持。検査済み link なし、今回作成の 356,676-byte log を上記主要 receipt 記録後に削除、recursive/Force は使わず、別 lookup で不在を確認。既存 acceptance file 二つ、debug cache、executable 四つを保持しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.68 作業記録：
 
