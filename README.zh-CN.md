@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.49`。
+Cargo 工作区版本：`0.10.50`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -133,6 +133,7 @@ Cargo 工作区版本：`0.10.49`。
 - Worker 唤醒／截图前检查租约，合成等待受 50 ms 和剩余 TTL 上限约束，唤醒后在截图前复验身份。成功与失败保留 `minimizedWakeAttempted/Applied`、`wokeFromMinimized`、`zOrderLowered`、两项 Z 序采样及其边界／范围、`wakeForegroundPreserved`、可选 `wakeError` 及最终 `windowMinimizedBefore/After`／`windowStateChanged`；缺少样本返回 `null`。capture 的输入投递计数保持零，唤醒字段独立报告窗口状态操作。不自动重新最小化、激活、切换桌面或重放。已完成 Worker 回执必须在父级证据和 `lastOperation` 保留唤醒／状态／捕获观测及自有桌面策略检查，包括失败。较晚的租约、降序、PNG、桌面和窗口身份失败必须保留已经应用的恢复。
 - Worker 将帧预算传入原生捕获。WGC 在创建帧池前检查 item 尺寸，在 staging 纹理／RGBA 分配前检查实际 `ContentSize`；`PrintWindow` 在 DIB／重采样分配前分别检查物理输出和目标原生尺寸。WGC 的类型化预算拒绝必须返回 `budget_exceeded`，不得尝试 `PrintWindow`。失败保留 `captureStage`、`captureFrameDimensions`、`captureFrameByteCount`、`captureFrameByteBudget`、`overBudgetFrameAllocationAttempted=false` 和会话／窗口观测；WGC 预算拒绝返回 `printWindowFallbackAttempted=false`。Worker 捕获成功报告实际 RGBA 字节数和预算。紧密像素平面上限不等同于总进程内存、驱动行填充或全部 GPU 分配上限。
 - 增量观察必须在完整成功、可靠捕获、所请求 PNG 编码完成、后置窗口身份确认后才提交目标哈希。捕获失败仅清除对应目标／进程／线程基线（`baselineReset`），返回 `observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null`。恢复时返回 `baseline_established`，不执行比较；后续捕获返回 `change_observed` 或 `no_change_observed`。PNG 失败保留原生捕获证据及 `pngEncodingCompleted=false`，不得推进基线。其他目标及有效身份的语义操作失败保持原有基线；前置／后置身份检查失效时，即使是语义操作，也清除对应基线。`preDispatchWindowIdentityVerified` 与 `postDispatchWindowIdentityVerified` 保留实际检查。这些观察不验证预期应用结果。
+- 采集的后置窗口身份检查失败必须撤回 `pngBase64`，设置 `captureOutputDelivered=false`、`captureReliable=false`、`backgroundSafe=false`，保留已完成的产出、回读和 PNG 编码、已应用唤醒及原 Provider 错误。父级回执和 `lastOperation` 必须保留撤回后的交付状态；语义身份失败不得新增捕获字段。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
 - 父级 data/evidence 与 `lastOperation` 必须保留原生捕获阶段、尺寸、字节数／预算、WGC 清理、DPI／回退诊断及已应用的唤醒／状态变化，包括失败。`lastOperation` 不保存像素或完整 `workerResult`。匹配且有效的采集回包必须返回 `workerCaptureObservationStage="reply_received"` 和 `workerRequestCompleted=true`，包括携带原生错误的回包。回包验证不证明已产生帧、应用已处理、安全性或预期结果；非采集操作不得新增采集阶段。Worker 传输失败返回 `workerCaptureObservationStage`：`not_submitted` 表示明确未入队的新请求，原生阶段为零；`reply_unavailable` 表示已入队但没有可用回执；提交明确未知时返回 `request_submission_unknown`。后两种状态将缺少的原生捕获／交付、尺寸／预算及唤醒／状态样本保留为 `null`，不得覆盖已知的部分证据。Worker 退出／I/O 清理与原生 WinRT／GDI 清理分别记录，不证明原生取消或预期结果验证。父级会话样本不得替代 Worker 原生样本；`verified=false` 保持不变。
 - 入队、回执等待和 manager 执行准入共用一个十秒截止时间。准入时已过期的请求必须在进入原生处理前返回 `timeout`、`requestSubmitted=true`、`requestCompleted=true`、`requestExecutionStarted=false`、`requestExpiredBeforeExecution=true`、零投递计数、`partialDispatchPossible=false` 和 `degradedReason="isolation_request_expired_before_execution"`。捕获返回 Worker 提交／完成 `false`、`workerCaptureObservationStage="not_submitted"`、零原生捕获／唤醒阶段及 `captureReliable=false`，不得制造帧尺寸、窗口状态采样或清理证据。拒绝回执必须在发送回复前保留，包括回复丢失，在已有存活／关闭会话的 `lastOperation` 及不带 `sessionId` 的 `inspect` 中按 `requestId` 索引的最多八份 `expiredRequestReceipts` 可检查；该上限独立于会话／关闭回执容量。已准入处理返回 `requestExecutionStarted=true`，不证明原生投递或预期应用效果；截止时间不得取消已经准入的调用。
@@ -217,6 +218,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.50 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 修复后置窗口身份失败撤回 PNG 后仍返回 `captureOutputDelivered=true` 的缺陷。修复前一项回归确因 true／false 矛盾失败；修复后两项增强回归通过。已产出、回读和编码保持 true，交付／可靠性保持 false，父级回执及 `lastOperation` 保留修正状态；语义身份失败不新增捕获字段。原错误与已应用唤醒、目标基线重置保持不变。
+- 当前版本二进制的纯 `--wake-frame-fixture` 8/8 和原 `--wake-receipt-fixture` 3/3 通过。覆盖同一次 PNG 的绿色／红色、32／33 边界、缺失／无效输入和失败响应区段；不重复采集、不泄漏图片／应用载荷、不提升 Provider 验证或验收范围。
+- workspace／all-targets Clippy（`-j 1 -- -D warnings`）通过。完整 workspace 使用 `--no-fail-fast -j 1 -- --test-threads=1 --nocapture`，退出 101：agent 8/8、core 345/349、dev 4/4、MCP 34/34、smoke 20/20，独立 stdio 生命周期目标 6/6。后续目标和 doc-tests 均已执行。core 四项原生失败与 owned-worker 目标失败均保留，未重跑或放宽断言。
+- 后台消息回归在 `bg_input.rs:1920` 的越界拒绝会话断言失败：坐标 `(40000,50)`、零投递、`foregroundPreserved=true`、`cursorPreserved=false`；该处未记录原始光标端点。遮挡矩阵在 line 2668 失败；同次目标 PNG 已解码为 304×232、282,112 RGBA 字节，中心 RGB `(20,200,20)` 与绿色标记一致，但前台 `10617728` 保持、光标 `(1279,720) → (1279,719)`、input ticks `297199312 → 297199875`，`backgroundSafe=false`。
+- OCR 在 `ocr.rs:1004` 的安全断言失败：识别／结果交付完成、matchCount=1、前台保持、光标不保持；后续 bounds 断言未执行。原生 wait 在 `uia_events_live_tests.rs:687` 失败：前台 `10617728` 保持、光标 `(1280,720) → (1279,719)`、input ticks `297221140 → 297224078`。wait 已完成预期状态读回、停止／TTL 取消和 handlers 移除。端点变化不确定是否由 Provider 造成。
+- owned-worker 显式唤醒成功回执在严格断言前保留同一次 PNG：三阶段自有非输入桌面检查通过，恢复／状态变化、绝对底部读回和历史准入已观测。WGC item 非正尺寸后显式 `PrintWindow` 回退；产出／回读／交付／可靠性为 true，解码为 450×275、495,000 RGBA 字节、54,532 PNG 字节及 12,420 绿色像素。`observationStatus="no_change_observed"`、`visualChangeObserved=false`；Worker 前台／光标及唤醒前台仍为 null，Worker／父级 `backgroundSafe=false`、Provider `verified=false`，帧新鲜度未验证。
+- 刻意 Z 序拒绝回执保留 `provider_unavailable`、已恢复／状态变化、`captureAttempted=false`、`captureProduced=false`，回读／交付未提供，PNG 缺失且标记为 null。两次唤醒回执的独立端点均为前台 `10617728`、光标 `(1280,720)` 和 input tick `297229671` 保持。后续语义／只读状态检查及最终显式 close／Worker 退出／I/O 释放断言均已执行；整个 IPC 在 `owned_worker.rs:1740` 因长区间光标 `(1280,719) → (1279,719)` 失败，前台 `10617728` 保持。受控预期结果读回不验证连续会话安全或真实应用。
+- 最终 debug workspace build 通过；构建前可用内存 9.15 GiB、项目／构建进程零。两项只读静态检查均为 `issueCount=0`，显式 debug core smoke 11/11、实际版本 0.10.50。MCP PID `5808` 自然退出 0、I/O 释放，独立确认该 PID 不存在且项目 target 进程零。这些独立通过不修复完整测试失败。
+- 原生矩阵临时 PNG 已删除且独立确认不存在，夹具窗口销毁与 worker join 记录完成。既有 35,253 字节 describe 文件和 Rust caches 保留。没有打包、发布、更新或终止已安装服务；此前自动推送拒绝仍有效，未等价重试推送或进行远端同步。
+- 核对本记录后，仅按确切路径删除本轮 `.codex/tmp/validation-0.10.50.log`（289,032 字节），并确认不存在；没有递归删除。
 
 0.10.49 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
@@ -418,6 +432,10 @@ IPC 未变化帧检查从同一次原生捕获请求原始 PNG，不重拍、不
 
 现有显式／拒绝唤醒阶段必须在同一次 IPC 调用后、严格结果／会话断言前输出 `owned-explicit-wake-capture-receipt` 和 `owned-rejected-wake-capture-receipt`。`responseSection` 选择实际 data/evidence 分支。共享采集元数据必须保留独立的父级／原生采集状态、请求／Worker 阶段、投递计数、唤醒／状态变化、原错误 code/message、清理及 `fixtureSessionObservation` 端点／输入 ticks；不得打印原始 PNG 或完整 Worker 结果。不新增采集、inspect 或重放。受控 `--wake-receipt-fixture` 覆盖收到结果、收到原生错误和传输完成未知，返回 `nativeCapturePerformed=false`。这些记录不得提升 Provider 验证、严格会话／真实应用验收或帧新鲜度结论。
 
+回执的 `decodedFrame` 必须在任何严格断言前，仅解码所选响应区段的 `workerResult.pngBase64`，记录 Base64／PNG 尝试与完成、实际 PNG 字节数、解码尺寸／RGBA 字节数及既有绿色标记计数（`G>200`、`R/B<80`、数量 `>32`）。PNG 缺失或无效时，标记观测保持 `null`；codec code/message/diagnostics 与原 Provider 错误分别保留。后续断言复用同一次解码计数，所有前台、光标、桌面、身份、Z 序和标记检查必须保持。解码成功不建立帧新鲜度或应用验收。
+
+纯 `--wake-frame-fixture` 验证八种情况：绿色／红色帧、32／33 像素边界、PNG 缺失、无效 Base64、非 PNG 字节和失败 evidence 中的有效 PNG。必须保留 Provider 失败／验证状态，不输出 PNG 或应用载荷，不执行原生捕获或严格会话／真实应用验收。
+
 IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等待初始化完成后独立观测到的可见状态。测试专用控制器匹配自有 PID／窗口哈希，并在同一非输入桌面使用有超时的 `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` 读回。Unicode 写入、空值清除、选择索引从 `-1` 变为 `2`、向下滚动位置增加，分别与投递确认和帧变化区分。只读拒绝必须投递零个原语、保持原值并保留上一帧基线。各步骤保留父进程前台／光标端点、Worker 原生未知会话观测及窗口／身份信息；不使用系统输入，不切换桌面，不自动重试。
 
 只读拒绝帧回归必须独立解码该受控夹具前后 PNG，检查尺寸和完整 RGBA，与 Worker 帧变化标志对照。在原零变化断言之前记录 `readOnlyFrameComparison`：哈希、路由、解码尺寸／bytes、RGB 差异（通道阈值 1）及 bounds、ListBox 状态、拒绝投递与会话证据；不得重复 PNG 数据、改写原断言或将一致像素解释为变化原因／修复证明。
@@ -441,7 +459,7 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标通过 `PrintWindow` 捕获；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式 Worker 恢复已观测，唤醒截图因原生前台未知被阻止 | 实际 IPC／UIA Invoke、独立标题／标记／状态读回、身份／Job／桌面检查及有界清理；唤醒截图成功、真实应用和连续安全仍未验证 |
+| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 与标准控件预期状态读回，显式 close／Worker I/O 释放完成；最终长区间光标断言失败，帧新鲜度／真实应用／连续安全未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |

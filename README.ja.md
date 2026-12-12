@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.49`。
+Cargo ワークスペースのバージョン: `0.10.50`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -133,6 +133,7 @@ Cargo ワークスペースのバージョン: `0.10.49`。
 - Worker 復帰/取得前に lease を検査し、合成待機は 50 ms と残り TTL に制限し、復帰後・取得前に識別を再確認します。成功/失敗は `minimizedWakeAttempted/Applied`、`wokeFromMinimized`、`zOrderLowered`、両方の Z オーダーサンプルと境界/範囲、`wakeForegroundPreserved`、任意の `wakeError`、最終 `windowMinimizedBefore/After` / `windowStateChanged` を保持し、サンプルがなければ `null` を返します。capture の入力送出数はゼロで、復帰項目がウィンドウ状態操作を別に報告します。自動再最小化、アクティブ化、デスクトップ切替、再生は行いません。完了 Worker 回答は失敗を含む復帰/状態/取得観測と専用デスクトップ方針検査を親証拠と `lastOperation` に保持します。後続 lease、降順、PNG、デスクトップとウィンドウ識別の失敗でも適用済み復元を保持しなければなりません。
 - Worker はフレーム予算を原生取得に渡します。WGC はフレームプール作成前に item 寸法を検査し、staging texture/RGBA 分配前に実際の `ContentSize` を検査します。`PrintWindow` は DIB/再サンプリング分配前に物理出力と対象ネイティブ寸法を別々に検査します。型付き WGC 予算拒否は `budget_exceeded` を返し、`PrintWindow` を試行してはなりません。失敗は `captureStage`、`captureFrameDimensions`、`captureFrameByteCount`、`captureFrameByteBudget`、`overBudgetFrameAllocationAttempted=false` とセッション/ウィンドウ観測を保持します。WGC 予算拒否は `printWindowFallbackAttempted=false` を返します。Worker 取得成功は実際の RGBA バイト数と予算を報告します。密詰め画素面上限は総プロセスメモリ、ドライバの行パディング、全 GPU 分配の上限ではありません。
 - 増分観測は、信頼できる取得、要求された PNG encoding、操作後の識別検査がすべて成功してから対象ハッシュを確定しなければなりません。取得失敗は該当対象/プロセス/スレッドの基準だけを消去し（`baselineReset`）、`observationCompleted=false`、`observationStatus="unavailable"`、`visualChangeObserved=null` を返します。復旧は比較せず `baseline_established` を返し、後続取得は `change_observed` または `no_change_observed` を返します。PNG 失敗は原生取得証拠と `pngEncodingCompleted=false` を保持し、基準を進めてはなりません。他の対象や識別が有効なセマンティック失敗は基準を保持します。操作前後の識別失敗はセマンティック操作でも該当基準を消去します。`preDispatchWindowIdentityVerified` と `postDispatchWindowIdentityVerified` は実際の検査を保持します。観測は期待アプリ結果の検証ではありません。
+- 取得後のウィンドウ識別失敗は `pngBase64` を撤回し、`captureOutputDelivered=false`、`captureReliable=false`、`backgroundSafe=false` を返さなければなりません。完了した生成、回読、PNG encoding、適用済み復帰と元の Provider エラーを保持します。親応答と `lastOperation` は撤回後の受渡し状態を保持し、セマンティック識別失敗に取得フィールドを追加してはなりません。
 - `evidenceLevel=standard` または `debug` の成功原生 payload は `data.workerResult`、失敗 payload は `evidence.workerResult` に保持します。完全な PNG データにはいずれかの応答レベルを指定し、既定の要約レベルは簡潔な診断を保持します。
 - 親の data/evidence と `lastOperation` は、原生取得段階、寸法、byte 数/予算、WGC 清理、DPI/fallback 診断、適用済み復帰/状態変化を失敗時も保持しなければなりません。`lastOperation` はピクセルと完全な `workerResult` を保存しません。一致する有効な取得返信は、原生エラーを含む場合も `workerCaptureObservationStage="reply_received"` と `workerRequestCompleted=true` を返さなければなりません。返信検証はフレーム生成、アプリ処理、安全性や期待結果を証明せず、取得以外の操作に取得段階を追加してはなりません。Worker 通信失敗の `workerCaptureObservationStage` は、既知の未投入要求/原生段階ゼロを `not_submitted`、投入済みで有効な返信なしを `reply_unavailable`、明示的に投入不明を `request_submission_unknown` とします。後二者の欠けた原生取得/受渡し、寸法/予算、復帰/状態サンプルは `null` を保持し、既知の部分証拠を上書きしません。Worker 終了/I/O 清理は原生 WinRT/GDI 清理と別に記録し、原生取消や期待結果検証を証明しません。親のセッションサンプルは Worker 原生サンプルを置換してはならず、`verified=false` を維持します。
 - 投入、返信待機と manager 実行准入は同じ十秒期限を使用します。准入時に期限切れの要求は原生処理に入らず、`timeout`、`requestSubmitted=true`、`requestCompleted=true`、`requestExecutionStarted=false`、`requestExpiredBeforeExecution=true`、送出数ゼロ、`partialDispatchPossible=false`、`degradedReason="isolation_request_expired_before_execution"` を返さなければなりません。取得は Worker 投入/完了 `false`、`workerCaptureObservationStage="not_submitted"`、原生取得/復帰段階ゼロ、`captureReliable=false` を返し、フレーム寸法、ウィンドウ状態サンプルや清理証拠を生成してはなりません。拒否記録は返信送信前に保存し、返信喪失時も既存の生存/閉鎖セッションの `lastOperation` と、`sessionId` なし `inspect` の `requestId` ごと最大八件の `expiredRequestReceipts` から確認可能でなければなりません。この上限はセッション/閉鎖記録の容量と独立します。准入済み処理の `requestExecutionStarted=true` は原生送出や期待アプリ効果を証明せず、期限は准入済み呼出しを取り消しません。
@@ -217,6 +218,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.50 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- 操作後のウィンドウ識別失敗で PNG を撤回しても `captureOutputDelivered=true` を保持する不具合を修正しました。修正前回帰は true/false の矛盾で失敗し、強化した二回帰は修正後に成功しました。生成/回読/encoding は true、受渡し/信頼性は false を保持し、親応答と `lastOperation` に反映します。セマンティック識別失敗に取得フィールドを追加せず、元のエラー、適用済み復帰と対象基準消去を保持します。
+- 現バージョンの純粋な `--wake-frame-fixture` 8/8 と既存 `--wake-receipt-fixture` 3/3 が成功しました。同じ PNG の緑/赤、32/33 境界、欠落/不正入力、失敗応答区段を確認し、再取得、画像/アプリ payload 出力、Provider 検証/受け入れ範囲の昇格を行いません。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）は成功しました。完全テストは `--no-fail-fast -j 1 -- --test-threads=1 --nocapture` で exit 101：agent 8/8、core 345/349、dev 4/4、MCP 34/34、smoke 20/20、別 stdio ライフサイクル対象 6/6。後続対象と doc-tests も実行しました。原生 core 四失敗と owned-worker 失敗を保持し、失敗ケースの再実行や assertion の緩和はありません。
+- バックグラウンドメッセージ回帰は `bg_input.rs:1920` の範囲外拒否セッション検査で失敗しました。座標 `(40000,50)`、送出零、前景保持、カーソル非保持で、同箇所に生カーソル端点の記録はありません。遮蔽行列は line 2668 で失敗しました。同じ対象 PNG は 304×232、282,112 RGBA bytes、中心 RGB `(20,200,20)` の緑 marker と一致しましたが、前景 `10617728` を保持してカーソル `(1279,720) → (1279,719)`、input ticks `297199312 → 297199875` が変化し、`backgroundSafe=false` です。
+- OCR は `ocr.rs:1004` の安全検査で失敗しました。認識/結果受渡し完了、matchCount=1、前景保持、カーソル非保持で、後続 bounds 検査は未実行です。原生 wait は `uia_events_live_tests.rs:687` で失敗し、前景 `10617728` を保持してカーソル `(1280,720) → (1279,719)`、input ticks `297221140 → 297224078` が変化しました。期待状態読戻し、停止/TTL 取消と handlers 削除は完了しています。端点変化を Provider に帰属させる証拠はありません。
+- Owned-worker の明示復帰応答は、厳密 assertion の前に同じ PNG の復号を保持しました。非入力デスクトップ三検査、復元/状態変化、絶対最下位読戻しと歴史的准入を観測しました。WGC item 非正寸法の後に明示 `PrintWindow` fallback を使用し、生成/回読/受渡し/信頼性は true：450×275、495,000 RGBA bytes、54,532 PNG bytes、緑画素 12,420。`observationStatus="no_change_observed"`、`visualChangeObserved=false` で、Worker 前景/カーソルと復帰前景は null、Worker/親の `backgroundSafe=false`、Provider `verified=false`、鮮度未検証を保持します。
+- 意図的 Z-order 拒否は `provider_unavailable`、適用済み復元/状態変化、`captureAttempted=false`/`captureProduced=false` を保持し、回読/受渡し未提供、PNG/marker 不可用を記録しました。二復帰応答の独立端点は前景 `10617728`、カーソル `(1280,720)`、input tick `297229671` を保持しました。後続セマンティック/読み取り専用状態検査と明示 close/Worker 退出/I/O 解放検査は実行済みです。IPC 全体は `owned_worker.rs:1740` で区間カーソル `(1280,719) → (1279,719)` の変化により失敗し、前景 `10617728` は保持しました。制御対象の期待状態読戻しは連続安全や実アプリを検証しません。
+- 最終 debug workspace build は成功しました。開始前の空きメモリ 9.15 GiB、プロジェクト/構築プロセス零。二つの読み取り専用静的検査は `issueCount=0`、明示 debug core smoke は実バージョン 0.10.50 で 11/11 成功しました。MCP PID `5808` は自然退出 0、I/O 解放済みで、独立検査でも PID 不在、プロジェクト target プロセス零を確認しました。独立成功は完全テスト失敗を修復しません。
+- 原生行列の一時 PNG は削除され、独立検査でも不在です。対象ウィンドウ破棄と worker join を記録しました。既存 35,253-byte describe ファイルと Rust caches は保持しました。パッケージ化、公開、インストール済みサービス変更/終了はありません。以前の自動 push 拒否は有効で、同等 push 再試行やリモート同期は行っていません。
+- 本記録の照合後、今回の `.codex/tmp/validation-0.10.50.log`（289,032 bytes）だけを正確なパスで削除し、不在を確認しました。再帰削除は行っていません。
 
 2026-12-12（Asia/Tokyo）の 0.10.49 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
@@ -418,6 +432,10 @@ PNG 結果回帰は適用済み復帰後の最終復元、再最小化、サン�
 
 既存の明示的/拒否復帰段階は、同じ IPC 呼出しの後、厳密な結果/セッション検証の前に `owned-explicit-wake-capture-receipt` と `owned-rejected-wake-capture-receipt` を出力しなければなりません。`responseSection` は実際の data/evidence 分岐を選択します。共通取得情報は別々の親/原生取得状態、要求/Worker 段階、送出数、復帰/状態変化、元の code/message、清掃、`fixtureSessionObservation` の端点/入力 ticks を保持し、生 PNG や完全な Worker 結果を出力してはなりません。追加取得、inspect、replay はありません。制御された `--wake-receipt-fixture` は受信結果、受信原生エラー、通信完了不明を確認し、`nativeCapturePerformed=false` を返します。記録は Provider 検証、厳密セッション/実アプリ受け入れ、フレーム鮮度を昇格させてはなりません。
 
+応答の `decodedFrame` は厳密な assertion の前に、選択した区段の `workerResult.pngBase64` だけを復号しなければなりません。Base64/PNG の試行と完了、実際の PNG bytes、復号寸法/RGBA bytes、既存の緑マーカー数（`G>200`、`R/B<80`、数 `>32`）を記録します。PNG の欠落/無効時はマーカー観測を `null` とし、codec code/message/diagnostics と元の Provider エラーを別々に保持します。後続 assertion は同じ復号数を再利用し、前景、カーソル、デスクトップ、識別、Z-order とマーカー検査をすべて保持します。復号成功はフレーム鮮度やアプリ受け入れを確立しません。
+
+純粋な `--wake-frame-fixture` は緑/赤フレーム、32/33 画素境界、PNG 欠落、不正 Base64、非 PNG bytes、失敗 evidence 内の有効 PNG の八ケースを検証します。Provider 失敗/検証状態を保持し、PNG やアプリ payload を出力してはなりません。原生取得、厳密セッション/実アプリ受け入れを実行しません。
+
 IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も提供し、初期化後に独立観測した可視状態を待たなければなりません。テスト専用コントローラは所有 PID/ウィンドウハッシュを照合し、同じ非入力デスクトップで有界 timeout の `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` を読み戻します。Unicode 書込み、空値設定、選択索引 `-1` から `2`、下方向スクロール位置の増加を、送出応答とフレーム変化から分離して検査します。読取り専用の拒否は送出原語ゼロ、元の値、直前フレーム基準を保持しなければなりません。各段階は親の前景/カーソル端点、Worker 原生の不明セッション観測、ウィンドウ/識別証拠を保持します。システム入力、デスクトップ切替、自動再試行は行いません。
 
 読取り専用拒否回帰は、この制御 fixture の前後 PNG を独立復号し、寸法/完全 RGBA と Worker の変化フラグを比較します。元の無変化 assertion 前に `readOnlyFrameComparison` のハッシュ、経路、復号寸法/bytes、チャネル閾値 1 の RGB 差異と bounds、ListBox 状態、拒否送出と session 証拠を記録します。PNG データの重複、元の assertion の置換、一致画素を原因/修復証明と扱うことを禁止します。
@@ -441,7 +459,7 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
-| 専用非入力デスクトップのフィクスチャ | 制御対象は `PrintWindow` で取得。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示 Worker 復元を観測し、復帰時取得は原生前景不明で阻止 | 実 IPC/UIA Invoke、独立タイトル/marker/状態読戻し、識別/Job/デスクトップ確認、有界清理。復帰取得成功、実アプリ/連続安全は未検証 |
+| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA と標準コントロールの期待状態読戻し、明示 close/Worker I/O 解放完了。最後の区間カーソル検査は失敗、鮮度/実アプリ/連続安全は未検証 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 公開ループバック CDP エンドポイントが必要。実アプリ互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。明示 gate の専用 Worker は有界対象キャプチャ/UIA のみ。汎用私有入力は未実装、アプリ互換性は未検証 |
