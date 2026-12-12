@@ -17,6 +17,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::frame_comparison_fixture();
         }
+        Some("--wake-receipt-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::wake_receipt_fixture();
+        }
         _ => windows_test::acceptance(),
     }
 }
@@ -85,6 +89,94 @@ mod windows_test {
         result
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct SessionEndpoint {
+        foreground: Option<isize>,
+        cursor: Option<(i32, i32)>,
+        input_tick: Option<u32>,
+    }
+
+    impl SessionEndpoint {
+        fn capture() -> Self {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+            let foreground = wcm_core::providers::window::foreground_hwnd_raw();
+            let cursor = wcm_core::providers::window::cursor_pos();
+            let mut info = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, ..Default::default()
+            };
+            let input_tick = unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime);
+            Self { foreground: (foreground != 0).then_some(foreground), cursor, input_tick }
+        }
+    }
+
+    fn capture_observation(parent: &Value) -> Value {
+        let native = &parent["workerResult"];
+        let mut capture = serde_json::Map::new();
+        for key in [
+            "workerNativeRoute", "workerRequestSubmitted", "workerRequestCompleted", "workerCaptureObservationStage",
+            "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
+            "workerCleanup", "workerCleanupFailure", "observationStatus", "observationCompleted",
+            "visualChangeObserved", "baselineReset", "dispatched", "dispatchPrimitiveAttempts",
+            "dispatchPrimitiveAcknowledgements", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+            "workerBackgroundSafe", "minimizedStrategy", "minimizedWakeAttempted", "minimizedWakeApplied",
+            "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
+            "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError", "degradedReason",
+            "sessionObservationReason",
+        ] {
+            capture.insert(key.to_string(), parent[key].clone());
+        }
+        for key in [
+            "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureFrameDimensions",
+            "captureFrameByteCount", "captureFrameByteBudget", "captureStage", "wgcError", "wgcCleanup",
+            "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
+        ] {
+            capture.insert(key.to_string(), native[key].clone());
+        }
+        for (key, value) in [
+            ("route", &parent["captureRoute"]), ("workerRoute", &parent["route"]),
+            ("providerVerified", &parent["verified"]), ("workerForegroundPreserved", &native["foregroundPreserved"]),
+            ("workerCursorPreserved", &native["cursorPreserved"]),
+            ("workerSessionObservationReason", &native["sessionObservationReason"]),
+        ] {
+            capture.insert(key.to_string(), value.clone());
+        }
+        let mut parent_capture = serde_json::Map::new();
+        for key in [
+            "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+            "wokeFromMinimized", "minimizedWakeAttempted", "minimizedWakeApplied",
+        ] {
+            parent_capture.insert(key.to_string(), parent[key].clone());
+        }
+        parent_capture.insert("route".to_string(), parent["captureRoute"].clone());
+        capture.insert("parentCapture".to_string(), Value::Object(parent_capture));
+        Value::Object(capture)
+    }
+
+    fn wake_capture_record(result: &Value, before: SessionEndpoint, after: SessionEndpoint) -> Value {
+        let section = if result["ok"] == json!(true) { "data" } else { "evidence" };
+        let error = result.get("error").map(|error| json!({
+            "code":error["code"], "message":error["message"],
+        }));
+        json!({
+            "resultOk":result["ok"], "responseSection":section, "error":error,
+            "capture":capture_observation(&result[section]),
+            "fixtureSessionObservation":{
+                "foregroundBefore":before.foreground, "foregroundAfter":after.foreground,
+                "cursorBefore":before.cursor, "cursorAfter":after.cursor,
+                "foregroundPreserved":before.foreground.zip(after.foreground).map(|(a,b)| a == b),
+                "cursorPreserved":before.cursor.zip(after.cursor).map(|(a,b)| a == b),
+                "lastInputTickBefore":before.input_tick, "lastInputTickAfter":after.input_tick,
+                "cursorCoordinateUnits":"physical_pixels", "cursorSamplingApi":"GetPhysicalCursorPos",
+                "cursorSampleDpiAwareness":"per_monitor_v2",
+            },
+            "verificationScope":"synthetic-owned-worker-capture-receipt-and-session-endpoints",
+            "strictSessionAcceptancePerformed":false, "realApplicationAcceptancePerformed":false,
+            "frameFreshnessVerified":false,
+        })
+    }
+
     fn capture_frame_comparison(
         before: &Value,
         before_frame: &wcm_core::providers::vision::DecodedRgba,
@@ -115,34 +207,6 @@ mod windows_test {
                     "before":before,"after":after,
                 }))
         }).flatten();
-        let capture_observation = |result: &Value| {
-            let parent = &result["data"];
-            let native = &parent["workerResult"];
-            json!({
-                "route":parent["captureRoute"],
-                "captureReliable":native["captureReliable"],
-                "captureAttempted":native["captureAttempted"],
-                "captureProduced":native["captureProduced"],
-                "captureFrameDimensions":native["captureFrameDimensions"],
-                "captureFrameByteCount":native["captureFrameByteCount"],
-                "captureFrameByteBudget":native["captureFrameByteBudget"],
-                "observationStatus":parent["observationStatus"],
-                "visualChangeObserved":parent["visualChangeObserved"],
-                "baselineReset":parent["baselineReset"],
-                "dispatched":parent["dispatched"],"providerVerified":parent["verified"],
-                "foregroundPreserved":parent["foregroundPreserved"],
-                "cursorPreserved":parent["cursorPreserved"],"backgroundSafe":parent["backgroundSafe"],
-                "workerBackgroundSafe":parent["workerBackgroundSafe"],
-                "workerForegroundPreserved":native["foregroundPreserved"],
-                "workerCursorPreserved":native["cursorPreserved"],
-                "workerSessionObservationReason":native["sessionObservationReason"],
-                "minimizedStrategy":parent["minimizedStrategy"],
-                "windowMinimizedBefore":native["windowMinimizedBefore"],
-                "windowMinimizedAfter":native["windowMinimizedAfter"],
-                "windowStateChanged":native["windowStateChanged"],
-                "wokeFromMinimized":native["wokeFromMinimized"],
-            })
-        };
         json!({
             "beforeHash":before["data"]["workerResult"]["frameHash"],
             "afterHash":after["data"]["workerResult"]["frameHash"],
@@ -158,7 +222,7 @@ mod windows_test {
             "changedBounds":diff.and_then(|diff| diff.changed_bounds),
             "meanAbsoluteChannelDifference":diff.map(|diff| diff.mean_abs_diff),
             "alphaChangedPixels":alpha_changed_pixels,"firstChangedPixel":first_changed_pixel,
-            "beforeCapture":capture_observation(before),"afterCapture":capture_observation(after),
+            "beforeCapture":capture_observation(&before["data"]),"afterCapture":capture_observation(&after["data"]),
             "comparisonScope":"same-ipc-capture-original-png",
             "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
         })
@@ -219,6 +283,83 @@ mod windows_test {
             "ok":true,"caseCount":4,"comparisonScope":"synthetic-decoded-frames",
             "nativeCapturePerformed":false,"realApplicationAcceptancePerformed":false,
             "strictSessionAcceptancePerformed":false,
+        }));
+    }
+
+    pub(super) fn wake_receipt_fixture() {
+        let before = SessionEndpoint { foreground: Some(7), cursor: Some((-100,20)), input_tick: Some(9) };
+        let after = SessionEndpoint { foreground: Some(7), cursor: Some((-99,20)), input_tick: Some(10) };
+        let success = json!({"ok":true, "data":{
+            "route":"win32-owned-desktop-worker", "captureRoute":"print-window", "workerNativeRoute":"print-window",
+            "workerRequestSubmitted":true, "workerRequestCompleted":true, "workerCaptureObservationStage":"reply_received",
+            "captureAttempted":true, "captureProduced":true, "captureReliable":true,
+            "dispatched":false, "dispatchPrimitiveAttempts":0, "dispatchPrimitiveAcknowledgements":0, "verified":false,
+            "backgroundSafe":false, "cursorPreserved":true, "workerBackgroundSafe":false,
+            "minimizedWakeApplied":true, "windowStateChanged":true, "wakeZOrderAtBottom":false,
+            "wakeZOrderAboveShell":true, "wakeZOrderBoundary":"immediate_shell_predecessor",
+            "workerResult":{"route":"print-window", "captureAttempted":true, "captureProduced":true,
+                "captureReliable":true, "captureFrameDimensions":{"width":3,"height":2}, "captureFrameByteCount":24,
+                "windowStateChanged":true, "foregroundPreserved":null, "cursorPreserved":null,
+                "pngBase64":"should-not-leak", "applicationTitle":"should-not-leak", "verified":true},
+        }, "evidence":{"captureRoute":"wrong-section"}});
+        let record = wake_capture_record(&success, before, after);
+        assert_eq!(record["responseSection"], json!("data"));
+        assert_eq!(record["capture"]["route"], json!("print-window"));
+        assert_eq!(record["capture"]["workerCaptureObservationStage"], json!("reply_received"));
+        assert_eq!(record["capture"]["providerVerified"], json!(false));
+        assert_eq!(record["capture"]["cursorPreserved"], json!(true));
+        assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], json!(false));
+        assert_eq!(record["fixtureSessionObservation"]["cursorBefore"], json!([-100,20]));
+        assert_eq!(record["capture"]["workerCursorPreserved"], Value::Null);
+        assert!(!record.to_string().contains("should-not-leak"));
+        assert_eq!(record["strictSessionAcceptancePerformed"], json!(false));
+        assert_eq!(record["realApplicationAcceptancePerformed"], json!(false));
+        assert_eq!(record["frameFreshnessVerified"], json!(false));
+
+        let failed = json!({"ok":false,"error":{"code":"provider_unavailable","message":"original wake failure"},
+            "data":{"captureRoute":"wrong-section"},
+            "evidence":{"captureRoute":"none", "workerRequestCompleted":true,
+                "workerCaptureObservationStage":"reply_received", "captureAttempted":false, "captureProduced":false,
+                "captureReliable":false, "windowStateChanged":true, "minimizedWakeApplied":true,
+                "cursorPreserved":false, "backgroundSafe":false, "verified":false,
+                "wakeZOrderBoundary":"unconfirmed", "wakeError":"original placement failure",
+                "workerResult":{"captureAttempted":false,"captureProduced":false,"captureReliable":false,
+                    "windowStateChanged":true,"cursorPreserved":null}}
+        });
+        let record = wake_capture_record(&failed, before, before);
+        assert_eq!(record["responseSection"], json!("evidence"));
+        assert_eq!(record["error"]["message"], json!("original wake failure"));
+        assert_eq!(record["capture"]["route"], json!("none"));
+        assert_eq!(record["capture"]["workerRequestCompleted"], json!(true));
+        assert_eq!(record["capture"]["parentCapture"]["captureAttempted"], json!(false));
+        assert_eq!(record["capture"]["windowStateChanged"], json!(true));
+        assert_eq!(record["capture"]["wakeError"], json!("original placement failure"));
+        assert_eq!(record["capture"]["cursorPreserved"], json!(false));
+        assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], json!(true));
+
+        let transport = json!({"ok":false, "error":{"code":"timeout","message":"original missing reply"},
+            "evidence":{"workerRequestSubmitted":null,"workerRequestCompleted":false,
+                "workerCaptureObservationStage":"request_submission_unknown","captureAttempted":null,
+                "captureProduced":null,"captureReliable":false,"windowStateChanged":true,"minimizedWakeApplied":true,
+                "workerCleanup":{"workerIoReleased":false},"workerCleanupFailure":{"errorCode":"timeout"},
+                "verified":false}
+        });
+        let record = wake_capture_record(&transport, SessionEndpoint::default(), SessionEndpoint::default());
+        assert_eq!(record["capture"]["workerRequestSubmitted"], Value::Null);
+        assert_eq!(record["capture"]["workerRequestCompleted"], json!(false));
+        assert_eq!(record["capture"]["captureAttempted"], Value::Null);
+        assert_eq!(record["capture"]["parentCapture"]["captureAttempted"], Value::Null);
+        assert_eq!(record["capture"]["windowStateChanged"], Value::Null);
+        assert_eq!(record["capture"]["parentCapture"]["windowStateChanged"], json!(true));
+        assert_eq!(record["capture"]["workerCleanup"]["workerIoReleased"], json!(false));
+        assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], Value::Null);
+        assert_eq!(record["fixtureSessionObservation"]["foregroundPreserved"], Value::Null);
+        assert_eq!(record["fixtureSessionObservation"]["lastInputTickBefore"], Value::Null);
+        assert_eq!(record["error"]["message"], json!("original missing reply"));
+        println!("owned-wake-receipt-fixture={}", json!({
+            "ok":true,"caseCount":3,"comparisonScope":"synthetic-worker-capture-receipts",
+            "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
     }
 
@@ -783,6 +924,7 @@ mod windows_test {
         );
         let explicit_minimize_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
         let explicit_minimized = await_minimized(&runtime, &id, &hash, true);
+        let explicit_wake_before = SessionEndpoint::capture();
         let explicit_wake = call(
             &runtime,
             json!({
@@ -790,6 +932,9 @@ mod windows_test {
                 "minimizedStrategy":"background_wake","includePixels":true
             }),
         );
+        let explicit_wake_after = SessionEndpoint::capture();
+        let explicit_wake_receipt = wake_capture_record(&explicit_wake, explicit_wake_before, explicit_wake_after);
+        println!("owned-explicit-wake-capture-receipt={explicit_wake_receipt}");
         let wake_succeeded = explicit_wake["ok"] == json!(true);
         let wake_data = if wake_succeeded {
             &explicit_wake["data"]
@@ -798,6 +943,7 @@ mod windows_test {
         };
         let wake_native = &wake_data["workerResult"];
         assert_eq!(wake_data["workerRequestCompleted"], json!(true));
+        assert_eq!(wake_data["workerCaptureObservationStage"], json!("reply_received"));
         assert_eq!(wake_data["verified"], json!(false));
         assert_eq!(wake_data["minimizedStrategy"], json!("background_wake"));
         assert_eq!(wake_data["minimizedWakeAttempted"], json!(true));
@@ -883,6 +1029,7 @@ mod windows_test {
         );
         for key in [
             "minimizedStrategy",
+            "workerCaptureObservationStage",
             "minimizedWakeAttempted",
             "minimizedWakeApplied",
             "windowMinimizedBefore",
@@ -967,6 +1114,7 @@ mod windows_test {
         );
         let rejected_minimize_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
         let rejected_minimized = await_minimized(&runtime, &id, &hash, true);
+        let rejected_wake_before = SessionEndpoint::capture();
         let rejected_wake = call(
             &runtime,
             json!({
@@ -974,10 +1122,14 @@ mod windows_test {
                 "minimizedStrategy":"background_wake","includePixels":true
             }),
         );
+        let rejected_wake_after = SessionEndpoint::capture();
+        let rejected_wake_receipt = wake_capture_record(&rejected_wake, rejected_wake_before, rejected_wake_after);
+        println!("owned-rejected-wake-capture-receipt={rejected_wake_receipt}");
         assert_eq!(rejected_wake["ok"], json!(false));
         assert_eq!(rejected_wake["error"]["code"], json!("provider_unavailable"));
         let rejected_data = &rejected_wake["evidence"];
         assert_eq!(rejected_data["workerRequestCompleted"], json!(true));
+        assert_eq!(rejected_data["workerCaptureObservationStage"], json!("reply_received"));
         assert_eq!(rejected_data["minimizedWakeApplied"], json!(true));
         assert_eq!(rejected_data["windowStateChanged"], json!(true));
         assert_eq!(rejected_data["zOrderLowered"], json!(true));
@@ -1001,6 +1153,7 @@ mod windows_test {
         let rejected_inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
         for key in [
             "zOrderLowered",
+            "workerCaptureObservationStage",
             "wakeZOrderAtBottom",
             "wakeZOrderAboveShell",
             "wakeZOrderBoundary",
@@ -1324,6 +1477,7 @@ mod windows_test {
         });
         semantic_checks["readOnlyFrameComparison"] = read_only_frame_comparison;
         let mut wake_checks = json!({
+            "explicitCaptureReceipt":explicit_wake_receipt,
             "fixtureMinimizeCallIssued":true,
             "fixtureMinimizePreviouslyVisible":explicit_minimize_visible_before,
             "fixtureMinimizedObserved":explicit_minimized["minimized"],
@@ -1360,6 +1514,7 @@ mod windows_test {
             "lastOperationStateRetained":true,
         });
         let rejected_wake_checks = json!({
+            "captureReceipt":rejected_wake_receipt,
             "fixtureBottomRejectionEnabled":true,
             "fixtureInitialBottomReadbackVerified":rejected_initial_bottom != hwnd,
             "fixtureMinimizePreviouslyVisible":rejected_minimize_visible_before,
