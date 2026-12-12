@@ -540,7 +540,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "limit": { "type": "number", "minimum": 1, "maximum": 200, "default": 50 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "includeUntitled": { "type": "boolean", "default": false }
                 }),
                 &[],

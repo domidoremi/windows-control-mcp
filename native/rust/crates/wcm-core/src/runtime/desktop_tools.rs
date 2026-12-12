@@ -106,16 +106,44 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
 
 impl Runtime {
     pub(super) fn window_list(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(50)
-            .clamp(1, 200) as usize;
+        self.window_list_with_provider(tool, started_at, args, window::window_list)
+    }
+
+    fn window_list_with_provider(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        enumerate: impl FnOnce(usize, bool) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let limit = match args.get("limit") {
+            None => 50,
+            Some(value) => {
+                let limit = value.as_f64().filter(|number| {
+                    number.is_finite() && number.fract() == 0.0
+                        && (1.0..=200.0).contains(number)
+                });
+                let Some(limit) = limit else {
+                    let mut failure = self.validation_failure(
+                        tool, started_at, "window.list.limit must be an integer between 1 and 200.",
+                    );
+                    if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+                        evidence.insert("inputPath".to_string(), json!("$.limit"));
+                        evidence.insert("route".to_string(), json!("none"));
+                        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+                        evidence.insert("observationCompleted".to_string(), json!(false));
+                        screenshot::mark_capture_not_attempted(evidence);
+                        evidence.insert("dispatched".to_string(), json!(false));
+                        evidence.insert("verified".to_string(), json!(false));
+                        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+                    }
+                    return failure;
+                };
+                limit as usize
+            }
+        };
         let include_untitled = args
             .get("includeUntitled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        match window::window_list(limit, include_untitled) {
+        match enumerate(limit, include_untitled) {
             Ok(payload) => {
                 let windows = payload
                     .get("windows")
@@ -137,6 +165,16 @@ impl Runtime {
                 ev.insert("nativeHostRoute".to_string(), json!(true));
                 ev.insert("limit".to_string(), json!(limit));
                 ev.insert("includeUntitled".to_string(), json!(include_untitled));
+                ev.insert("windowEnumerationAttempted".to_string(), json!(true));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+                ev.insert("visualChangeObserved".to_string(), Value::Null);
+                for key in ["route", "truncated", "observationCompleted", "enumerationScope"] {
+                    if let Some(value) = payload.get(key) {
+                        data.insert(key.to_string(), value.clone());
+                        ev.insert(key.to_string(), value.clone());
+                    }
+                }
                 success(tool, started_at, data, ev)
             }
             Err(err) => self.windows_provider_failure(
@@ -561,6 +599,95 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_list_payload(truncated: bool) -> JsonObject {
+        json!({
+            "windows": [{"windowHandleHash": "controlled-window"}],
+            "count": 1, "route": "win32-window-list",
+            "truncated": truncated, "observationCompleted": !truncated,
+            "enumerationScope": "visible_titled_top_level",
+        }).as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn window_list_preserves_integer_limits_and_omission_default() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.list").unwrap();
+        for (args, expected) in [
+            (json!({}), 50),
+            (json!({"limit": 1}), 1), (json!({"limit": 1.0}), 1),
+            (json!({"limit": 17}), 17), (json!({"limit": 17.0}), 17),
+            (json!({"limit": 200}), 200), (json!({"limit": 200.0}), 200),
+        ] {
+            let result = runtime.window_list_with_provider(
+                &tool, now_ms(), args.as_object().unwrap(), |limit, include_untitled| {
+                    assert_eq!(limit, expected, "{args}");
+                    assert!(!include_untitled);
+                    Ok(window_list_payload(false))
+                },
+            );
+            assert_eq!(result["ok"], json!(true), "{args}");
+            assert_eq!(result["data"]["limitedTo"], json!(expected));
+            assert_eq!(result["evidence"]["limit"], json!(expected));
+        }
+    }
+
+    #[test]
+    fn window_list_rejects_invalid_limits_before_enumeration() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.list").unwrap();
+        for value in [
+            Value::Null, json!(true), json!("1"), json!(1.5),
+            json!(0), json!(-1), json!(201), json!(u64::MAX),
+        ] {
+            let attempted = std::cell::Cell::new(false);
+            let args = json!({"limit": value, "includeUntitled": true});
+            let result = runtime.window_list_with_provider(
+                &tool, now_ms(), args.as_object().unwrap(), |_, _| {
+                    attempted.set(true);
+                    Ok(window_list_payload(false))
+                },
+            );
+            assert!(!attempted.get(), "{value}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{value}");
+            assert_eq!(result["evidence"]["inputPath"], json!("$.limit"));
+            for key in [
+                "windowEnumerationAttempted", "captureAttempted", "captureProduced",
+                "dispatched", "verified", "observationCompleted",
+            ] {
+                assert_eq!(result["evidence"][key], json!(false), "{value}/{key}");
+            }
+            assert_eq!(result["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert!(!summary.contains_key("data"));
+            assert_eq!(summary["evidence"]["windowEnumerationAttempted"], json!(false));
+            assert_eq!(summary["evidence"]["inputPath"], json!("$.limit"));
+        }
+    }
+
+    #[test]
+    fn window_list_retains_native_bounded_enumeration_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.list").unwrap();
+        for truncated in [false, true] {
+            let native = window_list_payload(truncated);
+            let result = runtime.window_list_with_provider(
+                &tool, now_ms(), json!({"limit": 1}).as_object().unwrap(), |_, _| Ok(native.clone()),
+            );
+            assert_eq!(result["evidence"]["windowEnumerationAttempted"], json!(true));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert_eq!(result["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["route", "truncated", "observationCompleted", "enumerationScope"] {
+                assert_eq!(result["data"][key], native[key], "{key}/{truncated}");
+                assert_eq!(result["evidence"][key], native[key], "{key}/{truncated}");
+            }
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert!(!summary.contains_key("data"));
+            assert_eq!(summary["evidence"]["truncated"], json!(truncated));
+            assert_eq!(summary["evidence"]["observationCompleted"], json!(!truncated));
+        }
+    }
 
     #[test]
     fn window_capture_evidence_retains_cleanup_and_withheld_output_without_promoting_session_state() {
