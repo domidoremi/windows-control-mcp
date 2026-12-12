@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.43`。
+Cargo 工作区版本：`0.10.44`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -213,6 +213,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.44 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- owned-worker 集成现在对两次恢复采集都请求原始 PNG，并用同一比较器处理 post-invoke 与 recovery-stable 帧对。严格断言前保留解码尺寸／字节数、原始 RGBA 变化、RGB 阈值差分、alpha 变化、首个变化像素、原生哈希、基线／状态、路由、窗口状态及调用者／Worker 会话证据。独立比较以原始像素与尺寸为准，匹配哈希或零 RGB 差分不得隐藏 alpha／尺寸变化；采集／Provider 验证语义及既有原生断言保持不变。
+- 自定义 `--frame-comparison-fixture` 入口的四个受控用例通过：像素不变、RGB 变化、仅 alpha 变化、字节相同但尺寸变化。保持已知 false 与不可用值，暴露合成 reported／hash 不匹配，并返回 `nativeCapturePerformed=false`。workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最终 debug workspace build、两项静态检查（`issueCount=0`）及显式 debug core smoke 11/11 通过。
+- 完整串行 workspace tests 退出 101：core 334/336、MCP 32/32、agent 8/8、dev 4/4、smoke 20/20；owned-worker IPC 另有失败。两项 core 失败及后续 IPC 失败均为严格光标保持检查。未删除或放宽光标断言，未为取得通过而重跑原生用例。
+- core owned-desktop probe 观察到 Invoke 确认、预期标题及变更标记像素，保留 Provider `verified=false`。WGC 报非正尺寸后，PrintWindow 兼容帧由 360×220 重采样为 450×275／495,000 RGBA bytes；Worker 前台／光标样本为 null，`backgroundSafe=false`。独立调用者光标端点 `(2141,1100) → (2133,1032)`，前台保持 `10617728`，因此断言失败。cleanup 记录 job 活跃进程零、desktop handle 已关闭及进程清理验证；desktop object 销毁仍为 null。
+- 原生 wait 记录匹配与无关原生 wakeup 各一、周期复查一、stop／TTL 取消及 handler 移除，但光标端点由 `(1280,720)` 变为 cleanup 前 `(1124,823)`、cleanup 后 `(1135,833)`。前台保持 `10617728`，input ticks 为 `283457906 → 283460484 → 283460484`，cleanup 前目标不在前台。该证据不归属光标变化原因。
+- IPC post-invoke 与 recovery-stable 帧对独立匹配：每帧均为 450×275／495,000 RGBA bytes，RGB／alpha 变化零，变化 bounds／首像素为 null，第二次采集 `visualChangeObserved=false`。post-invoke 哈希均为 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`；恢复哈希均为 `eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e`。恢复先保留 `baseline_established` 与 null 初始变化，再为 `no_change_observed`。两次恢复的调用者光标样本均 false；Worker 样本为 null，原因 `user_session_observation_unavailable`，`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false`。
+- IPC 随后到显式 `background_wake`：请求完成、唤醒应用、最小化到恢复的状态变化、非 topmost 绝对底部读回及调用者前台保持的断言通过，Provider 仍为 `verified=false`。之后 `cursorPreserved=false` 与预期 true 冲突，在后续采集结果、语义／只读检查及最终 IPC 验收／cleanup 检查前失败。恢复稳定仅在本次两 PNG 均请求的新运行中通过，不构成复现或修复 0.10.43 恢复失败。
+- 最终 build 前独立扫描发现项目验收进程零、IPC test PID `23620` 不存在，可用内存 4.42 GiB。core-smoke PID `30972` 自然退出 0、记录 I/O 释放并经独立检查不存在。失败 IPC 未产生最终生命周期记录，完整 owned job／desktop 验收仍未验证；未对未改的 UIA／WGC 产品路径等价重试失败的 0.10.43 Win32 smoke。历史失败保持未归属；未打包、发布或更新已安装服务。
 
 0.10.43 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 

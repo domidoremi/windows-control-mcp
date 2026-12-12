@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.43`。
+Cargo ワークスペースのバージョン: `0.10.44`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -213,6 +213,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.44 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- owned-worker integration は二つの回復 capture に元 PNG を要求し、post-invoke と recovery-stable pair に同じ comparator を使用します。厳密 assertion 前に復号 dimension／byte、raw RGBA 変化、RGB threshold diff、alpha 変化、最初の変更 pixel、native hash、baseline／status、route、window state、caller／Worker session 証拠を保持します。独立比較は raw pixel と dimension を使い、一致 hash や零 RGB diff で alpha／dimension 変化を隠してはなりません。capture／Provider 検証意味と既存原生 assertion は変更しません。
+- custom `--frame-comparison-fixture` entrypoint の受制御四 case は通過しました：不変 pixel、RGB 変化、alpha だけの変化、同じ byte で dimension 変更。既知 false／不可用値を保持し、合成 reported／hash 不一致を露出し、`nativeCapturePerformed=false` を返します。workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最終 debug workspace build、二つの静的 check（`issueCount=0`）、明示 debug core smoke 11/11 は通過しました。
+- 完全直列 workspace tests は終了 101：core 334/336、MCP 32/32、agent 8/8、dev 4/4、smoke 20/20。owned-worker IPC も失敗しました。二つの core 失敗と後続 IPC 失敗は厳密 cursor 保持 check でした。cursor assertion を削除／緩和せず、成功取得のために原生 case を再実行しませんでした。
+- core owned-desktop probe は Invoke acknowledgement、期待 title、変更 marker pixel を観測し、Provider `verified=false` を保持しました。WGC の非正 dimension 後、PrintWindow 互換 frame は 360×220 から 450×275／495,000 RGBA bytes に再 sample されました。Worker foreground／cursor sample は null、`backgroundSafe=false`。独立 caller cursor 端点は `(2141,1100) → (2133,1032)`、foreground は `10617728` のままで assertion が失敗しました。cleanup は job 活躍 process 零、desktop handle close、process cleanup 検証を記録し、desktop object 破棄は null のままでした。
+- 原生 wait は一致／無関係 native wakeup 各一、周期再 check 一、stop／TTL 取消、handler 除去を記録しましたが、cursor 端点は `(1280,720)` から cleanup 前 `(1124,823)`、cleanup 後 `(1135,833)` に変化しました。foreground は `10617728`、input ticks は `283457906 → 283460484 → 283460484`、cleanup 前 target は非 foreground でした。cursor 変化原因は帰属しません。
+- IPC post-invoke／recovery-stable pair は独立一致しました。各 frame は 450×275／495,000 RGBA bytes、RGB／alpha 変化零、変更 bounds／最初の pixel は null、第二 capture は `visualChangeObserved=false`。post-invoke hash は両方 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7`、回復 hash は両方 `eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e`。回復は初回 `baseline_established`／null 変化、次に `no_change_observed` を保持しました。回復 caller cursor sample は両方 false、Worker sample は null、原因 `user_session_observation_unavailable`、`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false` でした。
+- IPC は続いて明示 `background_wake` に到達しました。request 完了、wake 適用、最小化から restore の state 変化、非 topmost 絶対底部読戻し、caller foreground 保持の assertion は通過し、Provider `verified=false` を維持しました。その後 `cursorPreserved=false` 対期待 true で失敗し、後続 capture result、semantic／read-only、最終 IPC acceptance／cleanup check に到達しませんでした。回復安定は二 PNG を要求した今回の新しい実行だけで通過し、0.10.43 の回復失敗を再現／修復しません。
+- 最終 build 前の独立 scan は project 検証 process 零、IPC test PID `23620` 不在、利用可能 memory 4.42 GiB を確認しました。core-smoke PID `30972` は自然終了 0、I/O 解放を記録し、独立不在 check を通過しました。失敗 IPC は最終 lifecycle 記録がなく、完全 owned job／desktop 受け入れは未検証です。未変更 UIA／WGC product path で失敗した 0.10.43 Win32 smoke を同等 retry しませんでした。過去失敗は未帰属で、package、release、installed service 更新はありません。
 
 2026-12-12（Asia/Tokyo）の 0.10.43 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
