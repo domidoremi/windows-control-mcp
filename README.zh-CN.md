@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.67`。
+Cargo 工作区版本：`0.10.68`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -23,6 +23,7 @@ Cargo 工作区版本：`0.10.67`。
 
 ## 能力边界
 
+- 对至少包含一个 alpha ≥128 像素的模板，PNG 匹配仅使用粗候选加速精确掩码评分。除非精修得到满分匹配，返回最高分或 `target_not_found` 前必须检查所选区域内每个合法整像素起点；粗网格对齐、稀疏样本分数及前八候选不得建立内容不存在。追加精确搜索不改变 alpha 掩码（`alpha < 128`）、分数阈值、捕获路由或 MCP Schema，不验证输入动作或帧新鲜度。非满分／未命中搜索可能耗时更长；不新增完整搜索耗时或进程内存上限。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
 - `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
 - `target.resolve`、`observe.waitFor` 和 `screenshot.capture` 允许可选唤醒改变窗口状态，因此 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。`ToolRisk` 与 `_meta` 保持不变；`destructiveHint` 继续使用既有风险映射。
@@ -235,6 +236,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.68 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 模板匹配保留粗候选精修的满分快速路径；非满分或未命中必须逐个整像素起点完成精确掩码搜索。既有归一化绝对误差阈值裁剪部分评分，精确分数 1 允许提前结束。修复离网格漏检、稀疏评分拒绝合法全样本分数及八个粗评分并列候选导致的低分错选。Alpha 掩码、捕获／输入路由、工具 Schema 和依赖保持不变；锁文件仅更新五个 workspace 包版本。
+- 首条 runner 因不支持的 `Tee-Object` 参数组合失败，未建立测试结果。修正后的旧生产实现基线在 25.24 秒后退出 101（9.69 GiB、构建／项目 target 进程零），2/5 通过。离网格首个尺寸及 decoy channel 8 失败，后续变体未执行；后者返回 `(196,0)`，未选择满分 `(224,0)`。修复后聚焦模板检查 6/6 通过，耗时 53.98 秒（10.53 GiB、两类进程零），覆盖两种尺寸／decoy 值、完整分数接受、区域排除及 alpha 掩码。
+- 首次原生图像夹具在 1.35 秒后退出 101（10.21 GiB、两类进程零），0/1 通过。三个 Runtime 调用已分别返回图像定位成功、`image_present` 成功及保留 found 最后观测的 `image_absent` 超时，但新断言错误地要求既有 `left/top/width/height` bounds 契约包含 `right/bottom`。夹具修正还将缺失的定位 verification 保持为未知，而非制造 `verified=false`；生产搜索未改变。
+- 修正后的原生图像验收 1/1 通过，耗时 18.92 秒（10.79 GiB、两类进程零）。自有非激活窗口产生 WGC 帧 384×292／448,512 RGBA 字节，576 个黑白标记像素与已知绘制值独立逐项比较。Runtime `target.resolve(kind=image)` 返回分数 1、物理 bounds `(122,155,24,24)`；`image_present` 验证观察条件，`image_absent` 超时并保持 `lastObservation.observationStatus="found"` 与 `matched=false`。未派发输入动作；窗口 guard 结束后独立读回不存在。
+- 两次原生执行均保留原始会话收据。首次完整夹具区间前台 `104402658` 保持，光标 `(1280,734)→(1279,733)`、输入 tick `348201390→348202296`。修正后的完整区间前台及光标 `(1279,733)` 端点保持，tick `348637468→348638953`，内部 absence wait 仍保留 `cursorPreserved=false`、`backgroundSafe=false` 与 `user_session_changed_during_operation`。外围保持不得覆盖内部变化或建立原因。定位 verification 保持缺失，两项 wait 均为 `verified=false`；WGC 清理保留五次 API 确认与 `resourceReleaseVerified=false`。严格会话／真实应用／新鲜度标志仍为 false，历史会话失败未归因或修复。
+- 竞争构建多次阻止启动；当时可用 7.36–10.00 GiB、项目 target 进程零，未启动依赖的重阶段，未终止其他进程。后续只读检查发现构建进程零、9.51 GiB，修正后的原生阶段再次执行自身门控。之后各阶段采用有界资源等待，保持 ≥6 GiB／构建进程零／项目 target 进程零的门控。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）在 30.11 秒后退出 0（10.04 GiB、两类进程零）。完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）在 138.44 秒后退出 101，启动内存／进程数相同：core 425/426、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20。独立 owned-worker target 成功，实际 stdio 生命周期入口明确报告六项通过；零测试目标不建立这些检查。
+- 完整套件唯一失败为既有 `uia_events_live_tests.rs:859` 原生 UIA 严格会话断言，不是图像匹配失败。目标 `a221d1da502f5869` 的前台全程为 `104402658`；光标 `(1280,733)→(1280,734)` 在夹具清理前已经变化，清理后保持，tick `348992781→348993375→348993375`，`targetWasForegroundBeforeCleanup=false`。记录了属性回执、独立预期名称读回和处理器移除，最后的全部 event-source 断言未执行。失败仍未归因，未重跑、放宽或标记修复。
+- 完整套件的图像夹具再次独立检查 576 像素，返回相同满分／bounds；不存在等待返回超时，并保留 found 观测。前台端点保持，光标 `(1279,733)→(1280,734)`、tick `348988843→348989437`，absence 结果保持不安全观测。Owned-worker IPC 保留 ready／desktop／title／marker／exit／I/O 证据、`providerVerified=false`、Worker 会话采样不可用、无系统输入，以及原 WGC 非正尺寸错误和明确的 `print-window` 回退。这些合成结果不建立真实应用、严格会话或新帧等价交互。
+- 独立串行 debug workspace build 在 5.51 秒后退出 0（9.17 GiB、两类进程零，此前有界资源等待 81.4 秒）。四个实际 executable 产物存在，Cargo package ID 均以 `#0.10.68` 结束。未构建发布包，未替换已安装服务。
+- 两次私有 native stdio harness 均保留失败，各为 0/4：新夹具错误地要求未知目标路由返回原语计数。显式 debug 仍未提供这些字段；源码复核确认既有 Provider 调用前的路由完成器不提供它们。第二个 Native 子进程 PID `13888` 自然退出 0、I/O 完成，六输入／五回复，实际 `serverInfo.version=0.10.68`，独立查询确认 PID 不存在。四份已保存 debug 回复的既有契约字段复核通过（`target_not_found`、`route=none`、`before_dispatch`、派发／verification／fallback false），缺失计数仍为缺失／null。原 harness 失败未改为通过，未启动第三个 MCP 进程或重放请求。未执行独立应用／光标坐标验收。
+- Debug `workspace-check`／`publication-check` 分别在 1.69／1.97 秒后退出 0，均 `ok=true`、`issueCount=0`；catalog 35/35，tracked internal paths 为空。这些只读检查不覆盖完整套件 UIA 失败，也不建立发布结果。
+- 清理独立确认 live-fixture 回执中的五个原路径不存在。`bg-live` guard 仍保留 not-found、`removeAcknowledged=false` 与 `filePresentAfter=false`，未将失败改写为删除确认。两个已检查的空私有运行目录、临时 stdio helper 及 419,964 字节 canonical 日志在上述关键收据记录后精确删除，未使用递归／Force；独立读回确认四项均不存在。两个既有验收文件、Rust debug 缓存和四个 executable 产物保留。
 
 0.10.67 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

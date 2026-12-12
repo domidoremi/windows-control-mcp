@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.67`。
+Cargo ワークスペースのバージョン: `0.10.68`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -23,6 +23,7 @@ Cargo ワークスペースのバージョン: `0.10.67`。
 
 ## 能力境界
 
+- Alpha ≥128 の pixel を一つ以上含む PNG テンプレートの粗候補は、正確な mask score の高速化にのみ使用します。精密化で満点を得た場合を除き、最高 score または `target_not_found` を返す前に、選択領域の全合法整数 pixel 起点を検査しなければなりません。粗格子、疎な sample score、上位八候補で不存在を確定してはなりません。追加 exact scan は alpha mask（`alpha < 128`）、score threshold、取得 route、MCP schema を変更せず、入力操作や frame freshness を検証しません。非満点／未一致検索は長くなる場合があり、検索全体の時間・process memory 上限は追加しません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
 - `target.resolve`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
@@ -235,6 +236,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.68 作業記録：
+
+- テンプレート照合は粗候補の精密化を満点 fast path として保持し、非満点／未一致では全整数 pixel 起点の exact mask search を完了します。既存の正規化絶対誤差 threshold が部分 score を剪定し、正確な score 1 で終了できます。格子外の見落とし、疎な score による合法な全 sample score の拒否、粗 score 同点八候補による低 score 選択を修正しました。Alpha mask、取得／入力 route、tool schema、依存は不変、lockfile は workspace 五 package version のみ更新しました。
+- 最初の runner は非対応 `Tee-Object` parameter 組合せで失敗し、test result は確定しません。修正後の旧 production baseline は 25.24 秒後に終了 101（空き 9.69 GiB、build/project-target process 零）、2/5 合格でした。格子外の最初の size と decoy channel 8 で停止し、後続 variant は未実行；後者は満点 `(224,0)` ではなく `(196,0)` を返しました。修正後の focused template は 53.98 秒後に 6/6 合格（10.53 GiB、両 count 零）、両 size/decoy 値、全 score、領域除外と alpha mask を検査しました。
+- 最初の native image fixture は 1.35 秒後に終了 101（10.21 GiB、両 count 零）、0/1 合格でした。Runtime 三呼出しは画像解決成功、`image_present` 成功、found 最後観測付き `image_absent` timeout を既に返しましたが、新 assertion は既存 `left/top/width/height` bounds に `right/bottom` を誤って要求しました。Fixture 修正は未提供の resolution verification を未知のまま保持し、`verified=false` を作りません；production search は不変でした。
+- 修正 native image は 18.92 秒後に 1/1 合格（10.79 GiB、両 count 零）。Owned 非 activate window の WGC は 384×292/448,512 RGBA bytes、既知の描画値と黒白 marker 576 pixels を独立比較しました。Runtime `target.resolve(kind=image)` は score 1、物理 bounds `(122,155,24,24)` を返し、`image_present` は観測条件を検証、`image_absent` は timeout と `lastObservation.observationStatus="found"`、`matched=false` を保持しました。入力操作は dispatch せず、guard 終了後の window 不在を独立確認しました。
+- 両 native run の元 session receipt を保持します。初回の全 fixture 区間は前景 `104402658` を保持しましたが cursor `(1280,734)→(1279,733)`、input tick `348201390→348202296`。修正 run の外側は前景と cursor `(1279,733)` 端点を保持、tick `348637468→348638953` でも、内側 absence wait は `cursorPreserved=false`、`backgroundSafe=false`、`user_session_changed_during_operation` を保持しました。外側保持で内側変化を上書きし、原因を確定してはなりません。Resolution verification は未提供、両 wait は `verified=false`；WGC cleanup は五 API acknowledgement と `resourceReleaseVerified=false`。Strict-session/real-application/freshness flag は false、歴史的 session failure の原因や修復は確定しません。
+- 競合 build は空き 7.36–10.00 GiB/project-target process 零でも複数 start を阻止し、依存する重い phase を開始せず、他 process を終了しませんでした。後続の読取専用調査は build process 零/9.51 GiB を確認し、修正 native phase は自身の gate を再検査しました。以後は有界 resource wait と同じ ≥6 GiB/build 零/project-target 零 gate を保持しました。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）は 30.11 秒後に終了 0（10.04 GiB、両 process count 零）。全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は同じ開始 memory/count で 138.44 秒後に終了 101：core 425/426、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20。独立 owned-worker target は成功、実 stdio lifecycle entry は六件合格を明示し、zero-test target はこれらを証明しません。
+- 全 suite の唯一の failure は既存 `uia_events_live_tests.rs:859` native UIA strict-session assertion で、image matching ではありません。Target `a221d1da502f5869` の前景は全区間 `104402658`、cursor `(1280,733)→(1280,734)` は fixture cleanup 前に既に変化し、cleanup 後も保持、tick `348992781→348993375→348993375`、`targetWasForegroundBeforeCleanup=false`。Property receipt、独立 expected-name 読戻し、handler 除去を記録しましたが、最後の全 event-source assertion は未実行。原因を確定せず、再実行・緩和・修復扱いをしていません。
+- 全 suite image fixture は再び 576 pixels を独立検査し、同じ満点/bounds と absence timeout の found 観測を保持しました。前景端点は保持、cursor `(1279,733)→(1280,734)`、tick `348988843→348989437`、absence は unsafe 観測を保持しました。Owned-worker IPC は ready/desktop/title/marker/exit/I/O、`providerVerified=false`、worker session sample 不可、system input なし、元 WGC 非正 size error と明示 `print-window` fallback を保持しました。合成結果は実 app、strict session、新 frame 等価操作を確定しません。
+- 独立直列 debug workspace build は 5.51 秒後に終了 0（9.17 GiB、両 process count 零、前段の有界 resource wait 81.4 秒）。実 executable 四つの存在と Cargo package ID `#0.10.68` を検査しました。Release package や導入済み service の置換は行いません。
+- Private native stdio harness 二回は各 0/4 の failure を保持します。新 fixture は unknown-target router に primitive counter を誤って要求し、明示 debug でも field は未提供；source 調査は既存 pre-provider router completion がこれらを供給しないと確認しました。第二 native child PID `13888` は自然終了 0/I/O 完了、入力六件/返信五件、実 `serverInfo.version=0.10.68`、独立 lookup で不在でした。保存済み debug 四返信の既存 contract field（`target_not_found`、`route=none`、`before_dispatch`、dispatch/verification/fallback false）を局所検査しましたが、counter は未提供/null のままです。元 harness failure を成功にせず、第三 MCP process/request は開始しません。独立 app/cursor-position acceptance は未実行です。
+- Debug `workspace-check`/`publication-check` は 1.69/1.97 秒後に終了 0、両方 `ok=true`/`issueCount=0`、catalog 35/35、tracked internal paths 空でした。読取専用検査は全 suite の UIA failure を上書きせず、publication を確定しません。
+- Live-fixture receipt の元 path 五つは独立確認で不在でした。`bg-live` guard は not-found/`removeAcknowledged=false`/`filePresentAfter=false` を保持し、失敗を削除 acknowledgement に変更しません。検査済み空 private runtime 二つ、disposable stdio helper と 419,964-byte canonical log は上記 receipt 記録後に正確に削除、recursive/Force は使用せず、別の読戻しで四つの不在を確認しました。既存 acceptance file 二つ、Rust debug cache と executable 四つは保持しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.67 作業記録：
 
