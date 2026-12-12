@@ -1188,7 +1188,9 @@ pub fn dom_input_dispatch(
         } else {
             JsonObject::new()
         };
-        let mut cleanup = if matches!(action, "pressKey" | "hotkey") {
+        let mut cleanup = if matches!(action,
+            "click" | "rightClick" | "doubleClick" | "longPress" | "drag" | "pressKey" | "hotkey"
+        ) {
             json!({
                 "cleanupAttempted": false,
                 "cleanupPrimitiveAttempts": 0,
@@ -1346,99 +1348,13 @@ fn dom_input_dispatch_inner(
     };
 
     match action {
-        "click" | "rightClick" => {
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-            )?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
-            )?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
-            )?;
-        }
-        "doubleClick" => {
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-            )?;
-            for count in [1u32, 2u32] {
-                send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
-                )?;
-                send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": count }),
-                )?;
-            }
-        }
-        "longPress" => {
-            let duration_ms = args
-                .get("durationMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(500)
-                .clamp(10, 10_000);
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-            )?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
-            )?;
-            std::thread::sleep(Duration::from_millis(duration_ms));
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
-            )?;
+        "click" | "rightClick" | "doubleClick" | "longPress" | "drag" => {
+            dispatch_cdp_mouse_action(ws_url, action, args, (cx, cy), cdp_button, dispatch, cleanup)?;
         }
         "hover" => {
             send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-            )?;
-        }
-        "drag" => {
-            let to_x = args.get("toX").and_then(Value::as_f64).unwrap_or(cx);
-            let to_y = args.get("toY").and_then(Value::as_f64).unwrap_or(cy);
-            let steps = args
-                .get("steps")
-                .and_then(Value::as_u64)
-                .unwrap_or(10)
-                .clamp(1, 100) as usize;
-            let duration_ms = args
-                .get("durationMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(150)
-                .min(10_000);
-            let step_delay = duration_ms / steps as u64;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-            )?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mousePressed", "x": cx, "y": cy, "button": cdp_button, "clickCount": 1 }),
-            )?;
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let px = cx + (to_x - cx) * t;
-                let py = cy + (to_y - cy) * t;
-                if step_delay > 0 {
-                    std::thread::sleep(Duration::from_millis(step_delay));
-                }
-                send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": px, "y": py, "button": cdp_button, "buttons": 1 }),
-                )?;
-            }
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseReleased", "x": to_x, "y": to_y, "button": cdp_button, "clickCount": 1 }),
             )?;
         }
         "scroll" => {
@@ -1512,6 +1428,128 @@ fn dom_input_dispatch_inner(
     out.insert("action".to_string(), json!(action));
     out.insert("intrusiveFallbackRequired".to_string(), json!(false));
     Ok(out)
+}
+
+struct CdpMouseRelease {
+    x: f64,
+    y: f64,
+    click_count: u32,
+}
+
+/// Cleanup releases this action's button only, without repairing the original error.
+fn dispatch_cdp_mouse_action(
+    ws_url: &str,
+    action: &str,
+    args: &JsonObject,
+    (cx, cy): (f64, f64),
+    button: &str,
+    dispatch: &mut DispatchProgress,
+    cleanup: &mut JsonObject,
+) -> Result<(), ProviderError> {
+    let button_mask = match button {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    };
+    let mut pending: Option<CdpMouseRelease> = None;
+    let result = {
+        let mut send = |kind: &str, x: f64, y: f64, click_count: u32| {
+            let mut params = JsonObject::new();
+            params.insert("type".to_string(), json!(kind));
+            params.insert("x".to_string(), json!(x));
+            params.insert("y".to_string(), json!(y));
+            params.insert("buttons".to_string(), json!(
+                if kind == "mousePressed" || kind == "mouseMoved" && pending.is_some() {
+                    button_mask
+                } else {
+                    0
+                }
+            ));
+            if kind != "mouseMoved" || pending.is_some() {
+                params.insert("button".to_string(), json!(button));
+            }
+            if kind != "mouseMoved" {
+                params.insert("clickCount".to_string(), json!(click_count));
+            }
+            let result = dispatch.call("Input.dispatchMouseEvent", true, || {
+                ws_cdp_call(ws_url, "Input.dispatchMouseEvent", Value::Object(params))
+            });
+            // An explicit pre-write failure changes neither the pending button nor its point.
+            if result.as_ref().err().and_then(|error| error.payload.get("cdpRequestWriteAttempted"))
+                != Some(&Value::Bool(false))
+            {
+                if kind == "mousePressed" {
+                    pending = Some(CdpMouseRelease { x, y, click_count });
+                } else if let Some(release) = &mut pending {
+                    release.x = x;
+                    release.y = y;
+                }
+            }
+            if kind == "mouseReleased" && result.is_ok() {
+                pending = None;
+            }
+            result
+        };
+        (|| {
+            send("mouseMoved", cx, cy, 0)?;
+            let click_count = if action == "doubleClick" { 2 } else { 1 };
+            for count in 1..=click_count {
+                send("mousePressed", cx, cy, count)?;
+                let (to_x, to_y) = if action == "drag" {
+                    let to_x = args.get("toX").and_then(Value::as_f64).unwrap_or(cx);
+                    let to_y = args.get("toY").and_then(Value::as_f64).unwrap_or(cy);
+                    let steps = args.get("steps").and_then(Value::as_u64)
+                        .unwrap_or(10).clamp(1, 100);
+                    let duration_ms = args.get("durationMs").and_then(Value::as_u64)
+                        .unwrap_or(150).min(10_000);
+                    let step_delay = duration_ms / steps;
+                    for step in 1..=steps {
+                        let t = step as f64 / steps as f64;
+                        if step_delay > 0 {
+                            std::thread::sleep(Duration::from_millis(step_delay));
+                        }
+                        send("mouseMoved", cx + (to_x - cx) * t, cy + (to_y - cy) * t, 0)?;
+                    }
+                    (to_x, to_y)
+                } else {
+                    if action == "longPress" {
+                        let duration_ms = args.get("durationMs").and_then(Value::as_u64)
+                            .unwrap_or(500).clamp(10, 10_000);
+                        std::thread::sleep(Duration::from_millis(duration_ms));
+                    }
+                    (cx, cy)
+                };
+                send("mouseReleased", to_x, to_y, count)?;
+            }
+            Ok(())
+        })()
+    };
+    let mut pending_count = usize::from(pending.is_some());
+    if result.is_err()
+        && let Some(release) = pending
+    {
+        let released = ws_cdp_call(ws_url, "Input.dispatchMouseEvent", json!({
+            "type": "mouseReleased", "x": release.x, "y": release.y, "button": button,
+            "buttons": 0, "clickCount": release.click_count,
+        }));
+        let acknowledged = released.is_ok();
+        cleanup.insert("cleanupAttempted".to_string(), json!(true));
+        cleanup.insert("cleanupPrimitiveAttempts".to_string(), json!(1));
+        cleanup.insert("cleanupPrimitiveAcknowledgements".to_string(), json!(usize::from(acknowledged)));
+        cleanup.insert("cleanupDispatchAcknowledged".to_string(), json!(acknowledged));
+        if let Err(error) = released {
+            cleanup.insert("cleanupErrors".to_string(), json!([{
+                "button": button, "x": release.x, "y": release.y, "clickCount": release.click_count,
+                "message": error.message,
+                "cdpRequestWriteAttempted": error.payload.get("cdpRequestWriteAttempted")
+                    .cloned().unwrap_or(Value::Null),
+            }]));
+        } else {
+            pending_count = 0;
+        }
+    }
+    cleanup.insert("pendingReleaseCount".to_string(), json!(pending_count));
+    result
 }
 
 #[derive(Default)]
@@ -2935,6 +2973,231 @@ mod tests {
             assert_eq!(payload["backgroundSafe"], json!(
                 payload["foregroundPreserved"] == json!(true) && payload["cursorPreserved"] == json!(true)
             ));
+        }
+    }
+
+    #[test]
+    fn cdp_pointer_success_preserves_button_masks_and_no_cleanup() {
+        for action in ["click", "rightClick", "doubleClick", "longPress", "drag"] {
+            for (button, mask) in [("left", 1), ("right", 2), ("middle", 4)] {
+                let count = if matches!(action, "doubleClick" | "drag") { 5 } else { 3 };
+                let mock = MockCdp::start(vec![Some(json!({})); count]);
+                let result = dom_input_dispatch(&mock.target, action, json!({
+                    "x": 10, "y": 20, "button": button, "toX": 30, "toY": 40,
+                    "steps": 2, "durationMs": if action == "longPress" { 10 } else { 0 },
+                }).as_object().unwrap());
+                let requests = mock.finish();
+                let payload = result.unwrap();
+                assert_eq!(requests.len(), count, "{action}/{button}: {requests:?}");
+                for (index, request) in requests.iter().enumerate() {
+                    assert_eq!(request["method"], json!("Input.dispatchMouseEvent"));
+                    let event = &request["params"];
+                    let pressed = event["type"] == json!("mousePressed")
+                        || event["type"] == json!("mouseMoved") && index > 0;
+                    assert_eq!(event.get("buttons").cloned().unwrap_or_else(|| json!(0)),
+                        json!(if pressed { mask } else { 0 }),
+                        "{action}/{button}: {request:?}");
+                    if index > 0 {
+                        assert_eq!(event["button"], json!(button));
+                    }
+                }
+                assert_eq!(payload["dispatched"], json!(true));
+                assert_eq!(payload["dispatchPrimitiveAttempts"], json!(count));
+                assert_eq!(payload["dispatchPrimitiveAcknowledgements"], json!(count));
+                assert_eq!(payload["cleanupAttempted"], json!(false));
+                assert_eq!(payload["cleanupPrimitiveAttempts"], json!(0));
+                assert_eq!(payload["cleanupPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(payload["cleanupDispatchAcknowledged"], Value::Null);
+                assert_eq!(payload["pendingReleaseCount"], json!(0));
+                assert_eq!(payload["cleanupErrors"], json!([]));
+                assert_eq!(payload["inputStateVerified"], json!(false));
+                assert_eq!(payload["verified"], json!(false));
+            }
+        }
+        let mock = MockCdp::start(vec![Some(json!({})); 3]);
+        let payload = dom_input_dispatch(&mock.target, "rightClick", &JsonObject::new()).unwrap();
+        let requests = mock.finish();
+        assert_eq!(requests[1]["params"]["button"], json!("right"));
+        assert_eq!(requests[1]["params"]["buttons"], json!(2));
+        assert_eq!(payload["pendingReleaseCount"], json!(0));
+    }
+
+    #[test]
+    fn cdp_pointer_failed_press_releases_only_attempted_button() {
+        for action in ["click", "rightClick", "doubleClick", "longPress", "drag"] {
+            let mock = MockCdp::start(vec![Some(json!({})), None, Some(json!({}))]);
+            let result = dom_input_dispatch(&mock.target, action, json!({
+                "x": 10, "y": 20, "button": "right", "toX": 30, "toY": 40,
+                "steps": 2, "durationMs": 10,
+            }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 3, "{action}: {requests:?}");
+            assert_eq!(requests[0]["params"]["type"], json!("mouseMoved"));
+            assert_eq!(requests[1]["params"]["type"], json!("mousePressed"));
+            assert_eq!(requests[2]["method"], json!("Input.dispatchMouseEvent"));
+            assert_eq!(requests[2]["params"], json!({
+                "type": "mouseReleased", "x": 10.0, "y": 20.0, "button": "right",
+                "buttons": 0, "clickCount": 1,
+            }));
+            assert_eq!(error.code, "provider_unavailable");
+            assert!(error.message.starts_with("CDP WS read header failed:"));
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(2));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["dispatched"], Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["cleanupAttempted"], json!(true));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(true));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+            assert_eq!(error.payload["cleanupErrors"], json!([]));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn cdp_pointer_failed_second_click_retains_click_count() {
+        let mock = MockCdp::start(vec![Some(json!({})), Some(json!({})), Some(json!({})),
+            None, Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "doubleClick",
+            json!({ "x": 10, "y": 20, "button": "middle" }).as_object().unwrap());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_eq!(requests[2]["params"]["type"], json!("mouseReleased"));
+        assert_eq!(requests[2]["params"]["clickCount"], json!(1));
+        assert_eq!(requests[3]["params"]["type"], json!("mousePressed"));
+        assert_eq!(requests[3]["params"]["clickCount"], json!(2));
+        assert_eq!(requests[4]["params"], json!({
+            "type": "mouseReleased", "x": 10.0, "y": 20.0, "button": "middle",
+            "buttons": 0, "clickCount": 2,
+        }));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(4));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(3));
+        assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+        assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+        assert_eq!(error.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn cdp_pointer_failed_drag_move_releases_at_attempted_endpoint() {
+        for (button, mask) in [("left", 1), ("right", 2), ("middle", 4)] {
+            let mock = MockCdp::start(vec![Some(json!({})), Some(json!({})),
+                None, Some(json!({}))]);
+            let result = dom_input_dispatch(&mock.target, "drag", json!({
+                "x": 10, "y": 20, "toX": 30, "toY": 40, "button": button,
+                "steps": 2, "durationMs": 0,
+            }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 4, "{button}: {requests:?}");
+            assert_eq!(requests[2]["params"], json!({
+                "type": "mouseMoved", "x": 20.0, "y": 30.0, "button": button, "buttons": mask,
+            }));
+            assert_eq!(requests[3]["params"], json!({
+                "type": "mouseReleased", "x": 20.0, "y": 30.0, "button": button,
+                "buttons": 0, "clickCount": 1,
+            }));
+            assert_eq!(error.code, "provider_unavailable");
+            assert!(error.message.starts_with("CDP WS read header failed:"));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(3));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn cdp_pointer_failed_release_and_cleanup_keep_original_failure() {
+        let mock = MockCdp::start(vec![Some(json!({})), Some(json!({})), None, None]);
+        let result = dom_input_dispatch(&mock.target, "click",
+            json!({ "x": 10, "y": 20, "button": "middle" }).as_object().unwrap());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests[2]["params"], requests[3]["params"]);
+        assert_eq!(requests[3]["params"]["type"], json!("mouseReleased"));
+        assert_eq!(requests[3]["params"]["button"], json!("middle"));
+        assert_eq!(requests[3]["params"]["buttons"], json!(0));
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.starts_with("CDP WS read header failed:"));
+        assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(3));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+        assert_eq!(error.payload["dispatched"], Value::Null);
+        assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+        assert_eq!(error.payload["cleanupAttempted"], json!(true));
+        assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+        assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
+        assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+        let cleanup_errors = error.payload["cleanupErrors"].as_array().unwrap();
+        assert_eq!(cleanup_errors.len(), 1);
+        assert_eq!(cleanup_errors[0]["button"], json!("middle"));
+        assert_eq!(cleanup_errors[0]["cdpRequestWriteAttempted"], json!(true));
+        assert_eq!(error.payload["inputStateVerified"], json!(false));
+        assert_eq!(error.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn cdp_pointer_pre_write_failure_does_not_release_unattempted_button() {
+        let mock = MockCdp::start(vec![Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "click", &JsonObject::new());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["params"]["type"], json!("mouseMoved"));
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(2));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(1));
+        assert_eq!(error.payload["dispatched"], Value::Null);
+        assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+        assert_eq!(error.payload["cleanupAttempted"], json!(false));
+        assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+        assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(error.payload["cleanupDispatchAcknowledged"], Value::Null);
+        assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+        assert_eq!(error.payload["cleanupErrors"], json!([]));
+        assert_eq!(error.payload["inputStateVerified"], json!(false));
+        assert_eq!(error.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn cdp_pointer_runtime_retains_release_cleanup_evidence() {
+        for complete in [true, false] {
+            let mock = MockCdp::start(vec![Some(json!({})),
+                if complete { Some(json!({})) } else { None }, Some(json!({}))]);
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.interact", &json!({
+                "targetId": "fixture", "action": "click", "button": "right",
+                "x": 10, "y": 20, "executionMode": "background",
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 3, "{requests:?}");
+            assert_eq!(result["ok"], json!(complete), "{result:?}");
+            for section in if complete { vec!["data", "evidence"] } else { vec!["evidence"] } {
+                assert_eq!(result[section]["cleanupAttempted"], json!(!complete));
+                assert_eq!(result[section]["cleanupPrimitiveAttempts"], json!(usize::from(!complete)));
+                assert_eq!(result[section]["cleanupPrimitiveAcknowledgements"], json!(usize::from(!complete)));
+                assert_eq!(result[section]["cleanupDispatchAcknowledged"], if complete { Value::Null } else { json!(true) });
+                assert_eq!(result[section]["pendingReleaseCount"], json!(0));
+                assert_eq!(result[section]["cleanupErrors"], json!([]));
+                assert_eq!(result[section]["inputStateVerified"], json!(false));
+                assert_eq!(result[section]["verified"], json!(false));
+                assert_eq!(result[section]["dispatched"], if complete { json!(true) } else { Value::Null });
+                assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(if complete { 3 } else { 2 }));
+                assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(if complete { 3 } else { 1 }));
+                assert!(result[section].get("foregroundPreserved").is_some());
+                assert!(result[section].get("cursorPreserved").is_some());
+            }
         }
     }
 
