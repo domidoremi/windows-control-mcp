@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.70`。
+Cargo ワークスペースのバージョン: `0.10.71`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -238,6 +238,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.71 作業記録：
+
+- 既存 owned-window occlusion matrix は setup、target capture 前後、background click 前後、独立 post-click frame 取得後に、物理 outer/client rect、owner、直接 Z-order neighbor、存在、可視、最小化、非 topmost 状態を検査します。初期配置と target 色 pixel のみで occlusion 継続を確定してはなりません。端点 snapshot であり、`continuousOcclusionVerified=false`、real-application acceptance は未実行です。
+- Fixture cleanup は worker join/file removal 前後の前景、physical cursor、last-input 端点を assertion unwind 時も保持します。成功 matrix は cleanup 後に owned HWND 二つを独立読回し、cleanup session 端点を比較。API acknowledgement と owned-window 不在を一般 WGC/resource-release verification に昇格せず、`resourceReleaseVerified=false` を保持します。
+- Geometry/neighbor sample 欠落は null 関係、操作名付き query 診断、取得できた元 HRESULT を保持し、capture/action receipt 記録前に panic しません。Post-click memory frame は assertion 前に元 provider result と独立 session 端点を保持。削除済み owned HWND は incomplete-query control を提供します。
+- 本 round は native acceptance coverage の変更のみで、production capture/input route、MCP schema、依存は不変。既存 dispatch、visual change、独立 fixture 期待値、最小化 wake/state change、provider failure は別々の観測を保持します。
+- 初回 focused matrix は 60.48 秒後に終了 0、1/1 合格（9.85 GiB、build/project-target process 零）、target frame は 382×291／444,648 RGBA bytes、緑中心 `[20,200,20]`。最終 null-query 診断と独立 post-click memory-frame sampling の追加前であり、下記全 suite は追加実装を検査します。
+- 最終 workspace/all-targets Clippy（`-j 1 -- -D warnings`）は 25.41 秒後に終了 0（9.82 GiB、両 process count 零）。全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 161.50 秒後に終了 0（9.51 GiB、開始時両 count 零）：core 436/436、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。独立 owned-worker target 完了、実 MCP stdio lifecycle entry は六件合格；zero-test entry はこれらを証明しません。
+- 最終 matrix は capture/click 前後と元 post-click memory frame 取得後に client coverage/直接 owned neighbor を検査。`wgc-d3d11` PNG は 304×232／282,112 RGBA bytes、緑中心 `[20,200,20]`、独立 click-count/青 pixel assertion に合格。Input `win32-bg-message` と verification capture `wgc-d3d11` を分離、dispatch/visual change は true、provider `verified=false`。前景 `104402658`、physical cursor `(1168,733)`、input tick `349116343` は記録端点から cleanup 後まで不変でした。
+- Cleanup 後の独立 lookup で owned HWND 二つが不在。削除済み window control は `queryComplete=false`、null rect/関係、操作名付き geometry-unavailable 四件、元 `GetWindow` error 三件/HRESULT `0x80070578` を保持。Live snapshot query は完了；continuous occlusion/session、real-application、frame freshness は未検証。未変更 UIA/worker check 合格は歴史的 failure の帰属/修復を確定せず、owned-worker fallback は元 WGC 非正 size error、`providerVerified=false`、worker session sample 不可、`backgroundSafe=false` を保持。
+- 最小化 `report_only` は `true→true`、`route="none"`、1×1 metadata placeholder、frame 非生成。明示 wake は `true→false`、`wgc-d3d11`、期待緑 target、観測 `immediate_shell_predecessor` boundary を保持。後続 PNG output failure は error 183、生成済み/未交付 frame、`captureReliable=false`、wake/state change を保持し、未読 PNG は error 3 を保持。失敗 capture を成功や silent fallback に変更しません。
+- 直列 debug build は 6.40 秒後に終了 0（8.26 GiB、両 count 零）、実 executable 四つが存在、五 Cargo package ID は `#0.10.71` で終了。実 native `core` smoke は 5.02 秒後に終了 0（8.69 GiB、両 count 零）、14/14 steps、server version 0.10.71。Score-schema 拒否三 receipt は正確な input path、capture/wake/dispatch なし、false verification、未提供/null session 端点を保持。Child PID `42612` は termination なしで自然終了 0、I/O 解放、独立 lookup は不在/project-target process 零を確認。
+- Debug `workspace-check`／`publication-check` は 0.82／0.43 秒後に終了 0（8.31／8.46 GiB、開始時両 count 零）、各 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。Lockfile は workspace 五 package version のみ変更。Packaging、publication、導入済み service 置換は行いません。
+- 独立 cleanup 検査は元 fixture PNG 九 path の不在を確認。八件は removal acknowledgement を保持、`bg-live` の not-found／`removeAcknowledged=false` receipt は不変。非 link と確認した log は 357,582 bytes、native-smoke runtime directory は空。既存 acceptance file 二つ、debug cache、実行 artifact 四つは存在しました。
+- 関連 receipt 記録後、本 round の log と空 runtime directory のみを recursive/force なしで削除。別 lookup で両元 path の不在、既存 acceptance file 二つ、再利用 debug cache、実行 artifact 四つの保持を確認しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.70 作業記録：
 

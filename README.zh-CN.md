@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.70`。
+Cargo 工作区版本：`0.10.71`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -238,6 +238,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.71 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 既有自有窗口遮挡矩阵在建立夹具、目标捕获前后、后台点击前后以及独立点击后帧取得后，检查物理外框／客户区矩形、所有权、直接 Z 序邻居、存在性、可见性、最小化和非 topmost 状态。不得仅凭初始摆放及目标颜色像素认定夹具仍被遮挡。这些是端点快照，`continuousOcclusionVerified=false`，真实应用验收未执行。
+- 夹具清理在 Worker join／文件删除前后保留前台、物理光标及最后输入端点，包括断言展开路径。成功矩阵在清理后独立读取两个自有 HWND，并比较清理会话端点。API 确认和自有窗口不存在不得提升为通用 WGC／资源释放验证，保持 `resourceReleaseVerified=false`。
+- 缺失的几何／邻居采样保留 null 关系、具名查询诊断及实际可用的原始 HRESULT，不在捕获／动作收据记录前 panic。点击后内存帧在断言前保留原始 Provider 结果和独立会话端点。已删除的自有 HWND 提供未完成查询对照。
+- 本轮修改原生验收覆盖，不修改生产捕获／输入路由、MCP Schema 或依赖。既有派发、视觉变化、独立夹具预期、最小化唤醒／状态变化及 Provider 失败仍分别记录。
+- 初次聚焦矩阵在 60.48 秒后退出 0，1/1 通过（可用 9.85 GiB、构建／项目 target 进程零），目标帧为 382×291／444,648 RGBA 字节，绿色中心 `[20,200,20]`。该检查先于最终 null 查询诊断和独立采样的点击后内存帧；下述完整套件覆盖追加实现。
+- 最终 workspace/all-targets Clippy（`-j 1 -- -D warnings`）在 25.41 秒后退出 0（9.82 GiB、两类进程零）。完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）在 161.50 秒后退出 0（9.51 GiB、启动时两类进程零）：core 436/436、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。独立 owned-worker target 完成，实际 MCP stdio 生命周期入口报告六项通过；零测试入口不建立这些检查。
+- 最终矩阵在捕获／点击前后及原始点击后内存帧取得后，保持客户区覆盖／直接自有邻居断言。`wgc-d3d11` PNG 为 304×232／282,112 RGBA 字节，绿色中心 `[20,200,20]`；独立点击计数／蓝色像素断言通过。输入路由为 `win32-bg-message`，验证捕获为 `wgc-d3d11`，分别记录；派发／视觉变化为 true，Provider `verified=false`。前台 `104402658`、物理光标 `(1168,733)` 和输入 tick `349116343` 在记录端点保持至清理后。
+- 清理后独立查询确认两个自有 HWND 均不存在。已删除窗口对照返回 `queryComplete=false`、null 矩形／关系、四项具名几何不可用观测及三项原始 `GetWindow` 错误，HRESULT 为 `0x80070578`。存活快照查询完整；连续遮挡／会话、真实应用和帧新鲜度仍未验证。未修改的 UIA／Worker 检查通过不归因或修复历史失败；owned-worker 回退保持 WGC 非正尺寸原错误、`providerVerified=false`、Worker 会话采样不可用和 `backgroundSafe=false`。
+- 最小化 `report_only` 保持 `true→true`、`route="none"` 及 1×1 元数据占位图，不产生帧。显式唤醒保持 `true→false`、`wgc-d3d11`、预期绿色目标及观测到的 `immediate_shell_predecessor` 边界。后续 PNG 输出失败保持错误 183、已产生但未交付的帧、`captureReliable=false` 及唤醒／状态变化；不可读 PNG 保留错误 3。未将失败捕获改为成功或静默回退。
+- 串行 debug build 在 6.40 秒后退出 0（8.26 GiB、两类进程零），四个实际可执行产物存在，五个 Cargo package ID 均以 `#0.10.71` 结束。实际原生 `core` smoke 在 5.02 秒后退出 0（8.69 GiB、两类进程零），14/14 步骤通过，服务器版本 0.10.71。三项阈值 Schema 拒绝收据保持精确输入路径、无捕获／唤醒／派发、false verification 及缺失／null 会话端点。子进程 PID `42612` 自然退出 0、未执行终止、I/O 已释放；独立查询确认不存在，项目 target 进程零。
+- Debug `workspace-check`／`publication-check` 在 0.82／0.43 秒后退出 0（8.31／8.46 GiB、启动时两类进程零），均为 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 为空。锁文件仅修改五个 workspace 包版本。未打包、发布或替换已安装服务。
+- 独立清理检查确认九个原始夹具 PNG 路径均不存在。八个保留删除确认；`bg-live` 的 not-found／`removeAcknowledged=false` 收据保持。已检查无链接的日志为 357,582 字节，原生 smoke runtime 目录为空；两个既有验收文件、debug 缓存及四个可执行产物仍存在。
+- 相关收据写入上述记录后，仅删除本轮日志和空 runtime 目录，未使用递归／Force。独立查询确认两个原始路径不存在，并确认两个既有验收文件、可复用 debug 缓存及四个可执行产物保留。
 
 0.10.70 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
