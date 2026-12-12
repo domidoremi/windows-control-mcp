@@ -486,7 +486,87 @@ mod windows_test {
         );
         let stable = good(
             &runtime,
-            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        let decode_frame = |result: &Value| {
+            wcm_core::providers::vision::decode_png_bytes(
+                &STANDARD.decode(result["data"]["workerResult"]["pngBase64"].as_str().unwrap()).unwrap(),
+            ).unwrap()
+        };
+        let stable_pixels = decode_frame(&stable);
+        let dimensions_changed = (after_frame.width, after_frame.height)
+            != (stable_pixels.width, stable_pixels.height);
+        let raw_pixels_changed = after_frame.rgba != stable_pixels.rgba;
+        let decoded_frame_changed = dimensions_changed || raw_pixels_changed;
+        let stable_diff = (!dimensions_changed).then(|| {
+            wcm_core::providers::vision::compute_frame_diff(
+                &after_frame.rgba, &stable_pixels.rgba,
+                after_frame.width, after_frame.height, 1,
+            )
+        });
+        let before_stable_pixels = after_frame.rgba.as_chunks::<4>().0;
+        let after_stable_pixels = stable_pixels.rgba.as_chunks::<4>().0;
+        let alpha_changed_pixels = (!dimensions_changed).then(|| {
+            before_stable_pixels.iter().zip(after_stable_pixels)
+                .filter(|(before, after)| before[3] != after[3]).count()
+        });
+        let first_changed_pixel = (!dimensions_changed).then(|| {
+            before_stable_pixels.iter().zip(after_stable_pixels)
+                .enumerate().find(|(_, (before, after))| before != after)
+                .map(|(index, (before, after))| json!({
+                    "x":index % after_frame.width as usize,
+                    "y":index / after_frame.width as usize,
+                    "before":before,"after":after,
+                }))
+        }).flatten();
+        let capture_observation = |result: &Value| {
+            let parent = &result["data"];
+            let native = &parent["workerResult"];
+            json!({
+                "route":parent["captureRoute"],
+                "captureReliable":native["captureReliable"],
+                "captureAttempted":native["captureAttempted"],
+                "captureProduced":native["captureProduced"],
+                "captureFrameDimensions":native["captureFrameDimensions"],
+                "captureFrameByteCount":native["captureFrameByteCount"],
+                "captureFrameByteBudget":native["captureFrameByteBudget"],
+                "dispatched":parent["dispatched"],"providerVerified":parent["verified"],
+                "foregroundPreserved":parent["foregroundPreserved"],
+                "cursorPreserved":parent["cursorPreserved"],"backgroundSafe":parent["backgroundSafe"],
+                "workerBackgroundSafe":parent["workerBackgroundSafe"],
+                "workerForegroundPreserved":native["foregroundPreserved"],
+                "workerCursorPreserved":native["cursorPreserved"],
+                "workerSessionObservationReason":native["sessionObservationReason"],
+                "windowMinimizedBefore":native["windowMinimizedBefore"],
+                "windowMinimizedAfter":native["windowMinimizedAfter"],
+                "windowStateChanged":native["windowStateChanged"],
+                "wokeFromMinimized":native["wokeFromMinimized"],
+            })
+        };
+        let stable_frame_comparison = json!({
+            "beforeHash":second["data"]["workerResult"]["frameHash"],
+            "afterHash":stable["data"]["workerResult"]["frameHash"],
+            "beforeDecodedDimensions":{"width":after_frame.width,"height":after_frame.height},
+            "afterDecodedDimensions":{"width":stable_pixels.width,"height":stable_pixels.height},
+            "beforeDecodedRgbaByteCount":after_frame.rgba.len(),
+            "afterDecodedRgbaByteCount":stable_pixels.rgba.len(),
+            "dimensionsChanged":dimensions_changed,"rawPixelsChanged":raw_pixels_changed,
+            "decodedFrameChanged":decoded_frame_changed,
+            "reportedFrameChangeObserved":stable["data"]["visualChangeObserved"],
+            "rgbChannelThreshold":1,
+            "changedPixels":stable_diff.map(|diff| diff.changed_pixels),
+            "changedBounds":stable_diff.and_then(|diff| diff.changed_bounds),
+            "meanAbsoluteChannelDifference":stable_diff.map(|diff| diff.mean_abs_diff),
+            "alphaChangedPixels":alpha_changed_pixels,"firstChangedPixel":first_changed_pixel,
+            "beforeCapture":capture_observation(&second),"afterCapture":capture_observation(&stable),
+            "comparisonScope":"same-ipc-capture-original-png",
+            "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
+        });
+        println!("owned-stable-frame-comparison={stable_frame_comparison}");
+        assert_eq!(
+            stable["data"]["visualChangeObserved"],
+            json!(decoded_frame_changed),
+            "Stable frame-hash observation must match independently decoded dimensions and pixels: {stable_frame_comparison}",
         );
         assert_eq!(
             stable["data"]["visualChangeObserved"],
@@ -1012,11 +1092,6 @@ mod windows_test {
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
-        let decode_frame = |result: &Value| {
-            wcm_core::providers::vision::decode_png_bytes(
-                &STANDARD.decode(result["data"]["workerResult"]["pngBase64"].as_str().unwrap()).unwrap(),
-            ).unwrap()
-        };
         let semantic_pixels = decode_frame(&semantic_frame);
         let failed_semantic_pixels = decode_frame(&failed_semantic_stable);
         assert_eq!(
@@ -1253,6 +1328,7 @@ mod windows_test {
         acceptance["cursorCoordinateUnits"] = json!("physical_pixels");
         acceptance["cursorSampleDpiAwareness"] = json!("per_monitor_v2");
         acceptance["cursorSamplingApi"] = json!("GetPhysicalCursorPos");
+        acceptance["stableFrameComparison"] = stable_frame_comparison;
         println!("owned-worker-ipc-acceptance={acceptance}");
         assert_eq!(foreground_before, foreground_after);
         assert_eq!(
