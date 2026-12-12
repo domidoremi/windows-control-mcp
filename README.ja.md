@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.65`。
+Cargo ワークスペースのバージョン: `0.10.66`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -95,6 +95,7 @@ Cargo ワークスペースのバージョン: `0.10.65`。
 - `verifyVisualChange=true` は成功した明示的バックグラウンドメッセージ処理でのみ前後フレームを観測します。`verifyDelayMs`（20–1000、既定 80）と `verifyMinChangeRatio`（0.0001–1、既定 0.001）が比較を制御します。`visualChangeObserved` と `verification.method="frame-diff-observation"` は `verified=true` を設定してはなりません。アニメーションやサイズ変更は要求した操作とは独立して発生し、取得エラーとフォールバック経路を `verification` に保持します。
 - `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
 - `action.interact` の Provider 観測区間と外側ルーターの端点比較が異なる場合、`providerObservation` は元のセッション/ウィンドウ状態を保持します。外側の端点維持によって内部で観測した変化を消去してはなりません。
+- 旧 tool `action.click`、`action.scroll`、`action.setValue`、`action.select` は成功／失敗の両方で router 呼出し全体の session／minimized-state 端点を報告します。異なる Provider 区間は `providerObservation` に保持し、既知の `backgroundSafe=false` を外側の保持端点で引き上げてはなりません。元の dispatch、cleanup、error 証拠は変更せず、状態変化は原因や要求 action の検証を確立しません。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query`、および `observe.waitFor` のネイティブ text/image 条件または `frame_changed` の query は、任意の `query.minimizedStrategy` を受け付けます。値は `report_only` または `background_wake` のみ、既定は `report_only` です。必須の対象フィールドを検証した後、取得前に解析し、image 経路ではテンプレート読取り／復号より先に解析します。不正値は `validation_failed` を返し、取得試行もテンプレート読取り／復号も行いません。UIA/DOM 経路はこの query オプションでウィンドウを復帰してはなりません。`observe.snapshot` と既定予算の取得は `report_only` を維持します。
 - 原生 UIA の `query.index` は一致要素の零基 index で、省略時だけ既定値 0 を使用します。`1` と `1.0` は同じ index を選択し、明示値は host `usize` で表せる非負整数でなければなりません。不正値は COM 初期化/window 検索前に `validation_failed` を返し、`inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、訪問 node 0、未取得/送信/検証証拠を保持します。standard は元 `requestedIndex` を保持し、summary は型を保持して配列を既存規則の `requestedIndexCount` に変換します。正規化 `requestedIndex` は成功と初期化/検索失敗で保持し、`target.resolve(kind="uia")` は成功値を data/evidence にコピーします。共通 query schema は開いたままで、他 route に index 意味は追加せず、既存の探索上限を維持します。index 保持は app 結果を検証しません。
 - `target.resolve.timeoutMs` と `automation.step.resolve.timeoutMs` は整数 schema、範囲 50–5000 ms、省略時だけ既定値 800 ms を使用します。`50.0` などの整数値 JSON は要求予算を保持しなければなりません。不正な明示値は resolver 検索、template 読取り/復号、取得、wake、target 格納前に `validation_failed` を返し、`inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false`、未取得/送信/検証段階を保持します。直接 `target.resolve` の成功/失敗 evidence と成功 data は正規化 `timeoutMs` と `timeoutScope` を保持し、`uia_search` は UIA 探索予算、他 route は明示 `not_applied` として既存 Provider 予算を維持します。この設定を end-to-end 期限や同期 COM/原生呼出しの取消として表現してはなりません。
@@ -233,6 +234,35 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.66 作業記録：
+
+- 旧 action 完了経路は Provider 観測があっても router 呼出し全体の session／minimized-state 端点を付加します。異なる内側区間は `providerObservation` に保持し、共有 session 付加は既知の `backgroundSafe=false` を保持します。旧 tool 四つは成功／失敗時の実 route、元の dispatch／cleanup 証拠と error を保持し、capture route、intrusive gate、dependency、MCP Schema の変更はありません。
+- 制御した core 0.10.65 baseline は helper 抽出後も元の完了動作を保持し、1/6 合格、14.30 秒後に終了 101、開始時は空き 8.33 GiB、build／project-target process 零でした。固定 snapshot を使用し、アプリ capture や input は実行していません。
+- Baseline では外側 foreground／cursor 変化を data／evidence とも保持と報告し、外側 minimized `true→false` を変化なし、失敗した partial dispatch を cursor 保持／background-safe と報告しました。既知の Provider `backgroundSafe=false` は true に引き上げられました。Changed-provider loop は最初の assertion で停止し、baseline の unknown-sample branch は未実行です。Stable-provider／router-failure control は合格しました。
+- 修正後の focused regression は 6/6 合格、47.61 秒後に終了 0、開始時は空き 8.77 GiB、両 process 計数零でした。全体区間の端点／状態変化、changed／unknown Provider 区間の保持、既知の unsafe、元の partial dispatch／error／cleanup、stable／no-provider control を検証しました。これら focused test はアプリ操作や厳密 session 受入れを実行していません。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 31.42 秒後に終了 0、開始時は空き 7.60 GiB、build／project-target process 零でした。
+- 完全な直列 workspace tests は 130.33 秒後に終了 101、開始時は空き 8.94 GiB、両 process 計数零でした。Core は 414/419、native failure 五つと別 owned-worker target failure は以下に記録します。新 regression 六つ（summary／standard／debug 保持 assertion を含む）は全合格、Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 も合格しました。Native assertion の緩和や failure を置換する replay はありません。
+
+| 完全 suite の失敗 native check | Physical cursor before → after | Last-input tick |
+| --- | --- | --- |
+| Background input preflight | `(1280,720)` → `(1279,719)` | 失敗点で未記録 |
+| Occluded/minimized matrix click | `(1280,720)` → `(1280,719)` | 失敗点で未記録 |
+| Owned native-control probe、Runtime 更新前 | `(1279,720)` → `(1280,720)` | 未記録 |
+| Native UIA provider | `(1279,720)` → `(1279,719)` | `343311906→343312218→343312218` |
+| Native wait | `(1279,719)` → `(1280,719)` | `343312218→343314781→343314796` |
+| Owned-worker 最終 assertion | `(1279,719)` → `(1280,720)` | 最終 receipt に未記録 |
+
+- 六 failure の foreground 端点はすべて `104402658` を保持しました。最初は無効 client point `(40000,50)`、primitive attempt／acknowledgement 零、dispatch=false で失敗し、後続 input／screenshot case は未実行です。Matrix occlusion setup の独立 cursor は `(1279,719)→(1280,720)`、tick は `343267609→343267671` でした。その後の対象 WGC capture は foreground／cursor 端点 `(1280,720)` を保持しましたが、tick は `343267671→343268250` でした。同じ original PNG は 304×232、282,112 RGBA byte、center RGB `[20,200,20]` に decode し、wake／state change はありません。続く message click は三 acknowledgement、dispatch と visual change、`verified=false` を報告し、狭い Provider sample の保持と外側 cursor 変化を保持しました。失敗 assertion 後の receiver-state／minimized case は未実行です。
+- Native UIA は property event／期待 name read と handler removal を観測しましたが、表の端点間の cleanup-before cursor は `(1280,720)` でした。Native wait は matched wakeup／periodic recheck／unrelated wakeup 各一つ、stop／TTL cancellation と handler removal を観測し、cleanup-before cursor は `(1279,720)` でした。両方の最終端点 assertion が失敗し、session 受入れ合格ではありません。
+- Owned-worker 最終 IPC receipt は ready、owned-desktop identity、期待 title／marker、red／green marker pixel 各 12,599、worker exit と I/O release を記録しました。Interaction は dispatch、visual change は観測しましたが、Provider verification は false、worker session sample は unavailable のままです。Receipt 後の最終 cursor assertion は失敗し、system input／desktop switch はありません。Receipt によって target を合格にしてはなりません。
+- Owned explicit wake は minimized `true→false`、`absolute_bottom` を確認し、WGC の非正 dimension error 後に 450×275 PrintWindow PNG を delivery／decode 検証、green pixel は 12,420 でした。Rejected wake も `true→false`、元の `provider_unavailable`／unconfirmed-boundary error と `baselineReset=true` を保持し、capture／PNG はありません（`route=none`）。独立 receipt 両方は foreground `104402658`、cursor `(1279,719)`、tick `343318484` を保持しましたが、worker sample は unavailable、`backgroundSafe=false`、freshness／strict-session／real-application flag false です。
+- 直列 debug workspace build は 4.90 秒後に終了 0、開始時は空き 8.43 GiB、両 process 計数零でした。実 executable 四 artifact が存在し、Cargo package ID はすべて `#0.10.66` で終わります。Packaging、release、tag 作成、インストール済み MCP 置換はありません。
+- 既存 owned native-control probe は Invoke の直接呼出しから実 Runtime `action.click → uia-semantic` の消費に変更し、元の title／pixel と厳密 parent-session assertion を保持しました。この test-only 変更後、core／all-targets Clippy は 3.70 秒後に終了 0（空き 9.12 GiB、両計数零）、対象一 test は 7.95 秒後に終了 101（空き 9.02 GiB、両計数零）でした。
+- 追加 Runtime 実行は primitive 一つを acknowledge、`dispatched=true`、`verified=false`、data／evidence の session／minimized field を保持しました。Worker foreground／cursor sample は null、`backgroundSafe=false` です。独立 title／marker check と visual change は合格、before／after marker pixel は各 12,599、両 capture は WGC の非正 dimension 後に PrintWindow を使用しました。Parent foreground は `104402658` を保持しましたが、cursor `(1280,719)→(1279,720)`、最終 assertion は失敗しました。Cleanup は closed、active Job process 零、desktop handle closed、desktop-object destruction は unknown です。Production-proxy／strict-session／real-application flag false、cursor 変化の原因は未確定です。
+- 実 0.10.66 debug native stdio の旧 tool unknown-target 四 case は合格し、開始時は空き 6.96 GiB、両 process 計数零でした。Initialize、四 call と initialized notification に五 reply、`serverInfo.version=0.10.66` を検証し、2.13 秒後に終了 0 でした。各 tool は `target_not_found`、`route=none`、`dispatchStage=before_dispatch`、dispatch／verification／fallback false、Provider foreground／cursor 保持 true を保持しました。Missing-target minimized／state sample は null のままです。Transport と拒否動作の検証で、独立座標や実アプリ／厳密 session 受入れは未確立です。
+
+- 実 debug `workspace-check` と `publication-check` は直列実行し、それぞれ 0.79 秒と 0.33 秒後に終了 0、解析した両 report は `ok=true`、`issueCount=0` でした。Workspace catalog は期待する全 35 tool を含み、publication check に tracked internal path はありません。Check 前／後 sample は両方とも空き 8.69 GiB、build／project-target process 零で、無関係 process の終了操作はありません。Repository check であり、公開やアプリ／厳密 session 受入れではありません。
 
 2026-12-13（Asia/Tokyo）の 0.10.65 作業記録：
 

@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.65`。
+Cargo 工作区版本：`0.10.66`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -95,6 +95,7 @@ Cargo 工作区版本：`0.10.65`。
 - `verifyVisualChange=true` 仅对成功的显式后台消息操作执行帧观测。`verifyDelayMs`（20–1000，默认 80）和 `verifyMinChangeRatio`（0.0001–1，默认 0.001）控制前后帧比较。`visualChangeObserved` 和 `verification.method="frame-diff-observation"` 不得使 `verified=true`；动画或尺寸变化可以独立于请求动作发生。采集错误与回退路由保留在 `verification` 中。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
+- 旧工具 `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 在成功及失败时均报告包装器完整调用区间的会话／最小化端点；不同的 Provider 区间保留在 `providerObservation`。已知 `backgroundSafe=false` 不得被外围保持端点提升，原始派发、清理及错误证据保持不变。状态变化不建立变化原因或验证请求动作。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
 - 原生 UIA 的 `query.index` 为匹配项的零基索引，仅缺省时使用默认值 0。`1` 与 `1.0` 必须选择相同索引，显式值必须是可由宿主 `usize` 表示的非负整数。非法值在 COM 初始化／窗口查找前返回 `validation_failed`，保留 `inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、已访问节点 0 及未采集／投递／验证证据。standard 保留原始 `requestedIndex`，summary 保留类型并按既有规则将数组转换为 `requestedIndexCount`。规范化后的 `requestedIndex` 在成功及初始化／查找失败中保持，`target.resolve(kind="uia")` 将成功值同步到 data／evidence。共享 query Schema 保持开放，其他路由不新增索引语义，遍历上限保持不变；保留索引不验证应用结果。
 - `target.resolve.timeoutMs` 与 `automation.step.resolve.timeoutMs` 使用整数 Schema，范围为 50–5000 ms，仅缺省时使用默认值 800 ms。`50.0` 等整值 JSON 必须保留请求预算。显式非法值在解析器查找、模板读取／解码、采集、唤醒或目标存储前返回 `validation_failed`，保留 `inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false` 及未采集／投递／验证阶段。直接 `target.resolve` 的成功／失败 evidence 和成功 data 保留规范化 `timeoutMs` 与 `timeoutScope`：`uia_search` 表示 UIA 遍历预算，其他路由显式标记 `not_applied`，其既有 Provider 预算保持不变。不得将该设置表述为端到端截止时间或同步 COM／原生调用的取消能力。
@@ -233,6 +234,35 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.66 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 旧交互完成路径即使已有 Provider 观测，也附加包装器完整调用区间的会话／最小化端点；不同的内层区间保留在 `providerObservation`，共享会话附加保留已知 `backgroundSafe=false`。四个旧工具均保持成功或失败结果中的实际路由、原始派发／清理证据及错误；没有改变捕获路由、侵入式门控、依赖或 MCP Schema。
+- 受控 core 0.10.65 基线在提取辅助函数后保留原始完成行为：1/6 通过，14.30 秒后退出 101，开始时为 8.33 GiB、构建／项目 target 进程均零；使用固定快照，没有执行应用捕获或输入。
+- 基线观察到外层前台／光标变化仍在 data 与 evidence 报告保持，外层最小化 `true→false` 仍报告未变化，失败的部分派发仍报告光标保持／后台安全；已知 Provider `backgroundSafe=false` 被提升为 true。已变化 Provider 的循环在首项断言停止，因此基线未执行未知样本分支。稳定 Provider／路由器失败对照通过。
+- 修复后受控回归 6/6 通过，47.61 秒后退出 0，开始时为 8.77 GiB、两类进程均零；覆盖完整区间端点／状态变化、保留已变化及未知的 Provider 区间、已知不安全、原始部分派发／错误／清理及稳定／无 Provider 对照。这些聚焦测试没有执行应用交互或严格会话验收。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 31.42 秒后退出 0，开始时为 7.60 GiB、构建／项目 target 进程均零。
+- 完整串行 workspace tests 在 130.33 秒后退出 101，开始时为 8.94 GiB、两类进程均零；Core 414/419，五项原生失败及独立 owned-worker target 失败如下。六项新回归（含 summary／standard／debug 保留断言）均通过；Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 通过，没有降低原生断言或重放替换失败。
+
+| 完整测试中失败的原生检查 | 物理光标 before → after | 最近输入 tick |
+| --- | --- | --- |
+| 后台输入 preflight | `(1280,720)` → `(1279,719)` | 该失败点未记录 |
+| 遮挡／最小化 matrix 点击 | `(1280,720)` → `(1280,719)` | 该失败点未记录 |
+| Owned native-control probe，尚未改用 Runtime | `(1279,720)` → `(1280,720)` | 未记录 |
+| Native UIA provider | `(1279,720)` → `(1279,719)` | `343311906→343312218→343312218` |
+| Native wait | `(1279,719)` → `(1280,719)` | `343312218→343314781→343314796` |
+| Owned-worker 最终断言 | `(1279,719)` → `(1280,720)` | 最终收据未记录 |
+
+- 六项失败的前台端点均保持 `104402658`。首项失败位于非法客户端点 `(40000,50)`，原语尝试／确认均零、dispatch=false，后续输入／截图案例未执行。Matrix 遮挡布置的独立光标为 `(1279,719)→(1280,720)`，tick 为 `343267609→343267671`；随后目标 WGC 采集的前台／光标端点 `(1280,720)` 保持，但 tick 为 `343267671→343268250`。同次原始 PNG 解码为 304×232、282,112 RGBA 字节及中心 RGB `[20,200,20]`，无唤醒／状态变化。其后消息点击确认三次、已 dispatch 且观察到视觉变化、`verified=false`，保留较窄 Provider 样本保持与外层光标变化；断言之后的接收状态／最小化案例未执行。
+- Native UIA 已观察属性事件／预期名称读取并移除 handler，但表中端点之间的清理前光标为 `(1280,720)`。Native wait 已观察匹配唤醒／周期重查／无关唤醒各一次、stop／TTL 取消及 handler 移除，清理前光标为 `(1279,720)`；两者最终端点断言失败，不能记为会话验收通过。
+- Owned-worker 最终 IPC 收据记录 ready、自有桌面身份、预期标题／marker、红／绿 marker 像素各 12,599、Worker exit 及 I/O release；交互已 dispatch 且观察到视觉变化，Provider 验证仍为 false、Worker 会话样本不可用。收据之后最终光标断言失败，无 system input／desktop switch；收据不能使该 target 通过。
+- 自有显式唤醒改变最小化 `true→false`、确认 `absolute_bottom`；WGC 尺寸非正值后交付／解码校验 450×275 PrintWindow PNG，绿色像素 12,420。被拒绝的唤醒也改变 `true→false`，保留原始 `provider_unavailable`／未确认边界错误及 `baselineReset=true`，没有捕获或 PNG（`route=none`）。两份独立收据均保持前台 `104402658`、光标 `(1279,719)` 及 tick `343318484`，但 Worker 样本不可用、`backgroundSafe=false`，新帧／严格会话／真实应用标志 false。
+- 串行 debug workspace build 在 4.90 秒后退出 0，开始时为 8.43 GiB、两类进程均零；四个实际可执行产物存在且 Cargo package ID 均以 `#0.10.66` 结尾，没有打包、发布、创建 tag 或替换已安装 MCP。
+- 既有 owned native-control probe 改为消费实际 Runtime `action.click → uia-semantic`，不再直接调用 Invoke；原始标题／像素及严格父会话断言保持。该仅测试变更之后，core／all-targets Clippy 在 3.70 秒后退出 0（9.12 GiB、两类进程均零）；受影响的单项测试在 7.95 秒后退出 101（9.02 GiB、两类进程均零）。
+- 追加 Runtime 执行确认一项原语、`dispatched=true`、`verified=false`，data／evidence 保留会话／最小化字段；Worker 前台／光标样本 null、`backgroundSafe=false`。独立标题／marker 检查及视觉变化通过，前／后 marker 像素各 12,599；两次采集均在 WGC 尺寸非正值后使用 PrintWindow。父前台保持 `104402658`，光标 `(1280,719)→(1279,720)`，最终断言失败。清理记录 closed、Job 活动进程零及桌面句柄已关闭，桌面对象销毁仍未知；production-proxy／严格会话／真实应用标志 false，光标变化原因仍未确定。
+- 实际 0.10.66 debug native stdio 的四项旧工具未知目标案例通过，开始时为 6.96 GiB、两类进程均零；初始化、四次调用及 initialized 通知产生五份回复，验证 `serverInfo.version=0.10.66`，2.13 秒后退出 0。每项均保持 `target_not_found`、`route=none`、`dispatchStage=before_dispatch`、dispatch／验证／fallback false，Provider 前台／光标保持 true；缺失目标的最小化／状态样本保持 null。这验证传输与拒绝行为，没有建立独立坐标或真实应用／严格会话验收。
+
+- 实际 debug `workspace-check` 与 `publication-check` 串行执行，分别在 0.79 和 0.33 秒后退出 0，两份已解析报告均为 `ok=true`、`issueCount=0`；workspace catalog 包含全部 35 个预期工具，publication 检查未发现已跟踪内部路径。检查前／后采样均为 8.69 GiB、构建／项目 target 进程零，没有终止无关进程。这些是仓库检查，不是发布或应用／严格会话验收。
 
 0.10.65 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
