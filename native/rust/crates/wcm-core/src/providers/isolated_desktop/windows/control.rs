@@ -617,6 +617,7 @@ fn finish_worker_reply(
         "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
         "observationCompleted", "observationStatus", "baselineReset",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+        "postDispatchWindowIdentityFailure",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
@@ -1281,6 +1282,9 @@ fn finish_owned_capture(
         Ok(data) => data,
         Err(error) => &mut error.payload,
     };
+    if !capture_attempted {
+        crate::providers::screenshot::mark_capture_not_attempted(payload);
+    }
     let route = payload
         .entry("route".to_string())
         .or_insert_with(|| json!("none"))
@@ -2043,6 +2047,9 @@ mod tests {
         );
         assert_eq!(not_woken.payload["windowStateChanged"], json!(false));
         assert_eq!(not_woken.payload["captureAttempted"], json!(false));
+        assert_eq!(not_woken.payload.get("captureFrameReadbackCompleted"), Some(&json!(false)));
+        assert_eq!(not_woken.payload.get("captureOutputDelivered"), Some(&json!(false)));
+        assert_eq!(not_woken.payload.get("printWindowFallbackAttempted"), Some(&json!(false)));
         assert_eq!(not_woken.payload["dispatched"], json!(false));
         let cancelled = finish_owned_capture(
             Err(expired),
@@ -2059,6 +2066,9 @@ mod tests {
         assert_eq!(cancelled.payload["wakeZOrderBoundary"], json!("absolute_bottom"));
         assert_eq!(cancelled.payload["windowStateChanged"], json!(true));
         assert_eq!(cancelled.code, "observation_cancelled");
+        assert_eq!(cancelled.payload.get("captureFrameReadbackCompleted"), Some(&json!(false)));
+        assert_eq!(cancelled.payload.get("captureOutputDelivered"), Some(&json!(false)));
+        assert_eq!(cancelled.payload.get("printWindowFallbackAttempted"), Some(&json!(false)));
         for (at_bottom, above_shell, boundary) in [
             (Some(true), None, "absolute_bottom"),
             (Some(false), Some(true), "immediate_shell_predecessor"),
@@ -2101,9 +2111,79 @@ mod tests {
             assert_eq!(failed.payload["backgroundSafe"], json!(false));
             assert_eq!(failed.payload["captureAttempted"], json!(false));
             assert_eq!(failed.payload["captureProduced"], json!(false));
+            assert_eq!(failed.payload.get("captureFrameReadbackCompleted"), Some(&json!(false)));
+            assert_eq!(failed.payload.get("captureOutputDelivered"), Some(&json!(false)));
+            assert_eq!(failed.payload.get("printWindowFallbackAttempted"), Some(&json!(false)));
             assert_eq!(failed.payload["dispatched"], json!(false));
             assert_eq!(failed.payload["dispatchPrimitiveAttempts"], json!(0));
             assert_eq!(failed.code, "provider_unavailable");
+            let relayed = finish_worker_reply(
+                JsonObject::new(),
+                WireReply::from_result("controlled-wake-rejection".to_string(), Err(failed)),
+                true,
+            )
+            .unwrap_err();
+            let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+            for key in [
+                "captureFrameReadbackCompleted",
+                "captureOutputDelivered",
+                "printWindowFallbackAttempted",
+            ] {
+                assert_eq!(relayed.payload.get(key), Some(&json!(false)), "{key}");
+                assert_eq!(relayed.payload["workerResult"].get(key), Some(&json!(false)), "{key}");
+                assert_eq!(recorded.get(key), Some(&json!(false)), "{key}");
+            }
+            assert_eq!(relayed.payload["minimizedWakeApplied"], json!(true));
+            assert_eq!(relayed.payload["windowStateChanged"], json!(true));
+        }
+    }
+
+    #[test]
+    fn owned_capture_started_failure_preserves_unknown_substages_in_relay() {
+        for marker in [None, Some(serde_json::Value::Null)] {
+            let mut payload = JsonObject::new();
+            for key in [
+                "captureFrameReadbackCompleted",
+                "captureOutputDelivered",
+                "printWindowFallbackAttempted",
+            ] {
+                if let Some(value) = &marker {
+                    payload.insert(key.to_string(), value.clone());
+                }
+            }
+            let failed = finish_owned_capture(
+                Err(ProviderError::new(
+                    "provider_unavailable",
+                    "Controlled native capture outcome unavailable.",
+                    payload,
+                )),
+                MinimizedStrategy::ReportOnly,
+                Some(false),
+                Some(false),
+                SessionObservation::default(),
+                None,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(failed.payload["captureAttempted"], json!(true));
+            let relayed = finish_worker_reply(
+                JsonObject::new(),
+                WireReply::from_result("controlled-capture-unknown".to_string(), Err(failed)),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(relayed.code, "provider_unavailable");
+            assert_eq!(relayed.message, "Controlled native capture outcome unavailable.");
+            let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+            for key in [
+                "captureFrameReadbackCompleted",
+                "captureOutputDelivered",
+                "printWindowFallbackAttempted",
+            ] {
+                assert_eq!(relayed.payload.get(key), marker.as_ref(), "{key}");
+                assert_eq!(relayed.payload["workerResult"].get(key), marker.as_ref(), "{key}");
+                assert_eq!(recorded.get(key), marker.as_ref(), "{key}");
+            }
         }
     }
 
@@ -2365,9 +2445,12 @@ mod tests {
             "captureFrameReadbackCompleted",
             "captureOutputDelivered",
             "captureReliable",
+            "postDispatchWindowIdentityFailure",
+            "preDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityVerified",
         ] {
-            assert_eq!(relayed.payload[key], relayed.payload["workerResult"][key]);
-            assert_eq!(recorded[key], relayed.payload[key]);
+            assert_eq!(relayed.payload.get(key), relayed.payload["workerResult"].get(key), "{key}");
+            assert_eq!(recorded.get(key), relayed.payload.get(key), "{key}");
         }
         assert_eq!(relayed.payload["captureOutputDelivered"], json!(false));
         assert!(relayed.payload["workerResult"].get("pngBase64").is_none());
@@ -2477,6 +2560,27 @@ mod tests {
             post_failed.payload["postDispatchWindowIdentityFailure"]["errorCode"],
             json!("stale_target")
         );
+        let relayed = finish_worker_reply(
+            JsonObject::new(),
+            WireReply::from_result("controlled-semantic-identity-failure".to_string(), Err(post_failed)),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(relayed.code, "provider_unavailable");
+        assert_eq!(relayed.message, "Controlled semantic failure.");
+        let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+        for key in [
+            "preDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityFailure",
+        ] {
+            assert_eq!(relayed.payload.get(key), relayed.payload["workerResult"].get(key), "{key}");
+            assert_eq!(recorded.get(key), relayed.payload.get(key), "{key}");
+        }
+        assert_eq!(recorded["preDispatchWindowIdentityVerified"], json!(true));
+        assert_eq!(recorded["postDispatchWindowIdentityVerified"], json!(false));
+        assert!(!relayed.payload.contains_key("captureOutputDelivered"));
+        assert!(!recorded.contains_key("captureOutputDelivered"));
         let other_unchanged =
             completed_frame(&other, &mut previous, frame, false, Ok(HWND::default())).unwrap();
         assert_eq!(other_unchanged["visualChangeObserved"], json!(false));

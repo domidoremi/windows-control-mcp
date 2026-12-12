@@ -654,6 +654,8 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "workerTerminationAcknowledged", "workerCleanup", "workerCleanupFailure",
         "workerCaptureObservationStage", "workerNativeRoute", "workerBackgroundSafe",
         "workerSessionObservationReason", "visualChangeObserved", "observationCompleted",
+        "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+        "postDispatchWindowIdentityFailure",
         "observationStatus", "baselineReset", "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "minimizedWakeAttempted",
         "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",

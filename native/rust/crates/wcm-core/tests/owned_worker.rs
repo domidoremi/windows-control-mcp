@@ -126,6 +126,8 @@ mod windows_test {
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
             "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError", "degradedReason",
             "sessionObservationReason", "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
+            "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityFailure",
         ] {
             capture.insert(key.to_string(), parent[key].clone());
         }
@@ -142,6 +144,9 @@ mod windows_test {
             ("providerVerified", &parent["verified"]), ("workerForegroundPreserved", &native["foregroundPreserved"]),
             ("workerCursorPreserved", &native["cursorPreserved"]),
             ("workerSessionObservationReason", &native["sessionObservationReason"]),
+            ("workerPreDispatchWindowIdentityVerified", &native["preDispatchWindowIdentityVerified"]),
+            ("workerPostDispatchWindowIdentityVerified", &native["postDispatchWindowIdentityVerified"]),
+            ("workerPostDispatchWindowIdentityFailure", &native["postDispatchWindowIdentityFailure"]),
         ] {
             capture.insert(key.to_string(), value.clone());
         }
@@ -356,6 +361,10 @@ mod windows_test {
         }, "evidence":{"captureRoute":"wrong-section"}});
         success["data"]["wakeCapturePolicy"] = json!("owned_non_input_desktop");
         success["data"]["wakeCaptureAdmitted"] = json!(true);
+        for key in ["preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified"] {
+            success["data"][key] = json!(true);
+            success["data"]["workerResult"][key] = json!(true);
+        }
         success["data"]["ownedWakeDesktopChecks"] = json!({
             "beforeWake":{"checkPassed":true}, "beforeCapture":{"checkPassed":true},
             "afterOperation":{"checkPassed":true},
@@ -369,6 +378,12 @@ mod windows_test {
         assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], json!(false));
         assert_eq!(record["fixtureSessionObservation"]["cursorBefore"], json!([-100,20]));
         assert_eq!(record["capture"]["workerCursorPreserved"], Value::Null);
+        assert_eq!(record["capture"]["preDispatchWindowIdentityVerified"], json!(true));
+        assert_eq!(record["capture"]["postDispatchWindowIdentityVerified"], json!(true));
+        assert_eq!(record["capture"]["workerPreDispatchWindowIdentityVerified"], json!(true));
+        assert_eq!(record["capture"]["workerPostDispatchWindowIdentityVerified"], json!(true));
+        assert_eq!(record["capture"]["postDispatchWindowIdentityFailure"], Value::Null);
+        assert_eq!(record["capture"]["workerPostDispatchWindowIdentityFailure"], Value::Null);
         for key in ["wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks"] {
             assert_eq!(record["capture"][key], success["data"][key], "{key}");
         }
@@ -413,6 +428,10 @@ mod windows_test {
         assert_eq!(record["capture"]["windowStateChanged"], Value::Null);
         assert_eq!(record["capture"]["parentCapture"]["windowStateChanged"], json!(true));
         assert_eq!(record["capture"]["workerCleanup"]["workerIoReleased"], json!(false));
+        assert_eq!(record["capture"]["preDispatchWindowIdentityVerified"], Value::Null);
+        assert_eq!(record["capture"]["postDispatchWindowIdentityVerified"], Value::Null);
+        assert_eq!(record["capture"]["workerPreDispatchWindowIdentityVerified"], Value::Null);
+        assert_eq!(record["capture"]["workerPostDispatchWindowIdentityVerified"], Value::Null);
         assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], Value::Null);
         assert_eq!(record["fixtureSessionObservation"]["foregroundPreserved"], Value::Null);
         assert_eq!(record["fixtureSessionObservation"]["lastInputTickBefore"], Value::Null);
@@ -1180,6 +1199,8 @@ mod windows_test {
         );
         for key in [
             "minimizedStrategy",
+            "preDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityVerified",
             "workerCaptureObservationStage",
             "minimizedWakeAttempted",
             "minimizedWakeApplied",
@@ -1290,6 +1311,14 @@ mod windows_test {
         assert_eq!(rejected_data["workerBackgroundSafe"], json!(false));
         assert_eq!(rejected_data["captureAttempted"], json!(false));
         assert_eq!(rejected_data["captureProduced"], json!(false));
+        for key in [
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "printWindowFallbackAttempted",
+        ] {
+            assert_eq!(rejected_data[key], json!(false), "{key}");
+            assert_eq!(rejected_data["workerResult"][key], json!(false), "{key}");
+        }
         assert_eq!(rejected_data["captureReliable"], json!(false));
         assert_eq!(rejected_data["baselineReset"], json!(true));
         assert_eq!(rejected_data["dispatchPrimitiveAttempts"], json!(0));
@@ -1310,6 +1339,11 @@ mod windows_test {
             "ownedWakeDesktopChecks",
             "windowStateChanged",
             "captureAttempted",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "printWindowFallbackAttempted",
+            "preDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityVerified",
         ] {
             assert_eq!(rejected_inspected["data"]["lastOperation"][key], rejected_data[key]);
         }
