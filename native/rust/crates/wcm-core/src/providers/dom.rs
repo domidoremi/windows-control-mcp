@@ -164,14 +164,6 @@ fn parse_loopback_host_port(url: &str) -> Result<(String, u16, String), Provider
     Ok((host, port, path.to_string()))
 }
 
-fn connect_loopback_with_timeout(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-) -> Result<TcpStream, ProviderError> {
-    connect_loopback_with_deadline(host, port, CdpDeadline::new(timeout))
-}
-
 #[derive(Clone, Copy)]
 struct CdpDeadline {
     started: Instant,
@@ -431,15 +423,34 @@ fn http_get_json(url: &str) -> Result<Value, ProviderError> {
 }
 
 fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, ProviderError> {
+    let deadline = CdpDeadline::new(timeout);
+    let mut request_write_attempted = false;
+    http_get_json_with_deadline(url, deadline, &mut request_write_attempted).map_err(|mut error| {
+        let elapsed = deadline.started.elapsed();
+        error.payload.insert("cdpHttpRequestWriteAttempted".to_string(), json!(request_write_attempted));
+        error.payload.insert("cdpHttpTimeoutMs".to_string(), json!(deadline.budget.as_millis()));
+        error.payload.insert("cdpHttpElapsedMs".to_string(), json!(elapsed.as_millis()));
+        error.payload.insert("cdpHttpDeadlineExceeded".to_string(), json!(elapsed >= deadline.budget));
+        error
+    })
+}
+
+fn http_get_json_with_deadline(
+    url: &str,
+    deadline: CdpDeadline,
+    request_write_attempted: &mut bool,
+) -> Result<Value, ProviderError> {
     let (host, port, path) = parse_loopback_host_port(url)?;
-    let mut stream = connect_loopback_with_timeout(&host, port, timeout)?;
+    let mut stream = CdpStream::new(connect_loopback_with_deadline(&host, port, deadline)?, deadline);
 
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
     );
-    stream
+    let write_result = stream
         .write_all(req.as_bytes())
-        .map_err(|e| ProviderError::unavailable(format!("CDP HTTP write failed: {e}")))?;
+        .map_err(|e| ProviderError::unavailable(format!("CDP HTTP write failed: {e}")));
+    *request_write_attempted = stream.write_attempted;
+    write_result?;
     let mut reader = BufReader::new(stream);
     let mut header_bytes = Vec::new();
     loop {
@@ -523,8 +534,11 @@ fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, Pro
     } else {
         body.trim().to_string()
     };
-    serde_json::from_str(json_body.trim())
-        .map_err(|e| ProviderError::unavailable(format!("Invalid CDP JSON response: {e}")))
+    let parsed = serde_json::from_str(json_body.trim())
+        .map_err(|e| ProviderError::unavailable(format!("Invalid CDP JSON response: {e}")))?;
+    deadline.remaining()
+        .map_err(|error| ProviderError::unavailable(format!("CDP HTTP read failed: {error}")))?;
+    Ok(parsed)
 }
 
 fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, ProviderError> {
@@ -3357,12 +3371,13 @@ mod tests {
     }
 
     #[test]
-    fn connect_loopback_with_timeout_fails_on_closed_port() {
+    fn connect_loopback_with_deadline_fails_on_closed_port() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let err = connect_loopback_with_timeout("127.0.0.1", port, Duration::from_millis(200))
-            .unwrap_err();
+        let err = connect_loopback_with_deadline(
+            "127.0.0.1", port, CdpDeadline::new(Duration::from_millis(200)),
+        ).unwrap_err();
         assert_eq!(err.code, "provider_unavailable");
     }
 
@@ -3710,6 +3725,234 @@ mod tests {
             0x59, 0x45, 0xb2, 0xbe, 0xc4, 0xea,
         ];
         assert_eq!(ws_accept_key(&key), BASE64_STANDARD.encode(expected_sha1));
+    }
+
+    fn http_cdp_deadline_fixture<T>(
+        mode: &'static str,
+        delay: Duration,
+        call: impl FnOnce(&str) -> T,
+    ) -> (T, Value) {
+        let body_parts: [&[u8]; 5] = [b"{\"", b"ok", b"\":", b"tr", b"ue}"];
+        let parts: Vec<(Duration, &[u8])> = match mode {
+            "headers" => vec![
+                (delay, b"HTTP/1.1 200 OK\r\n"),
+                (delay, b"Content-Type: application/json\r\n"),
+                (delay, b"Content-Length: 11\r\n"),
+                (delay, b"Connection: close\r\n"),
+                (delay, b"\r\n"),
+                (Duration::ZERO, b"{\"ok\":true}"),
+            ],
+            "content-length" | "eof" => {
+                let head: &[u8] = if mode == "content-length" {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                };
+                let mut parts = vec![(Duration::ZERO, head)];
+                parts.extend(body_parts.into_iter().map(|part| (delay, part)));
+                parts
+            }
+            "chunked" => vec![
+                (Duration::ZERO, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                (delay, b"b\r\n"),
+                (delay, b"{\"ok\":"),
+                (delay, b"true}"),
+                (delay, b"\r\n0\r\n"),
+                (delay, b"\r\n"),
+            ],
+            "status-error" => vec![(
+                Duration::ZERO,
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            )],
+            _ => panic!("unknown HTTP deadline fixture mode"),
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let mut observation = json!({
+                "connectionAccepted": false, "requestObserved": false,
+                "requestLine": null, "partsSent": 0, "completeReplySent": false,
+            });
+            let peer_result = (|| -> Result<(), String> {
+                let accept_deadline = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= accept_deadline {
+                                return Err("bounded HTTP fixture accept expired".to_string());
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                };
+                observation["connectionAccepted"] = json!(true);
+                stream.set_nonblocking(false).map_err(|error| error.to_string())?;
+                stream.set_read_timeout(Some(Duration::from_millis(500)))
+                    .map_err(|error| error.to_string())?;
+                stream.set_write_timeout(Some(Duration::from_millis(500)))
+                    .map_err(|error| error.to_string())?;
+                let mut request = BufReader::new(
+                    stream.try_clone().map_err(|error| error.to_string())?,
+                );
+                let mut request_complete = false;
+                for index in 0..8 {
+                    let mut line = Vec::new();
+                    let read = request.by_ref().take(4096).read_until(b'\n', &mut line)
+                        .map_err(|error| error.to_string())?;
+                    if read == 0 || !line.ends_with(b"\n") {
+                        return Err("incomplete bounded HTTP fixture request".to_string());
+                    }
+                    if index == 0 {
+                        observation["requestLine"] = json!(String::from_utf8_lossy(&line).trim());
+                        if line != b"GET /json/list HTTP/1.1\r\n" {
+                            return Err("unexpected HTTP fixture request".to_string());
+                        }
+                    }
+                    if line == b"\r\n" {
+                        request_complete = true;
+                        break;
+                    }
+                }
+                if !request_complete {
+                    return Err("HTTP fixture request exceeded its header count".to_string());
+                }
+                observation["requestObserved"] = json!(true);
+                for (index, (pause, part)) in parts.into_iter().enumerate() {
+                    thread::sleep(pause);
+                    stream.write_all(part).map_err(|error| error.to_string())?;
+                    observation["partsSent"] = json!(index + 1);
+                }
+                observation["completeReplySent"] = json!(true);
+                Ok(())
+            })();
+            observation["peerError"] = json!(peer_result.err());
+            observation
+        });
+        let result = call(&format!("http://{addr}/json/list"));
+        // Join this finite owned peer before assertions, including the baseline failure path.
+        (result, server.join().unwrap())
+    }
+
+    fn check_http_cdp_deadline(mode: &'static str, delay: Duration, expires: bool) {
+        let budget = Duration::from_millis(500);
+        let ((result, elapsed), peer) = http_cdp_deadline_fixture(mode, delay, |url| {
+            let started = Instant::now();
+            let result = http_get_json_with_timeout(url, budget);
+            (result, started.elapsed())
+        });
+        println!("http-cdp-deadline-probe={}", json!({
+            "mode": mode, "delayMs": delay.as_millis(), "budgetMs": budget.as_millis(),
+            "elapsedMs": elapsed.as_millis(), "expectedExpiry": expires, "peer": peer,
+            "callSucceeded": result.is_ok(),
+            "failure": result.as_ref().err().map(|error| json!({
+                "code": error.code, "message": error.message,
+                "cdpHttpRequestWriteAttempted": error.payload.get("cdpHttpRequestWriteAttempted"),
+                "cdpHttpTimeoutMs": error.payload.get("cdpHttpTimeoutMs"),
+                "cdpHttpElapsedMs": error.payload.get("cdpHttpElapsedMs"),
+                "cdpHttpDeadlineExceeded": error.payload.get("cdpHttpDeadlineExceeded"),
+            })),
+        }));
+        assert_eq!(peer["connectionAccepted"], json!(true));
+        assert_eq!(peer["requestObserved"], json!(true));
+        if expires {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["cdpHttpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["cdpHttpTimeoutMs"], json!(500));
+            let recorded_ms = error.payload["cdpHttpElapsedMs"].as_u64().unwrap();
+            assert!(recorded_ms <= elapsed.as_millis() as u64);
+            assert_eq!(error.payload["cdpHttpDeadlineExceeded"], json!(recorded_ms >= 500));
+            assert!(elapsed >= budget.saturating_sub(Duration::from_millis(150)), "{elapsed:?}");
+            assert!(elapsed < budget + Duration::from_millis(350), "{elapsed:?}");
+        } else {
+            assert_eq!(result.unwrap(), json!({ "ok": true }));
+            assert_eq!(peer["completeReplySent"], json!(true));
+            assert_eq!(peer["peerError"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn http_cdp_deadline_does_not_reset_for_headers() {
+        check_http_cdp_deadline("headers", Duration::from_millis(160), true);
+    }
+
+    #[test]
+    fn http_cdp_deadline_does_not_reset_for_content_length_body() {
+        check_http_cdp_deadline("content-length", Duration::from_millis(160), true);
+    }
+
+    #[test]
+    fn http_cdp_deadline_does_not_reset_for_chunked_body() {
+        check_http_cdp_deadline("chunked", Duration::from_millis(160), true);
+    }
+
+    #[test]
+    fn http_cdp_deadline_does_not_reset_for_eof_body() {
+        check_http_cdp_deadline("eof", Duration::from_millis(160), true);
+    }
+
+    #[test]
+    fn http_cdp_deadline_accepts_timely_headers_and_all_body_framings() {
+        for mode in ["headers", "content-length", "chunked", "eof"] {
+            check_http_cdp_deadline(mode, Duration::from_millis(20), false);
+        }
+    }
+
+    #[test]
+    fn http_cdp_deadline_expired_before_connect_has_no_request() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let error = http_get_json_with_timeout(
+            &format!("http://{}/json/list", listener.local_addr().unwrap()), Duration::ZERO,
+        ).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.contains("CDP transport deadline exceeded"));
+        assert_eq!(error.payload["cdpHttpRequestWriteAttempted"], json!(false));
+        assert_eq!(error.payload["cdpHttpTimeoutMs"], json!(0));
+        assert!(error.payload["cdpHttpElapsedMs"].as_u64().is_some());
+        assert_eq!(error.payload["cdpHttpDeadlineExceeded"], json!(true));
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn http_cdp_deadline_failure_metrics_reach_runtime_without_ws_dispatch_fields() {
+        let root = std::env::temp_dir().join(format!("wcm-http-metrics-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("screenshots")).unwrap();
+        let (result, peer) = http_cdp_deadline_fixture("status-error", Duration::ZERO, |url| {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), root.display().to_string());
+            env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".to_string(), "1".to_string());
+            env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+                url.strip_suffix("/json/list").unwrap().to_string());
+            crate::runtime::Runtime::new(env).run_tool("dom.find", &json!({ "selector": "#fixture" }))
+        });
+        std::fs::remove_dir(root.join("screenshots")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        let evidence = &result["evidence"];
+        println!("http-cdp-runtime-evidence={}", json!({
+            "ok": result["ok"], "error": result["error"], "peer": peer,
+            "provider": evidence["provider"],
+            "cdpHttpRequestWriteAttempted": evidence["cdpHttpRequestWriteAttempted"],
+            "cdpHttpTimeoutMs": evidence["cdpHttpTimeoutMs"],
+            "cdpHttpElapsedMs": evidence["cdpHttpElapsedMs"],
+            "cdpHttpDeadlineExceeded": evidence["cdpHttpDeadlineExceeded"],
+        }));
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+        assert!(result["error"]["message"].as_str().unwrap().contains("500"));
+        assert_eq!(peer["requestObserved"], json!(true));
+        assert_eq!(peer["completeReplySent"], json!(true));
+        assert_eq!(evidence["provider"], json!("dom"));
+        assert_eq!(evidence["cdpHttpRequestWriteAttempted"], json!(true));
+        assert_eq!(evidence["cdpHttpTimeoutMs"], json!(2500));
+        assert!(evidence["cdpHttpElapsedMs"].as_u64().is_some());
+        assert_eq!(evidence["cdpHttpDeadlineExceeded"], json!(false));
+        assert!(evidence.get("cdpRequestWriteAttempted").is_none());
+        assert!(evidence.get("cdpCallTimeoutMs").is_none());
     }
 
     #[test]
