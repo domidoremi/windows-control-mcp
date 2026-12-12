@@ -307,6 +307,92 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stdio_uia_query_index_rejections_preserve_before_search_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for (value, value_type) in [
+                (Value::Null, "null"), (json!(true), "boolean"), (json!("1"), "string"),
+                (json!([]), "array"), (json!([1]), "array"), (json!({}), "object"),
+                (json!(-1), "number"), (json!(0.5), "number"),
+                (json!(2.0_f64.powi(usize::BITS as i32)), "number"),
+            ] {
+                let request = json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"target.resolve","arguments":{
+                        "kind":"uia","query":{
+                            "name":"Index fixture","windowHandleHash":"unresolved-index-fixture",
+                            "index":value,
+                        },"timeoutMs":50,"evidenceLevel":level,
+                    }},
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(response["result"]["isError"], json!(true));
+                let failure = &response["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], json!("validation_failed"), "{value}: {failure}");
+                assert_eq!(failure["evidence"]["inputPath"], json!("$.query.index"));
+                assert_eq!(failure["evidence"]["requestedIndexType"], json!(value_type));
+                if level == "summary" && let Some(items) = value.as_array() {
+                    assert!(failure["evidence"].get("requestedIndex").is_none());
+                    assert_eq!(failure["evidence"]["requestedIndexCount"], json!(items.len()));
+                } else {
+                    assert_eq!(failure["evidence"]["requestedIndex"], value);
+                }
+                assert_eq!(failure["evidence"]["route"], json!("uia"));
+                for key in [
+                    "uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved",
+                    "searchComplete", "observationCompleted", "captureAttempted",
+                    "captureProduced", "dispatched", "verified",
+                    "minimizedWakeAttempted", "minimizedWakeApplied",
+                ] {
+                    assert_eq!(failure["evidence"][key], json!(false), "{level}/{value}/{key}");
+                }
+                assert_eq!(failure["evidence"]["visitedNodes"], json!(0));
+                assert_eq!(failure["evidence"]["observationStatus"], json!("unavailable"));
+                assert_eq!(failure["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+                assert!(failure["evidence"].get("foregroundPreserved").is_some());
+                assert!(failure["evidence"].get("cursorPreserved").is_some());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_uia_query_index_preserves_integral_values_in_lookup_failure_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for (value, expected) in [
+                (json!(0), 0), (json!(0.0), 0),
+                (json!(1), 1), (json!(1.0), 1), (json!(1999.0), 1999),
+            ] {
+                let request = json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"target.resolve","arguments":{
+                        "kind":"uia","query":{
+                            "name":"Index fixture","windowHandleHash":"unresolved-index-fixture",
+                            "index":value,
+                        },"timeoutMs":50,"evidenceLevel":level,
+                    }},
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                let failure = &response["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], json!("target_not_found"), "{failure}");
+                assert_eq!(failure["evidence"]["requestedIndex"], json!(expected));
+                assert_eq!(failure["evidence"]["observationCompleted"], json!(false));
+                assert_eq!(failure["evidence"]["observationStatus"], json!("unavailable"));
+                assert_eq!(failure["evidence"]["route"], json!("uia"));
+                assert!(failure.get("targetId").is_none());
+            }
+        }
+    }
+
     #[test]
     fn observation_start_schema_preserves_integer_ttl_bounds() {
         let tool = wcm_core::tool_by_name("observe.start").unwrap();

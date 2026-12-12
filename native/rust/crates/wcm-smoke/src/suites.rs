@@ -755,6 +755,16 @@ fn retained_desktop_content(content: &Value) -> Value {
         "providerObservation",
         "pattern",
         "targetId",
+        "inputPath",
+        "requestedIndex",
+        "requestedIndexType",
+        "requestedIndexCount",
+        "uiaInitializationAttempted",
+        "uiaSearchAttempted",
+        "targetResolved",
+        "visitedNodes",
+        "observationCompleted",
+        "observationStatus",
         "searchComplete",
         "truncated",
         "providerReadError",
@@ -862,6 +872,8 @@ fn resolve_fixture_button(
     let metadata = retained_desktop_content(content);
     if content["ok"].as_bool() != Some(true)
         || content.pointer("/data/target/name").and_then(Value::as_str) != Some(name)
+        || content.pointer("/data/requestedIndex").and_then(Value::as_u64) != Some(0)
+        || content.pointer("/evidence/requestedIndex").and_then(Value::as_u64) != Some(0)
         || content
             .pointer("/data/target/windowHandleHash")
             .and_then(Value::as_str)
@@ -1140,6 +1152,29 @@ mod tests {
         for section in ["data", "evidence"] {
             assert_eq!(retained[section], content["evidence"]);
             assert!(retained[section].get("pngBase64").is_none());
+        }
+    }
+
+    #[test]
+    fn desktop_details_retain_uia_indices_and_unattempted_search_evidence() {
+        for evidence in [
+            json!({"route":"uia","requestedIndex":1,"visitedNodes":3,
+                "observationCompleted":true,"observationStatus":"found"}),
+            json!({"route":"uia","inputPath":"$.query.index",
+                "requestedIndex":[],"requestedIndexType":"array",
+                "uiaInitializationAttempted":false,"uiaSearchAttempted":false,
+                "targetResolved":false,"visitedNodes":0,
+                "observationCompleted":false,"observationStatus":"unavailable"}),
+            json!({"route":"uia","inputPath":"$.query.index",
+                "requestedIndexCount":0,"requestedIndexType":"array",
+                "uiaInitializationAttempted":false,"uiaSearchAttempted":false,
+                "targetResolved":false,"visitedNodes":0,
+                "observationCompleted":false,"observationStatus":"unavailable"}),
+        ] {
+            let content = json!({"data":evidence,"evidence":evidence});
+            let retained = retained_desktop_content(&content);
+            assert_eq!(retained["data"], evidence);
+            assert_eq!(retained["evidence"], evidence);
         }
     }
 
