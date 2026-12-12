@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.44`。
+Cargo 工作区版本：`0.10.45`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -119,6 +119,7 @@ Cargo 工作区版本：`0.10.44`。
 
 ## 自有桌面生命周期与原生 Worker
 
+- `ttlMs`、`memoryLimitMiB`、`units` 与 `timeoutMs` 使用整数 Schema。TTL／内存应用于 `create`，范围见下文；`units` 应用于 `interact`（1–20，默认 3），`timeoutMs` 应用于 `find`／`interact`（0–2000 ms，默认 1000）。仅缺省字段使用默认值。`1000.0`、`128.0`、`1.0`、`0.0` 等整值 JSON 保留原值；小数、null、错误类型或越界值不得截断、夹取或替换为默认值。拒绝保留 `inputPath` 与未提交／采集／唤醒／投递证据。MCP Schema 拒绝报告 `route="none"`；原生参数预检保留计划中的 owned-desktop 路由标签，不执行该路由。这些设置不定义采集或端到端截止时间，也不取消同步原生调用。
 - `isolation.session` 风险为 `exec`，必须设置 `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1`，任何自动化 Profile 均不得自动开启。动作包括 `create`、`launch`、`inspect`、`close`、`startWorker`、`capture`、`find`、`interact`。不带 `sessionId` 的 `inspect` 只返回注册表状态，不启动管理线程。`launch` 与 `startWorker` 均复用 exec 前置检查，要求 `acknowledgeIntrusive=true` 和非空 `reason`；采集与语义操作不得隐式启动 Worker。
 - `create` 默认 `ttlMs=60000`（1000–600000）、`memoryLimitMiB=512`（128–1024）。最多保留两个存活／待清理会话、每个 Job 十六个活动进程、每个会话八次启动及八份已关闭回执。准入要求可用物理内存不低于预算加 2 GiB。单个按需管理线程串行执行原生操作，队列容量为四条命令，完成等待最多十秒。
 - 桌面创建使用短生命周期辅助线程，不在调用方线程执行。管理线程与调用方不得改变自己的线程桌面，任何路由均不得调用 `SwitchDesktop` 或系统输入。应用启动仅接受绝对本地 `.exe`、最多 64 个字符串参数及可选绝对本地 `cwd`，不自动使用 Shell 或 PATH 查找。`STARTUPINFO.lpDesktop` 请求自有桌面；进程以挂起状态创建，恢复前独立读取 Job 成员、创建句柄的 PID／创建时间及可执行文件身份。`processAdmissionScope="retained-process-identity-and-owned-job"` 不验证主线程桌面（`processDesktopVerified=null`）。应用启动不得继承父进程句柄；自有 Job 不允许 breakaway，使用 kill-on-close。
@@ -213,6 +214,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.45 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 隔离会话 TTL、内存、units 及 find／interact timeout 现在接受整值 JSON 表示，拒绝显式小数、错误类型及越界值，范围与缺省默认值不变。原生失败保留 `inputPath` 及未尝试采集／唤醒证据；MCP Schema 在 Runtime／manager／worker 提交前拒绝，保留 `route="none"`、原语计数零、不可用观察及 null 视觉变化。未新增采集截止时间、硬取消或输入路由。
+- 修复前 core 三项与 MCP 两项 focused 回归失败；修复后 core 3/3、MCP 2/2 通过，包括整数／浮点整值边界等价、非法值证据及进程内 stdio 的 summary／standard 拒绝，新 Runtime manager 仍未启动。workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最终 debug workspace build、两项静态检查（`issueCount=0`）及显式 debug core smoke 11/11 通过。
+- 完整串行 workspace tests 退出 101：core 335/339、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20；owned-worker IPC 另有失败。四项 core 失败及后续 IPC 失败均为严格光标端点检查；未放宽断言，未为取得通过而重跑原生用例。
+- 后台消息校验在投递前拒绝合成越界坐标，payload 保留 `route="win32-bg-message"`、`dispatched=false`、`backgroundSafe=true`、`cursorPreserved=true`；后续独立光标样本 `(2138,859) → (2139,855)`。遮挡／最小化矩阵在遮挡采集的会话断言失败，光标 `(2135,855) → (1921,839)`、input ticks `285140937 → 285141453`，未到采集结果／标记及后续最小化状态验收，该次采集路由／可靠性／结果未保留。owned-desktop probe 保留 Invoke 确认、合成预期标题／标记与 Provider `verified=false`，但调用者光标 `(1703,745) → (1710,719)`。三者前台均保持 `10617728`；原因未归属。
+- 原生 wait 保留匹配及无关 wakeup 各一、周期复查一、stop／TTL 取消及 handler 移除。光标在 cleanup 前 `(1222,908) → (1220,908)`、cleanup 后保持该位置；input ticks 为 `285160156 → 285162859 → 285162859`，前台保持 `10617728`，cleanup 前目标不在前台。core owned-desktop probe 记录 WGC 非正尺寸后的 PrintWindow 兼容帧，由 360×220 重采样为 450×275／495,000 RGBA bytes，Worker 会话样本 null、`backgroundSafe=false`、job 活跃进程零及 desktop handle 已关闭；desktop object 销毁仍为 null。
+- 原生 IPC 现在以 `ttlMs=30000.0`、`memoryLimitMiB=512.0` 创建会话；后续操作前，expires-minus-created 精确 30,000 ms 与 512 MiB 读回断言通过。post-invoke 与恢复帧对独立匹配：450×275／495,000 RGBA bytes、RGB／alpha 变化零、第二帧 `visualChangeObserved=false`；两类帧对哈希分别为 `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` 与 `eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e`。这些帧对的调用者前台／光标样本为 true，Worker 样本仍为 null，原因 `user_session_observation_unavailable`，`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false`。
+- IPC 通过普通后台唤醒的状态、绝对底部／非 topmost 读回与调用者端点断言，随后到达刻意拒绝 Z 序的场景。拒绝保留 Worker 请求完成、唤醒应用／状态变化及 Z 序 API 确认，但独立 bottom／above-shell 检查为 false，`wakeZOrderBoundary="unconfirmed"`；正确保留 `provider_unavailable`、未尝试／产出采集、不可靠采集、基线重置、原语零及调用者前台保持。下一项 `cursorPreserved=false` 断言失败，未到 PNG 不存在检查、后续语义／只读及最终 IPC 验收／cleanup 检查。普通唤醒的分支专属采集结果与完整 IPC 生命周期验收未保留。
+- 最终 build 前独立扫描发现项目验收进程零、IPC PID `31436` 不存在，可用内存 7.67 GiB。core-smoke PID `63668` 自然退出 0、记录 I/O 释放并经独立检查不存在。历史失败保持未归属，未等价重试未改的 Win32 smoke。未打包、发布或更新已安装服务。
 
 0.10.44 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 

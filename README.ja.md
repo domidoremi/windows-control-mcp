@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.44`。
+Cargo ワークスペースのバージョン: `0.10.45`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -119,6 +119,7 @@ Cargo ワークスペースのバージョン: `0.10.44`。
 
 ## 専用デスクトップのライフサイクルと原生 Worker
 
+- `ttlMs`、`memoryLimitMiB`、`units`、`timeoutMs` は整数 schema を使用します。TTL／memory は `create` に適用し、範囲は下記を維持します。`units` は `interact`（1–20、既定 3）、`timeoutMs` は `find`／`interact`（0–2000 ms、既定 1000）に適用します。既定値は省略時だけ使用します。`1000.0`、`128.0`、`1.0`、`0.0` の整数値 JSON は元値を保持し、小数、null、型違い、範囲外を切捨て／範囲内補正／既定値置換してはなりません。拒否は `inputPath` と未送信／取得／wake／dispatch 証拠を保持します。MCP schema 拒否は `route="none"`、原生引数 preflight は計画 owned-desktop route label を保持し、その route を実行しません。この設定は capture／end-to-end 期限を定義せず、同期原生呼出しを取消しません。
 - `isolation.session` のリスクは `exec` で、`WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1` が必須です。自動化 Profile だけでは有効化しません。アクションは `create`、`launch`、`inspect`、`close`、`startWorker`、`capture`、`find`、`interact` です。`sessionId` のない `inspect` は管理状態だけを返し、管理スレッドを起動しません。`launch` と `startWorker` は既存 exec の事前検査を再利用し、`acknowledgeIntrusive=true` と空でない `reason` を要求します。キャプチャ/セマンティック操作は Worker を暗黙に起動してはなりません。
 - `create` の既定値は `ttlMs=60000`（1000–600000）、`memoryLimitMiB=512`（128–1024）です。稼働/清理待ちセッションは二つ、Job の活動プロセスは十六、セッションの起動回数は八、閉鎖済み受領記録は八に制限します。受入れには予算に 2 GiB を加えた空き物理メモリが必要です。単一のオンデマンド管理スレッドが原生処理を直列化し、キューは四件、完了待機は最大十秒です。
 - デスクトップ作成は短命の補助スレッドで行い、呼出元スレッドでは実行しません。管理/呼出元スレッドは自身のスレッドデスクトップを変更せず、全経路で `SwitchDesktop` とシステム入力を呼びません。アプリ起動は絶対ローカル `.exe`、最大 64 個の文字列引数と任意の絶対ローカル `cwd` のみを受け、Shell/PATH 検索を自動実行しません。`STARTUPINFO.lpDesktop` は専用デスクトップを要求します。プロセスは停止状態で作成し、再開前に Job 所属、保持した作成ハンドルの PID/作成時刻、実行ファイルを読み戻します。`processAdmissionScope="retained-process-identity-and-owned-job"` は主スレッドのデスクトップを検証しません（`processDesktopVerified=null`）。アプリ起動は親ハンドルを継承せず、Job は breakaway を許可せず kill-on-close を使用します。
@@ -213,6 +214,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.45 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- isolation TTL、memory、units、find／interact timeout は整数値 JSON を受け付け、明示的小数、型違い、範囲外を拒否し、範囲／省略時既定値を維持します。原生失敗は `inputPath` と未取得／wake 証拠を保持します。MCP schema は Runtime／manager／worker 送信前に拒否し、`route="none"`、原語数零、不可用 observation、null visual change を保持します。capture 期限、hard cancel、新 input route は追加しません。
+- 修復前 core 三件と MCP 二件の focused 回帰が失敗し、修復後 core 3/3、MCP 2/2 が通過しました。整数／浮動小数整数値の境界同値、不正値証拠、process 内 stdio summary／standard 拒否を含み、新 Runtime manager は未開始でした。workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最終 debug workspace build、二つの静的 check（`issueCount=0`）、明示 debug core smoke 11/11 は通過しました。
+- 完全直列 workspace tests は終了 101：core 335/339、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20。owned-worker IPC も失敗しました。四つの core 失敗と後続 IPC 失敗は厳密 cursor 端点 check で、assertion を緩和せず、成功取得のために原生 case を再実行しませんでした。
+- background message 検証は合成範囲外座標を dispatch 前に拒否し、payload は `route="win32-bg-message"`、`dispatched=false`、`backgroundSafe=true`、`cursorPreserved=true` を保持しましたが、後続独立 cursor sample は `(2138,859) → (2139,855)` でした。遮蔽／最小化 matrix は遮蔽 capture の session assertion で失敗し、cursor は `(2135,855) → (1921,839)`、input ticks は `285140937 → 285141453`、capture result／marker と後続 minimized state 受け入れに到達せず、この capture の route／reliability／result は未保持でした。owned-desktop probe は Invoke acknowledgement、合成期待 title／marker、Provider `verified=false` を保持しましたが、caller cursor は `(1703,745) → (1710,719)` でした。三件とも foreground は `10617728` のままで、原因は未帰属です。
+- 原生 wait は一致／無関係 wakeup 各一、周期再 check 一、stop／TTL 取消、handler 除去を保持しました。cursor は cleanup 前 `(1222,908) → (1220,908)`、cleanup 後も同位置、input ticks は `285160156 → 285162859 → 285162859`、foreground は `10617728`、cleanup 前 target は非 foreground でした。core owned-desktop probe は WGC 非正 dimension 後の PrintWindow 互換 frame を記録し、360×220 から 450×275／495,000 RGBA bytes に再 sample、Worker session sample null、`backgroundSafe=false`、job 活躍 process 零、desktop handle close でした。desktop object 破棄は null のままです。
+- 原生 IPC は `ttlMs=30000.0`、`memoryLimitMiB=512.0` で session を作成し、後続操作前に expires-minus-created の正確な 30,000 ms と 512 MiB 読戻し assertion が通過しました。post-invoke／回復 pair は独立一致し、450×275／495,000 RGBA bytes、RGB／alpha 変化零、第二 frame `visualChangeObserved=false`、各 pair hash は `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` と `eb861c4f89fac645335c3a627b449452b0b0172de882abb1c87032737110587e` でした。caller foreground／cursor sample は true、Worker sample は null、原因 `user_session_observation_unavailable`、`workerBackgroundSafe=false`、`backgroundSafe=false`、`providerVerified=false` でした。
+- IPC は通常 background wake の state、絶対底部／非 topmost 読戻し、caller 端点 assertion を通過し、その後意図的 Z-order 拒否 case に到達しました。拒否は Worker request 完了、wake 適用／state 変化、Z-order API acknowledgement を保持しましたが、独立 bottom／above-shell check は false、`wakeZOrderBoundary="unconfirmed"` でした。`provider_unavailable`、未 capture 試行／出力、unreliable capture、baseline reset、原語零、caller foreground 保持を正しく保持しました。次の `cursorPreserved=false` assertion が失敗し、PNG 不在 check、後続 semantic／read-only、最終 IPC acceptance／cleanup check に到達しませんでした。通常 wake 分岐別 capture result と完全 IPC lifecycle 受け入れは未保持です。
+- 最終 build 前の独立 scan は project 検証 process 零、IPC PID `31436` 不在、利用可能 memory 7.67 GiB を確認しました。core-smoke PID `63668` は自然終了 0、I/O 解放を記録し、独立不在 check を通過しました。過去失敗は未帰属で、未変更 Win32 smoke を同等 retry しませんでした。package、release、installed service 更新はありません。
 
 2026-12-12（Asia/Tokyo）の 0.10.44 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
