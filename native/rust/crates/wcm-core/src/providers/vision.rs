@@ -433,6 +433,7 @@ fn validate_template_png(
 ///
 /// Template pixels with `alpha < 128` are treated as transparent mask pixels and skipped.
 /// Returns the highest-scoring match whose similarity score (`0.0..=1.0`) is `>= min_score`.
+/// A non-perfect coarse result requires a complete exact search before returning.
 #[allow(clippy::too_many_arguments)]
 pub fn find_template_in_frame(
     frame_rgba: &[u8],
@@ -608,6 +609,25 @@ pub fn find_template_in_frame(
                 {
                     best = Some((fx, fy, score));
                     best_floor = score;
+                }
+            }
+        }
+    }
+
+    // The coarse grid, sparse scores and shortlist cannot establish absence or
+    // a global maximum. Retain the fast path only for an exact perfect match.
+    if best.as_ref().is_none_or(|candidate| candidate.2 < 1.0) {
+        'exact_search: for fy in ry..=max_y {
+            for fx in rx..=max_x {
+                let max_err = ((1.0 - best_floor) * exact_max_possible as f64).ceil() as u64;
+                if let Some(score) = eval_samples(fx, fy, &exact_samples, max_err)
+                    && score >= best_floor
+                {
+                    best = Some((fx, fy, score));
+                    best_floor = score;
+                    if score == 1.0 {
+                        break 'exact_search;
+                    }
                 }
             }
         }
@@ -1530,6 +1550,95 @@ mod tests {
             .expect("transparent corner should be ignored");
         assert_eq!((found.left, found.top), (15, 12));
         assert!((found.score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn template_matching_recovers_off_grid_high_frequency_matches() {
+        for size in [12, 24] {
+            let frame_size = size + 16;
+            let mut frame = make_solid(frame_size, frame_size, [127, 127, 127, 255]);
+            let mut template = make_solid(size, size, [0, 0, 0, 255]);
+            for y in 0..size {
+                for x in (1..size).step_by(2) {
+                    let offset = ((y * size + x) * 4) as usize;
+                    template[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            blit(&mut frame, frame_size, 5, 7, &template, size, size);
+            let matched = find_template_in_frame(
+                &frame, frame_size, frame_size, &template, size, size, 1.0, None,
+            ).expect("coarse-grid rejection must not discard an exact off-grid match");
+            assert_eq!((matched.left, matched.top), (5, 7), "size={size}");
+            assert_eq!(matched.score, 1.0);
+        }
+    }
+
+    #[test]
+    fn template_matching_recovers_matches_outside_the_coarse_shortlist() {
+        let size = 24;
+        let width = 9 * 28 - 4;
+        let template = make_solid(size, size, [0, 0, 0, 255]);
+        for decoy_channel in [8, 255] {
+            let mut frame = make_solid(width, size, [127, 127, 127, 255]);
+            let mut decoy = make_solid(size, size, [decoy_channel, decoy_channel, decoy_channel, 255]);
+            for y in (0..size).step_by(2) {
+                for x in (0..size).step_by(2) {
+                    let offset = ((y * size + x) * 4) as usize;
+                    decoy[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+            for index in 0..8 {
+                blit(&mut frame, width, index * 28, 0, &decoy, size, size);
+            }
+            blit(&mut frame, width, 8 * 28, 0, &template, size, size);
+            let matched = find_template_in_frame(
+                &frame, width, size, &template, size, size, 0.95, None,
+            ).expect("eight coarse-score ties must not hide a later exact match");
+            assert_eq!((matched.left, matched.top), (224, 0), "decoy={decoy_channel}");
+            assert_eq!(matched.score, 1.0);
+        }
+    }
+
+    #[test]
+    fn template_matching_uses_full_error_budget_after_coarse_sample_rejection() {
+        let size = 24;
+        let template = make_solid(size, size, [0, 0, 0, 255]);
+        let mut frame = template.clone();
+        for y in (0..size).step_by(2) {
+            for x in (0..size).step_by(2) {
+                let offset = ((y * size + x) * 4) as usize;
+                frame[offset..offset + 4].copy_from_slice(&[76, 76, 76, 255]);
+            }
+        }
+        let matched = find_template_in_frame(
+            &frame, size, size, &template, size, size, 0.92, None,
+        ).expect("a sparse sample score must not replace the full masked score");
+        assert_eq!((matched.left, matched.top), (0, 0));
+        assert!((matched.score - (1.0 - 76.0 / (4.0 * 255.0))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn template_matching_exact_search_preserves_region_and_transparency() {
+        let size = 24;
+        let mut frame = make_solid(80, 50, [127, 127, 127, 255]);
+        let mut template = make_solid(size, size, [0, 0, 0, 255]);
+        for y in 0..size {
+            for x in (1..size).step_by(2) {
+                let offset = ((y * size + x) * 4) as usize;
+                template[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        blit(&mut frame, 80, 45, 17, &template, size, size);
+        // A masked pixel must not contribute to either search's exact score.
+        template[..4].copy_from_slice(&[42, 73, 99, 127]);
+        let matched = find_template_in_frame(
+            &frame, 80, 50, &template, size, size, 1.0, Some((40, 12, 34, 34)),
+        ).unwrap();
+        assert_eq!((matched.left, matched.top), (45, 17));
+        assert_eq!(matched.score, 1.0);
+        assert!(find_template_in_frame(
+            &frame, 80, 50, &template, size, size, 1.0, Some((0, 0, 36, 40)),
+        ).is_none());
     }
 
     #[test]

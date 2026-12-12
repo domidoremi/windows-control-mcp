@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowInfo, HWND_BOTTOM,
     IsIconic, RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     ShowWindow, UnregisterClassW, WINDOWINFO, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    WNDPROC, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -85,6 +85,42 @@ unsafe extern "system" fn print_fixture_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+unsafe extern "system" fn template_fixture_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        let mut paint = PAINTSTRUCT::default();
+        let dc = if message == WM_PAINT {
+            unsafe { BeginPaint(hwnd, &mut paint) }
+        } else {
+            HDC(wparam.0 as *mut std::ffi::c_void)
+        };
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+            for (rect, color) in std::iter::once((client, COLORREF(0x007F_7F7F))).chain(
+                (0..24).map(|x| (
+                    RECT { left: 13 + x, top: 17, right: 14 + x, bottom: 41 },
+                    COLORREF(if x % 2 == 0 { 0 } else { 0x00FF_FFFF }),
+                )),
+            ) {
+                let brush = unsafe { CreateSolidBrush(color) };
+                if !brush.is_invalid() {
+                    let _ = unsafe { FillRect(dc, &rect, brush) };
+                    let _ = unsafe { DeleteObject(brush.into()) };
+                }
+            }
+        }
+        if message == WM_PAINT {
+            let _ = unsafe { EndPaint(hwnd, &paint) };
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
 struct PrintFixtureDpi(DPI_AWARENESS_CONTEXT);
 impl PrintFixtureDpi {
     fn enter(context: DPI_AWARENESS_CONTEXT) -> Self {
@@ -129,12 +165,25 @@ fn print_fixture(
     RECT,
     NormalizedBounds,
 ) {
+    print_fixture_with_proc(context, Some(print_fixture_proc))
+}
+
+fn print_fixture_with_proc(
+    context: DPI_AWARENESS_CONTEXT,
+    procedure: WNDPROC,
+) -> (
+    PrintFixtureClass,
+    PrintFixtureWindow,
+    RECT,
+    RECT,
+    NormalizedBounds,
+) {
     let _creation = PrintFixtureDpi::enter(context);
     let class_name: Vec<u16> = format!("WcmPrintGeometry_{}\0", crate::result::trace_id())
         .encode_utf16()
         .collect();
     let class = WNDCLASSW {
-        lpfnWndProc: Some(print_fixture_proc),
+        lpfnWndProc: procedure,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
@@ -184,6 +233,122 @@ fn print_fixture(
     let visible = dpi::dwm_extended_frame_bounds(window.0).unwrap();
     let bounds = normalize_capture_bounds(visible.left, visible.top, visible.right, visible.bottom);
     (class, window, info.rcWindow, info.rcClient, bounds)
+}
+
+#[test]
+fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
+    use base64::Engine as _;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let input_tick = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    };
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let (_class, window, _, client, _) = print_fixture_with_proc(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, Some(template_fixture_proc),
+    );
+    let before = SessionSnapshot::capture();
+    let input_before = input_tick();
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let local_left = (client.left + 13 - baseline.left) as u32;
+    let local_top = (client.top + 17 - baseline.top) as u32;
+    let mut template_rgba = Vec::with_capacity(24 * 24 * 4);
+    for y in 0..24 {
+        for x in 0..24 {
+            let channel = if x % 2 == 0 { 0 } else { 255 };
+            let pixel = [channel, channel, channel, 255];
+            template_rgba.extend_from_slice(&pixel);
+            let offset = (((local_top + y) * baseline.width + local_left + x) * 4) as usize;
+            assert_eq!(&baseline.rgba[offset..offset + 4], &pixel, "pixel ({x},{y})");
+        }
+    }
+    let mut template_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut template_png, 24, 24);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&template_rgba).unwrap();
+        writer.finish().unwrap();
+    }
+    let query = json!({
+        "windowHandleHash": hash,
+        "templateBase64": base64::engine::general_purpose::STANDARD.encode(&template_png),
+        "minScore": 1.0,
+        // Every coarse origin is an odd horizontal displacement from the marker.
+        "region": { "left": local_left - 5, "top": local_top - 5, "width": 34, "height": 34 },
+    });
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let resolved = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "debug",
+    }));
+    let present = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_present", "query": query,
+        "timeoutMs": 3000, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let absent = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_absent", "query": query,
+        "timeoutMs": 250, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let after = SessionSnapshot::capture();
+    let input_after = input_tick();
+    let external = after.observation_since(before);
+    let minimized_after = unsafe { IsIconic(window.0) }.as_bool();
+    let raw_hwnd = window.0;
+    drop(window);
+    let window_present_after = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
+    println!("live_image_template_exact_search={}", json!({
+        "resolveResult": &resolved, "presentResult": &present, "absentResult": &absent,
+        "baselineCapture": baseline.capture_evidence(),
+        "independentlyCheckedMarkerPixels": 24 * 24,
+        "expectedPhysicalBounds": {
+            "left": client.left + 13, "top": client.top + 17,
+            "width": 24, "height": 24,
+        },
+        "fixtureSetupForegroundBefore": setup_before.foreground,
+        "fixtureSetupCursorBefore": setup_before.cursor,
+        "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+        "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+        "inputTickBefore": input_before, "inputTickAfter": input_after,
+        "independentForegroundPreserved": external.foreground_preserved,
+        "independentCursorPreserved": external.cursor_preserved,
+        "independentMinimizedAfter": minimized_after,
+        "windowPresentAfter": window_present_after,
+        "strictSessionAcceptancePerformed": false,
+        "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false,
+        "inputDispatchPerformed": false,
+    }));
+    assert_eq!(resolved["ok"], json!(true));
+    assert_eq!(resolved["data"]["score"], json!(1.0));
+    assert_eq!(resolved["data"]["target"]["bounds"], json!({
+        "left": client.left + 13, "top": client.top + 17,
+        "width": 24, "height": 24,
+    }));
+    assert_eq!(present["ok"], json!(true));
+    assert_eq!(present["data"]["matched"], json!(true));
+    assert_eq!(present["data"]["conditionVerified"], json!(true));
+    assert_eq!(absent["ok"], json!(false));
+    assert_eq!(absent["error"]["code"], json!("timeout"));
+    assert_eq!(absent["evidence"]["lastObservation"]["observationStatus"], json!("found"));
+    assert_eq!(absent["evidence"]["matched"], json!(false));
+    for evidence in [&resolved["evidence"], &present["evidence"], &absent["evidence"]] {
+        assert_eq!(evidence["captureRoute"], json!("wgc-d3d11"));
+        assert_eq!(evidence["captureReliable"], json!(true));
+    }
+    assert_ne!(resolved["evidence"]["verified"], json!(true));
+    for evidence in [&present["evidence"], &absent["evidence"]] {
+        assert_eq!(evidence["verified"], json!(false));
+    }
+    assert!(!minimized_after);
+    assert!(!window_present_after);
 }
 
 fn assert_print_fixture_host(context: DPI_AWARENESS_CONTEXT) {
