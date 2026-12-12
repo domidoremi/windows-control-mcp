@@ -1,8 +1,8 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -169,6 +169,69 @@ fn connect_loopback_with_timeout(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, ProviderError> {
+    connect_loopback_with_deadline(host, port, CdpDeadline::new(timeout))
+}
+
+#[derive(Clone, Copy)]
+struct CdpDeadline {
+    started: Instant,
+    budget: Duration,
+}
+
+impl CdpDeadline {
+    fn new(budget: Duration) -> Self {
+        Self { started: Instant::now(), budget }
+    }
+
+    fn remaining(self) -> io::Result<Duration> {
+        self.budget.checked_sub(self.started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "CDP transport deadline exceeded"))
+    }
+}
+
+/// Every native read/write consumes the same budget, including partial frames.
+struct CdpStream {
+    stream: TcpStream,
+    deadline: CdpDeadline,
+    write_attempted: bool,
+}
+
+impl CdpStream {
+    fn new(stream: TcpStream, deadline: CdpDeadline) -> Self {
+        Self { stream, deadline, write_attempted: false }
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self::new(self.stream.try_clone()?, self.deadline))
+    }
+}
+
+impl Read for CdpStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.deadline.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for CdpStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.deadline.remaining()?))?;
+        self.write_attempted = true;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.deadline.remaining()?;
+        self.stream.flush()
+    }
+}
+
+fn connect_loopback_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: CdpDeadline,
+) -> Result<TcpStream, ProviderError> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| ProviderError::unavailable(format!("CDP address resolve failed: {e}")))?
@@ -180,10 +243,14 @@ fn connect_loopback_with_timeout(
     }
     let mut last_err = None;
     for addr in addrs {
+        let timeout = deadline.remaining()
+            .map_err(|e| ProviderError::unavailable(format!("CDP connect failed: {e}")))?;
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                stream.set_read_timeout(Some(timeout))
+                    .map_err(|e| ProviderError::unavailable(format!("CDP read timeout setup failed: {e}")))?;
+                stream.set_write_timeout(Some(timeout))
+                    .map_err(|e| ProviderError::unavailable(format!("CDP write timeout setup failed: {e}")))?;
                 return Ok(stream);
             }
             Err(err) => {
@@ -461,9 +528,14 @@ fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, Pro
 }
 
 fn ws_cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value, ProviderError> {
+    let deadline = CdpDeadline::new(CDP_TIMEOUT);
     let mut request_write_attempted = false;
-    ws_cdp_call_inner(ws_url, method, params, &mut request_write_attempted).map_err(|mut err| {
+    ws_cdp_call_inner(ws_url, method, params, deadline, &mut request_write_attempted).map_err(|mut err| {
+        let elapsed = deadline.started.elapsed();
         err.payload.insert("cdpRequestWriteAttempted".to_string(), json!(request_write_attempted));
+        err.payload.insert("cdpCallTimeoutMs".to_string(), json!(deadline.budget.as_millis()));
+        err.payload.insert("cdpCallElapsedMs".to_string(), json!(elapsed.as_millis()));
+        err.payload.insert("cdpCallDeadlineExceeded".to_string(), json!(elapsed >= deadline.budget));
         err
     })
 }
@@ -472,10 +544,11 @@ fn ws_cdp_call_inner(
     ws_url: &str,
     method: &str,
     params: Value,
+    deadline: CdpDeadline,
     request_write_attempted: &mut bool,
 ) -> Result<Value, ProviderError> {
     let (host, port, path) = parse_loopback_host_port(ws_url)?;
-    let mut stream = connect_loopback_with_timeout(&host, port, CDP_TIMEOUT)?;
+    let mut stream = CdpStream::new(connect_loopback_with_deadline(&host, port, deadline)?, deadline);
 
     let key = generate_ws_key();
     let expected_accept = ws_accept_key(&key);
@@ -539,11 +612,14 @@ fn ws_cdp_call_inner(
         "params": params
     }))
     .map_err(|e| ProviderError::unavailable(format!("CDP JSON encode failed: {e}")))?;
-    // A failed write can be partial; subsequent transport failure cannot prove non-execution.
-    *request_write_attempted = true;
-    ws_write_text_frame(&mut stream, payload_str.as_bytes())?;
+    // Exclude handshake writes and deadline/setup failures before the native command write.
+    stream.write_attempted = false;
+    let write_result = ws_write_text_frame(&mut stream, payload_str.as_bytes());
+    *request_write_attempted = stream.write_attempted;
+    write_result?;
 
     for _ in 0..32 {
+        deadline.remaining().map_err(|e| ProviderError::unavailable(e.to_string()))?;
         let frame = ws_read_text_message(&mut reader, &mut stream, MAX_WS_FRAME_BYTES)?;
         let parsed: Value = serde_json::from_str(&frame)
             .map_err(|e| ProviderError::unavailable(format!("CDP WS JSON parse failed: {e}")))?;
@@ -551,6 +627,7 @@ fn ws_cdp_call_inner(
             if let Some(err) = parsed.get("error") {
                 return Err(ProviderError::unavailable(format!("CDP error: {err}")));
             }
+            deadline.remaining().map_err(|e| ProviderError::unavailable(e.to_string()))?;
             return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
         }
     }
@@ -1543,6 +1620,9 @@ fn dispatch_cdp_mouse_action(
                 "message": error.message,
                 "cdpRequestWriteAttempted": error.payload.get("cdpRequestWriteAttempted")
                     .cloned().unwrap_or(Value::Null),
+                "cdpCallTimeoutMs": error.payload.get("cdpCallTimeoutMs"),
+                "cdpCallElapsedMs": error.payload.get("cdpCallElapsedMs"),
+                "cdpCallDeadlineExceeded": error.payload.get("cdpCallDeadlineExceeded"),
             }]));
         } else {
             pending_count = 0;
@@ -1638,6 +1718,9 @@ fn dispatch_cdp_keyboard_keys(
                         "key": key.key, "code": key.code, "message": error.message,
                         "cdpRequestWriteAttempted": error.payload.get("cdpRequestWriteAttempted")
                             .cloned().unwrap_or(Value::Null),
+                        "cdpCallTimeoutMs": error.payload.get("cdpCallTimeoutMs"),
+                        "cdpCallElapsedMs": error.payload.get("cdpCallElapsedMs"),
+                        "cdpCallDeadlineExceeded": error.payload.get("cdpCallDeadlineExceeded"),
                     }));
                 }
             }
@@ -2824,6 +2907,9 @@ mod tests {
             assert_eq!(cleanup_errors[0]["key"], json!(failed_key));
             assert_eq!(cleanup_errors[0]["code"], json!(failed_code));
             assert_eq!(cleanup_errors[0]["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(cleanup_errors[0]["cdpCallTimeoutMs"], json!(2500));
+            assert!(cleanup_errors[0]["cdpCallElapsedMs"].as_u64().is_some());
+            assert_eq!(cleanup_errors[0]["cdpCallDeadlineExceeded"], json!(false));
             assert_eq!(error.payload["inputStateVerified"], json!(false));
             assert_eq!(error.payload["verified"], json!(false));
             assert_eq!(error.payload["domTargetFocused"], json!(true));
@@ -2885,6 +2971,11 @@ mod tests {
                 assert_eq!(result[section]["dispatched"], if complete { json!(true) } else { Value::Null });
                 assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(if complete { 3 } else { 2 }));
                 assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(if complete { 3 } else { 1 }));
+                if !complete {
+                    assert_eq!(result[section]["cdpCallTimeoutMs"], json!(2500));
+                    assert!(result[section]["cdpCallElapsedMs"].as_u64().is_some());
+                    assert_eq!(result[section]["cdpCallDeadlineExceeded"], json!(false));
+                }
                 assert_eq!(result[section]["domTargetFocused"], json!(true));
                 assert!(result[section].get("foregroundPreserved").is_some());
                 assert!(result[section].get("cursorPreserved").is_some());
@@ -3141,6 +3232,9 @@ mod tests {
         assert_eq!(cleanup_errors.len(), 1);
         assert_eq!(cleanup_errors[0]["button"], json!("middle"));
         assert_eq!(cleanup_errors[0]["cdpRequestWriteAttempted"], json!(true));
+        assert_eq!(cleanup_errors[0]["cdpCallTimeoutMs"], json!(2500));
+        assert!(cleanup_errors[0]["cdpCallElapsedMs"].as_u64().is_some());
+        assert_eq!(cleanup_errors[0]["cdpCallDeadlineExceeded"], json!(false));
         assert_eq!(error.payload["inputStateVerified"], json!(false));
         assert_eq!(error.payload["verified"], json!(false));
     }
@@ -3195,6 +3289,11 @@ mod tests {
                 assert_eq!(result[section]["dispatched"], if complete { json!(true) } else { Value::Null });
                 assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(if complete { 3 } else { 2 }));
                 assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(if complete { 3 } else { 1 }));
+                if !complete {
+                    assert_eq!(result[section]["cdpCallTimeoutMs"], json!(2500));
+                    assert!(result[section]["cdpCallElapsedMs"].as_u64().is_some());
+                    assert_eq!(result[section]["cdpCallDeadlineExceeded"], json!(false));
+                }
                 assert!(result[section].get("foregroundPreserved").is_some());
                 assert!(result[section].get("cursorPreserved").is_some());
             }
@@ -3376,6 +3475,230 @@ mod tests {
         let res = ws_cdp_call(&url, "Runtime.evaluate", json!({ "expression": "1+1" })).unwrap();
         assert_eq!(res["value"]["ok"], json!(true));
         server.join().unwrap();
+    }
+
+    fn check_cdp_transport_deadline(mode: &'static str, delay: Duration, expires: bool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let mut observation = json!({
+                "connectionAccepted": false, "commandObserved": false,
+                "partsSent": 0, "pongsObserved": 0, "resultSent": false,
+            });
+            let result = (|| -> Result<(), String> {
+                let accept_deadline = std::time::Instant::now()
+                    + CDP_TIMEOUT + Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= accept_deadline {
+                                return Err("bounded fixture accept expired".to_string());
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                };
+                observation["connectionAccepted"] = json!(true);
+                stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                stream.set_read_timeout(Some(CDP_TIMEOUT)).map_err(|e| e.to_string())?;
+                stream.set_write_timeout(Some(Duration::from_millis(500)))
+                    .map_err(|e| e.to_string())?;
+                let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+                let mut key = String::new();
+                loop {
+                    let mut line = String::new();
+                    let count = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                    if count == 0 {
+                        return Err("fixture peer closed before upgrade".to_string());
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        key = value.trim().to_string();
+                    }
+                }
+                let upgrade = [
+                    "HTTP/1.1 101 Switching Protocols\r\n".to_string(),
+                    "Upgrade: websocket\r\n".to_string(),
+                    "Connection: Upgrade\r\n".to_string(),
+                    format!("Sec-WebSocket-Accept: {}\r\n", ws_accept_key(&key)),
+                    "\r\n".to_string(),
+                ];
+                for part in &upgrade {
+                    if mode == "handshake" {
+                        thread::sleep(delay);
+                    }
+                    stream.write_all(part.as_bytes()).map_err(|e| e.to_string())?;
+                    if mode == "handshake" {
+                        observation["partsSent"] = json!(observation["partsSent"].as_u64().unwrap() + 1);
+                    }
+                }
+                let request = ws_read_raw_frame(&mut reader, 65536).map_err(|e| e.message)?;
+                let request: Value = serde_json::from_slice(&request.payload)
+                    .map_err(|e| e.to_string())?;
+                if request["method"] != json!("Runtime.evaluate") || request["id"] != json!(1) {
+                    return Err("fixture received an unexpected command".to_string());
+                }
+                observation["commandObserved"] = json!(true);
+                let notification = serde_json::to_vec(&json!({
+                    "method": "Runtime.executionContextsCleared", "params": {},
+                })).map_err(|e| e.to_string())?;
+                let response = serde_json::to_vec(&json!({
+                    "id": 1, "result": { "result": { "type": "number", "value": 2 } },
+                })).map_err(|e| e.to_string())?;
+                if mode == "notifications" {
+                    for _ in 0..5 {
+                        thread::sleep(delay);
+                        stream.write_all(&build_server_frame(true, WS_OPCODE_TEXT, &notification))
+                            .map_err(|e| e.to_string())?;
+                        observation["partsSent"] = json!(observation["partsSent"].as_u64().unwrap() + 1);
+                    }
+                } else if mode == "fragments" {
+                    stream.write_all(&build_server_frame(true, WS_OPCODE_TEXT, &notification))
+                        .map_err(|e| e.to_string())?;
+                    let chunk_size = response.len().div_ceil(5);
+                    let chunks = response.chunks(chunk_size).collect::<Vec<_>>();
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        thread::sleep(delay);
+                        stream.write_all(&build_server_frame(true, WS_OPCODE_PING, b"hb"))
+                            .map_err(|e| e.to_string())?;
+                        stream.write_all(&build_server_frame(index + 1 == chunks.len(),
+                            if index == 0 { WS_OPCODE_TEXT } else { WS_OPCODE_CONT }, chunk))
+                            .map_err(|e| e.to_string())?;
+                        observation["partsSent"] = json!(observation["partsSent"].as_u64().unwrap() + 1);
+                        let pong = ws_read_raw_frame(&mut reader, 1024).map_err(|e| e.message)?;
+                        if pong.opcode != WS_OPCODE_PONG || pong.payload != b"hb" {
+                            return Err("fixture received an unexpected pong".to_string());
+                        }
+                        observation["pongsObserved"] = json!(observation["pongsObserved"].as_u64().unwrap() + 1);
+                    }
+                    observation["resultSent"] = json!(true);
+                    return Ok(());
+                }
+                stream.write_all(&build_server_frame(true, WS_OPCODE_TEXT, &response))
+                    .map_err(|e| e.to_string())?;
+                observation["resultSent"] = json!(true);
+                Ok(())
+            })();
+            observation["peerError"] = json!(result.err());
+            observation
+        });
+        let started = std::time::Instant::now();
+        let result = ws_cdp_call(&format!("ws://{addr}/devtools/page/deadline"), "Runtime.evaluate",
+            json!({ "expression": "1+1", "returnByValue": true }));
+        let elapsed = started.elapsed();
+        // Join the bounded peer before assertions, including the pre-fix failure path.
+        let peer = server.join().unwrap();
+        println!("cdp-transport-deadline-probe={}", json!({
+            "mode": mode, "delayMs": delay.as_millis(), "budgetMs": CDP_TIMEOUT.as_millis(),
+            "elapsedMs": elapsed.as_millis(), "expectedExpiry": expires, "peer": peer,
+            "callSucceeded": result.is_ok(),
+            "failure": result.as_ref().err().map(|error| json!({
+                "code": error.code, "message": error.message,
+                "cdpRequestWriteAttempted": error.payload.get("cdpRequestWriteAttempted"),
+                "cdpCallTimeoutMs": error.payload.get("cdpCallTimeoutMs"),
+                "cdpCallElapsedMs": error.payload.get("cdpCallElapsedMs"),
+                "cdpCallDeadlineExceeded": error.payload.get("cdpCallDeadlineExceeded"),
+            })),
+        }));
+        assert_eq!(peer["connectionAccepted"], json!(true));
+        if expires {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(mode != "handshake"));
+            assert_eq!(error.payload["cdpCallTimeoutMs"], json!(2500));
+            assert!(error.payload["cdpCallElapsedMs"].as_u64().unwrap()
+                <= elapsed.as_millis() as u64);
+            assert_eq!(error.payload["cdpCallDeadlineExceeded"],
+                json!(error.payload["cdpCallElapsedMs"].as_u64().unwrap() >= 2500));
+            assert_eq!(peer["commandObserved"], json!(mode != "handshake"));
+            assert!(elapsed >= CDP_TIMEOUT.saturating_sub(Duration::from_millis(300)), "{elapsed:?}");
+            assert!(elapsed < CDP_TIMEOUT + Duration::from_millis(750), "{elapsed:?}");
+        } else {
+            assert_eq!(result.unwrap()["result"]["value"], json!(2));
+            assert_eq!(peer["commandObserved"], json!(true));
+            assert_eq!(peer["resultSent"], json!(true));
+            assert_eq!(peer["pongsObserved"], json!(5));
+        }
+    }
+
+    #[test]
+    fn cdp_transport_deadline_does_not_reset_for_notifications() {
+        check_cdp_transport_deadline("notifications", Duration::from_millis(700), true);
+    }
+
+    #[test]
+    fn cdp_transport_deadline_does_not_reset_for_fragments_and_ping() {
+        check_cdp_transport_deadline("fragments", Duration::from_millis(700), true);
+    }
+
+    #[test]
+    fn cdp_transport_deadline_stops_drip_handshake_before_command_write() {
+        check_cdp_transport_deadline("handshake", Duration::from_millis(700), true);
+    }
+
+    #[test]
+    fn cdp_transport_deadline_accepts_timely_notification_fragments_and_pong() {
+        check_cdp_transport_deadline("fragments", Duration::from_millis(20), false);
+    }
+
+    #[test]
+    fn cdp_transport_deadline_expired_write_does_not_attempt_command() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut stream = CdpStream::new(stream, CdpDeadline::new(Duration::ZERO));
+        let error = ws_write_text_frame(&mut stream, br#"{"id":1,"method":"Runtime.evaluate"}"#)
+            .unwrap_err();
+        assert!(error.message.contains("CDP transport deadline exceeded"));
+        assert!(!stream.write_attempted);
+        drop(stream);
+        peer.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn cdp_transport_deadline_failure_metrics_reach_legacy_actions_and_capture() {
+        let root = std::env::temp_dir().join(format!("wcm-cdp-metrics-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("screenshots")).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), root.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(), "1".to_string());
+        let mut results = Vec::new();
+        for tool in ["action.click", "action.scroll", "action.setValue", "action.select", "screenshot.capture"] {
+            let mock = MockCdp::start(vec![None]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let args = if tool == "screenshot.capture" {
+                json!({ "targetId": "fixture", "includePixels": false })
+            } else {
+                json!({ "targetId": "fixture", "direction": "left", "value": "fixture" })
+            };
+            let result = runtime.run_tool(tool, &args);
+            results.push((tool, result, mock.finish()));
+        }
+        std::fs::remove_dir(root.join("screenshots")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        for (tool, result, requests) in results {
+            assert_eq!(requests.len(), 1, "{tool}: {result:?}");
+            assert_eq!(result["ok"], json!(false), "{tool}: {result:?}");
+            assert_eq!(result["error"]["code"], json!("provider_unavailable"));
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["route"], json!(if tool == "screenshot.capture" { "dom" } else { "dom-script" }));
+            assert_eq!(evidence["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(evidence["cdpCallTimeoutMs"], json!(2500));
+            assert!(evidence["cdpCallElapsedMs"].as_u64().is_some());
+            assert_eq!(evidence["cdpCallDeadlineExceeded"], json!(false));
+            assert_eq!(evidence["verified"], json!(false));
+        }
     }
 
     #[test]
