@@ -21,6 +21,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::wake_receipt_fixture();
         }
+        Some("--wake-frame-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::wake_frame_fixture();
+        }
         _ => windows_test::acceptance(),
     }
 }
@@ -162,6 +166,7 @@ mod windows_test {
         json!({
             "resultOk":result["ok"], "responseSection":section, "error":error,
             "capture":capture_observation(&result[section]),
+            "decodedFrame":wake_frame_observation(&result[section]),
             "fixtureSessionObservation":{
                 "foregroundBefore":before.foreground, "foregroundAfter":after.foreground,
                 "cursorBefore":before.cursor, "cursorAfter":after.cursor,
@@ -175,6 +180,53 @@ mod windows_test {
             "strictSessionAcceptancePerformed":false, "realApplicationAcceptancePerformed":false,
             "frameFreshnessVerified":false,
         })
+    }
+
+    fn wake_frame_observation(parent: &Value) -> Value {
+        let encoded = parent["workerResult"]["pngBase64"].as_str();
+        let mut observation = json!({
+            "pngAvailable":encoded.is_some(), "decodeAttempted":encoded.is_some(),
+            "base64DecodeCompleted":false, "pngDecodeAttempted":false, "decodeCompleted":false,
+            "pngByteCount":null, "dimensions":null, "rgbaByteCount":null,
+            "greenPixelCount":null, "greenMarkerObserved":null, "decodeError":null,
+            "greenMarkerPolicy":{
+                "minimumGreenExclusive":200, "maximumRedExclusive":80,
+                "maximumBlueExclusive":80, "minimumPixelCountExclusive":32,
+            },
+            "verificationScope":"same-ipc-capture-original-png",
+            "strictSessionAcceptancePerformed":false, "realApplicationAcceptancePerformed":false,
+            "frameFreshnessVerified":false,
+        });
+        let Some(encoded) = encoded else { return observation; };
+        let bytes = match STANDARD.decode(encoded) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                observation["decodeError"] = json!({
+                    "code":"invalid_base64", "message":error.to_string(),
+                });
+                return observation;
+            }
+        };
+        observation["base64DecodeCompleted"] = json!(true);
+        observation["pngByteCount"] = json!(bytes.len());
+        observation["pngDecodeAttempted"] = json!(true);
+        let frame = match wcm_core::providers::vision::decode_png_bytes(&bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                observation["decodeError"] = json!({
+                    "code":error.code, "message":error.message, "diagnostics":error.payload,
+                });
+                return observation;
+            }
+        };
+        let green_pixels = frame.rgba.as_chunks::<4>().0.iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count();
+        observation["decodeCompleted"] = json!(true);
+        observation["dimensions"] = json!({"width":frame.width, "height":frame.height});
+        observation["rgbaByteCount"] = json!(frame.rgba.len());
+        observation["greenPixelCount"] = json!(green_pixels);
+        observation["greenMarkerObserved"] = json!(green_pixels > 32);
+        observation
     }
 
     fn capture_frame_comparison(
@@ -367,6 +419,115 @@ mod windows_test {
         assert_eq!(record["error"]["message"], json!("original missing reply"));
         println!("owned-wake-receipt-fixture={}", json!({
             "ok":true,"caseCount":3,"comparisonScope":"synthetic-worker-capture-receipts",
+            "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
+        }));
+    }
+
+    pub(super) fn wake_frame_fixture() {
+        let make_png = |green_pixels: usize| {
+            let mut rgba = [255, 0, 0, 255].repeat(64);
+            for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(green_pixels) {
+                *pixel = [0, 255, 0, 255];
+            }
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&rgba).unwrap();
+                writer.finish().unwrap();
+            }
+            bytes
+        };
+        let result_with_png = |encoded: &str| json!({"ok":true, "data":{
+            "captureRoute":"print-window", "verified":false, "workerResult":{
+                "captureReliable":true, "pngBase64":encoded, "applicationTitle":"should-not-leak",
+            },
+        }});
+        let record = |result: &Value| wake_capture_record(
+            result, SessionEndpoint::default(), SessionEndpoint::default(),
+        );
+        for (green_pixels, marker_observed) in [(64, true), (0, false), (32, false), (33, true)] {
+            let bytes = make_png(green_pixels);
+            let encoded = STANDARD.encode(&bytes);
+            let observed = record(&result_with_png(&encoded));
+            let frame = &observed["decodedFrame"];
+            assert_eq!(frame["decodeAttempted"], json!(true));
+            assert_eq!(frame["base64DecodeCompleted"], json!(true));
+            assert_eq!(frame["pngDecodeAttempted"], json!(true));
+            assert_eq!(frame["decodeCompleted"], json!(true));
+            assert_eq!(frame["pngByteCount"], json!(bytes.len()));
+            assert_eq!(frame["dimensions"], json!({"width":8,"height":8}));
+            assert_eq!(frame["rgbaByteCount"], json!(256));
+            assert_eq!(frame["greenPixelCount"], json!(green_pixels));
+            assert_eq!(frame["greenMarkerObserved"], json!(marker_observed));
+            assert_eq!(frame["decodeError"], Value::Null);
+            for flag in [
+                "strictSessionAcceptancePerformed", "realApplicationAcceptancePerformed",
+                "frameFreshnessVerified",
+            ] {
+                assert_eq!(frame[flag], json!(false), "{flag}");
+                assert_eq!(observed[flag], json!(false), "{flag}");
+            }
+            assert_eq!(observed["capture"]["providerVerified"], json!(false));
+            assert!(!observed.to_string().contains(&encoded));
+            assert!(!observed.to_string().contains("should-not-leak"));
+        }
+
+        let missing = record(&json!({"ok":true,"data":{"workerResult":{},"verified":false}}));
+        assert_eq!(missing["decodedFrame"]["pngAvailable"], json!(false));
+        assert_eq!(missing["decodedFrame"]["decodeAttempted"], json!(false));
+        assert_eq!(missing["decodedFrame"]["decodeCompleted"], json!(false));
+        assert_eq!(missing["decodedFrame"]["greenMarkerObserved"], Value::Null);
+        assert_eq!(missing["decodedFrame"]["greenPixelCount"], Value::Null);
+        assert_eq!(missing["decodedFrame"]["pngByteCount"], Value::Null);
+        assert_eq!(missing["decodedFrame"]["decodeError"], Value::Null);
+
+        let invalid = record(&result_with_png("should-not-leak"));
+        assert_eq!(invalid["decodedFrame"]["decodeAttempted"], json!(true));
+        assert_eq!(invalid["decodedFrame"]["base64DecodeCompleted"], json!(false));
+        assert_eq!(invalid["decodedFrame"]["pngDecodeAttempted"], json!(false));
+        assert_eq!(invalid["decodedFrame"]["decodeCompleted"], json!(false));
+        assert_eq!(invalid["decodedFrame"]["greenMarkerObserved"], Value::Null);
+        assert_eq!(invalid["decodedFrame"]["greenPixelCount"], Value::Null);
+        assert_eq!(invalid["decodedFrame"]["decodeError"]["code"], json!("invalid_base64"));
+        assert!(!invalid.to_string().contains("should-not-leak"));
+
+        let non_png_bytes = b"controlled non-PNG";
+        let non_png = record(&result_with_png(&STANDARD.encode(non_png_bytes)));
+        let expected_error = wcm_core::providers::vision::decode_png_bytes(non_png_bytes).unwrap_err();
+        assert_eq!(non_png["decodedFrame"]["base64DecodeCompleted"], json!(true));
+        assert_eq!(non_png["decodedFrame"]["pngDecodeAttempted"], json!(true));
+        assert_eq!(non_png["decodedFrame"]["decodeCompleted"], json!(false));
+        assert_eq!(non_png["decodedFrame"]["pngByteCount"], json!(non_png_bytes.len()));
+        assert_eq!(non_png["decodedFrame"]["greenMarkerObserved"], Value::Null);
+        assert_eq!(non_png["decodedFrame"]["greenPixelCount"], Value::Null);
+        assert_eq!(non_png["decodedFrame"]["decodeError"]["code"], json!(expected_error.code));
+        assert_eq!(non_png["decodedFrame"]["decodeError"]["message"], json!(expected_error.message));
+        assert_eq!(non_png["decodedFrame"]["decodeError"]["diagnostics"], json!(expected_error.payload));
+
+        let failed = record(&json!({
+            "ok":false, "error":{"code":"provider_unavailable","message":"original late failure"},
+            "data":{"workerResult":{"pngBase64":"wrong-section"}},
+            "evidence":{"captureRoute":"print-window","verified":false,"workerResult":{
+                "pngBase64":STANDARD.encode(make_png(64)), "captureReliable":false,
+                "captureProduced":true,"captureFrameReadbackCompleted":true,"captureOutputDelivered":false,
+            }},
+        }));
+        assert_eq!(failed["responseSection"], json!("evidence"));
+        assert_eq!(failed["error"]["code"], json!("provider_unavailable"));
+        assert_eq!(failed["error"]["message"], json!("original late failure"));
+        assert_eq!(failed["decodedFrame"]["decodeCompleted"], json!(true));
+        assert_eq!(failed["decodedFrame"]["greenPixelCount"], json!(64));
+        assert_eq!(failed["decodedFrame"]["greenMarkerObserved"], json!(true));
+        assert_eq!(failed["capture"]["captureReliable"], json!(false));
+        assert_eq!(failed["capture"]["captureOutputDelivered"], json!(false));
+        assert_eq!(failed["capture"]["providerVerified"], json!(false));
+        assert!(!failed.to_string().contains("wrong-section"));
+        println!("owned-wake-frame-fixture={}", json!({
+            "ok":true,"caseCount":8,"comparisonScope":"synthetic-original-wake-png",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
@@ -1005,12 +1166,10 @@ mod windows_test {
         assert_eq!(wake_data["captureProduced"], json!(true));
         assert_eq!(wake_data["captureReliable"], json!(true));
         assert_eq!(wake_data["observationCompleted"], json!(true));
-        let frame = wcm_core::providers::vision::decode_png_bytes(
-            &STANDARD.decode(wake_native["pngBase64"].as_str().unwrap()).unwrap(),
-        ).unwrap();
-        let count = frame.rgba.as_chunks::<4>().0.iter()
-            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count();
-        assert!(count > 32);
+        let wake_frame = &explicit_wake_receipt["decodedFrame"];
+        assert_eq!(wake_frame["decodeCompleted"], json!(true), "{explicit_wake_receipt}");
+        let count = wake_frame["greenPixelCount"].as_u64().unwrap() as usize;
+        assert!(count > 32, "{explicit_wake_receipt}");
         let explicit_wake_green = Some(count);
         let worker_restored = await_minimized(&runtime, &id, &hash, false);
         assert_eq!(worker_restored["title"], json!(CLICKED));

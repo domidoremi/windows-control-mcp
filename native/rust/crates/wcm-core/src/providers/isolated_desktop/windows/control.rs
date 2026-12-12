@@ -954,6 +954,9 @@ fn complete_native_operation(
         );
         if let Err(error) = identity {
             payload.remove("pngBase64");
+            if capturing {
+                payload.insert("captureOutputDelivered".to_string(), json!(false));
+            }
             payload.insert("backgroundSafe".to_string(), json!(false));
             if payload.contains_key("captureReliable") {
                 payload.insert("captureReliable".to_string(), json!(false));
@@ -2322,6 +2325,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(failed.code, "stale_target");
         assert_eq!(failed.payload["pngEncodingCompleted"], json!(true));
+        assert_eq!(failed.payload["captureProduced"], json!(true));
+        assert_eq!(failed.payload["captureFrameReadbackCompleted"], json!(true));
+        assert_eq!(failed.payload["captureOutputDelivered"], json!(false));
         assert_eq!(failed.payload["captureReliable"], json!(false));
         assert_eq!(failed.payload["backgroundSafe"], json!(false));
         assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
@@ -2345,6 +2351,28 @@ mod tests {
             failed.payload["visualChangeObserved"],
             serde_json::Value::Null
         );
+        let relayed = finish_worker_reply(
+            JsonObject::new(),
+            WireReply::from_result("controlled-capture-failure".to_string(), Err(failed)),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(relayed.code, "stale_target");
+        assert_eq!(relayed.message, "Controlled identity failure.");
+        let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+        for key in [
+            "captureProduced",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "captureReliable",
+        ] {
+            assert_eq!(relayed.payload[key], relayed.payload["workerResult"][key]);
+            assert_eq!(recorded[key], relayed.payload[key]);
+        }
+        assert_eq!(relayed.payload["captureOutputDelivered"], json!(false));
+        assert!(relayed.payload["workerResult"].get("pngBase64").is_none());
+        assert_eq!(recorded["errorCode"], json!("stale_target"));
+        assert_eq!(relayed.payload["verified"], json!(false));
         let recovered =
             completed_frame(&target, &mut previous, changed, false, Ok(HWND::default())).unwrap();
         assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
@@ -2443,6 +2471,8 @@ mod tests {
         assert_eq!(post_failed.message, "Controlled semantic failure.");
         assert_eq!(post_failed.payload["baselineReset"], json!(true));
         assert_eq!(post_failed.payload["dispatched"], json!(true));
+        assert!(!post_failed.payload.contains_key("captureOutputDelivered"));
+        assert!(!post_failed.payload.contains_key("captureReliable"));
         assert_eq!(
             post_failed.payload["postDispatchWindowIdentityFailure"]["errorCode"],
             json!("stale_target")
