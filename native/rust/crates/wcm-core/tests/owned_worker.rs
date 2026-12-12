@@ -17,6 +17,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::frame_comparison_fixture();
         }
+        Some("--read-only-region-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::read_only_region_fixture();
+        }
         Some("--wake-receipt-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::wake_receipt_fixture();
@@ -284,6 +288,231 @@ mod windows_test {
             "comparisonScope":"same-ipc-capture-original-png",
             "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
         })
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct FixtureFrameGeometry {
+        outer: Option<wcm_core::providers::dpi::ScreenRect>,
+        list_window: Option<wcm_core::providers::dpi::ScreenRect>,
+        list_client: Option<wcm_core::providers::dpi::ScreenRect>,
+        read_only_window: Option<wcm_core::providers::dpi::ScreenRect>,
+        read_only_client: Option<wcm_core::providers::dpi::ScreenRect>,
+    }
+
+    impl FixtureFrameGeometry {
+        fn regions(self) -> [(&'static str, Option<wcm_core::providers::dpi::ScreenRect>); 4] {
+            [
+                ("listWindow", self.list_window),
+                ("listClient", self.list_client),
+                ("readOnlyWindow", self.read_only_window),
+                ("readOnlyClient", self.read_only_client),
+            ]
+        }
+    }
+
+    fn fixture_region_comparison(
+        before: &Value,
+        before_frame: &wcm_core::providers::vision::DecodedRgba,
+        before_geometry: FixtureFrameGeometry,
+        after: &Value,
+        after_frame: &wcm_core::providers::vision::DecodedRgba,
+        after_geometry: FixtureFrameGeometry,
+    ) -> Value {
+        use wcm_core::providers::dpi::ScreenRect;
+        let screen_bounds = |rect: Option<ScreenRect>| {
+            rect.map(|rect| [i64::from(rect.left), i64::from(rect.top),
+                i64::from(rect.width()), i64::from(rect.height())])
+        };
+        let projection_failure = if before["data"]["captureRoute"] != "print-window"
+            || after["data"]["captureRoute"] != "print-window"
+        {
+            Some("capture_route_not_supported")
+        } else if (before_frame.width, before_frame.height) != (after_frame.width, after_frame.height) {
+            Some("frame_dimensions_changed")
+        } else {
+            match (before_geometry.outer, after_geometry.outer) {
+                (Some(a), Some(b)) if a != b => Some("outer_geometry_changed"),
+                (Some(a), Some(_)) if (a.width(), a.height()) != (before_frame.width, before_frame.height) => {
+                    Some("outer_frame_extent_mismatch")
+                }
+                (Some(_), Some(_)) => None,
+                _ => Some("outer_geometry_unavailable"),
+            }
+        };
+        let mut regions = serde_json::Map::new();
+        for ((name, before_region), (_, after_region)) in before_geometry.regions().into_iter()
+            .zip(after_geometry.regions())
+        {
+            let failure = projection_failure.or(match (before_region, after_region) {
+                (Some(a), Some(b)) if a != b => Some("region_geometry_changed"),
+                (Some(a), Some(_)) if a.is_empty() => Some("region_empty"),
+                (Some(_), Some(_)) => None,
+                _ => Some("region_geometry_unavailable"),
+            });
+            let mut region = json!({
+                "beforeScreenBounds":screen_bounds(before_region),
+                "afterScreenBounds":screen_bounds(after_region),
+                "projected":false,"projectionFailure":failure,"boundsInFrame":null,
+                "rawChangedPixelsInside":null,"rawChangedPixelsOutside":null,
+                "rgbChangedPixelsInside":null,"rgbChangedPixelsOutside":null,
+                "alphaChangedPixelsInside":null,"alphaChangedPixelsOutside":null,
+                "rawChangesConfinedToRegion":null,
+                "firstChangedPixelInside":null,"firstChangedPixelOutside":null,
+            });
+            if failure.is_none() {
+                let outer = before_geometry.outer.unwrap();
+                let bounds = before_region.unwrap();
+                let left = i64::from(bounds.left) - i64::from(outer.left);
+                let top = i64::from(bounds.top) - i64::from(outer.top);
+                let right = i64::from(bounds.right) - i64::from(outer.left);
+                let bottom = i64::from(bounds.bottom) - i64::from(outer.top);
+                if left < 0 || top < 0 || right > i64::from(before_frame.width)
+                    || bottom > i64::from(before_frame.height)
+                {
+                    region["projectionFailure"] = json!("region_outside_frame");
+                } else {
+                    let mut raw = [0u64; 2];
+                    let mut rgb = [0u64; 2];
+                    let mut alpha = [0u64; 2];
+                    let mut first = [Value::Null, Value::Null];
+                    for (index, (a, b)) in before_frame.rgba.as_chunks::<4>().0.iter()
+                        .zip(after_frame.rgba.as_chunks::<4>().0).enumerate()
+                    {
+                        let x = (index % before_frame.width as usize) as i64;
+                        let y = (index / before_frame.width as usize) as i64;
+                        let partition = usize::from(x < left || x >= right || y < top || y >= bottom);
+                        if a != b {
+                            raw[partition] += 1;
+                            if first[partition].is_null() {
+                                first[partition] = json!({"x":x,"y":y,"before":a,"after":b});
+                            }
+                        }
+                        if a[..3] != b[..3] { rgb[partition] += 1; }
+                        if a[3] != b[3] { alpha[partition] += 1; }
+                    }
+                    region["projected"] = json!(true);
+                    region["boundsInFrame"] = json!([left, top, right - left, bottom - top]);
+                    for (key, value) in [
+                        ("rawChangedPixelsInside", raw[0]), ("rawChangedPixelsOutside", raw[1]),
+                        ("rgbChangedPixelsInside", rgb[0]), ("rgbChangedPixelsOutside", rgb[1]),
+                        ("alphaChangedPixelsInside", alpha[0]), ("alphaChangedPixelsOutside", alpha[1]),
+                    ] {
+                        region[key] = json!(value);
+                    }
+                    region["rawChangesConfinedToRegion"] = json!(raw[0] > 0 && raw[1] == 0);
+                    region["firstChangedPixelInside"] = first[0].take();
+                    region["firstChangedPixelOutside"] = first[1].take();
+                }
+            }
+            regions.insert(name.to_string(), region);
+        }
+        json!({
+            "beforeOuterScreenBounds":screen_bounds(before_geometry.outer),
+            "afterOuterScreenBounds":screen_bounds(after_geometry.outer),
+            "captureProjectionFailure":projection_failure,"regions":regions,
+            "rgbChannelThreshold":1,"coordinateUnits":"physical_pixels",
+            "geometryObservationScope":"adjacent-pmv2-geometry-query-snapshots",
+            "comparisonScope":"same-ipc-capture-original-png-control-regions",
+            "frameFreshnessVerified":false,"strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,
+        })
+    }
+
+    pub(super) fn read_only_region_fixture() {
+        use wcm_core::providers::{dpi::ScreenRect, vision::DecodedRgba};
+        let result = json!({"data":{"captureRoute":"print-window","verified":false}});
+        let before = DecodedRgba { width:4, height:2, rgba:[0,255,0,255].repeat(8) };
+        let geometry = FixtureFrameGeometry {
+            outer:Some(ScreenRect::new(-100,50,-96,52)),
+            list_window:Some(ScreenRect::new(-99,50,-97,52)),
+            list_client:Some(ScreenRect::new(-99,50,-97,52)),
+            read_only_window:Some(ScreenRect::new(-100,50,-99,51)),
+            read_only_client:Some(ScreenRect::new(-100,50,-99,51)),
+        };
+        let compare = |after: &DecodedRgba, after_geometry: FixtureFrameGeometry, after_result: &Value| {
+            fixture_region_comparison(&result, &before, geometry, after_result, after, after_geometry)
+        };
+        let unchanged = compare(&before, geometry, &result);
+        assert_eq!(unchanged["regions"]["listClient"]["boundsInFrame"], json!([1,0,2,2]));
+        assert_eq!(unchanged["regions"]["listClient"]["rawChangedPixelsInside"], json!(0));
+        assert_eq!(unchanged["regions"]["listClient"]["rawChangedPixelsOutside"], json!(0));
+        assert_eq!(unchanged["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(false));
+
+        let mut changed = DecodedRgba { width:4, height:2, rgba:before.rgba.clone() };
+        changed.rgba[24] = 255;
+        let inside = compare(&changed, geometry, &result);
+        assert_eq!(inside["regions"]["listClient"]["rawChangedPixelsInside"], json!(1));
+        assert_eq!(inside["regions"]["listClient"]["rawChangedPixelsOutside"], json!(0));
+        assert_eq!(inside["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(true));
+        assert_eq!(inside["regions"]["listClient"]["firstChangedPixelInside"]["x"], json!(2));
+        assert_eq!(inside["regions"]["listClient"]["firstChangedPixelInside"]["y"], json!(1));
+        assert_eq!(inside["regions"]["readOnlyClient"]["rawChangedPixelsInside"], json!(0));
+        assert_eq!(inside["regions"]["readOnlyClient"]["rawChangedPixelsOutside"], json!(1));
+
+        changed.rgba.clone_from(&before.rgba);
+        changed.rgba[16] = 255;
+        let outside = compare(&changed, geometry, &result);
+        assert_eq!(outside["regions"]["listClient"]["rawChangedPixelsInside"], json!(0));
+        assert_eq!(outside["regions"]["listClient"]["rawChangedPixelsOutside"], json!(1));
+        assert_eq!(outside["regions"]["listClient"]["firstChangedPixelOutside"]["x"], json!(0));
+        assert_eq!(outside["regions"]["listClient"]["firstChangedPixelOutside"]["y"], json!(1));
+        assert_eq!(outside["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(false));
+
+        changed.rgba.clone_from(&before.rgba);
+        changed.rgba[27] = 127;
+        let alpha = compare(&changed, geometry, &result);
+        assert_eq!(alpha["regions"]["listClient"]["rawChangedPixelsInside"], json!(1));
+        assert_eq!(alpha["regions"]["listClient"]["rgbChangedPixelsInside"], json!(0));
+        assert_eq!(alpha["regions"]["listClient"]["alphaChangedPixelsInside"], json!(1));
+        assert_eq!(alpha["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(true));
+
+        for (field, changed_bounds, reason) in [
+            ("listClient", Some(ScreenRect::new(-100,50,-98,52)), "region_geometry_changed"),
+            ("listClient", None, "region_geometry_unavailable"),
+            ("listClient", Some(ScreenRect::new(-100,50,-100,52)), "region_empty"),
+            ("listClient", Some(ScreenRect::new(-101,50,-97,52)), "region_outside_frame"),
+        ] {
+            let mutated = FixtureFrameGeometry { list_client:changed_bounds, ..geometry };
+            let comparison = fixture_region_comparison(
+                &result, &before, mutated, &result, &before, mutated,
+            );
+            let comparison = if reason == "region_geometry_changed" {
+                compare(&before, mutated, &result)
+            } else { comparison };
+            assert_eq!(comparison["regions"][field]["projected"], json!(false));
+            assert_eq!(comparison["regions"][field]["projectionFailure"], json!(reason));
+            assert_eq!(comparison["regions"][field]["rawChangedPixelsInside"], Value::Null);
+            assert_eq!(comparison["regions"]["readOnlyClient"]["projected"], json!(true));
+        }
+        for (outer, reason) in [
+            (None, "outer_geometry_unavailable"),
+            (Some(ScreenRect::new(-100,50,-95,52)), "outer_frame_extent_mismatch"),
+        ] {
+            let mutated = FixtureFrameGeometry { outer, ..geometry };
+            let comparison = fixture_region_comparison(
+                &result, &before, mutated, &result, &before, mutated,
+            );
+            assert_eq!(comparison["captureProjectionFailure"], json!(reason));
+            assert_eq!(comparison["regions"]["listClient"]["rawChangedPixelsOutside"], Value::Null);
+        }
+        let unsupported = compare(&before, geometry, &json!({"data":{"captureRoute":"wgc"}}));
+        assert_eq!(unsupported["captureProjectionFailure"], json!("capture_route_not_supported"));
+        assert_eq!(unsupported["regions"]["listClient"]["projected"], json!(false));
+        let resized = DecodedRgba { width:2, height:4, rgba:before.rgba.clone() };
+        let resized_comparison = compare(&resized, geometry, &result);
+        assert_eq!(resized_comparison["captureProjectionFailure"], json!("frame_dimensions_changed"));
+        let moved = compare(
+            &before, FixtureFrameGeometry { outer:Some(ScreenRect::new(-99,50,-95,52)), ..geometry }, &result,
+        );
+        assert_eq!(moved["captureProjectionFailure"], json!("outer_geometry_changed"));
+        assert_eq!(moved["strictSessionAcceptancePerformed"], json!(false));
+        assert_eq!(moved["realApplicationAcceptancePerformed"], json!(false));
+        assert_eq!(moved["frameFreshnessVerified"], json!(false));
+        println!("owned-read-only-region-fixture={}", json!({
+            "ok":true,"caseCount":13,"comparisonScope":"controlled-original-rgba-control-regions",
+            "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
+            "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
+        }));
     }
 
     pub(super) fn frame_comparison_fixture() {
@@ -759,6 +988,19 @@ mod windows_test {
                 read_message(hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)) as isize,
                 read_message(hwnd, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)) as isize,
             )
+        }
+
+        fn frame_geometry(&self, parent: HWND, expected_pid: u32) -> FixtureFrameGeometry {
+            use wcm_core::providers::dpi;
+            let list = self.child(parent, expected_pid, LIST_ID);
+            let read_only = self.child(parent, expected_pid, READ_ONLY_ID);
+            FixtureFrameGeometry {
+                outer:dpi::window_rect_in_screen(parent),
+                list_window:dpi::window_rect_in_screen(list),
+                list_client:dpi::client_rect_in_screen(list),
+                read_only_window:dpi::window_rect_in_screen(read_only),
+                read_only_client:dpi::client_rect_in_screen(read_only),
+            }
         }
     }
 
@@ -1596,6 +1838,7 @@ mod windows_test {
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(semantic_frame["data"]["visualChangeObserved"], json!(true));
+        let semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let read_only_before = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
         assert_eq!(read_only_before, READ_ONLY_VALUE);
         let read_only_failure = call(
@@ -1622,6 +1865,7 @@ mod windows_test {
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
+        let failed_semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let semantic_pixels = decode_frame(&semantic_frame);
         let failed_semantic_pixels = decode_frame(&failed_semantic_stable);
         assert_eq!(
@@ -1629,9 +1873,8 @@ mod windows_test {
             (failed_semantic_pixels.width, failed_semantic_pixels.height),
             "Owned read-only rejection must not resize its fixture frame.",
         );
-        let frame_diff = wcm_core::providers::vision::compute_frame_diff(
-            &semantic_pixels.rgba, &failed_semantic_pixels.rgba,
-            semantic_pixels.width, semantic_pixels.height, 1,
+        let frame_comparison = capture_frame_comparison(
+            &semantic_frame, &semantic_pixels, &failed_semantic_stable, &failed_semantic_pixels,
         );
         let read_only_scroll_after = desktop.list_state(hwnd, fixture_pid);
         let read_only_frame_comparison = json!({
@@ -1643,9 +1886,17 @@ mod windows_test {
             "decodedRgbaByteCount":semantic_pixels.rgba.len(),
             "rawPixelsChanged":semantic_pixels.rgba != failed_semantic_pixels.rgba,
             "rgbChannelThreshold":1,
-            "changedPixels":frame_diff.changed_pixels,
-            "changedBounds":frame_diff.changed_bounds,
-            "meanAbsoluteChannelDifference":frame_diff.mean_abs_diff,
+            "changedPixels":frame_comparison["changedPixels"],
+            "changedBounds":frame_comparison["changedBounds"],
+            "meanAbsoluteChannelDifference":frame_comparison["meanAbsoluteChannelDifference"],
+            "alphaChangedPixels":frame_comparison["alphaChangedPixels"],
+            "firstChangedPixel":frame_comparison["firstChangedPixel"],
+            "beforeCapture":frame_comparison["beforeCapture"],
+            "afterCapture":frame_comparison["afterCapture"],
+            "fixtureRegions":fixture_region_comparison(
+                &semantic_frame, &semantic_pixels, semantic_geometry,
+                &failed_semantic_stable, &failed_semantic_pixels, failed_semantic_geometry,
+            ),
             "scrollStateBefore":[scroll_after.0,scroll_after.1],
             "scrollStateAfter":[read_only_scroll_after.0,read_only_scroll_after.1],
             "readOnlyValuePreserved":read_only_before == read_only_after,
