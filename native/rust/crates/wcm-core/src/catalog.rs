@@ -89,6 +89,13 @@ fn visual_query_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "minScore": {
+                "type": "number",
+                "minimum": 0.1,
+                "maximum": 1.0,
+                "default": 0.9,
+                "description": "Image-template similarity threshold. Only an omitted field uses 0.9; malformed or out-of-range values are rejected before template decoding, capture or minimized-window wake. Non-image providers do not use this threshold."
+            },
             "minimizedStrategy": {
                 "type": "string",
                 "enum": ["report_only", "background_wake"],
@@ -1166,6 +1173,23 @@ mod tests {
         ("observe.waitFor", "/properties/query"),
         ("automation.step", "/properties/resolve/properties/query"),
     ];
+
+    #[test]
+    fn image_min_score_schema_advertises_optional_numeric_bounds() {
+        for &(name, path) in VISUAL_QUERY_PATHS {
+            let tool = tool_by_name(name).unwrap();
+            let schema = Value::Object(tool.input_schema);
+            let query = schema.pointer(path).unwrap();
+            let score = &query["properties"]["minScore"];
+            assert_eq!(score["type"], json!("number"), "{name}");
+            assert_eq!(score["minimum"], json!(0.1), "{name}");
+            assert_eq!(score["maximum"], json!(1.0), "{name}");
+            assert_eq!(score["default"], json!(0.9), "{name}");
+            assert_eq!(query["additionalProperties"], json!(true), "{name}");
+            assert!(!query.get("required").and_then(Value::as_array)
+                .is_some_and(|required| required.contains(&json!("minScore"))));
+        }
+    }
 
     #[test]
     fn visual_queries_advertise_explicit_minimized_strategy() {

@@ -353,6 +353,34 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
 
 #[test]
 fn live_image_template_mask_rejection_preserves_minimized_window() {
+    assert_live_image_query_rejection("empty-mask", [0, 127], None, &json!({
+        "route": "image-template",
+        "degradedReason": "template_mask_empty",
+        "templatePngStage": "mask_validation",
+        "templateMaskIncludedPixelCount": 0,
+    }));
+}
+
+#[test]
+fn live_image_min_score_rejection_preserves_minimized_window() {
+    assert_live_image_query_rejection("invalid-min-score", [255, 255], Some(json!("0.9")), &json!({
+        "route": "none",
+        "degradedReason": "image_min_score_invalid",
+        "inputPath": "$.query.minScore",
+        "minScoreValidationAttempted": true,
+        "minScoreValidated": false,
+        "templatePngReadAttempted": false,
+        "templatePngDecodeAttempted": false,
+        "templatePngValidationAttempted": false,
+    }));
+}
+
+fn assert_live_image_query_rejection(
+    case: &str,
+    alpha: [u8; 2],
+    min_score: Option<serde_json::Value>,
+    expected: &serde_json::Value,
+) {
     use base64::Engine as _;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -377,14 +405,17 @@ fn live_image_template_mask_rejection_preserves_minimized_window() {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&[10, 20, 30, 0, 40, 50, 60, 127]).unwrap();
+        writer.write_image_data(&[10, 20, 30, alpha[0], 40, 50, 60, alpha[1]]).unwrap();
         writer.finish().unwrap();
     }
-    let query = json!({
+    let mut query = json!({
         "windowHandleHash": crate::providers::window::hash_handle_from_hwnd(window.0),
         "minimizedStrategy": "background_wake",
         "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
     });
+    if let Some(score) = min_score {
+        query["minScore"] = score;
+    }
     let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
     let resolve = runtime.run_tool("target.resolve", &json!({
         "kind": "image", "query": query, "evidenceLevel": "debug",
@@ -408,7 +439,8 @@ fn live_image_template_mask_rejection_preserves_minimized_window() {
     let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
     let after_cleanup = SessionSnapshot::capture();
     let input_after_cleanup = input_tick();
-    println!("live_image_template_mask_rejection={}", json!({
+    println!("live_image_query_rejection={}", json!({
+        "case": case, "templateAlpha": alpha, "minScoreRequested": query.get("minScore"),
         "resolveResult": &resolve, "presentResult": &present, "absentResult": &absent,
         "fixtureSetupForegroundBefore": setup_before.foreground,
         "fixtureSetupCursorBefore": setup_before.cursor,
@@ -432,9 +464,12 @@ fn live_image_template_mask_rejection_preserves_minimized_window() {
     for result in [&resolve, &present, &absent] {
         assert_eq!(result["ok"], json!(false));
         assert_eq!(result["error"]["code"], json!("validation_failed"));
-        assert_eq!(result["evidence"]["route"], json!("image-template"));
-        assert_eq!(result["evidence"]["degradedReason"], json!("template_mask_empty"));
-        assert_eq!(result["evidence"]["templatePngStage"], json!("mask_validation"));
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(result["evidence"].get(key), Some(value), "{case}/{key}");
+        }
+        if expected.get("templatePngStage").is_none() {
+            assert!(result["evidence"].get("templatePngStage").is_none());
+        }
         assert_eq!(result["evidence"]["captureRoute"], json!("none"));
         assert_eq!(result["evidence"]["observationStatus"], json!("unavailable"));
         for key in [

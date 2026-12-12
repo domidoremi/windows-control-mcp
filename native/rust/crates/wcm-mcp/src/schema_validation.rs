@@ -37,8 +37,23 @@ pub fn validation_failure_evidence(
         "target.resolve" | "observe.waitFor" | "automation.step" | "screenshot.capture"
     ) {
         // The MCP server returns validation failures before Runtime::run_tool.
-        evidence.insert("dispatched".to_string(), json!(false));
-        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("captureRoute".to_string(), json!("none"));
+        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        for field in [
+            "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+            "observationCompleted", "intrusiveFallbackRequired", "verified",
+        ] {
+            evidence.insert(field.to_string(), json!(false));
+        }
+        if tool.name == "observe.waitFor" {
+            evidence.insert("matched".to_string(), json!(false));
+            evidence.insert("conditionVerified".to_string(), json!(false));
+        }
     }
     if tool.name == "action.interact" {
         // The MCP server rejects these arguments before Runtime::run_tool.

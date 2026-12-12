@@ -215,6 +215,8 @@ impl Runtime {
                     Err(err) => {
                         let next_action = if err.payload.contains_key("templatePngStage") {
                             "Inspect templatePngStage and the original error; verify the input path/encoding and provide a complete PNG within its byte budgets."
+                        } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_min_score_invalid") {
+                            "Set query.minScore to a number between 0.1 and 1.0, or omit it to use 0.9; no template read, matching, capture or wake was attempted."
                         } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_region_invalid") {
                             "Correct query.region: left/top must be nonnegative u32 integers and width/height positive u32 integers; no template read, matching or capture was attempted."
                         } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_strategy_invalid") {

@@ -728,6 +728,22 @@ pub fn compute_frame_diff(
     }
 }
 
+fn parse_min_score(query: &JsonObject) -> Result<f64, ProviderError> {
+    let Some(value) = query.get("minScore") else {
+        return Ok(0.9);
+    };
+    value.as_f64().filter(|score| (0.1..=1.0).contains(score)).ok_or_else(|| {
+        let mut error = image_query_validation_error(
+            "$.query.minScore",
+            "image_min_score_invalid",
+            "query.minScore must be a number between 0.1 and 1.0; omit it to use 0.9.",
+        );
+        error.payload.insert("minScoreValidationAttempted".to_string(), json!(true));
+        error.payload.insert("minScoreValidated".to_string(), json!(false));
+        error
+    })
+}
+
 fn parse_region(
     query: &JsonObject,
 ) -> Result<Option<(u32, u32, u32, u32)>, ProviderError> {
@@ -757,11 +773,20 @@ fn image_region_validation_error(
     input_path: &str,
     message: impl Into<String>,
 ) -> ProviderError {
-    let mut error = validation_error(message);
-    error.payload.insert("inputPath".to_string(), json!(input_path));
-    error.payload.insert("degradedReason".to_string(), json!("image_region_invalid"));
+    let mut error = image_query_validation_error(input_path, "image_region_invalid", message);
     error.payload.insert("regionValidationAttempted".to_string(), json!(true));
     error.payload.insert("regionValidated".to_string(), json!(false));
+    error
+}
+
+fn image_query_validation_error(
+    input_path: &str,
+    reason: &str,
+    message: impl Into<String>,
+) -> ProviderError {
+    let mut error = validation_error(message);
+    error.payload.insert("inputPath".to_string(), json!(input_path));
+    error.payload.insert("degradedReason".to_string(), json!(reason));
     error.payload.insert("route".to_string(), json!("none"));
     error.payload.insert("observationStatus".to_string(), json!("unavailable"));
     for key in [
@@ -831,11 +856,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
     };
 
     let capture_options = CaptureOptions::for_visual_query(query)?;
-    let min_score = query
-        .get("minScore")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.90)
-        .clamp(0.1, 1.0);
+    let min_score = parse_min_score(query)?;
     let region = parse_region(query)?;
     let template = decode_template_from_query(query).map_err(|mut error| {
         mark_capture_not_attempted(&mut error.payload);
@@ -1517,6 +1538,100 @@ mod tests {
             assert_eq!(result["evidence"]["attempts"], json!(1));
         }
         assert!(resolve["error"]["nextAction"].as_str().unwrap().contains("templatePngStage"));
+    }
+
+    #[test]
+    fn image_min_score_preserves_only_missing_default_and_valid_numbers() {
+        assert_eq!(parse_min_score(&JsonObject::new()).unwrap(), 0.9);
+        for (value, expected) in [
+            (json!(0.1), 0.1), (json!(0.15), 0.15), (json!(0.9), 0.9),
+            (json!(1), 1.0), (json!(1.0), 1.0),
+        ] {
+            let query = json!({"minScore": value}).as_object().cloned().unwrap();
+            assert_eq!(parse_min_score(&query).unwrap(), expected);
+        }
+    }
+
+    fn assert_image_min_score_rejection(payload: &JsonObject) {
+        assert_eq!(payload["inputPath"], json!("$.query.minScore"));
+        assert_eq!(payload["degradedReason"], json!("image_min_score_invalid"));
+        assert_eq!(payload["minScoreValidationAttempted"], json!(true));
+        assert_eq!(payload["minScoreValidated"], json!(false));
+        assert_eq!(payload["route"], json!("none"));
+        assert_eq!(payload["captureRoute"], json!("none"));
+        assert_eq!(payload["observationStatus"], json!("unavailable"));
+        for key in [
+            "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "captureReliable", "minimizedWakeAttempted",
+            "minimizedWakeApplied", "dispatched", "observationCompleted",
+            "intrusiveFallbackRequired", "verified",
+        ] {
+            assert_eq!(payload[key], json!(false), "{key}");
+        }
+        assert!(!payload.contains_key("templatePngStage"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_min_score_rejects_invalid_input_before_template_decode() {
+        for value in [
+            Value::Null, json!(true), json!(false), json!("0.9"), json!([]), json!({}),
+            json!(-1), json!(0), json!(0.099), json!(1.001), json!(u64::MAX),
+        ] {
+            let query = json!({
+                "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+                "templateBase64": "!", "minScore": value,
+            }).as_object().cloned().unwrap();
+            let error = image_find_in_window_dispatch(&query).unwrap_err();
+            println!("image-min-score-validation={}", json!({
+                "value": value, "code": error.code,
+                "inputPath": error.payload.get("inputPath"),
+                "degradedReason": error.payload.get("degradedReason"),
+                "templatePngStage": error.payload.get("templatePngStage"),
+                "captureAttempted": error.payload.get("captureAttempted"),
+            }));
+            assert_eq!(error.code, "validation_failed");
+            assert_image_min_score_rejection(&error.payload);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_min_score_runtime_rejection_does_not_verify_presence_or_absence() {
+        let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+        let query = json!({
+            "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+            "templateBase64": "!", "minScore": "0.9",
+        });
+        let resolve = runtime.run_tool("target.resolve", &json!({
+            "kind": "image", "query": query, "evidenceLevel": "debug",
+        }));
+        let present = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "image_present", "query": query,
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        let absent = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "image_absent", "query": query,
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        for result in [&resolve, &present, &absent] {
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_image_min_score_rejection(result["evidence"].as_object().unwrap());
+            for key in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                assert!(result["evidence"].get(key).is_some(), "{key}");
+            }
+            assert!(!result.contains_key("data"));
+        }
+        for result in [&present, &absent] {
+            assert_eq!(result["evidence"]["matched"], json!(false));
+            assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+            assert_eq!(result["evidence"]["attempts"], json!(1));
+        }
+        let hint = resolve["error"]["nextAction"].as_str().unwrap();
+        assert!(hint.contains("query.minScore"));
+        assert!(!hint.contains("lower minScore"));
     }
 
     fn assert_image_region_rejection(error: &ProviderError, input_path: &str) {

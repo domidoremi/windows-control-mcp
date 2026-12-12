@@ -39,6 +39,89 @@ mod tests {
     }
 
     #[test]
+    fn image_min_score_schema_rejects_malformed_and_out_of_range_values() {
+        let query = json!({"futureQueryField": true});
+        for (name, arguments, query_path, error_path) in [
+            ("target.resolve", json!({"kind": "image", "query": query}), "/query", "$.query.minScore"),
+            ("observe.waitFor", json!({"condition": "image_absent", "query": query}), "/query", "$.query.minScore"),
+            ("automation.step", json!({"resolve": {"kind": "image", "query": query}}),
+                "/resolve/query", "$.resolve.query.minScore"),
+        ] {
+            let tool = wcm_core::tool_by_name(name).unwrap();
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &arguments).is_none());
+            for score in [json!(0.1), json!(0.9), json!(1), json!(1.0)] {
+                let mut valid = arguments.clone();
+                valid.pointer_mut(query_path).unwrap().as_object_mut().unwrap()
+                    .insert("minScore".to_string(), score);
+                assert!(schema_validation::validate_mcp_tool_arguments(&tool, &valid).is_none());
+            }
+            for (score, reason) in [
+                (Value::Null, "type"), (json!(true), "type"), (json!("0.9"), "type"),
+                (json!([]), "type"), (json!({}), "type"), (json!(-1), "minimum"),
+                (json!(0), "minimum"), (json!(0.099), "minimum"),
+                (json!(1.001), "maximum"), (json!(u64::MAX), "maximum"),
+            ] {
+                let mut invalid = arguments.clone();
+                invalid.pointer_mut(query_path).unwrap().as_object_mut().unwrap()
+                    .insert("minScore".to_string(), score);
+                let issue = schema_validation::validate_mcp_tool_arguments(&tool, &invalid).unwrap();
+                assert_eq!(issue.path, error_path, "{name}");
+                assert_eq!(issue.reason, reason, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_min_score_stdio_schema_rejection_retains_non_execution_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let query = json!({
+            "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+            "templateBase64": "!", "minScore": "0.9",
+        });
+        for (name, mut arguments, error_path) in [
+            ("target.resolve", json!({"kind": "image", "query": query}), "$.query.minScore"),
+            ("observe.waitFor", json!({"condition": "image_absent", "query": query}), "$.query.minScore"),
+            ("automation.step", json!({"resolve": {"kind": "image", "query": query}}), "$.resolve.query.minScore"),
+        ] {
+            arguments["evidenceLevel"] = json!("debug");
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let reply: Value = serde_json::from_slice(&output).unwrap();
+            let failure = &reply["result"]["structuredContent"];
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(failure["ok"], json!(false));
+            assert_eq!(failure["error"]["code"], json!("validation_failed"));
+            let evidence = &failure["evidence"];
+            assert_eq!(evidence["inputPath"], json!(error_path), "{name}");
+            assert_eq!(evidence["validationReason"], json!("type"));
+            assert_eq!(evidence["route"], json!("none"));
+            assert_eq!(evidence["captureRoute"], json!("none"));
+            assert_eq!(evidence["observationStatus"], json!("unavailable"));
+            for key in [
+                "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+                "captureAttempted", "captureProduced", "captureReliable",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+                "observationCompleted", "intrusiveFallbackRequired", "verified",
+            ] {
+                assert_eq!(evidence[key], json!(false), "{name}/{key}");
+            }
+            assert!(evidence.get("templatePngStage").is_none());
+            assert!(evidence.get("foregroundPreserved").is_none_or(Value::is_null));
+            assert!(evidence.get("cursorPreserved").is_none_or(Value::is_null));
+            if name == "observe.waitFor" {
+                assert_eq!(evidence["matched"], json!(false));
+                assert_eq!(evidence["conditionVerified"], json!(false));
+            }
+            assert!(failure.get("data").is_none());
+        }
+    }
+
+    #[test]
     fn mcp_default_annotations_preserve_risk_for_explicit_background_wake() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
