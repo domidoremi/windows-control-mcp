@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.66`。
+Cargo ワークスペースのバージョン: `0.10.67`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -96,6 +96,7 @@ Cargo ワークスペースのバージョン: `0.10.66`。
 - `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
 - `action.interact` の Provider 観測区間と外側ルーターの端点比較が異なる場合、`providerObservation` は元のセッション/ウィンドウ状態を保持します。外側の端点維持によって内部で観測した変化を消去してはなりません。
 - 旧 tool `action.click`、`action.scroll`、`action.setValue`、`action.select` は成功／失敗の両方で router 呼出し全体の session／minimized-state 端点を報告します。異なる Provider 区間は `providerObservation` に保持し、既知の `backgroundSafe=false` を外側の保持端点で引き上げてはなりません。元の dispatch、cleanup、error 証拠は変更せず、状態変化は原因や要求 action の検証を確立しません。
+- Win32 バックグラウンド pointer の命中探索は子 window を最大 16 階層下降します。深さ 16 の leaf は使用できますが、さらに深い子があれば message 原語の前に `provider_unavailable` と `degradedReason="child_hit_test_depth_exceeded"` を返さなければなりません。失敗は action-evidence のコピーと全 evidence level で `childHitTestDepth`、`childHitTestDepthLimit`、`childHitTestTruncated=true`、原語試行／確認 0、`dispatched=false`、`verified=false`、fallback 未実行を保持します。座標変換失敗を ancestor 命中として再試行してはなりません。UIA／CDP route と app 互換性境界は維持します。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query`、および `observe.waitFor` のネイティブ text/image 条件または `frame_changed` の query は、任意の `query.minimizedStrategy` を受け付けます。値は `report_only` または `background_wake` のみ、既定は `report_only` です。必須の対象フィールドを検証した後、取得前に解析し、image 経路ではテンプレート読取り／復号より先に解析します。不正値は `validation_failed` を返し、取得試行もテンプレート読取り／復号も行いません。UIA/DOM 経路はこの query オプションでウィンドウを復帰してはなりません。`observe.snapshot` と既定予算の取得は `report_only` を維持します。
 - 原生 UIA の `query.index` は一致要素の零基 index で、省略時だけ既定値 0 を使用します。`1` と `1.0` は同じ index を選択し、明示値は host `usize` で表せる非負整数でなければなりません。不正値は COM 初期化/window 検索前に `validation_failed` を返し、`inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、訪問 node 0、未取得/送信/検証証拠を保持します。standard は元 `requestedIndex` を保持し、summary は型を保持して配列を既存規則の `requestedIndexCount` に変換します。正規化 `requestedIndex` は成功と初期化/検索失敗で保持し、`target.resolve(kind="uia")` は成功値を data/evidence にコピーします。共通 query schema は開いたままで、他 route に index 意味は追加せず、既存の探索上限を維持します。index 保持は app 結果を検証しません。
 - `target.resolve.timeoutMs` と `automation.step.resolve.timeoutMs` は整数 schema、範囲 50–5000 ms、省略時だけ既定値 800 ms を使用します。`50.0` などの整数値 JSON は要求予算を保持しなければなりません。不正な明示値は resolver 検索、template 読取り/復号、取得、wake、target 格納前に `validation_failed` を返し、`inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false`、未取得/送信/検証段階を保持します。直接 `target.resolve` の成功/失敗 evidence と成功 data は正規化 `timeoutMs` と `timeoutScope` を保持し、`uia_search` は UIA 探索予算、他 route は明示 `not_applied` として既存 Provider 予算を維持します。この設定を end-to-end 期限や同期 COM/原生呼出しの取消として表現してはなりません。
@@ -234,6 +235,30 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.67 作業記録：
+
+- バックグラウンド子 window 命中は 16 階層の上限で leaf を確認し、さらに深い receiver は dispatch 前に拒否して中間 ancestor を選択しません。座標変換失敗は直接返します。追加した深度診断三つは共有 action-evidence コピーで保持し、capture route、intrusive gate、dependency、MCP Schema は変更していません。
+- 最初の native 回帰は 22.34 秒後に終了 101（空き 9.54 GiB、build／project-target process 零）、0/2 合格でした。leaf 対照は新 fixture が unaware host の復元後に期待 geometry を準備したため失敗し、production routing の失敗ではありません。17 階層 case は別途、誤った ancestor で確認済み click message 三つを受信しました。
+- fixture geometry の準備だけを修正した後、変更していない 0.10.66 実装は 1/2 合格、9.94 秒後に終了 101（空き 9.26 GiB、両 process 数零）でした。16 階層 leaf 対照は合格し、深い case は依然として確認済み dispatch を返し、期待 leaf 以外の receiver に message 三つを届け、`verified=false` を保持しました。最初の click 断言により後続 case は未実行です。
+- 修正後の focused native 回帰は 2/2 合格、44.84 秒後に終了 0（空き 8.72 GiB、両 process 数零）でした。16 階層 leaf click 四組は各三つの message を期待 receiver に届けました。深い case 24 件は pointer action 六種、座標空間二種、host DPI context 二種を含み、全て深度 error、dispatch／受信 message 零、`verified=false`、fallback 未実行でした。共有 evidence-copy／summary／standard／debug 断言は合格し、これらの hidden-window test は Runtime MCP route や strict-session／実アプリ受け入れを実行していません。
+- 自有 root 二つの破棄後、16／17 階層 fixture の全 HWND は native readback で不存在を確認しました。無関係な resource や production isolation は検証しません。既存 background preflight は fixture 配置と各拒否呼出しを分けて記録し、一件ずつ実行してから断言し、元の fixture 全体の strict-session 断言を維持します。
+- 最初の Clippy／test 起動は両 command の実行前に gate で阻止され、空き 8.02 GiB、build process 五つ、project-target process 零でした。後続 sample は 3.36 GiB／build process 四つで、有界 resource 検査はその後 9.35 GiB、両 process 数零を観測しました。無関係な process は終了させていません。
+- Workspace／all-targets Clippy は 28.05 秒後に終了 0（空き 9.04 GiB、両 process 数零）、完全な直列 workspace tests は 146.77 秒後に終了 0（空き 9.83 GiB、両 process 数零）でした。core 421/421、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 と独立 owned-worker target が成功しました。この合格は過去の cursor／session 失敗の原因や修復を確立せず、元の記録は維持します。
+- 完全 suite の preflight 配置と個別の不正 click／drag は foreground `104402658`、cursor `(1280,733)`、input tick `345824234` を保持しました。拒否二件は `validation_failed`、原語試行／確認零、dispatch／検証 false、Provider 端点維持 true を保持します。配置と各呼出しを区別する sample であり、連続安全や以前の変化の説明ではありません。
+
+| 完全 suite の native capture case | 実 capture route | 最小化 before → after | 元 PNG の観測 |
+| --- | --- | --- | --- |
+| 遮蔽対象 | `wgc-d3d11` | `false` → `false` | 304×232、282,112 RGBA bytes、中心 RGB `[20,200,20]` |
+| 最小化 `report_only` | `none` | `true` → `true` | 1×1 黒 placeholder、`captureProduced=false`、`captureReliable=false` |
+| 明示 background wake | `wgc-d3d11` | `true` → `false` | 304×232 と期待する緑の中心、wake／状態変化を保持 |
+| wake 後の出力失敗 | `wgc-d3d11` | `true` → `false` | frame 生成済み、`captureReliable=false`、元 directory error 183、読取り可能な PNG なし |
+
+- matrix の独立四区間は上記 foreground／cursor／input-tick 端点を保持し、期待 click 三回を別途検査しました。元 summary は検証 capture route を input route と誤表示していました。test-only 修正と実 route 断言の追加後、core／all-targets Clippy は 7.49 秒後に終了 0（空き 9.68 GiB）、対象 native matrix は 1/1 合格、17.53 秒後に終了 0（空き 9.95 GiB）、開始時の両 process 数は零でした。input `win32-bg-message` と検証 capture `wgc-d3d11` を別々に報告しました。完全 suite はこの test-only 修正前であり、production code と他の検証済み経路は未変更です。
+- 自有 control probe は実 Runtime `action.click → uia-semantic` を使用し、原語一つを確認して `dispatched=true`、`verified=false`、worker session sample null、`backgroundSafe=false` を保持しました。独立 title／marker 検査と visual change は合格し、前後 marker は各 12,599 pixels でした。親 foreground／cursor 端点は維持し、close は Job 活動 process 零と desktop handle 閉鎖を記録しましたが、desktop object 破棄は未知です。
+- 自有の明示 wake は最小化 `true→false`、`absolute_bottom` を保持し、元 WGC non-positive-dimension error 後の PrintWindow frame を 450×275、緑 12,420 pixels と復号しました。拒否した wake も `true→false`、元 `provider_unavailable`、未確認 boundary、`route=none`、PNG なし、`baselineReset=true` を保持しました。独立した親の端点二件は foreground `104402658`、cursor `(1280,733)`、tick `345875109` を維持し、worker foreground／cursor は null、worker／全体 background safety は false のままです。最終 IPC ready／desktop／title／marker／exit／I/O 検査は合格し、Provider 検証と strict-session／実アプリ／freshness flag は false を維持します。
+- 直列 debug workspace build は 4.73 秒後に終了 0（空き 10.56 GiB、両 process 数零）、実 executable 四つは Cargo version `0.10.67` に一致しました。private native stdio は旧 tool の未知 target 四件に合格し、`serverInfo.version=0.10.67` を検証、入力六件に返信五件を返し、1.89 秒後に終了 0（空き 10.87 GiB、両 process 数零）でした。元 `target_not_found`、`route=none`、dispatch 前 stage、dispatch／検証／fallback false、target-state sample null を保持しました。Provider 端点は true でしたが、独立座標やアプリ受け入れは検査していません。
+- 実 debug `workspace-check`／`publication-check` は 0.95／0.41 秒後に終了 0、各 `ok=true`、`issueCount=0`、tool 35/35、tracked internal path は空でした。前後 sample は 10.91／10.92 GiB、両 process 数零でした。native fixture PNG の正確な九つの path は独立確認で不存在となり、先に削除した background PNG の not-found cleanup error、`removeAcknowledged=false`、`filePresentAfter=false` は保持します。package、release、tag、installed-MCP 置換は実行していません。
 
 2026-12-13（Asia/Tokyo）の 0.10.66 作業記録：
 

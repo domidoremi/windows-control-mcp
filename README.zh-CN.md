@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.66`。
+Cargo 工作区版本：`0.10.67`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -96,6 +96,7 @@ Cargo 工作区版本：`0.10.66`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
 - 旧工具 `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 在成功及失败时均报告包装器完整调用区间的会话／最小化端点；不同的 Provider 区间保留在 `providerObservation`。已知 `backgroundSafe=false` 不得被外围保持端点提升，原始派发、清理及错误证据保持不变。状态变化不建立变化原因或验证请求动作。
+- Win32 后台指针命中最多下降 16 级子窗口。深度 16 的叶窗口仍可使用；若还有更深子窗口，必须在任何消息原语前返回 `provider_unavailable` 和 `degradedReason="child_hit_test_depth_exceeded"`。失败经 action-evidence 复制及全部证据级别保留 `childHitTestDepth`、`childHitTestDepthLimit`、`childHitTestTruncated=true`、零原语尝试／确认、`dispatched=false`、`verified=false` 和未回退状态。坐标转换失败不得重试为祖先命中。UIA／CDP 路由及应用兼容性边界保持不变。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
 - 原生 UIA 的 `query.index` 为匹配项的零基索引，仅缺省时使用默认值 0。`1` 与 `1.0` 必须选择相同索引，显式值必须是可由宿主 `usize` 表示的非负整数。非法值在 COM 初始化／窗口查找前返回 `validation_failed`，保留 `inputPath="$.query.index"`、`requestedIndexType`、`uiaInitializationAttempted=false`、`uiaSearchAttempted=false`、`targetResolved=false`、已访问节点 0 及未采集／投递／验证证据。standard 保留原始 `requestedIndex`，summary 保留类型并按既有规则将数组转换为 `requestedIndexCount`。规范化后的 `requestedIndex` 在成功及初始化／查找失败中保持，`target.resolve(kind="uia")` 将成功值同步到 data／evidence。共享 query Schema 保持开放，其他路由不新增索引语义，遍历上限保持不变；保留索引不验证应用结果。
 - `target.resolve.timeoutMs` 与 `automation.step.resolve.timeoutMs` 使用整数 Schema，范围为 50–5000 ms，仅缺省时使用默认值 800 ms。`50.0` 等整值 JSON 必须保留请求预算。显式非法值在解析器查找、模板读取／解码、采集、唤醒或目标存储前返回 `validation_failed`，保留 `inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false` 及未采集／投递／验证阶段。直接 `target.resolve` 的成功／失败 evidence 和成功 data 保留规范化 `timeoutMs` 与 `timeoutScope`：`uia_search` 表示 UIA 遍历预算，其他路由显式标记 `not_applied`，其既有 Provider 预算保持不变。不得将该设置表述为端到端截止时间或同步 COM／原生调用的取消能力。
@@ -234,6 +235,30 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.67 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 后台子窗口命中在 16 级上限确认叶窗口，遇到更深接收端则在派发前拒绝，不再选择中间祖先；坐标转换失败直接返回。三个新增深度诊断经共享 action-evidence 复制保留，捕获路由、侵入式门控、依赖和 MCP Schema 保持不变。
+- 首轮原生回归在 22.34 秒后退出 101（9.54 GiB、构建／项目 target 进程零），0/2 通过；叶窗口对照失败来自新夹具在恢复不感知 DPI 的宿主后准备预期几何，不是生产路由。17 级案例独立收到三条已确认的点击消息，但接收端为错误祖先。
+- 仅修正夹具几何准备后，未修改的 0.10.66 实现 1/2 通过，9.94 秒后退出 101（9.26 GiB、两类进程零）；16 级叶窗口对照通过，更深案例仍返回确认派发，并将三条消息交给预期叶窗口之外的接收端，`verified=false`。首项点击断言停止了其后案例。
+- 修复后的聚焦原生回归 2/2 通过，44.84 秒后退出 0（8.72 GiB、两类进程零）；四组 16 级叶窗口点击各有三条消息到达预期接收端。24 个更深案例覆盖六种指针动作、两种坐标空间和两种宿主 DPI 上下文，均返回深度错误、零派发／接收消息、`verified=false` 且未回退。共享 evidence-copy／summary／standard／debug 断言通过；这些隐藏窗口测试未执行 Runtime MCP 路由或严格会话／真实应用验收。
+- 销毁两个自有 root 后，16／17 级夹具的全部 HWND 均经原生读回确认不存在；这不验证无关资源或生产隔离。既有后台 preflight 分别记录夹具布置及每项拒绝调用，执行一项后再断言，原始完整夹具严格会话断言保持。
+- 首次 Clippy／test 启动在两个命令执行前被门控阻止：8.02 GiB、构建进程五个、项目 target 进程零；后续采样为 3.36 GiB／构建进程四个，有界资源检查随后读到 9.35 GiB、两类进程零，没有终止无关进程。
+- Workspace／all-targets Clippy 在 28.05 秒后退出 0（9.04 GiB、两类进程零）；完整串行 workspace tests 在 146.77 秒后退出 0（9.83 GiB、两类进程零）：core 421/421、agent 8/8、dev 4/4、MCP 34/34、smoke 20/20，独立 owned-worker target 也成功完成。本次通过不归因或修复此前光标／会话失败，原记录保持。
+- 完整套件的 preflight 布置及独立非法 click／drag 调用均保持前台 `104402658`、光标 `(1280,733)` 和输入 tick `345824234`；两项拒绝保留 `validation_failed`、零原语尝试／确认、dispatch／验证 false 及 Provider 端点保持 true。采样区分布置与每项调用，不建立连续安全或解释此前变化。
+
+| 完整套件原生捕获案例 | 实际捕获路由 | 最小化 before → after | 原始 PNG 观测 |
+| --- | --- | --- | --- |
+| 遮挡目标 | `wgc-d3d11` | `false` → `false` | 304×232、282,112 RGBA 字节、中心 RGB `[20,200,20]` |
+| 最小化 `report_only` | `none` | `true` → `true` | 1×1 黑色占位图，`captureProduced=false`、`captureReliable=false` |
+| 显式后台唤醒 | `wgc-d3d11` | `true` → `false` | 304×232 及预期绿色中心，保留唤醒／状态变化 |
+| 唤醒后输出失败 | `wgc-d3d11` | `true` → `false` | 已产出帧、`captureReliable=false`、原始目录错误 183，无可读取 PNG |
+
+- 四个 matrix 独立区间均保持上述前台／光标／输入 tick 端点，矩阵独立检查三次预期点击。原摘要错误地将验证截图路由标为输入路由；仅测试修正并增加实际路由断言后，core／all-targets Clippy 在 7.49 秒后退出 0（9.68 GiB），受影响原生矩阵 1/1 通过、17.53 秒后退出 0（9.95 GiB），两者开始时进程计数均零；输入 `win32-bg-message` 与验证截图 `wgc-d3d11` 分列。完整套件早于该仅测试修正，生产代码及其他已验证路径未改变。
+- 自有控件探针消费实际 Runtime `action.click → uia-semantic`，确认一项原语，保留 `dispatched=true`、`verified=false`、Worker 会话样本 null 及 `backgroundSafe=false`；独立标题／marker 检查及视觉变化通过，前／后 marker 像素各 12,599。父级前台／光标端点保持；关闭记录 Job 活跃进程零及桌面句柄已关闭，桌面对象销毁仍未知。
+- 自有显式唤醒保留最小化 `true→false`、`absolute_bottom`；原始 WGC 尺寸非正值错误后，解码 450×275 PrintWindow 帧、绿色像素 12,420。被拒绝的唤醒也保留 `true→false`、原始 `provider_unavailable`、未确认边界、`route=none`、无 PNG 及 `baselineReset=true`。两份独立父级端点均保持前台 `104402658`、光标 `(1280,733)`、tick `345875109`，Worker 前台／光标仍为 null、Worker／整体后台安全 false。最终 IPC ready／desktop／title／marker／exit／I/O 检查通过；Provider 验证及严格会话／真实应用／新帧标志仍 false。
+- 串行 debug workspace build 在 4.73 秒后退出 0（10.56 GiB、两类进程零），四个实际可执行产物匹配 Cargo 版本 `0.10.67`。私有 native stdio 四项旧工具未知目标案例通过，验证 `serverInfo.version=0.10.67`、六条输入得到五份回复，1.89 秒后退出 0（10.87 GiB、两类进程零）；保留原始 `target_not_found`、`route=none`、派发前阶段、dispatch／验证／fallback false 及目标状态样本 null。Provider 端点保持 true，未采样独立坐标或进行应用验收。
+- 实际 debug `workspace-check`／`publication-check` 在 0.95／0.41 秒后退出 0，均为 `ok=true`、`issueCount=0`，工具 35/35、已跟踪内部路径为空；前／后采样为 10.91／10.92 GiB、两类进程零。独立核对九个精确原生夹具 PNG 路径均已不存在，提前删除的后台 PNG 保留 not-found 清理错误、`removeAcknowledged=false` 及 `filePresentAfter=false`；没有打包、发布、创建 tag 或替换已安装 MCP。
 
 0.10.66 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
