@@ -283,7 +283,7 @@ mod imp {
     }
 
     impl<'a> UiaQuery<'a> {
-        fn from_object(query: &'a JsonObject) -> Self {
+        fn from_object(query: &'a JsonObject) -> Result<Self, ProviderError> {
             let non_empty = |key: &str| {
                 query
                     .get(key)
@@ -291,11 +291,38 @@ mod imp {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             };
-            let index = query
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            Self {
+            let index = match query.get("index") {
+                None => 0,
+                Some(value) => {
+                    let index = value.as_u64().and_then(|index| usize::try_from(index).ok())
+                        .or_else(|| {
+                            let number = value.as_f64()?;
+                            // The exclusive power-of-two bound stays exact on 32/64-bit hosts.
+                            // usize::MAX rounds up to this bound when represented as f64 on x64.
+                            (number.is_finite() && number.fract() == 0.0
+                                && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
+                                .then_some(number as usize)
+                        });
+                    let Some(index) = index else {
+                        let mut error = uia_error(
+                            "validation_failed",
+                            "UIA query.index must be a non-negative integer representable as usize.",
+                            "find",
+                        );
+                        error.payload.insert("inputPath".to_string(), json!("$.query.index"));
+                        error.payload.insert("requestedIndex".to_string(), value.clone());
+                        error.payload.insert("requestedIndexType".to_string(), json!(match value {
+                            Value::Null => "null", Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number", Value::String(_) => "string",
+                            Value::Array(_) => "array", Value::Object(_) => "object",
+                        }));
+                        error.payload.insert("degradedReason".to_string(), json!("uia_query_index_invalid"));
+                        return Err(error);
+                    };
+                    index
+                }
+            };
+            Ok(Self {
                 name: non_empty("name"),
                 exact_name: false,
                 automation_id: non_empty("automationId"),
@@ -304,7 +331,7 @@ mod imp {
                 runtime_id_hash: non_empty("runtimeIdHash"),
                 window_handle_hash: non_empty("windowHandleHash"),
                 index,
-            }
+            })
         }
 
         fn has_filter(&self) -> bool {
@@ -590,11 +617,10 @@ mod imp {
 
     fn find_element(
         automation: &IUIAutomation,
-        query_obj: &JsonObject,
+        query: &UiaQuery<'_>,
         timeout_ms: u64,
     ) -> Result<(IUIAutomationElement, JsonObject, u64, WalkOutcome), ProviderError> {
         let started = Instant::now();
-        let query = UiaQuery::from_object(query_obj);
         if !query.has_filter() && query.window_handle_hash.is_none() {
             return Err(uia_error(
                 "validation_failed",
@@ -607,7 +633,7 @@ mod imp {
             .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
         let deadline = started + Duration::from_millis(timeout_ms.clamp(50, 5000));
         let mut outcome = walk_and_find(
-            &walker, root, &query, UiaSearchScope::Subtree, deadline,
+            &walker, root, query, UiaSearchScope::Subtree, deadline,
         );
         if let Some(error) = &outcome.read_error {
             let mut error = error.clone();
@@ -659,7 +685,8 @@ mod imp {
         action: &str,
         timeout_ms: u64,
     ) -> Result<(IUIAutomationElement, JsonObject), ProviderError> {
-        let query = target_to_action_query(target);
+        let query_obj = target_to_action_query(target);
+        let query = UiaQuery::from_object(&query_obj)?;
         let (el, fresh_target, _, _) = match find_element(automation, &query, timeout_ms) {
             Ok(found) => found,
             Err(err) if err.code == "target_not_found" => {
@@ -719,20 +746,41 @@ mod imp {
     }
 
     fn uia_find_dispatch(query: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
-        let _com = ComGuard::init()?;
-        let automation = create_automation()?;
-        let (_el, target, latency_ms, outcome) = find_element(&automation, query, timeout_ms)?;
-        let mut out = JsonObject::new();
-        out.insert("ok".to_string(), json!(true));
-        out.insert("provider".to_string(), json!("windows-rust"));
-        out.insert("mode".to_string(), json!("rust-uia"));
-        out.insert("route".to_string(), json!("uia"));
-        out.insert("target".to_string(), Value::Object(target));
-        out.insert("latencyMs".to_string(), json!(latency_ms));
-        out.insert("observationCompleted".to_string(), json!(true));
-        out.insert("observationStatus".to_string(), json!("found"));
-        outcome.insert_evidence(&mut out);
-        Ok(out)
+        let query = UiaQuery::from_object(query).map_err(|mut error| {
+            for key in [
+                "uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved",
+                "searchComplete", "observationCompleted", "captureAttempted",
+                "captureProduced", "dispatched", "verified",
+                "minimizedWakeAttempted", "minimizedWakeApplied",
+            ] {
+                error.payload.insert(key.to_string(), json!(false));
+            }
+            error.payload.insert("visitedNodes".to_string(), json!(0));
+            error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+            error.payload.insert("visualChangeObserved".to_string(), Value::Null);
+            error
+        })?;
+        (|| {
+            let _com = ComGuard::init()?;
+            let automation = create_automation()?;
+            let (_el, target, latency_ms, outcome) = find_element(&automation, &query, timeout_ms)?;
+            let mut out = JsonObject::new();
+            out.insert("ok".to_string(), json!(true));
+            out.insert("provider".to_string(), json!("windows-rust"));
+            out.insert("mode".to_string(), json!("rust-uia"));
+            out.insert("route".to_string(), json!("uia"));
+            out.insert("target".to_string(), Value::Object(target));
+            out.insert("latencyMs".to_string(), json!(latency_ms));
+            out.insert("requestedIndex".to_string(), json!(query.index));
+            out.insert("observationCompleted".to_string(), json!(true));
+            out.insert("observationStatus".to_string(), json!("found"));
+            outcome.insert_evidence(&mut out);
+            Ok(out)
+        })().map_err(|mut error: ProviderError| {
+            // The validated selection must survive initialization and search failures alike.
+            error.payload.insert("requestedIndex".to_string(), json!(query.index));
+            error
+        })
     }
 
     pub fn uia_invoke(target: &JsonObject, timeout_ms: u64) -> Result<JsonObject, ProviderError> {
@@ -1053,7 +1101,7 @@ mod imp {
                 .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
             let mut child_query = JsonObject::new();
             child_query.insert("name".to_string(), json!(value));
-            let mut q = UiaQuery::from_object(&child_query);
+            let mut q = UiaQuery::from_object(&child_query)?;
             q.name = Some(value);
             q.exact_name = true;
             let search_scope = UiaSearchScope::Descendants;
@@ -1133,9 +1181,60 @@ mod imp {
         }
 
         #[test]
+        fn uia_query_index_preserves_integral_json_numbers_and_defaults_only_when_absent() {
+            let absent = json!({"name":"Index fixture"});
+            assert_eq!(UiaQuery::from_object(absent.as_object().unwrap()).unwrap().index, 0);
+            for (value, expected) in [
+                (json!(0), 0), (json!(0.0), 0),
+                (json!(1), 1), (json!(1.0), 1),
+                (json!(1999), 1999), (json!(1999.0), 1999),
+                (json!(usize::MAX), usize::MAX),
+            ] {
+                let source = json!({"name":"Index fixture","index":value});
+                assert_eq!(
+                    UiaQuery::from_object(source.as_object().unwrap()).unwrap().index,
+                    expected, "{value}",
+                );
+            }
+        }
+
+        #[test]
+        fn uia_query_index_rejects_invalid_explicit_values_before_native_search() {
+            for (value, value_type) in [
+                (Value::Null, "null"), (json!(true), "boolean"), (json!("1"), "string"),
+                (json!([]), "array"), (json!([1]), "array"), (json!({}), "object"),
+                (json!(-1), "number"), (json!(-1.0), "number"), (json!(0.5), "number"),
+                (json!(2.0_f64.powi(usize::BITS as i32)), "number"),
+            ] {
+                let query = json!({
+                    "name":"Index fixture","windowHandleHash":"unresolved-index-fixture",
+                    "index":value,
+                });
+                let error = uia_find(query.as_object().unwrap(), 50).unwrap_err();
+                assert_eq!(error.code, "validation_failed", "{value}: {error:?}");
+                assert_eq!(error.payload["inputPath"], json!("$.query.index"));
+                assert_eq!(error.payload["requestedIndex"], value);
+                assert_eq!(error.payload["requestedIndexType"], json!(value_type));
+                for key in [
+                    "uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved",
+                    "searchComplete", "observationCompleted", "captureAttempted",
+                    "captureProduced", "dispatched", "verified",
+                    "minimizedWakeAttempted", "minimizedWakeApplied",
+                ] {
+                    assert_eq!(error.payload[key], json!(false), "{value}/{key}");
+                }
+                assert_eq!(error.payload["visitedNodes"], json!(0));
+                assert_eq!(error.payload["observationStatus"], json!("unavailable"));
+                assert_eq!(error.payload.get("visualChangeObserved"), Some(&Value::Null));
+                assert!(error.payload.contains_key("foregroundPreserved"));
+                assert!(error.payload.contains_key("cursorPreserved"));
+            }
+        }
+
+        #[test]
         fn selection_names_are_exact_while_general_find_retains_substring_matching() {
             let source = json!({"name":"Item 02"});
-            let mut query = UiaQuery::from_object(source.as_object().unwrap());
+            let mut query = UiaQuery::from_object(source.as_object().unwrap()).unwrap();
             assert!(query.matches_name("Item 02 suffix"));
             assert!(query.matches_name("prefix ITEM 02"));
             query.exact_name = true;

@@ -61,7 +61,7 @@ impl Runtime {
                         ev.insert("nativeHostRoute".to_string(), json!(true));
                         screenshot::copy_capture_evidence(&payload, &mut data);
                         screenshot::copy_capture_evidence(&payload, &mut ev);
-                        for key in ["searchComplete", "visitedNodes", "maxDepthReached", "truncated", "truncationReason", "providerReadError"] {
+                        for key in ["requestedIndex", "searchComplete", "visitedNodes", "maxDepthReached", "truncated", "truncationReason", "providerReadError"] {
                             if let Some(value) = payload.get(key) {
                                 data.insert(key.to_string(), value.clone());
                                 ev.insert(key.to_string(), value.clone());
