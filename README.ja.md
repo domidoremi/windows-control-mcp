@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.53`。
+Cargo ワークスペースのバージョン: `0.10.54`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -66,6 +66,7 @@ Cargo ワークスペースのバージョン: `0.10.53`。
 - テンプレート失敗は `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）、`templatePngByteBudget` を保持します。`templatePngFileBytesReported` は metadata のスナップショットで、超過時の `templatePngBytesRead` は有界の前置部分であり、ファイル全体のサイズではありません。ファイル進捗は `templatePngReadAttempted` / `templatePngReadCompleted`、Base64 は `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded`、`templatePngDecodeCompleted` を使用し、不明な復号量は `null` です。Base64 完了は PNG 画素を検証しません。`templatePngValidationAttempted` は入力拒否と PNG 検証を区別し、PNG エラーの元のコード、メッセージ、画素面予算を保持します。入力失敗は対象取得前（`captureAttempted=false`、`verified=false`）で、入力修復の案内を返し、取得の再実行や入力 fallback を行いません。
 - PNG 復号平面の予算エラーは `pngFrameDecoded`、`pngStreamEndValidated` を保持し、`pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false` を返します。RGBA 入力は復号バッファを再利用し、二つ目の面をコピーしません。上限はこれらの個別管理面だけに適用し、プロセス総メモリ、復号器内部、圧縮 CDP データ、GPU メモリ、後続アニメーションフレームを制限しません。DOM 取得は `captureStage="png_validation"` で元の予算コード、メッセージ、フィールドを保持し、ディレクトリ/ファイル出力、取得の再実行、入力 fallback を行いません。
 - DOM 出力ディレクトリの作成失敗を無視してはなりません。`captureOutputDirectoryAttempted/Completed` と `captureOutputWriteAttempted` は API の進捗で、書込み完了だけが `captureOutputCompleted=true` とファイル `bytes` を設定します。失敗は元のコード/メッセージ、`captureError`、段階別 `degradedReason`、実際の `route="dom"`、復号した寸法/PNG bytes を保持し、`captureReliable=false` を返します。書込み失敗は残存ファイル bytes を証明しません。取得の再実行やウィンドウ/システム入力への切替を行わず、MCP 証拠は画素を重複せず取得/インライン段階を保持します。
+- `Content-Length` 付き CDP HTTP 応答は宣言した本文 bytes の読取り後に完了し、peer の閉鎖を待ってはなりません。ヘッダーと本文は既存 16 MiB 応答予算を共有します。不正/競合する長さ、本文欠落と予算超過宣言は `provider_unavailable` を返し、操作や取得の fallback を開始してはなりません。長さなし/既存 chunked 応答は EOF 読取りと既存復号を保持します。HTTP 完了はアプリ結果、取得やセッション安全の検証ではありません。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -221,6 +222,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.54 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- CDP HTTP は有界ヘッダーを読み、非 chunked 応答の宣言 `Content-Length` 本文を読了した時点で完了し、接続閉鎖を待ちません。ヘッダー/本文は既存 16 MiB 予算を共有し、不正/競合長、欠落、予算超過宣言は `provider_unavailable` を保持します。EOF/chunked 互換、操作/取得経路、検証フラグは不変です。lockfile は五 workspace package の版のみを更新し、依存を追加していません。
+- 接続維持/Unicode 本文の回帰は修正前 exit 101、元 HTTP read エラー 10060 で失敗し、サービス thread は解放/join 済みです。修正後は HTTP 四件と endpoint discovery 一件が通過し、不正/競合/欠落/予算と EOF/chunked 互換を確認しました。Workspace/all-targets Clippy（`-j 1 -- -D warnings`）と debug workspace build は exit 0、Cargo の四バイナリ産物はすべて 0.10.54 です。開始前空きメモリは 7.81/6.80 GiB、プロジェクト/構築プロセス零でした。以前の資源検査で構築プロセス三件が存在した時は Clippy を開始せず、それらの終了後に検証しました。ユーザープロセスを終了していません。
+- 制御 headless Chrome `158.0.8127.109` は新規タスク所有 profile を使用し、個人 profile を使用しませんでした。独立 HTTP 検査は 200 と宣言本文 2,841 bytes 全部を受信し、その時点で peer は未閉鎖、JSON は五ページでした。タスク所有ページの正確な ID で MCP 0.10.54 の `route="dom"` 解決が成功し、INPUT bounds は `(8,112,368,46)` です。機械導入の拡張/Web app ファイルを観察しましたが読まず、拡張なし/hermetic profile と主張しません。
+- 同じ MCP 取得は `route="dom"` / `method="cdp-page-capture"` で確認、PNG 検証、出力を完了し、信頼性/安全 true でした。元 PNG は 762×484、11,443 bytes、独立 Bitmap 復号の寸法/bytes が一致し、中心 RGB `(20,200,20)`、原画像検査で fixture title と `baseline 中文` 入力欄を確認しました。Provider `verified=false`、`visualChangeObserved=null`、鮮度未検証を保持します。前景 `660684`、物理 cursor `(1471,1439)`、input tick `306820437` は開始、解決/取得端点、清理後で一致しました。連続安全を示さず、この Chrome 検査で keyboard、system input、desktop switch、WGC window 受入れは行っていません。
+- 完全直列 workspace tests は exit 101：agent 8/8、core 355/355、dev 4/4、MCP 34/34、smoke 20/20、stdio lifecycle 6/6。後続 targets/doc-tests は実行済みです。唯一失敗した target は owned-worker IPC の `owned_worker.rs:1662`、読取り専用拒否の元フレーム不変 assertion です。両 route は `print-window`、450×275、495,000 RGBA bytes、5,177 pixels が `[237,135,165,94]` 内で変化し、平均 channel 差は `5.610820202020202` でした。読取り専用値と ListBox `[2,2]` は保持し、拒否は `intrusive_fallback_required`、`before_dispatch`、試行/確認零、`dispatched=false` です。識別/親端点は保持し、Worker/親安全と Provider 検証は false でした。Hash/元 bytes 変化の一致 assertion は通過し、後の不変 assertion が失敗しました。Direct selection、最終 semantic 集計、明示 close、最終 IPC 受入れは未実行です。元画像を保持していないため同取得の差分統計は原因を証明せず、assertion を緩めたり成功のため再実行していません。
+- 今回の原生遮蔽/最小化 matrix は通過しました。WGC PNG は 304×232、282,112 RGBA bytes、中心 `(20,200,20)`、`background_wake` は復帰、状態変化、直接 Shell 前駆境界を記録し、後の click は期待 count 3 に到達しました。前景/cursor/input tick 端点は保持しました。最小化 `report_only` は route `none`、対象 frame の試行/生成/回読/受渡し false、1×1 placeholder は対象 frame ではありません。意図した出力失敗は元 os183、適用復帰/状態変化、生成/回読 true、受渡し/信頼性 false、元 PNG 不在を保持しました。原生 UIA/wait は初期/清理前/後端点一致、event/期待 Name 読戻し、stop/TTL 取消、handler 除去を完了しました。過去失敗を修復せず、最小化維持中の新 frame を検証しません。
+- 所有明示復帰は非入力 desktop 三検査成功、復帰状態、絶対 bottom 読戻し、履歴准入と親/原生 pre/post identity true を保持しました。非正 WGC 寸法で明示 `PrintWindow` fallback、同 PNG は 450×275、495,000 RGBA bytes、54,532 PNG bytes、12,420 green pixels でした。生成/回読/受渡し/信頼性 true、`no_change_observed` / `visualChangeObserved=false`、原生 Worker/wake 前景は不明、Worker/親安全と Provider 検証 false、鮮度未検証です。意図した Z 順拒否は `provider_unavailable`、適用復帰/状態変化、未准入と五 false 取得フラグ、PNG/marker 不在を保持しました。両 receipt の独立端点は前景 `660684`、cursor `(1471,1439)`、input tick `306820437` で一致しました。
+- 二静的検査は `issueCount=0`。明示 debug core smoke は実版 0.10.54、11/11 成功し、MCP PID `43748` は自然 exit 0、I/O 解放、終了試行なしでした。独立検査は PID 不在、プロジェクト target プロセス零、原生 PNG 五パスと browser scratch 三 tree 不在を確認しました。成功 Chrome/MCP は自然 exit 0、追跡 browser 十一プロセス不在です。以前の診断は MCP/input 前のページ配列 wrapper error、keyboard 実行前の旧 0.10.53 HTTP timeout を保持します。旧 MCP は自然終了、所有 Chrome は確認済み close 後五秒で終わらず所有 process tree の終了が必要となり、追跡十四プロセスは不在でした。
+- Browser scratch は隠し項目と reparse point 不在を検査後、正確なパスで再帰削除しました。三 tree の file bytes は 5,351,041、8,191,140、8,301,830 で、tree と検証済み browser PNG の不在を独立確認しました。既存 35,253-byte describe file と Rust cache を保持しました。パッケージ化、公開、導入済み service の変更/終了はありません。以前の自動承認 push 拒否は継続し、同等再試行や遠隔同期を行っていません。
+- 本記録の確認後、正確な `.codex/tmp/validation-0.10.54.log`（221,913 bytes）のみを削除して不在を確認しました。この log 清理は非再帰です。
 
 2026-12-12（Asia/Tokyo）の 0.10.53 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
@@ -505,9 +519,9 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
-| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA と標準コントロールの期待状態読戻し、明示 close/Worker I/O 解放完了。最後の区間カーソル検査は失敗、鮮度/実アプリ/連続安全は未検証 |
+| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA の制御状態観察。今回は読取り専用 frame assertion が明示 close/最終 IPC 受入れ前に失敗。Worker 安全、鮮度、実アプリ、連続安全は未検証 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
-| ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 公開ループバック CDP エンドポイントが必要。実アプリ互換性は未検証 |
+| ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 明示ループバック CDP が必要。制御 headless Chrome の対象/PNG 検査は成功。他アプリ/ウィンドウ状態の互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。明示 gate の専用 Worker は有界対象キャプチャ/UIA のみ。汎用私有入力は未実装、アプリ互換性は未検証 |
 
 ## コントリビューション境界

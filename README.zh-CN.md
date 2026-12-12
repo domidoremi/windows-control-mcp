@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.53`。
+Cargo 工作区版本：`0.10.54`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -66,6 +66,7 @@ Cargo 工作区版本：`0.10.53`。
 - 模板失败保留 `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）及 `templatePngByteBudget`。`templatePngFileBytesReported` 是 metadata 快照；超限 `templatePngBytesRead` 是有界前缀，不是文件总大小。文件进度使用 `templatePngReadAttempted`／`templatePngReadCompleted`；Base64 使用 `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded` 与 `templatePngDecodeCompleted`，未知解码计数为 `null`。Base64 完成不证明 PNG 像素有效。`templatePngValidationAttempted` 区分输入拒绝与 PNG 校验；PNG 错误保留原始代码、消息和平面预算字段。输入失败发生在目标捕获前（`captureAttempted=false`、`verified=false`），返回输入修复提示，不重放捕获或回退输入路由。
 - PNG 解码平面预算错误保留 `pngFrameDecoded`、`pngStreamEndValidated`，并返回 `pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false`。RGBA 输入复用解码缓冲，不复制第二幅平面。上限只约束这两类独立管理的平面，不限制进程总内存、解码器内部、压缩 CDP 数据、GPU 内存或后续动画帧。DOM 捕获在 `captureStage="png_validation"` 保留原预算错误码、消息及字段，不创建目录／写文件，不重放捕获或切换输入路由。
 - DOM 创建输出目录的错误不得忽略。`captureOutputDirectoryAttempted/Completed` 与 `captureOutputWriteAttempted` 描述 API 进度；只有写入完成才设置 `captureOutputCompleted=true` 和文件 `bytes`。失败保留原始代码／消息、`captureError`、分阶段的 `degradedReason`、实际 `route="dom"`、已解码尺寸与 PNG 字节数，并返回 `captureReliable=false`。写入失败不证明文件残留字节数。不得重放捕获或改用窗口／系统输入。MCP 证据保留捕获及内联阶段，不重复像素。
+- 带 `Content-Length` 的 CDP HTTP 响应必须在读取声明的正文字节后完成，不等待对端关闭连接；头部与正文共用既有 16 MiB 响应预算。非法／冲突长度、正文截断及超预算声明返回 `provider_unavailable`，不得触发操作或捕获回退。无长度及既有 chunked 响应保留按 EOF 读取和现有解码。HTTP 响应完成不建立应用结果、捕获或会话安全验证。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -221,6 +222,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.54 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- CDP HTTP 改为有界头部读取，并在非 chunked 响应的 `Content-Length` 正文字节读完后完成，不等待连接关闭。头部／正文共用既有 16 MiB 预算；非法／冲突长度、截断和超预算声明保持 `provider_unavailable`。EOF／chunked 兼容、动作／捕获路由及验证标志不变。锁文件仅更新五个 workspace 包版本，无新增依赖。
+- 保持连接及 Unicode 正文回归在修复前 exit 101，原 HTTP read 错误为 10060；服务线程已释放并 join。修复后四项 HTTP 回归及一项端点发现回归通过，覆盖非法／冲突／截断／预算及 EOF／chunked 兼容。Workspace／all-targets Clippy（`-j 1 -- -D warnings`）和 debug workspace build 均 exit 0；四个 Cargo 二进制产物均为 0.10.54。两个阶段前空闲内存为 7.81／6.80 GiB，项目／构建进程零。此前资源检查发现三个构建进程时没有启动 Clippy；这些进程结束后才启动验证，未终止用户进程。
+- 受控 headless Chrome `158.0.8127.109` 使用新建任务自有 profile，不使用个人 profile。独立 HTTP 检查收到 200 及全部声明的 2,841 正文字节，此时对端未关闭；JSON 含五个页面。按任务自有页面的精确 ID，MCP 0.10.54 以 `route="dom"` 定位成功，INPUT bounds 为 `(8,112,368,46)`。观察到机器安装的扩展／Web app 文件，但未读取；不宣称 profile 无扩展或完全 hermetic。
+- 同次 MCP 捕获为 `route="dom"`／`method="cdp-page-capture"`，确认、PNG 校验和输出完成，可靠性／安全为 true。原 PNG 为 762×484、11,443 字节；独立 Bitmap 解码尺寸／字节数匹配，中心 RGB `(20,200,20)`，原图检查确认夹具标题和 `baseline 中文` 输入框。Provider `verified=false`、`visualChangeObserved=null`，新鲜度未验证。前台 `660684`、物理光标 `(1471,1439)`、input tick `306820437` 在启动、定位／捕获端点和清理后保持。这些样本不证明连续安全；此 Chrome 验收未执行键盘、系统输入、桌面切换或 WGC 窗口验收。
+- 完整串行 workspace 测试 exit 101：agent 8/8、core 355/355、dev 4/4、MCP 34/34、smoke 20/20、stdio lifecycle 6/6；后续 targets／doc-tests 已执行。唯一失败 target 为 owned-worker IPC，在 `owned_worker.rs:1662` 的只读拒绝原始帧不变断言失败。两次路由均为 `print-window`，尺寸 450×275、RGBA 495,000 字节；5,177 像素变化，bounds `[237,135,165,94]`，平均通道差 `5.610820202020202`。只读值及 ListBox `[2,2]` 保持，拒绝保留 `intrusive_fallback_required`、`before_dispatch`、尝试／确认零、`dispatched=false`。身份及父级端点保持，Worker／父级安全和 Provider 验证仍 false。哈希／原始字节变化一致性通过，随后不变断言失败。Direct selection、最终语义汇总、显式 close 及最终 IPC 验收未执行。原图未保留，同次差异统计不能建立原因；未放宽断言或重跑以获取通过。
+- 本次原生遮挡／最小化矩阵通过。WGC PNG 解码为 304×232、282,112 RGBA 字节、中心 `(20,200,20)`；`background_wake` 恢复目标、记录状态变化及紧邻 Shell 前驱边界，后续点击到达预期计数 3。前台／光标／input tick 端点保持。最小化 `report_only` 返回 route `none`，目标帧尝试／产出／回读／交付均 false，1×1 占位图不是目标帧。故意输出失败保留原 os183、已唤醒／状态变化及产出／回读 true，交付／可靠性 false，原 PNG 缺失。原生 UIA／wait 初始／清理前／清理后端点保持，事件／预期名称读回、stop／TTL 取消及 handler 移除完成。这些通过不修复历史失败，也不证明保持最小化时的新帧。
+- 自有显式唤醒保留三个通过的非输入桌面检查、已恢复状态、绝对底部读回及历史准入，父级／原生 pre/post identity true。WGC 非正尺寸触发显式 `PrintWindow` 回退；同次 PNG 为 450×275、495,000 RGBA 字节、54,532 PNG 字节及 12,420 绿色像素。产出／回读／交付／可靠性 true，`no_change_observed`／`visualChangeObserved=false`；原生 Worker／wake 前台未知，Worker／父级安全和 Provider 验证 false，新鲜度未验证。故意 Z 序拒绝保留 `provider_unavailable`、已恢复／状态变化、未准入及五项 false 捕获标志，PNG／marker 不可用。两个回执独立保留前台 `660684`、光标 `(1471,1439)`、input tick `306820437`。
+- 两项静态检查均 `issueCount=0`。显式 debug core smoke 实版 0.10.54、11/11 通过；MCP PID `43748` 自然退出 0、I/O 已释放、未尝试终止。独立检查确认该 PID 不存在、项目 target 进程零、五个原生 PNG 路径及三个浏览器 scratch 树均不存在。成功 Chrome／MCP 验收自然退出 0，11 个跟踪浏览器进程均不存在。此前诊断保留 MCP／输入前的页面列表包装错误，以及旧 0.10.53 在键盘执行前的 HTTP 超时；旧 MCP 自然退出，任务自有 Chrome 在已确认 close 后五秒未结束，需终止任务进程树，之后 14 个跟踪进程均不存在。
+- 浏览器 scratch 清理前已检查隐藏项并确认无 reparse point，再按精确路径递归删除；三树文件总量分别为 5,351,041、8,191,140、8,301,830 字节，独立确认树及已验证浏览器 PNG 不存在。保留既有 35,253 字节 describe 文件及 Rust 缓存。未打包、发布或修改／终止已安装服务。此前自动审批推送拒绝继续有效，未等价重试或同步远端。
+- 核对本记录后，仅按精确路径删除 `.codex/tmp/validation-0.10.54.log`（221,913 字节）并确认不存在；日志清理未递归删除。
 
 0.10.53 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
@@ -505,9 +519,9 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 与标准控件预期状态读回，显式 close／Worker I/O 释放完成；最终长区间光标断言失败，帧新鲜度／真实应用／连续安全未验证 |
+| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 受控状态观察；本次只读帧断言在显式 close／最终 IPC 验收前失败。Worker 安全、帧新鲜度、真实应用及连续安全未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
-| 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | CDP 要求暴露本机回环端点；真实应用兼容性仍未验证 |
+| 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | 要求显式本机回环 CDP；受控 headless Chrome 的目标定位／PNG 检查通过；其他应用／窗口状态兼容性未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |
 
 ## 贡献边界
