@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::providers::{bg_input, dom, input, maa, ocr, screenshot, uia, vision, window};
+use crate::providers::{ProviderError, bg_input, dom, input, maa, ocr, screenshot, uia, vision, window};
 use crate::providers::action_evidence::{attach_session, copy_action_evidence, minimized_state, retain_provider_observation};
 use crate::result::{failure, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
@@ -14,21 +14,58 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.target_resolve_with_uia_provider(tool, started_at, args, uia::uia_find)
+    }
 
-        match kind {
+    fn target_resolve_with_uia_provider(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        find_uia: impl FnOnce(&JsonObject, u64) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+        let timeout_ms = match args.get("timeoutMs") {
+            None => 800,
+            Some(value) => {
+                let Some(timeout_ms) = interaction_integer_value(value, 50..=5000) else {
+                    let mut rejected = self.validation_failure(
+                        tool, started_at,
+                        "target.resolve.timeoutMs must be an integer between 50 and 5000.",
+                    );
+                    if let Some(evidence) = rejected.get_mut("evidence").and_then(Value::as_object_mut) {
+                        evidence.insert("inputPath".to_string(), json!("$.timeoutMs"));
+                        evidence.insert("kind".to_string(), json!(kind));
+                        evidence.insert("route".to_string(), json!("none"));
+                        evidence.insert("degradedReason".to_string(), json!("target_resolve_timeout_invalid"));
+                        for key in [
+                            "resolverAttempted", "targetResolved", "targetStored",
+                            "uiaInitializationAttempted", "uiaSearchAttempted",
+                            "templatePngReadAttempted", "templatePngDecodeAttempted",
+                            "templatePngValidationAttempted", "minimizedWakeAttempted",
+                            "minimizedWakeApplied", "dispatched", "verified", "observationCompleted",
+                            "backgroundSafe", "intrusiveFallbackRequired",
+                        ] {
+                            evidence.insert(key.to_string(), json!(false));
+                        }
+                        screenshot::mark_capture_not_attempted(evidence);
+                        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+                        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+                    }
+                    return rejected;
+                };
+                timeout_ms as u64
+            }
+        };
+
+        let mut result = match kind {
             "uia" => {
                 let query = args
                     .get("query")
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                match uia::uia_find(&query, timeout_ms) {
+                match find_uia(&query, timeout_ms) {
                     Ok(payload) => {
                         let mut target = payload
                             .get("target")
@@ -187,7 +224,7 @@ impl Runtime {
                     }
                 }
             }
-            "point" | "window-region" => {
+            "point" | "window-region" => (|| {
                 let Some(bounds) = args.get("bounds").and_then(Value::as_object) else {
                     return self.validation_failure(
                         tool,
@@ -220,7 +257,7 @@ impl Runtime {
                 ev.insert("route".to_string(), json!(kind));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 success(tool, started_at, data, ev)
-            }
+            })(),
             _ => {
                 let mut ev = JsonObject::new();
                 ev.insert("kind".to_string(), json!(kind));
@@ -235,7 +272,17 @@ impl Runtime {
                     true,
                 )
             }
+        };
+        // This is a UIA search budget, not a deadline for the other resolvers.
+        for section in ["data", "evidence"] {
+            if let Some(payload) = result.get_mut(section).and_then(Value::as_object_mut) {
+                payload.insert("timeoutMs".to_string(), json!(timeout_ms));
+                payload.insert("timeoutScope".to_string(), json!(
+                    if kind == "uia" { "uia_search" } else { "not_applied" }
+                ));
+            }
         }
+        result
     }
 
     pub(super) fn target_preview(
@@ -1398,6 +1445,94 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_resolve_timeout_preserves_integral_values_and_omission_defaults() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        for (value, expected) in [
+            (Some(json!(50.0)), 50), (Some(json!(5000.0)), 5000),
+            (Some(json!(50)), 50), (Some(json!(5000)), 5000),
+            (Some(json!(800.0)), 800), (None, 800),
+        ] {
+            let mut args = json!({"kind":"uia","query":{"name":"Budget fixture"}})
+                .as_object().cloned().unwrap();
+            if let Some(value) = value {
+                args.insert("timeoutMs".to_string(), value);
+            }
+            let observed_budget = std::cell::Cell::new(None);
+            let result = runtime.target_resolve_with_uia_provider(
+                &tool, crate::result::now_ms(), &args, |query, timeout_ms| {
+                    assert_eq!(query["name"], json!("Budget fixture"));
+                    observed_budget.set(Some(timeout_ms));
+                    Ok(json!({"target":{
+                        "name":"Budget fixture","targetId":format!("budget-{expected}"),
+                    }}).as_object().cloned().unwrap())
+                },
+            );
+            assert_eq!(observed_budget.get(), Some(expected), "{args:?}");
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["timeoutMs"], json!(expected));
+                assert_eq!(result[section]["timeoutScope"], json!("uia_search"));
+            }
+        }
+        for kind in ["point", "window-region"] {
+            let result = runtime.run_tool("target.resolve", &json!({
+                "kind":kind,"bounds":{"left":0,"top":0,"width":1,"height":1},"timeoutMs":50.0,
+            }));
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["timeoutMs"], json!(50));
+                assert_eq!(result[section]["timeoutScope"], json!("not_applied"));
+            }
+        }
+    }
+
+    #[test]
+    fn target_resolve_timeout_rejects_invalid_values_before_routes_or_target_storage() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        for kind in ["point", "window-region", "uia", "dom", "text", "ocr", "image"] {
+            for value in [
+                Value::Null, json!(true), json!("50"), json!([]), json!({}),
+                json!(50.5), json!(49), json!(5001), json!(-1), json!(u64::MAX),
+            ] {
+                let args = json!({
+                    "kind":kind,"bounds":{"left":0,"top":0,"width":1,"height":1},
+                    "query":{"windowHandleHash":"unresolved-budget-fixture",
+                        "name":"Budget fixture","text":"expected","templateBase64":"not-png",
+                        "minimizedStrategy":"background_wake"},
+                    "timeoutMs":value,
+                }).as_object().cloned().unwrap();
+                let uia_calls = std::cell::Cell::new(0);
+                let result = runtime.target_resolve_with_uia_provider(
+                    &tool, crate::result::now_ms(), &args, |_, _| {
+                        uia_calls.set(uia_calls.get() + 1);
+                        Err(ProviderError::unavailable("Unexpected budget fixture lookup."))
+                    },
+                );
+                assert_eq!(result["ok"], json!(false), "{kind}/{value}: {result:?}");
+                assert_eq!(result["error"]["code"], json!("validation_failed"));
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], json!("$.timeoutMs"));
+                assert_eq!(evidence["route"], json!("none"));
+                for key in [
+                    "resolverAttempted", "targetResolved", "targetStored",
+                    "uiaInitializationAttempted", "uiaSearchAttempted",
+                    "templatePngReadAttempted", "templatePngDecodeAttempted",
+                    "templatePngValidationAttempted", "captureAttempted", "captureProduced",
+                    "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+                ] {
+                    assert_eq!(evidence[key], json!(false), "{kind}/{value}/{key}");
+                }
+                assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+                assert_eq!(uia_calls.get(), 0);
+                assert!(runtime.state.read().unwrap().targets.is_empty());
+                assert!(!result.contains_key("data"));
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]

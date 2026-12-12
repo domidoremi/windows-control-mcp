@@ -318,7 +318,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                             "guardBounds": bounds_schema(),
                             "windowHandleHash": { "type": "string" },
                             "sessionId": { "type": "string" },
-                            "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                            "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                         },
                         "required": ["kind"],
                         "additionalProperties": false
@@ -364,7 +364,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
                     "sessionId": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                 }),
                 &["kind"],
             ),

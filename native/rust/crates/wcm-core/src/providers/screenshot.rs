@@ -59,7 +59,6 @@ impl CaptureOptions {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn mark_capture_not_attempted(payload: &mut crate::types::JsonObject) {
     for key in [
         "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
