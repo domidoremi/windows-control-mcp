@@ -257,6 +257,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn isolation_integer_control_commands_preserve_integral_json() {
+        for timeout in [0.0, 1_000.0, 2_000.0] {
+            let find = ControlCommand::parse(
+                "find", json!({"timeoutMs":timeout}).as_object().unwrap(),
+            ).unwrap();
+            assert!(matches!(find, ControlCommand::Find { timeout_ms, .. } if timeout_ms == timeout as u64));
+            for units in [1.0, 3.0, 20.0] {
+                let interact = ControlCommand::parse(
+                    "interact", json!({"units":units,"timeoutMs":timeout}).as_object().unwrap(),
+                ).unwrap();
+                assert!(matches!(
+                    interact, ControlCommand::Interact { units: actual_units, timeout_ms, .. }
+                        if actual_units == units as usize && timeout_ms == timeout as u64
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn owned_worker_protocol_preserves_unicode_and_rejects_incomplete_or_oversized_packets() {
         let request = WireRequest {
             protocol_version: PROTOCOL_VERSION,

@@ -182,9 +182,20 @@ fn bounded_integer(
     match args.get(key) {
         None => Ok(default),
         Some(value) => value
-            .as_u64()
-            .filter(|value| (min..=max).contains(value))
-            .ok_or_else(|| invalid(&format!("{key} must be an integer in {min}..={max}."))),
+            .as_f64()
+            .filter(|number| number.fract() == 0.0 && (min as f64..=max as f64).contains(number))
+            .map(|number| number as u64)
+            .ok_or_else(|| {
+                let mut error = invalid(&format!("{key} must be an integer in {min}..={max}."));
+                error.payload.insert("inputPath".to_string(), json!(format!("$.{key}")));
+                for field in [
+                    "captureAttempted", "captureProduced",
+                    "minimizedWakeAttempted", "minimizedWakeApplied",
+                ] {
+                    error.payload.insert(field.to_string(), json!(false));
+                }
+                error
+            }),
     }
 }
 
@@ -275,6 +286,64 @@ pub(crate) fn default_worker_executable() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolation_integer_settings_preserve_integral_json_and_omission_defaults() {
+        for (key, default, min, max) in [
+            ("ttlMs", 60_000, 1_000, 600_000),
+            ("memoryLimitMiB", 512, 128, 1_024),
+            ("units", 3, 1, 20),
+            ("timeoutMs", 1_000, 0, 2_000),
+        ] {
+            assert_eq!(bounded_integer(&JsonObject::new(), key, default, min, max).unwrap(), default);
+            for expected in [min, default, max] {
+                for value in [json!(expected), json!(expected as f64)] {
+                    let args = json!({key:value}).as_object().unwrap().clone();
+                    assert_eq!(
+                        bounded_integer(&args, key, default, min, max).unwrap(),
+                        expected,
+                        "{key}/{value}",
+                    );
+                }
+            }
+        }
+        let create = Request::parse(
+            json!({"action":"create","ttlMs":1_000.0,"memoryLimitMiB":128.0})
+                .as_object().unwrap(),
+        ).unwrap();
+        assert!(matches!(create, Request::Create { ttl_ms: 1_000, memory_mib: 128, .. }));
+    }
+
+    #[test]
+    fn isolation_integer_setting_failures_retain_input_path_and_no_submission() {
+        for (key, default, min, max) in [
+            ("ttlMs", 60_000, 1_000, 600_000),
+            ("memoryLimitMiB", 512, 128, 1_024),
+            ("units", 3, 1, 20),
+            ("timeoutMs", 1_000, 0, 2_000),
+        ] {
+            for value in [
+                Value::Null, json!(true), json!("1"), json!([]), json!({}),
+                json!(-1), json!(min as f64 - 0.5), json!(min as f64 + 0.5),
+                json!(max + 1), json!(u64::MAX),
+            ] {
+                let args = json!({key:value}).as_object().unwrap().clone();
+                let failure = bounded_integer(&args, key, default, min, max).unwrap_err();
+                assert_eq!(failure.code, "validation_failed");
+                assert_eq!(failure.payload["inputPath"], json!(format!("$.{key}")));
+                for field in [
+                    "requestSubmitted", "requestExecutionStarted", "captureAttempted",
+                    "captureProduced", "minimizedWakeAttempted", "minimizedWakeApplied",
+                    "dispatched", "verified",
+                ] {
+                    assert_eq!(failure.payload[field], json!(false), "{key}/{value}/{field}");
+                }
+                assert_eq!(failure.payload["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(failure.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(failure.payload["visualChangeObserved"], Value::Null);
+            }
+        }
+    }
 
     #[test]
     fn isolation_requests_validate_numbers_and_arguments_without_silent_filtering() {
