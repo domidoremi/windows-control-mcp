@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.61`。
+Cargo 工作区版本：`0.10.62`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -73,6 +73,8 @@ Cargo 工作区版本：`0.10.61`。
 - CDP `pressKey`／`hotkey` 必须保留已确认或可能已写入的按下前缀。主序列失败时仅对该前缀执行一轮逆序清理，不得释放或按下未尝试的键；未确认的抬起仍待释放，其修饰计数必须保留给后续清理事件，包括重叠左右键或重复修饰 token。清理不得继续按下、再次聚焦或采用系统输入。`cleanupAttempted`、清理原语尝试／确认、`cleanupDispatchAcknowledged`、`pendingReleaseCount` 和 `cleanupErrors` 与原始派发／错误分开报告；`pendingReleaseCount` 统计未确认抬起，不代表已知仍按住的键。确认清理后仍保持 `inputStateVerified=false`、`verified=false`；这些既有清理字段进入成功 data／evidence 及失败 evidence，MCP schema 不变。
 
 - CDP `click`、`rightClick`、`doubleClick`、`longPress`、`drag` 必须仅跟踪本动作已确认或可能写入的按钮按下、最后指针位置及 `clickCount`。左／右／中键按住掩码为 `1`／`2`／`4`，释放使用 `buttons=0`；明确的命令写入前失败不得创建待释放按钮或更新其位置。主序列失败时，使用保留位置、原按钮及 `clickCount` 至多尝试一次释放，不得继续拖拽／双击、请求聚焦或采用系统输入。既有清理字段与原始错误、主派发计数分开；`pendingReleaseCount=0` 仅表示没有未确认的释放，不表示独立验证了输入状态，仍保持 `inputStateVerified=false`、`verified=false`。时长、步数及默认按钮行为不变。
+
+- 每个 CDP WebSocket 原语在地址尝试、升级握手、命令写入、通知、分片及 Ping/Pong 间共享一个单调 2500 ms 传输截止时间。底层读写使用剩余预算，既有字节、header、frame、message 上限仍生效；底层命令写入前的截止／配置失败返回 `cdpRequestWriteAttempted=false`，已尝试写入仍允许部分派发。失败调用证据保留原始错误，并添加 `cdpCallTimeoutMs`、`cdpCallElapsedMs`、`cdpCallDeadlineExceeded`；最后一项仅记录单调截止是否到达，不认定原始错误的原因。这些字段表示失败原语，不表示整个动作／清理耗时、预期应用结果或持续会话安全；后续清理使用独立有界调用，失败的指针／键盘清理在 `cleanupErrors` 内保留自身调用字段，不覆盖主调用证据。本策略不构成调度／CPU／地址解析的硬截止，也不证明 HTTP 发现具有端到端截止时间。
 - `action.interact` 仅在完整 Provider 确认或消息序列完成后返回 `dispatched=true`，不表示应用已处理。Provider 错误可返回 `dispatched=null` 和 `partialDispatchPossible=true`；重试前必须读取目标状态。当前通用交互路由返回 `verified=false`。
 - `action.click`、`action.scroll`、可选 `action.setValue` / `action.select` 及其 UIA/DOM/CDP/Maa Provider 必须保持相同的派发与结果区分。实际动作路由为 `uia-semantic`、`dom-script`、`cdp-input` 或 `win32-bg-message`（旧版兼容适配器另报 `adapter="maa"`）。`dispatchStage` 为 `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed` 或 `acknowledged`；`dispatchPrimitiveAttempts` 统计适配器原语调用，`dispatchPrimitiveAcknowledgements` 统计确认数，两者均不验证预期结果。
 - 修改 API 调用前失败、首次 `PostMessageW` 被拒绝或 DOM 明确返回修改前失败时，输出 `dispatched=false` / `partialDispatchPossible=false`。UIA 修改调用失败、展开后查找失败或 CDP 命令写入尝试后的失败必须保留 `dispatched=null`、部分执行证据和原始错误。`cdpRequestWriteAttempted=false` 表示 CDP 命令尚未写入；JavaScript 异常保留在 `providerScriptError`。`PostMessageW` 成功仅确认进入队列。这些旧版/语义 Provider 记录最小化状态变化和会话端点观测，但不请求唤醒（`minimizedWakeAttempted=false`）。
@@ -228,6 +230,36 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.62 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- CDP WebSocket 调用现在共享一个单调传输截止时间，不再为每次读取重置固定 socket 超时。底层部分读写、地址尝试、升级握手、通知、分片及 Ping/Pong 消耗同一个 2500 ms 预算；握手写入及底层命令写入前的截止／配置失败不设置命令写入标记。原始错误、主派发计数与清理分离，失败的指针／键盘清理保留自身调用的计时字段。
+- 首个新回环夹具未将接受的 socket 切回阻塞模式，四项测试因 peer 读取错误 10035 及后续连接重置失败；本次无效夹具运行仍保留，不用作产品截止时间缺陷的证据。修正夹具明确设置阻塞模式后，core 0.10.61 的三个迟到调用均在 3505 ms 成功返回匹配结果，及时通知／分片／Pong 对照在 105 ms 通过。修正后基线为 1/4、退出 101，独立确认了共享截止时间缺失。
+- Core 0.10.62 的六项新增截止时间／证据回归通过。及时对照在 108 ms 完成，观察到五次 Pong 及预期结果 `2`；已到截止的写入案例没有底层命令写入尝试，peer 读取到无字节 EOF。四个旧语义动作及 DOM 采集在 Runtime evidence 保留失败调用指标；既有失败装配已复制 payload，无需新增 mapper／schema。窄回归的迟到调用记录如下：
+
+| 受控调用 | 调用耗时 | `cdpRequestWriteAttempted` | Peer 观察到命令 | Peer 发送匹配结果 | `cdpCallDeadlineExceeded` |
+| --- | --- | --- | --- | --- | --- |
+| 通知序列 | 2513 ms | `true` | `true` | `false` | `true` |
+| 分片及 Ping/Pong | 2510 ms | `true` | `true` | `false` | `true` |
+| 分段升级握手 | 2501 ms | `false` | `false` | `false` | `true` |
+
+- 三个迟到调用均返回 `provider_unavailable`，保留原生超时错误 10060；关闭后的 peer 错误 10053 也保留。Peer `partsSent` 分别为 4/3/4，分片 peer 观察到三次 Pong。已发送分段不证明全部被接收，已观察到命令不证明预期应用结果；新字段衡量失败原语，不表示整动作耗时或清理完成。本验收仅使用有限的自有回环夹具，不是 Chrome、browser HWND／采集或真实应用遮挡／最小化验收。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 20.94 秒内退出 0。串行 debug workspace build 在 7.74 秒内退出 0，四个实际可执行产物的 Cargo 包标识均以 `#0.10.62` 结尾。此前一次测试启动门控发现四个构建进程并阻止启动，当时没有运行测试；实际完整测试开始时可用内存为 11.10 GiB、既有项目／构建进程均为零，debug 构建门控为 8.62 GiB、两类计数均为零。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）在 123.41 秒后退出 101：core 385/390，五项真实会话保持断言失败；agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 通过，原生 stdio 明确通过六项生命周期案例。Owned-worker integration 也在最终验收收据前失败。失败保持为失败，未降低条件，也未重放实测替换结果。
+- `bg_input::live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus` 在首次点击的 `backgroundSafe=false` 处失败：`route=win32-bg-message`、`dispatched=true`、主确认数 3/3、`foregroundPreserved=true`、`cursorPreserved=false`、`verified=false`，无唤醒／状态变化；该收据没有精确光标坐标。`ocr::winrt_ocr_initializes_and_recognizes_blank_and_drawn_window_text` 已返回 `ok=true`、`route=winrt-ocr` 和可靠 WGC 采集，前台保持而光标未保持，随后会话断言失败、后续 bounds 断言未执行；这不是 OCR 初始化失败。
+- 下表独立 `GetPhysicalCursorPos` PMv2 样本使用物理像素。两项 UIA 测试已观察到原生事件、独立名称读取、原生 wait 唤醒／重查／取消及 handler 移除，但会话断言失败；三点序列的中间样本为清理前采样，不是推断出的连续轨迹。
+
+| 失败的真实测试 | 前台前 → 后 | 物理光标样本 | 最近输入 tick 样本 |
+| --- | --- | --- | --- |
+| `bg_input::live_windows11_occluded_and_minimized_acceptance_matrix` | `104402658` → `104402658` | `(1542,984)` → `(465,1307)` | `335427265` → `335427796` |
+| `uia_events::native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_result` | `49284572` → `150933804` | `(294,706)` → `(655,784)` → `(736,797)` | `335467343` → `335467687` → `335467687` |
+| `uia_events::native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session` | `150933804` → `104402658` | `(746,799)` → `(1278,721)` → `(1275,722)` | `335467703` → `335470328` → `335470343` |
+
+- 遮挡 matrix 在首次截图后失败，后续点击／最小化案例未执行。同次原始 PNG 解码为 304×232、282,112 RGBA 字节，中心 RGB `[20,200,20]`，报告尺寸一致且符合预期绿色中心。原生证据保留 `route=wgc-d3d11`、`captureReliable=true`、回读／交付完成、无唤醒／状态变化、前台保持和光标未保持。这些是目标标记／帧观测，不是新帧或严格会话验收：`frameFreshnessVerified=false`、`strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`。
+- 自有显式唤醒收据返回 `resultOk=true`，最小化状态 `true→false`，观察到 `wakeZOrderBoundary=absolute_bottom`；WGC 报告 item 尺寸非正值，明确回退 `print-window`，原始 PNG 回读／交付完成并解码为 450×275、12,420 个绿色标记像素。父级端点的前台／光标字段均为 true，更宽的独立夹具区间却记录前台 `104402658` 不变、光标 `(1280,720)→(1279,719)`、输入 tick `335474890→335474984`。Worker 原生会话样本仍未知，`backgroundSafe=false`；父级样本不得替代它们或证明持续安全。
+- 故意被拒绝的自有唤醒也将最小化状态改为 `true→false`，但保留 `wakeZOrderBoundary=unconfirmed`、`wakeZOrderAtBottom=false`、`wakeZOrderAboveShell=false` 及原始 `provider_unavailable`／唤醒错误。未尝试采集：`route=none`，采集／回读／交付标志均为 false，无 PNG，`baselineReset=true`。独立前台保持 `104402658`，光标为 `(1280,720)→(1279,719)`，tick 为 `335475046→335475062`；其严格光标断言在 `owned_worker.rs:1667` 失败。最终 `owned-worker-ipc-acceptance` ready／desktop／exit／I/O 收据未产生，不得报告通过；两份自有收据均保留新帧／严格会话／真实应用验收 false。
+- 失败后 `2026-12-13T03:17:13.3557646+09:00` 的进程采样记录可用内存 9.34 GiB、项目 target 进程零、失败集成父 PID 24372 的项目自有子进程零、构建进程零；没有终止任何进程。未发现残留不能替代缺失的生命周期／I/O 收据。光标／前台变化原因未确定，本轮不修复或覆盖 0.10.61 已记录的实测失败。
+- 文档更新后使用已核验的 0.10.62 debug dev 可执行文件串行运行只读 `workspace-check` 和 `publication-check`，两项均退出 0、`ok=true`、`issueCount=0`；没有打包、发布、创建 tag 或替换已安装 MCP。
 
 0.10.61 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
