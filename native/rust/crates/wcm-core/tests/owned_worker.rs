@@ -426,7 +426,15 @@ mod windows_test {
             executable.to_string_lossy().to_string(),
         );
         let runtime = Runtime::new(env);
-        let created = good(&runtime, json!({"action":"create","ttlMs":30_000}));
+        let created = good(
+            &runtime,
+            json!({"action":"create","ttlMs":30_000.0,"memoryLimitMiB":512.0}),
+        );
+        assert_eq!(
+            created["data"]["expiresAt"].as_i64().unwrap() - created["data"]["createdAt"].as_i64().unwrap(),
+            30_000,
+        );
+        assert_eq!(created["data"]["memoryLimitMiB"], json!(512));
         let id = created["data"]["sessionId"].as_str().unwrap().to_string();
         let blocked = call(&runtime, json!({"action":"startWorker","sessionId":id}));
         assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));

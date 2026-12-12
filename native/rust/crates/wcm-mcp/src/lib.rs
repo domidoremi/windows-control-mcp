@@ -389,6 +389,77 @@ mod tests {
     }
 
     #[test]
+    fn isolation_integer_schemas_preserve_bounds_defaults_and_integral_json() {
+        let tool = wcm_core::tool_by_name("isolation.session").unwrap();
+        for (key, min, max, default) in [
+            ("ttlMs", 1_000, 600_000, 60_000),
+            ("memoryLimitMiB", 128, 1_024, 512),
+            ("units", 1, 20, 3),
+            ("timeoutMs", 0, 2_000, 1_000),
+        ] {
+            let property = &tool.input_schema["properties"][key];
+            assert_eq!(property["type"], json!("integer"), "{key}");
+            assert_eq!(property["minimum"], json!(min), "{key}");
+            assert_eq!(property["maximum"], json!(max), "{key}");
+            assert_eq!(property["default"], json!(default), "{key}");
+            for expected in [min, default, max] {
+                for value in [json!(expected), json!(expected as f64)] {
+                    let arguments = json!({"action":"inspect",key:value});
+                    assert!(schema_validation::validate_mcp_tool_arguments(&tool, &arguments).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_integer_stdio_rejection_retains_unsubmitted_stages() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for (key, min, max) in [
+                ("ttlMs", 1_000, 600_000), ("memoryLimitMiB", 128, 1_024),
+                ("units", 1, 20), ("timeoutMs", 0, 2_000),
+            ] {
+                for value in [
+                    json!(min as f64 + 0.5), Value::Null, json!(true), json!("1"),
+                    json!([]), json!({}), json!(-1), json!(max + 1), json!(u64::MAX),
+                ] {
+                    let arguments = json!({"action":"inspect",key:value,"evidenceLevel":level});
+                    let request = json!({
+                        "jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"isolation.session","arguments":arguments},
+                    });
+                    let mut output = Vec::new();
+                    server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                    let response: Value = serde_json::from_slice(&output).unwrap();
+                    assert_eq!(response["result"]["isError"], json!(true), "{key}/{value}");
+                    let failure = &response["result"]["structuredContent"];
+                    assert_eq!(failure["error"]["code"], json!("validation_failed"));
+                    assert_eq!(failure["evidence"]["inputPath"], json!(format!("$.{key}")));
+                    assert_eq!(failure["evidence"]["route"], json!("none"));
+                    for field in [
+                        "requestSubmitted", "requestExecutionStarted", "captureAttempted",
+                        "captureProduced", "minimizedWakeAttempted", "minimizedWakeApplied",
+                        "dispatched", "verified",
+                    ] {
+                        assert_eq!(failure["evidence"][field], json!(false), "{key}/{value}/{field}");
+                    }
+                    assert_eq!(failure["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+                    assert_eq!(failure["evidence"]["dispatchPrimitiveAcknowledgements"], json!(0));
+                    assert_eq!(failure["evidence"]["visualChangeObserved"], Value::Null);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let idle = runtime.run_tool("isolation.session", &json!({"action":"inspect"}));
+            assert_eq!(idle["data"]["managerStarted"], json!(false));
+        }
+    }
+
+    #[test]
     fn uia_search_timing_survives_summary_and_standard_failure_formatting() {
         let tool = wcm_core::tool_by_name("target.resolve").unwrap();
         let timing = json!({

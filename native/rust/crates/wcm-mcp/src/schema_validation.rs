@@ -77,6 +77,23 @@ pub fn validation_failure_evidence(
         evidence.insert("verified".to_string(), json!(false));
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
+    if tool.name == "isolation.session" {
+        // Schema rejection precedes Runtime::run_tool and the manager/worker queues.
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("captureRoute".to_string(), json!("none"));
+        for field in [
+            "requestSubmitted", "requestExecutionStarted", "requestExpiredBeforeExecution",
+            "captureAttempted", "captureProduced", "minimizedWakeAttempted", "minimizedWakeApplied",
+            "desktopSwitchAttempted", "systemInputDispatched", "dispatched", "verified",
+            "observationCompleted",
+        ] {
+            evidence.insert(field.to_string(), json!(false));
+        }
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
     if tool.name == "target.resolve"
         || (tool.name == "automation.step" && issue.path == "$.resolve.timeoutMs")
     {
