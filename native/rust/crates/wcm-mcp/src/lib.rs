@@ -251,6 +251,78 @@ mod tests {
     }
 
     #[test]
+    fn observation_start_schema_preserves_integer_ttl_bounds() {
+        let tool = wcm_core::tool_by_name("observe.start").unwrap();
+        let property = &tool.input_schema["properties"]["ttlMs"];
+        assert_eq!(property["type"], json!("integer"));
+        assert_eq!(property["minimum"], json!(1000));
+        assert_eq!(property["maximum"], json!(1800000));
+        assert_eq!(property["default"], json!(300000));
+        for value in [json!(1000), json!(1000.0), json!(37500.0), json!(1800000), json!(1800000.0)] {
+            let args = json!({"ttlMs": value, "includeWindowSummary": false});
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{value}");
+        }
+        for (value, reason) in [
+            (Value::Null, "type"), (json!(true), "type"), (json!("1000"), "type"),
+            (json!(1000.5), "type"), (json!(999), "minimum"),
+            (json!(1800001), "maximum"),
+        ] {
+            let args = json!({"ttlMs": value, "includeWindowSummary": false});
+            let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
+            assert_eq!(issue.path, "$.ttlMs");
+            assert_eq!(issue.reason, reason);
+        }
+    }
+
+    #[test]
+    fn stdio_observation_start_ttl_rejection_retains_non_creation_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for value in [
+            Value::Null, json!(true), json!("1000"), json!(1000.5),
+            json!(999), json!(1800001), json!(u64::MAX),
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "observe.start", "arguments": {
+                    "ttlMs": value, "includeWindowSummary": true, "includeUiaEvents": true,
+                    "windowHandleHash": "must-not-be-used", "evidenceLevel": "standard",
+                }},
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], json!("validation_failed"), "{value}");
+            assert_eq!(failure["evidence"]["inputPath"], json!("$.ttlMs"));
+            for key in [
+                "sessionStored", "windowEnumerationAttempted", "nativeUiaSubscriptionAttempted",
+                "captureAttempted", "captureProduced", "dispatched", "verified",
+            ] {
+                assert_eq!(failure["evidence"][key], json!(false), "{value}/{key}");
+            }
+        }
+        for value in [json!(1000), json!(1000.0)] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "observe.start", "arguments": {
+                    "ttlMs": value, "includeWindowSummary": false, "includeUiaEvents": false,
+                    "evidenceLevel": "standard",
+                }},
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            let started = &response["result"]["structuredContent"];
+            assert_eq!(started["ok"], json!(true), "{started}");
+            assert_eq!(started["data"]["ttlMs"], json!(1000));
+            let session_id = started["data"]["sessionId"].as_str().unwrap();
+            let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
+            assert_eq!(stopped["data"]["stopped"], json!(true));
+        }
+    }
+
+    #[test]
     fn stdio_wait_rejects_fractional_integer_settings_before_runtime() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
