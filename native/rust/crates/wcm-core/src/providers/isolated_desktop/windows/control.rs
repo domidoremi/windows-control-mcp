@@ -536,6 +536,10 @@ fn finish_worker_reply(
     data.insert("route".to_string(), json!("win32-owned-desktop-worker"));
     data.insert("workerRequestSubmitted".to_string(), json!(true));
     data.insert("workerRequestCompleted".to_string(), json!(true));
+    if capturing {
+        // The exchange validated a matching reply, not the expected application result.
+        data.insert("workerCaptureObservationStage".to_string(), json!("reply_received"));
+    }
     data.insert("workerResult".to_string(), json!(reply.data));
     crate::providers::screenshot::copy_native_capture_evidence(&reply.data, &mut data);
     for key in [
@@ -1300,6 +1304,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_non_capture_reply_does_not_claim_capture_stage() {
+        let data = finish_worker_reply(
+            JsonObject::new(),
+            WireReply {
+                protocol_version: PROTOCOL_VERSION, request_id: "controlled".to_string(),
+                data: json!({"verified":true}).as_object().unwrap().clone(), error: None,
+            },
+            false,
+        ).unwrap();
+        assert_eq!(data["workerRequestSubmitted"], json!(true));
+        assert_eq!(data["workerRequestCompleted"], json!(true));
+        assert!(!data.contains_key("workerCaptureObservationStage"));
+        assert_eq!(data["verified"], json!(false));
+    }
+
+    #[test]
     fn worker_capture_reply_preserves_native_evidence_on_success_and_late_failure() {
         for code in [None, Some("budget_exceeded"), Some("png_encode_failed"), Some("wgc_cleanup_failed")] {
             let native = json!({
@@ -1366,6 +1386,7 @@ mod tests {
             assert_eq!(data["workerNativeRoute"], json!("wgc"));
             assert_eq!(data["workerRequestSubmitted"], json!(true));
             assert_eq!(data["workerRequestCompleted"], json!(true));
+            assert_eq!(data["workerCaptureObservationStage"], json!("reply_received"));
             assert_eq!(data["workerBackgroundSafe"], json!(false));
             assert_eq!(data["workerSessionObservationReason"], json!("worker_sample"));
             assert_eq!(data["foregroundPreserved"], json!(true));
