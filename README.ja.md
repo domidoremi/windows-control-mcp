@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.63`。
+Cargo ワークスペースのバージョン: `0.10.64`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -66,7 +66,8 @@ Cargo ワークスペースのバージョン: `0.10.63`。
 - テンプレート失敗は `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）、`templatePngByteBudget` を保持します。`templatePngFileBytesReported` は metadata のスナップショットで、超過時の `templatePngBytesRead` は有界の前置部分であり、ファイル全体のサイズではありません。ファイル進捗は `templatePngReadAttempted` / `templatePngReadCompleted`、Base64 は `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded`、`templatePngDecodeCompleted` を使用し、不明な復号量は `null` です。Base64 完了は PNG 画素を検証しません。`templatePngValidationAttempted` は入力拒否と PNG 検証を区別し、PNG エラーの元のコード、メッセージ、画素面予算を保持します。入力失敗は対象取得前（`captureAttempted=false`、`verified=false`）で、入力修復の案内を返し、取得の再実行や入力 fallback を行いません。
 - PNG 復号平面の予算エラーは `pngFrameDecoded`、`pngStreamEndValidated` を保持し、`pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false` を返します。RGBA 入力は復号バッファを再利用し、二つ目の面をコピーしません。上限はこれらの個別管理面だけに適用し、プロセス総メモリ、復号器内部、圧縮 CDP データ、GPU メモリ、後続アニメーションフレームを制限しません。DOM 取得は `captureStage="png_validation"` で元の予算コード、メッセージ、フィールドを保持し、ディレクトリ/ファイル出力、取得の再実行、入力 fallback を行いません。
 - DOM 出力ディレクトリの作成失敗を無視してはなりません。`captureOutputDirectoryAttempted/Completed` と `captureOutputWriteAttempted` は API の進捗で、書込み完了だけが `captureOutputCompleted=true` とファイル `bytes` を設定します。失敗は元のコード/メッセージ、`captureError`、段階別 `degradedReason`、実際の `route="dom"`、復号した寸法/PNG bytes を保持し、`captureReliable=false` を返します。書込み失敗は残存ファイル bytes を証明しません。取得の再実行やウィンドウ/システム入力への切替を行わず、MCP 証拠は画素を重複せず取得/インライン段階を保持します。
-- `Content-Length` 付き CDP HTTP 応答は宣言した本文 bytes の読取り後に完了し、peer の閉鎖を待ってはなりません。ヘッダーと本文は既存 16 MiB 応答予算を共有します。不正/競合する長さ、本文欠落と予算超過宣言は `provider_unavailable` を返し、操作や取得の fallback を開始してはなりません。長さなし/既存 chunked 応答は EOF 読取りと既存復号を保持します。HTTP 完了はアプリ結果、取得やセッション安全の検証ではありません。
+- `Content-Length` 付き CDP HTTP 応答は宣言した本文 bytes の読取り後に完了し、peer の閉鎖を待ってはなりません。ヘッダーと本文は既存 16 MiB 応答予算を共有します。不正/競合する長さ、本文欠落と予算超過宣言は `provider_unavailable` を返し、操作や取得の fallback を開始してはなりません。宣言長と chunked framing の両方がない応答だけが EOF 読取りを保持します。HTTP 完了はアプリ結果、取得やセッション安全の検証ではありません。
+- Chunked CDP HTTP 本文は零サイズ chunk と最終 trailer 空行で完了し、TCP EOF を待ってはなりません。サイズ行、extension、data、framing CRLF、trailer は header 控除後の encoded-body 残り予算を共有し、超予算 chunk 宣言は data 確保／読取り前に失敗します。Data bytes を再構成後に UTF-8 復号し、chunk 間で分割された文字を保持します。Framing CRLF 欠落、data／trailer 切断、不正 UTF-8 は `provider_unavailable` を返し、原生 read エラーと既存 HTTP GET deadline field を保持します。Chunk／trailer 完了と JSON parse はアプリや session 安全結果を置換してはなりません。
 - DOM/CDP キーボード操作（`typeText`、`pressKey`、`hotkey`）はフォーカス要求前に必須引数を検証します。一回の値返却 `Runtime.evaluate` で selector/text/role を再照合し、選択要素の `focus({preventScroll:true})` を呼び、`document.activeElement` を確認してから `Input.*` を送ります。`domFocusRequestAttempted` は評価試行、`domFocusResultReceived` は成功したプロトコル結果（スクリプト例外を含む）、`domFocusCallAttempted` は既知の JavaScript フォーカス呼出し、`domTargetFocused` は対象一致のサンプル、`domFocusChanged` はアクティブ要素の端点比較を記録します。不明な観測は `null` を保持します。対象欠落/フォーカス不可、フォーカス転送、不正/不明な応答はキーボード原語を阻止し、元のエラーを保持します。click やシステム入力へ fallback しません。フォーカス確認後の入力失敗は部分/未確認送信を保持し、ゼロ送信と報告してはなりません。サンプルと後続 CDP 入力は原子的ではなく、永続的ノード同一性や編集/ショートカット結果を証明しません。操作は `verified=false` を保持し、独立した状態読取りを必要とします。
 - DOM/CDP `pressKey` と `hotkey` は focus 要求前に完全なキー一覧を変換します。有界 Windows キー名語彙は正規 DOM `key`、物理 `code`、Windows/native 仮想キーコードと左右 `location` を供給します。非対応名、非文字列／空の配列要素は focus／入力前に `validation_failed` を返し、不正要素を黙って除去してはなりません。修飾ビットは要求 prefix と逆順解放に従い、四つの計数が左右重複／同一 token を保持して prefix の再走査を避けます。対応済み印字 ASCII と Enter は text を持つ `keyDown` を使い、Shift は固定 US 位置で key と text を調整し、`unmodifiedText` は Shift を保持します。Ctrl／Alt／Meta 組合せと非印字キーは `rawKeyDown` のままで、`keyUp` は text を持ちません。現在のキー配列、CapsLock 状態、IME は検出せず、任意 Unicode 挿入は `typeText` を使います。応答、キー metadata、focus 採取は期待する編集／ショートカット結果や連続 session 安全を検証しません。
 - Hotkey combo 解析は trim 済みの全 `+` 分割片を保持します。DOM/CDP と Win32 背景 `action.interact` は focus／wake 前の完全キー検証で空片を拒否します。Win32 背景 `keys` は空でない文字列の配列を要求し、不正要素を除去せず、不正な `keys` から `combo` に fallback しません。検証は `validation_failed` を返し、keyboard 送出、取得、wake を試みません。結果 field と tool schema は変えません。
@@ -231,6 +232,39 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.64 作業記録：
+
+- Chunked HTTP は既存 deadline-aware reader から有界 framing と data を直接読み、peer 閉鎖を待たず、encoded chunks を再構成前に lossy UTF-8 変換しません。Extension／trailer の互換経路を保持しますが、最終 trailer 空行は必須です。Content-Length／EOF framing、共有 request deadline、元エラーと MCP schema は不変で、依存追加はありません。
+- 有効な core 0.10.63 baseline は新規 network 四ケースすべて失敗し、17.36 秒後に終了 101、開始時は空き 8.34 GiB、project／build process 零でした。有界の自有 peer は GET を独立観測し、設定 bytes 全 write と peer エラーなしを確認しました。Keep-alive peer は client 返却後の release 送信でのみ閉じました。
+
+| Chunked fixture | Encoded reply bytes | 0.10.63 結果 | 0.10.64 結果 |
+| --- | --- | --- | --- |
+| ASCII、peer を開いたまま保持 | 116 | 509 ms 後に原生 timeout 10060 | 2 ms 後に期待 JSON |
+| UTF-8 の単 byte chunks | 592 | 2 ms 後に trailing-CRLF 形式エラー | 2 ms 後に期待 Unicode JSON |
+| UTF-8、keep-alive、trailer | 613 | 511 ms 後に原生 timeout 10060 | 2 ms 後に期待 Unicode JSON |
+| 最終 trailer 空行欠落 | — | 誤って `{"ok":true}` を返却 | 本文切断失敗、deadline 未到達 |
+
+- 修正後の `--lib http_` 回帰は 18/18 合格、39.66 秒後に終了 0、開始時は空き 8.43 GiB、両 process 計数零でした。新規七ケースは正確な encoded-body 予算／一 byte 不足拒否、data read 前の超予算宣言拒否（Cursor position 4）、data 切断 read 失敗保持（position 5）を含めすべて合格しました。完全 network reply は `configuredReplyFullySent=true`、GET 観測、peer エラーなしを保持し、keep-alive 二ケースは client release 送信／観測済みです。Write 観測だけは client 全受信を証明せず、返却 JSON は fixture 期待値と独立比較しました。
+- 既存の遅延 HTTP deadline ケースは 512–515 ms で失敗し、元 timeout 10060、write 試行済み、deadline 超過を保持しました。適時 header／Content-Length／chunked／EOF 対照は 107/105/105/105 ms で合格しました。零予算ケースに接続や GET write はなく、Runtime HTTP-500 ケースは元エラーと HTTP 専用 field を保持し、WebSocket dispatch field を追加しません。これらの HTTP fixture はアプリ操作、browser HWND 取得、原生 wake、厳密 foreground／cursor 受入れを実行しません。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 17.04 秒後に終了 0、開始時は空き 8.76 GiB、project／build process 零でした。
+- 完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）は 127.61 秒後に終了 101、開始時は空き 8.74 GiB、両 process 計数零でした。Core 400/404、実際の四失敗は以下の通りで、捕捉済み予定 unwind／poison panic は追加失敗ではありません。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 は合格しました。Owned-worker target は最終 receipt を生成して完了し、原生 stdio は六寿命ケース合格を明示しました。Assertion 緩和や失敗置換の原生 replay はありません。
+
+| 失敗した原生 test | 前景 endpoint | 物理 cursor sample | 最終入力 tick |
+| --- | --- | --- | --- |
+| 背景 mouse／keyboard／WGC test、`bg_input.rs:1918` | `35526510` 保持 | `(263,594)` → `(262,594)` | この失敗点に記録なし |
+| 遮蔽／最小化 matrix、`bg_input.rs:2683` | `35526510` 保持 | `(270,589)` → `(521,709)` | `339431593` → `339432062` |
+| 所有 native-control probe、`control_tests.rs:289` | `104402658` 保持 | `(1279,720)` → `(1279,719)` | 記録なし |
+| Native UIA wait、`uia_events_live_tests.rs:687` | `104402658` 保持 | `(1279,720)` → `(1279,719)` → `(1280,719)` | `339476046` → `339479687` → `339479687` |
+
+- 最初の失敗は client point `(40000,50)` が message の符号付き 16-bit 座標外で拒否された後です。`validation_failed`、`before_dispatch`、原語試行／確認零、wake／fallback なし、`dispatched=false` を保持しました。Provider 自身の sample は前景／cursor 保持と `backgroundSafe=true` を報告しましたが、独立した外側 session assertion は失敗し、後続 capture assertion は未実行です。Matrix は最初の遮蔽 capture 後に失敗し、後続 click／最小化ケースは未実行です。同じ PNG は 304×232、282,112 RGBA bytes、中心 RGB `[20,200,20]` に decode され、期待 target 中心と報告寸法が一致しました。WGC readback／delivery は完了し、wake／状態変化はありませんが、原生と独立 cursor 保持は false、freshness／厳密 session／実アプリ受入れも false です。
+- Native UIA provider ケースは合格し、前景 `104402658`、cursor `(1279,720)`、入力 tick `339476046` が二つの清理 endpoint で保持されました。Property event、独立した期待 name read、handler 除去を観測しました。Native wait は matched wakeup／periodic recheck／unrelated wakeup 各一回、stop／TTL 取消と handler 除去を観測後、session assertion に失敗しました。この合格は過去の session 失敗の修復や連続安全を証明しません。
+- Native-control は fixture の期待 title、visual change、`expectedMarkerResultVerified=true` を観測し、`InvokePattern.Invoke` は `uia-semantic`、dispatch／確認済み、`verified=false` を返しました。両 capture は WGC item 非正寸法後に信頼できる `print-window` を使い、`productionIsolatedProxyExercised=false`、厳密 session／実アプリ受入れも false です。清理は `closed=true`、Job 活動 process 零、desktop handle 閉鎖を報告し、desktop object 破棄は未知です。
+- 所有 explicit wake は最小化 `true→false` と `wakeZOrderBoundary=absolute_bottom` を観測しました。WGC 非正寸法後に PrintWindow readback／delivery と同 reply PNG decode が完了し、450×275、緑 12,420 pixel でした。意図的拒否 wake も最小化 `true→false` を変え、元 `provider_unavailable`／wake エラーと未確認 Z-order 境界を保持し、capture は行いませんでした（`route=none`、全 capture stage false、PNG なし、`baselineReset=true`）。両独立 sample は前景 `104402658`、cursor `(1280,720)`、tick `339482468` を保持しました。Worker 原生 session sample は未知、`backgroundSafe=false` で、どちらも freshness／厳密 session／実アプリ受入れを確立しません。
+- 最終 `owned-worker-ipc-acceptance` receipt は ready、所有 desktop 身元、期待 title／marker、Worker exit、I/O release を独立記録しました。前景 `104402658` と cursor `(1280,720)` は保持されました。Interaction は dispatch 済みで visual change を観測しましたが、`providerVerified=false`、`workerSessionObservation=user_session_observation_unavailable`、system input／desktop switch なし、厳密 session／実アプリ flag は false です。Capture は PrintWindow で、WGC 受入れ合格ではありません。失敗ケースの cursor 変化原因は未確定です。
+- 最初の debug-build resource gate は空き 5.75 GiB、既存 build process 二件、project target process 零を記録して起動を阻止し、process の起動／終了は行いませんでした。
+- 証拠確認後の build gate は空き 9.20 GiB、両 process 計数零で通過しました。直列 debug workspace build は 4.98 秒後に終了 0、実 executable 四 artifact が存在し、Cargo package ID はすべて `#0.10.64` で終わりました。Lockfile は五 workspace version 更新だけで、packaging、release、tag 作成、インストール済み MCP 置換はありません。
+- 文書更新後、確認済み debug dev executable で只読 `workspace-check` と `publication-check` を直列実行し、両方終了 0、`ok=true`、`issueCount=0` でした。最終 `2026-12-13T04:25:04.7315983+09:00` の process sample は空き 8.11 GiB、project target／build process 零、process 終了なしを記録しました。これらの検査は失敗した原生 session 受入れを置換しません。
 
 2026-12-13（Asia/Tokyo）の 0.10.63 作業記録：
 

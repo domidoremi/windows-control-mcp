@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.63`。
+Cargo 工作区版本：`0.10.64`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -66,7 +66,8 @@ Cargo 工作区版本：`0.10.63`。
 - 模板失败保留 `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）及 `templatePngByteBudget`。`templatePngFileBytesReported` 是 metadata 快照；超限 `templatePngBytesRead` 是有界前缀，不是文件总大小。文件进度使用 `templatePngReadAttempted`／`templatePngReadCompleted`；Base64 使用 `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded` 与 `templatePngDecodeCompleted`，未知解码计数为 `null`。Base64 完成不证明 PNG 像素有效。`templatePngValidationAttempted` 区分输入拒绝与 PNG 校验；PNG 错误保留原始代码、消息和平面预算字段。输入失败发生在目标捕获前（`captureAttempted=false`、`verified=false`），返回输入修复提示，不重放捕获或回退输入路由。
 - PNG 解码平面预算错误保留 `pngFrameDecoded`、`pngStreamEndValidated`，并返回 `pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false`。RGBA 输入复用解码缓冲，不复制第二幅平面。上限只约束这两类独立管理的平面，不限制进程总内存、解码器内部、压缩 CDP 数据、GPU 内存或后续动画帧。DOM 捕获在 `captureStage="png_validation"` 保留原预算错误码、消息及字段，不创建目录／写文件，不重放捕获或切换输入路由。
 - DOM 创建输出目录的错误不得忽略。`captureOutputDirectoryAttempted/Completed` 与 `captureOutputWriteAttempted` 描述 API 进度；只有写入完成才设置 `captureOutputCompleted=true` 和文件 `bytes`。失败保留原始代码／消息、`captureError`、分阶段的 `degradedReason`、实际 `route="dom"`、已解码尺寸与 PNG 字节数，并返回 `captureReliable=false`。写入失败不证明文件残留字节数。不得重放捕获或改用窗口／系统输入。MCP 证据保留捕获及内联阶段，不重复像素。
-- 带 `Content-Length` 的 CDP HTTP 响应必须在读取声明的正文字节后完成，不等待对端关闭连接；头部与正文共用既有 16 MiB 响应预算。非法／冲突长度、正文截断及超预算声明返回 `provider_unavailable`，不得触发操作或捕获回退。无长度及既有 chunked 响应保留按 EOF 读取和现有解码。HTTP 响应完成不建立应用结果、捕获或会话安全验证。
+- 带 `Content-Length` 的 CDP HTTP 响应必须在读取声明的正文字节后完成，不等待对端关闭连接；头部与正文共用既有 16 MiB 响应预算。非法／冲突长度、正文截断及超预算声明返回 `provider_unavailable`，不得触发操作或捕获回退。仅无声明长度且无 chunked framing 的响应保留按 EOF 读取。HTTP 响应完成不建立应用结果、捕获或会话安全验证。
+- Chunked CDP HTTP 正文必须在零大小 chunk 及最终 trailer 空行后完成，不等待 TCP EOF。大小行、extension、data、framing CRLF 及 trailer 共用扣除头部后的 encoded-body 剩余预算；超预算 chunk 声明在分配／读取 data 前失败。Data 字节重组后再解码 UTF-8，支持字符跨 chunk 拆分。缺少 framing CRLF、data／trailer 截断及非法 UTF-8 返回 `provider_unavailable`，保留原生读取错误和既有 HTTP GET 截止字段。Chunk／trailer 完成及 JSON 解析不得替代应用或会话安全结果。
 - DOM/CDP 键盘动作（`typeText`、`pressKey`、`hotkey`）必须在请求聚焦前校验必需参数。单次按值返回的 `Runtime.evaluate` 重新匹配 selector/text/role，调用选中元素的 `focus({preventScroll:true})` 并读取 `document.activeElement`，确认后才发送 `Input.*`。`domFocusRequestAttempted` 记录求值尝试，`domFocusResultReceived` 记录成功协议结果（可含脚本异常），`domFocusCallAttempted` 记录已知 JavaScript 聚焦调用，`domTargetFocused` 记录目标聚焦采样，`domFocusChanged` 比较活动元素端点；未知观测保持 `null`。目标缺失／不可聚焦、焦点重定向及非法／未知聚焦结果必须阻止键盘原语并保留错误，不回退点击或系统输入。聚焦确认后输入失败保持部分／未确认派发，不得报告零派发。采样与后续 CDP 输入不是原子操作，不证明节点身份持续不变或编辑／快捷键结果；动作保持 `verified=false`，必须独立读回状态。
 - DOM/CDP `pressKey`、`hotkey` 必须在请求聚焦前映射完整键列表。有界 Windows 键名词表提供规范 DOM `key`、物理 `code`、Windows／native 虚拟键码和左右 `location`。不支持的键名及非字符串／空数组成员在聚焦或输入前返回 `validation_failed`，不得静默丢弃非法成员。修饰位跟随请求前缀及逆序释放；四组计数保留重叠左右键或重复 token，不重新扫描前缀。已映射可打印 ASCII 与 Enter 使用携带文本的 `keyDown`，Shift 按固定 US 键位调整 key 及文本，`unmodifiedText` 保留 Shift。Ctrl／Alt／Meta 组合及非打印键保持 `rawKeyDown`，`keyUp` 不得携带文本。本路径不检测当前键盘布局、CapsLock 状态或 IME；任意 Unicode 插入使用 `typeText`。确认、键元数据及聚焦采样不验证预期编辑／快捷键结果或持续会话安全。
 - Hotkey combo 解析保留每个经 trim 的 `+` 分隔片段。DOM/CDP 及 Win32 后台 `action.interact` 必须在聚焦或唤醒前通过完整键列表校验拒绝空片段。Win32 后台 `keys` 必须为非空字符串数组，不得丢弃非法成员，提供了非法 `keys` 时不得回退到 `combo`。校验返回 `validation_failed`，不尝试键盘派发、捕获或唤醒，结果字段及工具 schema 不变。
@@ -231,6 +232,39 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.64 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- Chunked HTTP 直接从既有 deadline-aware reader 读取有界 framing 和 data，不再等待对端关闭，也不在重组前对 encoded chunks 使用 lossy UTF-8 转换。Extension／trailer 保留兼容路径，但必须读取最终 trailer 空行。Content-Length／EOF framing、共享请求截止、原始错误及 MCP schema 不变，无新增依赖。
+- 有效的 core 0.10.63 基线在四项新网络案例全部失败，17.36 秒后退出 101，开始时可用内存 8.34 GiB、项目／构建进程均为零。有限自有 peer 独立观察到 GET，确认配置字节全部写入且无 peer 错误；keep-alive peer 仅在客户端返回并发送 release 后关闭。
+
+| Chunked 夹具 | Encoded reply 字节 | 0.10.63 结果 | 0.10.64 结果 |
+| --- | --- | --- | --- |
+| ASCII、peer 保持打开 | 116 | 509 ms 后原生 timeout 10060 | 2 ms 后预期 JSON |
+| UTF-8 单字节 chunks | 592 | 2 ms 后 trailing-CRLF 格式错误 | 2 ms 后预期 Unicode JSON |
+| UTF-8、keep-alive 及 trailer | 613 | 511 ms 后原生 timeout 10060 | 2 ms 后预期 Unicode JSON |
+| 缺少最终 trailer 空行 | — | 错误返回 `{"ok":true}` | 正文截断失败、未到截止 |
+
+- 修复后 `--lib http_` 回归 18/18 通过，39.66 秒后退出 0，开始时为 8.43 GiB、两类进程均为零。七项新案例全部通过，包括精确 encoded-body 预算／少一字节拒绝、超预算声明在 data 读取前拒绝（Cursor position 4），以及保留 data 截断读取失败（position 5）。完整网络回复保留 `configuredReplyFullySent=true`、GET 已观察到及无 peer 错误，两项 keep-alive 案例均记录 client release 已发送／观察到。写入观测本身不证明客户端完整接收；返回 JSON 另行与夹具预期值比较。
+- 既有迟到 HTTP 截止案例在 512–515 ms 失败，保留原生 timeout 10060、写入已尝试及已到截止。及时 header／Content-Length／chunked／EOF 对照在 107/105/105/105 ms 通过。零预算案例无连接或 GET 写入，Runtime HTTP-500 案例保留原始错误及 HTTP 专用字段，不添加 WebSocket dispatch 字段。这些 HTTP 夹具不执行应用交互、浏览器 HWND 捕获、原生唤醒或严格前台／光标验收。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 17.04 秒后退出 0，开始时为 8.76 GiB、项目／构建进程均为零。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）在 127.61 秒后退出 101，开始时为 8.74 GiB、两类进程均为零。Core 400/404，四项实际失败如下；已捕获的预期 unwind／poison panic 不计为额外失败。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 通过。Owned-worker target 完成并产生最终收据，原生 stdio 明确通过六项生命周期案例；未降低断言，未重放原生案例替换失败。
+
+| 失败的原生测试 | 前台端点 | 物理光标样本 | 最近输入 tick |
+| --- | --- | --- | --- |
+| 后台鼠标／键盘／WGC 测试，`bg_input.rs:1918` | `35526510` 保持 | `(263,594)` → `(262,594)` | 该失败点未记录 |
+| 遮挡／最小化 matrix，`bg_input.rs:2683` | `35526510` 保持 | `(270,589)` → `(521,709)` | `339431593` → `339432062` |
+| 自有 native-control probe，`control_tests.rs:289` | `104402658` 保持 | `(1279,720)` → `(1279,719)` | 未记录 |
+| Native UIA wait，`uia_events_live_tests.rs:687` | `104402658` 保持 | `(1279,720)` → `(1279,719)` → `(1280,719)` | `339476046` → `339479687` → `339479687` |
+
+- 首项失败发生在 client point `(40000,50)` 超出消息有符号 16-bit 坐标被拒绝后：保留 `validation_failed`、`before_dispatch`、原语尝试／确认零、无唤醒／回退及 `dispatched=false`。Provider 自身采样报告前台／光标保持和 `backgroundSafe=true`，独立外围会话断言仍失败，后续采集断言未执行。Matrix 在首次遮挡采集后失败，后续点击／最小化案例未执行。同次 PNG 解码为 304×232、282,112 RGBA 字节、中心 RGB `[20,200,20]`，预期目标中心及报告尺寸一致；WGC 回读／交付完成，无唤醒或状态变化，但原生及独立光标保持均为 false，新帧／严格会话／真实应用验收仍为 false。
+- Native UIA provider 案例通过：前台 `104402658`、光标 `(1279,720)` 和输入 tick `339476046` 在两个清理端点均保持，观察到属性事件、独立读取预期名称并移除 handler。Native wait 观察到匹配唤醒／周期重查／无关唤醒各一次、stop／TTL 取消及 handler 移除，随后会话断言失败。该通过不修复此前会话失败，也不证明持续安全。
+- Native-control 观察到夹具预期标题、视觉变化及 `expectedMarkerResultVerified=true`；`InvokePattern.Invoke` 返回 `uia-semantic`、已 dispatch／确认、`verified=false`。两次采集均在 WGC item 尺寸非正值后使用可靠 `print-window`，`productionIsolatedProxyExercised=false`，严格会话／真实应用验收仍为 false。清理报告 `closed=true`、Job 活动进程零及 desktop handle 已关闭，desktop object 是否销毁未知。
+- 自有显式唤醒观察到最小化 `true→false` 及 `wakeZOrderBoundary=absolute_bottom`；WGC 尺寸非正值后，PrintWindow 回读／交付及同回复 PNG 解码完成，尺寸 450×275、12,420 个绿色像素。故意被拒绝的唤醒也改变最小化 `true→false`，保留原始 `provider_unavailable`／wake 错误及未确认 Z-order 边界，没有采集（`route=none`、全部采集阶段 false、无 PNG、`baselineReset=true`）。两份独立样本均保持前台 `104402658`、光标 `(1280,720)` 和 tick `339482468`；Worker 原生会话样本仍未知，`backgroundSafe=false`。两项唤醒均不建立新帧、严格会话或真实应用验收。
+- 最终 `owned-worker-ipc-acceptance` 收据独立记录 ready、自有桌面身份、预期标题／marker、Worker exit 及 I/O release；前台 `104402658`、光标 `(1280,720)` 保持。交互已 dispatch 且观察到视觉变化，但 `providerVerified=false`、`workerSessionObservation=user_session_observation_unavailable`，无 system input／desktop switch，严格会话／真实应用标志仍为 false；采集使用 PrintWindow，不作为 WGC 验收通过。失败案例中的光标变化原因仍未确定。
+- 初始 debug-build 资源门控记录可用 5.75 GiB、两个既有构建进程、项目 target 进程零，阻止构建启动，没有启动或终止进程。
+- 证据复核后，构建门控以 9.20 GiB 可用内存及两类进程均零通过；串行 debug workspace build 在 4.98 秒后退出 0，四个实际可执行产物均存在且 Cargo package ID 以 `#0.10.64` 结尾。锁文件仅更新五个 workspace 版本，没有打包、发布、创建 tag 或替换已安装 MCP。
+- 文档更新后，已核验的 debug dev 可执行文件串行运行只读 `workspace-check` 和 `publication-check`，两项均退出 0、`ok=true`、`issueCount=0`。最后 `2026-12-13T04:25:04.7315983+09:00` 的进程采样记录可用内存 8.11 GiB、项目 target／构建进程均为零，没有终止进程；这些检查不替代失败的原生会话验收。
 
 0.10.63 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
