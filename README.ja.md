@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.39`。
+Cargo ワークスペースのバージョン: `0.10.40`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -211,7 +211,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 受け入れ基準
 
-2026-12-12（Asia/Tokyo）の 0.10.39 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+2026-12-12（Asia/Tokyo）の 0.10.40 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- Workspace/all-targets Clippy（`-D warnings`）と debug workspace build は `-j 1` で合格しました。`workspace-check` と `publication-check` は `issueCount=0`、Cargo は五 package の lockfile バージョンを同期しました。パッケージ化/公開は行っていません。
+- 読取り専用カーソル/host DPI 対照を追加しました。先の focused run は `1/1` 合格：16 三点組、32 正規化端点、異なる正規化点 `(1130,715)`/`(1129,716)` の二点、隣接端点列の変化は一回です。各三点内のカーソル変化は 0、前景保持は全 16 組、last-input ticks 変化は 0 でした。この ticks 比較は各三点内だけを対象とし、列全体の入力不在を証明しません。raw host 座標は全 16 組で正規化座標と異なり、raw 例 `(904,572)` を物理ピクセルとして扱ってはなりません。context 読戻し/復元は合格し、入力送信、window 操作、取得、UIA 呼出しはありません。元の厳密な session assertion と production 取得は未変更で、診断合格は原因や修復を確定しません。
+- 完全直列 workspace run は exit 101：core `328/331`（原生失敗三件）、MCP `26/26`、agent `8/8`、dev `4/4`、smoke `18/18`。Owned-worker IPC は今回最終受入れ記録まで到達し、制御 MCP stdio lifecycle 六件は合格しました。合格化のための原生再試行や元 assertion の緩和は行っていません。
+- 背景 message case は後続取得に到達し、`bg_input.rs:2336` の session assertion で失敗しました。カーソルは前 `(1130,716)`、後 `(1130,715)`、last-input ticks は `277366609` から `277367234` です。遮蔽/最小化 matrix は `bg_input.rs:2602`、対象ピクセル復号前に失敗しました。前 `(1130,715)`、後 `(1130,716)`、ticks `277367234` から `277367531` です。両方で前景 `10617728` は保持され、matrix は最小化段階に到達していません。message/API 確認や取得返却を期待結果、厳密 session、最小化新フレーム受入れとして扱ってはなりません。
+- 所有 desktop 原生 probe は `PrintWindow` と確認済み UIA Invoke で期待タイトルと赤/緑 marker 各 12,599 pixels を独立検証し、Provider `verified=false`、清理は closed/Job 活動 process 0 を記録しました。最終 `control_tests.rs:289` カーソル assertion は前 `(1130,716)`、後 `(1129,715)` で失敗し、前景は保持されました。原生 UIA property event/Name 読戻しと native-wait は今回合格しましたが、以前の失敗の原因/修復や原生 hard cancel を証明しません。
+- IPC 安定フレームの原始 PNG 二枚は `450×275`/495,000 RGBA bytes、hash は共に `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` です。raw bytes は一致し、RGB 閾値 1 と alpha 差異は 0、変更 bounds/最初の pixel は null、原生 unchanged-frame flag は一致しました。両 `PrintWindow` の親前景/カーソル比較は true ですが、Worker sample は未知で `workerBackgroundSafe=false`、`backgroundSafe=false`、Provider `verified=false` を保持しました。新鮮度や過去 hash 変化の原因は検証しません。
+- Owned-worker IPC の最終親端点は両方 `(1130,715)`、前景は両方 `10617728` で、期待タイトルと赤/緑 marker は独立検証し、Worker exit/I/O release は観測しました。read-only 拒否は零送信、値/ListBox `[2,2]` 保持、RGBA 一致、前後 hash `ed4ed0a35bed88419aa22678853c3d923641d8ca616c5d76c35bb1dd2dc15462`、RGB 差異 0、null bounds を保持しました。semantic scroll は二試行/確認と ListBox `0→2` の期待方向を独立検証し、production `verified=false` です。未知 Worker 安全性は引き続き `backgroundSafe=true` を禁止します。`systemInputDispatched=false`、`desktopSwitchAttempted=false`、厳密 session/実 app 受入れ false を保持しなければなりません。
+- 隔離 wake は今回対象を復元し absolute bottom を独立確認しましたが、`wakeForegroundPreserved=null` は引き続き取得を阻止しました。`captureAttempted=false`、`captureProduced=false`、`windowStateChanged=true` です。意図的な非 bottom 配置は降序確認、bottom 読戻し失敗、状態変化を保持しました。後続独立取得は新 baseline を設定し marker を検証しましたが、対象が最小化を維持した新フレームを証明しません。
+- Core smoke `11/11` は明示 debug `--server-bin`、実バージョン 0.10.40 で合格し、`limit:5.0` の予算/count 5、切詰め/未完了列挙、invalid limit の未列挙/取得/送信/検証証拠を保持しました。
+- Win32 smoke `13/13` の機能検査は実バージョン 0.10.40 で合格しました。対象限定 WGC 二フレームは `432×266`、各 459,648 RGBA bytes/67,108,864-byte 予算で、独立復号 marker 寸法は frame metadata と一致し、前後各 33 共有 data/evidence 項目は独立一致しました。UIA Invoke は一試行/確認、`dispatched=true`、production `verified=false`、`visualChangeObserved=null` を保持し、新 Name `Smoke Invoked` と 5,329-pixel の青から緑への変化は合成期待結果を独立検証しました。今回両取得/Invoke の前景/カーソル/安全比較は true、window 状態変化はありませんが、端点合格は連続保持、実 app 互換、0.10.39 の unsafe 後取得の修復を証明しません。PrintWindow fallback は false、各清理は五試行/確認、`resourceReleaseVerified=false` です。
+- Core MCP は自然 exit 0、Win32 MCP は termination 試行/確認と exit 0、fixture は termination 確認と exit 1 を観測しました。各 exit/I/O release は観測し、PID 52684、18004、2824、PNG 二枚と所有 runtime の不在を独立確認しました。全 tests 後/debug build 前の空きメモリは 12.41 GiB、Win32 smoke 前は 10.05 GiB、両確認の本プロジェクト検証 process は 0 です。導入済み MCP service は更新/終了していません。
+
+2026-12-12（Asia/Tokyo）の 0.10.39 過去受入れ記録は以下に保持します。core カーソル失敗五件、IPC 最終カーソル失敗、unsafe 後取得は未帰属で、今回の合格 sample による上書きを禁止します：
 
 - Workspace/all-targets Clippy（`-D warnings`）と debug workspace build は `-j 1` で合格しました。`workspace-check` と `publication-check` は `issueCount=0`、Cargo は五 package の lockfile バージョンを同期しました。パッケージ化/公開は行っていません。
 - 修正前の core 三件と MCP 二件の回帰は exit 101 でした。`limit:1.0` は 50 に変化、不正な明示 limit は列挙に到達し、原生 route/完了証拠は破棄され、schema 拒否には未列挙証拠がありませんでした。修正後は五回帰が合格し、整数/整数値 float の境界、省略既定値、Provider callback 前の拒否、data/evidence コピーと summary 保持を検証しました。production 取得 code と元の原生 session assertion は未変更です。
@@ -234,6 +248,8 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 安定フレーム受入れは、これらの取得済み寸法/byte の一致と原生変化フラグの一致だけを独立検証し、app 処理や新鮮度は検証しません。診断 `stableFrameComparison` は production `verified=true` を設定してはなりません。全テスト合格、カーソル/session/frame 失敗の修復、原生ハード取消や厳密な session/実アプリ受け入れとして報告してはなりません。`strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false` を明記します。
 
 独立した物理カーソル受け入れは、一時的な Per-Monitor V2 スレッド context 内で `GetPhysicalCursorPos` により両端点を読み、host context を復元しなければなりません。context 未正規化の `GetCursorPos` サンプルを物理ピクセルと表示してはなりません。owned-worker IPC は `cursorCoordinateUnits="physical_pixels"`、`cursorSampleDpiAwareness="per_monitor_v2"`、`cursorSamplingApi="GetPhysicalCursorPos"` を記録し、初期前景サンプルが取得できない場合は拒否します。API 名、同じ last-input ticks や単一の受動サンプルは座標正規化、連続保持や原因帰属を証明しません。production `SessionSnapshot` は既に Per-Monitor V2 物理カーソル scope を所有し、未変更です。
+
+テスト専用 `passive-cursor-dpi-probe` は既存 production DPI scope を使い、正規化前/unaware host/正規化後の有界三点を 16 組記録します。両カーソル API 座標、前景サンプル、last-input ticks、context 読戻し/host 復元と正確な正規化端点/列の変化を保持します。raw host 座標は `hostRawCoordinateUnits="unverified_context_dependent_api_coordinates"` とし、物理ピクセルとして扱ってはなりません。test はカーソル読取りと DPI 進入/読戻し/復元の成功を要求しますが、カーソルや前景端点の静止は要求しません。入力送信、window 操作、取得、UIA 呼出しは行いません。Provider/ユーザーへの原因帰属、他 process 活動の除外、以前の修復宣言、厳密な session/app/新鮮度受入れ true を禁止します。元の厳密な session assertion と production カーソル取得は未変更です。
 
 背景復帰回帰は絶対最下位の不一致と不明サンプルを保持し、既知の絶対最下位または実際の Shell の正確な隣接トポロジーだけを許可します。小さい非アクティブ原生窓で復元と末尾/次/前のハンドルを独立確認し、`Progman` クラス名を Shell 身元の代替にしてはなりません。両方の配置経路が未確認、降順失敗、前景不明/変化の場合、取得を引き続き阻止します。通常の MCP 証拠と自有 Worker 回答は両サンプルと選択境界を、後続失敗でも保持します。連続した Z オーダー安定性、最小化時の新鮮フレーム、実アプリ受入れを証明しません。
 
