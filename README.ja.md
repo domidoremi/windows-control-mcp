@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.60`。
+Cargo ワークスペースのバージョン: `0.10.61`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -71,6 +71,8 @@ Cargo ワークスペースのバージョン: `0.10.60`。
 - DOM/CDP `pressKey` と `hotkey` は focus 要求前に完全なキー一覧を変換します。有界 Windows キー名語彙は正規 DOM `key`、物理 `code`、Windows/native 仮想キーコードと左右 `location` を供給します。非対応名、非文字列／空の配列要素は focus／入力前に `validation_failed` を返し、不正要素を黙って除去してはなりません。修飾ビットは要求 prefix と逆順解放に従い、四つの計数が左右重複／同一 token を保持して prefix の再走査を避けます。対応済み印字 ASCII と Enter は text を持つ `keyDown` を使い、Shift は固定 US 位置で key と text を調整し、`unmodifiedText` は Shift を保持します。Ctrl／Alt／Meta 組合せと非印字キーは `rawKeyDown` のままで、`keyUp` は text を持ちません。現在のキー配列、CapsLock 状態、IME は検出せず、任意 Unicode 挿入は `typeText` を使います。応答、キー metadata、focus 採取は期待する編集／ショートカット結果や連続 session 安全を検証しません。
 - Hotkey combo 解析は trim 済みの全 `+` 分割片を保持します。DOM/CDP と Win32 背景 `action.interact` は focus／wake 前の完全キー検証で空片を拒否します。Win32 背景 `keys` は空でない文字列の配列を要求し、不正要素を除去せず、不正な `keys` から `combo` に fallback しません。検証は `validation_failed` を返し、keyboard 送出、取得、wake を試みません。結果 field と tool schema は変えません。
 - CDP `pressKey`／`hotkey` は確認済み、または書込みの可能性がある key-down prefix を保持します。主系列失敗時、その prefix だけを一回逆順に清理し、未試行キーの解放／押下は行いません。未確認 key-up は pending とし、その修飾計数を後続清理に保持します。左右重複／同一修飾 token も対象です。清理で key-down 続行、再 focus、system input は行いません。`cleanupAttempted`、清理試行／確認数、`cleanupDispatchAcknowledged`、`pendingReleaseCount` と `cleanupErrors` は元送出／エラーと分離します。`pendingReleaseCount` は未確認解放数であり、押下継続の確認ではありません。清理確認後も `inputStateVerified=false`、`verified=false` を保持します。既存清理 field は成功 data／evidence と失敗 evidence に渡り、MCP schema は不変です。
+
+- CDP `click`、`rightClick`、`doubleClick`、`longPress`、`drag` は、この操作で確認済み／書込みの可能性がある button-down、最後の位置と `clickCount` だけを保持します。左／右／中の押下 mask は `1`／`2`／`4`、解放は `buttons=0` です。明示的な命令書込み前失敗は pending button の作成や位置更新を行いません。主系列失敗時、保持位置、元 button と `clickCount` で最大一回解放し、drag／double-click 続行、focus 要求、system input は行いません。既存清理 field は元エラー／主送出計数と分離します。`pendingReleaseCount=0` は未確認解放が残らない意味であり、独立した入力状態検証ではありません。`inputStateVerified=false`、`verified=false` を保持し、時長、step、default button 動作は不変です。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -226,6 +228,34 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.61 作業記録：
+
+- CDP pointer 失敗は pending の可能性がある一つの button を保持し、一回の有界解放を試行します。右／中 drag mask は `2`／`4` に修正し、最後に確認済み／書込みの可能性がある位置と元 `clickCount` を解放に保持します。元エラーと主送出計数は不変で、入力続行、再 focus、system input は行いません。
+- 新規 pointer 回帰七件は 0.10.60 で 0/7（終了 101）、修正後 7/7 合格です。Workspace／all-targets Clippy（`-j 1 -- -D warnings`）と debug workspace build は終了 0、実 executable 四 artifact の Cargo package ID は `#0.10.61` で終わります。完全 tests、debug build、browser 受入れ開始時の空きメモリは 8.34、7.15、7.32 GiB、各 gate の既存 project／build process は零でした。
+- 完全直列 workspace tests は終了 101：core 380/384、実カーソル保持の四件が失敗し、owned-worker IPC target も最後のカーソル assertion で失敗しました。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 は合格し、原生 stdio は六寿命ケースの合格を明示しました。失敗は失敗のまま保持し、条件緩和や結果置換の replay はありません。以下の失敗端点では前景 `5378014` が一致しました：
+
+| 失敗テスト | 物理カーソル前 → 後 |
+| --- | --- |
+| `bg_input::live_windows11_occluded_and_minimized_acceptance_matrix` | `(659,943)` → `(660,938)` |
+| `isolated_desktop::owned_desktop_native_capture_and_semantic_probe` | `(705,1036)` → `(443,981)` |
+| `uia_events::native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_result` | `(886,1041)` → `(885,1042)` |
+| `uia_events::native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_session` | `(885,1043)` → `(501,1153)` |
+| `owned-worker` IPC target | `(833,1094)` → `(831,1086)` |
+
+- UIA fixture 清理前の標本は `(886,1042)`、input tick は `332871578` → `332872531` → `332872531`。Wait 清理前は `(507,1149)`、tick は `332872546` → `332875125` → `332875140` でした。原生 event、独立期待名読取り、取消し、handler 除去は観測しましたが session assertion は失敗しました。Owned-desktop title／marker 期待結果と owned-worker ready、desktop identity、期待 title／marker、exit、I/O release は観測し、Provider 検証は false です。Owned-worker 取得は PrintWindow、WGC エラーは `GraphicsCaptureItem reported non-positive dimensions` で、WGC 能力合格にはしません。分離標本はカーソル移動源や以前の session 失敗の修復を証明しません。
+- 一回の headless Chrome `158.0.8127.109` baseline は実 MCP 0.10.60 を使用しました。左 down、右 drag move、中 up、清理の確認欠落後の Provider-after button 集合は `[0]`、`[2]`、`[]`、`[0]`。清理 field はなく、全 request sequence／mask 比較と右 drag の DOM mask 比較が失敗しました。主試行／確認は 2/1、3/2、3/2、2/1、最後は未消費 fault 一つです。第一／第二／第四だけ独立読取り後に直接 fixture 清理し、Provider-after 状態は変更しませんでした。診断完了／script 終了 0 は機能受入れではありません。前景 `104402658` は保持されましたが全 action カーソル比較は失敗し、全体カーソル `(1291,826)` → `(1635,688)`、tick `332401156` → `332405515` が変化しました。
+- 実 MCP 0.10.61 は新規自有 headless Chrome profile で四つの pointer-release 機能ケースに合格しました。独立 button 集合は空で、期待解放状態、request sequence、request／DOM mask、清理位置、fault injection、元失敗、清理証拠が一致しました。主試行／確認は 2/1、3/2、3/2、2/1 のまま、清理試行／確認は 1/1、1/1、1/1、1/0、pending は 0/0/0/1、直接 fixture 清理はありません。全元結果は `provider_unavailable`、元エラー `CDP WS read header failed: failed to fill whole buffer`、`dispatched=null`、`partialDispatchPossible=true`、`inputStateVerified=false`、`verified=false` を保持します。最後は page が解放を観測済みでも清理確認が欠け、Provider は清理エラーと `pendingReleaseCount=1` を保持しました。
+- 厳密 session 受入れは再び失敗し、修正後 script 終了 1、`RunCompleted=true`、機能 true、厳密／全体 false です。前景 `104402658` は全体で一致し、全体カーソル端点は `(1279,719)` でしたが input tick は `333217156` → `333221218`、連続 session 安全は false です。独立 action 標本と原生カーソル保持証拠には差があります：
+
+| Pointer ケース | 独立カーソル前 → 後 | Input tick 前 → 後 | 原生 `cursorPreserved` |
+| --- | --- | --- | --- |
+| 左 down 確認欠落 | `(1279,720)` → `(1279,719)` | `333219953` → `333220078` | `false` |
+| 右 drag move 確認欠落 | `(1279,719)` → `(1279,719)` | `333220296` → `333220390` | `false` |
+| 中 up 確認欠落 | `(1279,719)` → `(1279,719)` | `333220390` → `333220390` | `true` |
+| 左清理確認欠落 | `(1279,719)` → `(1279,719)` | `333220640` → `333220734` | `false` |
+
+- 二つの自有 Chrome scratch tree を検査／削除し、独立検査で不在を確認しました。MCP／Chrome 自然終了 0、MCP I/O 解放、proxy worker 完了・エラー零、profile／MCP process 数零です。Reusable helper、describe artifact、Rust cache は保持し、無関係な process や installed MCP は変更しませんでした。Browser HWND／取得、実アプリ遮蔽／最小化動作、wake 後新フレーム品質、連続 session 安全は未検証です。解放機能合格は任意アプリや最小化継続窓の前景同等操作を証明しません。
 
 2026-12-13（Asia/Tokyo）の 0.10.60 作業記録：
 
