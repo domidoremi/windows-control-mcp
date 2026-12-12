@@ -374,45 +374,70 @@ fn read_bounded_handshake_line<R: BufRead>(
         .map_err(|e| ProviderError::unavailable(format!("CDP WS handshake invalid UTF-8: {e}")))
 }
 
-fn decode_http_chunked(body: &str) -> Result<String, ProviderError> {
-    let bytes = body.as_bytes();
-    let mut pos = 0usize;
+fn chunked_http_read_error(error: io::Error) -> ProviderError {
+    let context = if error.kind() == io::ErrorKind::UnexpectedEof {
+        "Truncated chunked CDP HTTP response body"
+    } else {
+        "CDP HTTP read failed"
+    };
+    ProviderError::unavailable(format!("{context}: {error}"))
+}
+
+fn read_chunked_http_line<R: BufRead>(
+    reader: &mut R,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, ProviderError> {
+    let mut line = Vec::new();
+    let read = reader.by_ref().take((*remaining + 1) as u64)
+        .read_until(b'\n', &mut line).map_err(chunked_http_read_error)?;
+    if line.len() > *remaining {
+        return Err(ProviderError::unavailable("CDP HTTP response too large"));
+    }
+    *remaining -= line.len();
+    if read == 0 {
+        return Err(ProviderError::unavailable("Truncated chunked CDP HTTP response body"));
+    }
+    if !line.ends_with(b"\r\n") {
+        return Err(ProviderError::unavailable("Malformed chunked CDP HTTP line (missing CRLF)"));
+    }
+    Ok(line)
+}
+
+fn read_http_chunked_body<R: BufRead>(
+    reader: &mut R,
+    body_budget: usize,
+) -> Result<String, ProviderError> {
+    let mut remaining = body_budget;
     let mut decoded = Vec::new();
-    while pos < bytes.len() {
-        let Some(crlf_rel) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(ProviderError::unavailable(
-                "Malformed chunked CDP HTTP response (missing size CRLF)",
-            ));
-        };
-        let size_line = std::str::from_utf8(&bytes[pos..pos + crlf_rel]).map_err(|_| {
+    loop {
+        let line = read_chunked_http_line(reader, &mut remaining)?;
+        let size_line = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| {
             ProviderError::unavailable("Malformed chunked CDP HTTP size line")
         })?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             ProviderError::unavailable(format!("Invalid chunk size in CDP HTTP response: {size_hex}"))
         })?;
-        pos += crlf_rel + 2;
         if chunk_size == 0 {
+            // The final empty trailer line ends the message, not TCP EOF.
+            while read_chunked_http_line(reader, &mut remaining)? != b"\r\n" {}
             break;
         }
-        if pos.saturating_add(chunk_size).saturating_add(2) > bytes.len() {
-            return Err(ProviderError::unavailable(
-                "Truncated chunked CDP HTTP response body",
-            ));
-        }
-        if decoded.len().saturating_add(chunk_size) > MAX_HTTP_RESPONSE_BYTES {
-            return Err(ProviderError::unavailable(
-                "Decoded chunked CDP HTTP response too large",
-            ));
-        }
-        decoded.extend_from_slice(&bytes[pos..pos + chunk_size]);
-        pos += chunk_size;
-        if &bytes[pos..pos + 2] != b"\r\n" {
+        let framed_size = chunk_size.checked_add(2)
+            .filter(|size| *size <= remaining)
+            .ok_or_else(|| ProviderError::unavailable("CDP HTTP response too large"))?;
+        // Decoded bytes are a subset of the bounded wire body.
+        let previous_len = decoded.len();
+        decoded.resize(previous_len + chunk_size, 0);
+        reader.read_exact(&mut decoded[previous_len..]).map_err(chunked_http_read_error)?;
+        let mut crlf = [0; 2];
+        reader.read_exact(&mut crlf).map_err(chunked_http_read_error)?;
+        if crlf != *b"\r\n" {
             return Err(ProviderError::unavailable(
                 "Malformed chunked CDP HTTP response (missing trailing CRLF)",
             ));
         }
-        pos += 2;
+        remaining -= framed_size;
     }
     String::from_utf8(decoded)
         .map_err(|e| ProviderError::unavailable(format!("Invalid UTF-8 in chunked CDP body: {e}")))
@@ -517,22 +542,21 @@ fn http_get_json_with_deadline(
     if content_length.is_some_and(|length| length > body_budget) {
         return Err(ProviderError::unavailable("CDP HTTP response too large"));
     }
-    let mut body_bytes = Vec::new();
-    reader
-        .take(content_length.unwrap_or(body_budget + 1) as u64)
-        .read_to_end(&mut body_bytes)
-        .map_err(|e| ProviderError::unavailable(format!("CDP HTTP read failed: {e}")))?;
-    if body_bytes.len() > body_budget {
-        return Err(ProviderError::unavailable("CDP HTTP response too large"));
-    }
-    if content_length.is_some_and(|length| body_bytes.len() != length) {
-        return Err(ProviderError::unavailable("Truncated CDP HTTP response body"));
-    }
-    let body = String::from_utf8_lossy(&body_bytes);
     let json_body = if is_chunked {
-        decode_http_chunked(&body)?
+        read_http_chunked_body(&mut reader, body_budget)?
     } else {
-        body.trim().to_string()
+        let mut body_bytes = Vec::new();
+        reader
+            .take(content_length.unwrap_or(body_budget + 1) as u64)
+            .read_to_end(&mut body_bytes)
+            .map_err(|e| ProviderError::unavailable(format!("CDP HTTP read failed: {e}")))?;
+        if body_bytes.len() > body_budget {
+            return Err(ProviderError::unavailable("CDP HTTP response too large"));
+        }
+        if content_length.is_some_and(|length| body_bytes.len() != length) {
+            return Err(ProviderError::unavailable("Truncated CDP HTTP response body"));
+        }
+        String::from_utf8_lossy(&body_bytes).trim().to_string()
     };
     let parsed = serde_json::from_str(json_body.trim())
         .map_err(|e| ProviderError::unavailable(format!("Invalid CDP JSON response: {e}")))?;
@@ -3766,13 +3790,26 @@ mod tests {
             )],
             _ => panic!("unknown HTTP deadline fixture mode"),
         };
+        http_reply_fixture(
+            parts.into_iter().map(|(pause, part)| (pause, part.to_vec())).collect(),
+            false,
+            call,
+        )
+    }
+
+    fn http_reply_fixture<T>(
+        parts: Vec<(Duration, Vec<u8>)>,
+        keep_open: bool,
+        call: impl FnOnce(&str) -> T,
+    ) -> (T, Value) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
         let server = thread::spawn(move || {
             let mut observation = json!({
                 "connectionAccepted": false, "requestObserved": false,
-                "requestLine": null, "partsSent": 0, "completeReplySent": false,
+                "requestLine": null, "partsSent": 0, "configuredReplyFullySent": false,
             });
             let peer_result = (|| -> Result<(), String> {
                 let accept_deadline = Instant::now() + Duration::from_secs(3);
@@ -3822,18 +3859,28 @@ mod tests {
                 observation["requestObserved"] = json!(true);
                 for (index, (pause, part)) in parts.into_iter().enumerate() {
                     thread::sleep(pause);
-                    stream.write_all(part).map_err(|error| error.to_string())?;
+                    stream.write_all(&part).map_err(|error| error.to_string())?;
                     observation["partsSent"] = json!(index + 1);
                 }
-                observation["completeReplySent"] = json!(true);
+                observation["configuredReplyFullySent"] = json!(true);
+                if keep_open {
+                    observation["clientReleaseObserved"] = json!(false);
+                    held.recv_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?;
+                    observation["clientReleaseObserved"] = json!(true);
+                }
                 Ok(())
             })();
             observation["peerError"] = json!(peer_result.err());
             observation
         });
         let result = call(&format!("http://{addr}/json/list"));
+        let release_sent = keep_open.then(|| release.send(()).is_ok());
         // Join this finite owned peer before assertions, including the baseline failure path.
-        (result, server.join().unwrap())
+        let mut peer = server.join().unwrap();
+        if keep_open {
+            peer["clientReleaseSent"] = json!(release_sent);
+        }
+        (result, peer)
     }
 
     fn check_http_cdp_deadline(mode: &'static str, delay: Duration, expires: bool) {
@@ -3869,7 +3916,7 @@ mod tests {
             assert!(elapsed < budget + Duration::from_millis(350), "{elapsed:?}");
         } else {
             assert_eq!(result.unwrap(), json!({ "ok": true }));
-            assert_eq!(peer["completeReplySent"], json!(true));
+            assert_eq!(peer["configuredReplyFullySent"], json!(true));
             assert_eq!(peer["peerError"], Value::Null);
         }
     }
@@ -3945,7 +3992,7 @@ mod tests {
         assert_eq!(result["error"]["code"], json!("provider_unavailable"));
         assert!(result["error"]["message"].as_str().unwrap().contains("500"));
         assert_eq!(peer["requestObserved"], json!(true));
-        assert_eq!(peer["completeReplySent"], json!(true));
+        assert_eq!(peer["configuredReplyFullySent"], json!(true));
         assert_eq!(evidence["provider"], json!("dom"));
         assert_eq!(evidence["cdpHttpRequestWriteAttempted"], json!(true));
         assert_eq!(evidence["cdpHttpTimeoutMs"], json!(2500));
@@ -3953,6 +4000,127 @@ mod tests {
         assert_eq!(evidence["cdpHttpDeadlineExceeded"], json!(false));
         assert!(evidence.get("cdpRequestWriteAttempted").is_none());
         assert!(evidence.get("cdpCallTimeoutMs").is_none());
+    }
+
+    fn chunked_http_wire_fixture(value: &Value, byte_chunks: bool, trailers: bool) -> Vec<u8> {
+        let body = serde_json::to_vec(value).unwrap();
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            .to_vec();
+        let chunk_size = if byte_chunks { 1 } else { body.len() };
+        for part in body.chunks(chunk_size) {
+            wire.extend_from_slice(format!("{:x};fixture=yes\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0;fixture=end\r\n");
+        if trailers {
+            wire.extend_from_slice(b"X-Fixture: complete\r\n");
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire
+    }
+
+    fn check_http_chunked_completion(value: Value, byte_chunks: bool, keep_open: bool, trailers: bool) {
+        let wire = chunked_http_wire_fixture(&value, byte_chunks, trailers);
+        let wire_bytes = wire.len();
+        let budget = Duration::from_millis(500);
+        let ((result, elapsed), peer) = http_reply_fixture(
+            vec![(Duration::ZERO, wire)], keep_open, |url| {
+                let started = Instant::now();
+                let result = http_get_json_with_timeout(url, budget);
+                (result, started.elapsed())
+            },
+        );
+        println!("http-chunked-completion-probe={}", json!({
+            "byteChunks": byte_chunks, "peerHeldOpen": keep_open, "trailers": trailers,
+            "wireBytes": wire_bytes, "budgetMs": budget.as_millis(),
+            "elapsedMs": elapsed.as_millis(), "callSucceeded": result.is_ok(), "peer": peer,
+            "failure": result.as_ref().err().map(|error| json!({
+                "code": error.code, "message": error.message,
+                "cdpHttpRequestWriteAttempted": error.payload.get("cdpHttpRequestWriteAttempted"),
+                "cdpHttpTimeoutMs": error.payload.get("cdpHttpTimeoutMs"),
+                "cdpHttpElapsedMs": error.payload.get("cdpHttpElapsedMs"),
+                "cdpHttpDeadlineExceeded": error.payload.get("cdpHttpDeadlineExceeded"),
+            })),
+        }));
+        assert_eq!(peer["requestObserved"], json!(true));
+        assert_eq!(peer["configuredReplyFullySent"], json!(true));
+        assert_eq!(peer["peerError"], Value::Null);
+        if keep_open {
+            assert_eq!(peer["clientReleaseSent"], json!(true));
+            assert_eq!(peer["clientReleaseObserved"], json!(true));
+        }
+        assert_eq!(result.unwrap(), value);
+        assert!(elapsed < budget + Duration::from_millis(350), "{elapsed:?}");
+    }
+
+    #[test]
+    fn http_chunked_completion_does_not_wait_for_keepalive_peer_close() {
+        check_http_chunked_completion(json!({ "ok": true }), false, true, false);
+    }
+
+    #[test]
+    fn http_chunked_completion_preserves_utf8_split_between_byte_chunks() {
+        check_http_chunked_completion(json!({ "title": "后台🌟应用" }), true, false, false);
+    }
+
+    #[test]
+    fn http_chunked_completion_preserves_utf8_with_keepalive_and_trailers() {
+        check_http_chunked_completion(json!({ "title": "后台🌟应用" }), true, true, true);
+    }
+
+    #[test]
+    fn http_chunked_completion_rejects_missing_terminal_trailer_crlf() {
+        let mut wire = chunked_http_wire_fixture(&json!({ "ok": true }), false, true);
+        wire.truncate(wire.len() - 2);
+        let (result, peer) = http_reply_fixture(vec![(Duration::ZERO, wire)], false, |url| {
+            http_get_json_with_timeout(url, Duration::from_millis(500))
+        });
+        println!("http-chunked-terminal-probe={}", json!({
+            "callSucceeded": result.is_ok(), "peer": peer,
+            "failure": result.as_ref().err().map(|error| json!({
+                "code": error.code, "message": error.message,
+                "cdpHttpRequestWriteAttempted": error.payload.get("cdpHttpRequestWriteAttempted"),
+                "cdpHttpDeadlineExceeded": error.payload.get("cdpHttpDeadlineExceeded"),
+            })),
+        }));
+        assert_eq!(peer["requestObserved"], json!(true));
+        assert_eq!(peer["configuredReplyFullySent"], json!(true));
+        assert_eq!(peer["peerError"], Value::Null);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.contains("Truncated") || error.message.contains("Malformed"), "{error:?}");
+        assert_eq!(error.payload["cdpHttpRequestWriteAttempted"], json!(true));
+        assert_eq!(error.payload["cdpHttpDeadlineExceeded"], json!(false));
+    }
+
+    #[test]
+    fn http_chunked_completion_enforces_exact_encoded_body_budget() {
+        let wire = b"b\r\n{\"ok\":true}\r\n0\r\n\r\n";
+        let mut reader = Cursor::new(wire);
+        assert_eq!(read_http_chunked_body(&mut reader, wire.len()).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(reader.position(), wire.len() as u64);
+        let error = read_http_chunked_body(&mut Cursor::new(wire), wire.len() - 1).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.contains("too large"));
+    }
+
+    #[test]
+    fn http_chunked_completion_rejects_over_budget_chunk_before_reading_data() {
+        let mut reader = Cursor::new(b"10\r\n0123456789abcdef\r\n0\r\n\r\n");
+        let error = read_http_chunked_body(&mut reader, 12).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.contains("too large"));
+        assert_eq!(reader.position(), 4);
+    }
+
+    #[test]
+    fn http_chunked_completion_retains_truncated_data_read_failure() {
+        let mut reader = Cursor::new(b"b\r\n{}");
+        let error = read_http_chunked_body(&mut reader, MAX_HTTP_RESPONSE_BYTES).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert!(error.message.contains("Truncated"), "{error:?}");
+        assert_eq!(reader.position(), 5);
     }
 
     #[test]
