@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.47`。
+Cargo 工作区版本：`0.10.48`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -142,6 +142,7 @@ Cargo 工作区版本：`0.10.47`。
 - 进程准入不证明持续存活或应用成功。启动／快照保留 `processAlive`／`alive`，独立观测终止后通过保留的进程句柄读取 `processExitCode`／`exitCode`。较晚的观测错误保留已完成的准入及资源元数据，不自动重放或重新封存已准入的进程。
 - 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生观测通过 `workerResult`、`workerBackgroundSafe` 和 `workerSessionObservationReason` 与父进程采样分开保留。顶层 `backgroundSafe` 同时要求原生安全以及父进程／调用方端点保持；父进程明确保持不得覆盖原生 `false`。因此 Worker 观测未知时，父进程 `foregroundPreserved`、`cursorPreserved` 可以为 `true`，而 `backgroundSafe=false`。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。
 - TTL、显式关闭及 Runtime 释放只清理自有 Job 和保留的创建句柄，不重新按 PID 打开进程终止。关闭在释放句柄前独立观测 Job 活动进程为零、保留进程已终止。`desktopHandleClosed` 不证明桌面对象销毁（`desktopObjectDestroyed=null`）。失败封存并保留会话、`cleanupPending`、原始／索引诊断及 `cleanupReport`；进程准入失败会关闭整个自有会话，包括此前准入的进程。待清理会话继续占容量。
+- 关闭先执行自有进程／Job 终止，再等待可能由这些进程持有的 worker 退出／I/O。进程阶段失败后仍执行独立 worker 清理；任一阶段失败均保留桌面及对应诊断。清理后的 `workerReady`／`workerProcessAlive` 必须重新读回，不复用关闭前样本。现有截止时间、失败优先级及 `verified=false` 不变。
 - 正常 Worker 关闭先关闭私有输入，最多等待 250 ms 正常退出；异常关闭不保留正常退出等待期。进程终止、I/O 线程释放和 stderr 线程释放分别观测。即使后续读回进程已退出，仍保留终止 API 的失败。
 - Worker 清理失败必须同时保留部分 `workerCleanup` 与 `workerCleanupFailure`，不得阻断独立的自有 Job／进程清理。Job 活动进程为零且保留进程已终止可设置 `processCleanupVerified=true`，但会话仍返回 `closed=false`、`cleanupPending=true`。桌面句柄必须保留，直到显式重试关闭确认 Worker 清理成功；成功重试仍保留首次诊断。
 - 完成超时可能发生在状态变更之后；返回已知 `sessionId`、`requestCompleted=false` 和未知的投递计数，重试前必须检查 `lastOperation`。启动不得自动重放。默认进程内 WGC／PrintWindow 捕获未实现原生硬取消，TTL／释放清理可能等待同步调用结束。自有 Worker 终止及已观察的退出／I/O 释放不得作为原生 API 取消或 WinRT／GDI 资源释放验证。关闭回执有容量上限，不跨 Runtime 保留。
@@ -214,6 +215,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.48 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 自有会话关闭现在先终止并观测进程／Job，再等待 worker 退出／I/O；进程阶段失败仍执行独立 worker 清理，任一阶段失败继续保留桌面及原诊断。返回的 `workerReady`／`workerProcessAlive` 使用清理后的实际读回。原截止时间、失败优先级、无业务重放和 `verified=false` 保持不变。
+- 新受控回归使用等待自有进程退出信号的 task-owned I/O 替身。修复前 0/1：进程已终止、Job 已清空，但第一次关闭仍保留此前 I/O 超时；回归清理重试完成后仍报告原失败。修复后两项 Job 回归及忙桌面回归 3/3；依赖回归第一次关闭成功、退出／I/O 已观察到，不需要清理重试。替身不是真实 pipe，未进行原生采集或真实应用验收，不能据此归因 0.10.47 的 IPC 超时。
+- 完整串行 workspace tests 退出 0：core 344/344、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20；owned-worker IPC 完成原有严格断言及新增清理后 ready／alive 断言。workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最终 debug workspace build、两项静态检查（`issueCount=0`）及显式 debug core smoke 11/11 通过。Smoke 实际版本为 0.10.48，PID `61280` 自然退出 0、I/O 释放并独立确认不存在；最终 build 前项目 target 进程零、可用内存 8.31 GiB。
+- 受控 Win32 遮挡矩阵验证 owner、包含、双向直接邻居、可见性与非 topmost。遮挡和最小化唤醒均使用 WGC，原 PNG 独立解码为 304×232／282,112 RGBA 字节、PNG 9,046 字节、中心 RGB `(20,200,20)`，无 PrintWindow 回退。`report_only` 保持最小化，仅交付 1×1 占位 PNG，未产生实时帧。`background_wake` 记录恢复／状态变化、`wakeZOrderAtBottom=false`、`wakeZOrderAboveShell=true` 和 `immediate_shell_predecessor`。矩阵通过 `intended_click_count=3` 独立读回及原像素／会话断言；前台 `34082130`、物理光标 `(2178,1092)` 和采集端点 input tick `291076500` 保持。`frameFreshnessVerified=false`，不扩大为任意应用或保持最小化时的完整交互承诺。
+- 刻意输出失败保留 `provider_unavailable`、`captureStage="output_write"`、`capture_output_write_failed` 和原目录创建错误 183；唤醒／状态变化、WGC 帧产生／回读已完成，但输出未交付、`captureReliable=false`，原 PNG 读取错误 3。前台／光标端点保持，WGC 清理记录五次 API 确认，`resourceReleaseVerified=false`。原失败没有因测试退出 0 而被改为成功。
+- IPC 保留 `PrintWindow` 兼容路由及 WGC 非正尺寸原因，帧为 450×275／495,000 RGBA 字节；独立预期标题与红／绿标记各 12,599 像素通过，Provider 仍为 `verified=false`。Unicode 值 `Owned value 中文`、空值清除、选择 `-1 → 2`、直接选择 3、滚动 top index `0 → 2` 和只读拒绝的独立读回通过；只读原语零、原值／帧与 ListBox `(2,2)` 保持。最终 close 的进程清理、worker 退出／I/O、ready=false／alive=false 断言通过，调用方前台与物理光标保持。最终记录的严格会话／真实应用验收标志仍为 false，桌面对象销毁仍未验证。
+- 两类 IPC 最小化唤醒仍返回已收到的原生错误：`reply_received`、worker 完成、已恢复／状态变化、`route="none"`、未尝试／产生采集和基线重置。普通唤醒读回绝对底部，但 native `wakeForegroundPreserved=null`；刻意拒绝的 bottom／above-shell 均 false、边界 `unconfirmed`。调用方端点保持，worker 前台／光标仍为 null、原因 `user_session_observation_unavailable`、`backgroundSafe=false`、`verified=false`。完整 IPC 测试通过包含对这些明确失败的检查，不代表隔离最小化截图已经成功。
+- 五个已记录 PNG 路径均独立确认不存在；四个矩阵文件删除得到确认，单独后台 live PNG 的清理返回“文件不存在”、`removeAcknowledged=false`，不存在读回保持。窗口销毁与不存在、worker join 成功保留实际记录。历史光标／安全失败及 0.10.47 超时未归因，不以本次通过宣称已修复；未打包、发布、更新已安装服务或等价重跑未修改的 Win32 smoke。
 
 0.10.47 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 

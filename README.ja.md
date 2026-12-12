@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.47`。
+Cargo ワークスペースのバージョン: `0.10.48`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -142,6 +142,7 @@ Cargo ワークスペースのバージョン: `0.10.47`。
 - プロセス受入れは継続稼働やアプリ成功を証明しません。起動/スナップショットは `processAlive`/`alive` を保持し、終了を独立観測した後に保持プロセスハンドルから `processExitCode`/`exitCode` を読みます。後続観測エラーは完了した受入れと資源情報を保持し、受入れ済みプロセスを自動再生/再封鎖しません。
 - 前景、物理カーソル、呼出元デスクトップの端点観測は不明/失敗を保持し、`continuousSessionSafetyVerified=false` とします。Worker 原生観測は `workerResult`、`workerBackgroundSafe`、`workerSessionObservationReason` で親のサンプルと区別します。最上位 `backgroundSafe` は原生の安全状態と親/呼出元端点保持の両方を要求し、既知の親保持が原生 `false` を置き換えてはなりません。Worker 観測が不明な場合、親の `foregroundPreserved`、`cursorPreserved` が `true` でも `backgroundSafe=false` になります。Windows の `isolatedInteractionImplemented=true` と `isolatedCaptureImplemented=true` は有界 Worker 能力であり、Worker の準備完了/アプリ受入れを示しません。`securityBoundary=false` であり、同一ユーザーの実行面はファイル、ネットワーク、資格情報、権限のサンドボックスではありません。ブローカー経由のプロセスや通常の `CreateProcess` Job 継承契約に従わないアプリの受入れ/操作は保証しません。
 - TTL、明示閉鎖、Runtime 解放は専用 Job と保持した作成ハンドルだけを清理し、PID を再度開いて終了させません。閉鎖は Job 活動プロセス数ゼロと保持プロセスの終了を独立観測してからハンドルを解放します。`desktopHandleClosed` はオブジェクト破棄を証明しません（`desktopObjectDestroyed=null`）。失敗はセッションを封鎖して保持し、`cleanupPending`、原始/索引診断、`cleanupReport` を返します。プロセス受入れ失敗は先に受け入れたプロセスを含むセッション全体を閉鎖します。清理待ちも容量を消費します。
+- 閉鎖は専用 process／Job 終了を先に実行し、その process が保持しうる Worker exit／I/O を後で待ちます。Process 段階の失敗後も独立 Worker 清理を実行し、いずれかの失敗は desktop と対応する診断を保持します。清理後の `workerReady`／`workerProcessAlive` は閉鎖前 sample を再利用せず読戻します。既存期限、失敗優先順位、`verified=false` は変えません。
 - 通常の Worker 閉鎖は私有入力を閉じ、正常終了を最大 250 ms 待ちます。異常閉鎖はこの猶予を持ちません。プロセス終了、I/O スレッド解放、stderr スレッド解放を独立観測します。後続読戻しで終了を観測しても、終了 API の失敗を保持します。
 - Worker 清理失敗は部分的な `workerCleanup` と `workerCleanupFailure` を保持し、独立した専用 Job/プロセス清理を阻止してはなりません。Job 活動プロセスがゼロで保持プロセスが終了していれば `processCleanupVerified=true` としますが、セッションは `closed=false`、`cleanupPending=true` を返します。Worker 清理が明示的閉鎖再試行で成功するまでデスクトップハンドルを保持し、成功後も最初の診断を残します。
 - 完了タイムアウトは変化後に発生する場合があります。既知の `sessionId`、`requestCompleted=false`、不明の送出回数を返し、再試行前に `lastOperation` を検査しなければなりません。起動を自動再生しません。既定のプロセス内 WGC/PrintWindow 取得には原生ハード取消を実装しておらず、TTL/解放清理が同期呼出し完了を待つ場合があります。自有 Worker の終了と観測済み exit/I/O 解放を原生 API 取消や WinRT/GDI 資源解放検証として報告してはなりません。閉鎖記録には容量上限があり、Runtime をまたいで保持しません。
@@ -214,6 +215,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.48 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- 専用 session close は process／Job の終了と観測を先に行い、Worker exit／I/O を後で待ちます。Process 段階失敗後も独立 Worker 清理を実行し、いずれかの失敗は desktop と元診断を保持します。戻り値 `workerReady`／`workerProcessAlive` は清理後の読戻しです。既存期限、失敗優先順位、business replay 禁止、`verified=false` は変わりません。
+- 新受制御回帰は専用 process の終了 signal を待つ task-owned I/O 替身を使います。修復前は 0/1：process 終了／Job 零でも最初の close は先行 I/O timeout を保持しました。Fixture 清理 retry は完了しても元失敗を置換しません。修復後は Job 回帰二件と busy-desktop 回帰、計 3/3 が通過し、依存 case の最初の close は exit／I/O を観測、清理 retry は不要でした。実 pipe ではなく、原生取得／実アプリ受け入れもなく、0.10.47 IPC timeout の原因を証明しません。
+- 完全直列 workspace tests は終了 0：core 344/344、MCP 34/34、agent 8/8、dev 4/4、smoke 20/20。Owned-worker IPC は既存の厳密 assertion と新しい清理後 ready／alive assertion を完了しました。Workspace／all-targets Clippy（`-j 1 -- -D warnings`）、最終 debug workspace build、二つの静的 check（`issueCount=0`）、明示的 debug core smoke 11/11 が通過しました。実際 version は 0.10.48、PID `61280` は自然終了 0、I/O 解放と独立不在確認を記録しました。最終 build 前 project-target process 零、利用可能 memory 8.31 GiB でした。
+- 受制御 Win32 遮蔽 matrix は owner、包含、双方向の直接隣接、可視性、非 topmost を確認しました。遮蔽と最小化復帰は WGC を使用し、元 PNG の独立復号は 304×232／282,112 RGBA bytes、PNG 9,046 bytes、中心 RGB `(20,200,20)`、PrintWindow fallback なしでした。`report_only` は最小化を保持し、1×1 placeholder のみで live frame を生成しません。`background_wake` は復元／状態変化、`wakeZOrderAtBottom=false`、`wakeZOrderAboveShell=true`、`immediate_shell_predecessor` を記録しました。`intended_click_count=3` の独立読戻しと元 pixel／session assertion が通過し、foreground `34082130`、物理 cursor `(2178,1092)`、取得端点 input tick `291076500` は保持されました。`frameFreshnessVerified=false` で、任意アプリや最小化維持中の完全操作を証明しません。
+- 意図的出力失敗は `provider_unavailable`、`captureStage="output_write"`、`capture_output_write_failed`、元 directory 作成 error 183 を保持しました。復帰／状態変化、WGC frame 生成／読戻しは完了しても、出力未配達、`captureReliable=false`、元 PNG 読戻し error 3 でした。Foreground／cursor 端点は保持、WGC 清理は API 確認五件、`resourceReleaseVerified=false` を記録しました。Test 終了 0 は元失敗を成功に変更しません。
+- IPC は PrintWindow 互換経路、WGC 非正寸法原因、450×275／495,000 RGBA bytes を保持しました。独立期待 title と red／green marker 各 12,599 pixels は通過し、Provider `verified=false` を維持しました。Unicode 値 `Owned value 中文`、空値 clear、selection `-1 → 2`、直接 selection 3、scroll top index `0 → 2`、読取り専用拒否の独立読戻しが通過しました。拒否は原語零、元値／無変化 frame、ListBox `(2,2)` を保持しました。最終 close は process 清理、Worker exit／I/O、ready=false／alive=false assertion を通過し、caller foreground／物理 cursor を保持しました。最終厳密 session／実アプリ受け入れ flag は false、desktop object 破棄は未検証です。
+- IPC 二種類の最小化復帰は引き続き受信済み原生エラーです。`reply_received`、Worker 完了、復元適用／状態変化、`route="none"`、取得未試行／未生成、baseline reset を保持しました。通常復帰は絶対底部を読戻しても原生 `wakeForegroundPreserved=null`、意図的拒否は bottom／above-shell false と `unconfirmed` でした。Caller 端点は保持、Worker foreground／cursor は null、原因 `user_session_observation_unavailable`、`backgroundSafe=false`、`verified=false` でした。完全 IPC 通過はこれら明示失敗の確認を含み、隔離最小化取得の成功ではありません。
+- 記録した PNG 五件の独立不在を確認しました。Matrix 四件の削除は確認済み、単独 background-live PNG 清理は file missing、`removeAcknowledged=false` と不在読戻しを保持しました。Window 破棄／不在、Worker join 成功は実際の記録です。過去 cursor／安全失敗と 0.10.47 timeout は未帰属で、今回通過は修復を証明しません。Packaging、publication、installed service 更新、未変更 Win32 smoke の同等再実行はありません。
 
 2026-12-12（Asia/Tokyo）の 0.10.47 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
