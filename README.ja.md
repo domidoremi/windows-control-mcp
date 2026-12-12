@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.55`。
+Cargo ワークスペースのバージョン: `0.10.56`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -67,6 +67,7 @@ Cargo ワークスペースのバージョン: `0.10.55`。
 - PNG 復号平面の予算エラーは `pngFrameDecoded`、`pngStreamEndValidated` を保持し、`pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false` を返します。RGBA 入力は復号バッファを再利用し、二つ目の面をコピーしません。上限はこれらの個別管理面だけに適用し、プロセス総メモリ、復号器内部、圧縮 CDP データ、GPU メモリ、後続アニメーションフレームを制限しません。DOM 取得は `captureStage="png_validation"` で元の予算コード、メッセージ、フィールドを保持し、ディレクトリ/ファイル出力、取得の再実行、入力 fallback を行いません。
 - DOM 出力ディレクトリの作成失敗を無視してはなりません。`captureOutputDirectoryAttempted/Completed` と `captureOutputWriteAttempted` は API の進捗で、書込み完了だけが `captureOutputCompleted=true` とファイル `bytes` を設定します。失敗は元のコード/メッセージ、`captureError`、段階別 `degradedReason`、実際の `route="dom"`、復号した寸法/PNG bytes を保持し、`captureReliable=false` を返します。書込み失敗は残存ファイル bytes を証明しません。取得の再実行やウィンドウ/システム入力への切替を行わず、MCP 証拠は画素を重複せず取得/インライン段階を保持します。
 - `Content-Length` 付き CDP HTTP 応答は宣言した本文 bytes の読取り後に完了し、peer の閉鎖を待ってはなりません。ヘッダーと本文は既存 16 MiB 応答予算を共有します。不正/競合する長さ、本文欠落と予算超過宣言は `provider_unavailable` を返し、操作や取得の fallback を開始してはなりません。長さなし/既存 chunked 応答は EOF 読取りと既存復号を保持します。HTTP 完了はアプリ結果、取得やセッション安全の検証ではありません。
+- DOM/CDP キーボード操作（`typeText`、`pressKey`、`hotkey`）はフォーカス要求前に必須引数を検証します。一回の値返却 `Runtime.evaluate` で selector/text/role を再照合し、選択要素の `focus({preventScroll:true})` を呼び、`document.activeElement` を確認してから `Input.*` を送ります。`domFocusRequestAttempted` は評価試行、`domFocusResultReceived` は成功したプロトコル結果（スクリプト例外を含む）、`domFocusCallAttempted` は既知の JavaScript フォーカス呼出し、`domTargetFocused` は対象一致のサンプル、`domFocusChanged` はアクティブ要素の端点比較を記録します。不明な観測は `null` を保持します。対象欠落/フォーカス不可、フォーカス転送、不正/不明な応答はキーボード原語を阻止し、元のエラーを保持します。click やシステム入力へ fallback しません。フォーカス確認後の入力失敗は部分/未確認送信を保持し、ゼロ送信と報告してはなりません。サンプルと後続 CDP 入力は原子的ではなく、永続的ノード同一性や編集/ショートカット結果を証明しません。操作は `verified=false` を保持し、独立した状態読取りを必要とします。
 - `action.interact` の `dispatched=true` は Provider 応答/メッセージ列の完了のみを表します。Provider エラーは `dispatched=null` と `partialDispatchPossible=true` を返す場合があり、再試行前に対象状態を確認します。現行の汎用経路は `verified=false` を返します。
 - `action.click`、`action.scroll`、任意の `action.setValue` / `action.select` と UIA/DOM/CDP/Maa Provider は同じ送信/結果の区別を保持します。実際の操作経路は `uia-semantic`、`dom-script`、`cdp-input`、または `win32-bg-message`（旧互換アダプターは `adapter="maa"`）です。`dispatchStage` は `before_dispatch`、`not_dispatched`、`partial_or_unconfirmed`、`acknowledged` のいずれかです。`dispatchPrimitiveAttempts` はアダプター原語の呼び出し数、`dispatchPrimitiveAcknowledgements` は確認数を記録し、どちらも期待結果を検証しません。
 - 変更 API 呼び出し前の失敗、最初の `PostMessageW` の拒否、DOM の変更前失敗応答は `dispatched=false` / `partialDispatchPossible=false` を返します。UIA 変更呼び出しの失敗、展開後の検索失敗、CDP コマンド書き込み試行後の失敗は `dispatched=null`、部分実行情報、元のエラーを保持します。`cdpRequestWriteAttempted=false` は CDP コマンド未書き込みを表し、JavaScript 例外は `providerScriptError` に残ります。`PostMessageW` 成功はキュー受理のみを確認します。旧互換/セマンティック Provider は最小化状態変化とセッション端点を観測しますが、復帰を要求しません（`minimizedWakeAttempted=false`）。
@@ -222,6 +223,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.56 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- DOM `typeText`、`pressKey`、`hotkey` はキーボード送出前に選択要素を再照合して focus し、要求／結果／呼出し／対象／端点の証拠を分離して保持します。対象欠落、focus 不可、focus 転送はクリック／システム入力 fallback なしでキーボード原語を阻止します。修正前回帰は対象 focus より先に `Input.insertText` が送られて失敗し、修正後の新規 focus 回帰八項はすべて合格しました。focus 採取と後続入力は非原子的で、Provider `verified=false`／`visualChangeObserved=null` は期待する編集／ショートカット結果を証明しません。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）と debug workspace build は終了 0、検査済み四バイナリはすべて 0.10.56 でした。静的二検査は `issueCount=0`。明示 debug core smoke は 11/11 合格し、MCP PID `33188` は自然終了 0、I/O 解放済み、終了要求なしでした。Cargo が生成した stdio 寿命バイナリの直接実行は終了 0 と六ケース合格を明示しました。workspace target の零テスト出力だけをこの受入れとしていません。
+- 完全直列 workspace tests は終了 101：agent 8/8、core 358/363、dev 4/4、MCP 34/34、smoke 20/20。失敗 target は core lib と owned-worker IPC です。Core の五断言は物理カーソル端点で失敗：背景入力 `(1530,795)` → `(1551,799)`、遮蔽取得 `(1646,824)` → `(1618,998)`、自有デスクトップ `(1807,857)` → `(1571,1015)`、UIA provider `(1627,443)` → `(1434,231)`、UIA wait `(1434,230)` → `(1855,671)`。前景はすべて `660684` を保持し、遮蔽取得の input tick は `312915593` → `312915843` でした。観測だけではユーザー／Provider に移動を帰属させません。断言を緩めず、合格を得るための原生ケース replay はありません。
+- 遮蔽 WGC PNG は独立復号で 304×232／282,112 RGBA bytes、中心 `(20,200,20)` でしたが、残る対象画素／最小化 matrix 断言前に厳密 session 断言が失敗しました。自有デスクトップでは invoke、期待タイトル、視覚変化と期待 marker を観測し、cleanup は閉鎖済み、active Job processes は零でした。UIA／wait はカーソル断言前に独立した期待 Name 読取り、イベント処理、取消、handler 削除まで到達しました。Owned-worker は `owned_worker.rs:1508` の明示復帰 `cursorPreserved=true` で失敗：`print-window` は信頼できる 450×275／495,000-byte RGBA frame を生成し、minimized true → false、前景保持、カーソル非保持でした。読取り専用 IPC には未到達で、0.10.55 の ListBox frame 差異は未解決です。
+- 制御 headless Chrome `158.0.8127.109` は新しい task-owned profile を使い、個人 profile は使いません。拡張なし／hermetic は主張しません。修正前 MCP 0.10.55 は活動 decoy に ` #goal 中文` を挿入し、選択 target は不変でした。0.10.56 の独立した期待状態五検査は合格：selector 入力は target のみ、text／role 入力は textarea のみを更新し、focus 不可／転送／対象削除にはキーボード入力がありません。成功した text は focus と入力を確認し、`verified=false` を保持します。拒否は false／null 送出と focus 証拠を保持します。転送では活動要素の両端点が等しくても二つの focus イベントがあり、`domFocusChanged=false` は瞬間的変化なしを意味しません。独立前景保持は 5/5、カーソル保持は 1/5 のみで、厳密 session 受入れは失敗しました。
+- 別のキー結果 baseline は上記五ケースを replay しません。Home と Ctrl+A のイベントは選択 target に到達しましたが、`code=""`／`keyCode=0`、selection は `[15,15]` のままで期待 `[0,0]`／`[0,15]` に未到達でした。Home は三要求、Ctrl+A は五要求を確認し、対象 focus は確認済み、Provider 検証は false です。この標本は前景 `2754490`、カーソル `(798,763)` を保持しました。各操作内 input ticks は同じでも全体は `315141656` → `315143281` で、連続キーボード／session 安全を証明しません。script 終了 0／`RunCompleted=true` は baseline 観測完了であってショートカット合格ではなく、先の厳密失敗を上書きしません。
+- Helper の失敗は分離して保持します。最初の setup socket 失敗は MCP 起動前、後の既定 `gb2312` stdin は不一致応答と不明な操作結果でした。独立 initialize／ping 対照はその writer の invalid-UTF-8 エラーと明示 UTF-8 の有効応答を区別しました。五ケース実行では Home 確認後の読戻し変数が read-only `$HOME` と衝突し、結果状態は未保存、Ctrl+A は未実行でした。Helper は task 専用変数、明示 UTF-8、最後の完了／実行中応答を保持します。Windows ネットワーク設定は変更せず、これらの失敗を遡って零送出に分類しません。
+- 五つの browser scratch tree は検査し、正確な範囲パスで削除して独立に不存在を確認しました。Browser 受入れの task-owned Chrome／MCP はすべて自然終了 0、終了要求なしで、最後の独立検査は project target process 零と記録原生 PNG の不存在を確認しました。再利用 helper は同じ SHA256 で無視対象 `.codex/tmp/cdp-keyboard-acceptance-0.10.56.ps1` に移しました。既存 35,253-byte describe と Rust cache は保持します。包装、公開、インストール済み service の変更／終了はありません。既存の自動 push 拒否は有効で、同等 retry／remote 同期はありません。
+- 三つの README に保持した受入れ事実の検査後、正確な `.codex/tmp/validation-0.10.56.log`（265,525 bytes）のみを削除し、不存在を確認しました。再帰削除はなく、他の診断／再利用 helper は保持しました。
 
 2026-12-12（Asia/Tokyo）の 0.10.55 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
