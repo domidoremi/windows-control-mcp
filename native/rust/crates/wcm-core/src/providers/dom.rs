@@ -1466,7 +1466,7 @@ fn dom_input_dispatch_inner(
             let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             dispatch.call("Input.dispatchKeyEvent", true, || {
-                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("rawKeyDown", key.modifier_mask))
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.down_event(key.modifier_mask))
             })?;
             if hold_ms > 0 {
                 std::thread::sleep(Duration::from_millis(hold_ms));
@@ -1486,15 +1486,25 @@ fn dom_input_dispatch_inner(
             }
             let keys = keys.iter().map(|key| cdp_key_spec(key)).collect::<Result<Vec<_>, _>>()?;
             let mut modifiers: u32 = 0;
+            let mut modifier_counts = [0usize; 4];
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             for key in &keys {
+                if key.modifier_mask != 0 {
+                    modifier_counts[key.modifier_mask.trailing_zeros() as usize] += 1;
+                }
                 modifiers |= key.modifier_mask;
                 dispatch.call("Input.dispatchKeyEvent", true, || {
-                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("rawKeyDown", modifiers))
+                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.down_event(modifiers))
                 })?;
             }
-            for (index, key) in keys.iter().enumerate().rev() {
-                modifiers = keys[..index].iter().fold(0, |mask, key| mask | key.modifier_mask);
+            for key in keys.iter().rev() {
+                if key.modifier_mask != 0 {
+                    let count = &mut modifier_counts[key.modifier_mask.trailing_zeros() as usize];
+                    *count -= 1;
+                    if *count == 0 {
+                        modifiers &= !key.modifier_mask;
+                    }
+                }
                 dispatch.call("Input.dispatchKeyEvent", true, || {
                     ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", modifiers))
                 })?;
@@ -1547,7 +1557,7 @@ impl CdpKeySpec {
     fn event(&self, kind: &str, modifiers: u32) -> Value {
         json!({
             "type": kind,
-            "key": self.key,
+            "key": self.key_with_modifiers(modifiers),
             "code": self.code,
             "windowsVirtualKeyCode": self.virtual_key,
             "nativeVirtualKeyCode": self.virtual_key,
@@ -1555,10 +1565,62 @@ impl CdpKeySpec {
             "modifiers": modifiers,
         })
     }
+
+    fn down_event(&self, modifiers: u32) -> Value {
+        let text = if modifiers & 7 != 0 {
+            None
+        } else if self.virtual_key == 0x0D {
+            Some("\r".to_string())
+        } else if self.key.len() == 1 {
+            Some(self.key_with_modifiers(modifiers))
+        } else {
+            None
+        };
+        let mut event = self.event(if text.is_some() { "keyDown" } else { "rawKeyDown" }, modifiers);
+        if let Some(text) = text {
+            let text = json!(text);
+            event["text"] = text.clone();
+            // CDP unmodifiedText retains Shift while excluding other modifiers.
+            event["unmodifiedText"] = text;
+        }
+        event
+    }
+
+    fn key_with_modifiers(&self, modifiers: u32) -> String {
+        if modifiers & 8 == 0 {
+            return self.key.clone();
+        }
+        let shifted = match self.virtual_key {
+            0x41..=0x5A => return self.key.to_ascii_uppercase(),
+            0x30 => ")",
+            0x31 => "!",
+            0x32 => "@",
+            0x33 => "#",
+            0x34 => "$",
+            0x35 => "%",
+            0x36 => "^",
+            0x37 => "&",
+            0x38 => "*",
+            0x39 => "(",
+            0xBA => ":",
+            0xBB => "+",
+            0xBC => "<",
+            0xBD => "_",
+            0xBE => ">",
+            0xBF => "?",
+            0xC0 => "~",
+            0xDB => "{",
+            0xDC => "|",
+            0xDD => "}",
+            0xDE => "\"",
+            _ => &self.key,
+        };
+        shifted.to_string()
+    }
 }
 
 /// Map the existing bounded Windows key vocabulary to CDP metadata. Printable
-/// codes use fixed US positions; raw key events do not synthesize text or infer a layout.
+/// codes and Shift text use fixed US positions, without inferring the active layout or IME.
 fn cdp_key_spec(raw: &str) -> Result<CdpKeySpec, ProviderError> {
     let unsupported = || ProviderError::new(
         "validation_failed",
@@ -2157,7 +2219,7 @@ mod tests {
                 ("keyUp", "Home", "Home", 0x24, 0, 0),
             ]),
             ("pressKey", json!({ "key": "return" }), vec![
-                ("rawKeyDown", "Enter", "Enter", 0x0D, 0, 0),
+                ("keyDown", "Enter", "Enter", 0x0D, 0, 0),
                 ("keyUp", "Enter", "Enter", 0x0D, 0, 0),
             ]),
             ("hotkey", json!({ "keys": ["Control", "a"] }), vec![
@@ -2201,11 +2263,20 @@ mod tests {
     fn cdp_keyboard_modifiers_follow_pressed_prefix_and_reverse_release() {
         for (keys, expected_keys, expected_modifiers) in [
             (json!(["Ctrl", "Shift", "a"]),
-                vec!["Control", "Shift", "a", "a", "Shift", "Control"],
+                vec!["Control", "Shift", "A", "A", "Shift", "Control"],
                 vec![2, 10, 10, 10, 2, 0]),
             (json!(["Ctrl", "rctrl", "a"]),
                 vec!["Control", "Control", "a", "a", "Control", "Control"],
                 vec![2, 2, 2, 2, 2, 0]),
+            (json!(["Ctrl", "Ctrl", "a"]),
+                vec!["Control", "Control", "a", "a", "Control", "Control"],
+                vec![2, 2, 2, 2, 2, 0]),
+            (json!(["a", "Ctrl", "Shift"]),
+                vec!["a", "Control", "Shift", "Shift", "Control", "a"],
+                vec![0, 2, 10, 2, 0, 0]),
+            (json!(["Alt", "Ctrl", "win", "Shift", "a"]),
+                vec!["Alt", "Control", "Meta", "Shift", "A", "A", "Shift", "Meta", "Control", "Alt"],
+                vec![1, 3, 7, 15, 15, 15, 7, 3, 1, 0]),
         ] {
             let mut responses = vec![Some(keyboard_focus_acknowledgement(false))];
             responses.extend(expected_keys.iter().map(|_| Some(json!({}))));
@@ -2218,6 +2289,83 @@ mod tests {
                 assert_eq!(request["params"]["key"], json!(key));
                 assert_eq!(request["params"]["modifiers"], json!(modifiers));
             }
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_printable_and_enter_down_events_carry_text_only_once() {
+        for (raw, key, text) in [
+            ("a", "a", "a"), ("Z", "Z", "Z"), ("0", "0", "0"),
+            ("-", "-", "-"), ("Spacebar", " ", " "), ("return", "Enter", "\r"),
+        ] {
+            let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)),
+                Some(json!({})), Some(json!({}))]);
+            let result = dom_input_dispatch(&mock.target, "pressKey", json!({ "key": raw }).as_object().unwrap());
+            let requests = mock.finish();
+            result.unwrap();
+            assert_eq!(requests.len(), 3, "{raw}");
+            assert_eq!(requests[1]["method"], json!("Input.dispatchKeyEvent"));
+            assert_eq!(requests[1]["params"]["type"], json!("keyDown"));
+            assert_eq!(requests[1]["params"]["key"], json!(key));
+            assert_eq!(requests[1]["params"]["text"], json!(text));
+            assert_eq!(requests[1]["params"]["unmodifiedText"], json!(text));
+            assert_eq!(requests[2]["params"]["type"], json!("keyUp"));
+            assert_eq!(requests[2]["params"]["key"], json!(key));
+            assert!(requests[2]["params"].get("text").is_none());
+            assert!(requests[2]["params"].get("unmodifiedText").is_none());
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_shift_changes_key_and_text_in_bounded_us_mapping() {
+        for (raw, expected) in [
+            ("a", "A"), ("Z", "Z"), ("0", ")"), ("1", "!"), ("2", "@"),
+            ("3", "#"), ("4", "$"), ("5", "%"), ("6", "^"), ("7", "&"),
+            ("8", "*"), ("9", "("), (";", ":"), ("=", "+"), (",", "<"),
+            ("-", "_"), (".", ">"), ("/", "?"), ("`", "~"), ("[", "{"),
+            ("\\", "|"), ("]", "}"), ("'", "\""), ("Spacebar", " "),
+        ] {
+            let key = cdp_key_spec(raw).unwrap();
+            let down = key.down_event(8);
+            assert_eq!(down["type"], json!("keyDown"), "{raw}");
+            assert_eq!(down["key"], json!(expected), "{raw}");
+            assert_eq!(down["text"], json!(expected), "{raw}");
+            assert_eq!(down["unmodifiedText"], json!(expected), "{raw}");
+            let up = key.event("keyUp", 8);
+            assert_eq!(up["key"], json!(expected), "{raw}");
+            assert!(up.get("text").is_none());
+        }
+        let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)),
+            Some(json!({})), Some(json!({})), Some(json!({})), Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "hotkey", json!({ "keys": ["Shift", "a"] }).as_object().unwrap());
+        let requests = mock.finish();
+        result.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[1]["params"]["type"], json!("rawKeyDown"));
+        assert_eq!(requests[2]["params"]["type"], json!("keyDown"));
+        assert_eq!(requests[2]["params"]["text"], json!("A"));
+        assert_eq!(requests[3]["params"]["type"], json!("keyUp"));
+        assert_eq!(requests[3]["params"]["key"], json!("A"));
+        assert!(requests[3]["params"].get("text").is_none());
+        assert_eq!(requests[4]["params"]["modifiers"], json!(0));
+    }
+
+    #[test]
+    fn cdp_keyboard_shortcuts_and_nonprinting_keys_do_not_synthesize_text() {
+        for raw in ["a", "Enter", "Spacebar"] {
+            let key = cdp_key_spec(raw).unwrap();
+            for modifiers in [1, 2, 4, 3, 10, 15] {
+                let down = key.down_event(modifiers);
+                assert_eq!(down["type"], json!("rawKeyDown"), "{raw}: {modifiers}");
+                assert!(down.get("text").is_none(), "{raw}: {modifiers}");
+                assert!(down.get("unmodifiedText").is_none(), "{raw}: {modifiers}");
+            }
+        }
+        for raw in ["Home", "Tab", "Backspace", "Escape", "F24", "CapsLock"] {
+            let down = cdp_key_spec(raw).unwrap().down_event(0);
+            assert_eq!(down["type"], json!("rawKeyDown"), "{raw}");
+            assert!(down.get("text").is_none(), "{raw}");
+            assert!(down.get("unmodifiedText").is_none(), "{raw}");
         }
     }
 
