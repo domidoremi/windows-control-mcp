@@ -756,6 +756,10 @@ fn retained_desktop_content(content: &Value) -> Value {
         "pattern",
         "targetId",
         "inputPath",
+        "timeoutMs",
+        "timeoutScope",
+        "resolverAttempted",
+        "targetStored",
         "requestedIndex",
         "requestedIndexType",
         "requestedIndexCount",
@@ -765,6 +769,9 @@ fn retained_desktop_content(content: &Value) -> Value {
         "visitedNodes",
         "observationCompleted",
         "observationStatus",
+        "templatePngReadAttempted",
+        "templatePngDecodeAttempted",
+        "templatePngValidationAttempted",
         "searchComplete",
         "truncated",
         "providerReadError",
@@ -866,7 +873,7 @@ fn resolve_fixture_button(
         "target.resolve",
         json!({"kind":"uia","query":{
         "windowHandleHash":hash,"name":name,"controlType":"Button"
-    },"evidenceLevel":"standard"}),
+    },"timeoutMs":50.0,"evidenceLevel":"standard"}),
     )?;
     let content = structured_content(&response, "target.resolve(fixture)")?;
     let metadata = retained_desktop_content(content);
@@ -874,6 +881,10 @@ fn resolve_fixture_button(
         || content.pointer("/data/target/name").and_then(Value::as_str) != Some(name)
         || content.pointer("/data/requestedIndex").and_then(Value::as_u64) != Some(0)
         || content.pointer("/evidence/requestedIndex").and_then(Value::as_u64) != Some(0)
+        || content.pointer("/data/timeoutMs").and_then(Value::as_u64) != Some(50)
+        || content.pointer("/evidence/timeoutMs").and_then(Value::as_u64) != Some(50)
+        || content.pointer("/data/timeoutScope").and_then(Value::as_str) != Some("uia_search")
+        || content.pointer("/evidence/timeoutScope").and_then(Value::as_str) != Some("uia_search")
         || content
             .pointer("/data/target/windowHandleHash")
             .and_then(Value::as_str)
@@ -1170,6 +1181,24 @@ mod tests {
                 "uiaInitializationAttempted":false,"uiaSearchAttempted":false,
                 "targetResolved":false,"visitedNodes":0,
                 "observationCompleted":false,"observationStatus":"unavailable"}),
+        ] {
+            let content = json!({"data":evidence,"evidence":evidence});
+            let retained = retained_desktop_content(&content);
+            assert_eq!(retained["data"], evidence);
+            assert_eq!(retained["evidence"], evidence);
+        }
+    }
+
+    #[test]
+    fn desktop_details_retain_resolver_timeout_scope_and_unattempted_stages() {
+        for evidence in [
+            json!({"timeoutMs":50,"timeoutScope":"uia_search","route":"uia"}),
+            json!({"timeoutMs":800,"timeoutScope":"not_applied","route":"point"}),
+            json!({"inputPath":"$.timeoutMs","route":"none",
+                "resolverAttempted":false,"targetStored":false,"targetResolved":false,
+                "uiaInitializationAttempted":false,"uiaSearchAttempted":false,
+                "templatePngReadAttempted":false,"templatePngDecodeAttempted":false,
+                "templatePngValidationAttempted":false}),
         ] {
             let content = json!({"data":evidence,"evidence":evidence});
             let retained = retained_desktop_content(&content);

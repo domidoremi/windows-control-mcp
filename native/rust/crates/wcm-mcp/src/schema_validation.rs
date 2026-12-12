@@ -77,13 +77,31 @@ pub fn validation_failure_evidence(
         evidence.insert("verified".to_string(), json!(false));
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
-    if tool.name == "target.resolve" {
-        let kind = args
+    if tool.name == "target.resolve"
+        || (tool.name == "automation.step" && issue.path == "$.resolve.timeoutMs")
+    {
+        let resolve_args = if tool.name == "target.resolve" { args } else { &args["resolve"] };
+        let kind = resolve_args
             .as_object()
             .and_then(|o| o.get("kind"))
             .and_then(Value::as_str)
             .unwrap_or("");
         evidence.insert("kind".to_string(), json!(kind));
+        evidence.insert("route".to_string(), json!("none"));
+        for key in [
+            "resolverAttempted", "targetResolved", "targetStored",
+            "uiaInitializationAttempted", "uiaSearchAttempted",
+            "templatePngReadAttempted", "templatePngDecodeAttempted",
+            "templatePngValidationAttempted", "captureAttempted", "captureProduced",
+            "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+            "observationCompleted", "captureReliable", "backgroundSafe", "intrusiveFallbackRequired",
+        ] {
+            evidence.insert(key.to_string(), json!(false));
+        }
+        evidence.insert("captureRoute".to_string(), json!("none"));
+        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
     evidence
 }

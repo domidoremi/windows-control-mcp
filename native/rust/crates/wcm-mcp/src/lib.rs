@@ -360,6 +360,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn target_resolve_timeout_schema_preserves_integer_bounds_for_both_entry_points() {
+        for (name, timeout_path, arguments) in [
+            ("target.resolve", "/properties/timeoutMs", json!({"kind":"point"})),
+            ("automation.step", "/properties/resolve/properties/timeoutMs",
+                json!({"resolve":{"kind":"point"}})),
+        ] {
+            let tool = wcm_core::tool_by_name(name).unwrap();
+            let schema = Value::Object(tool.input_schema.clone());
+            let property = schema.pointer(timeout_path).unwrap();
+            assert_eq!(property["type"], json!("integer"), "{name}");
+            assert_eq!(property["minimum"], json!(50), "{name}");
+            assert_eq!(property["maximum"], json!(5000), "{name}");
+            assert_eq!(property["default"], json!(800), "{name}");
+            assert!(schema_validation::validate_mcp_tool_arguments(&tool, &arguments).is_none());
+            for value in [json!(50), json!(50.0), json!(5000), json!(5000.0), json!(800.0)] {
+                let mut arguments = arguments.clone();
+                let target = if name == "target.resolve" {
+                    &mut arguments
+                } else {
+                    &mut arguments["resolve"]
+                };
+                target["timeoutMs"] = value;
+                assert!(schema_validation::validate_mcp_tool_arguments(&tool, &arguments).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn stdio_target_resolve_timeout_rejection_retains_non_resolution_evidence() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for name in ["target.resolve", "automation.step"] {
+                for value in [
+                    json!(50.5), Value::Null, json!(true), json!("50"),
+                    json!([]), json!({}), json!(49), json!(5001), json!(u64::MAX),
+                ] {
+                    let resolve = json!({
+                        "kind":"point","bounds":{"left":0,"top":0,"width":1,"height":1},
+                        "timeoutMs":value,
+                    });
+                    let mut arguments = if name == "target.resolve" {
+                        resolve
+                    } else {
+                        json!({"resolve":resolve,"action":{"type":"preview"}})
+                    };
+                    arguments["evidenceLevel"] = json!(level);
+                    let request = json!({
+                        "jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":name,"arguments":arguments},
+                    });
+                    let mut output = Vec::new();
+                    server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                    let response: Value = serde_json::from_slice(&output).unwrap();
+                    assert_eq!(response["result"]["isError"], json!(true), "{name}/{value}");
+                    let failure = &response["result"]["structuredContent"];
+                    assert_eq!(failure["error"]["code"], json!("validation_failed"));
+                    let path = if name == "target.resolve" { "$.timeoutMs" } else { "$.resolve.timeoutMs" };
+                    assert_eq!(failure["evidence"]["inputPath"], json!(path), "{name}/{value}");
+                    assert_eq!(failure["evidence"]["route"], json!("none"));
+                    for key in [
+                        "resolverAttempted", "targetResolved", "targetStored",
+                        "uiaInitializationAttempted", "uiaSearchAttempted",
+                        "templatePngReadAttempted", "templatePngDecodeAttempted",
+                        "templatePngValidationAttempted", "captureAttempted", "captureProduced",
+                        "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
+                    ] {
+                        assert_eq!(failure["evidence"][key], json!(false), "{name}/{level}/{value}/{key}");
+                    }
+                    assert_eq!(failure["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+                    assert!(failure.get("data").is_none());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_target_resolve_timeout_keeps_normalized_budget_and_route_scope() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for kind in ["uia", "point", "window-region"] {
+                for (value, expected) in [
+                    (Some(json!(50.0)), 50), (Some(json!(5000.0)), 5000), (None, 800),
+                ] {
+                    let mut arguments = json!({
+                        "kind":kind,"bounds":{"left":0,"top":0,"width":1,"height":1},
+                        "query":{"windowHandleHash":"unresolved-budget-fixture","name":"Budget fixture"},
+                        "evidenceLevel":level,
+                    });
+                    if let Some(value) = value {
+                        arguments["timeoutMs"] = value;
+                    }
+                    let request = json!({
+                        "jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":"target.resolve","arguments":arguments},
+                    });
+                    let mut output = Vec::new();
+                    server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                    let response: Value = serde_json::from_slice(&output).unwrap();
+                    let content = &response["result"]["structuredContent"];
+                    let expected_ok = kind != "uia";
+                    assert_eq!(content["ok"], json!(expected_ok), "{content}");
+                    if !expected_ok {
+                        assert_eq!(content["error"]["code"], json!("target_not_found"));
+                    }
+                    for section in if level == "standard" && expected_ok { vec!["data","evidence"] } else { vec!["evidence"] } {
+                        assert_eq!(content[section]["timeoutMs"], json!(expected), "{content}");
+                        assert_eq!(content[section]["timeoutScope"], json!(
+                            if kind == "uia" { "uia_search" } else { "not_applied" }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn stdio_uia_query_index_preserves_integral_values_in_lookup_failure_evidence() {
