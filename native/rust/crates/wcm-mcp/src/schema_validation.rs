@@ -50,6 +50,14 @@ pub fn validation_failure_evidence(
         evidence.insert("verified".to_string(), json!(false));
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
+    if tool.name == "observe.events" {
+        evidence.insert("windowRefreshApplied".to_string(), json!(false));
+        evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
     if tool.name == "target.resolve" {
         let kind = args
             .as_object()

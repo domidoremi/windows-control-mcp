@@ -435,6 +435,86 @@ mod tests {
     }
 
     #[test]
+    fn observe_events_schema_preserves_integer_pagination_bounds() {
+        let tool = wcm_core::tool_by_name("observe.events").unwrap();
+        for (field, minimum, maximum, default) in [
+            ("cursor", 0, None, 0), ("limit", 1, Some(100), 25),
+        ] {
+            let property = &tool.input_schema["properties"][field];
+            assert_eq!(property["type"], json!("integer"));
+            assert_eq!(property["minimum"], json!(minimum));
+            assert_eq!(property["default"], json!(default));
+            if let Some(maximum) = maximum {
+                assert_eq!(property["maximum"], json!(maximum));
+            } else {
+                assert!(property.get("maximum").is_none());
+            }
+            for value in [json!(minimum), json!(minimum as f64), json!(100), json!(100.0)] {
+                let mut args = json!({ "sessionId": "test" });
+                args[field] = value;
+                assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(), "{args}");
+            }
+            for (value, reason) in [
+                (Value::Null, "type"), (json!(true), "type"), (json!("1"), "type"),
+                (json!(minimum as f64 + 0.5), "type"), (json!(minimum - 1), "minimum"),
+            ] {
+                let mut args = json!({ "sessionId": "test" });
+                args[field] = value;
+                let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
+                assert_eq!(issue.path, format!("$.{field}"));
+                assert_eq!(issue.reason, reason);
+            }
+        }
+        let invalid_limit = json!({ "sessionId": "test", "limit": 101 });
+        assert_eq!(
+            schema_validation::validate_mcp_tool_arguments(&tool, &invalid_limit).unwrap().reason,
+            "maximum",
+        );
+    }
+
+    #[test]
+    fn stdio_observe_events_rejects_invalid_pagination_before_runtime() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for (field, value) in [
+            ("cursor", json!(0.5)), ("cursor", Value::Null), ("cursor", json!(-1)),
+            ("limit", json!(1.5)), ("limit", Value::Null), ("limit", json!(0)), ("limit", json!(101)),
+        ] {
+            let mut args = json!({ "sessionId": "must-not-be-read", "refresh": true, "evidenceLevel": "standard" });
+            args[field] = value;
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "observe.events", "arguments": args },
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["isError"], json!(true));
+            let failure = &response["result"]["structuredContent"];
+            assert_eq!(failure["error"]["code"], json!("validation_failed"));
+            assert_eq!(failure["evidence"]["inputPath"], json!(format!("$.{field}")));
+            for key in [
+                "windowRefreshApplied", "nativeEventBufferDrained", "captureAttempted",
+                "captureProduced", "dispatched", "verified",
+            ] {
+                assert_eq!(failure["evidence"][key], json!(false), "{field}/{key}");
+            }
+        }
+        for value in [json!(1), json!(1.0)] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "observe.events", "arguments": {
+                    "sessionId": "missing-session", "cursor": value, "limit": value, "refresh": false,
+                } },
+            });
+            let mut output = Vec::new();
+            server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+            let response: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(response["result"]["structuredContent"]["error"]["code"], json!("target_not_found"));
+        }
+    }
+
+    #[test]
     fn stdio_isolation_failure_preserves_before_dispatch_and_unknown_desktop_evidence() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
