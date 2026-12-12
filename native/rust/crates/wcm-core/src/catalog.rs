@@ -199,7 +199,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "ttlMs": { "type": "number", "minimum": 1000, "maximum": 1800000, "default": 300000 },
+                    "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 1800000, "default": 300000 },
                     "includeUiaEvents": { "type": "boolean", "default": false, "description": "Opt in to native target-subtree signals; no event is not proof of unchanged state." },
                     "windowHandleHash": { "type": "string", "description": "Explicit native UIA target; overrides hints.windowHandleHash. Required directly or in hints when includeUiaEvents=true." },
                     "hints": { "type": "object", "additionalProperties": true },

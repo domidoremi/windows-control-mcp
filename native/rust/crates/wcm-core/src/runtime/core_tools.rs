@@ -348,11 +348,31 @@ impl Runtime {
     }
 
     pub(super) fn observe_start(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let ttl_ms = args
-            .get("ttlMs")
-            .and_then(Value::as_i64)
-            .unwrap_or(300_000)
-            .clamp(1_000, 1_800_000);
+        let ttl_ms = match args.get("ttlMs") {
+            None => 300_000,
+            Some(value) => {
+                let ttl = value.as_f64().filter(|number| {
+                    number.is_finite() && number.fract() == 0.0
+                        && (1_000.0..=1_800_000.0).contains(number)
+                });
+                let Some(ttl) = ttl else {
+                    let mut failure = self.validation_failure(
+                        tool, started_at, "observe.start.ttlMs must be an integer between 1000 and 1800000.",
+                    );
+                    if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+                        evidence.insert("inputPath".to_string(), json!("$.ttlMs"));
+                        evidence.insert("sessionStored".to_string(), json!(false));
+                        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+                        evidence.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
+                        screenshot::mark_capture_not_attempted(evidence);
+                        evidence.insert("dispatched".to_string(), json!(false));
+                        evidence.insert("verified".to_string(), json!(false));
+                    }
+                    return failure;
+                };
+                ttl as i64
+            }
+        };
         let include_window_summary = args
             .get("includeWindowSummary")
             .and_then(Value::as_bool)
@@ -2234,6 +2254,76 @@ mod tests {
         assert_eq!(payload["foregroundPreserved"], json!(false));
         assert_eq!(payload["backgroundSafe"], json!(false));
         assert_eq!(payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn observation_start_ttl_preserves_integral_values_and_omission_default() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for value in [
+            json!(1000), json!(1000.0), json!(37500), json!(37500.0),
+            json!(1800000), json!(1800000.0),
+        ] {
+            let expected = value.as_f64().unwrap() as i64;
+            let started = runtime.run_tool("observe.start", &json!({
+                "ttlMs": value, "includeWindowSummary": false, "includeUiaEvents": false,
+            }));
+            assert_eq!(started["ok"], json!(true), "{started:?}");
+            assert_eq!(started["data"]["ttlMs"], json!(expected), "{value}");
+            let session_id = started["data"]["sessionId"].as_str().unwrap();
+            let stored = runtime.live_session(session_id).unwrap();
+            assert_eq!(stored.expires_at - stored.created_at, expected);
+            assert_eq!(started["data"]["expiresAt"], json!(stored.expires_at));
+            assert!(stored.native_uia.is_none());
+            assert_eq!(stored.screenshots_started, 0);
+            let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
+            assert_eq!(stopped["data"]["stopped"], json!(true));
+            assert!(runtime.state.read().unwrap().sessions.is_empty());
+        }
+        let started = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
+        assert_eq!(started["data"]["ttlMs"], json!(300000));
+        let session_id = started["data"]["sessionId"].as_str().unwrap();
+        let stored = runtime.live_session(session_id).unwrap();
+        assert_eq!(stored.expires_at - stored.created_at, 300000);
+        assert_eq!(
+            runtime.run_tool("observe.stop", &json!({"sessionId": session_id}))["data"]["stopped"],
+            json!(true),
+        );
+    }
+
+    #[test]
+    fn observation_start_ttl_rejects_invalid_values_before_creating_resources() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let native_before = uia_events::registry_status();
+        for value in [
+            Value::Null, json!(true), json!("1000"), json!(1000.5), json!(-1),
+            json!(999), json!(999.0), json!(1800001), json!(1800001.0),
+            json!(u64::MAX),
+        ] {
+            for include_uia_events in [false, true] {
+                let failed = runtime.run_tool("observe.start", &json!({
+                    "ttlMs": value, "includeWindowSummary": false,
+                    "includeUiaEvents": include_uia_events,
+                }));
+                assert_eq!(failed["ok"], json!(false), "{value}: {failed:?}");
+                assert_eq!(failed["error"]["code"], json!("validation_failed"), "{value}: {failed:?}");
+                assert_eq!(failed["evidence"]["inputPath"], json!("$.ttlMs"));
+                for key in [
+                    "sessionStored", "windowEnumerationAttempted", "nativeUiaSubscriptionAttempted",
+                    "captureAttempted", "captureProduced", "dispatched", "verified",
+                ] {
+                    assert_eq!(failed["evidence"][key], json!(false), "{value}/{key}");
+                }
+                assert!(runtime.state.read().unwrap().sessions.is_empty());
+            }
+        }
+        let rejected = runtime.run_tool("observe.start", &json!({
+            "ttlMs": 1000.5, "includeWindowSummary": true, "includeUiaEvents": true,
+        }));
+        assert_eq!(rejected["evidence"]["inputPath"], json!("$.ttlMs"));
+        assert_eq!(rejected["evidence"]["windowEnumerationAttempted"], json!(false));
+        assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], json!(false));
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        assert_eq!(uia_events::registry_status()["workerState"], native_before["workerState"]);
     }
 
     #[test]
