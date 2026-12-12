@@ -1462,20 +1462,21 @@ fn dom_input_dispatch_inner(
                     json_err("validation_failed", "pressKey requires non-empty key."),
                 ));
             }
+            let key = cdp_key_spec(key)?;
             let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             dispatch.call("Input.dispatchKeyEvent", true, || {
-                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", json!({ "type": "rawKeyDown", "key": key }))
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("rawKeyDown", key.modifier_mask))
             })?;
             if hold_ms > 0 {
                 std::thread::sleep(Duration::from_millis(hold_ms));
             }
             dispatch.call("Input.dispatchKeyEvent", true, || {
-                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }))
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", 0))
             })?;
         }
         "hotkey" => {
-            let keys = extract_hotkey_list(args);
+            let keys = extract_hotkey_list(args)?;
             if keys.is_empty() {
                 return Err(ProviderError::new(
                     "validation_failed",
@@ -1483,27 +1484,19 @@ fn dom_input_dispatch_inner(
                     json_err("validation_failed", "hotkey requires keys."),
                 ));
             }
+            let keys = keys.iter().map(|key| cdp_key_spec(key)).collect::<Result<Vec<_>, _>>()?;
             let mut modifiers: u32 = 0;
-            for k in &keys {
-                match k.to_ascii_lowercase().as_str() {
-                    "alt" | "lalt" | "ralt" => modifiers |= 1,
-                    "ctrl" | "control" | "lctrl" | "rctrl" => modifiers |= 2,
-                    "win" | "meta" | "super" => modifiers |= 4,
-                    "shift" | "lshift" | "rshift" => modifiers |= 8,
-                    _ => {}
-                }
-            }
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
-            for k in &keys {
+            for key in &keys {
+                modifiers |= key.modifier_mask;
                 dispatch.call("Input.dispatchKeyEvent", true, || {
-                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent",
-                        json!({ "type": "rawKeyDown", "key": k, "modifiers": modifiers }))
+                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("rawKeyDown", modifiers))
                 })?;
             }
-            for k in keys.iter().rev() {
+            for (index, key) in keys.iter().enumerate().rev() {
+                modifiers = keys[..index].iter().fold(0, |mask, key| mask | key.modifier_mask);
                 dispatch.call("Input.dispatchKeyEvent", true, || {
-                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent",
-                        json!({ "type": "keyUp", "key": k, "modifiers": modifiers }))
+                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", modifiers))
                 })?;
             }
         }
@@ -1542,19 +1535,124 @@ fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> (f64, f64) {
     (0.0, 0.0)
 }
 
-fn extract_hotkey_list(args: &JsonObject) -> Vec<String> {
-    if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+struct CdpKeySpec {
+    key: String,
+    code: String,
+    virtual_key: u16,
+    location: u8,
+    modifier_mask: u32,
+}
+
+impl CdpKeySpec {
+    fn event(&self, kind: &str, modifiers: u32) -> Value {
+        json!({
+            "type": kind,
+            "key": self.key,
+            "code": self.code,
+            "windowsVirtualKeyCode": self.virtual_key,
+            "nativeVirtualKeyCode": self.virtual_key,
+            "location": self.location,
+            "modifiers": modifiers,
+        })
+    }
+}
+
+/// Map the existing bounded Windows key vocabulary to CDP metadata. Printable
+/// codes use fixed US positions; raw key events do not synthesize text or infer a layout.
+fn cdp_key_spec(raw: &str) -> Result<CdpKeySpec, ProviderError> {
+    let unsupported = || ProviderError::new(
+        "validation_failed",
+        format!("Unsupported DOM key: {raw}"),
+        json_err("validation_failed", "DOM key has no supported Windows/CDP mapping."),
+    );
+    let spec = crate::providers::bg_input::parse_virtual_key(raw).ok_or_else(unsupported)?;
+    let code = match spec.vk {
+        0x30..=0x39 => format!("Digit{}", spec.vk as u8 as char),
+        0x41..=0x5A => format!("Key{}", spec.vk as u8 as char),
+        0x70..=0x87 => format!("F{}", spec.vk - 0x70 + 1),
+        vk => match vk {
+            0x08 => "Backspace",
+            0x09 => "Tab",
+            0x0D => "Enter",
+            0x10 => "ShiftLeft",
+            0x11 => "ControlLeft",
+            0x12 => "AltLeft",
+            0x13 => "Pause",
+            0x14 => "CapsLock",
+            0x1B => "Escape",
+            0x20 => "Space",
+            0x21 => "PageUp",
+            0x22 => "PageDown",
+            0x23 => "End",
+            0x24 => "Home",
+            0x25 => "ArrowLeft",
+            0x26 => "ArrowUp",
+            0x27 => "ArrowRight",
+            0x28 => "ArrowDown",
+            0x2C => "PrintScreen",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x5B => "MetaLeft",
+            0x5C => "MetaRight",
+            0xA1 => "ShiftRight",
+            0xA3 => "ControlRight",
+            0xA5 => "AltRight",
+            0xBA => "Semicolon",
+            0xBB => "Equal",
+            0xBC => "Comma",
+            0xBD => "Minus",
+            0xBE => "Period",
+            0xBF => "Slash",
+            0xC0 => "Backquote",
+            0xDB => "BracketLeft",
+            0xDC => "Backslash",
+            0xDD => "BracketRight",
+            0xDE => "Quote",
+            _ => return Err(unsupported()),
+        }.to_string(),
+    };
+    let key = match spec.vk {
+        0x10 | 0xA1 => "Shift".to_string(),
+        0x11 | 0xA3 => "Control".to_string(),
+        0x12 | 0xA5 => "Alt".to_string(),
+        0x5B | 0x5C => "Meta".to_string(),
+        0x20 => " ".to_string(),
+        0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xDE => raw.trim().to_string(),
+        _ => code.clone(),
+    };
+    let location = match spec.vk {
+        0x10..=0x12 | 0x5B => 1,
+        0xA1 | 0xA3 | 0xA5 | 0x5C => 2,
+        _ => 0,
+    };
+    let modifier_mask = match spec.vk {
+        0x12 | 0xA5 => 1,
+        0x11 | 0xA3 => 2,
+        0x5B | 0x5C => 4,
+        0x10 | 0xA1 => 8,
+        _ => 0,
+    };
+    Ok(CdpKeySpec { key, code, virtual_key: spec.vk, location, modifier_mask })
+}
+
+fn extract_hotkey_list(args: &JsonObject) -> Result<Vec<String>, ProviderError> {
+    if let Some(value) = args.get("keys") {
+        let invalid = || ProviderError::new(
+            "validation_failed",
+            "hotkey keys must be an array of non-empty strings.",
+            json_err("validation_failed", "hotkey keys must be non-empty strings."),
+        );
+        let arr = value.as_array().ok_or_else(invalid)?;
         return arr
             .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|value| value.as_str().map(str::trim).filter(|key| !key.is_empty())
+                .map(str::to_string).ok_or_else(invalid))
             .collect();
     }
     if let Some(combo) = args.get("combo").and_then(Value::as_str) {
-        return crate::providers::bg_input::parse_hotkey_combo(combo);
+        return Ok(crate::providers::bg_input::parse_hotkey_combo(combo));
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 fn json_err(code: &str, message: &str) -> JsonObject {
@@ -2048,6 +2146,134 @@ mod tests {
             assert_eq!(payload["dispatched"], json!(true));
             assert_eq!(payload["verified"], json!(false));
             assert_eq!(payload["visualChangeObserved"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_events_include_physical_and_virtual_key_metadata() {
+        for (action, args, expected) in [
+            ("pressKey", json!({ "key": "Home" }), vec![
+                ("rawKeyDown", "Home", "Home", 0x24, 0, 0),
+                ("keyUp", "Home", "Home", 0x24, 0, 0),
+            ]),
+            ("pressKey", json!({ "key": "return" }), vec![
+                ("rawKeyDown", "Enter", "Enter", 0x0D, 0, 0),
+                ("keyUp", "Enter", "Enter", 0x0D, 0, 0),
+            ]),
+            ("hotkey", json!({ "keys": ["Control", "a"] }), vec![
+                ("rawKeyDown", "Control", "ControlLeft", 0x11, 1, 2),
+                ("rawKeyDown", "a", "KeyA", 0x41, 0, 2),
+                ("keyUp", "a", "KeyA", 0x41, 0, 2),
+                ("keyUp", "Control", "ControlLeft", 0x11, 1, 0),
+            ]),
+            ("hotkey", json!({ "combo": "Ctrl+A" }), vec![
+                ("rawKeyDown", "Control", "ControlLeft", 0x11, 1, 2),
+                ("rawKeyDown", "A", "KeyA", 0x41, 0, 2),
+                ("keyUp", "A", "KeyA", 0x41, 0, 2),
+                ("keyUp", "Control", "ControlLeft", 0x11, 1, 0),
+            ]),
+        ] {
+            let mut responses = vec![Some(keyboard_focus_acknowledgement(true))];
+            responses.extend(expected.iter().map(|_| Some(json!({}))));
+            let mock = MockCdp::start(responses);
+            let result = dom_input_dispatch(&mock.target, action, args.as_object().unwrap());
+            let requests = mock.finish();
+            let payload = result.unwrap();
+            assert_eq!(requests.len(), expected.len() + 1);
+            assert_eq!(requests[0]["method"], json!("Runtime.evaluate"));
+            for (request, (kind, key, code, vk, location, modifiers)) in requests.iter().skip(1).zip(expected) {
+                assert_eq!(request["method"], json!("Input.dispatchKeyEvent"));
+                assert_eq!(request["params"]["type"], json!(kind));
+                assert_eq!(request["params"]["key"], json!(key));
+                assert_eq!(request["params"]["code"], json!(code));
+                assert_eq!(request["params"]["windowsVirtualKeyCode"], json!(vk));
+                assert_eq!(request["params"]["nativeVirtualKeyCode"], json!(vk));
+                assert_eq!(request["params"]["location"], json!(location));
+                assert_eq!(request["params"]["modifiers"], json!(modifiers));
+            }
+            assert_eq!(payload["dispatchPrimitiveAcknowledgements"], json!(requests.len()));
+            assert_eq!(payload["verified"], json!(false));
+            assert_eq!(payload["visualChangeObserved"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_modifiers_follow_pressed_prefix_and_reverse_release() {
+        for (keys, expected_keys, expected_modifiers) in [
+            (json!(["Ctrl", "Shift", "a"]),
+                vec!["Control", "Shift", "a", "a", "Shift", "Control"],
+                vec![2, 10, 10, 10, 2, 0]),
+            (json!(["Ctrl", "rctrl", "a"]),
+                vec!["Control", "Control", "a", "a", "Control", "Control"],
+                vec![2, 2, 2, 2, 2, 0]),
+        ] {
+            let mut responses = vec![Some(keyboard_focus_acknowledgement(false))];
+            responses.extend(expected_keys.iter().map(|_| Some(json!({}))));
+            let mock = MockCdp::start(responses);
+            let result = dom_input_dispatch(&mock.target, "hotkey", json!({ "keys": keys }).as_object().unwrap());
+            let requests = mock.finish();
+            result.unwrap();
+            assert_eq!(requests.len(), expected_keys.len() + 1);
+            for ((request, key), modifiers) in requests.iter().skip(1).zip(expected_keys).zip(expected_modifiers) {
+                assert_eq!(request["params"]["key"], json!(key));
+                assert_eq!(request["params"]["modifiers"], json!(modifiers));
+            }
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_key_mapping_is_bounded_and_normalizes_named_aliases() {
+        for (raw, key, code, vk, location, modifier_mask) in [
+            ("  eSc  ", "Escape", "Escape", 0x1B, 0, 0),
+            ("Spacebar", " ", "Space", 0x20, 0, 0),
+            ("pgup", "PageUp", "PageUp", 0x21, 0, 0),
+            ("left", "ArrowLeft", "ArrowLeft", 0x25, 0, 0),
+            ("f1", "F1", "F1", 0x70, 0, 0),
+            ("F24", "F24", "F24", 0x87, 0, 0),
+            ("z", "z", "KeyZ", 0x5A, 0, 0),
+            ("0", "0", "Digit0", 0x30, 0, 0),
+            ("-", "-", "Minus", 0xBD, 0, 0),
+            ("menu", "Alt", "AltLeft", 0x12, 1, 1),
+            ("ralt", "Alt", "AltRight", 0xA5, 2, 1),
+            ("rshift", "Shift", "ShiftRight", 0xA1, 2, 8),
+            ("super", "Meta", "MetaLeft", 0x5B, 1, 4),
+            ("rwin", "Meta", "MetaRight", 0x5C, 2, 4),
+        ] {
+            let spec = cdp_key_spec(raw).unwrap();
+            assert_eq!(spec.key, key, "{raw}");
+            assert_eq!(spec.code, code, "{raw}");
+            assert_eq!(spec.virtual_key, vk, "{raw}");
+            assert_eq!(spec.location, location, "{raw}");
+            assert_eq!(spec.modifier_mask, modifier_mask, "{raw}");
+        }
+        for raw in ["", " ", "F0", "F25", "中", "!", "not-a-key"] {
+            assert_eq!(cdp_key_spec(raw).err().unwrap().code, "validation_failed", "{raw}");
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_unsupported_tokens_block_focus_and_all_input() {
+        for (action, args) in [
+            ("pressKey", json!({ "key": "not-a-key" })),
+            ("pressKey", json!({ "key": "中" })),
+            ("hotkey", json!({ "keys": ["Ctrl", "not-a-key"] })),
+            ("hotkey", json!({ "keys": ["Ctrl", ""] })),
+            ("hotkey", json!({ "keys": ["Ctrl", 1] })),
+            ("hotkey", json!({ "keys": "Ctrl+A", "combo": "Ctrl+A" })),
+            ("hotkey", json!({ "combo": "Ctrl+not-a-key" })),
+        ] {
+            let mock = MockCdp::start(Vec::new());
+            let result = dom_input_dispatch(&mock.target, action, args.as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert!(requests.is_empty(), "{action}: {args}");
+            assert_eq!(error.code, "validation_failed", "{action}: {args}");
+            assert_eq!(error.payload["domFocusRequestAttempted"], json!(false));
+            assert_eq!(error.payload["domFocusCallAttempted"], json!(false));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(error.payload["dispatched"], json!(false));
+            assert_eq!(error.payload["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(error.payload["verified"], json!(false));
         }
     }
 
