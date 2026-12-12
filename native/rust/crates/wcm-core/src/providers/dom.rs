@@ -373,18 +373,26 @@ fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, Pro
     stream
         .write_all(req.as_bytes())
         .map_err(|e| ProviderError::unavailable(format!("CDP HTTP write failed: {e}")))?;
-    let mut raw = Vec::new();
-    stream
-        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| ProviderError::unavailable(format!("CDP HTTP read failed: {e}")))?;
-    if raw.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err(ProviderError::unavailable("CDP HTTP response too large"));
+    let mut reader = BufReader::new(stream);
+    let mut header_bytes = Vec::new();
+    loop {
+        let line_start = header_bytes.len();
+        let read = reader
+            .by_ref()
+            .take((MAX_HTTP_RESPONSE_BYTES + 1 - header_bytes.len()) as u64)
+            .read_until(b'\n', &mut header_bytes)
+            .map_err(|e| ProviderError::unavailable(format!("CDP HTTP read failed: {e}")))?;
+        if header_bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(ProviderError::unavailable("CDP HTTP response too large"));
+        }
+        if read == 0 {
+            return Err(ProviderError::unavailable("Malformed CDP HTTP response"));
+        }
+        if &header_bytes[line_start..] == b"\r\n" {
+            break;
+        }
     }
-    let text = String::from_utf8_lossy(&raw);
-    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
-        return Err(ProviderError::unavailable("Malformed CDP HTTP response"));
-    };
+    let headers = String::from_utf8_lossy(&header_bytes);
     let status_line = headers.lines().next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
@@ -407,8 +415,44 @@ fn http_get_json_with_timeout(url: &str, timeout: Duration) -> Result<Value, Pro
                 && v.to_ascii_lowercase().contains("chunked")
         })
     });
+    let mut content_length = None;
+    if !is_chunked {
+        for line in headers.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            let length = value.trim().parse::<usize>().map_err(|_| {
+                ProviderError::unavailable("Malformed CDP HTTP Content-Length")
+            })?;
+            if content_length.is_some_and(|previous| previous != length) {
+                return Err(ProviderError::unavailable(
+                    "Conflicting CDP HTTP Content-Length values",
+                ));
+            }
+            content_length = Some(length);
+        }
+    }
+    let body_budget = MAX_HTTP_RESPONSE_BYTES - header_bytes.len();
+    if content_length.is_some_and(|length| length > body_budget) {
+        return Err(ProviderError::unavailable("CDP HTTP response too large"));
+    }
+    let mut body_bytes = Vec::new();
+    reader
+        .take(content_length.unwrap_or(body_budget + 1) as u64)
+        .read_to_end(&mut body_bytes)
+        .map_err(|e| ProviderError::unavailable(format!("CDP HTTP read failed: {e}")))?;
+    if body_bytes.len() > body_budget {
+        return Err(ProviderError::unavailable("CDP HTTP response too large"));
+    }
+    if content_length.is_some_and(|length| body_bytes.len() != length) {
+        return Err(ProviderError::unavailable("Truncated CDP HTTP response body"));
+    }
+    let body = String::from_utf8_lossy(&body_bytes);
     let json_body = if is_chunked {
-        decode_http_chunked(body)?
+        decode_http_chunked(&body)?
     } else {
         body.trim().to_string()
     };
@@ -2132,6 +2176,104 @@ mod tests {
         assert_eq!(err.code, "provider_unavailable");
         assert!(err.message.contains("Sec-WebSocket-Accept"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_get_json_reads_content_length_without_waiting_for_peer_close() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut first_line = String::new();
+            request.read_line(&mut first_line).unwrap();
+            assert_eq!(first_line, "GET /json/list HTTP/1.1\r\n");
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"[{"id":"fixture","title":"后台页面","type":"page"}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            // Keep the peer open until the client returns, including its failure path.
+            held.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let result = http_get_json_with_timeout(
+            &format!("http://127.0.0.1:{port}/json/list"),
+            Duration::from_millis(500),
+        );
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            result.unwrap(),
+            json!([{"id":"fixture", "title":"后台页面", "type":"page"}])
+        );
+    }
+
+    #[test]
+    fn http_get_json_rejects_invalid_truncated_and_over_budget_content_length() {
+        for (headers, body, expected_error) in [
+            ("Content-Length: invalid\r\n".to_string(), "{}", "Malformed"),
+            ("Content-Length: 3\r\n".to_string(), "{}", "Truncated"),
+            (
+                format!("Content-Length: {}\r\n", MAX_HTTP_RESPONSE_BYTES + 1),
+                "{}",
+                "too large",
+            ),
+            (
+                "Content-Length: 2\r\nContent-Length: 3\r\n".to_string(),
+                "{}",
+                "Conflicting",
+            ),
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+            let error = http_json_closed_peer_fixture(response).unwrap_err();
+            assert_eq!(error.code, "provider_unavailable");
+            assert!(error.message.contains(expected_error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn http_get_json_keeps_eof_and_chunked_response_compatibility() {
+        for response in [
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_string(),
+        ] {
+            assert_eq!(http_json_closed_peer_fixture(response).unwrap(), json!({"ok":true}));
+        }
+    }
+
+    fn http_json_closed_peer_fixture(response: String) -> Result<Value, ProviderError> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let result = http_get_json_with_timeout(
+            &format!("http://127.0.0.1:{port}/json/list"),
+            Duration::from_millis(500),
+        );
+        server.join().unwrap();
+        result
     }
 
     #[test]
