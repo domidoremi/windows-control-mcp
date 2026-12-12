@@ -1850,6 +1850,10 @@ pub(crate) use imp::{WindowMessageTarget, attach_message_cleanup_defaults};
 #[path = "bg_input_dpi_tests.rs"]
 mod dpi_tests;
 
+#[cfg(all(windows, test))]
+#[path = "bg_input_capture_evidence.rs"]
+mod capture_evidence;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1860,7 +1864,13 @@ mod tests {
     #[cfg(windows)]
     impl Drop for TestWindow {
         fn drop(&mut self) {
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            let result = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            let still_present = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(self.0)) }.as_bool();
+            eprintln!("[live-window-cleanup] {}", json!({
+                "windowHandleHash": crate::providers::window::hash_handle_from_hwnd(self.0),
+                "destroyAcknowledged": result.is_ok(), "windowPresentAfter": still_present,
+                "error": result.err().map(|error| error.to_string()),
+            }));
         }
     }
 
@@ -1884,12 +1894,16 @@ mod tests {
     impl Drop for LiveTestResources {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
-            for path in &self.files {
-                let _ = std::fs::remove_file(path);
-            }
+            let joined = self.worker.take().map(|worker| worker.join().is_ok());
+            let files: Vec<_> = self.files.iter().map(|path| {
+                let result = std::fs::remove_file(path);
+                json!({
+                    "path": path.display().to_string(), "removeAcknowledged": result.is_ok(),
+                    "filePresentAfter": path.try_exists().ok(),
+                    "error": result.err().map(|error| error.to_string()),
+                })
+            }).collect();
+            eprintln!("[live-fixture-cleanup] {}", json!({ "workerJoinSucceeded": joined, "files": files }));
         }
     }
 
@@ -2395,18 +2409,20 @@ mod tests {
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-            GetForegroundWindow, HWND_BOTTOM, HWND_TOP, MSG, PM_REMOVE, PeekMessageW,
-            RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+            GetForegroundWindow, GetWindow, GW_HWNDPREV, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
+            HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW,
+            RegisterClassW, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
             WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-            WS_EX_NOACTIVATE, GWLP_USERDATA, GetWindowLongPtrW, IsIconic,
+            WS_EX_NOACTIVATE, WS_EX_TOPMOST, GWLP_USERDATA, GetWindowLongPtrW, IsIconic, IsWindowVisible,
         };
         use windows::core::PCWSTR;
 
         use crate::providers::screenshot::{
             CaptureOptions, MinimizedStrategy, screenshot_capture_with_options,
         };
-        use crate::providers::vision::decode_png_bytes;
+        use crate::providers::bg_input::capture_evidence::{capture_record, read_original_png};
         use crate::runtime::Runtime;
         use crate::types::{JsonObject, RuntimeEnv};
 
@@ -2482,7 +2498,9 @@ mod tests {
         let stop_bg = Arc::clone(&stop);
         let t_state_bg = Arc::clone(&target_state);
         let o_state_bg = Arc::clone(&occluder_state);
-        let (tx, rx) = mpsc::channel::<(isize, isize)>();
+        let (tx, rx) = mpsc::channel::<(isize, isize, JsonObject)>();
+        let before_fixture = crate::providers::window::SessionSnapshot::capture();
+        let input_before_fixture = last_input_tick();
 
         let handle = thread::spawn(move || {
             let class_name: Vec<u16> = format!("WcmAcceptWin_{}\0", std::process::id())
@@ -2528,7 +2546,7 @@ mod tests {
                     140,
                     320,
                     240,
-                    None,
+                    Some(target_hwnd),
                     None,
                     Some(hinst),
                     None,
@@ -2537,7 +2555,7 @@ mod tests {
             };
             let _occluder_guard = TestWindow(occluder_hwnd);
 
-            unsafe {
+            let placement_attempted = unsafe {
                 SetWindowLongPtrW(
                     target_hwnd,
                     GWLP_USERDATA,
@@ -2548,31 +2566,40 @@ mod tests {
                     GWLP_USERDATA,
                     Arc::as_ptr(&o_state_bg) as isize,
                 );
-                let _ = ShowWindow(target_hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
+                SetWindowPos(
                     target_hwnd,
                     Some(HWND_BOTTOM),
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(occluder_hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ).expect("show target at bottom without activation");
+                let predecessor = GetWindow(target_hwnd, GW_HWNDPREV)
+                    .expect("read target predecessor before showing owned occluder");
+                let placement_attempted = predecessor != occluder_hwnd;
+                SetWindowPos(
                     occluder_hwnd,
-                    Some(HWND_TOP),
+                    placement_attempted.then_some(predecessor),
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+                        | if placement_attempted { Default::default() } else { SWP_NOZORDER },
+                ).expect("show owned occluder immediately above target without activation");
                 let _ = InvalidateRect(Some(target_hwnd), None, true);
                 let _ = InvalidateRect(Some(occluder_hwnd), None, true);
-            }
+                placement_attempted
+            };
 
-            let _ = tx.send((target_hwnd.0 as isize, occluder_hwnd.0 as isize));
+            let positioning = json!({
+                "targetBottomPlacementAcknowledged": true,
+                "occluderShowAcknowledged": true,
+                "occluderPlacementAttempted": placement_attempted,
+                "occluderPlacementAcknowledged": placement_attempted.then_some(true),
+            }).as_object().unwrap().clone();
+            let _ = tx.send((target_hwnd.0 as isize, occluder_hwnd.0 as isize, positioning));
             let mut msg = MSG::default();
             while !stop_bg.load(AtomicOrdering::Relaxed) {
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -2584,21 +2611,60 @@ mod tests {
         });
         let mut resources = LiveTestResources { stop, worker: Some(handle), files: Vec::new() };
 
-        let (target_raw, occluder_raw) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (target_raw, occluder_raw, mut fixture) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(target_raw, 0);
         assert_ne!(occluder_raw, 0);
         let target_hwnd = HWND(target_raw as *mut std::ffi::c_void);
+        let occluder_hwnd = HWND(occluder_raw as *mut std::ffi::c_void);
         let target_hash = crate::providers::window::hash_handle_from_hwnd(target_hwnd);
         thread::sleep(Duration::from_millis(120));
+        let target_rect = crate::providers::dpi::window_rect_in_screen(target_hwnd).expect("read target physical rect");
+        let occluder_rect = crate::providers::dpi::window_rect_in_screen(occluder_hwnd).expect("read occluder physical rect");
+        let predecessor = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) }.expect("read target predecessor");
+        let successor = unsafe { GetWindow(occluder_hwnd, GW_HWNDNEXT) }.expect("read occluder successor");
+        let owner = unsafe { GetWindow(occluder_hwnd, GW_OWNER) }.expect("read occluder owner");
+        fixture.extend(json!({
+            "targetRect": target_rect.to_bounds_object(), "occluderRect": occluder_rect.to_bounds_object(),
+            "targetContainedByOccluder": occluder_rect.left <= target_rect.left && occluder_rect.top <= target_rect.top
+                && occluder_rect.right >= target_rect.right && occluder_rect.bottom >= target_rect.bottom,
+            "occluderOwnedByTarget": owner == target_hwnd,
+            "occluderImmediatelyAboveTarget": predecessor == occluder_hwnd && successor == target_hwnd,
+            "targetVisible": unsafe { IsWindowVisible(target_hwnd) }.as_bool(),
+            "occluderVisible": unsafe { IsWindowVisible(occluder_hwnd) }.as_bool(),
+            "targetTopmost": unsafe { GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
+            "occluderTopmost": unsafe { GetWindowLongPtrW(occluder_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
+            "rectObservationScope": "physical-outer-rect-and-immediate-owned-neighbor-snapshot",
+        }).as_object().unwrap().clone());
+        let after_fixture = crate::providers::window::SessionSnapshot::capture();
+        let input_after_fixture = last_input_tick();
+        let fixture_observation = after_fixture.observation_since(before_fixture);
+        eprintln!("[live-occlusion-fixture] {}", json!({
+            "fixture": fixture,
+            "foregroundBefore": before_fixture.foreground, "foregroundAfter": after_fixture.foreground,
+            "cursorBefore": before_fixture.cursor, "cursorAfter": after_fixture.cursor,
+            "foregroundPreserved": fixture_observation.foreground_preserved,
+            "cursorPreserved": fixture_observation.cursor_preserved,
+            "lastInputTickBefore": input_before_fixture, "lastInputTickAfter": input_after_fixture,
+            "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
+        }));
+        for key in ["targetContainedByOccluder", "occluderOwnedByTarget", "occluderImmediatelyAboveTarget", "targetVisible", "occluderVisible"] {
+            assert_eq!(fixture[key], json!(true), "fixture={fixture:?}");
+        }
+        for key in ["targetTopmost", "occluderTopmost"] {
+            assert_eq!(fixture[key], json!(false), "fixture={fixture:?}");
+        }
 
         // Acceptance Criterion 1: Occluded window capture returns target (GREEN), not occluder (RED).
         let tmp1 = resources.temp_image("accept-1");
         let before_capture = crate::providers::window::SessionSnapshot::capture();
         let input_before = last_input_tick();
-        let cap1 = screenshot_capture_with_options(&target_hash, &tmp1, CaptureOptions::default())
-            .expect("occluded capture");
+        let cap1_result = screenshot_capture_with_options(&target_hash, &tmp1, CaptureOptions::default());
         let after_capture = crate::providers::window::SessionSnapshot::capture();
         let input_after = last_input_tick();
+        let img1_result = read_original_png(&tmp1);
+        eprintln!("[live-capture-evidence] phase=occluded {}",
+            capture_record(&cap1_result, &img1_result, before_capture, after_capture, (input_before, input_after)));
+        let cap1 = cap1_result.expect("occluded capture");
         assert_eq!(after_capture, before_capture,
             "session changed during occluded capture; last input ticks: {input_before:?} -> {input_after:?}");
         assert_eq!(cap1.get("ok"), Some(&json!(true)));
@@ -2609,8 +2675,7 @@ mod tests {
         assert_eq!(cap1.get("route"), Some(&json!("wgc-d3d11")));
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
 
-        let img1 = decode_png_bytes(&std::fs::read(&tmp1).unwrap()).unwrap();
-        let _ = std::fs::remove_file(&tmp1);
+        let img1 = img1_result.expect("decode original occluded PNG");
         let center_off = (((img1.height / 2) * img1.width + (img1.width / 2)) * 4) as usize;
         let (r1, g1, b1) = (img1.rgba[center_off], img1.rgba[center_off + 1], img1.rgba[center_off + 2]);
         assert!(
@@ -2741,16 +2806,21 @@ mod tests {
 
         let tmp2 = resources.temp_image("accept-2");
         let before_report = crate::providers::window::SessionSnapshot::capture();
-        let min_report = screenshot_capture_with_options(
+        let input_before_report = last_input_tick();
+        let min_report_result = screenshot_capture_with_options(
             &target_hash,
             &tmp2,
             CaptureOptions {
                 minimized_strategy: MinimizedStrategy::ReportOnly,
                 capture_cursor: false,
             },
-        )
-        .expect("minimized report_only");
-        let _ = std::fs::remove_file(&tmp2);
+        );
+        let after_report = crate::providers::window::SessionSnapshot::capture();
+        let input_after_report = last_input_tick();
+        let img2_result = read_original_png(&tmp2);
+        eprintln!("[live-capture-evidence] phase=minimized-report-only {}",
+            capture_record(&min_report_result, &img2_result, before_report, after_report, (input_before_report, input_after_report)));
+        let min_report = min_report_result.expect("minimized report_only");
         assert_eq!(min_report.get("captureReliable"), Some(&json!(false)));
         assert_eq!(min_report.get("degradedReason"), Some(&json!("minimized_no_frame")));
         assert_eq!(min_report.get("windowStateChanged"), Some(&json!(false)));
@@ -2788,15 +2858,21 @@ mod tests {
 
         let tmp3 = resources.temp_image("accept-3");
         let before_wake = crate::providers::window::SessionSnapshot::capture();
-        let woken_cap = screenshot_capture_with_options(
+        let input_before_wake = last_input_tick();
+        let woken_cap_result = screenshot_capture_with_options(
             &target_hash,
             &tmp3,
             CaptureOptions {
                 minimized_strategy: MinimizedStrategy::BackgroundWake,
                 capture_cursor: false,
             },
-        )
-        .expect("minimized background_wake");
+        );
+        let after_wake = crate::providers::window::SessionSnapshot::capture();
+        let input_after_wake = last_input_tick();
+        let img3_result = read_original_png(&tmp3);
+        eprintln!("[live-capture-evidence] phase=minimized-background-wake {}",
+            capture_record(&woken_cap_result, &img3_result, before_wake, after_wake, (input_before_wake, input_after_wake)));
+        let woken_cap = woken_cap_result.expect("minimized background_wake");
         assert_eq!(woken_cap.get("ok"), Some(&json!(true)));
         assert_eq!(woken_cap.get("wokeFromMinimized"), Some(&json!(true)));
         assert_eq!(woken_cap.get("windowStateChanged"), Some(&json!(true)));
@@ -2806,8 +2882,7 @@ mod tests {
         assert_live_session_preserved(before_wake, &woken_cap);
         assert_eq!(woken_cap.get("route"), Some(&json!("wgc-d3d11")));
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
-        let img3 = decode_png_bytes(&std::fs::read(&tmp3).unwrap()).unwrap();
-        let _ = std::fs::remove_file(&tmp3);
+        let img3 = img3_result.expect("decode original background-wake PNG");
         let c3 = (((img3.height / 2) * img3.width + (img3.width / 2)) * 4) as usize;
         let (r3, g3, b3) = (img3.rgba[c3], img3.rgba[c3 + 1], img3.rgba[c3 + 2]);
         assert!(
@@ -2851,10 +2926,18 @@ mod tests {
         let _ = unsafe { ShowWindow(target_hwnd, SW_SHOWMINNOACTIVE) };
         thread::sleep(Duration::from_millis(80));
         let before_failed_capture = crate::providers::window::SessionSnapshot::capture();
-        let failed_capture = screenshot_capture_with_options(
-            &target_hash, &blocked_parent.join("capture.png"),
+        let input_before_failed = last_input_tick();
+        let failed_path = blocked_parent.join("capture.png");
+        let failed_result = screenshot_capture_with_options(
+            &target_hash, &failed_path,
             CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
-        ).unwrap_err();
+        );
+        let after_failed_capture = crate::providers::window::SessionSnapshot::capture();
+        let input_after_failed = last_input_tick();
+        let failed_image = read_original_png(&failed_path);
+        eprintln!("[live-capture-evidence] phase=minimized-output-failure {}",
+            capture_record(&failed_result, &failed_image, before_failed_capture, after_failed_capture, (input_before_failed, input_after_failed)));
+        let failed_capture = failed_result.unwrap_err();
         assert_eq!(failed_capture.payload["route"], json!("wgc-d3d11"));
         assert_eq!(failed_capture.payload["captureReliable"], json!(false));
         assert_eq!(failed_capture.payload["windowStateChanged"], json!(true));
