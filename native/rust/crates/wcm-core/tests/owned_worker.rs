@@ -1432,6 +1432,8 @@ mod windows_test {
             closed["data"]["workerCleanup"]["workerIoReleased"],
             json!(true)
         );
+        assert_eq!(closed["data"]["workerReady"], json!(false));
+        assert_eq!(closed["data"]["workerProcessAlive"], json!(false));
         let foreground_after = unsafe { GetForegroundWindow() }.0 as isize;
         let cursor_after = sample_physical_cursor();
         let mut semantic_checks = json!({

@@ -1585,25 +1585,9 @@ impl NativeSession {
         let mut data = self.summary("close");
         let mut attempts = 0;
         let mut acknowledgements = 0;
-        let worker_failure = if let Some(worker) = &mut self.worker {
-            match worker.stop() {
-                Ok(stopped) => {
-                    data.insert("workerCleanup".to_string(), json!(stopped));
-                    None
-                }
-                Err(err) => {
-                    data.insert("workerCleanup".to_string(), json!(err.payload));
-                    data.insert(
-                        "workerCleanupFailure".to_string(),
-                        json!(error_detail(&err)),
-                    );
-                    Some(err)
-                }
-            }
-        } else {
-            None
-        };
-        let cleanup = (|| {
+        // Owned processes can hold worker I/O. Terminate and observe them
+        // before waiting for I/O release, without increasing either deadline.
+        let process_cleanup = (|| {
             // Assignment can fail before resume. Never reopen a PID to kill it.
             for process in &self.processes {
                 if process_alive(process.process.raw())?
@@ -1660,9 +1644,31 @@ impl NativeSession {
                 self.processes.clear();
                 self.job.close()?;
             }
-            // Worker I/O can still be held by an owned process. Its failure
-            // must not prevent independent job/process termination, but the
-            // desktop stays retained until explicit worker cleanup succeeds.
+            Ok(())
+        })();
+        // Process cleanup failures must not skip independent worker cleanup.
+        let worker_failure = if let Some(worker) = &mut self.worker {
+            let stopped = worker.stop();
+            data.extend(worker.summary());
+            match stopped {
+                Ok(stopped) => {
+                    data.insert("workerCleanup".to_string(), json!(stopped));
+                    None
+                }
+                Err(err) => {
+                    data.insert("workerCleanup".to_string(), json!(err.payload));
+                    data.insert(
+                        "workerCleanupFailure".to_string(),
+                        json!(error_detail(&err)),
+                    );
+                    Some(err)
+                }
+            }
+        } else {
+            None
+        };
+        let cleanup = (|| {
+            process_cleanup?;
             if let Some(err) = worker_failure {
                 return Err(err);
             }

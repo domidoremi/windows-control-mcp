@@ -2231,6 +2231,81 @@ mod tests {
     }
 
     #[test]
+    fn owned_job_termination_precedes_dependent_worker_io_release() {
+        let mut native =
+            NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+        native.verify_desktop().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let startup = native.start_worker(&executable).unwrap_err();
+        assert_eq!(startup.payload["workerCleanup"]["workerIoReleased"], json!(true));
+        let launched = native.launch(
+            &executable.to_string_lossy(),
+            &[
+                "--exact".to_string(),
+                super::super::tests::FIXTURE_TEST.to_string(),
+                "--nocapture".to_string(),
+                "--test-threads=1".to_string(),
+            ],
+            None,
+        ).unwrap();
+        let process = KernelHandle(Some(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                false,
+                launched["processId"].as_u64().unwrap() as u32,
+            )
+        }.unwrap()));
+        assert!(process_alive(process.raw()).unwrap());
+        let process_raw = process.raw().0 as isize;
+        let (ready, received) = mpsc::sync_channel(1);
+        let (finished, wait_result) = mpsc::sync_channel(1);
+        let worker = native.worker.as_mut().unwrap();
+        assert!(worker.io_thread.is_none());
+        // A task-owned stand-in for I/O held by an owned process. Its retained
+        // process handle outlives the helper; no desktop or input is switched.
+        worker.io_thread = Some(thread::spawn(move || {
+            ready.send(()).unwrap();
+            let outcome = unsafe { WaitForSingleObject(HANDLE(process_raw as *mut _), 5000) };
+            let _ = finished.send(outcome.0);
+        }));
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first_close = native.close("explicit_close");
+        let cleanup_retry = first_close.is_err().then(|| native.close("fixture_cleanup"));
+        let wait_outcome = wait_result.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first_data = match &first_close {
+            Ok(data) => data,
+            Err(err) => &err.payload,
+        };
+        println!("owned-dependent-worker-cleanup={}", json!({
+            "firstCloseOk":first_close.is_ok(),
+            "firstCloseErrorCode":first_close.as_ref().err().map(|err| &err.code),
+            "firstWorkerIoReleased":first_data["workerCleanup"]["workerIoReleased"],
+            "firstWorkerExitObserved":first_data["workerCleanup"]["workerExitObserved"],
+            "activeJobProcesses":first_data["activeJobProcesses"],
+            "processCleanupVerified":first_data["processCleanupVerified"],
+            "dependencyExitObserved":wait_outcome == WAIT_OBJECT_0.0,
+            "fixtureCleanupRetryAttempted":cleanup_retry.is_some(),
+            "fixtureCleanupRetrySucceeded":cleanup_retry.as_ref().map(Result::is_ok),
+            "nativeCapturePerformed":false,"realApplicationAcceptancePerformed":false,"verified":false,
+        }));
+        if let Some(cleanup) = cleanup_retry {
+            cleanup.unwrap();
+        }
+        let closed = first_close.unwrap();
+        assert_eq!(wait_outcome, WAIT_OBJECT_0.0);
+        assert_eq!(closed["closed"], json!(true));
+        assert_eq!(closed["processCleanupVerified"], json!(true));
+        assert_eq!(closed["activeJobProcesses"], json!(0));
+        assert_eq!(closed["workerCleanup"]["workerExitObserved"], json!(true));
+        assert_eq!(closed["workerCleanup"]["workerIoReleased"], json!(true));
+        assert_eq!(closed["desktopHandleClosed"], json!(true));
+        assert_eq!(closed["workerReady"], json!(false));
+        assert_eq!(closed["workerProcessAlive"], json!(false));
+        assert_eq!(closed["verified"], json!(false));
+    }
+
+    #[test]
     fn owned_job_cleanup_continues_after_worker_io_release_timeout() {
         let mut native =
             NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
