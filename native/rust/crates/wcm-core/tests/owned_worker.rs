@@ -492,8 +492,51 @@ mod windows_test {
             assert_eq!(record[key], json!(false), "{key}");
         }
         assert!(!record.to_string().contains("wrong-section"));
+        let mut missing_target = pre_identity.clone();
+        missing_target["error"] = json!({
+            "code":"validation_failed","message":"Native worker requires an owned window identity.",
+        });
+        missing_target["evidence"].as_object_mut().unwrap()
+            .remove("preDispatchWindowIdentityVerified");
+        missing_target["evidence"]["workerResult"].as_object_mut().unwrap()
+            .remove("preDispatchWindowIdentityVerified");
+        let record = wake_capture_record(&missing_target, before, before);
+        assert_eq!(record["responseSection"], json!("evidence"));
+        assert_eq!(record["error"]["code"], json!("validation_failed"));
+        assert_eq!(record["error"]["message"], json!("Native worker requires an owned window identity."));
+        assert_eq!(record["capture"]["workerRequestSubmitted"], json!(true));
+        assert_eq!(record["capture"]["workerRequestCompleted"], json!(true));
+        assert_eq!(record["capture"]["workerCaptureObservationStage"], json!("reply_received"));
+        assert_eq!(record["capture"]["route"], json!("none"));
+        assert_eq!(record["capture"]["providerVerified"], json!(false));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+        ] {
+            assert_eq!(record["capture"][key], json!(false), "{key}");
+            assert_eq!(record["capture"]["parentCapture"][key], json!(false), "{key}");
+        }
+        for key in [
+            "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+            "workerPreDispatchWindowIdentityVerified", "workerPostDispatchWindowIdentityVerified",
+            "postDispatchWindowIdentityFailure", "workerPostDispatchWindowIdentityFailure",
+            "baselineReset", "observationCompleted", "observationStatus", "visualChangeObserved",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged",
+            "windowMinimizedBefore", "windowMinimizedAfter",
+        ] {
+            assert_eq!(record["capture"][key], Value::Null, "{key}");
+        }
+        assert_eq!(record["decodedFrame"]["pngAvailable"], json!(false));
+        assert_eq!(record["decodedFrame"]["decodeAttempted"], json!(false));
+        assert_eq!(record["decodedFrame"]["greenMarkerObserved"], Value::Null);
+        for key in [
+            "strictSessionAcceptancePerformed", "realApplicationAcceptancePerformed",
+            "frameFreshnessVerified",
+        ] {
+            assert_eq!(record[key], json!(false), "{key}");
+        }
         println!("owned-wake-receipt-fixture={}", json!({
-            "ok":true,"caseCount":4,"comparisonScope":"synthetic-worker-capture-receipts",
+            "ok":true,"caseCount":5,"comparisonScope":"synthetic-worker-capture-receipts",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));

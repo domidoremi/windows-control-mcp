@@ -909,15 +909,13 @@ fn run_native_worker(
             post_identity = Some(verify_window(target, job.raw()));
             result
         })();
-        if let Some(target) = request.window.as_ref() {
-            result = complete_native_operation(
-                target,
-                capturing,
-                &mut previous_frames,
-                result,
-                post_identity,
-            );
-        }
+        result = complete_native_operation(
+            request.window.as_ref(),
+            capturing,
+            &mut previous_frames,
+            result,
+            post_identity,
+        );
         let mut reply = WireReply::from_result(id, result);
         reply.data.remove("workerReady");
         if reply.data.get("route") == Some(&json!("win32-owned-desktop")) {
@@ -937,7 +935,7 @@ fn run_native_worker(
 }
 
 fn complete_native_operation(
-    target: &OwnedWindow,
+    target: Option<&OwnedWindow>,
     capturing: bool,
     previous: &mut VecDeque<(String, String)>,
     mut result: Result<JsonObject, ProviderError>,
@@ -983,7 +981,9 @@ fn complete_native_operation(
         };
         crate::providers::screenshot::mark_capture_not_attempted(payload);
     }
-    apply_owned_frame_observation(target, capturing, &mut result, previous);
+    if let Some(target) = target {
+        apply_owned_frame_observation(target, capturing, &mut result, previous);
+    }
     result
 }
 
@@ -1676,7 +1676,7 @@ mod tests {
         identity: Result<HWND, ProviderError>,
     ) -> Result<JsonObject, ProviderError> {
         let result = prepare_owned_capture(frame, include_pixels);
-        complete_native_operation(target, true, previous, result, Some(identity))
+        complete_native_operation(Some(target), true, previous, result, Some(identity))
     }
 
     fn successful_wake() -> BackgroundWakeOutcome {
@@ -1824,7 +1824,7 @@ mod tests {
             .as_object().unwrap().clone();
         let result = finish_owned_wake_capture_policy(result, true, Some(true), checks.clone(), Some(Ok(())));
         let captured = complete_native_operation(
-            &frame_target(1), true, &mut VecDeque::new(), result, Some(Ok(HWND::default())),
+            Some(&frame_target(1)), true, &mut VecDeque::new(), result, Some(Ok(HWND::default())),
         ).unwrap();
         assert_eq!(captured["wakeCapturePolicy"], json!("owned_non_input_desktop"));
         assert_eq!(captured["wakeCaptureAdmitted"], json!(true));
@@ -1885,7 +1885,7 @@ mod tests {
                     result, true, Some(true), checks, Some(Err(post.clone())),
                 );
                 let failed = complete_native_operation(
-                    &target, true, &mut previous, result, Some(Ok(HWND::default())),
+                    Some(&target), true, &mut previous, result, Some(Ok(HWND::default())),
                 ).unwrap_err();
                 assert_eq!(failed.code, original_code.unwrap_or(&post.code));
                 assert_eq!(failed.message, if original_code.is_some() { "Original frame failure." } else { &post.message });
@@ -1974,7 +1974,7 @@ mod tests {
                     false,
                 );
                 let failed = complete_native_operation(
-                    &target,
+                    Some(&target),
                     true,
                     &mut previous,
                     result,
@@ -2174,7 +2174,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(failed.payload["captureAttempted"], json!(true));
             let failed = complete_native_operation(
-                &frame_target(1),
+                Some(&frame_target(1)),
                 true,
                 &mut VecDeque::new(),
                 Err(failed),
@@ -2290,7 +2290,7 @@ mod tests {
                 true,
             );
             let captured = complete_native_operation(
-                &frame_target(1),
+                Some(&frame_target(1)),
                 true,
                 &mut VecDeque::new(),
                 captured,
@@ -2347,7 +2347,7 @@ mod tests {
         }
         let changed = frame_fixture(width as u32, height as u32, rgba);
         let failed = complete_native_operation(
-            &target,
+            Some(&target),
             true,
             &mut previous,
             woken_capture(prepare_owned_capture(changed.clone(), true)),
@@ -2394,6 +2394,90 @@ mod tests {
     }
 
     #[test]
+    fn owned_capture_missing_target_reports_zero_attempts_without_resetting_history() {
+        let history = VecDeque::from([
+            (owned_frame_key(&frame_target(1)), "first-frame".to_string()),
+            (owned_frame_key(&frame_target(2)), "second-frame".to_string()),
+        ]);
+        for capturing in [true, false] {
+            let mut previous = history.clone();
+            let failed = complete_native_operation(
+                None,
+                capturing,
+                &mut previous,
+                Err(ProviderError::new(
+                    "validation_failed",
+                    "Native worker requires an owned window identity.",
+                    json!({
+                        "dispatched":false, "dispatchPrimitiveAttempts":0,
+                        "dispatchPrimitiveAcknowledgements":0, "partialDispatchPossible":false,
+                        "originalDiagnostic":"retained",
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                )),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(failed.code, "validation_failed");
+            assert_eq!(failed.message, "Native worker requires an owned window identity.");
+            assert_eq!(failed.payload["originalDiagnostic"], json!("retained"));
+            assert_eq!(previous, history);
+            let relayed = finish_worker_reply(
+                JsonObject::new(),
+                WireReply::from_result("controlled-missing-target-rejection".to_string(), Err(failed)),
+                capturing,
+            )
+            .unwrap_err();
+            let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+            let native = relayed.payload["workerResult"].as_object().unwrap();
+            for data in [native, &relayed.payload, &recorded] {
+                for key in [
+                    "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                    "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+                ] {
+                    if capturing {
+                        assert_eq!(data.get(key), Some(&json!(false)), "{key}");
+                    } else {
+                        assert!(!data.contains_key(key), "{key}");
+                    }
+                }
+                if capturing {
+                    assert_eq!(data.get("captureRoute"), Some(&json!("none")));
+                } else {
+                    assert!(!data.contains_key("captureRoute"));
+                }
+                for key in [
+                    "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
+                    "postDispatchWindowIdentityFailure", "baselineReset", "frameHash",
+                    "observationCompleted", "observationStatus", "visualChangeObserved",
+                    "pngBase64", "pngEncodingCompleted", "captureFrameDimensions",
+                    "captureFrameByteCount", "windowMinimizedBefore", "windowMinimizedAfter",
+                    "minimizedWakeApplied", "windowStateChanged",
+                ] {
+                    assert!(!data.contains_key(key), "{key}");
+                }
+            }
+            assert_eq!(relayed.code, "validation_failed");
+            assert_eq!(relayed.message, "Native worker requires an owned window identity.");
+            assert_eq!(recorded["errorCode"], json!("validation_failed"));
+            for data in [&relayed.payload, &recorded] {
+                assert_eq!(data.get("workerRequestSubmitted"), Some(&json!(true)));
+                assert_eq!(data.get("workerRequestCompleted"), Some(&json!(true)));
+                if capturing {
+                    assert_eq!(data.get("workerCaptureObservationStage"), Some(&json!("reply_received")));
+                } else {
+                    assert!(!data.contains_key("workerCaptureObservationStage"));
+                }
+            }
+            assert_eq!(relayed.payload["verified"], json!(false));
+            assert!(!relayed.payload.contains_key("foregroundPreserved"));
+            assert!(!relayed.payload.contains_key("cursorPreserved"));
+        }
+    }
+
+    #[test]
     fn owned_capture_pre_dispatch_rejection_reports_zero_attempts_through_relay() {
         for (code, pre_identity) in [
             ("stale_target", Some(false)),
@@ -2421,7 +2505,7 @@ mod tests {
                 payload.insert("preDispatchWindowIdentityVerified".to_string(), json!(value));
             }
             let failed = complete_native_operation(
-                &target,
+                Some(&target),
                 true,
                 &mut previous,
                 Err(ProviderError::new(code, "Controlled pre-executor rejection.", payload)),
@@ -2512,7 +2596,7 @@ mod tests {
         .unwrap();
         let changed = frame_fixture(1, 1, vec![0, 255, 0, 255]);
         let failed = complete_native_operation(
-            &target,
+            Some(&target),
             true,
             &mut previous,
             woken_capture(prepare_owned_capture(changed.clone(), true)),
@@ -2608,7 +2692,7 @@ mod tests {
             )
         };
         let ordinary = complete_native_operation(
-            &target,
+            Some(&target),
             false,
             &mut previous,
             Err(semantic_failure()),
@@ -2629,7 +2713,7 @@ mod tests {
         assert_eq!(unchanged["visualChangeObserved"], json!(false));
 
         let pre_failed = complete_native_operation(
-            &target,
+            Some(&target),
             false,
             &mut previous,
             Err(ProviderError::new(
@@ -2679,7 +2763,7 @@ mod tests {
         )
         .unwrap();
         let post_failed = complete_native_operation(
-            &target,
+            Some(&target),
             false,
             &mut previous,
             Err(semantic_failure()),
@@ -2755,7 +2839,7 @@ mod tests {
             )
         };
         let failed = complete_native_operation(
-            &target,
+            Some(&target),
             true,
             &mut previous,
             Err(failure()),
@@ -2778,7 +2862,7 @@ mod tests {
             serde_json::Value::Null
         );
         let again = complete_native_operation(
-            &target,
+            Some(&target),
             true,
             &mut previous,
             Err(failure()),
