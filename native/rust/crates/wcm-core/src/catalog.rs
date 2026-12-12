@@ -239,8 +239,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "sessionId": { "type": "string" },
-                    "cursor": { "type": "number", "minimum": 0, "default": 0 },
-                    "limit": { "type": "number", "minimum": 1, "maximum": 100, "default": 25 },
+                    "cursor": { "type": "integer", "minimum": 0, "default": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                     "refresh": { "type": "boolean", "default": false }
                 }),
                 &["sessionId"],

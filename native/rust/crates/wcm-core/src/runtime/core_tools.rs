@@ -795,6 +795,14 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        let requested_cursor = match self.events_integer_argument(tool, started_at, args, "cursor", 0, 0..=usize::MAX) {
+            Ok(value) => value,
+            Err(failure) => return failure,
+        };
+        let limit = match self.events_integer_argument(tool, started_at, args, "limit", 25, 1..=100) {
+            Ok(value) => value,
+            Err(failure) => return failure,
+        };
         let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
         let refresh = args
             .get("refresh")
@@ -859,17 +867,8 @@ impl Runtime {
             ),
         };
         let session = native.session;
-        let requested_cursor = args
-            .get("cursor")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
         let effective_cursor = requested_cursor.max(session.dropped_events).min(session.cursor);
         let start_idx = effective_cursor.saturating_sub(session.dropped_events);
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(25)
-            .clamp(1, 100) as usize;
         let end_idx = start_idx.saturating_add(limit).min(session.events.len());
         let events: Vec<Value> = session.events[start_idx..end_idx]
             .iter()
@@ -904,6 +903,37 @@ impl Runtime {
             evidence.insert("verified".to_string(), json!(false));
         }
         success(tool, started_at, data, evidence)
+    }
+
+    fn events_integer_argument(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+        name: &str, default: usize, range: std::ops::RangeInclusive<usize>,
+    ) -> Result<usize, JsonObject> {
+        let Some(value) = args.get(name) else {
+            return Ok(default);
+        };
+        let parsed = value.as_u64().and_then(|number| usize::try_from(number).ok()).or_else(|| {
+            value.as_f64().filter(|number| {
+                number.is_finite() && number.fract() == 0.0 && *number >= 0.0
+                    && *number < 2_f64.powi(usize::BITS as i32)
+            }).map(|number| number as usize)
+        }).filter(|number| range.contains(number));
+        if let Some(number) = parsed {
+            return Ok(number);
+        }
+        let mut failure = self.validation_failure(
+            tool, started_at,
+            &format!("observe.events.{name} must be an integer between {} and {}.", range.start(), range.end()),
+        );
+        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(format!("$.{name}")));
+            evidence.insert("windowRefreshApplied".to_string(), json!(false));
+            evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+            screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("dispatched".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+        }
+        Err(failure)
     }
 
     pub(super) fn observe_stop(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -2429,6 +2459,127 @@ mod tests {
             last_frame_observed_at: None,
             native_uia: None,
         }
+    }
+
+    #[test]
+    fn event_pagination_preserves_integral_json_number_values() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.events").unwrap();
+        let mut observed = session();
+        for index in 0..3 {
+            observed.push_event(json!({ "type": "synthetic", "index": index }).as_object().cloned().unwrap());
+        }
+        runtime.store_session(observed).unwrap();
+        for (cursor, limit) in [
+            (json!(1), json!(1)), (json!(1.0), json!(1.0)),
+            (json!(1.0), json!(1)), (json!(1), json!(1.0)),
+        ] {
+            let args = json!({ "sessionId": "test", "cursor": cursor, "limit": limit, "refresh": false });
+            let result = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            assert_eq!(result["data"]["cursor"], json!(1));
+            assert_eq!(result["data"]["nextCursor"], json!(2));
+            let events = result["data"]["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1, "{args}");
+            assert_eq!(events[0]["seq"], json!(1));
+            assert_eq!(runtime.live_session("test").unwrap().cursor, 3);
+        }
+    }
+
+    #[test]
+    fn event_pagination_rejects_invalid_arguments_before_session_lookup() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.events").unwrap();
+        for (field, values) in [
+            ("cursor", vec![Value::Null, json!(true), json!("1"), json!(0.5), json!(-1)]),
+            ("limit", vec![Value::Null, json!(true), json!("1"), json!(1.5), json!(0), json!(101)]),
+        ] {
+            for value in values {
+                let mut args = json!({ "sessionId": "must-not-be-read", "refresh": true }).as_object().cloned().unwrap();
+                args.insert(field.to_string(), value.clone());
+                let result = runtime.observe_events_dispatch(&tool, now_ms(), &args);
+                assert_eq!(result["error"]["code"], json!("validation_failed"), "{field}: {value}; {result:?}");
+                assert_eq!(result["evidence"]["inputPath"], json!(format!("$.{field}")));
+                assert_eq!(result["evidence"]["windowRefreshApplied"], json!(false));
+                assert_eq!(result["evidence"]["nativeEventBufferDrained"], json!(false));
+                assert_eq!(result["evidence"]["captureAttempted"], json!(false));
+                assert_eq!(result["evidence"]["verified"], json!(false));
+            }
+        }
+    }
+
+    #[test]
+    fn event_pagination_clips_old_and_future_cursors_without_changing_page_size() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.events").unwrap();
+        let mut observed = session();
+        for index in 0..3 {
+            observed.push_event(json!({ "type": "synthetic", "index": index }).as_object().cloned().unwrap());
+        }
+        observed.events.remove(0);
+        observed.dropped_events = 1;
+        runtime.store_session(observed).unwrap();
+        let args = json!({ "sessionId": "test", "cursor": 0.0, "limit": 1.0 });
+        let first = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
+        assert_eq!(first["data"]["cursor"], json!(1));
+        assert_eq!(first["data"]["nextCursor"], json!(2));
+        assert_eq!(first["data"]["events"].as_array().unwrap().len(), 1);
+        assert_eq!(first["data"]["events"][0]["seq"], json!(1));
+        for cursor in [json!(100.0), json!(usize::MAX)] {
+            let args = json!({ "sessionId": "test", "cursor": cursor, "limit": 1.0 });
+            let page = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
+            assert_eq!(page["data"]["cursor"], json!(3));
+            assert_eq!(page["data"]["nextCursor"], json!(3));
+            assert!(page["data"]["events"].as_array().unwrap().is_empty());
+        }
+        let defaults = json!({ "sessionId": "test" });
+        let page = runtime.observe_events_dispatch(&tool, now_ms(), defaults.as_object().unwrap());
+        assert_eq!(page["data"]["cursor"], json!(1));
+        assert_eq!(page["data"]["nextCursor"], json!(3));
+        assert_eq!(page["data"]["events"].as_array().unwrap().len(), 2);
+        let retained = runtime.live_session("test").unwrap();
+        assert_eq!((retained.cursor, retained.dropped_events, retained.events.len()), (3, 1, 2));
+    }
+
+    #[test]
+    fn event_pagination_index_conversion_preserves_exact_integer_bounds() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.events").unwrap();
+        for value in [json!(0), json!(0.0), json!(1), json!(1.0), json!(usize::MAX)] {
+            let args = json!({ "cursor": value });
+            let parsed = runtime.events_integer_argument(
+                &tool, now_ms(), args.as_object().unwrap(), "cursor", 0, 0..=usize::MAX,
+            ).unwrap();
+            let expected = if value == json!(usize::MAX) { usize::MAX } else { value.as_f64().unwrap() as usize };
+            assert_eq!(parsed, expected);
+        }
+        let args = json!({ "cursor": 2_f64.powi(usize::BITS as i32) });
+        let failure = runtime.events_integer_argument(
+            &tool, now_ms(), args.as_object().unwrap(), "cursor", 0, 0..=usize::MAX,
+        ).unwrap_err();
+        assert_eq!(failure["error"]["code"], json!("validation_failed"));
+        assert_eq!(failure["evidence"]["inputPath"], json!("$.cursor"));
+        assert_eq!(failure["evidence"]["nativeEventBufferDrained"], json!(false));
+    }
+
+    #[test]
+    fn event_pagination_invalid_refresh_preserves_cached_session() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut observed = session();
+        observed.push_event(json!({ "type": "synthetic" }).as_object().cloned().unwrap());
+        runtime.store_session(observed).unwrap();
+        let result = runtime.run_tool("observe.events", &json!({
+            "sessionId": "test", "cursor": 0.5, "limit": 1.5, "refresh": true,
+        }));
+        assert_eq!(result["error"]["code"], json!("validation_failed"));
+        assert_eq!(result["evidence"]["inputPath"], json!("$.cursor"));
+        for key in ["windowRefreshApplied", "nativeEventBufferDrained", "captureAttempted", "verified"] {
+            assert_eq!(result["evidence"][key], json!(false));
+        }
+        let retained = runtime.live_session("test").unwrap();
+        assert_eq!((retained.cursor, retained.dropped_events, retained.events.len()), (1, 0, 1));
+        assert!(retained.window_summary.is_empty());
+        assert!(retained.last_window_observed_at.is_none());
     }
 
     fn frame_observation(window: &str, hash: &str) -> FrameObservation {
