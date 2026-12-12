@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.64`。
+Cargo 工作区版本：`0.10.65`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -62,6 +62,7 @@ Cargo 工作区版本：`0.10.64`。
 - 使用 `evidenceLevel=standard` 或 `debug` 保留完整 `data.pngBase64`；摘要格式可能省略像素或仅提供预览。`maxOutputTokens` 仍是输出估算，不截断 standard 数据。证据复制内联诊断，不重复像素。共享的 16 MiB PNG 上限同时适用于自有 Worker 编码，不是 Provider 采集／CDP 解码、进程总内存或序列化 MCP 回执的上限。
 - DOM 捕获返回 `captureStage`：`target_validation`、`cdp_capture`、`png_response`、`png_base64_decode`、`png_validation`、`output_directory`、`output_write` 或 `complete`。`cdpRequestWriteAttempted` 与 `cdpCaptureAcknowledged` 分开；后者记录匹配的成功 CDP 回应，不证明图像有效。`pngDataReceived` 表示 data 字符串存在；`pngBase64Decoded` 与 `capturePngByteCount` 记录解码后的压缩 PNG 字节。`pngValidationCompleted` 要求解出首幅 RGBA8 帧并检查流结束（`pngValidationScope="first_frame_rgba8_and_stream_end"`）；空、无效或不完整的 PNG 必须在文件输出前失败。后续动画帧、新鲜度及预期动作保持未验证（`verified=false`、`visualChangeObserved=null`）。
 - PNG 解码分别限制解码输出缓冲与首帧归一化 RGBA 平面为 64 MiB，包括灰度／RGB 扩张。超限在分配过大平面前返回 `budget_exceeded`／`png_decoded_plane_budget_exceeded`。`pngDecodeStage="decoded_buffer_budget"` 使用 `pngDimensionsScope="canvas"`；`rgba_normalization_budget` 使用 `first_frame`。`pngDimensions`、`pngDecodedBufferByteCount`、`pngRgbaByteCount` 与 `pngRgbaByteBudget` 保留尺寸、请求分配字节数及上限。解帧前或检查尺寸运算溢出时，RGBA 字节数为 `null`；不得用画布尺寸代替实际返回的首帧尺寸。
+- Image `query.region` 可选，使用局部帧像素。省略时搜索全帧；提供值时必须是 object，包含非负 `u32` 整数 `left`／`top` 及正 `u32` 整数 `width`／`height`。Null、错误类型、缺字段、负值／小数、零尺寸和超出 `u32::MAX` 的值返回 `validation_failed`，不得变成全帧搜索或截断坐标。校验位于必需目标字段及 minimized-strategy 校验之后、模板读取／解码及捕获／唤醒之前。有效区域保留与帧求交，空交集无匹配。失败保留对应 `inputPath`、`degradedReason="image_region_invalid"`、`regionValidationAttempted=true`、`regionValidated=false`、`route="none"` 及 false 的捕获／唤醒／模板／dispatch／验证字段，不得保存新目标、建立图像不存在结论或执行 `automation.step` 动作。定位返回区域修复提示，不建议降低匹配分数。
 - `target.resolve(kind="image")` 对 `query.templatePath` 与 `query.templateBase64` 的压缩 PNG 数据采用 16 MiB 上限。文件 metadata 使用已打开句柄，随后最多读取预算加一个溢出哨兵字节；metadata 不得代替读取上限。Base64 使用最多预算加一字节的有界输出切片，保留精确边界与 padding 支持。Base64 优先，失败后不得转读文件路径。默认 stdio 行 4 MiB、HTTP body 2 MiB 上限保持不变，内联输入可能先被传输层拒绝；模板上限不放宽传输限制，也不限制进程总内存。
 - 模板失败保留 `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）及 `templatePngByteBudget`。`templatePngFileBytesReported` 是 metadata 快照；超限 `templatePngBytesRead` 是有界前缀，不是文件总大小。文件进度使用 `templatePngReadAttempted`／`templatePngReadCompleted`；Base64 使用 `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded` 与 `templatePngDecodeCompleted`，未知解码计数为 `null`。Base64 完成不证明 PNG 像素有效。`templatePngValidationAttempted` 区分输入拒绝与 PNG 校验；PNG 错误保留原始代码、消息和平面预算字段。输入失败发生在目标捕获前（`captureAttempted=false`、`verified=false`），返回输入修复提示，不重放捕获或回退输入路由。
 - PNG 解码平面预算错误保留 `pngFrameDecoded`、`pngStreamEndValidated`，并返回 `pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false`。RGBA 输入复用解码缓冲，不复制第二幅平面。上限只约束这两类独立管理的平面，不限制进程总内存、解码器内部、压缩 CDP 数据、GPU 内存或后续动画帧。DOM 捕获在 `captureStage="png_validation"` 保留原预算错误码、消息及字段，不创建目录／写文件，不重放捕获或切换输入路由。
@@ -232,6 +233,41 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.65 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- Image-region 解析改为可失败结果及受检查的 `u32` 转换，不再将非法值当省略或截断 `u64` 字段；仅省略区域保留不限定搜索。区域错误先于模板解码／捕获，并通过目标定位、存在／不存在等待及闭环自动步骤保留输入修复证据。匹配、有效区域求交、原生捕获路由、侵入式门控和原生会话断言不变；锁文件仅更新五个 workspace 版本，无依赖或 tool-schema 变更。
+- 有效 core 0.10.64 基线为 1/4，14.71 秒后退出 101，开始时可用内存 7.74 GiB、项目／构建进程均为零。受控 8×8 RGBA 帧与 2×2 模板确认错误位置匹配，没有执行应用捕获或输入。
+
+| 基线案例 | 0.10.64 观测 | 0.10.65 结果 |
+| --- | --- | --- |
+| 九种非法区域结构／字段 | 继续进入 `base64_decode` 并返回模板输入错误，没有拒绝区域 | 九种均在对应区域输入路径拒绝，未解码模板 |
+| `left` 或 `top` = `4294967296` | 解析为 `(0,0,2,2)`，在 `(0,0)` 以 score 1.0 匹配 | 明确拒绝字段超范围 |
+| 零 width 或 height | 解析为无区域，在 `(4,3)` 以 score 1.0 匹配 | 明确拒绝非正尺寸 |
+| 省略／有效区域对照 | 在指定有效区域正确匹配 | 行为保留 |
+
+- 修复后区域回归 9/9 通过，24.98 秒后退出 0，开始时为 10.49 GiB、两类进程均为零；覆盖九种非法案例、四个字段在 `u32::MAX+1`／`u64::MAX`、两种零尺寸、省略、有效匹配／不匹配区域、精确 `u32` 边界及与帧裁剪求交。必需目标／minimized-strategy 校验保留优先级，有效区域的模板失败保留原始解码错误。
+- 实际 in-process Runtime 调用在 `target.resolve`、图像存在／不存在两种条件及 `automation.step` 保留区域失败。定位没有保存新目标并返回区域修复提示；wait 保留一次失败的 provider 尝试、`matched=false`、`conditionVerified=false` 及 `verified=false`；自动步骤保留 `failedStep=target.resolve`、`actionAttempted=false` 及无 action result。各路径保留 `route=none`、无模板／捕获／唤醒尝试及 false dispatch／验证。这些是校验路径检查，不是应用交互或严格前台／光标验收。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 18.53 秒后退出 0，开始时为 9.14 GiB、项目／构建进程均为零。
+- 完整串行 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）在 101.98 秒后退出 101，开始时为 10.22 GiB、两类进程均为零。Core 411/413，两项失败及独立 owned-worker target 失败如下。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 通过，原生 stdio 明确通过六项生命周期案例；全部新区域回归通过。已捕获的预期 unwind／poison panic 不计为额外失败，未降低原生断言或重放替换失败。
+
+| 失败的原生测试 | 前台端点 | 物理光标 before → after | 最近输入 tick |
+| --- | --- | --- | --- |
+| 后台鼠标／键盘／WGC 截图，`bg_input.rs:2365` | `104402658` 保持 | `(1280,719)` → `(1279,719)` | `340971750` → `340972390` |
+| 遮挡／最小化 matrix 点击，`bg_input.rs:1918` | `104402658` 保持 | `(1279,719)` → `(1279,720)` | 该失败点未记录 |
+| Owned-worker 最终断言，`owned_worker.rs:2124` | `104402658` 保持 | `(1279,720)` → `(1280,720)` | 最终收据未记录 |
+
+- 首项采集调用已返回，随后独立会话断言失败，后续 capture-result／会话断言未执行。Matrix 的首次遮挡采集通过有界端点检查：前台 `104402658`、光标 `(1279,719)` 及 tick `340972531` 保持；同次 PNG 解码为 304×232、282,112 RGBA 字节及中心 RGB `[20,200,20]`，可靠 WGC 回读／交付完成，无唤醒或状态变化。其后 `win32-bg-message` 点击报告三次尝试／队列确认、`dispatched=true`、`visualChangeObserved=true`、`verified=false` 及光标保持 false，随后独立会话断言失败；后续接收状态／最小化案例未执行。视觉变化观测不建立预期输入结果。
+- 自有 native-control 的有界检查通过，前台 `104402658`、光标 `(1280,720)` 保持，预期标题／marker 已验证且观察到视觉变化；invoke 使用 `uia-semantic`、已 dispatch、`verified=false`。两次采集均在 WGC 尺寸非正值后使用 PrintWindow，production isolated-proxy／严格会话／真实应用标志仍为 false。清理记录 closed、Job 活动进程零及 desktop handle 已关闭，desktop object 是否销毁仍未知。
+- Native UIA provider 案例通过，各端点光标 `(1280,720)`，tick 为 `341013218→341013875→341013875`，已观察属性事件／预期名称读取并移除 handler。Native wait 最终端点断言也通过，但 `(1280,720)` 两端点之间的清理前光标为 `(1279,720)`，tick 为 `341013875→341016468→341016468`；观察到匹配唤醒／周期重查／无关唤醒各一次、stop／TTL 取消及 handler 移除。这些端点通过不证明持续安全，也不修复此前失败。
+- 自有显式唤醒改变最小化 `true→false`、确认 `absolute_bottom`；WGC 尺寸非正值后，PrintWindow PNG 捕获／解码交付完成，450×275、12,420 个绿色像素。Provider-parent 报告端点保持，但独立光标为 `(1279,720)→(1279,719)`，tick 为 `341022406→341022546`，前台 `104402658` 保持。故意被拒绝的唤醒也改变最小化 `true→false`，保留原始 `provider_unavailable`／wake 错误及未确认 Z-order 边界，没有采集（`route=none`、无 PNG、采集阶段 false、`baselineReset=true`）；独立光标保持 `(1279,719)`，tick 为 `341022671→341022687`。两份收据均保留 Worker 原生会话样本未知、`backgroundSafe=false` 及新帧／严格会话／真实应用标志 false。
+- 最终 owned-worker IPC 收据已生成，记录 ready、自有桌面身份、预期标题／marker、Worker exit 及 I/O release；交互已 dispatch 且观察到视觉变化，但 Provider 验证仍为 false、Worker 会话观测不可用，无 system input／desktop switch。随后独立最终光标断言失败，因此不能将该 target 记为生命周期／会话验收通过。光标变化原因仍未确定。
+- 串行 debug workspace build 在 6.23 秒后退出 0，开始时为 8.81 GiB、项目／构建进程均为零；四个实际可执行产物均存在且 Cargo package ID 以 `#0.10.65` 结尾，没有打包、发布、创建 tag 或替换已安装 MCP。
+- 额外 native-region stdio 的首次门控记录可用内存 5.93 GiB、项目／构建进程均为零，阻止启动；没有创建原生进程或临时 runtime 目录，没有终止进程。
+- 证据复核后，同一门控以 7.12 GiB 可用内存及两类进程均零通过；实际 debug native stdio 入口为初始化及三个 tool call 返回四份 JSON 回复，验证 `serverInfo.version=0.10.65`，1.94 秒后退出 0。三项区域拒绝案例均通过：`target.resolve` 保留 left 输入路径，图像不存在 wait 保留区域 object 路径及 matched／condition verification false，`automation.step` 保留 width 路径、action attempted false 及无 action result。各路径保留 `validation_failed`、`route=none`、region／capture／template／wake／dispatch／verification 字段 false，Provider 前台／光标保持 true。这些是已观察到的传输回复及已验证的预期输入拒绝，不是应用效果；独立坐标、持续安全和真实应用／严格会话验收未建立。
+
+- 补充 debug dev 检查的首次资源门控记录 8.86 GiB 可用内存、一个构建进程及零项目 target 进程，阻止原生工具启动。稍后的只读采样确认构建进程已为零，没有终止任何进程；后续门控以 8.34 GiB 及两类进程均零通过。
+- 实际 debug `workspace-check` 与 `publication-check` 串行执行，分别在 2.33 和 0.77 秒后退出 0；两份已解析报告均为 `ok=true`、`issueCount=0`，workspace catalog 包含全部 35 个预期工具，publication 检查未发现已跟踪内部路径。检查后采样记录 7.79 GiB 可用内存、构建／项目 target 进程均零。Publication 检查没有发布或打包，仓库检查不建立应用交互或严格会话验收。
 
 0.10.64 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

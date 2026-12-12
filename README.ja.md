@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.64`。
+Cargo ワークスペースのバージョン: `0.10.65`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -62,6 +62,7 @@ Cargo ワークスペースのバージョン: `0.10.64`。
 - 完全な `data.pngBase64` を保持するには `evidenceLevel=standard` または `debug` を使用します。要約形式は画素を省略またはプレビューにします。`maxOutputTokens` は出力推定のままで、standard データを切り詰めません。証拠は画素を重複せずインライン診断を保持します。共有の 16 MiB PNG 上限は自有 Worker の符号化にも適用し、Provider 取得/CDP 復号、プロセス総メモリ、シリアライズした MCP 応答の上限ではありません。
 - DOM 取得の `captureStage` は `target_validation`、`cdp_capture`、`png_response`、`png_base64_decode`、`png_validation`、`output_directory`、`output_write`、`complete` です。`cdpRequestWriteAttempted` と `cdpCaptureAcknowledged` は別で、後者は一致する成功 CDP 応答を記録し、画像の有効性を証明しません。`pngDataReceived` は data 文字列の存在、`pngBase64Decoded` と `capturePngByteCount` は復号した圧縮 PNG bytes を表します。`pngValidationCompleted` には最初の RGBA8 フレームとストリーム終端の検査を必要とします（`pngValidationScope="first_frame_rgba8_and_stream_end"`）。空、無効、不完全な PNG はファイル出力前に失敗し、後続アニメーション、新鮮度、期待操作は未検証です（`verified=false`、`visualChangeObserved=null`）。
 - PNG 復号は、復号出力バッファと最初の正規化 RGBA 面をそれぞれ 64 MiB に制限し、グレースケール/RGB の展開も含めます。超過面の割り当て前に `budget_exceeded` / `png_decoded_plane_budget_exceeded` を返します。`pngDecodeStage="decoded_buffer_budget"` は `pngDimensionsScope="canvas"`、`rgba_normalization_budget` は `first_frame` を使用します。`pngDimensions`、`pngDecodedBufferByteCount`、`pngRgbaByteCount`、`pngRgbaByteBudget` は寸法、要求割り当てサイズ、上限を保持します。フレーム復号前または検査付きサイズ演算のオーバーフロー時は RGBA bytes を `null` とし、実際に返す最初のフレームをキャンバス寸法で置き換えてはなりません。
+- Image `query.region` は任意指定で、局所 frame pixel を使います。省略時は全 frame を検索し、指定値は非負 `u32` 整数の `left`／`top` と正 `u32` 整数の `width`／`height` を持つ object を要求します。Null、不正型、field 欠落、負値／小数、零サイズ、`u32::MAX` 超過は `validation_failed` を返し、全 frame 検索への変更や座標切捨ては禁止です。検査は必須 target field と minimized-strategy 検査後、template read／decode と capture／wake 前に行います。有効 region は frame との交差を保持し、空交差は一致なしです。失敗は該当 `inputPath`、`degradedReason="image_region_invalid"`、`regionValidationAttempted=true`、`regionValidated=false`、`route="none"`、false の capture／wake／template／dispatch／検証 field を保持し、新 target 保存、image 不在認定、`automation.step` action を禁止します。解決は score 低下ではなく region 修正 hint を返します。
 - `target.resolve(kind="image")` は `query.templatePath` と `query.templateBase64` の圧縮 PNG データを 16 MiB に制限します。ファイル metadata は開いたハンドルを使用し、その後は予算と一つの超過検出バイトまで読みます。metadata を読み取り上限の代用にしてはなりません。Base64 の出力スライスも予算と一バイトまでに制限し、正確な境界と padding を保持します。Base64 を優先し、失敗後にファイルへ移行してはなりません。既定の stdio 行 4 MiB / HTTP body 2 MiB の上限は変えず、インライン入力を先に拒否する場合があります。テンプレート上限は通信制限を拡大せず、プロセス総メモリを制限しません。
 - テンプレート失敗は `templatePngSource`、`templatePngStage`（`file_open`、`file_metadata`、`file_read`、`base64_size_check`、`base64_decode`、`png_validation`）、`templatePngByteBudget` を保持します。`templatePngFileBytesReported` は metadata のスナップショットで、超過時の `templatePngBytesRead` は有界の前置部分であり、ファイル全体のサイズではありません。ファイル進捗は `templatePngReadAttempted` / `templatePngReadCompleted`、Base64 は `templatePngEncodedByteCount`、`templatePngDecodeBufferByteCount`、`templatePngBytesDecoded`、`templatePngDecodeCompleted` を使用し、不明な復号量は `null` です。Base64 完了は PNG 画素を検証しません。`templatePngValidationAttempted` は入力拒否と PNG 検証を区別し、PNG エラーの元のコード、メッセージ、画素面予算を保持します。入力失敗は対象取得前（`captureAttempted=false`、`verified=false`）で、入力修復の案内を返し、取得の再実行や入力 fallback を行いません。
 - PNG 復号平面の予算エラーは `pngFrameDecoded`、`pngStreamEndValidated` を保持し、`pngRgbaNormalizationCompleted=false`、`pngOverBudgetPlaneAllocationAttempted=false` を返します。RGBA 入力は復号バッファを再利用し、二つ目の面をコピーしません。上限はこれらの個別管理面だけに適用し、プロセス総メモリ、復号器内部、圧縮 CDP データ、GPU メモリ、後続アニメーションフレームを制限しません。DOM 取得は `captureStage="png_validation"` で元の予算コード、メッセージ、フィールドを保持し、ディレクトリ/ファイル出力、取得の再実行、入力 fallback を行いません。
@@ -232,6 +233,41 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.65 作業記録：
+
+- Image-region parse は失敗可能結果と checked `u32` 変換を返し、不正値の省略扱いや `u64` field 切捨てを除去しました。省略だけが無制限検索を保持します。Region エラーは template decode／capture より先で、target resolve、presence／absence wait、閉 loop automation に入力修正証拠を保持します。Matching、有効 region 交差、原生 capture route、侵入 gate、原生 session assertion は不変で、lockfile は五 workspace version 更新だけ、依存や tool-schema 変更はありません。
+- 有効 core 0.10.64 baseline は 1/4、14.71 秒後に終了 101、開始時は空き 7.74 GiB、project／build process 零でした。制御された 8×8 RGBA frame と 2×2 template が誤位置一致を確認し、アプリ capture や input は行いませんでした。
+
+| Baseline ケース | 0.10.64 観測 | 0.10.65 結果 |
+| --- | --- | --- |
+| 不正 region 構造／field 九件 | `base64_decode` に進み、region 拒否ではなく template 入力エラー | 九件とも該当 region 入力 path で拒否、template decode なし |
+| `left` または `top` = `4294967296` | `(0,0,2,2)` に parse され、`(0,0)` で score 1.0 一致 | 明示 field 範囲拒否 |
+| 零 width／height | Region なしに parse され、`(4,3)` で score 1.0 一致 | 正サイズ要件で明示拒否 |
+| 省略／有効 region 対照 | 指定した有効 region 内に正しく一致 | 挙動保持 |
+
+- 修正後の region 回帰は 9/9 合格、24.98 秒後に終了 0、開始時は空き 10.49 GiB、両 process 計数零でした。九不正ケース、四 field の `u32::MAX+1`／`u64::MAX`、両零サイズ、省略、有効一致／非一致 region、正確な `u32` 境界と frame 交差を検査しました。必須 target／minimized-strategy 検査の優先度を保持し、有効 region の template 失敗は元 decode エラーを保持しました。
+- 実際の in-process Runtime call は `target.resolve`、image presence／absence 両条件、`automation.step` に region 失敗を保持しました。Resolve は新 target を保存せず region 修正 hint を返しました。Wait は一回の失敗 provider 試行、`matched=false`、`conditionVerified=false`、`verified=false` を保持し、automation は `failedStep=target.resolve`、`actionAttempted=false`、action result なしを保持しました。各経路は `route=none`、template／capture／wake 試行なし、dispatch／検証 false です。これは検査経路の確認で、アプリ操作や厳密 foreground／cursor 受入れではありません。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 18.53 秒後に終了 0、開始時は空き 9.14 GiB、project／build process 零でした。
+- 完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1`）は 101.98 秒後に終了 101、開始時は空き 10.22 GiB、両 process 計数零でした。Core 411/413、二失敗と独立 owned-worker target 失敗は以下の通りです。Agent 8/8、dev 4/4、MCP 34/34、smoke 20/20 は合格し、原生 stdio は六寿命ケース合格を明示しました。新 region 回帰は全合格、捕捉済み予定 unwind／poison panic は追加失敗ではなく、原生 assertion 緩和や失敗置換 replay はありません。
+
+| 失敗した原生 test | 前景 endpoint | 物理 cursor before → after | 最終入力 tick |
+| --- | --- | --- | --- |
+| 背景 mouse／keyboard／WGC screenshot、`bg_input.rs:2365` | `104402658` 保持 | `(1280,719)` → `(1279,719)` | `340971750` → `340972390` |
+| 遮蔽／最小化 matrix click、`bg_input.rs:1918` | `104402658` 保持 | `(1279,719)` → `(1279,720)` | この失敗点に記録なし |
+| Owned-worker 最終 assertion、`owned_worker.rs:2124` | `104402658` 保持 | `(1279,720)` → `(1280,720)` | 最終 receipt に記録なし |
+
+- 最初の capture call は返却後に独立 session assertion が失敗し、後続 capture-result／session assertion は未実行です。Matrix の最初の遮蔽 capture は有界 endpoint 検査に合格し、前景 `104402658`、cursor `(1279,719)`、tick `340972531` を保持しました。同じ PNG は 304×232、282,112 RGBA bytes、中心 RGB `[20,200,20]` に decode され、信頼できる WGC readback／delivery が wake／状態変化なしに完了しました。続く `win32-bg-message` click は三試行／queue 確認、`dispatched=true`、`visualChangeObserved=true`、`verified=false`、cursor 保持 false を報告後、独立 session assertion に失敗しました。その後の受信状態／最小化ケースは未実行です。Visual change 観測は期待入力結果を確立しません。
+- 所有 native-control の有界検査は前景 `104402658`、cursor `(1280,720)` を保持して合格し、期待 title／marker を検証、visual change を観測しました。Invoke は `uia-semantic`、dispatch 済み、`verified=false` で、両 capture は WGC 非正寸法後の PrintWindow です。Production isolated-proxy／厳密 session／実アプリ flag は false のままで、清理は closed、Job 活動 process 零、desktop handle 閉鎖、desktop object 破棄未知を記録しました。
+- Native UIA provider ケースは合格し、全 endpoint cursor `(1280,720)`、tick `341013218→341013875→341013875`、property event／期待 name read、handler 除去を観測しました。Native wait の最終 endpoint assertion も合格しましたが、両端 `(1280,720)` 間の清理前 cursor は `(1279,720)`、tick は `341013875→341016468→341016468` でした。Matched wakeup／periodic recheck／unrelated wakeup 各一回、stop／TTL 取消、handler 除去を観測しました。これらの endpoint 合格は連続安全や過去失敗の修復を証明しません。
+- 所有 explicit wake は最小化 `true→false` と `absolute_bottom` を確認し、WGC 非正寸法後に 450×275、緑 12,420 pixel の PrintWindow PNG capture／decode delivery を完了しました。Provider-parent は endpoint 保持を報告しましたが、独立 cursor は `(1279,720)→(1279,719)`、tick `341022406→341022546`、前景 `104402658` 保持です。意図的拒否 wake も最小化 `true→false` を変え、元 `provider_unavailable`／wake エラーと未確認 Z-order 境界を保持し、capture はありません（`route=none`、PNG なし、capture stage false、`baselineReset=true`）。独立 cursor は `(1279,719)`、tick `341022671→341022687` でした。両 receipt は Worker 原生 session sample 未知、`backgroundSafe=false`、freshness／厳密 session／実アプリ flag false を保持しました。
+- 最終 owned-worker IPC receipt は ready、所有 desktop 身元、期待 title／marker、Worker exit、I/O release を記録して生成されました。Interaction は dispatch 済みで visual change を観測しましたが、Provider 検証 false、Worker session 観測不可、system input／desktop switch なしです。その後の独立最終 cursor assertion は失敗したため、target を寿命／session 受入れ合格としては記録しません。Cursor 変化原因は未確定です。
+- 直列 debug workspace build は 6.23 秒後に終了 0、開始時は空き 8.81 GiB、project／build process 零でした。実 executable 四 artifact が存在し、Cargo package ID はすべて `#0.10.65` で終わり、packaging、release、tag 作成、インストール済み MCP 置換はありません。
+- 追加 native-region stdio の最初の gate は空き 5.93 GiB、project／build process 零を記録し、起動を阻止しました。原生 process や一時 runtime directory は作成せず、process 終了操作もありません。
+- 証拠確認後、同じ gate は空き 7.12 GiB、両 process 計数零で通過しました。実 debug native stdio entry は initialize と三 tool call に四 JSON reply を返し、`serverInfo.version=0.10.65` を検証、1.94 秒後に終了 0 でした。Region 拒否三ケースは全合格し、`target.resolve` は left 入力 path、image-absence wait は region object path と matched／condition verification false、`automation.step` は width path と action attempted false／action result なしを保持しました。全経路は `validation_failed`、`route=none`、region／capture／template／wake／dispatch／verification field false、Provider 前景／cursor 保持 true です。これは transport reply 観測と期待入力拒否の検証で、アプリ効果ではありません。独立座標、連続安全、実アプリ／厳密 session 受入れは未確立です。
+
+- 追加 debug dev check の最初の resource gate は空き 8.86 GiB、build process 一つ、project-target process 零を記録し、native tool 起動を阻止しました。その後の read-only sample は build process 零を確認し、process 終了操作はありません。続く gate は空き 8.34 GiB、両 process 計数零で通過しました。
+- 実 debug `workspace-check` と `publication-check` は直列実行し、それぞれ 2.33 秒と 0.77 秒後に終了 0 でした。解析した両 report は `ok=true`、`issueCount=0`、workspace catalog は期待する全 35 tool を含み、publication check に tracked internal path はありません。Check 後の sample は空き 7.79 GiB、build／project-target process 零を記録しました。Publication check は公開や packaging を実行せず、repository check はアプリ操作や厳密 session 受入れを確立しません。
 
 2026-12-13（Asia/Tokyo）の 0.10.64 作業記録：
 
