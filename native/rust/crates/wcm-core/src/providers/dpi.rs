@@ -275,6 +275,122 @@ mod imp {
             }.as_bool()
         }
 
+        struct PassiveCursorRead {
+            foreground: Option<isize>,
+            physical_api_coordinates: (i32, i32),
+            logical_api_coordinates: (i32, i32),
+            last_input_tick: Option<u32>,
+            per_monitor_v2: bool,
+        }
+
+        impl PassiveCursorRead {
+            fn evidence(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "foreground": self.foreground,
+                    "getPhysicalCursorPos": self.physical_api_coordinates,
+                    "getCursorPos": self.logical_api_coordinates,
+                    "lastInputTick": self.last_input_tick,
+                    "perMonitorV2ContextVerified": self.per_monitor_v2,
+                })
+            }
+        }
+
+        fn read_passive_cursor() -> PassiveCursorRead {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetCursorPos, GetForegroundWindow, GetPhysicalCursorPos,
+            };
+
+            let mut physical = POINT::default();
+            unsafe { GetPhysicalCursorPos(&mut physical) }.unwrap();
+            let mut logical = POINT::default();
+            unsafe { GetCursorPos(&mut logical) }.unwrap();
+            let foreground = unsafe { GetForegroundWindow() };
+            let mut input = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, ..Default::default()
+            };
+            PassiveCursorRead {
+                foreground: (!foreground.0.is_null()).then_some(foreground.0 as isize),
+                physical_api_coordinates: (physical.x, physical.y),
+                logical_api_coordinates: (logical.x, logical.y),
+                last_input_tick: unsafe { GetLastInputInfo(&mut input) }.as_bool().then_some(input.dwTime),
+                per_monitor_v2: unsafe {
+                    AreDpiAwarenessContextsEqual(
+                        GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                    )
+                }.as_bool(),
+            }
+        }
+
+        #[test]
+        fn passive_cursor_probe_records_normalized_and_host_samples_without_injecting_input() {
+            let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+            assert!(!previous.0.is_null());
+            let host = ThreadDpiScope { previous, restore_pending: true };
+            assert!(is_unaware());
+            let mut samples = Vec::new();
+            let mut normalized_points = Vec::new();
+            for index in 0..16 {
+                let (before, before_restore_acknowledged) =
+                    with_per_monitor_v2_observed(read_passive_cursor).unwrap();
+                let before_host_restored = is_unaware();
+                let raw_host = read_passive_cursor();
+                let raw_host_context_verified = is_unaware();
+                let (after, after_restore_acknowledged) =
+                    with_per_monitor_v2_observed(read_passive_cursor).unwrap();
+                let after_host_restored = is_unaware();
+                normalized_points.extend([before.physical_api_coordinates, after.physical_api_coordinates]);
+                samples.push(serde_json::json!({
+                    "index": index,
+                    "normalizedBefore": before.evidence(), "hostRaw": raw_host.evidence(),
+                    "normalizedAfter": after.evidence(),
+                    "hostRawCoordinateUnits": "unverified_context_dependent_api_coordinates",
+                    "normalizedCoordinateUnits": "physical_pixels",
+                    "beforeRestoreAcknowledged": before_restore_acknowledged,
+                    "beforeHostContextRestored": before_host_restored,
+                    "rawHostContextVerified": raw_host_context_verified,
+                    "afterRestoreAcknowledged": after_restore_acknowledged,
+                    "afterHostContextRestored": after_host_restored,
+                    "normalizedCursorPreserved": before.physical_api_coordinates == after.physical_api_coordinates,
+                    "foregroundPreserved": before.foreground.zip(after.foreground).map(|(a,b)| a == b),
+                    "lastInputTickChanged": before.last_input_tick.zip(after.last_input_tick).map(|(a,b)| a != b),
+                    "hostRawDiffersFromNormalized": raw_host.physical_api_coordinates != before.physical_api_coordinates,
+                }));
+                assert!(before.per_monitor_v2 && after.per_monitor_v2,
+                    "Normalized cursor context readback failed: {:?}", samples.last());
+                assert!(before_restore_acknowledged && before_host_restored,
+                    "Before-cursor host restoration failed: {:?}", samples.last());
+                assert!(raw_host_context_verified && !raw_host.per_monitor_v2,
+                    "Raw cursor host context readback failed: {:?}", samples.last());
+                assert!(after_restore_acknowledged && after_host_restored,
+                    "After-cursor host restoration failed: {:?}", samples.last());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let host_restore_acknowledged = host.restore();
+            let host_context_restored = unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), previous)
+            }.as_bool();
+            let normalized_point_changes = normalized_points.iter().zip(normalized_points.iter().skip(1))
+                .filter(|(before, after)| before != after).count();
+            let distinct_normalized_points: std::collections::BTreeSet<_> =
+                normalized_points.iter().copied().collect();
+            println!("passive-cursor-dpi-probe={}", serde_json::json!({
+                "probeVersion": env!("CARGO_PKG_VERSION"), "sampleCount": samples.len(),
+                "normalizedPointChangeCount": normalized_point_changes,
+                "distinctNormalizedPoints": distinct_normalized_points,
+                "hostRestoreAcknowledged": host_restore_acknowledged,
+                "hostContextRestored": host_context_restored,
+                "systemInputDispatched": false, "windowOperationsPerformed": false,
+                "capturePerformed": false, "nativeUiaPerformed": false,
+                "causeAttributionPerformed": false, "strictSessionAcceptancePerformed": false,
+                "realApplicationAcceptancePerformed": false, "frameFreshnessVerified": false,
+                "samples": samples,
+            }));
+            assert!(host_restore_acknowledged && host_context_restored);
+            // Position/tick changes remain observations; this test verifies DPI readback,
+            // not session preservation. Existing strict session assertions remain unchanged.
+        }
+
         #[test]
         fn scoped_thread_dpi_restores_the_host_after_success_missing_value_and_unwind() {
             let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
