@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.51`。
+Cargo ワークスペースのバージョン: `0.10.52`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -137,6 +137,7 @@ Cargo ワークスペースのバージョン: `0.10.51`。
 - 親応答と `lastOperation` は取得/セマンティック操作で報告済みの `preDispatchWindowIdentityVerified`、`postDispatchWindowIdentityVerified` と二次 `postDispatchWindowIdentityFailure` を保持しなければなりません。元の Provider エラーの優先順位を保持し、欠落検査を完了/成功と表示してはなりません。
 - 専用取得アダプターの開始後、lease、復帰/識別再検査またはデスクトップ検査が原生取得関数の前に拒否した場合、試行、生成、回読、受渡しと PrintWindow fallback 試行は false とし、親応答と `lastOperation` に保持しなければなりません。適用済み復帰/状態変化と元のエラーは維持します。原生取得関数が呼び出し済みで子段階の証拠が欠落/null の場合、その不確定状態を保持します。
 - `evidenceLevel=standard` または `debug` の成功原生 payload は `data.workerResult`、失敗 payload は `evidence.workerResult` に保持します。完全な PNG データにはいずれかの応答レベルを指定し、既定の要約レベルは簡潔な診断を保持します。
+- 対象指定済みの専用 Worker が実行器前に取得を拒否した場合、内部の未実行段階に基づき五取得未試行フラグ、`captureRoute="none"` と `captureReliable=false` を親応答/`lastOperation` に保持しなければなりません。報告済み前置識別失敗と元のエラーを保持し、未実行識別検査、復帰やウィンドウ標本を生成してはなりません。有効な失敗返信は `reply_received` と `workerRequestCompleted=true` のままで、未投入やフレーム生成を意味しません。実行器開始後の欠落/null 子段階は不明を保持し、セマンティック拒否に取得フィールドを追加してはなりません。
 - 親の data/evidence と `lastOperation` は、原生取得段階、寸法、byte 数/予算、WGC 清理、DPI/fallback 診断、適用済み復帰/状態変化を失敗時も保持しなければなりません。`lastOperation` はピクセルと完全な `workerResult` を保存しません。一致する有効な取得返信は、原生エラーを含む場合も `workerCaptureObservationStage="reply_received"` と `workerRequestCompleted=true` を返さなければなりません。返信検証はフレーム生成、アプリ処理、安全性や期待結果を証明せず、取得以外の操作に取得段階を追加してはなりません。Worker 通信失敗の `workerCaptureObservationStage` は、既知の未投入要求/原生段階ゼロを `not_submitted`、投入済みで有効な返信なしを `reply_unavailable`、明示的に投入不明を `request_submission_unknown` とします。後二者の欠けた原生取得/受渡し、寸法/予算、復帰/状態サンプルは `null` を保持し、既知の部分証拠を上書きしません。Worker 終了/I/O 清理は原生 WinRT/GDI 清理と別に記録し、原生取消や期待結果検証を証明しません。親のセッションサンプルは Worker 原生サンプルを置換してはならず、`verified=false` を維持します。
 - 投入、返信待機と manager 実行准入は同じ十秒期限を使用します。准入時に期限切れの要求は原生処理に入らず、`timeout`、`requestSubmitted=true`、`requestCompleted=true`、`requestExecutionStarted=false`、`requestExpiredBeforeExecution=true`、送出数ゼロ、`partialDispatchPossible=false`、`degradedReason="isolation_request_expired_before_execution"` を返さなければなりません。取得は Worker 投入/完了 `false`、`workerCaptureObservationStage="not_submitted"`、原生取得/復帰段階ゼロ、`captureReliable=false` を返し、フレーム寸法、ウィンドウ状態サンプルや清理証拠を生成してはなりません。拒否記録は返信送信前に保存し、返信喪失時も既存の生存/閉鎖セッションの `lastOperation` と、`sessionId` なし `inspect` の `requestId` ごと最大八件の `expiredRequestReceipts` から確認可能でなければなりません。この上限はセッション/閉鎖記録の容量と独立します。准入済み処理の `requestExecutionStarted=true` は原生送出や期待アプリ効果を証明せず、期限は准入済み呼出しを取り消しません。
 - 投入済み manager 要求に有効な manager 返信がない場合、親前景/カーソル端点が保持されても `requestSubmitted=true`、`requestCompleted=false`、`requestExecutionStarted=null`、`requestExpiredBeforeExecution=null`、`backgroundSafe=false` を保持します。取得はさらに `workerRequestSubmitted=null`、`workerRequestCompleted=false`、`workerCaptureObservationStage="request_submission_unknown"`、`captureReliable=false` を返し、欠けた原生段階、寸法/予算、復帰/状態サンプルは `null` を保持します。型検証済みの最小化方針を保持します。完了フラグは有効な記録を表し、原生呼出しの実行有無ではありません。キュー期限切れ拒否や Worker/原生清理の推定、要求再生、取消の主張を行ってはなりません。
@@ -220,6 +221,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.52 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- 対象指定済み Worker の実行器前取得拒否は未試行マーカーを再利用し、親/原生/`lastOperation` に五 false、元のエラーと報告済み前置識別失敗を保持します。有効な失敗返信は `reply_received` と Worker 要求完了のままです。未実行検査/ウィンドウ標本を生成せず、他対象の基準を保持します。原生関数開始後の欠落/null 子段階は不明のままで、セマンティック拒否に取得フィールドを追加しません。
+- 修正前回帰は `captureAttempted` の欠落で exit 101 となり、欠落キー索引ではなく任意フィールド比較を使用しました。修正後の三純回帰は前置識別/lease 拒否、基準復旧、伝播と原生開始後の不明子段階を確認しました。Cargo が返した現版 owned-worker バイナリで応答 fixture 4/4、同じ PNG fixture 8/8 が成功しました。新ケースは親/原生前置 false と五未試行フラグを分離し、親取得記録に `printWindowFallbackAttempted` を追加します。原生取得や受け入れ範囲の昇格はありません。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）は成功しました。完全 workspace は `--no-fail-fast -j 1 -- --test-threads=1 --nocapture` で exit 101：agent 8/8、core 346/351、dev 4/4、MCP 34/34、smoke 20/20、stdio ライフサイクル対象 6/6。後続対象/doc-tests も実行しました。core 原生五失敗と owned-worker IPC 失敗を保持し、失敗再実行/assertion 緩和はありません。
+- バックグラウンドメッセージ回帰は `bg_input.rs:1918` で失敗しました。範囲外 `(40000,50)`、送出零で Provider の短区間は前景/カーソル維持と `backgroundSafe=true` を報告しましたが、全検査区間は前景 `70848898` を保持してカーソル `(1680,859) → (1697,876)` が変化しました。遮蔽行列は line 2668 で失敗しました。同じ対象 WGC PNG は 304×232、282,112 RGBA bytes、中心 RGB `(20,200,20)` を復号しました。前景 `70848898` を保持し、カーソル `(1697,876) → (1674,843)`、ticks `301953328 → 301953718` が変化しました。取得信頼性 true、セッション安全 false であり、変化を Provider に帰属させる証拠はありません。
+- 専用デスクトップ原生制御は `control_tests.rs:289` でカーソル `(1551,1110) → (1563,1066)` により失敗し、前景 `74778170` を保持しました。制御対象の期待 Title、フレーム変化と marker は独立検証済みで、invoke は `verified=false` のままです。明示 close、プロセス清理とデスクトップ handle close は完了し、オブジェクト破棄は不明です。OCR は `ocr.rs:1004` の安全 assertion で失敗しました。認識/受渡しと matchCount=1、前景維持、カーソル非維持を保持し、原始カーソル端点は未提供、後続 bounds assertion は未実行です。
+- 原生 UIA は成功しました。前景 `74191138`、カーソル `(676,259)`、input tick `301970718` は初期/清理前/清理後で維持され、属性イベント、期待 Name 独立読戻しと handlers 削除は完了です。連続安全の検証ではありません。原生 wait は `uia_events_live_tests.rs:687` で失敗しました。前景 `74191138` を保持し、カーソル `(676,259) → 清理前 (1664,269) → (1666,268)`、ticks `301970718 → 301974078 → 301974093` が変化しました。期待状態読戻し、stop/TTL 取消と handlers 削除は完了です。
+- Owned-worker 明示復帰応答は非入力デスクトップ三検査、復元/状態変化、絶対最下位読戻しと歴史的准入を保持し、親/原生前後識別フィールドは true でした。WGC item 非正寸法後に明示 `PrintWindow` fallback を使用しました。同じ PNG は 450×275、495,000 RGBA bytes、54,532 PNG bytes、緑画素 12,420、生成/回読/受渡し/信頼性 true、`no_change_observed`、`visualChangeObserved=false` でした。原生 Worker/復帰前景は不明、Worker/親安全 false、Provider `verified=false`、鮮度未検証です。IPC は `owned_worker.rs:1223` の親カーソル非維持で失敗し、独立応答は前景 `74191138`、カーソル `(941,300) → (932,273)`、ticks `301977296 → 301977453` を保持しました。後続 Z-order 拒否、セマンティック/読み取り専用段階と最終明示 close assertion は未実行です。
+- Debug workspace build は exit 0 で、開始前空きメモリ 9.58 GiB、プロジェクト/構築プロセス零でした。ラッパーは最初にバイナリが三個と誤って仮定しましたが、既存 Cargo 産物は四個です。必要な現版三バイナリを読み取り専用で確認し、再構築しませんでした。二静的検査は `issueCount=0`、明示 debug core smoke は実版 0.10.52 で 11/11 成功しました。MCP PID `40272` は自然退出 0、I/O 解放済みで、独立検査でも PID 不在、プロジェクト target プロセス零です。独立成功は完全テスト失敗を修復しません。
+- 原生行列の一時 PNG 削除が確認され、独立検査でも不在です。対象ウィンドウ破棄と worker join を記録しました。既存 35,253-byte describe ファイルと Rust caches は保持しました。プロセス不在は未実行の最終 IPC close assertion の代替ではありません。パッケージ化、公開、インストール済みサービス変更/終了はありません。以前の自動 push 拒否は有効で、同等再試行やリモート同期を行っていません。
+- 本記録の確認後、本ラウンドの `.codex/tmp/validation-0.10.52.log`（261,173 bytes）だけを正確なパスで削除し、不在を確認しました。再帰削除は行っていません。
 
 2026-12-12（Asia/Tokyo）の 0.10.51 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
@@ -452,6 +466,8 @@ PNG 結果回帰は適用済み復帰後の最終復元、再最小化、サン�
 純粋な `--wake-frame-fixture` は緑/赤フレーム、32/33 画素境界、PNG 欠落、不正 Base64、非 PNG bytes、失敗 evidence 内の有効 PNG の八ケースを検証します。Provider 失敗/検証状態を保持し、PNG やアプリ payload を出力してはなりません。原生取得、厳密セッション/実アプリ受け入れを実行しません。
 
 取得応答は親/原生の操作前後識別検査と二次識別失敗を別々に保持しなければなりません。成功応答フィクスチャは既知 true を保持し、通信観測の欠落は null のままにします。これらの値は操作受け入れやセッション安全を確立しません。
+
+純粋な `--wake-receipt-fixture` は実行器前識別拒否も確認します。元のエラー、有効な失敗返信、親/原生前置検査 false と五取得未試行フラグを保持し、後置検査と未観測標本は null のままにします。親取得記録は `printWindowFallbackAttempted` を原生証拠と別に保持しなければなりません。原生取得や受け入れ範囲の昇格はありません。
 
 IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も提供し、初期化後に独立観測した可視状態を待たなければなりません。テスト専用コントローラは所有 PID/ウィンドウハッシュを照合し、同じ非入力デスクトップで有界 timeout の `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` を読み戻します。Unicode 書込み、空値設定、選択索引 `-1` から `2`、下方向スクロール位置の増加を、送出応答とフレーム変化から分離して検査します。読取り専用の拒否は送出原語ゼロ、元の値、直前フレーム基準を保持しなければなりません。各段階は親の前景/カーソル端点、Worker 原生の不明セッション観測、ウィンドウ/識別証拠を保持します。システム入力、デスクトップ切替、自動再試行は行いません。
 
