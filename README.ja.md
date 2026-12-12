@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.37`。
+Cargo ワークスペースのバージョン: `0.10.38`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -210,24 +210,26 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 受け入れ基準
 
-2026-12-12（Asia/Tokyo）の 0.10.37 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+2026-12-12（Asia/Tokyo）の 0.10.38 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
 - Workspace/all-targets Clippy（`-D warnings`）と debug workspace build は `-j 1` で合格しました。`workspace-check` と `publication-check` は `issueCount=0`、Cargo は五 package の lockfile バージョンを同期しました。パッケージ化/公開は行っていません。
-- 修正前の二つの合成回帰は exit 101 で失敗しました。`ttlMs:1000.0` は 1000 でなく 300000 を返し、不正な明示 TTL は要求された拒否を返しませんでした。修正後は core 二件と MCP 二件の回帰が合格し、整数/整数値 float の境界、省略時の既定値、正確な保存寿命、早期未作成証拠、明示 stop を検証しました。MCP 正例は summary の `data` を期待せず、`evidenceLevel="standard"` を使用します。
+- 安定フレーム検査は同じ取得が返す元 PNG を独立復号し、再取得/追加待機を行いません。寸法と正確な RGBA byte を比較し、RGB/alpha 差異を別記録し、元の不変フレーム assertion 前に原生変化フラグと復号した寸法/byte 変化の一致を要求します。元の false 期待と assertion 文は未変更です。公開 MCP 契約と production 取得 code は変更していません。
 - 完全な直列 workspace run は exit 101、core `325/327`（2 件失敗）、MCP `24/24`、agent `8/8`、dev `4/4`、smoke `18/18` です。独立した owned-worker IPC target も失敗し、制御 MCP stdio lifecycle と自有 desktop 原生 probe は合格しました。原生失敗を合格に変える再試行や元 assertion 変更は行っていません。
-- `live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus` は `bg_input.rs:1904`、範囲外 click 拒否後に失敗しました。`messagePoint={x:40000,y:50}`、送信試行/確認 0、`dispatched=false`、`verified=false`、`visualChangeObserved=null` です。Provider の前景/カーソル比較と `backgroundSafe` は true でしたが、独立した全区間物理カーソルは `(1129,715)` から `(1129,716)`、前景 handle `10617728` は同一でした。両観測区間を別に保持しなければなりません。`live_windows11_occluded_and_minimized_acceptance_matrix` は `bg_input.rs:2602`、対象 pixel 復号前に同じカーソル端点変化で失敗し、前景は保持、last-input ticks は `272238171` から `272238437` でした。この case の対象画像内容は未検証です。カーソル原因は未帰属で、production サンプルと両元 assertion は未変更です。
-- Owned-worker IPC は `owned_worker.rs:491` で失敗しました。不変フレーム比較は false でなく `visualChangeObserved=true`、hash は `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` と `5ef68c4d04f2492019b1e09f403670f4b6d7354616ee31581e11647e3cf7102a` でした。先行する期待 title と赤/緑 marker 検査は到達/合格しました。後続の読取り専用拒否、最小化回復/復帰、最終 IPC 受入れ記録には到達せず、この run の全区間端点、Worker 終了/I/O 解放回答は未検証です。この安定フレーム比較の原 pixel は未保持で、変化は未帰属です。
-- 最初の重点 command は `--lib` 未指定で、sandbox 内で名前フィルタ不能の IPC target も実行し、`CreateDesktopW` の `0x80070005` で失敗しました。Library 限定検証は余分な target を避けました。後の正式承認を受けた完全 run は desktop 准入に成功しましたが、別の不変フレーム失敗を保持しました。権限/検証 control は迂回していません。
-- 実際の debug MCP stdio は 17 返信、`serverVersion=0.10.37` と整数 TTL schema を返しました。不正 TTL 七設定は作成前に拒否され、summary/standard 回答に正確な `inputPath` と session 保存/window 列挙/native 購読/取得/送信/検証 false を保持しました。省略は 300000 ms、`1800000.0` は上限を保持し、両 session は明示 stop で除去しました。`1000.0` は 1000 ms と cache の `session_started` seq 0 を保持し、約 1162 ms 後の読取りは `target_not_found`、後続 stop は false でした。原生購読、screenshot、全 UIA scan、OCR job は開始していません。process は自然終了 0、stderr なし、専用 runtime は未作成でした。
-- Core smoke `11/11` と Win32 smoke `13/13` は明示 debug `--server-bin`、実バージョン 0.10.37 で合格しました。対象限定 WGC 二フレームは `432×266`、各 459,648 RGBA bytes、67,108,864-byte 予算、復号 marker 寸法一致です。各取得の共有 data/evidence 全 33 項目は独立比較で一致しました。PrintWindow fallback は false、各取得の清理は五試行/確認、`resourceReleaseVerified=false` を保持しました。
+- `live_background_window_receives_mouse_keyboard_and_wgc_without_stealing_focus` は `bg_input.rs:1904`、範囲外 click 拒否後に失敗しました。`messagePoint={x:40000,y:50}`、送信試行/確認 0、`dispatched=false`、`verified=false`、`visualChangeObserved=null` です。Provider は `cursorPreserved=false`、`backgroundSafe=false` を保持し、独立物理カーソルは `(1130,715)` から `(1130,716)`、前景 handle `10617728` は同一でした。`live_windows11_occluded_and_minimized_acceptance_matrix` は最初の遮蔽対象 GREEN pixel を独立検証し、その後 `bg_input.rs:1904` の click 観測後にカーソル `(1130,716)` から `(1129,716)` で失敗、前景は保持しました。三 message は確認済み（`dispatched=true`）、WGC 二フレームは `304×232` / 282,112 RGBA bytes、58,258 変更 pixels を観測しましたが `verified=false` です。内部 Provider 保持と外側取得/session の安全でない観測は別に残しました。後続 click 回数/BLUE pixel 検査と入力 desktop 最小化段階には未到達です。production サンプルと元 session assertion は未変更、カーソル原因は未帰属です。
+- 新しい安定フレーム一致と元の不変フレーム assertion は合格しました。両元 PNG は `450×275` / 495,000 RGBA bytes、同一 hash `da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` です。寸法/元 byte は一致、RGB threshold 1 と alpha 差異は 0、変更 bounds/最初の pixel は null でした。両取得は `PrintWindow`、親の前景/カーソル比較は true ですが、原生 Worker サンプルは不明、`workerBackgroundSafe=false`、`backgroundSafe=false`、Provider `verified=false` です。最終 IPC 受入れ記録は `stableFrameComparison` を保持しました。
+- Owned-worker IPC は title/marker、semantic、読取り専用拒否、最小化回復/復帰、清理記録に到達し、その後 `owned_worker.rs:1334` の全区間カーソル `(1130,716)` から `(1129,716)` で失敗、前景 `10617728` は保持しました。期待 title と赤/緑 marker 各 12,599 pixels は独立検証済み、Worker 終了/I/O 解放は観測済みです。読取り専用拒否は試行/確認 0、値/ListBox `[2,2]` 保持、完全 RGBA/hash 一致、RGB 差異 0、null bounds を記録しました。読取り専用拒否と scrolling はそれぞれ `cursorPreserved=false` を保持し、不明な Worker 安全を親観測で上書きしていません。`systemInputDispatched=false`、`desktopSwitchAttempted=false` を保持しました。完全な回答は失敗した全 session 検査を受入れ成功に変えません。
+- 分離復帰は対象を復元し、絶対底部を独立確認しましたが、`wakeForegroundPreserved=null` は取得を阻止し、attempt/production false と `windowStateChanged=true` を保持しました。意図的な非底部配置は降順確認、失敗した読戻し、状態変化を保持しました。別の後続 capture は新 baseline と marker の独立検証を行いました。対象が最小化したままの新鮮フレームを証明するものではありません。
+- Core smoke `11/11` と Win32 smoke `13/13` は明示 debug `--server-bin`、実バージョン 0.10.38 で合格しました。対象限定 WGC 二フレームは `432×266`、各 459,648 RGBA bytes、67,108,864-byte 予算、復号 marker 寸法一致です。各取得の共有 data/evidence 全 33 項目は独立比較で一致しました。PrintWindow fallback は false、各取得の清理は五試行/確認、`resourceReleaseVerified=false` を保持しました。
 - Win32 UIA Invoke は一試行/確認、`dispatched=true`、Provider `verified=false`、`visualChangeObserved=null` です。新しい `Name="Smoke Invoked"` 読取りと独立復号した 5,329-pixel の青から緑への marker 変化は合成期待結果だけを検証しました。両取得と Invoke は `foregroundPreserved=true`、`cursorPreserved=true`、`backgroundSafe=true`、最小化状態変化なしを保持しました。この端点結果は完全 run の独立失敗を修復せず、連続 session 安全も証明しません。
-- Core と Win32 MCP は自然終了 0、明示的 fixture 終了は 1、終了と I/O 解放を観測しました。記録した三 process ID は独立検査で不存在でした。独立した path 検査で両 PNG と owned runtime の不存在を確認しました。検査時の空きメモリは約 11.87 GiB、project 検証 process は 0 でした。インストール済み MCP service は更新/終了していません。
+- Core と Win32 MCP は自然終了 0、明示的 fixture 終了は 1、終了と I/O 解放を観測しました。記録した三 process ID は独立検査で不存在でした。独立した path 検査で両 PNG と owned runtime の不存在を確認しました。検査時の空きメモリは約 11.13 GiB、project 検証 process は 0 でした。インストール済み MCP service は更新/終了していません。
 
-以前の 0.10.36 drag/遮蔽取得カーソル失敗は未帰属のままです。この run の preflight 端点変化と分離安定フレーム hash 変化は、以前の原因や修復を証明しません。
+以前の 0.10.37 安定フレーム hash 変化（`da5f3d224052c0f5b8e51019cf5cbcb30e4a45a57bf67a2909891844ab0f51a7` / `5ef68c4d04f2492019b1e09f403670f4b6d7354616ee31581e11647e3cf7102a`）は今回未再現で、未帰属のままです。今回の元 pixel 一致は原因や修復を証明しません。
 
-以前の 0.10.33 読取り専用拒否後の断続的なフレーム変化報告は、未再現/未帰属のままです。過去の合格 run の pixel 一致は原因や修復を証明せず、この run の別の安定フレーム不一致を読取り専用拒否 case の再現として扱ってはなりません。
+以前の 0.10.36 drag/遮蔽取得カーソル失敗は未帰属のままです。今回の session 端点変化と別の 0.10.37 安定フレーム hash 変化は、以前の原因や修復を証明しません。
 
-TTL 受け入れは lightweight cache session 寿命と有界 protocol preflight のみで、原生 callback 除去時限と実アプリ受け入れは未検証です。独立した `TtlContractVerified` は production `verified=true` ではありません。全テスト合格、カーソル/session/frame 失敗の修復、原生ハード取消や厳密な session/実アプリ受け入れとして報告してはなりません。`strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false` を明記します。
+以前の 0.10.33 読取り専用拒否後の断続的なフレーム変化報告は、未再現/未帰属のままです。今回の pixel 一致は原因や修復を証明せず、別の 0.10.37 安定フレーム不一致を読取り専用拒否 case の再現として扱ってはなりません。
+
+安定フレーム受入れは、これらの取得済み寸法/byte の一致と原生変化フラグの一致だけを独立検証し、app 処理や新鮮度は検証しません。診断 `stableFrameComparison` は production `verified=true` を設定してはなりません。全テスト合格、カーソル/session/frame 失敗の修復、原生ハード取消や厳密な session/実アプリ受け入れとして報告してはなりません。`strictSessionAcceptancePerformed=false`、`realApplicationAcceptancePerformed=false`、`frameFreshnessVerified=false` を明記します。
 
 独立した物理カーソル受け入れは、一時的な Per-Monitor V2 スレッド context 内で `GetPhysicalCursorPos` により両端点を読み、host context を復元しなければなりません。context 未正規化の `GetCursorPos` サンプルを物理ピクセルと表示してはなりません。owned-worker IPC は `cursorCoordinateUnits="physical_pixels"`、`cursorSampleDpiAwareness="per_monitor_v2"`、`cursorSamplingApi="GetPhysicalCursorPos"` を記録し、初期前景サンプルが取得できない場合は拒否します。API 名、同じ last-input ticks や単一の受動サンプルは座標正規化、連続保持や原因帰属を証明しません。production `SessionSnapshot` は既に Per-Monitor V2 物理カーソル scope を所有し、未変更です。
 
@@ -274,6 +276,8 @@ PNG 結果回帰は適用済み復帰後の最終復元、再最小化、サン�
 専用デスクトップの Win32 回帰は非入力デスクトップ受入れ、保持プロセスの識別/Job 読戻し、独立列挙したフィクスチャタイトル、容量、追加要求のない TTL、Runtime 解放、非ゼロ終了コードを検証します。ウィンドウのない補助スレッドが専用デスクトップを占有する場合、閉鎖は `0x800700AA`、`cleanupPending=true`、完了したプロセス清理を保持し、明示的再試行成功後も最初の失敗を残さなければなりません。解放済みハンドルは呼出元デスクトップを列挙しません。寿命フィクスチャは前景/カーソル端点と `strictSessionAcceptancePerformed=false`、`appInteractionPerformed=false` を記録し、アプリ操作や実アプリ互換性を証明しません。
 
 専用デスクトップ原生 probe と独立 Worker IPC test は制御 Win32 の赤い marker を取得し、UIA `Invoke` を送出して、期待した変更タイトルを独立読戻しし、緑の marker を取得します。production IPC test は exec gate、Worker デスクトップ/Job/バージョン読戻し、外部対象拒否、PNG decoding、増分ハッシュ、Worker/I/O 清理も検証します。実際の取得経路は `PrintWindow` で、WGC の `GraphicsCaptureItem reported non-positive dimensions` を明示 fallback 証拠として保持します。期待結果は制御フィクスチャの範囲だけで検証し、Provider の `verified=false`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` を維持します。回帰は text 省略の IPC serialization と厳密な null 検査、起動失敗の非再生、同じ RGBA bytes で異なるフレーム寸法を検証します。非入力デスクトップの WGC 描画、最小化フレームの新鮮度、連続セッション安全、任意アプリ対応は証明しません。
+
+不変フレーム IPC 検査は同じ原生取得から元 PNG を要求し、再取得や追加待機を行いません。`owned-stable-frame-comparison` は独立復号の寸法/RGBA byte 数、正確な byte 変化、RGB threshold 1 の差異、alpha 差異、最初の変更 pixel、route/最小化状態、別々の親/Worker session 観測を記録します。寸法が異なる場合、RGB/alpha 比較指標は null です。原生 frame 変化は復号した寸法または byte の変化と一致しなければならず、その後に元の不変フレーム assertion を実行します。両 assertion は緩和しません。最終 IPC 受入れに到達した場合は対照を保持します。この診断は frame 変化の原因、新鮮度や app 結果を証明しません。
 
 IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も提供し、初期化後に独立観測した可視状態を待たなければなりません。テスト専用コントローラは所有 PID/ウィンドウハッシュを照合し、同じ非入力デスクトップで有界 timeout の `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` を読み戻します。Unicode 書込み、空値設定、選択索引 `-1` から `2`、下方向スクロール位置の増加を、送出応答とフレーム変化から分離して検査します。読取り専用の拒否は送出原語ゼロ、元の値、直前フレーム基準を保持しなければなりません。各段階は親の前景/カーソル端点、Worker 原生の不明セッション観測、ウィンドウ/識別証拠を保持します。システム入力、デスクトップ切替、自動再試行は行いません。
 
