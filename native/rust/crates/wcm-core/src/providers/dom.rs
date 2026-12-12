@@ -1188,11 +1188,26 @@ pub fn dom_input_dispatch(
         } else {
             JsonObject::new()
         };
-        let mut result = dom_input_dispatch_inner(target, action, args, dispatch, &mut focus);
-        match &mut result {
-            Ok(payload) => payload.extend(focus),
-            Err(error) => error.payload.extend(focus),
-        }
+        let mut cleanup = if matches!(action, "pressKey" | "hotkey") {
+            json!({
+                "cleanupAttempted": false,
+                "cleanupPrimitiveAttempts": 0,
+                "cleanupPrimitiveAcknowledgements": 0,
+                "cleanupDispatchAcknowledged": null,
+                "pendingReleaseCount": 0,
+                "inputStateVerified": false,
+                "cleanupErrors": [],
+            }).as_object().cloned().unwrap_or_default()
+        } else {
+            JsonObject::new()
+        };
+        let mut result = dom_input_dispatch_inner(target, action, args, dispatch, &mut focus, &mut cleanup);
+        let payload = match &mut result {
+            Ok(payload) => payload,
+            Err(error) => &mut error.payload,
+        };
+        payload.extend(focus);
+        payload.extend(cleanup);
         result
     })
 }
@@ -1302,6 +1317,7 @@ fn dom_input_dispatch_inner(
     args: &JsonObject,
     dispatch: &mut DispatchProgress,
     focus: &mut JsonObject,
+    cleanup: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
     let ws_url = target
         .get("wsUrl")
@@ -1465,15 +1481,7 @@ fn dom_input_dispatch_inner(
             let key = cdp_key_spec(key)?;
             let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
-            dispatch.call("Input.dispatchKeyEvent", true, || {
-                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.down_event(key.modifier_mask))
-            })?;
-            if hold_ms > 0 {
-                std::thread::sleep(Duration::from_millis(hold_ms));
-            }
-            dispatch.call("Input.dispatchKeyEvent", true, || {
-                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", 0))
-            })?;
+            dispatch_cdp_keyboard_keys(ws_url, std::slice::from_ref(&key), hold_ms, dispatch, cleanup)?;
         }
         "hotkey" => {
             let keys = extract_hotkey_list(args)?;
@@ -1485,30 +1493,8 @@ fn dom_input_dispatch_inner(
                 ));
             }
             let keys = keys.iter().map(|key| cdp_key_spec(key)).collect::<Result<Vec<_>, _>>()?;
-            let mut modifiers: u32 = 0;
-            let mut modifier_counts = [0usize; 4];
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
-            for key in &keys {
-                if key.modifier_mask != 0 {
-                    modifier_counts[key.modifier_mask.trailing_zeros() as usize] += 1;
-                }
-                modifiers |= key.modifier_mask;
-                dispatch.call("Input.dispatchKeyEvent", true, || {
-                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.down_event(modifiers))
-                })?;
-            }
-            for key in keys.iter().rev() {
-                if key.modifier_mask != 0 {
-                    let count = &mut modifier_counts[key.modifier_mask.trailing_zeros() as usize];
-                    *count -= 1;
-                    if *count == 0 {
-                        modifiers &= !key.modifier_mask;
-                    }
-                }
-                dispatch.call("Input.dispatchKeyEvent", true, || {
-                    ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", modifiers))
-                })?;
-            }
+            dispatch_cdp_keyboard_keys(ws_url, &keys, 0, dispatch, cleanup)?;
         }
         other => {
             return Err(ProviderError::new(
@@ -1526,6 +1512,106 @@ fn dom_input_dispatch_inner(
     out.insert("action".to_string(), json!(action));
     out.insert("intrusiveFallbackRequired".to_string(), json!(false));
     Ok(out)
+}
+
+#[derive(Default)]
+struct CdpModifierState {
+    mask: u32,
+    counts: [usize; 4],
+}
+
+impl CdpModifierState {
+    fn press(&mut self, key: &CdpKeySpec) {
+        if key.modifier_mask != 0 {
+            self.counts[key.modifier_mask.trailing_zeros() as usize] += 1;
+            self.mask |= key.modifier_mask;
+        }
+    }
+
+    fn release(&mut self, key: &CdpKeySpec) {
+        if key.modifier_mask != 0 {
+            let count = &mut self.counts[key.modifier_mask.trailing_zeros() as usize];
+            *count -= 1;
+            if *count == 0 {
+                self.mask &= !key.modifier_mask;
+            }
+        }
+    }
+}
+
+/// Release only this sequence's acknowledged or possibly written key-down prefix.
+/// Cleanup acknowledgements neither repair the original error nor verify held-key state.
+fn dispatch_cdp_keyboard_keys(
+    ws_url: &str,
+    keys: &[CdpKeySpec],
+    hold_ms: u64,
+    dispatch: &mut DispatchProgress,
+    cleanup: &mut JsonObject,
+) -> Result<(), ProviderError> {
+    let mut modifiers = CdpModifierState::default();
+    let mut pending = Vec::with_capacity(keys.len());
+    let result = (|| {
+        for key in keys {
+            modifiers.press(key);
+            pending.push(key);
+            if let Err(error) = dispatch.call("Input.dispatchKeyEvent", true, || {
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.down_event(modifiers.mask))
+            }) {
+                if error.payload.get("cdpRequestWriteAttempted") == Some(&json!(false)) {
+                    pending.pop();
+                    modifiers.release(key);
+                }
+                return Err(error);
+            }
+        }
+        if hold_ms > 0 {
+            std::thread::sleep(Duration::from_millis(hold_ms));
+        }
+        while let Some(key) = pending.last().copied() {
+            modifiers.release(key);
+            if let Err(error) = dispatch.call("Input.dispatchKeyEvent", true, || {
+                ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", modifiers.mask))
+            }) {
+                modifiers.press(key);
+                return Err(error);
+            }
+            pending.pop();
+        }
+        Ok(())
+    })();
+    let mut pending_count = pending.len();
+    if result.is_err() && !pending.is_empty() {
+        let mut attempts = 0usize;
+        let mut acknowledgements = 0usize;
+        let mut errors = Vec::new();
+        // A single reverse pass retains failed releases in the modifier state for
+        // later cleanup events, including overlapping left/right modifiers.
+        for key in pending.iter().rev() {
+            modifiers.release(key);
+            attempts += 1;
+            match ws_cdp_call(ws_url, "Input.dispatchKeyEvent", key.event("keyUp", modifiers.mask)) {
+                Ok(_) => {
+                    acknowledgements += 1;
+                    pending_count -= 1;
+                }
+                Err(error) => {
+                    modifiers.press(key);
+                    errors.push(json!({
+                        "key": key.key, "code": key.code, "message": error.message,
+                        "cdpRequestWriteAttempted": error.payload.get("cdpRequestWriteAttempted")
+                            .cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+        cleanup.insert("cleanupAttempted".to_string(), json!(true));
+        cleanup.insert("cleanupPrimitiveAttempts".to_string(), json!(attempts));
+        cleanup.insert("cleanupPrimitiveAcknowledgements".to_string(), json!(acknowledgements));
+        cleanup.insert("cleanupDispatchAcknowledged".to_string(), json!(attempts == acknowledgements));
+        cleanup.insert("cleanupErrors".to_string(), json!(errors));
+    }
+    cleanup.insert("pendingReleaseCount".to_string(), json!(pending_count));
+    result
 }
 
 fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> (f64, f64) {
@@ -2610,6 +2696,174 @@ mod tests {
         assert_eq!(error.payload["verified"], json!(false));
         assert!(error.payload.contains_key("foregroundPreserved"));
         assert!(error.payload.contains_key("cursorPreserved"));
+    }
+
+    #[test]
+    fn cdp_keyboard_failed_down_releases_only_attempted_prefix() {
+        for (action, args, responses, expected_keys, expected_modifiers) in [
+            ("pressKey", json!({ "key": "Control" }),
+                vec![Some(keyboard_focus_acknowledgement(true)), None, Some(json!({}))],
+                vec!["Control"], vec![0]),
+            ("hotkey", json!({ "keys": ["Control", "Shift", "a"] }),
+                vec![Some(keyboard_focus_acknowledgement(true)), Some(json!({})), None,
+                    Some(json!({})), Some(json!({}))],
+                vec!["Shift", "Control"], vec![2, 0]),
+        ] {
+            let mock = MockCdp::start(responses);
+            let result = dom_input_dispatch(&mock.target, action, args.as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            let failed_request_index = expected_keys.len();
+            assert_eq!(requests.len(), failed_request_index + 1 + expected_keys.len(), "{requests:?}");
+            assert_eq!(requests[failed_request_index]["params"]["type"], json!("rawKeyDown"));
+            for (request, (key, modifiers)) in requests[(failed_request_index + 1)..].iter()
+                .zip(expected_keys.iter().zip(&expected_modifiers))
+            {
+                assert_eq!(request["method"], json!("Input.dispatchKeyEvent"));
+                assert_eq!(request["params"]["type"], json!("keyUp"));
+                assert_eq!(request["params"]["key"], json!(key));
+                assert_eq!(request["params"]["modifiers"], json!(modifiers));
+                assert!(request["params"].get("text").is_none());
+            }
+            assert_eq!(error.code, "provider_unavailable");
+            assert!(error.message.starts_with("CDP WS read header failed:"));
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(failed_request_index + 1));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(failed_request_index));
+            assert_eq!(error.payload["dispatched"], Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["cleanupAttempted"], json!(true));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(expected_keys.len()));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(expected_keys.len()));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(true));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+            assert_eq!(error.payload["cleanupErrors"], json!([]));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_failed_up_retains_failed_cleanup_modifiers_and_original_error() {
+        for (keys, expected_keys, expected_modifiers, failed_key, failed_code) in [
+            (json!(["Control", "Shift", "a"]), ["A", "Shift", "Shift", "Control"],
+                [10, 2, 2, 8], "Shift", "ShiftLeft"),
+            (json!(["Control", "rctrl", "a"]), ["a", "Control", "Control", "Control"],
+                [2, 2, 2, 2], "Control", "ControlRight"),
+            (json!(["Control", "Control", "a"]), ["a", "Control", "Control", "Control"],
+                [2, 2, 2, 2], "Control", "ControlLeft"),
+        ] {
+            let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)),
+                Some(json!({})), Some(json!({})), Some(json!({})), Some(json!({})),
+                None, None, Some(json!({}))]);
+            let result = dom_input_dispatch(&mock.target, "hotkey",
+                json!({ "keys": keys }).as_object().unwrap());
+            let requests = mock.finish();
+            let error = result.unwrap_err();
+            assert_eq!(requests.len(), 8, "{requests:?}");
+            for (request, (key, modifiers)) in requests[4..].iter()
+                .zip(expected_keys.iter().zip(&expected_modifiers))
+            {
+                assert_eq!(request["params"]["type"], json!("keyUp"));
+                assert_eq!(request["params"]["key"], json!(key));
+                assert_eq!(request["params"]["modifiers"], json!(modifiers));
+                assert!(request["params"].get("text").is_none());
+            }
+            assert_eq!(error.code, "provider_unavailable");
+            assert!(error.message.starts_with("CDP WS read header failed:"));
+            assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(6));
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(5));
+            assert_eq!(error.payload["dispatched"], Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"], json!(true));
+            assert_eq!(error.payload["cleanupAttempted"], json!(true));
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(2));
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(1));
+            assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
+            assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+            let cleanup_errors = error.payload["cleanupErrors"].as_array().unwrap();
+            assert_eq!(cleanup_errors.len(), 1);
+            assert_eq!(cleanup_errors[0]["key"], json!(failed_key));
+            assert_eq!(cleanup_errors[0]["code"], json!(failed_code));
+            assert_eq!(cleanup_errors[0]["cdpRequestWriteAttempted"], json!(true));
+            assert_eq!(error.payload["inputStateVerified"], json!(false));
+            assert_eq!(error.payload["verified"], json!(false));
+            assert_eq!(error.payload["domTargetFocused"], json!(true));
+            assert!(error.payload.contains_key("foregroundPreserved"));
+            assert!(error.payload.contains_key("cursorPreserved"));
+        }
+    }
+
+    #[test]
+    fn cdp_keyboard_failed_pre_write_does_not_release_unattempted_key() {
+        let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)), Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "hotkey",
+            json!({ "keys": ["Control", "Shift", "a"] }).as_object().unwrap());
+        let requests = mock.finish();
+        let error = result.unwrap_err();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[1]["params"]["key"], json!("Control"));
+        assert_eq!(error.payload["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(3));
+        assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(2));
+        assert_eq!(error.payload["dispatched"], Value::Null);
+        assert_eq!(error.payload["cleanupAttempted"], json!(true));
+        assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(1));
+        assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
+        assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+        let cleanup_errors = error.payload["cleanupErrors"].as_array().unwrap();
+        assert_eq!(cleanup_errors.len(), 1);
+        assert_eq!(cleanup_errors[0]["key"], json!("Control"));
+        assert_eq!(cleanup_errors[0]["code"], json!("ControlLeft"));
+        assert_eq!(cleanup_errors[0]["cdpRequestWriteAttempted"], json!(false));
+        assert_eq!(error.payload["inputStateVerified"], json!(false));
+        assert_eq!(error.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn cdp_keyboard_runtime_retains_release_cleanup_evidence() {
+        for complete in [true, false] {
+            let mock = MockCdp::start(vec![Some(keyboard_focus_acknowledgement(true)),
+                if complete { Some(json!({})) } else { None }, Some(json!({}))]);
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.interact", &json!({
+                "targetId": "fixture", "action": "pressKey", "key": "Control",
+                "executionMode": "background",
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 3, "{requests:?}");
+            assert_eq!(result["ok"], json!(complete), "{result:?}");
+            for section in if complete { vec!["data", "evidence"] } else { vec!["evidence"] } {
+                assert_eq!(result[section]["cleanupAttempted"], json!(!complete));
+                assert_eq!(result[section]["cleanupPrimitiveAttempts"], json!(usize::from(!complete)));
+                assert_eq!(result[section]["cleanupPrimitiveAcknowledgements"], json!(usize::from(!complete)));
+                assert_eq!(result[section]["cleanupDispatchAcknowledged"], if complete { Value::Null } else { json!(true) });
+                assert_eq!(result[section]["pendingReleaseCount"], json!(0));
+                assert_eq!(result[section]["cleanupErrors"], json!([]));
+                assert_eq!(result[section]["inputStateVerified"], json!(false));
+                assert_eq!(result[section]["verified"], json!(false));
+                assert_eq!(result[section]["dispatched"], if complete { json!(true) } else { Value::Null });
+                assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(if complete { 3 } else { 2 }));
+                assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(if complete { 3 } else { 1 }));
+                assert_eq!(result[section]["domTargetFocused"], json!(true));
+                assert!(result[section].get("foregroundPreserved").is_some());
+                assert!(result[section].get("cursorPreserved").is_some());
+            }
+        }
+        let mock = MockCdp::start(Vec::new());
+        let error = dom_input_dispatch(&mock.target, "pressKey", json!({ "key": "unsupported" }).as_object().unwrap()).unwrap_err();
+        let requests = mock.finish();
+        assert!(requests.is_empty());
+        assert_eq!(error.payload["cleanupAttempted"], json!(false));
+        assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+        assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
+        assert_eq!(error.payload["cleanupDispatchAcknowledged"], Value::Null);
+        assert_eq!(error.payload["pendingReleaseCount"], json!(0));
+        assert_eq!(error.payload["cleanupErrors"], json!([]));
+        assert_eq!(error.payload["inputStateVerified"], json!(false));
+        assert_eq!(error.payload["dispatched"], json!(false));
     }
 
     #[test]
