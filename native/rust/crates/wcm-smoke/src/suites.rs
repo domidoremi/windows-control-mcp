@@ -316,6 +316,58 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         detail: Some(invalid_sc["evidence"].clone()),
     });
 
+    // Image-score schema rejection must precede native visual observation.
+    let invalid_score_query = json!({
+        "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+        "templateBase64": "!", "minScore": "0.9",
+    });
+    for (name, mut arguments, input_path) in [
+        ("target.resolve", json!({"kind": "image", "query": invalid_score_query}), "$.query.minScore"),
+        ("observe.waitFor", json!({"condition": "image_absent", "query": invalid_score_query}), "$.query.minScore"),
+        ("automation.step", json!({"resolve": {"kind": "image", "query": invalid_score_query}}),
+            "$.resolve.query.minScore"),
+    ] {
+        arguments["evidenceLevel"] = json!("debug");
+        let t0 = Instant::now();
+        let reply = client.tools_call(name, arguments)?;
+        let rejected = structured_content(&reply, name)?;
+        let evidence = &rejected["evidence"];
+        if reply.pointer("/result/isError") != Some(&json!(true))
+            || rejected["ok"] != json!(false)
+            || rejected["error"]["code"] != json!("validation_failed")
+            || evidence["inputPath"] != json!(input_path)
+            || evidence["validationReason"] != json!("type")
+            || evidence["route"] != json!("none")
+            || evidence["captureRoute"] != json!("none")
+            || evidence["observationStatus"] != json!("unavailable")
+        {
+            return Err(format!("{name} did not reject minScore at the MCP schema boundary: {rejected}"));
+        }
+        for key in [
+            "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
+            "captureAttempted", "captureProduced", "captureReliable",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+            "observationCompleted", "intrusiveFallbackRequired", "verified",
+        ] {
+            if evidence[key] != json!(false) {
+                return Err(format!("{name} omitted its pre-runtime {key} evidence: {rejected}"));
+            }
+        }
+        if evidence.get("foregroundPreserved").is_some_and(|sample| !sample.is_null())
+            || evidence.get("cursorPreserved").is_some_and(|sample| !sample.is_null())
+            || (name == "observe.waitFor"
+                && (evidence["matched"] != json!(false) || evidence["conditionVerified"] != json!(false)))
+        {
+            return Err(format!("{name} manufactured session or condition verification: {rejected}"));
+        }
+        steps.push(SmokeStep {
+            name: format!("schema.image-min-score:{name}"),
+            ok: true,
+            duration_ms: t0.elapsed().as_millis(),
+            detail: Some(rejected.clone()),
+        });
+    }
+
     let t0 = Instant::now();
     let cleanup = client.finish()?;
     steps.push(SmokeStep {
