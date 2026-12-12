@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.52`。
+Cargo 工作区版本：`0.10.53`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -137,7 +137,7 @@ Cargo 工作区版本：`0.10.52`。
 - 父级回执和 `lastOperation` 必须保留捕获／语义操作已返回的 `preDispatchWindowIdentityVerified`、`postDispatchWindowIdentityVerified` 和次级 `postDispatchWindowIdentityFailure`。原 Provider 错误保持优先级；缺失的检查保持缺失或未知，不得标记完成或成功。
 - 已进入自有捕获适配器，但因租约、唤醒／身份复验或桌面检查在原生采集函数调用前拒绝时，尝试、产出、回读、交付和 PrintWindow 回退尝试必须为 false，并经父级回执和 `lastOperation` 保留；已应用唤醒／状态变化及原错误保持不变。原生采集函数已调用但子阶段未报告或为 null 时，必须保留该不确定状态。
 - `evidenceLevel=standard` 或 `debug` 时，成功原生载荷位于 `data.workerResult`，失败载荷位于 `evidence.workerResult`。完整 PNG 数据要求其中一种响应级别；默认摘要级别保留精简诊断。
-- 自有 Worker 对已给定目标的捕获在执行器前拒绝时，必须依据内部未执行阶段返回五项捕获零尝试标记、`captureRoute="none"` 和 `captureReliable=false`，并经父级回执与 `lastOperation` 保留。已报告的前置身份失败及原错误保持不变；未执行的前后置检查、唤醒和窗口样本不得伪造。有效失败回包仍为 `reply_received` 和 `workerRequestCompleted=true`，不等同于未提交或帧产出。已进入执行器但缺少／为 null 的子阶段保持未知；语义拒绝不得新增捕获字段。
+- 自有 Worker 在执行器前拒绝捕获时，必须依据内部未执行阶段返回五项捕获零尝试标记、`captureRoute="none"` 和 `captureReliable=false`，并经父级回执与 `lastOperation` 保留，包括缺失目标身份的拒绝。已报告的前置身份失败及原错误保持不变；未执行的前后置检查、唤醒和窗口样本不得伪造。目标未提供时不得重置任何目标基线，也不得制造 `baselineReset`、帧哈希或观察状态。有效失败回包仍为 `reply_received` 和 `workerRequestCompleted=true`，不等同于未提交或帧产出。已进入执行器但缺少／为 null 的子阶段保持未知；语义拒绝不得新增捕获字段。
 - 父级 data/evidence 与 `lastOperation` 必须保留原生捕获阶段、尺寸、字节数／预算、WGC 清理、DPI／回退诊断及已应用的唤醒／状态变化，包括失败。`lastOperation` 不保存像素或完整 `workerResult`。匹配且有效的采集回包必须返回 `workerCaptureObservationStage="reply_received"` 和 `workerRequestCompleted=true`，包括携带原生错误的回包。回包验证不证明已产生帧、应用已处理、安全性或预期结果；非采集操作不得新增采集阶段。Worker 传输失败返回 `workerCaptureObservationStage`：`not_submitted` 表示明确未入队的新请求，原生阶段为零；`reply_unavailable` 表示已入队但没有可用回执；提交明确未知时返回 `request_submission_unknown`。后两种状态将缺少的原生捕获／交付、尺寸／预算及唤醒／状态样本保留为 `null`，不得覆盖已知的部分证据。Worker 退出／I/O 清理与原生 WinRT／GDI 清理分别记录，不证明原生取消或预期结果验证。父级会话样本不得替代 Worker 原生样本；`verified=false` 保持不变。
 - 入队、回执等待和 manager 执行准入共用一个十秒截止时间。准入时已过期的请求必须在进入原生处理前返回 `timeout`、`requestSubmitted=true`、`requestCompleted=true`、`requestExecutionStarted=false`、`requestExpiredBeforeExecution=true`、零投递计数、`partialDispatchPossible=false` 和 `degradedReason="isolation_request_expired_before_execution"`。捕获返回 Worker 提交／完成 `false`、`workerCaptureObservationStage="not_submitted"`、零原生捕获／唤醒阶段及 `captureReliable=false`，不得制造帧尺寸、窗口状态采样或清理证据。拒绝回执必须在发送回复前保留，包括回复丢失，在已有存活／关闭会话的 `lastOperation` 及不带 `sessionId` 的 `inspect` 中按 `requestId` 索引的最多八份 `expiredRequestReceipts` 可检查；该上限独立于会话／关闭回执容量。已准入处理返回 `requestExecutionStarted=true`，不证明原生投递或预期应用效果；截止时间不得取消已经准入的调用。
 - 已入队的 manager 请求没有可用 manager 回执时，保留 `requestSubmitted=true`、`requestCompleted=false`、`requestExecutionStarted=null`、`requestExpiredBeforeExecution=null`、`backgroundSafe=false`，即使父级前台／光标端点保持。捕获另返回 `workerRequestSubmitted=null`、`workerRequestCompleted=false`、`workerCaptureObservationStage="request_submission_unknown"`、`captureReliable=false`；缺少的原生阶段、尺寸／预算及唤醒／状态样本保持 `null`，保留已通过类型验证的最小化策略。完成标志描述可用回执，不表示原生调用是否执行。结果不得推断已执行队列过期拒绝、Worker／原生清理、重放请求或宣称取消。
@@ -221,6 +221,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.53 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 原生 Worker 完成处理覆盖缺失目标身份的拒绝。执行器前捕获拒绝在原生／父级／`lastOperation` 保留尝试、产出、回读、交付和 PrintWindow 回退尝试五项 false、`captureRoute="none"` 与 `captureReliable=false`。两个目标历史和原错误保持；不伪造基线重置、身份检查、帧哈希、观察或窗口／唤醒样本。语义拒绝不新增捕获字段。有效失败回包仍为 `reply_received` 和 Worker 请求完成，不代表帧产出。
+- 修复前回归因可选 `captureAttempted` 缺失而不是 false 退出 101，没有缺失字段索引 panic。修复后四项聚焦纯回归通过；Cargo 明确返回的 0.10.53 owned-worker 二进制中，回执夹具 5/5、同次 PNG 夹具 8/8 通过。新增缺失目标回执保留未执行阶段 null 和捕获 false。纯夹具没有原生捕获、严格会话或真实应用验收；已进入原生函数的缺失／null 子阶段保持未知。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）通过。完整 workspace 测试使用 `--no-fail-fast -j 1 -- --test-threads=1 --nocapture`，实际退出 101：agent 8/8、core 350/352、dev 4/4、MCP 34/34、smoke 20/20、stdio lifecycle target 6/6。两项 core 原生失败和独立 owned-worker IPC 失败保持；后续 target／doc-tests 已执行，没有重跑失败用例或放宽断言。
+- 受控遮挡目标的同次 WGC PNG 解码为 304×232、282,112 RGBA 字节和中心 RGB `(20,200,20)`，可靠性和端点安全为 true；前台 `29823040`、光标 `(1484,617)`、输入 tick `305102281` 保持。最小化 `report_only` 保留 route `none`、零捕获尝试和无目标帧交付。`background_wake` 恢复窗口、改变状态并报告紧邻 Shell 前驱边界，同次 PNG 保留绿色标记。可靠性仍为 true，但光标 `(1484,617) → (1278,515)`、ticks `305102281 → 305103578` 变化，前台保持，`backgroundSafe=false`。矩阵在 `bg_input.rs:2880` 失败，后续唤醒后点击／新状态断言未执行。帧新鲜度及持续安全未验证；该区间变化没有归因于 Provider。
+- 原生 UIA 通过：前台 `29823040`、光标 `(1699,585)`、input tick `305117484` 在初始／清理前／清理后保持，属性事件、预期名称独立读回和 handler 移除完成。原生 wait 在 `uia_events_live_tests.rs:687` 失败：前台保持，光标 `(1699,585) → 清理前 (1663,737) → (1663,737)`、ticks `305117484 → 305122531 → 305122531`。预期状态读回、stop／TTL 取消和 handler 移除完成；其他样本最终端点相等不建立持续会话安全。
+- Owned-worker 显式唤醒保留三项通过的非输入桌面检查、恢复状态、绝对底部读回和历史准入，父级／原生前后身份检查 true。WGC item 非正尺寸后显式使用 `PrintWindow` 回退；同次 PNG 解码为 450×275、495,000 RGBA 字节、54,532 PNG 字节和 12,420 绿色像素，产出／回读／交付／可靠性 true、`no_change_observed`、`visualChangeObserved=false`。原生 Worker／唤醒前台未知，Worker／父级安全和 Provider 验证 false，帧新鲜度未验证。
+- 故意 Z 序拒绝保留原 `provider_unavailable`、已应用恢复／状态变化、未准入及原生／父级／`lastOperation` 五项捕获 false。PNG／标记不可用，身份检查独立 true；两份唤醒回执均保留前台 `29823040`、光标 `(1673,754)`、input tick `305124437`。后续 UIA Unicode 写入／清空、选择到索引 2、直接选择到 3、向下滚动位置 0 到 2，分别独立验证受控预期状态，与确认及帧变化分开。缺失选择保持索引 2，只读拒绝零投递、保持值和解码帧不变；滚动保留 `cursorPreserved=false`。显式 close、Worker 退出及 I/O 释放均完成，最终 IPC 在 `owned_worker.rs:1873` 因区间光标 `(1676,753) → (1667,755)` 失败，前台保持。没有投递系统输入或切换桌面；真实应用和严格会话验收仍为 false。
+- 最终 debug workspace build 退出 0，开始前可用内存 4.82 GiB、项目／构建进程零。四个 Cargo 二进制产物均为 0.10.53，已核对三个所需验收二进制。两项只读静态检查 `issueCount=0`，显式 debug core smoke 11/11、实际版本 0.10.53；MCP PID `38396` 自然退出 0、I/O 释放、没有终止尝试。独立确认 PID 不存在、项目 target 进程零。这些通过不修复完整测试失败。
+- 四个原生临时 PNG 路径独立检查均不存在；矩阵三次删除已确认，前一个后台夹具因文件已缺失未确认删除。夹具窗口销毁和 worker join 完成。既有 35,253 字节 describe 文件和 Rust caches 保留。没有打包、发布、更新或终止已安装服务；此前自动推送拒绝仍有效，没有等价重试或远端同步。
+- 核对本记录后，仅按确切路径删除本轮 `.codex/tmp/validation-0.10.53.log`（291,965 字节），并确认不存在；没有递归删除。
 
 0.10.52 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
@@ -467,7 +480,7 @@ IPC 未变化帧检查从同一次原生捕获请求原始 PNG，不重拍、不
 
 捕获回执必须分开保留父级／原生的前后置身份检查与次级身份失败。收到成功结果的夹具保留已知 true 检查，传输观测缺失时保持 null；这些字段不建立操作验收或会话安全。
 
-纯 `--wake-receipt-fixture` 另覆盖执行器前身份拒绝：原错误、有效失败回包、父级／原生前置检查 false 和五项捕获零尝试保持不变，后置检查与未观察样本保持 null。父级采集记录必须独立保留 `printWindowFallbackAttempted`，不得以原生记录代替；没有原生采集或验收范围提升。
+纯 `--wake-receipt-fixture` 另覆盖执行器前身份拒绝与缺失目标身份的拒绝：原错误、有效失败回包和五项捕获零尝试保持不变；已报告的父级／原生前置 false 保持 false，未执行的前后置检查、基线／观察和窗口样本保持 null。父级采集记录必须独立保留 `printWindowFallbackAttempted`，不得以原生记录代替；没有原生采集或验收范围提升。
 
 IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等待初始化完成后独立观测到的可见状态。测试专用控制器匹配自有 PID／窗口哈希，并在同一非输入桌面使用有超时的 `WM_GETTEXT`、`LB_GETCURSEL`、`LB_GETTOPINDEX` 读回。Unicode 写入、空值清除、选择索引从 `-1` 变为 `2`、向下滚动位置增加，分别与投递确认和帧变化区分。只读拒绝必须投递零个原语、保持原值并保留上一帧基线。各步骤保留父进程前台／光标端点、Worker 原生未知会话观测及窗口／身份信息；不使用系统输入，不切换桌面，不自动重试。
 
