@@ -10,7 +10,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor,
-    MSG, PM_REMOVE, PeekMessageW,
+    IsWindow, MSG, PM_REMOVE, PeekMessageW,
     RegisterClassW, UnregisterClassW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -240,4 +240,159 @@ fn mixed_dpi_hosts_send_physical_pointer_drag_and_wheel_coordinates_to_native_re
             assert_host(host_context);
         }
     }
+}
+
+fn child_depth_fixture(depth: usize) -> (WindowClass, Window, Vec<HWND>) {
+    let _creation = HostDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let name: Vec<u16> = format!("WcmChildDepth_{}\0", crate::result::trace_id())
+        .encode_utf16().collect();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(receiver_proc), lpszClassName: PCWSTR(name.as_ptr()),
+        ..Default::default()
+    };
+    assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+    let class = WindowClass(name);
+    let top = Window(unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE, PCWSTR(class.0.as_ptr()), PCWSTR::null(), WS_OVERLAPPEDWINDOW,
+            100, 100, 400, 300, None, None, None, None,
+        )
+    }.unwrap());
+    let mut windows = vec![top.0];
+    for _ in 0..depth {
+        let child = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE, PCWSTR(class.0.as_ptr()), PCWSTR::null(), WS_CHILD | WS_VISIBLE,
+                0, 0, 200, 160, windows.last().copied(), None, None, None,
+            )
+        }.unwrap();
+        windows.push(child);
+    }
+    (class, top, windows)
+}
+
+#[test]
+fn child_hit_test_accepts_a_leaf_at_the_depth_limit() {
+    POINTS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clear();
+    let (_class, top, windows) = child_depth_fixture(16);
+    let leaf = *windows.last().unwrap();
+    let hash = hash_handle_from_hwnd(top.0);
+    let geometry = HostDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let point = project_receiver_client(leaf, 32, 16);
+    let origin = project_receiver_client(top.0, 0, 0);
+    drop(geometry);
+    for host_context in [
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+    ] {
+        let _host = HostDpi::enter(host_context);
+        for space in [CoordSpace::Client, CoordSpace::Screen] {
+            let (x, y) = if space == CoordSpace::Screen { point } else {
+                (point.0 - origin.0, point.1 - origin.1)
+            };
+            let resolved = resolve_child_target(top.0, x, y, space).unwrap();
+            assert_eq!(resolved, (leaf, 32, 16, point.0, point.1));
+            let payload = bg_click_hwnd(top.0, &hash, x, y, space, MouseButton::Left).unwrap();
+            check_received("depth-limit-click", payload.clone(), leaf, &[point; 3]);
+            assert_host(host_context);
+            println!("child-hit-test-limit-probe={}", json!({
+                "fixtureDepth": 16, "coordinateSpace": format!("{space:?}"),
+                "resolvedExpectedLeaf": true, "action": payload, "hidden": true,
+                "systemInputDispatched": false, "strictSessionAcceptancePerformed": false,
+                "realApplicationAcceptancePerformed": false,
+            }));
+        }
+    }
+    drop(top);
+    assert!(windows.iter().all(|hwnd| !unsafe { IsWindow(Some(*hwnd)) }.as_bool()),
+        "depth-limit fixture windows remain after destroying the owned root");
+    println!("child-hit-test-cleanup={}", json!({"fixtureDepth": 16, "remainingWindowCount": 0}));
+}
+
+#[test]
+fn child_hit_test_blocks_truncated_receivers_before_message_dispatch() {
+    POINTS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().clear();
+    let (_class, top, windows) = child_depth_fixture(17);
+    let leaf = *windows.last().unwrap();
+    let hash = hash_handle_from_hwnd(top.0);
+    let geometry = HostDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let point = project_receiver_client(leaf, 32, 16);
+    let origin = project_receiver_client(top.0, 0, 0);
+    drop(geometry);
+    for host_context in [
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+    ] {
+        let _host = HostDpi::enter(host_context);
+        for space in [CoordSpace::Client, CoordSpace::Screen] {
+            let (x, y) = if space == CoordSpace::Screen { point } else {
+                (point.0 - origin.0, point.1 - origin.1)
+            };
+            for action in ["click", "doubleClick", "longPress", "hover", "drag", "scroll"] {
+                let result = match action {
+                    "click" => bg_click_hwnd(top.0, &hash, x, y, space, MouseButton::Left),
+                    "doubleClick" => bg_double_click_hwnd(top.0, &hash, x, y, space, MouseButton::Left),
+                    "longPress" => bg_long_press_hwnd(top.0, &hash, x, y, space, MouseButton::Left, 10),
+                    "hover" => bg_hover_hwnd(top.0, &hash, x, y, space),
+                    "drag" => bg_drag_hwnd(top.0, &hash, x, y, x, y, space, MouseButton::Left, 0, 1),
+                    "scroll" => bg_scroll_hwnd(top.0, &hash, x, y, space, 0, -120),
+                    _ => unreachable!(),
+                };
+                let mut message = MSG::default();
+                while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                let received = std::mem::take(&mut *POINTS.get().unwrap().lock().unwrap());
+                println!("child-hit-test-truncation-probe={}", json!({
+                    "fixtureDepth": 17, "coordinateSpace": format!("{space:?}"), "action": action,
+                    "resultKind": if result.is_ok() { "returned" } else { "provider_error" },
+                    "payload": result.as_ref().unwrap_or_else(|error| &error.payload),
+                    "receivedMessageCount": received.len(),
+                    "messagesAddressedToExpectedLeaf": (!received.is_empty())
+                        .then(|| received.iter().all(|point| point.receiver == leaf.0 as isize)),
+                    "hidden": true, "systemInputDispatched": false,
+                    "strictSessionAcceptancePerformed": false,
+                    "realApplicationAcceptancePerformed": false,
+                }));
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                assert_eq!(error.payload["degradedReason"], json!("child_hit_test_depth_exceeded"));
+                assert_eq!(error.payload["childHitTestDepth"], json!(16));
+                assert_eq!(error.payload["childHitTestDepthLimit"], json!(16));
+                assert_eq!(error.payload["childHitTestTruncated"], json!(true));
+                assert_eq!(error.payload["dispatched"], json!(false));
+                assert_eq!(error.payload["dispatchStage"], json!("before_dispatch"));
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(error.payload["partialDispatchPossible"], json!(false));
+                assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
+                assert_eq!(error.payload["verified"], json!(false));
+                assert_eq!(error.payload["fallbackAttempted"], json!(false));
+                assert_eq!(error.payload["intrusiveFallbackRequired"], json!(false));
+                assert!(received.is_empty(), "{received:?}");
+                let mut evidence = JsonObject::new();
+                crate::providers::action_evidence::copy_action_evidence(&error.payload, &mut evidence);
+                let result = json!({
+                    "ok": false, "error": { "code": error.code, "message": error.message },
+                    "evidence": evidence,
+                }).as_object().unwrap().clone();
+                for level in ["summary", "standard", "debug"] {
+                    let formatted = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                    let evidence = &formatted["evidence"];
+                    assert_eq!(formatted["error"]["code"], json!("provider_unavailable"));
+                    assert_eq!(evidence["route"], json!("win32-bg-message"));
+                    assert_eq!(evidence["degradedReason"], json!("child_hit_test_depth_exceeded"));
+                    assert_eq!(evidence["childHitTestDepth"], json!(16));
+                    assert_eq!(evidence["childHitTestDepthLimit"], json!(16));
+                    assert_eq!(evidence["childHitTestTruncated"], json!(true));
+                    assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+                    assert_eq!(evidence["dispatched"], json!(false));
+                    assert_eq!(evidence["verified"], json!(false));
+                }
+                assert_host(host_context);
+            }
+        }
+    }
+    drop(top);
+    assert!(windows.iter().all(|hwnd| !unsafe { IsWindow(Some(*hwnd)) }.as_bool()),
+        "truncated-receiver fixture windows remain after destroying the owned root");
+    println!("child-hit-test-cleanup={}", json!({"fixtureDepth": 17, "remainingWindowCount": 0}));
 }

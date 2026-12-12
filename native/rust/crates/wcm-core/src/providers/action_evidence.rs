@@ -195,6 +195,7 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "cleanupDispatchAcknowledged", "pendingReleaseCount", "inputStateVerified", "cleanupErrors",
         "noOp", "noOpReason", "resolvedChildHash", "win32Message", "win32Error",
         "failedPrimitivePostAttempted", "messagePoint", "messageCoordSpace", "messageCoordinateRange",
+        "childHitTestDepth", "childHitTestDepthLimit", "childHitTestTruncated",
         "targetIdentityMatched", "targetIdentityCheckPhase", "targetIdentityScope",
         "messageCoordinateUnits", "messageDpiAwareness", "dpiContextRestored",
         "messageSequenceCompleted", "dpiContextError",

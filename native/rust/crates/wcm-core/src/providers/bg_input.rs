@@ -785,13 +785,16 @@ mod imp {
             let (screen_x, screen_y) = (point.x, point.y);
 
             let mut current = top_hwnd;
-            for _ in 0..MAX_HIT_TEST_DEPTH {
+            let mut depth = 0;
+            loop {
                 let mut pt = POINT {
                     x: screen_x,
                     y: screen_y,
                 };
                 if !unsafe { ScreenToClient(current, &mut pt) }.as_bool() {
-                    break;
+                    return Err(ProviderError::unavailable(
+                        "ScreenToClient failed for resolved target window",
+                    ));
                 }
                 let child = unsafe {
                     let real = RealChildWindowFromPoint(current, pt);
@@ -808,19 +811,19 @@ mod imp {
                 if child.0.is_null() || child == current {
                     return Ok((current, pt.x, pt.y, screen_x, screen_y));
                 }
+                if depth == MAX_HIT_TEST_DEPTH {
+                    let mut error = ProviderError::unavailable(
+                        "Background child hit-testing exceeded its bounded traversal depth.",
+                    );
+                    error.payload.insert("degradedReason".to_string(), json!("child_hit_test_depth_exceeded"));
+                    error.payload.insert("childHitTestDepth".to_string(), json!(depth));
+                    error.payload.insert("childHitTestDepthLimit".to_string(), json!(MAX_HIT_TEST_DEPTH));
+                    error.payload.insert("childHitTestTruncated".to_string(), json!(true));
+                    return Err(error);
+                }
                 current = child;
+                depth += 1;
             }
-
-            let mut final_pt = POINT {
-                x: screen_x,
-                y: screen_y,
-            };
-            if !unsafe { ScreenToClient(current, &mut final_pt) }.as_bool() {
-                return Err(ProviderError::unavailable(
-                    "ScreenToClient failed for resolved target window",
-                ));
-            }
-            Ok((current, final_pt.x, final_pt.y, screen_x, screen_y))
         }).ok_or_else(|| {
             ProviderError::unavailable("Physical child hit-test DPI context could not be established or restored")
         })?
@@ -2153,6 +2156,11 @@ mod tests {
         let before_fg = unsafe { GetForegroundWindow() };
         let _ = crate::providers::dpi::ensure_per_monitor_v2_dpi_awareness();
         let before_cursor = sample_physical_cursor();
+        let before_fixture = crate::providers::window::SessionSnapshot {
+            foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
+            cursor: Some((before_cursor.x, before_cursor.y)),
+        };
+        let input_before_fixture = last_input_tick();
 
         let (tx, rx) = mpsc::channel::<(isize, isize, isize)>();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2237,12 +2245,44 @@ mod tests {
         let hwnd = HWND(raw as *mut std::ffi::c_void);
         let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
         thread::sleep(Duration::from_millis(60));
+        let after_fixture = crate::providers::window::SessionSnapshot::capture();
+        let input_after_fixture = last_input_tick();
+        println!("live-preflight-evidence={}", json!({
+            "stage": "fixture_setup",
+            "foregroundBefore": before_fixture.foreground, "foregroundAfter": after_fixture.foreground,
+            "cursorBefore": before_fixture.cursor, "cursorAfter": after_fixture.cursor,
+            "lastInputTickBefore": input_before_fixture, "lastInputTickAfter": input_after_fixture,
+            "cursorCoordinateUnits": "physical_pixels", "cursorSamplingApi": "GetPhysicalCursorPos",
+            "cursorSampleDpiAwareness": "per_monitor_v2",
+            "actionPrimitiveAttempted": false, "windowOperationsPerformed": true,
+            "systemInputDispatched": false, "strictSessionAcceptancePerformed": false,
+            "realApplicationAcceptancePerformed": false,
+        }));
 
         // Reject actual receiver-space overflow before posting MOVE or DOWN.
-        for error in [
-            bg_click_hwnd(hwnd, &hash, 40000, 50, CoordSpace::Client, MouseButton::Left).unwrap_err(),
-            bg_drag_hwnd(hwnd, &hash, 20, 20, 40000, 50, CoordSpace::Client, MouseButton::Left, 0, 2).unwrap_err(),
-        ] {
+        for action in ["click", "drag"] {
+            let before = crate::providers::window::SessionSnapshot::capture();
+            let input_before = last_input_tick();
+            let error = match action {
+                "click" => bg_click_hwnd(hwnd, &hash, 40000, 50, CoordSpace::Client, MouseButton::Left),
+                "drag" => bg_drag_hwnd(hwnd, &hash, 20, 20, 40000, 50, CoordSpace::Client, MouseButton::Left, 0, 2),
+                _ => unreachable!(),
+            }.unwrap_err();
+            let after = crate::providers::window::SessionSnapshot::capture();
+            let input_after = last_input_tick();
+            println!("live-preflight-evidence={}", json!({
+                "stage": "validation_rejection", "action": action,
+                "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+                "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+                "lastInputTickBefore": input_before, "lastInputTickAfter": input_after,
+                "cursorCoordinateUnits": "physical_pixels", "cursorSamplingApi": "GetPhysicalCursorPos",
+                "cursorSampleDpiAwareness": "per_monitor_v2",
+                "fixtureForegroundBefore": before_fixture.foreground,
+                "fixtureCursorBefore": before_fixture.cursor, "fixtureLastInputTickBefore": input_before_fixture,
+                "error": { "code": error.code, "message": error.message }, "provider": error.payload,
+                "systemInputDispatched": false, "strictSessionAcceptancePerformed": false,
+                "realApplicationAcceptancePerformed": false,
+            }));
             assert_eq!(error.code, "validation_failed");
             assert_eq!(error.payload["degradedReason"], json!("message_coordinate_out_of_range"));
             assert_eq!(error.payload["messagePoint"]["x"], json!(40000));
@@ -2251,10 +2291,7 @@ mod tests {
             assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
             assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
             assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
-            assert_live_session_preserved(crate::providers::window::SessionSnapshot {
-                foreground: (!before_fg.is_invalid()).then_some(before_fg.0 as isize),
-                cursor: Some((before_cursor.x, before_cursor.y)),
-            }, &error.payload);
+            assert_live_session_preserved(before_fixture, &error.payload);
         }
 
         // Execute full background interaction suite on the non-activated window.
@@ -2922,6 +2959,7 @@ mod tests {
             }),
         );
         assert_eq!(post_wake_click.get("ok"), Some(&json!(true)));
+        assert_eq!(post_wake_click["data"]["route"], json!("win32-bg-message"));
         assert_eq!(post_wake_click["data"]["dispatched"], json!(true));
         assert_eq!(post_wake_click["data"]["verified"], json!(false));
         assert_eq!(post_wake_click["data"]["visualChangeObserved"], json!(true));
@@ -2929,9 +2967,10 @@ mod tests {
         assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 3);
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         eprintln!(
-            "[acceptance] occluded_route={:?} woke_route={:?} observed_click_route={:?} foreground_preserved=true cursor_preserved=true intended_click_count=3",
+            "[acceptance] occluded_route={:?} woke_route={:?} observed_click_route={:?} observed_click_capture_route={:?} foreground_preserved=true cursor_preserved=true intended_click_count=3",
             cap1.get("route"),
             woken_cap.get("route"),
+            post_wake_click["data"]["route"],
             post_wake_click["data"]["verification"]["captureRoute"]
         );
 
