@@ -251,6 +251,63 @@ mod tests {
     }
 
     #[test]
+    fn window_list_schema_preserves_integer_limit_bounds() {
+        let tool = wcm_core::tool_by_name("window.list").unwrap();
+        let property = &tool.input_schema["properties"]["limit"];
+        assert_eq!(property["type"], json!("integer"));
+        assert_eq!(property["minimum"], json!(1));
+        assert_eq!(property["maximum"], json!(200));
+        assert_eq!(property["default"], json!(50));
+        for value in [json!(1), json!(1.0), json!(17.0), json!(200), json!(200.0)] {
+            assert!(schema_validation::validate_mcp_tool_arguments(
+                &tool, &json!({"limit": value}),
+            ).is_none(), "{value}");
+        }
+        for (value, reason) in [
+            (Value::Null, "type"), (json!(true), "type"), (json!("1"), "type"),
+            (json!(1.5), "type"), (json!(0), "minimum"), (json!(201), "maximum"),
+        ] {
+            let issue = schema_validation::validate_mcp_tool_arguments(
+                &tool, &json!({"limit": value}),
+            ).unwrap();
+            assert_eq!(issue.path, "$.limit");
+            assert_eq!(issue.reason, reason, "{value}");
+        }
+    }
+
+    #[test]
+    fn stdio_window_list_rejects_invalid_limits_before_runtime() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for level in ["summary", "standard"] {
+            for value in [
+                Value::Null, json!(true), json!("1"), json!(1.5),
+                json!(0), json!(-1), json!(201), json!(u64::MAX),
+            ] {
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "window.list", "arguments": {
+                        "limit": value, "includeUntitled": true, "evidenceLevel": level,
+                    }},
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let response: Value = serde_json::from_slice(&output).unwrap();
+                let failure = &response["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], json!("validation_failed"), "{value}");
+                assert_eq!(failure["evidence"]["inputPath"], json!("$.limit"));
+                for key in [
+                    "windowEnumerationAttempted", "captureAttempted", "captureProduced",
+                    "dispatched", "verified", "observationCompleted",
+                ] {
+                    assert_eq!(failure["evidence"][key], json!(false), "{level}/{value}/{key}");
+                }
+                assert_eq!(failure["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+            }
+        }
+    }
+
+    #[test]
     fn observation_start_schema_preserves_integer_ttl_bounds() {
         let tool = wcm_core::tool_by_name("observe.start").unwrap();
         let property = &tool.input_schema["properties"]["ttlMs"];

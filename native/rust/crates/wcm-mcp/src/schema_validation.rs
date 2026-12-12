@@ -67,6 +67,16 @@ pub fn validation_failure_evidence(
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("verified".to_string(), json!(false));
     }
+    if tool.name == "window.list" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+        evidence.insert("observationCompleted".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
     if tool.name == "target.resolve" {
         let kind = args
             .as_object()

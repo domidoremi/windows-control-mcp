@@ -167,10 +167,32 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
 
     // 6. window.list & window.active
     let t0 = Instant::now();
-    let win_list_resp = client.tools_call("window.list", json!({ "limit": 5 }))?;
+    let win_list_resp = client.tools_call(
+        "window.list", json!({ "limit": 5.0, "evidenceLevel": "standard" }),
+    )?;
     let win_list_sc = structured_content(&win_list_resp, "window.list")?;
     if win_list_sc.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("window.list failed: {win_list_sc}"));
+    }
+    let list_data = &win_list_sc["data"];
+    let list_evidence = &win_list_sc["evidence"];
+    if list_data["limitedTo"] != json!(5) || list_evidence["limit"] != json!(5) {
+        return Err("window.list did not retain the integral-float budget of 5".to_string());
+    }
+    for key in ["route", "truncated", "observationCompleted", "enumerationScope"] {
+        if list_data.get(key).is_none() || list_data.get(key) != list_evidence.get(key) {
+            return Err(format!("window.list lost or changed native {key} evidence"));
+        }
+    }
+    let truncated = list_data["truncated"].as_bool()
+        .ok_or_else(|| "window.list omitted its truncation observation".to_string())?;
+    if list_data["observationCompleted"] != json!(!truncated)
+        || list_evidence["windowEnumerationAttempted"] != json!(true)
+        || list_evidence["dispatched"] != json!(false)
+        || list_evidence["verified"] != json!(false)
+        || list_evidence.get("visualChangeObserved") != Some(&Value::Null)
+    {
+        return Err("window.list changed its bounded observation or non-dispatch evidence".to_string());
     }
     let win_active_resp = client.tools_call("window.active", json!({}))?;
     let win_active_sc = structured_content(&win_active_resp, "window.active")?;
@@ -181,7 +203,15 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         name: "window.list+active".to_owned(),
         ok: true,
         duration_ms: t0.elapsed().as_millis(),
-        detail: None,
+        detail: Some(json!({
+            "limitedTo": list_data["limitedTo"], "count": list_data["count"],
+            "route": list_data["route"], "truncated": truncated,
+            "observationCompleted": list_data["observationCompleted"],
+            "enumerationScope": list_data["enumerationScope"],
+            "windowEnumerationAttempted": list_evidence["windowEnumerationAttempted"],
+            "dispatched": list_evidence["dispatched"], "verified": list_evidence["verified"],
+            "visualChangeObserved": list_evidence["visualChangeObserved"],
+        })),
     });
 
     // 7. automation.step dryRun -> execute -> idempotent replay
@@ -266,11 +296,24 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
             "expected schema validation failure for invalid window.list args, got: {invalid_sc}"
         ));
     }
+    for key in [
+        "windowEnumerationAttempted", "captureAttempted", "captureProduced",
+        "dispatched", "verified", "observationCompleted",
+    ] {
+        if invalid_sc["evidence"][key] != json!(false) {
+            return Err(format!("invalid window.list omitted its before-enumeration {key} evidence"));
+        }
+    }
+    if invalid_sc["evidence"]["inputPath"] != json!("$.limit")
+        || invalid_sc["evidence"].get("visualChangeObserved") != Some(&Value::Null)
+    {
+        return Err("invalid window.list changed its input path or unknown visual observation".to_string());
+    }
     steps.push(SmokeStep {
         name: "schema.validation.error".to_owned(),
         ok: true,
         duration_ms: t0.elapsed().as_millis(),
-        detail: None,
+        detail: Some(invalid_sc["evidence"].clone()),
     });
 
     let t0 = Instant::now();
