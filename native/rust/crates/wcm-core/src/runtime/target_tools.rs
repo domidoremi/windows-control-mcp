@@ -98,7 +98,7 @@ impl Runtime {
                         ev.insert("nativeHostRoute".to_string(), json!(true));
                         screenshot::copy_capture_evidence(&payload, &mut data);
                         screenshot::copy_capture_evidence(&payload, &mut ev);
-                        for key in ["requestedIndex", "searchComplete", "visitedNodes", "maxDepthReached", "truncated", "truncationReason", "providerReadError"] {
+                        for key in ["requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated", "truncationReason", "providerReadError"] {
                             if let Some(value) = payload.get(key) {
                                 data.insert(key.to_string(), value.clone());
                                 ev.insert(key.to_string(), value.clone());
@@ -1465,7 +1465,11 @@ mod tests {
                 &tool, crate::result::now_ms(), &args, |query, timeout_ms| {
                     assert_eq!(query["name"], json!("Budget fixture"));
                     observed_budget.set(Some(timeout_ms));
-                    Ok(json!({"target":{
+                    Ok(json!({"uiaSearchTiming":{
+                        "budgetMs":timeout_ms,"rootResolutionMs":0,"walkerInitializationMs":0,
+                        "traversalMs":0,"elapsedMs":0,"budgetExpiredBeforeTraversal":false,
+                        "scope":"synthetic",
+                    },"target":{
                         "name":"Budget fixture","targetId":format!("budget-{expected}"),
                     }}).as_object().cloned().unwrap())
                 },
@@ -1475,6 +1479,9 @@ mod tests {
             for section in ["data", "evidence"] {
                 assert_eq!(result[section]["timeoutMs"], json!(expected));
                 assert_eq!(result[section]["timeoutScope"], json!("uia_search"));
+                assert_eq!(result[section]["uiaSearchTiming"]["budgetMs"], json!(expected));
+                assert_eq!(result[section]["uiaSearchTiming"]["rootResolutionMs"], json!(0));
+                assert_eq!(result[section]["uiaSearchTiming"]["scope"], json!("synthetic"));
             }
         }
         for kind in ["point", "window-region"] {

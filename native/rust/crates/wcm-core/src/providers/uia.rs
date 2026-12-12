@@ -425,6 +425,18 @@ mod imp {
         Ok((root, None, "desktop"))
     }
 
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UiaSearchTiming {
+        budget_ms: u64,
+        root_resolution_ms: u64,
+        walker_initialization_ms: u64,
+        traversal_ms: u64,
+        elapsed_ms: u64,
+        budget_expired_before_traversal: bool,
+        scope: &'static str,
+    }
+
     struct WalkOutcome {
         found: Option<IUIAutomationElement>,
         visited_nodes: usize,
@@ -433,6 +445,7 @@ mod imp {
         truncated_by_depth: bool,
         truncated_by_timeout: bool,
         read_error: Option<ProviderError>,
+        search_timing: Option<UiaSearchTiming>,
     }
 
     impl WalkOutcome {
@@ -453,6 +466,9 @@ mod imp {
         }
 
         fn insert_evidence(&self, obj: &mut JsonObject) {
+            if let Some(timing) = &self.search_timing {
+                obj.insert("uiaSearchTiming".to_string(), json!(timing));
+            }
             obj.insert("visitedNodes".to_string(), json!(self.visited_nodes));
             obj.insert("maxDepthReached".to_string(), json!(self.max_depth_reached));
             obj.insert("truncated".to_string(), json!(self.is_truncated()));
@@ -566,6 +582,7 @@ mod imp {
                         truncated_by_depth,
                         truncated_by_timeout,
                         read_error,
+                        search_timing: None,
                     };
                 }
                 matches_seen += 1;
@@ -612,6 +629,7 @@ mod imp {
             truncated_by_depth,
             truncated_by_timeout,
             read_error,
+            search_timing: None,
         }
     }
 
@@ -628,13 +646,26 @@ mod imp {
                 "find",
             ));
         }
+        let root_started = Instant::now();
         let (root, resolved_hash, root_scope) = resolve_root(automation, query.window_handle_hash)?;
+        let root_resolution_ms = root_started.elapsed().as_millis() as u64;
+        let walker_started = Instant::now();
         let walker = unsafe { automation.ControlViewWalker() }
             .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
-        let deadline = started + Duration::from_millis(timeout_ms.clamp(50, 5000));
+        let walker_initialization_ms = walker_started.elapsed().as_millis() as u64;
+        let budget_ms = timeout_ms.clamp(50, 5000);
+        let deadline = started + Duration::from_millis(budget_ms);
+        let traversal_started = Instant::now();
         let mut outcome = walk_and_find(
             &walker, root, query, UiaSearchScope::Subtree, deadline,
         );
+        outcome.search_timing = Some(UiaSearchTiming {
+            budget_ms, root_resolution_ms, walker_initialization_ms,
+            traversal_ms: traversal_started.elapsed().as_millis() as u64,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            budget_expired_before_traversal: traversal_started >= deadline,
+            scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
+        });
         if let Some(error) = &outcome.read_error {
             let mut error = error.clone();
             outcome.insert_evidence(&mut error.payload);
@@ -1308,11 +1339,12 @@ mod imp {
             let mut outcome = WalkOutcome {
                 found: None, visited_nodes: 1, max_depth_reached: 0,
                 truncated_by_nodes: false, truncated_by_depth: false, truncated_by_timeout: false,
-                read_error: None,
+                read_error: None, search_timing: None,
             };
             let mut evidence = JsonObject::new();
             outcome.insert_evidence(&mut evidence);
             assert_eq!(evidence["searchComplete"], json!(true));
+            assert!(!evidence.contains_key("uiaSearchTiming"));
             outcome.read_error = Some(ProviderError::unavailable("Tree read failed."));
             outcome.insert_evidence(&mut evidence);
             assert_eq!(evidence["searchComplete"], json!(false));
@@ -1322,6 +1354,18 @@ mod imp {
             outcome.insert_evidence(&mut evidence);
             assert_eq!(evidence["searchComplete"], json!(false));
             assert_eq!(evidence["truncationReason"], json!("timeout"));
+            outcome.search_timing = Some(UiaSearchTiming {
+                budget_ms: 50, root_resolution_ms: 60, walker_initialization_ms: 0,
+                traversal_ms: 0, elapsed_ms: 60, budget_expired_before_traversal: true,
+                scope: "synthetic",
+            });
+            outcome.insert_evidence(&mut evidence);
+            assert_eq!(evidence["uiaSearchTiming"]["budgetMs"], json!(50));
+            assert_eq!(evidence["uiaSearchTiming"]["rootResolutionMs"], json!(60));
+            assert_eq!(evidence["uiaSearchTiming"]["walkerInitializationMs"], json!(0));
+            assert_eq!(evidence["uiaSearchTiming"]["traversalMs"], json!(0));
+            assert_eq!(evidence["uiaSearchTiming"]["budgetExpiredBeforeTraversal"], json!(true));
+            assert_eq!(evidence["searchComplete"], json!(false));
         }
 
         #[test]

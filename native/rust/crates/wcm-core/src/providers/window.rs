@@ -457,20 +457,29 @@ mod imp {
         }
     }
 
+    fn matches_visible_window_hash(
+        hwnd: HWND, requested: &str, is_visible: impl FnOnce(HWND) -> bool,
+    ) -> bool {
+        hash_handle(hwnd_raw(hwnd)) == requested && is_visible(hwnd)
+    }
+
     pub fn find_window_by_hash(window_handle_hash: &str) -> Option<HWND> {
         let requested = window_handle_hash.trim().to_ascii_lowercase();
         if requested.is_empty() {
             return None;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if !fg.0.is_null() && hash_handle(hwnd_raw(fg)) == requested && window_info(fg).is_some() {
+        if !fg.0.is_null() && matches_visible_window_hash(
+            fg, &requested, |hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        ) {
             return Some(fg);
         }
         let mut matched: Option<HWND> = None;
         enum_top_windows(|hwnd| {
             if matched.is_none()
-                && hash_handle(hwnd_raw(hwnd)) == requested
-                && window_info(hwnd).is_some()
+                && matches_visible_window_hash(
+                    hwnd, &requested, |hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                )
             {
                 matched = Some(hwnd);
                 return false;
@@ -810,6 +819,29 @@ mod imp {
     #[cfg(test)]
     mod geometry_evidence_tests {
         use super::*;
+
+        #[test]
+        fn hash_lookup_predicate_reads_visibility_only_for_the_matching_candidate() {
+            let hwnd = HWND(42_isize as *mut std::ffi::c_void);
+            let requested = hash_handle_from_hwnd(hwnd);
+            let calls = std::cell::Cell::new(0);
+            assert!(!matches_visible_window_hash(hwnd, "not-the-requested-hash", |_| {
+                calls.set(calls.get() + 1);
+                true
+            }));
+            assert_eq!(calls.get(), 0);
+            assert!(matches_visible_window_hash(hwnd, &requested, |candidate| {
+                assert_eq!(candidate, hwnd);
+                calls.set(calls.get() + 1);
+                true
+            }));
+            assert_eq!(calls.get(), 1);
+            assert!(!matches_visible_window_hash(hwnd, &requested, |_| {
+                calls.set(calls.get() + 1);
+                false
+            }));
+            assert_eq!(calls.get(), 2);
+        }
 
         #[test]
         fn missing_window_bounds_preserve_state_without_fabricating_a_zero_rectangle() {
