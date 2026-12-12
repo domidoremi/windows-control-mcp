@@ -1896,6 +1896,8 @@ mod tests {
     #[cfg(windows)]
     impl Drop for LiveTestResources {
         fn drop(&mut self) {
+            let before = crate::providers::window::SessionSnapshot::capture();
+            let input_before = last_input_tick();
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let joined = self.worker.take().map(|worker| worker.join().is_ok());
             let files: Vec<_> = self.files.iter().map(|path| {
@@ -1906,7 +1908,20 @@ mod tests {
                     "error": result.err().map(|error| error.to_string()),
                 })
             }).collect();
-            eprintln!("[live-fixture-cleanup] {}", json!({ "workerJoinSucceeded": joined, "files": files }));
+            let after = crate::providers::window::SessionSnapshot::capture();
+            let input_after = last_input_tick();
+            let observation = after.observation_since(before);
+            eprintln!("[live-fixture-cleanup] {}", json!({
+                "workerJoinSucceeded": joined, "files": files,
+                "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+                "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+                "foregroundPreserved": observation.foreground_preserved,
+                "cursorPreserved": observation.cursor_preserved,
+                "lastInputTickBefore": input_before, "lastInputTickAfter": input_after,
+                "observationScope": "fixture-cleanup-session-endpoints",
+                "continuousSessionAcceptancePerformed": false,
+                "resourceReleaseVerified": false,
+            }));
         }
     }
 
@@ -2467,7 +2482,7 @@ mod tests {
             SWP_NOSIZE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
             SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
             WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOPMOST, GWLP_USERDATA, GetWindowLongPtrW, IsIconic, IsWindowVisible,
+            WS_EX_NOACTIVATE, WS_EX_TOPMOST, GWLP_USERDATA, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
         };
         use windows::core::PCWSTR;
 
@@ -2481,6 +2496,81 @@ mod tests {
         struct PaintState {
             is_occluder: bool,
             clicks: AtomicUsize,
+        }
+
+        fn occlusion_snapshot(target: HWND, occluder: HWND) -> JsonObject {
+            let target_rect = crate::providers::dpi::window_rect_in_screen(target);
+            let occluder_rect = crate::providers::dpi::window_rect_in_screen(occluder);
+            let target_client = crate::providers::dpi::client_rect_in_screen(target);
+            let occluder_client = crate::providers::dpi::client_rect_in_screen(occluder);
+            let predecessor = unsafe { GetWindow(target, GW_HWNDPREV) };
+            let successor = unsafe { GetWindow(occluder, GW_HWNDNEXT) };
+            let owner = unsafe { GetWindow(occluder, GW_OWNER) };
+            let mut query_errors = Vec::new();
+            for (operation, available) in [
+                ("target.physical_outer_rect", target_rect.is_some()),
+                ("occluder.physical_outer_rect", occluder_rect.is_some()),
+                ("target.physical_client_rect", target_client.is_some()),
+                ("occluder.physical_client_rect", occluder_client.is_some()),
+            ] {
+                if !available {
+                    query_errors.push(json!({ "operation": operation, "observationUnavailable": true }));
+                }
+            }
+            for (operation, result) in [
+                ("GetWindow.target.predecessor", &predecessor),
+                ("GetWindow.occluder.successor", &successor),
+                ("GetWindow.occluder.owner", &owner),
+            ] {
+                if let Err(error) = result {
+                    query_errors.push(json!({
+                        "operation": operation, "error": error.to_string(),
+                        "hresult": format!("0x{:08X}", error.code().0 as u32),
+                    }));
+                }
+            }
+            json!({
+                "targetRect": target_rect.map(|rect| rect.to_bounds_object()),
+                "occluderRect": occluder_rect.map(|rect| rect.to_bounds_object()),
+                "targetClientRect": target_client.map(|rect| rect.to_bounds_object()),
+                "occluderClientRect": occluder_client.map(|rect| rect.to_bounds_object()),
+                "targetContainedByOccluder": target_rect.zip(occluder_rect).map(|(target, occluder)| {
+                    occluder.left <= target.left && occluder.top <= target.top
+                        && occluder.right >= target.right && occluder.bottom >= target.bottom
+                }),
+                "targetClientCoveredByOccluderClient": target_client.zip(occluder_client).map(|(target, occluder)| {
+                    occluder.left <= target.left && occluder.top <= target.top
+                        && occluder.right >= target.right && occluder.bottom >= target.bottom
+                }),
+                "occluderOwnedByTarget": owner.as_ref().ok().map(|owner| *owner == target),
+                "occluderImmediatelyAboveTarget": predecessor.as_ref().ok().zip(successor.as_ref().ok())
+                    .map(|(predecessor, successor)| *predecessor == occluder && *successor == target),
+                "targetPresent": unsafe { IsWindow(Some(target)) }.as_bool(),
+                "occluderPresent": unsafe { IsWindow(Some(occluder)) }.as_bool(),
+                "targetVisible": unsafe { IsWindowVisible(target) }.as_bool(),
+                "occluderVisible": unsafe { IsWindowVisible(occluder) }.as_bool(),
+                "targetMinimized": unsafe { IsIconic(target) }.as_bool(),
+                "occluderMinimized": unsafe { IsIconic(occluder) }.as_bool(),
+                "targetTopmost": unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
+                "occluderTopmost": unsafe { GetWindowLongPtrW(occluder, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
+                "queryComplete": query_errors.is_empty(),
+                "queryErrors": query_errors,
+                "observationScope": "physical-outer-and-client-rects-and-immediate-owned-neighbor-snapshot",
+                "continuousOcclusionVerified": false,
+            }).as_object().unwrap().clone()
+        }
+
+        fn assert_occlusion_snapshot(snapshot: &JsonObject) {
+            for key in [
+                "targetContainedByOccluder", "targetClientCoveredByOccluderClient",
+                "occluderOwnedByTarget", "occluderImmediatelyAboveTarget",
+                "targetPresent", "occluderPresent", "targetVisible", "occluderVisible", "queryComplete",
+            ] {
+                assert_eq!(snapshot[key], json!(true), "{key}: {snapshot:?}");
+            }
+            for key in ["targetTopmost", "occluderTopmost", "targetMinimized", "occluderMinimized"] {
+                assert_eq!(snapshot[key], json!(false), "{key}: {snapshot:?}");
+            }
         }
 
         fn assert_observed_wake_boundary(payload: &JsonObject) {
@@ -2670,23 +2760,7 @@ mod tests {
         let occluder_hwnd = HWND(occluder_raw as *mut std::ffi::c_void);
         let target_hash = crate::providers::window::hash_handle_from_hwnd(target_hwnd);
         thread::sleep(Duration::from_millis(120));
-        let target_rect = crate::providers::dpi::window_rect_in_screen(target_hwnd).expect("read target physical rect");
-        let occluder_rect = crate::providers::dpi::window_rect_in_screen(occluder_hwnd).expect("read occluder physical rect");
-        let predecessor = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) }.expect("read target predecessor");
-        let successor = unsafe { GetWindow(occluder_hwnd, GW_HWNDNEXT) }.expect("read occluder successor");
-        let owner = unsafe { GetWindow(occluder_hwnd, GW_OWNER) }.expect("read occluder owner");
-        fixture.extend(json!({
-            "targetRect": target_rect.to_bounds_object(), "occluderRect": occluder_rect.to_bounds_object(),
-            "targetContainedByOccluder": occluder_rect.left <= target_rect.left && occluder_rect.top <= target_rect.top
-                && occluder_rect.right >= target_rect.right && occluder_rect.bottom >= target_rect.bottom,
-            "occluderOwnedByTarget": owner == target_hwnd,
-            "occluderImmediatelyAboveTarget": predecessor == occluder_hwnd && successor == target_hwnd,
-            "targetVisible": unsafe { IsWindowVisible(target_hwnd) }.as_bool(),
-            "occluderVisible": unsafe { IsWindowVisible(occluder_hwnd) }.as_bool(),
-            "targetTopmost": unsafe { GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
-            "occluderTopmost": unsafe { GetWindowLongPtrW(occluder_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0,
-            "rectObservationScope": "physical-outer-rect-and-immediate-owned-neighbor-snapshot",
-        }).as_object().unwrap().clone());
+        fixture.extend(occlusion_snapshot(target_hwnd, occluder_hwnd));
         let after_fixture = crate::providers::window::SessionSnapshot::capture();
         let input_after_fixture = last_input_tick();
         let fixture_observation = after_fixture.observation_since(before_fixture);
@@ -2699,23 +2773,26 @@ mod tests {
             "lastInputTickBefore": input_before_fixture, "lastInputTickAfter": input_after_fixture,
             "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
         }));
-        for key in ["targetContainedByOccluder", "occluderOwnedByTarget", "occluderImmediatelyAboveTarget", "targetVisible", "occluderVisible"] {
-            assert_eq!(fixture[key], json!(true), "fixture={fixture:?}");
-        }
-        for key in ["targetTopmost", "occluderTopmost"] {
-            assert_eq!(fixture[key], json!(false), "fixture={fixture:?}");
-        }
+        assert_occlusion_snapshot(&fixture);
 
         // Acceptance Criterion 1: Occluded window capture returns target (GREEN), not occluder (RED).
         let tmp1 = resources.temp_image("accept-1");
+        let occlusion_before_capture = occlusion_snapshot(target_hwnd, occluder_hwnd);
         let before_capture = crate::providers::window::SessionSnapshot::capture();
         let input_before = last_input_tick();
         let cap1_result = screenshot_capture_with_options(&target_hash, &tmp1, CaptureOptions::default());
         let after_capture = crate::providers::window::SessionSnapshot::capture();
         let input_after = last_input_tick();
+        let occlusion_after_capture = occlusion_snapshot(target_hwnd, occluder_hwnd);
         let img1_result = read_original_png(&tmp1);
         eprintln!("[live-capture-evidence] phase=occluded {}",
             capture_record(&cap1_result, &img1_result, before_capture, after_capture, (input_before, input_after)));
+        eprintln!("[live-occlusion-readback] {}", json!({
+            "phase": "target-capture", "before": occlusion_before_capture, "after": occlusion_after_capture,
+            "continuousOcclusionVerified": false, "realApplicationAcceptancePerformed": false,
+        }));
+        assert_occlusion_snapshot(&occlusion_before_capture);
+        assert_occlusion_snapshot(&occlusion_after_capture);
         let cap1 = cap1_result.expect("occluded capture");
         assert_eq!(after_capture, before_capture,
             "session changed during occluded capture; last input ticks: {input_before:?} -> {input_after:?}");
@@ -2738,6 +2815,7 @@ mod tests {
 
         // Frame changes are observations; independently check the intended click and target pixels.
         let runtime = Runtime::new(RuntimeEnv::new());
+        let occlusion_before_click = occlusion_snapshot(target_hwnd, occluder_hwnd);
         let before_click = crate::providers::window::SessionSnapshot::capture();
         let observed_click = runtime.run_tool(
             "action.interact",
@@ -2752,6 +2830,14 @@ mod tests {
                 "verifyDelayMs": 100
             }),
         );
+        let occlusion_after_click = occlusion_snapshot(target_hwnd, occluder_hwnd);
+        eprintln!("[live-occlusion-readback] {}", json!({
+            "phase": "background-click", "before": occlusion_before_click, "after": occlusion_after_click,
+            "actionResult": observed_click, "continuousOcclusionVerified": false,
+            "realApplicationAcceptancePerformed": false,
+        }));
+        assert_occlusion_snapshot(&occlusion_before_click);
+        assert_occlusion_snapshot(&occlusion_after_click);
         assert_eq!(observed_click.get("ok"), Some(&json!(true)));
         assert_eq!(observed_click["data"]["dispatched"], json!(true));
         assert_eq!(observed_click["data"]["verified"], json!(false));
@@ -2759,7 +2845,32 @@ mod tests {
         assert_live_session_preserved(before_click, observed_click["data"].as_object().unwrap());
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         assert_eq!(target_state.clicks.load(AtomicOrdering::SeqCst), 1);
-        let clicked_frame = crate::providers::screenshot::capture_window_rgba(&target_hash).unwrap();
+        let before_frame = crate::providers::window::SessionSnapshot::capture();
+        let input_before_frame = last_input_tick();
+        let clicked_frame_result = crate::providers::screenshot::capture_window_rgba(&target_hash);
+        let after_frame = crate::providers::window::SessionSnapshot::capture();
+        let input_after_frame = last_input_tick();
+        let occlusion_after_frame = occlusion_snapshot(target_hwnd, occluder_hwnd);
+        let frame_observation = match &clicked_frame_result {
+            Ok(frame) => json!({ "resultKind": "frame", "captureEvidence": frame.capture_evidence() }),
+            Err(error) => json!({
+                "resultKind": "provider_error", "code": error.code,
+                "message": error.message, "captureEvidence": error.payload,
+            }),
+        };
+        eprintln!("[live-occlusion-readback] {}", json!({
+            "phase": "post-click-frame", "after": occlusion_after_frame,
+            "frameObservation": frame_observation,
+            "foregroundBefore": before_frame.foreground, "foregroundAfter": after_frame.foreground,
+            "cursorBefore": before_frame.cursor, "cursorAfter": after_frame.cursor,
+            "lastInputTickBefore": input_before_frame, "lastInputTickAfter": input_after_frame,
+            "continuousOcclusionVerified": false,
+            "realApplicationAcceptancePerformed": false,
+        }));
+        assert_occlusion_snapshot(&occlusion_after_frame);
+        let clicked_frame = clicked_frame_result.expect("capture original post-click target frame");
+        assert_eq!(after_frame, before_frame, "user session changed during post-click frame");
+        assert_live_session_preserved(before_frame, &clicked_frame.capture_evidence());
         let center = (((clicked_frame.height / 2) * clicked_frame.width + clicked_frame.width / 2) * 4) as usize;
         assert!(clicked_frame.rgba[center + 2] > 150 && clicked_frame.rgba[center] < 80, "expected BLUE target after click");
 
@@ -3000,6 +3111,42 @@ mod tests {
         assert_observed_wake_boundary(&failed_capture.payload);
         assert_live_session_preserved(before_failed_capture, &failed_capture.payload);
         assert!(!unsafe { IsIconic(target_hwnd) }.as_bool());
+        let before_cleanup = crate::providers::window::SessionSnapshot::capture();
+        let input_before_cleanup = last_input_tick();
         drop(resources);
+        let after_cleanup = crate::providers::window::SessionSnapshot::capture();
+        let input_after_cleanup = last_input_tick();
+        let target_present_after_cleanup = unsafe { IsWindow(Some(target_hwnd)) }.as_bool();
+        let occluder_present_after_cleanup = unsafe { IsWindow(Some(occluder_hwnd)) }.as_bool();
+        let removed_occlusion = occlusion_snapshot(target_hwnd, occluder_hwnd);
+        eprintln!("[live-matrix-cleanup-readback] {}", json!({
+            "foregroundBeforeFixture": before_fixture.foreground,
+            "cursorBeforeFixture": before_fixture.cursor,
+            "lastInputTickBeforeFixture": input_before_fixture,
+            "foregroundBeforeCleanup": before_cleanup.foreground,
+            "cursorBeforeCleanup": before_cleanup.cursor,
+            "lastInputTickBeforeCleanup": input_before_cleanup,
+            "foregroundAfterCleanup": after_cleanup.foreground,
+            "cursorAfterCleanup": after_cleanup.cursor,
+            "lastInputTickAfterCleanup": input_after_cleanup,
+            "targetPresentAfterCleanup": target_present_after_cleanup,
+            "occluderPresentAfterCleanup": occluder_present_after_cleanup,
+            "occlusionAfterCleanup": removed_occlusion,
+            "observationScope": "owned-fixture-hwnd-and-session-endpoints-after-worker-join",
+            "continuousSessionAcceptancePerformed": false,
+            "realApplicationAcceptancePerformed": false,
+            "resourceReleaseVerified": false,
+        }));
+        assert_eq!(after_cleanup, before_cleanup, "user session changed during matrix cleanup");
+        assert!(!target_present_after_cleanup && !occluder_present_after_cleanup);
+        assert_eq!(removed_occlusion["queryComplete"], json!(false));
+        for key in [
+            "targetRect", "occluderRect", "targetClientRect", "occluderClientRect",
+            "targetContainedByOccluder", "targetClientCoveredByOccluderClient",
+            "occluderOwnedByTarget", "occluderImmediatelyAboveTarget",
+        ] {
+            assert_eq!(removed_occlusion[key], json!(null), "{key}: {removed_occlusion:?}");
+        }
+        assert!(!removed_occlusion["queryErrors"].as_array().unwrap().is_empty());
     }
 }
