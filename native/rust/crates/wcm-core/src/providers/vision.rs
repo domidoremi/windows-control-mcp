@@ -196,6 +196,7 @@ fn png_plane_budget_error(
 }
 
 /// Load a PNG template from `query.templateBase64` or `query.templatePath`.
+/// A template must contain at least one pixel whose alpha is at least 128.
 pub fn decode_template_from_query(query: &JsonObject) -> Result<DecodedRgba, ProviderError> {
     decode_template_from_query_with_png_budget(query, MAX_TEMPLATE_FILE_BYTES as usize)
 }
@@ -405,12 +406,33 @@ fn validate_template_png(
     source: &'static str,
     byte_budget: usize,
 ) -> Result<DecodedRgba, ProviderError> {
-    decode_png_bytes(bytes).map_err(|mut error| {
+    decode_png_bytes(bytes).and_then(|decoded| {
+        if decoded.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] >= 128) {
+            return Ok(decoded);
+        }
+        let mut error = validation_error(
+            "PNG template must contain at least one pixel with alpha >= 128.",
+        );
+        error.payload.extend(json!({
+            "degradedReason": "template_mask_empty",
+            "templatePngStage": "mask_validation",
+            "templateMaskAlphaThreshold": 128,
+            "templateMaskIncludedPixelCount": 0,
+            "templateMaskValidationAttempted": true,
+            "templateMaskValidated": false,
+            "minimizedWakeAttempted": false,
+            "minimizedWakeApplied": false,
+            "dispatched": false,
+            "observationCompleted": false,
+            "observationStatus": "unavailable",
+        }).as_object().cloned().unwrap_or_default());
+        Err(error)
+    }).map_err(|mut error| {
         error.payload.entry("route".to_string()).or_insert(json!("image-template"));
         error.payload.entry("degradedReason".to_string())
             .or_insert(json!("template_png_validation_failed"));
         error.payload.insert("templatePngSource".to_string(), json!(source));
-        error.payload.insert("templatePngStage".to_string(), json!("png_validation"));
+        error.payload.entry("templatePngStage".to_string()).or_insert(json!("png_validation"));
         error.payload.insert("templatePngByteBudget".to_string(), json!(byte_budget));
         error.payload.insert("templatePngValidationAttempted".to_string(), json!(true));
         if source == "file" {
@@ -1367,6 +1389,134 @@ mod tests {
         assert_eq!(missing.payload["templatePngReadAttempted"], json!(false));
         assert_eq!(missing.payload["templatePngValidationAttempted"], json!(false));
         assert!(!path.exists());
+    }
+
+    fn assert_empty_template_mask(payload: &JsonObject) {
+        assert_eq!(payload["route"], json!("image-template"));
+        assert_eq!(payload["degradedReason"], json!("template_mask_empty"));
+        assert_eq!(payload["templatePngStage"], json!("mask_validation"));
+        assert_eq!(payload["templatePngValidationAttempted"], json!(true));
+        assert_eq!(payload["templateMaskAlphaThreshold"], json!(128));
+        assert_eq!(payload["templateMaskIncludedPixelCount"], json!(0));
+        assert_eq!(payload["templateMaskValidationAttempted"], json!(true));
+        assert_eq!(payload["templateMaskValidated"], json!(false));
+        assert_eq!(payload["observationStatus"], json!("unavailable"));
+        for key in [
+            "captureAttempted", "captureReliable", "minimizedWakeAttempted",
+            "minimizedWakeApplied", "dispatched", "observationCompleted",
+            "intrusiveFallbackRequired", "verified",
+        ] {
+            assert_eq!(payload[key], json!(false), "{key}");
+        }
+    }
+
+    #[test]
+    fn template_mask_validation_rejects_empty_rgba_for_both_sources() {
+        for alpha in [0, 127] {
+            let png = encode_rgba_png(2, 1, &[10, 20, 30, alpha, 40, 50, 60, alpha]);
+            let path = std::env::temp_dir()
+                .join(format!("wcm-template-mask-{}.png", crate::result::trace_id()));
+            std::fs::write(&path, &png).unwrap();
+            let file_query = json!({"templatePath": path.display().to_string()})
+                .as_object().cloned().unwrap();
+            let base64_query = json!({
+                "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+            }).as_object().cloned().unwrap();
+            let file_result = decode_template_from_query(&file_query);
+            let base64_result = decode_template_from_query(&base64_query);
+            std::fs::remove_file(&path).unwrap();
+
+            for (result, source, count_field, completed_field) in [
+                (file_result, "file", "templatePngBytesRead", "templatePngReadCompleted"),
+                (base64_result, "base64", "templatePngBytesDecoded", "templatePngDecodeCompleted"),
+            ] {
+                let error = result.expect_err("a template without included pixels is invalid");
+                assert_eq!(error.code, "validation_failed");
+                assert_empty_template_mask(&error.payload);
+                assert_eq!(error.payload["templatePngSource"], json!(source));
+                assert_eq!(error.payload[count_field], json!(png.len()));
+                assert_eq!(error.payload[completed_field], json!(true));
+            }
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn template_mask_validation_preserves_generic_png_alpha_and_accepts_128() {
+        for alpha in [0, 127] {
+            let pixels = [10, 20, 30, alpha, 40, 50, 60, alpha];
+            let decoded = decode_png_bytes(&encode_rgba_png(2, 1, &pixels)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            assert_eq!(decoded.rgba, pixels);
+        }
+
+        let pixels = [10, 20, 30, 127, 40, 50, 60, 128];
+        let query = json!({
+            "templateBase64": base64::engine::general_purpose::STANDARD
+                .encode(encode_rgba_png(2, 1, &pixels)),
+        }).as_object().cloned().unwrap();
+        let template = decode_template_from_query(&query).unwrap();
+        assert_eq!(template.rgba, pixels);
+        let frame = [255, 255, 255, 255, 40, 50, 60, 255];
+        let matched = find_template_in_frame(
+            &frame, 2, 1, &template.rgba, 2, 1, 1.0, None,
+        ).expect("alpha 128 must include a pixel and alpha 127 must mask it");
+        assert_eq!((matched.left, matched.top, matched.score), (0, 0, 1.0));
+    }
+
+    #[test]
+    fn template_mask_validation_rejects_grayscale_alpha_after_expansion() {
+        let png = encode_eight_bit_png(png::ColorType::GrayscaleAlpha, 2, 1, &[42, 0, 73, 127]);
+        let decoded = decode_png_bytes(&png).unwrap();
+        assert_eq!(decoded.rgba, [42, 42, 42, 0, 73, 73, 73, 127]);
+        let query = json!({
+            "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+        }).as_object().cloned().unwrap();
+        let error = decode_template_from_query(&query).unwrap_err();
+        assert_eq!(error.code, "validation_failed");
+        assert_empty_template_mask(&error.payload);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn template_mask_validation_reaches_runtime_before_capture_and_presence_waits() {
+        let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+        let png = encode_rgba_png(2, 1, &[10, 20, 30, 0, 40, 50, 60, 127]);
+        let query = json!({
+            "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+            "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+        });
+        let resolve = runtime.run_tool("target.resolve", &json!({
+            "kind": "image", "query": query, "evidenceLevel": "debug",
+        }));
+        let present = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "image_present", "query": query,
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        let absent = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "image_absent", "query": query,
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        for result in [&resolve, &present, &absent] {
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            let evidence = &result["evidence"];
+            assert_empty_template_mask(evidence.as_object().unwrap());
+            assert_eq!(evidence["captureRoute"], json!("none"));
+            for key in ["captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered"] {
+                assert_eq!(evidence[key], json!(false), "{key}");
+            }
+            for key in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                assert!(evidence.get(key).is_some(), "{key}");
+            }
+            assert!(!result.contains_key("data"));
+        }
+        for result in [&present, &absent] {
+            assert_eq!(result["evidence"]["matched"], json!(false));
+            assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+            assert_eq!(result["evidence"]["attempts"], json!(1));
+        }
+        assert!(resolve["error"]["nextAction"].as_str().unwrap().contains("templatePngStage"));
     }
 
     fn assert_image_region_rejection(error: &ProviderError, input_path: &str) {

@@ -351,6 +351,110 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
     assert!(!window_present_after);
 }
 
+#[test]
+fn live_image_template_mask_rejection_preserves_minimized_window() {
+    use base64::Engine as _;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let input_tick = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    };
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+    assert!(unsafe { IsIconic(window.0) }.as_bool());
+    let before = SessionSnapshot::capture();
+    let input_before = input_tick();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[10, 20, 30, 0, 40, 50, 60, 127]).unwrap();
+        writer.finish().unwrap();
+    }
+    let query = json!({
+        "windowHandleHash": crate::providers::window::hash_handle_from_hwnd(window.0),
+        "minimizedStrategy": "background_wake",
+        "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+    });
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let resolve = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "debug",
+    }));
+    let minimized_after_resolve = unsafe { IsIconic(window.0) }.as_bool();
+    let present = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_present", "query": query,
+        "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let minimized_after_present = unsafe { IsIconic(window.0) }.as_bool();
+    let absent = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_absent", "query": query,
+        "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let minimized_after_absent = unsafe { IsIconic(window.0) }.as_bool();
+    let after = SessionSnapshot::capture();
+    let input_after = input_tick();
+    let observation = after.observation_since(before);
+    let raw_hwnd = window.0;
+    drop(window);
+    let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
+    let after_cleanup = SessionSnapshot::capture();
+    let input_after_cleanup = input_tick();
+    println!("live_image_template_mask_rejection={}", json!({
+        "resolveResult": &resolve, "presentResult": &present, "absentResult": &absent,
+        "fixtureSetupForegroundBefore": setup_before.foreground,
+        "fixtureSetupCursorBefore": setup_before.cursor,
+        "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+        "foregroundAfterCleanup": after_cleanup.foreground,
+        "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+        "cursorAfterCleanup": after_cleanup.cursor,
+        "inputTickBefore": input_before, "inputTickAfter": input_after,
+        "inputTickAfterCleanup": input_after_cleanup,
+        "independentForegroundPreserved": observation.foreground_preserved,
+        "independentCursorPreserved": observation.cursor_preserved,
+        "minimizedAfterResolve": minimized_after_resolve,
+        "minimizedAfterPresent": minimized_after_present,
+        "minimizedAfterAbsent": minimized_after_absent,
+        "windowPresentAfterCleanup": window_present_after_cleanup,
+        "strictSessionAcceptancePerformed": false,
+        "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false,
+        "inputDispatchPerformed": false,
+    }));
+    for result in [&resolve, &present, &absent] {
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("validation_failed"));
+        assert_eq!(result["evidence"]["route"], json!("image-template"));
+        assert_eq!(result["evidence"]["degradedReason"], json!("template_mask_empty"));
+        assert_eq!(result["evidence"]["templatePngStage"], json!("mask_validation"));
+        assert_eq!(result["evidence"]["captureRoute"], json!("none"));
+        assert_eq!(result["evidence"]["observationStatus"], json!("unavailable"));
+        for key in [
+            "captureAttempted", "captureProduced", "captureReliable",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+            "observationCompleted", "intrusiveFallbackRequired", "verified",
+        ] {
+            assert_eq!(result["evidence"][key], json!(false), "{key}");
+        }
+        assert!(!result.contains_key("data"));
+    }
+    for result in [&present, &absent] {
+        assert_eq!(result["evidence"]["matched"], json!(false));
+        assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+        assert_eq!(result["evidence"]["attempts"], json!(1));
+    }
+    assert!(minimized_after_resolve && minimized_after_present && minimized_after_absent);
+    assert!(!window_present_after_cleanup);
+}
+
 fn assert_print_fixture_host(context: DPI_AWARENESS_CONTEXT) {
     assert!(
         unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context) }.as_bool()
