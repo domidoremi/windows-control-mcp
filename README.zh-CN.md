@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.54`。
+Cargo 工作区版本：`0.10.55`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -222,6 +222,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.55 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
+
+- 只读拒绝诊断新增原始前后采集阶段、alpha／首像素差异，以及 ListBox／只读控件的物理区域统计。既有 PMv2 几何查询在原有捕获相邻位置读取同一自有夹具。投影要求可用且不变的几何、匹配解码尺寸和 `print-window` 路由；未知／变化／越界情况保留失败原因和 null 计数。生产采集／派发／验证行为及原两项帧断言不变；未新增捕获、sleep、输入或操作重放。
+- Cargo 实际产出的 0.10.55 owned-worker 二进制通过 `--read-only-region-fixture` 13 项：无变化／区域内／区域外／仅 alpha、负坐标、控件几何变化／缺失／空／越界、outer 缺失／尺寸不符／移动、不支持路由及帧尺寸变化。受控小 RGBA 检查不执行原生捕获或严格会话／应用验收。
+- Workspace／all-targets Clippy（`-j 1 -- -D warnings`）exit 0。完整串行 workspace 测试 exit 101：agent 8/8、core 355/355、dev 4/4、MCP 34/34、smoke 20/20、stdio lifecycle 6/6；后续 targets／doc-tests 已执行。唯一失败 target 为 owned-worker IPC，在 `owned_worker.rs:1913` 的原只读零变化断言失败；未放宽断言或重跑原生 case 以获取通过。
+- 同次 IPC 两张 `print-window` 帧为 450×275／495,000 RGBA 字节，7,723 个 RGB／原始像素变化，bounds `[237,130,165,99]`，平均通道差 `7.440401346801347`，alpha 变化零。两次物理 outer 均 `[150,150,450,275]`，与解码尺寸一致。投影 ListBox 窗口 `[235,129,175,103]` 内变化 7,723、外部零；其客户区 `[236,130,151,100]` 内 7,605、外 118。只读窗口／客户区 `[30,194,180,35]` 内变化零。首像素 `(237,130)` 的 RGBA 从 `(161,161,161,255)` 变为 `(61,108,144,255)`。这将本次变化定位于观测到的 ListBox 窗口，而不是只读 Edit；不建立触发原因，也不归因于拒绝、此前交互或捕获。
+- 只读值和 ListBox `[2,2]` 保持。拒绝保留 `intrusive_fallback_required`、`before_dispatch`、尝试／确认零、`dispatched=false`、窗口状态未变及父级／原生 identity true。两次采集的尝试／产出／回读／交付／可靠性 true，父级前台／光标保持 true，Worker 样本未知，Worker／父级安全和 Provider 验证 false。哈希／原始像素一致性通过后，原帧不变断言失败。Direct selection、最终语义汇总、显式 close 和最终 IPC 验收未执行。区域像素一致或父级端点不证明新鲜度、连续安全或历史失败已修复。
+- 原生遮挡／最小化矩阵通过：同次 WGC PNG 为 304×232、282,112 RGBA 字节、中心 `(20,200,20)`；显式唤醒恢复状态、报告紧邻 Shell 前驱边界，后续预期状态断言已到达。最小化 `report_only` 不尝试／产出／回读／交付目标帧，1×1 占位图不是目标。故意输出失败保留 os183、已唤醒／状态变化及产出／回读，交付／可靠性 false，原 PNG 不可用。原生 UIA／wait 到达独立预期名称读回、事件、stop／TTL 取消及 handler 移除。原生矩阵／UIA／wait 端点均保持前台 `660684`、物理光标 `(1471,1439)`、input tick `306820437`，不证明连续保持。
+- 自有显式唤醒保留三个通过的非输入桌面检查、恢复／状态变化、绝对底部准入及父级／原生 identity true。WGC 拒绝非正尺寸；显式 PrintWindow PNG 为 450×275、495,000 RGBA 字节、54,532 PNG 字节、12,420 绿色像素，产出／回读／交付／可靠性 true，`visualChangeObserved=false`。原生 Worker／wake 前台未知，安全／Provider 验证 false，新鲜度未验证。故意位置拒绝保留 `provider_unavailable`、已恢复／状态变化、未准入及五项 false 捕获标志，PNG／marker 不可用。两回执保持相同前台／光标／tick 端点。
+- 空闲内存 2.08 GiB 时没有启动 debug workspace build；后续只读检查确认恢复，构建在 6.51 GiB、项目／构建进程零时启动，exit 0，四个 0.10.55 二进制实际产物已核对，未终止无关进程。两项静态检查 `issueCount=0`。显式 debug core smoke 实版 0.10.55、11/11 通过；MCP PID `660` 自然退出 0、I/O 释放、未尝试终止。独立检查确认该 PID 不存在、项目 target 进程零、五个原生临时路径不存在。矩阵四次删除确认，早期 background 夹具的缺失文件删除未确认。保留既有 35,253 字节 describe 文件和 Rust 缓存。未打包、发布或修改／终止已安装服务；既有自动审批推送拒绝保持有效，未重试或同步远端。
+- 核对本记录后，仅按精确路径删除 `.codex/tmp/validation-0.10.55.log`（279,683 字节）并确认不存在，未递归删除。原始 IPC PNG 未在运行后保留，同次帧统计不能重建渲染触发原因。
 
 0.10.54 在 2026-12-12（Asia/Tokyo）的串行验证及显式 debug 二进制验收记录：
 
@@ -500,6 +512,8 @@ IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等
 
 只读拒绝帧回归必须独立解码该受控夹具前后 PNG，检查尺寸和完整 RGBA，与 Worker 帧变化标志对照。在原零变化断言之前记录 `readOnlyFrameComparison`：哈希、路由、解码尺寸／bytes、RGB 差异（通道阈值 1）及 bounds、ListBox 状态、拒绝投递与会话证据；不得重复 PNG 数据、改写原断言或将一致像素解释为变化原因／修复证明。
 
+同一记录还必须保留独立的前后采集阶段、父级／Worker 会话观测、alpha 差异和首个变化像素。`fixtureRegions` 在两次捕获相邻位置通过既有 PMv2 查询作用域读取物理 outer／控件 bounds。只有可用且不变的 outer 几何与两张解码尺寸一致、两次均为 `print-window` 才允许投影；ListBox／只读控件的窗口或客户区还要求 bounds 不变、非空且完整位于帧内。不支持路由、未知／变化几何、尺寸不符或越界区域返回投影失败和 null 计数。有效投影分别统计区域内／外的精确 RGBA、RGB 阈值 1 和 alpha 变化，并保留首个变化像素，不复制或重拍帧。`--read-only-region-fixture` 使用受控小 RGBA 帧及负屏幕坐标验证测试专用投影。变化集中于某区域不建立原因、应用处理证明，也不得提升 Provider／严格会话／应用／新鲜度验证。
+
 ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标准 Static 标签使容器自身具有相同的 `Item 02` Name，由一般 UIA `find` 独立读回。容器选择必须搜索后代并独立读回索引 `2`，同时排除容器自身与先遇到的前缀项。请求不存在的精确名称 `Item 0` 必须返回 `target_not_found`、后代范围诊断和零原语调用，选择／滚动位置不变，帧基线保持。直接解析并选择 `Item 03` 必须报告元素范围，独立读回索引 `3`；后续截图必须完成观测，但不要求像素变化。谓词回归分别检查一般子串选择器不变，以及精确匹配的大小写、空白和 Unicode。这些检查不证明真实应用的列表虚拟化或选择兼容性。
 
 受控清理回归保持本任务 Worker I/O 线程，直到有界停止返回超时。首次关闭仍必须终止独立观测的夹具进程、读回自有 Job 活动进程为零，保留 Worker 失败及待清理桌面，并在显式重试后完成关闭。保持的线程为合成夹具，不证明任意应用的管道行为或应用交互。
@@ -519,7 +533,7 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 受控状态观察；本次只读帧断言在显式 close／最终 IPC 验收前失败。Worker 安全、帧新鲜度、真实应用及连续安全未验证 |
+| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 受控状态观察；本次只读帧断言在显式 close／最终 IPC 验收前失败，变化集中于观测到的 ListBox 窗口。触发原因、Worker 安全、新鲜度、真实应用及连续安全未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | 要求显式本机回环 CDP；受控 headless Chrome 的目标定位／PNG 检查通过；其他应用／窗口状态兼容性未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |

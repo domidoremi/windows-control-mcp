@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.54`。
+Cargo ワークスペースのバージョン: `0.10.55`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -222,6 +222,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-12（Asia/Tokyo）の 0.10.55 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
+
+- 読取り専用拒否診断に元の前後取得段階、alpha/最初の変更 pixel、物理 ListBox/読取り専用 control 領域統計を追加しました。既存 PMv2 geometry query は元取得に隣接して同じ所有 fixture を読みます。投影は利用可能で不変の geometry、復号寸法一致、`print-window` route を要求し、不明/変更/frame 外の場合は失敗理由と null count を保持します。原生取得/送出/検証と元の二 frame assertion は不変で、取得、sleep、input、操作 replay を追加していません。
+- Cargo が返した 0.10.55 owned-worker バイナリで `--read-only-region-fixture` 十三件が成功しました。不変/領域内/外/alpha のみ、負座標、control geometry の変化/欠落/空/frame 外、outer 欠落/寸法不一致/移動、非対応 route、frame 寸法変更を検査しました。小さい制御 RGBA 検査は原生取得や厳密 session/app 受入れを行いません。
+- Workspace/all-targets Clippy（`-j 1 -- -D warnings`）は exit 0。完全直列 workspace tests は exit 101：agent 8/8、core 355/355、dev 4/4、MCP 34/34、smoke 20/20、stdio lifecycle 6/6。後続 targets/doc-tests は実行済みです。唯一失敗した target は owned-worker IPC の `owned_worker.rs:1913`、元の読取り専用無変化 assertion です。Assertion を緩和せず、成功のために原生 case を再実行していません。
+- 同じ IPC の `print-window` 二 frame は 450×275/495,000 RGBA bytes、RGB/元 pixel 7,723 が `[237,130,165,99]` 内で変化し、平均 channel 差 `7.440401346801347`、alpha 変化零でした。両物理 outer は `[150,150,450,275]` で復号寸法と一致しました。投影 ListBox window `[235,129,175,103]` は変化 7,723 全部を含み、外零、client `[236,130,151,100]` は内 7,605/外 118。読取り専用 window/client `[30,194,180,35]` 内変化は零です。最初の pixel `(237,130)` は RGBA `(161,161,161,255)` から `(61,108,144,255)` に変化しました。今回の変化を観測した ListBox window に限定しますが、発生原因や拒否/以前の操作/取得への帰属を示しません。
+- 読取り専用値と ListBox `[2,2]` は保持しました。拒否は `intrusive_fallback_required`、`before_dispatch`、試行/確認零、`dispatched=false`、window 状態不変、親/原生 identity true を保持します。両取得は試行/生成/回読/受渡し/信頼性 true、親前景/cursor 保持 true、Worker sample 不明、Worker/親安全と Provider 検証 false でした。Hash/元 pixel 一致 assertion が通過した後、元不変 assertion が失敗しました。Direct selection、最終 semantic 集計、明示 close、最終 IPC 受入れは未実行です。領域画素一致や親端点は鮮度、連続安全、過去失敗の修復を証明しません。
+- 原生遮蔽/最小化 matrix は通過しました。同 WGC PNG は 304×232、282,112 RGBA bytes、中心 `(20,200,20)`、明示復帰は状態変更、直接 Shell 前駆境界と後続期待状態 assertion に到達しました。最小化 `report_only` は対象 frame 試行/生成/回読/受渡しなし、1×1 placeholder は対象ではありません。意図した出力失敗は os183、適用復帰/状態変更、生成/回読を保持し、受渡し/信頼性 false、元 PNG 不在です。原生 UIA/wait は独立期待 Name 読戻し、event、stop/TTL 取消、handler 除去に到達しました。Matrix/UIA/wait 端点は前景 `660684`、物理 cursor `(1471,1439)`、input tick `306820437` を保持し、連続保持を証明しません。
+- 所有明示復帰は非入力 desktop 三検査成功、復帰/状態変更、絶対 bottom 准入、親/原生 identity true を保持します。WGC は非正寸法で拒否され、明示 PrintWindow PNG は 450×275、495,000 RGBA bytes、54,532 PNG bytes、12,420 green pixels、生成/回読/受渡し/信頼性 true、`visualChangeObserved=false` でした。原生 Worker/wake 前景不明、安全/Provider 検証 false、鮮度未検証です。意図した位置拒否は `provider_unavailable`、適用復帰/状態変更、未准入、五 false 取得フラグ、PNG/marker 不在を保持します。両 receipt の前景/cursor/tick 端点は一致しました。
+- 空きメモリ 2.08 GiB では debug workspace build を開始しませんでした。後の読取り専用検査で回復し、6.51 GiB、プロジェクト/構築プロセス零で開始して exit 0、四つの 0.10.55 バイナリ産物を検査しました。無関係なプロセスを終了していません。二静的検査は `issueCount=0`。明示 debug core smoke は実版 0.10.55、11/11 成功、MCP PID `660` は自然 exit 0、I/O 解放、終了試行なしでした。独立検査で PID 不在、プロジェクト target プロセス零、原生一時パス五件不在を確認しました。Matrix の四削除は確認、早期 background fixture の欠落 file 削除は未確認です。既存 35,253-byte describe file と Rust cache を保持しました。パッケージ化、公開、導入済み service の変更/終了はなく、既存自動承認 push 拒否は継続し、再試行/遠隔同期を行いません。
+- 本記録の確認後、正確な `.codex/tmp/validation-0.10.55.log`（279,683 bytes）のみを非再帰で削除して不在を確認しました。元 IPC PNG は実行後に保持しておらず、記録した同 frame 統計は描画の発生原因を再構成しません。
 
 2026-12-12（Asia/Tokyo）の 0.10.54 受け入れ記録。直列検証と明示的 debug バイナリを使用しました：
 
@@ -500,6 +512,8 @@ IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も�
 
 読取り専用拒否回帰は、この制御 fixture の前後 PNG を独立復号し、寸法/完全 RGBA と Worker の変化フラグを比較します。元の無変化 assertion 前に `readOnlyFrameComparison` のハッシュ、経路、復号寸法/bytes、チャネル閾値 1 の RGB 差異と bounds、ListBox 状態、拒否送出と session 証拠を記録します。PNG データの重複、元の assertion の置換、一致画素を原因/修復証明と扱うことを禁止します。
 
+同記録は独立した前後取得段階、親/Worker session 観測、alpha 差異、最初の変更 pixel も保持しなければなりません。`fixtureRegions` は二取得に隣接する位置で既存 PMv2 query scope により物理 outer/control bounds を読みます。利用可能で不変の outer geometry が両復号寸法と一致し、両 route が `print-window` の場合のみ投影し、各 ListBox/読取り専用 window/client region も不変、非空、完全 frame 内の bounds を要求します。非対応 route、不明/変化 geometry、extent 不一致、frame 外領域は投影失敗と null count を返します。有効投影は完全 RGBA、RGB threshold 1、alpha 変化を領域内/外に分け、最初の変更 pixel を保持し、frame コピー/再取得を行いません。`--read-only-region-fixture` は小さい制御 RGBA frame と負 screen origin でテスト専用投影を検査します。領域への限定は原因や app 処理を証明せず、Provider/厳密 session/app/鮮度検証を昇格させません。
+
 ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suffix` を配置します。隣接する標準 Static ラベルでコンテナ自身にも同じ `Item 02` Name を与え、一般 UIA `find` で独立に読み戻します。コンテナ選択は子孫を検索して索引 `2` を独立に読み戻し、コンテナ自身と先行する接頭辞一致項目を除外しなければなりません。完全一致項目のない `Item 0` は `target_not_found`、子孫範囲の診断、原語呼出しゼロを返し、選択/スクロール位置とフレーム基準を保持しなければなりません。`Item 03` の直接解決/選択は element 範囲と独立読戻しの索引 `3` を要求し、後続取得は画素変化を要求せず観測完了を確認します。述語回帰は一般部分文字列 selector の維持、厳密な大文字小文字、空白、Unicode 照合を別々に検査します。実アプリのリスト仮想化や選択互換性は証明しません。
 
 制御された清理回帰はタスク所有の Worker I/O スレッドを保持し、有界停止をタイムアウトさせます。最初の閉鎖でも独立観測したフィクスチャプロセスを終了し、専用 Job 活動プロセス数ゼロを読み戻し、Worker 失敗とデスクトップ清理待ちを保持し、明示再試行後に閉鎖を完了しなければなりません。保持スレッドは合成フィクスチャであり、任意アプリの pipe 動作やアプリ操作を証明しません。
@@ -519,7 +533,7 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
-| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA の制御状態観察。今回は読取り専用 frame assertion が明示 close/最終 IPC 受入れ前に失敗。Worker 安全、鮮度、実アプリ、連続安全は未検証 |
+| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA の制御状態観察。今回は読取り専用 frame assertion が明示 close/最終 IPC 受入れ前に失敗し、変化は観測 ListBox window 内に限定。発生原因、Worker 安全、鮮度、実アプリ、連続安全は未検証 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 明示ループバック CDP が必要。制御 headless Chrome の対象/PNG 検査は成功。他アプリ/ウィンドウ状態の互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。明示 gate の専用 Worker は有界対象キャプチャ/UIA のみ。汎用私有入力は未実装、アプリ互換性は未検証 |
