@@ -2008,6 +2008,36 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
 }
 
 #[test]
+fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
+    let bounds = normalize_capture_bounds(0, 0, 256, 128);
+    let mut source = wgc::CapturedFrame {
+        width: 256, height: 128, rgba: [0, 0, 0, 255].repeat(256 * 128),
+        ..controlled_wgc_frame()
+    };
+    for row in source.rgba.as_chunks_mut::<{ 256 * 4 }>().0 {
+        row[4] = 200;
+    }
+    let budget = FrameByteBudget::default();
+    let frame = capture_window_rgba_from_wgc_result(
+        HWND::default(), bounds, Ok(source.clone()), controlled_wgc_cleanup(false), budget,
+    ).unwrap();
+    assert_eq!(frame.route, "wgc-d3d11");
+    assert_eq!(frame.capture_evidence()["printWindowFallbackAttempted"], json!(false));
+    assert_eq!(frame.rgba, source.rgba);
+
+    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-sparse-wgc-{}.png", crate::result::trace_id(),
+    )));
+    let outcome = capture_window_background_from_wgc_result(
+        HWND::default(), bounds, &output.0, Ok(source), controlled_wgc_cleanup(false), budget,
+    ).unwrap();
+    assert_eq!(outcome.route, "wgc-d3d11");
+    assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));
+    let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+    assert_eq!(image.rgba, frame.rgba);
+}
+
+#[test]
 fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_release() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let frame = capture_window_rgba_from_wgc_result(

@@ -211,48 +211,13 @@ mod imp {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct FrameAnalysis {
-        all_black: bool,
-        uniform_color: bool,
-        sampled_pixels: usize,
-        non_black_pixels: usize,
-    }
-
-    fn analyze_frame_reliability(rgba: &[u8], width: u32, height: u32) -> FrameAnalysis {
-        let total_pixels = (width as usize).saturating_mul(height as usize);
-        if total_pixels == 0 || rgba.len() < total_pixels.saturating_mul(4) {
-            return FrameAnalysis {
-                all_black: true,
-                uniform_color: true,
-                sampled_pixels: 0,
-                non_black_pixels: 0,
-            };
-        }
-        let step = (total_pixels / 16_384).max(1);
-        let first = (rgba[0], rgba[1], rgba[2]);
-        let mut sampled = 0usize;
-        let mut non_black = 0usize;
-        let mut uniform = true;
-        let mut idx = 0usize;
-        while idx < total_pixels {
-            let off = idx * 4;
-            let rgb = (rgba[off], rgba[off + 1], rgba[off + 2]);
-            sampled += 1;
-            if rgb != (0, 0, 0) {
-                non_black += 1;
-            }
-            if rgb != first {
-                uniform = false;
-            }
-            idx = idx.saturating_add(step);
-        }
-        FrameAnalysis {
-            all_black: non_black == 0,
-            uniform_color: uniform,
-            sampled_pixels: sampled,
-            non_black_pixels: non_black,
-        }
+    fn is_black_frame(rgba: &[u8], width: u32, height: u32) -> bool {
+        let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let Some(frame) = rgba.get(..bytes) else {
+            return true;
+        };
+        // A fixed sampling stride can miss an entire thin line on a dark background.
+        frame.as_chunks::<4>().0.iter().all(|&[r, g, b, _]| r | g | b == 0)
     }
 
     fn bgra_to_rgba(bgra: &[u8], pixel_count: usize) -> Vec<u8> {
@@ -562,14 +527,14 @@ mod imp {
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         let captured = crate::providers::print_window_worker::capture(hwnd, frame_budget)?;
         let frame = captured.frame;
-        let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
+        let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
         Ok(Some(PrintWindowFrame {
             bounds: NormalizedBounds {
                 left: frame.left, top: frame.top, width: frame.width, height: frame.height,
                 negative_origin: frame.left < 0 || frame.top < 0, empty: false,
             },
             source_dimensions: (frame.source_width, frame.source_height),
-            rgba: frame.rgba, all_black: analysis.all_black,
+            rgba: frame.rgba, all_black,
             worker: Some(captured.evidence),
         }))
     }
@@ -726,9 +691,9 @@ mod imp {
         let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
         let source_dimensions = (width, height);
         let rgba = bgra_to_physical_rgba(src, source_dimensions, (bounds.width, bounds.height));
-        let analysis = analyze_frame_reliability(&rgba, bounds.width, bounds.height);
+        let all_black = is_black_frame(&rgba, bounds.width, bounds.height);
         Ok(Some(PrintWindowFrame {
-            bounds, source_dimensions, rgba, all_black: analysis.all_black, worker: None,
+            bounds, source_dimensions, rgba, all_black, worker: None,
         }))
     }
 
@@ -923,8 +888,8 @@ mod imp {
         let (wgc_result, wgc_cleanup) = validate_wgc_cleanup(wgc_result, wgc_cleanup, frame_budget)?;
         let (wgc_error, wgc_black) = match wgc_result {
             Ok(frame) => {
-                let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
-                if !analysis.all_black {
+                let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
+                if !all_black {
                     return Ok(InMemoryFrame {
                         route: "wgc-d3d11",
                         degraded_reason: None,
@@ -1038,8 +1003,8 @@ mod imp {
         // 1. Primary path: Windows 11 WGC + D3D11 hardware-accelerated background capture.
         let (wgc_error, wgc_returned_black) = match wgc_result {
             Ok(frame) => {
-                let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
-                if !analysis.all_black || (frame.width <= 1 && frame.height <= 1) {
+                let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
+                if !all_black || (frame.width <= 1 && frame.height <= 1) {
                     write_rgba_png(output_path, frame.width, frame.height, &frame.rgba)
                         .map_err(|mut err| {
                             err.payload.extend(completed_frame_evidence(
@@ -1065,7 +1030,7 @@ mod imp {
                         warning: None,
                         degraded_reason: None,
                         intrusive_fallback_required: false,
-                        all_black: analysis.all_black,
+                        all_black,
                         border_disabled: Some(frame.border_disabled),
                         cursor_disabled: Some(frame.cursor_disabled),
                         d3d_driver: Some(frame.driver_kind),
@@ -1635,21 +1600,25 @@ mod imp {
         }
 
         #[test]
-        fn analyze_frame_reliability_detects_all_black_and_real_content() {
-            let black = vec![0u8; 4 * 4 * 4];
-            let res_black = analyze_frame_reliability(&black, 4, 4);
-            assert!(res_black.all_black);
-            assert!(res_black.uniform_color);
-            assert_eq!(res_black.non_black_pixels, 0);
+        fn black_frame_detection_keeps_sparse_content_between_sample_positions() {
+            let mut rgba = [0, 0, 0, 255].repeat(256 * 128);
+            assert!(is_black_frame(&rgba, 256, 128));
+            for channel in 0..3 {
+                let index = rgba.len() - 4 + channel;
+                rgba[index] = 1;
+                assert!(!is_black_frame(&rgba, 256, 128));
+                rgba[index] = 0;
+            }
+        }
 
-            let mut mixed = black;
-            mixed[8] = 200;
-            mixed[9] = 150;
-            mixed[10] = 100;
-            let res_mixed = analyze_frame_reliability(&mixed, 4, 4);
-            assert!(!res_mixed.all_black);
-            assert!(!res_mixed.uniform_color);
-            assert_eq!(res_mixed.non_black_pixels, 1);
+        #[test]
+        fn black_frame_detection_respects_frame_bounds_and_rejects_short_buffers() {
+            let rgba = [0, 0, 0, 255, 200, 150, 100, 255];
+            assert!(is_black_frame(&rgba, 1, 1));
+            assert!(!is_black_frame(&rgba, 2, 1));
+            assert!(is_black_frame(&rgba[..7], 2, 1));
+            assert!(is_black_frame(&rgba, 0, 1));
+            assert!(is_black_frame(&rgba, u32::MAX, u32::MAX));
         }
 
         #[test]
