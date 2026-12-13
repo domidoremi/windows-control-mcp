@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.79`。
+Cargo ワークスペースのバージョン: `0.10.80`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -12,7 +12,7 @@ Cargo ワークスペースのバージョン: `0.10.79`。
 
 - `native/rust/Cargo.toml` を唯一の Cargo Workspace 境界（Rust Edition 2024）とします。
 - `crates/wcm-core`: 35 ツールカタログ、Profile ゲート、`evidenceLevel`（`summary` / `standard` / `debug`）および `outputBudget` 制御、`RwLock` 同期の `Runtime`、決定的な `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、監査ログに加え、Windows 11 バックグラウンド優先のネイティブプロバイダーを実装します:
-  - **キャプチャ & DPI**: `Windows.Graphics.Capture`（WGC）+ D3D11 を主経路、明示的に記録する `PrintWindow(PW_RENDERFULLCONTENT)` をフォールバックとし、画面コピー `BitBlt` は使用しません。呼び出し単位の Per-Monitor V2 物理ジオメトリ、DWM 拡張境界、明示指定の最小化復帰（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）と状態/セッション観測を扱います。
+  - **キャプチャ & DPI**: `Windows.Graphics.Capture`（WGC）+ D3D11 を主経路、単一要求子プロセスで明示的に記録する `PrintWindow(PW_RENDERFULLCONTENT)` をフォールバックとし、画面コピー `BitBlt` は使用しません。呼び出し単位の Per-Monitor V2 物理ジオメトリ、DWM 拡張境界、明示指定の最小化復帰（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）と状態/セッション観測を扱います。
   - **バックグラウンド入力 & セマンティック制御**: `action.interact`（`executionMode`: `auto` / `background` / `semantic` / `intrusive`）、アプリ依存のメッセージ入力プリミティブ（`bg_input`）、COM `IUIAutomation` パターン、ループバック CDP `Input.*`・DOM セレクター。Provider の応答は意図した結果の検証ではありません。
   - **視覚認識 & 増分観測**: WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 照合（`target.resolve(kind="image")`）、フレーム差分・条件待機（`observe.waitFor`、明示的な session ベースの UIA 信号起床）、有界のウィンドウ/フレーム比較と明示選択のネイティブ UIA 構造/プロパティ信号（`observe.start` / `observe.snapshot` / `observe.events`）。
   - **デスクトップ隔離 & 経路候補**: `window.isolation` は `IVirtualDesktopManager` 照会/移動と未検証のフレームワーク経路候補を返します。独立ゲートの `isolation.session` は非入力 Win32 デスクトップ、Job Object とプロセスの寿命を管理します。明示的に起動した原生 Worker は有界の対象キャプチャと UIA セマンティック操作を提供し、隔離システム入力やメッセージ fallback は提供しません。明示有効化した CDP 検出は設定/既定のループバックポートのみを調べ、プロセス単位の自動接続ではありません。
@@ -50,7 +50,11 @@ Cargo ワークスペースのバージョン: `0.10.79`。
 - 物理クライアント境界はスコープ付き `GetWindowInfo.rcClient` を使用し、ウィンドウ情報と Maa クリック境界検証で共有します。仮想化された `GetClientRect` の往復変換で最終行/列の物理ピクセルを切り捨ててはなりません。クライアントは物理入力座標に `dpiScale` を再適用してはなりません。
 - `PrintWindow` フォールバックの PNG/メモリフレームの寸法と原点は、物理 `GetWindowRect` の完全な外枠を使用します。DWM 可視境界でウィンドウ全体の印刷を割り当てたり位置付けたりしてはなりません。ジオメトリ照会、ビットマップ選択、印刷、フラッシュ、クリーンアップは同じ呼び出し単位 PMv2 コンテキストで実行します。空/上限超過の外枠は割り当て前に `provider_unavailable`、`captureStage="geometry_validation"`、`captureBounds`、`captureDimensionLimit=16384` を返し、暗黙の縮小や切り取りを行いません。
 - 対象のネイティブ外枠寸法は `PhysicalToLogicalPointForPerMonitorDPI` で求めます。Provider は完全なネイティブ寸法の DIB に印刷し、寸法が異なる場合は最近傍サンプリングで物理出力画素に明示的に正規化します。DC のマッピング設定のみを正規化の証明としてはなりません。生成したフレームは `printWindowSourceDimensions` と `printWindowResampled` を返し、クライアントは `dpiScale` を再適用してはなりません。ネイティブジオメトリの照会/検証失敗は `captureStage="native_geometry_query"` / `"native_geometry_validation"` を返します。無効なネイティブ寸法は物理 `captureBounds` と別の `printWindowNativeBounds` に保持し、同じ 16384 画素の上限を使用します。
-- `PrintWindow` Provider エラーは実際の `print-window` 経路、`captureStage`、`dpiContextRestored`、元の WGC/Provider エラーを保持します。フレーム生成後の復元失敗もエラーであり、`printWindowFrameProduced=true`、`captureReliable=false`、`backgroundSafe=false` を返します。元の取得エラーは段階を保持し、追加の復元失敗は `dpiContextError` に残ります。外側のセッション端点保持で Provider の安全でない状態を上書きしてはなりません。視覚消費側もこれらのフィールドを保持し、画素生成はアプリ処理や期待操作を検証しません。
+- `PrintWindow` の原生段階エラーは実際の `print-window` 経路、`captureStage`、記録済み `dpiContextRestored`、元の WGC/Provider エラーを保持します。フレーム生成後の復元失敗もエラーであり、`printWindowFrameProduced=true`、`captureReliable=false`、`backgroundSafe=false` を返します。元の取得エラーは段階を保持し、追加の復元失敗は `dpiContextError` に残ります。外側のセッション端点保持で Provider の安全でない状態を上書きしてはなりません。視覚消費側もこれらのフィールドを保持し、画素生成はアプリ処理や期待操作を検証しません。
+- 通常の PNG/メモリフレームの `PrintWindow` fallback は、ハンドルを保持する単一要求の原生子プロセスで実行しなければなりません。ローカル overlapped byte pipe は 16 KiB header 上限、64 KiB I/O storage と選択した packed-frame 予算を使います。親は pipe client PID、応答 version/target/worker identity、子は pipe server PID を検査します。kill-on-close・active process 一つの Job への割当て後に取得を許可します。Job 割当て API 応答は所属の独立検証ではありません。Worker 待機 2,500 ms と別の清理待機 1,500 ms を、ツール全体/WGC のハード期限として報告してはなりません。
+- 取得 Worker は呼出し側が記録した thread desktop 名を使わなければなりません。`SwitchDesktop` を呼ばずに接続し、取得前に名前を再読取りし、元の desktop を復元して再読取りした後に開いた専用ハンドルを閉じます。接続/清理の失敗・不明は frame 交付を阻止します。呼出し側が target HWND の thread を所有する場合は `print_window_same_thread_target` を返し、Worker を作りません。生産待機経路は target message を pump してこの境界を迂回してはなりません。
+- `printWindowWorker` は request submission、frame production/readback、desktop binding/restoration、cancel/termination API 応答、実際の child exit と I/O 完了を保持します。成功には完全応答、pipe EOF、exit code 0 と親 IPC 所有権解放が必要です。取消/終了 API 応答だけで完了を確立してはなりません。清理中 child handle と固定ヒープ I/O allocation は一つの Worker slot に保持し、置換を阻止します。清理再試行は保持した child のみを扱い、target application を扱いません。`ipcHandlesReleased=true` は親所有権解放を示し、`resourceReleaseVerified=false`、`dispatched=false`、`verified=false` は固定です。取得、視覚消費側と専用 Worker relay は false/不明の lifecycle 値を保持しなければなりません。
+- `workerObservationScope="current_request"` は新しい要求と保持した清理を区別します。清理未完了の拒否は今回の creation/submission/frame 段階を false とし、以前の child の原証拠は `previousWorkerCleanup` のみに保持します。busy/poisoned Worker state は既存の清理/保持を不明のままにし、以前の frame を新しい生成結果として報告したり、既存資源の解放を示してはなりません。
 - `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。索引付き `queryErrorDetails` は要約証拠にも診断を保持します。COM manager 作成失敗は不明メタデータ、元の操作、HRESULT を返します。`queryComplete=true` は問い合わせがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。メタデータの `verified=false` を維持します。
 - `window.isolation(action="move_to_desktop")` は `route="windows-virtual-desktop"` と同じ COM manager で移動前後を照会します。`desktopId` は正規化した要求 ID、`virtualDesktopBefore` と `virtualDesktop` は実際のメタデータです。`desktopChanged` と互換フィールド `moved` は既知の二つの ID を比較し（`true` / `false` / `null`）、API が変化を起こしたとは断定しません。`expectedDesktopObserved` は最終 ID と要求 ID を比較し、この独立確認のみがトップレベル `verified=true` を設定できます。分離実行やアプリ操作を検証しません。
 - API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
@@ -173,7 +177,7 @@ Cargo ワークスペースのバージョン: `0.10.79`。
 - 閉鎖は専用 process／Job 終了を先に実行し、その process が保持しうる Worker exit／I/O を後で待ちます。Process 段階の失敗後も独立 Worker 清理を実行し、いずれかの失敗は desktop と対応する診断を保持します。清理後の `workerReady`／`workerProcessAlive` は閉鎖前 sample を再利用せず読戻します。既存期限、失敗優先順位、`verified=false` は変えません。
 - 通常の Worker 閉鎖は私有入力を閉じ、正常終了を最大 250 ms 待ちます。異常閉鎖はこの猶予を持ちません。プロセス終了、I/O スレッド解放、stderr スレッド解放を独立観測します。後続読戻しで終了を観測しても、終了 API の失敗を保持します。
 - Worker 清理失敗は部分的な `workerCleanup` と `workerCleanupFailure` を保持し、独立した専用 Job/プロセス清理を阻止してはなりません。Job 活動プロセスがゼロで保持プロセスが終了していれば `processCleanupVerified=true` としますが、セッションは `closed=false`、`cleanupPending=true` を返します。Worker 清理が明示的閉鎖再試行で成功するまでデスクトップハンドルを保持し、成功後も最初の診断を残します。
-- 完了タイムアウトは変化後に発生する場合があります。既知の `sessionId`、`requestCompleted=false`、不明の送出回数を返し、再試行前に `lastOperation` を検査しなければなりません。起動を自動再生しません。既定のプロセス内 WGC/PrintWindow 取得には原生ハード取消を実装しておらず、TTL/解放清理が同期呼出し完了を待つ場合があります。自有 Worker の終了と観測済み exit/I/O 解放を原生 API 取消や WinRT/GDI 資源解放検証として報告してはなりません。閉鎖記録には容量上限があり、Runtime をまたいで保持しません。
+- 完了タイムアウトは変化後に発生する場合があります。既知の `sessionId`、`requestCompleted=false`、不明の送出回数を返し、再試行前に `lastOperation` を検査しなければなりません。起動を自動再生しません。プロセス内 WGC 取得には原生ハード取消を実装しておらず、TTL/解放清理が同期呼出し完了を待つ場合があります。別の `PrintWindow` プロセス待機は対象スレッドの描画を取り消しません。自有 Worker/取得子プロセスの終了と観測済み exit/I/O 解放を原生 API 取消や WinRT/GDI 資源解放検証として報告してはなりません。閉鎖記録には容量上限があり、Runtime をまたいで保持しません。
 - 作成/識別読戻しの後、`ResumeThread` 前に TTL と Runtime 閉鎖状態を再観測します。変化した寿命は `observation_cancelled` を返し、作成/Job の完了応答を保持して再開を阻止します。清理理由は `ttl_expired_during_admission` または `runtime_stopping_during_admission` です。この検査は先行する同期原生呼出しを強制キャンセルしません。
 
 ## 要件
@@ -239,10 +243,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`: `audit.query` を明示的に有効化。
 - `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1`: `isolation.session` を明示有効化します。`WINDOWS_CONTROL_MCP_ISOLATED_WORKER_BIN` は絶対原生 Worker 実行ファイルを任意指定します。
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR`: ランタイム生成物ディレクトリを上書き。
+- `WINDOWS_CONTROL_MCP_PRINT_WINDOW_WORKER_BIN`: 絶対パスの原生取得 Worker executable を任意指定します。既定は現在の原生 host または近傍の `windows-control-mcp-native.exe` を使い、不在/version mismatch は明示失敗であり、プロセス内同期取得へ fallback しません。
 - `WINDOWS_CONTROL_MCP_DOM_CDP_URL`（または `WINDOWS_CONTROL_MCP_CDP_URL`）: ループバック DOM/CDP エンドポイント（`http://127.0.0.1:...`）を指定。`WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER=1` でループバック自動検出を有効化。
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.80 作業記録：
+
+- 通常の `PrintWindow` fallback は保持した単一要求の原生子プロセスとローカル overlapped IPC を使います。Job 割当てと両側 PID 検査後に准入し、frame 交付には version／target／desktop 証拠一致、完全応答／EOF、子の正常終了と親 IPC 所有権解放を要求します。Worker 待機 2,500 ms と独立清理待機 1,500 ms はツール／WGC 全体のハード期限ではありません。清理未完了の child と I/O storage を保持して置換を阻止し、target app を終了しません。
+- 清理待定拒否の受領記録を修復しました。`workerObservationScope="current_request"` は今回の creation／submission／frame を false とし、以前の子の証拠は `previousWorkerCleanup` のみに保持します。Busy／poisoned state の既存清理／保持は不明です。Focused Worker test 13 件は成功。実 transport-child timeout fixture 二件は 2,509／2,514 ms、取消／終了応答、実 exit と I/O 完了を記録し、応答済みでも exit 停滞の frame は交付しません。原生取得は未実行、`resourceReleaseVerified=false`、app／session 結果は未検証です。
+- Focused `PrintWindow` test 七件は成功し、実 memory／PNG capture 六回、物理 outer、混合 DPI、marker pixel と lifecycle を検査しました。ネストされた `fixtureSessionObservation` を厳密 session 合格としてはなりません。二 capture は `(1280,719) → (1279,719)`、`(1280,720) → (1280,719)`、foreground `104402658` は不変。他四回は端点保持を記録し、原因は未帰属です。
+- 最初の owned-worker は元の物理 cursor assertion で exit 101：`(1280,720) → (1280,719)`、foreground `104402658` 不変。Capture-only preflight は既に `cursorPreserved=false`、後続 read-only 拒否自身は端点保持／零 dispatch を記録しました。隣接原 PNG 五組の RGB／alpha 差異は零です。元失敗は単一 log に保持し、後続成功 sample で修復済みとしてはなりません。
+- Test 専用 `owned-session-stage` は scroll、frame 準備／取得、geometry、拒否と清理の read-only 端点を記録し、frame 比較は各 `printWindowWorker` を保持します。純 frame／session 投影検査は成功し、変化／欠落 sample から原因を昇格しません。最終 IPC の 14 stage は `(1137,779)`、foreground `21433612`、input tick `386692796` を保持。Capture-only preflight Worker `35776`／`62488` は exit／I/O 完了と IPC 解放を記録しました。制御期待 title／marker／UIA state は成功し、Provider 検証、Worker 原生 session 安全、frame 鮮度と因果帰属は未検証です。
+- 最終 locked workspace／all-targets Clippy は 13.85 秒後に exit 0（空き 9.31 GiB）。完全直列・no-fail-fast workspace test は 177.4 秒後に exit 0（7.75 GiB）：unit test 550 件全成功（agent 8、core 482、dev 4、MCP 36、smoke 20）、owned-worker IPC と実 stdio lifecycle 六件も成功。現 production の debug build は既に 10.6 秒後に exit 0、実 executable 四件と `0.10.80` package ID 五件を確認し、その後は test 診断だけを変更しました。実 debug workspace／publication check は `ok=true`、`issueCount=0`、catalog 35/35、tracked internal path は空です。
+- 実 debug core smoke は 3.34 秒で 16/16 成功（8.54 GiB）、実 server version `0.10.80`。PID `20964` は自然 exit 0、I/O 解放、termination なし、独立照会で不存在。Runtime environment は前後とも未設定で復元を検証しました。最終独立 sample `2026-12-13T17:33:07.9858461+09:00` は記録済み capture／fixture／smoke PID 23 件すべて不存在、project target process 零、空き 8.57 GiB。検査済みの通常 helper file と空 smoke runtime のみ削除し、単一 `.codex/tmp/validation-0.10.80.log`、過去 log、既存 acceptance file と build cache は保持しました。
+- 0.10.78 の二 frame mismatch（346／7,723 RGB pixel）と以前の 0.10.80 cursor 差異は未帰属です。任意 app 互換性、連続 session 保持、非入力 desktop の新鮮 WGC 描画、最小化維持中の foreground 同等操作は確立しません。Packaging、publication、installed service 置換、remote sync は未実行。2026-12-11 の automatic push denial は有効なまま再試行していません。
 
 2026-12-13（Asia/Tokyo）の 0.10.79 作業記録：
 
@@ -932,19 +948,21 @@ DOM-PNG 回帰は有界ループバックと小ファイルで、対象検証、
 
 ```console
 cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets -j 1 -- -D warnings
-cargo test --manifest-path native/rust/Cargo.toml --workspace --no-fail-fast -j 1 -- --test-threads=1
 cargo build --manifest-path native/rust/Cargo.toml --workspace -j 1
+cargo test --manifest-path native/rust/Cargo.toml --workspace --no-fail-fast -j 1 -- --test-threads=1
 native\rust\target\debug\windows-control-dev.exe workspace-check
 native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
 
+原生 `PrintWindow` fallback test は同じ版の `windows-control-mcp-native.exe` を要求し、debug workspace build を先に実行しなければなりません。Worker の不在／版不一致は明示的失敗のまま保持し、プロセス内の同期取得へ戻してはなりません。
+
 Smoke の `--server-bin` は指定ファイルだけを使用しなければなりません。不在、読取り不能、ファイル以外のパスは MCP/フィクスチャ起動前に元の検査エラーを返し、他のバイナリ探索や Cargo へ切り替えません。省略時は自動探索を保持し、Cargo fallback は `-j 1` を使います。`core` と `win32-fixture` は初期化の `detail.serverVersion` に実際の `serverInfo.version` を記録し、クライアント/Workspace の版で代用してはなりません。Win32 フィクスチャはサーバー初期化成功後に作成し、`initialize` ステップを追加します。`stepCount` は実ステップ数を維持します。これらのプロトコル/ファイル検査は実アプリの取得、入力、セッション安全を証明しません。
 
 各 smoke MCP クライアントは短命の I/O スレッドを一つ、1 スロットのコマンドキューを一つ保持します。要求書込みと応答待機の既定期限は 120000 ms です。応答行は存在する区切りを含め 16 MiB までとし、行バッファには追加の番兵 1 バイトまで読みます。timeout、EOF、読取り、JSON、ID の失敗は transport を停止し、後続要求を拒否して再送しません。エラーは method/ID、`requestQueued`、`requestWrittenAtFailure`、清掃後の `requestWritten`、`responseReceived`、`requestOutcomeUnknown` と清掃証拠を保持します。完全な要求書込みはアプリ処理や期待結果を証明しません。
 
-通常の MCP 清掃はキューを切断し、自然終了に 250 ms の猶予を与えます。異常終了に猶予はありません。保持する子プロセスの終了要求/実終了と I/O スレッド解放は、共通の 5 秒観測予算を使い、保持した `processId` を報告します。終了要求の応答、終了照会/終了要求の失敗、スレッド panic は別に保持します。`core` と `win32-fixture` は明示的な `mcp.shutdown` ステップを含み、清掃完了を観測できなければ失敗します。成功経路のステップ数は 11 と 13 です。証拠は保持した子プロセスのみを対象とし、Cargo の子孫の終了を証明しません。GUI を使わない制御された stdio 回帰は、連続する 2 応答、無応答/部分行 timeout、EOF、不正 JSON、不一致 ID を確認します。アプリの効果や前景/カーソル保持は検証しません。
+通常の MCP 清掃はキューを切断し、自然終了に 250 ms の猶予を与えます。異常終了に猶予はありません。保持する子プロセスの終了要求/実終了と I/O スレッド解放は、共通の 5 秒観測予算を使い、保持した `processId` を報告します。終了要求の応答、終了照会/終了要求の失敗、スレッド panic は別に保持します。`core` と `win32-fixture` は明示的な `mcp.shutdown` ステップを含み、清掃完了を観測できなければ失敗します。成功経路のステップ数は 16 と 13 です。証拠は保持した子プロセスのみを対象とし、Cargo の子孫の終了を証明しません。GUI を使わない制御された stdio 回帰は、連続する 2 応答、無応答/部分行 timeout、EOF、不正 JSON、不一致 ID を確認します。アプリの効果や前景/カーソル保持は検証しません。
 
 `win32-fixture` はサーバー初期化後に自有の非アクティブ対象とその owned 遮蔽ウィンドウを作成し、owner 関係、矩形包含、直上の Z 順序隣接ウィンドウ、対象プロセス/ハンドル識別を独立に確認します。前後の取得は信頼できる対象限定の WGC または明示的な PrintWindow 経路を使い、寸法の一致する復号可能なインライン PNG と期待するマーカー色遷移を必要とします。UIA 呼び出し確認、ボタン処理の受領通知、新たな期待 Button Name 読取り、期待画素遷移は別のステップです。後続の観測だけが合成フィクスチャの期待結果を検証します。PNG を重複せず、経路、送信、最小化状態、前景/カーソル、降格情報を報告に保持します。`verificationScope="synthetic-win32-button-name-and-marker"`、`realApplicationAcceptancePerformed=false`、`strictSessionAcceptancePerformed=false` を明記し、合格を厳密なセッション保持や任意アプリの互換性の証明としてはなりません。
 
@@ -986,6 +1004,8 @@ IPC フィクスチャは標準 Win32 Edit、ListBox、読取り専用 Edit も�
 
 読取り専用拒否回帰は、この制御 fixture の前後 PNG を独立復号し、寸法/完全 RGBA と Worker の変化フラグを比較します。元の無変化 assertion 前に `readOnlyFrameComparison` のハッシュ、経路、復号寸法/bytes、チャネル閾値 1 の RGB 差異と bounds、ListBox 状態、拒否送出と session 証拠を記録します。PNG データの重複、元の assertion の置換、一致画素を原因/修復証明と扱うことを禁止します。
 
+取得比較は同じ frame の `printWindowWorker` と false／不明の lifecycle 値を保持しなければなりません。Test 専用 `owned-session-stage` は既存 scroll、capture-only preflight、readback、拒否と清理の前後に隣接する物理 cursor／foreground 端点と session 最終 input tick を記録します。採取は input dispatch、desktop switch、target 変更、厳密端点 assertion の置換をしてはなりません。欠落 sample は null、input tick は snapshot のみで入力元や連続保持を証明しません。各 stage は `causeEstablished=false`、`strictSessionAcceptancePerformed=false` を保持します。
+
 同記録は独立した前後取得段階、親/Worker session 観測、alpha 差異、最初の変更 pixel も保持しなければなりません。`fixtureRegions` は二取得に隣接する位置で既存 PMv2 query scope により物理 outer/control bounds を読みます。利用可能で不変の outer geometry が両復号寸法と一致し、両 route が `print-window` の場合のみ投影し、各 ListBox/読取り専用 window/client region も不変、非空、完全 frame 内の bounds を要求します。非対応 route、不明/変化 geometry、extent 不一致、frame 外領域は投影失敗と null count を返します。有効投影は完全 RGBA、RGB threshold 1、alpha 変化を領域内/外に分け、最初の変更 pixel を保持し、frame コピー/再取得を行いません。`--read-only-region-fixture` は小さい制御 RGBA frame と負 screen origin でテスト専用投影を検査します。領域への限定は原因や app 処理を証明せず、Provider/厳密 session/app/鮮度検証を昇格させません。
 
 ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suffix` を配置します。隣接する標準 Static ラベルでコンテナ自身にも同じ `Item 02` Name を与え、一般 UIA `find` で独立に読み戻します。コンテナ選択は子孫を検索して索引 `2` を独立に読み戻し、コンテナ自身と先行する接頭辞一致項目を除外しなければなりません。完全一致項目のない `Item 0` は `target_not_found`、子孫範囲の診断、原語呼出しゼロを返し、選択/スクロール位置とフレーム基準を保持しなければなりません。`Item 03` の直接解決/選択は element 範囲と独立読戻しの索引 `3` を要求し、後続取得は画素変化を要求せず観測完了を確認します。述語回帰は一般部分文字列 selector の維持、厳密な大文字小文字、空白、Unicode 照合を別々に検査します。実アプリのリスト仮想化や選択互換性は証明しません。
@@ -1007,7 +1027,7 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
-| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 0.10.79 の制御 IPC/UIA state と最終 close/worker exit/I/O 検査は成功。0.10.78 の二 frame mismatch は未帰属。Worker-native 安全、鮮度、実 app、連続安全は未検証 |
+| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 最終 0.10.80 IPC/UIA state と close/worker exit/I/O は成功。以前の 0.10.80 cursor 差異と 0.10.78 の二 frame mismatch は未帰属。Worker-native 安全、鮮度、実 app、連続安全は未検証 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 明示ループバック CDP が必要。制御 headless Chrome の対象/PNG 検査は成功。他アプリ/ウィンドウ状態の互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。明示 gate の専用 Worker は有界対象キャプチャ/UIA のみ。汎用私有入力は未実装、アプリ互換性は未検証 |

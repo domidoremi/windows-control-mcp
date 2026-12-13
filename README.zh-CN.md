@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.79`。
+Cargo 工作区版本：`0.10.80`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -12,7 +12,7 @@ Cargo 工作区版本：`0.10.79`。
 
 - `native/rust/Cargo.toml` 是仓库唯一的 Cargo Workspace 边界（Rust Edition 2024）。
 - `crates/wcm-core`：实现 35 个工具目录、Profile 门控、`evidenceLevel`（`summary` / `standard` / `debug`）与 `outputBudget` 裁剪、`RwLock` 并发安全的 `Runtime`、确定性 `planId` / `planDiff` / `idempotencyKey` / `recoveryPatches`、审计记录以及 Windows 11 后台优先原生 Provider：
-  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），使用调用级 Per-Monitor V2 物理几何查询与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
+  - **后台采集与 DPI**：以 `Windows.Graphics.Capture`（WGC）+ D3D11 为主、显式记录单请求子进程中的 `PrintWindow(PW_RENDERFULLCONTENT)` 回退（不使用屏幕拷屏 `BitBlt`），使用调用级 Per-Monitor V2 物理几何查询与 DWM 扩展窗口边界。最小化唤醒（`SW_SHOWNOACTIVATE` + `HWND_BOTTOM`）必须显式选择，并记录窗口状态及用户会话观测。
   - **后台输入与语义控制**：`action.interact` 契约（`executionMode`：`auto` / `background` / `semantic` / `intrusive`）、依赖应用支持的键鼠消息原语（`bg_input`）、COM `IUIAutomation` 模式及本地回环 CDP `Input.*` 与 DOM 选择器分发。Provider 确认不等于预期结果已验证。
   - **视觉定位与增量观测**：Windows 11 原生 WinRT OCR（`target.resolve(kind="text"|"ocr")`）、PNG 模板匹配（`target.resolve(kind="image")`）、帧差分与条件等待（`observe.waitFor`，可显式复用会话的 UIA 信号唤醒）、有界的窗口/帧差分及显式选择的原生 UIA 结构/属性事件（`observe.start` / `observe.snapshot` / `observe.events`）。
   - **桌面隔离与路由提示**：`window.isolation` 提供 `IVirtualDesktopManager` 查询/迁移及未经实测的框架路由候选。独立门控的 `isolation.session` 管理非输入 Win32 桌面、Job Object 与进程生命周期；显式启动的原生 Worker 提供有界目标采集与 UIA 语义操作，不提供隔离系统输入或消息回退。可选 CDP 发现仅探测配置或默认的本机回环端口，不是进程感知的自动附着。
@@ -50,7 +50,11 @@ Cargo 工作区版本：`0.10.79`。
 - 物理客户区边界使用调用级 `GetWindowInfo.rcClient`，由窗口元数据和 Maa 点击边界校验共用。虚拟化 `GetClientRect` 的往返转换不得截掉最后一行／列物理像素。客户端不得对物理坐标输入再次应用 `dpiScale`。
 - `PrintWindow` 回退的 PNG 和内存帧尺寸／原点使用完整的物理 `GetWindowRect` 外框；不得用 DWM 可见边界分配或定位整窗打印。几何查询、位图选择、打印、刷新和清理在同一调用级 PMv2 上下文内执行。空或超限外框在分配位图前返回 `provider_unavailable`、`captureStage="geometry_validation"`、`captureBounds` 和 `captureDimensionLimit=16384`；不得静默夹取或裁剪。
 - 目标原生外框尺寸通过 `PhysicalToLogicalPointForPerMonitorDPI` 得出。Provider 打印到完整原生尺寸 DIB，并在尺寸不同时以最近邻采样显式归一化为物理输出像素；不得仅凭 DC 映射设置认定已归一化。已产生帧报告 `printWindowSourceDimensions` 与 `printWindowResampled`，客户端不得再次应用 `dpiScale`。原生几何查询／校验失败返回 `captureStage="native_geometry_query"` / `"native_geometry_validation"`；无效原生尺寸在 `printWindowNativeBounds` 保留，与物理 `captureBounds` 分开，并采用相同的 16384 像素上限。
-- `PrintWindow` Provider 错误保留实际 `print-window` 路由、`captureStage`、`dpiContextRestored` 及原始 WGC／Provider 错误。已产生帧后恢复失败仍返回错误，并报告 `printWindowFrameProduced=true`、`captureReliable=false` 和 `backgroundSafe=false`；原始采集失败保留原阶段，将额外恢复失败记录在 `dpiContextError`。外围会话端点保持不得覆盖 Provider 的不安全状态。视觉消费者保留这些字段；产生像素不验证应用处理或预期动作。
+- `PrintWindow` 原生阶段错误保留实际 `print-window` 路由、`captureStage`、已记录的 `dpiContextRestored` 及原始 WGC／Provider 错误。已产生帧后恢复失败仍返回错误，并报告 `printWindowFrameProduced=true`、`captureReliable=false` 和 `backgroundSafe=false`；原始采集失败保留原阶段，将额外恢复失败记录在 `dpiContextError`。外围会话端点保持不得覆盖 Provider 的不安全状态。视觉消费者保留这些字段；产生像素不验证应用处理或预期动作。
+- 普通 PNG 和内存帧的 `PrintWindow` 回退必须运行在一个保留句柄的单请求原生子进程中。本地 overlapped 字节管道使用 16 KiB header 上限、64 KiB I/O 存储及选定的紧密帧预算。父进程核对管道客户端 PID、回执版本及目标／Worker 身份；子进程核对管道服务端 PID。加入 kill-on-close、单活动进程 Job 后才准入捕获。Job 分配 API 确认不独立验证成员关系。Worker 等待 2,500 ms，清理等待独立为 1,500 ms；不得将其报告为整个工具／WGC 的硬截止时间。
+- 捕获 Worker 必须使用调用者记录的线程桌面名称。在不调用 `SwitchDesktop` 的条件下绑定、捕获前读回名称，再恢复并读回原桌面后关闭自有打开的句柄。绑定或清理失败／未知必须阻止帧交付。调用者自己拥有目标 HWND 线程时返回 `print_window_same_thread_target`，不创建 Worker；生产等待路径不得通过泵目标消息绕过此边界。
+- `printWindowWorker` 保留请求提交、帧产出／回读、桌面绑定／恢复、取消／终止 API 确认、实际子进程退出及 I/O 完成。成功必须满足完整回执、管道 EOF、退出码 0 和父级 IPC 所有权释放。取消或终止确认本身不建立完成。待清理子进程句柄及固定堆上的 I/O 分配必须保留在单一 Worker 槽位并阻止替换；清理重试仅操作该保留子进程，不操作目标应用。`ipcHandlesReleased=true` 表示父级所有权释放；`resourceReleaseVerified=false`、`dispatched=false`、`verified=false` 固定。捕获、视觉消费者和自有 Worker 中继必须保留 false／未知生命周期值。
+- `workerObservationScope="current_request"` 区分新请求与保留的清理工作。清理未完成的拒绝将本次创建／提交／产帧阶段报告为 false，仅在 `previousWorkerCleanup` 中保留旧子进程原始证据。Worker 忙碌或状态被毒化时，既有清理／保留状态保持未知；不得将旧帧报告为本次新产帧或暗示既有资源已释放。
 - `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
 - `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
@@ -173,7 +177,7 @@ Cargo 工作区版本：`0.10.79`。
 - 关闭先执行自有进程／Job 终止，再等待可能由这些进程持有的 worker 退出／I/O。进程阶段失败后仍执行独立 worker 清理；任一阶段失败均保留桌面及对应诊断。清理后的 `workerReady`／`workerProcessAlive` 必须重新读回，不复用关闭前样本。现有截止时间、失败优先级及 `verified=false` 不变。
 - 正常 Worker 关闭先关闭私有输入，最多等待 250 ms 正常退出；异常关闭不保留正常退出等待期。进程终止、I/O 线程释放和 stderr 线程释放分别观测。即使后续读回进程已退出，仍保留终止 API 的失败。
 - Worker 清理失败必须同时保留部分 `workerCleanup` 与 `workerCleanupFailure`，不得阻断独立的自有 Job／进程清理。Job 活动进程为零且保留进程已终止可设置 `processCleanupVerified=true`，但会话仍返回 `closed=false`、`cleanupPending=true`。桌面句柄必须保留，直到显式重试关闭确认 Worker 清理成功；成功重试仍保留首次诊断。
-- 完成超时可能发生在状态变更之后；返回已知 `sessionId`、`requestCompleted=false` 和未知的投递计数，重试前必须检查 `lastOperation`。启动不得自动重放。默认进程内 WGC／PrintWindow 捕获未实现原生硬取消，TTL／释放清理可能等待同步调用结束。自有 Worker 终止及已观察的退出／I/O 释放不得作为原生 API 取消或 WinRT／GDI 资源释放验证。关闭回执有容量上限，不跨 Runtime 保留。
+- 完成超时可能发生在状态变更之后；返回已知 `sessionId`、`requestCompleted=false` 和未知的投递计数，重试前必须检查 `lastOperation`。启动不得自动重放。进程内 WGC 捕获未实现原生硬取消，TTL／释放清理可能等待同步调用结束。独立 `PrintWindow` 进程等待不取消目标线程绘制。自有 Worker／捕获子进程终止及已观察的退出／I/O 释放不得作为原生 API 取消或 WinRT／GDI 资源释放验证。关闭回执有容量上限，不跨 Runtime 保留。
 - 创建／身份读回结束后、调用 `ResumeThread` 前必须再次采样 TTL 和 Runtime 关闭状态。状态变化返回 `observation_cancelled`，保留已完成的创建／Job 确认并阻止恢复；清理记录 `ttl_expired_during_admission` 或 `runtime_stopping_during_admission`。该检查不强制取消此前的原生调用。
 
 ## 环境要求
@@ -239,10 +243,22 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_ENABLE_AUDIT=1`：显式启用 `audit.query`。
 - `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1`：显式开启 `isolation.session`；`WINDOWS_CONTROL_MCP_ISOLATED_WORKER_BIN` 可选指定绝对原生 Worker 可执行文件。
 - `WINDOWS_CONTROL_MCP_RUNTIME_DIR`：覆盖运行时产物目录。
+- `WINDOWS_CONTROL_MCP_PRINT_WINDOW_WORKER_BIN`：可选的绝对原生捕获 Worker 可执行文件路径。默认使用当前原生宿主或邻近的 `windows-control-mcp-native.exe`；Worker 缺失或版本不匹配时明确失败，不回退到进程内同步调用。
 - `WINDOWS_CONTROL_MCP_DOM_CDP_URL`（或 `WINDOWS_CONTROL_MCP_CDP_URL`）：配置本地回环 DOM/CDP 端点（`http://127.0.0.1:...`）；设置 `WINDOWS_CONTROL_MCP_CDP_AUTO_DISCOVER=1` 可显式启用本机回环端口自动发现。
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.80 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 普通 `PrintWindow` 回退已改为保留句柄的单请求原生子进程和本地 overlapped IPC。Job 分配及双方 PID 核对完成后才准入；帧交付要求版本／目标／桌面证据匹配、完整回执／EOF、子进程成功退出及父级 IPC 所有权释放。2,500 ms Worker 等待和独立的 1,500 ms 清理等待不是整个工具／WGC 的硬期限。未完成清理的子进程与 I/O 存储继续保留并阻止替换，不终止目标应用。
+- 修复清理待定拒绝的回执：`workerObservationScope="current_request"` 明确本次未创建、未提交、未产帧，旧子进程证据只保留在 `previousWorkerCleanup`。Busy／poisoned 状态保持既有清理／保留未知。13 项聚焦 Worker 测试通过；两项真实传输子进程超时夹具分别耗时 2,509／2,514 ms，保留取消／终止确认、实际退出及 I/O 完成，已回包但退出停滞的帧未交付。这些夹具未执行原生捕获，`resourceReleaseVerified=false`，应用／会话结果未验证。
+- 七项聚焦 `PrintWindow` 测试通过，覆盖六次真实内存／PNG 捕获、物理外框、混合 DPI、标记像素及生命周期证据。嵌套的 `fixtureSessionObservation` 不能作为严格会话验收通过：两次捕获分别记录 `(1280,719) → (1279,719)`、`(1280,720) → (1280,719)`，前台 `104402658` 不变。其余四次记录端点保持，原因仍未归因。
+- 首次 owned-worker 在原物理光标断言处退出 101：`(1280,720) → (1280,719)`，前台 `104402658` 不变。Capture-only preflight 已记录 `cursorPreserved=false`；随后只读拒绝自身记录端点保持及零派发。五组相邻原始帧的 RGB／alpha 差异均零。原失败保留在唯一日志中，后续通过样本不证明修复。
+- 新增测试专用 `owned-session-stage`，只读采样滚动、准备／捕获、几何、拒绝及清理阶段，并在逐帧比较中保留 `printWindowWorker`。纯帧／会话投影检查通过，变化和缺失样本不提升为归因。最终 IPC 的 14 项阶段样本均保持 `(1137,779)`、前台 `21433612` 和输入 tick `386692796`；capture-only preflight 的 Worker `35776`／`62488` 记录退出／I/O 完成及 IPC 释放。受控预期标题／标记／UIA 状态检查通过，Provider 验证、Worker 原生会话安全、帧新鲜度及因果归属仍未验证。
+- 最终 locked workspace／all-targets Clippy 在 13.85 秒后退出 0（空闲 9.31 GiB）。完整串行、no-fail-fast 工作区测试在 177.4 秒后退出 0（7.75 GiB）：550 项单元测试全部通过（agent 8、core 482、dev 4、MCP 36、smoke 20），另含 owned-worker IPC 和六项实际 stdio 生命周期。当前生产源码的 debug build 已在 10.6 秒后退出 0，确认四个可执行产物和五个 `0.10.80` package ID；之后只改变测试诊断。实际 debug workspace／publication 检查均 `ok=true`、`issueCount=0`，catalog 35/35、跟踪内部路径为空。
+- 实际 debug core smoke 在 3.34 秒后以 16/16 通过（8.54 GiB），服务器实际版本 `0.10.80`。PID `20964` 自然退出 0、I/O 释放、无终止调用，独立查询确认不存在。Runtime 环境前后未设置，恢复已验证。最终独立样本 `2026-12-13T17:33:07.9858461+09:00` 确认 23 个已记录捕获／夹具／smoke PID 均不存在、项目 target 进程零、空闲 8.57 GiB。仅删除已检查的普通验证脚本和空 smoke runtime；保留唯一 `.codex/tmp/validation-0.10.80.log`、历史日志、既有验收文件及构建缓存。
+- 0.10.78 两项帧差异（346／7,723 RGB 像素）及此前 0.10.80 光标差异仍未归因。未建立任意应用兼容性、连续会话保持、非输入桌面的新鲜 WGC 渲染或保持最小化时的前台等价交互。未打包、发布、替换已安装服务或远端同步；2026-12-11 自动审批推送拒绝仍有效，未重试。
 
 0.10.79 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
@@ -932,19 +948,21 @@ DOM-PNG 回归使用有界回环夹具和小文件，区分目标校验、请求
 
 ```console
 cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets -j 1 -- -D warnings
-cargo test --manifest-path native/rust/Cargo.toml --workspace --no-fail-fast -j 1 -- --test-threads=1
 cargo build --manifest-path native/rust/Cargo.toml --workspace -j 1
+cargo test --manifest-path native/rust/Cargo.toml --workspace --no-fail-fast -j 1 -- --test-threads=1
 native\rust\target\debug\windows-control-dev.exe workspace-check
 native\rust\target\debug\windows-control-dev.exe publication-check
 native\rust\target\debug\windows-control-dev.exe smoke-run core
 native\rust\target\debug\windows-control-dev.exe smoke-run install-rollback
 ```
 
+原生 `PrintWindow` 回退测试要求版本匹配的 `windows-control-mcp-native.exe`；debug 工作区构建必须先于这些测试。Worker 缺失或版本不匹配必须保持显式失败，不恢复进程内同步捕获。
+
 Smoke 的 `--server-bin` 必须只使用所给文件。路径缺失、不可读或不是文件时，在 MCP／夹具启动前返回原始检查错误，不自动发现其他二进制或回退 Cargo。未提供该参数时保留自动发现，Cargo 回退使用 `-j 1`。`core` 与 `win32-fixture` 在初始化的 `detail.serverVersion` 记录实际 `serverInfo.version`，不得代填客户端／工作区版本。Win32 夹具必须在服务初始化成功后创建，并新增 `initialize` 步骤；`stepCount` 保持实际步骤数。这些协议／文件检查不证明真实应用捕获、输入或会话安全。
 
 每个 smoke MCP 客户端仅持有一个短生命周期 I/O 线程和一槽命令队列。请求写入与响应等待默认使用 120000 ms 截止时间；响应行预算为 16 MiB，包含存在的分隔符，最多额外读取一个哨兵字节到行缓冲。超时、EOF、读取、JSON 或 ID 失败必须停止 transport，拒绝后续请求且不重放。错误保留 method／ID、`requestQueued`、`requestWrittenAtFailure`、清理后的 `requestWritten`、`responseReceived`、`requestOutcomeUnknown` 与清理证据。请求完整写入不证明应用已处理或预期结果生效。
 
-正常 MCP 清理断开队列，给予 250 ms 自然退出宽限；异常清理不等待宽限。保留子进程的终止／退出观测与 I/O 线程释放共用五秒观测预算，并报告保留的 `processId`；分别保留终止确认、退出查询／终止失败及线程 panic。`core` 与 `win32-fixture` 包含显式 `mcp.shutdown` 步骤，清理未观测完成时必须失败；成功路径步骤数为 11 和 13。这些证据仅覆盖保留句柄的子进程，不证明 Cargo 后代已退出。无 GUI 的受控 stdio 回归覆盖连续两次匹配回包、静默／部分行超时、EOF、错误 JSON 和错误 ID；不验证应用效果或前台／光标保持。
+正常 MCP 清理断开队列，给予 250 ms 自然退出宽限；异常清理不等待宽限。保留子进程的终止／退出观测与 I/O 线程释放共用五秒观测预算，并报告保留的 `processId`；分别保留终止确认、退出查询／终止失败及线程 panic。`core` 与 `win32-fixture` 包含显式 `mcp.shutdown` 步骤，清理未观测完成时必须失败；成功路径步骤数为 16 和 13。这些证据仅覆盖保留句柄的子进程，不证明 Cargo 后代已退出。无 GUI 的受控 stdio 回归覆盖连续两次匹配回包、静默／部分行超时、EOF、错误 JSON 和错误 ID；不验证应用效果或前台／光标保持。
 
 `win32-fixture` 在服务初始化后创建自有非激活目标及其 owned 遮挡窗口，独立检查 owner 关系、矩形包含、直接 Z 序邻居及目标进程／句柄身份。前后截图必须采用可靠、限定目标的 WGC 或显式 PrintWindow 路由，交付可解码且尺寸一致的内联 PNG，并出现夹具预期的标记颜色转换。UIA 调用确认、夹具按钮处理回执、重新读取预期 Button Name 与预期像素转换分为独立步骤；仅后续观测验证合成夹具的预期结果。报告保留路由、派发、最小化状态、前台／光标和降级元数据，不重复 PNG 数据。必须明确保留 `verificationScope="synthetic-win32-button-name-and-marker"`、`realApplicationAcceptancePerformed=false` 与 `strictSessionAcceptancePerformed=false`；夹具报告通过不证明严格会话保持或任意应用兼容性。
 
@@ -986,6 +1004,8 @@ IPC 夹具还提供标准 Win32 Edit、ListBox 和只读 Edit 控件，必须等
 
 只读拒绝帧回归必须独立解码该受控夹具前后 PNG，检查尺寸和完整 RGBA，与 Worker 帧变化标志对照。在原零变化断言之前记录 `readOnlyFrameComparison`：哈希、路由、解码尺寸／bytes、RGB 差异（通道阈值 1）及 bounds、ListBox 状态、拒绝投递与会话证据；不得重复 PNG 数据、改写原断言或将一致像素解释为变化原因／修复证明。
 
+捕获比较必须保留同一帧的 `printWindowWorker`，包括 false／未知生命周期值。测试专用 `owned-session-stage` 在既有滚动、capture-only preflight、读回、拒绝和清理步骤附近记录相邻物理光标／前台端点与会话最后输入 tick。采样不得派发输入、切换桌面、修改目标或替换严格端点断言。缺失样本保持 null；输入 tick 只是快照，不证明输入来源或连续保持。每阶段保持 `causeEstablished=false`、`strictSessionAcceptancePerformed=false`。
+
 同一记录还必须保留独立的前后采集阶段、父级／Worker 会话观测、alpha 差异和首个变化像素。`fixtureRegions` 在两次捕获相邻位置通过既有 PMv2 查询作用域读取物理 outer／控件 bounds。只有可用且不变的 outer 几何与两张解码尺寸一致、两次均为 `print-window` 才允许投影；ListBox／只读控件的窗口或客户区还要求 bounds 不变、非空且完整位于帧内。不支持路由、未知／变化几何、尺寸不符或越界区域返回投影失败和 null 计数。有效投影分别统计区域内／外的精确 RGBA、RGB 阈值 1 和 alpha 变化，并保留首个变化像素，不复制或重拍帧。`--read-only-region-fixture` 使用受控小 RGBA 帧及负屏幕坐标验证测试专用投影。变化集中于某区域不建立原因、应用处理证明，也不得提升 Provider／严格会话／应用／新鲜度验证。
 
 ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标准 Static 标签使容器自身具有相同的 `Item 02` Name，由一般 UIA `find` 独立读回。容器选择必须搜索后代并独立读回索引 `2`，同时排除容器自身与先遇到的前缀项。请求不存在的精确名称 `Item 0` 必须返回 `target_not_found`、后代范围诊断和零原语调用，选择／滚动位置不变，帧基线保持。直接解析并选择 `Item 03` 必须报告元素范围，独立读回索引 `3`；后续截图必须完成观测，但不要求像素变化。谓词回归分别检查一般子串选择器不变，以及精确匹配的大小写、空白和 Unicode。这些检查不证明真实应用的列表虚拟化或选择兼容性。
@@ -1007,7 +1027,7 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 0.10.79 受控 IPC／UIA 状态及最终 close／Worker 退出／I/O 检查通过；0.10.78 两项帧差异仍未归因。Worker 原生安全、新鲜度、真实应用及连续安全未验证 |
+| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 最终 0.10.80 IPC／UIA 状态及 close／Worker 退出／I/O 检查通过；此前 0.10.80 光标差异与 0.10.78 两项帧差异仍未归因。Worker 原生安全、新鲜度、真实应用及连续安全未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | 要求显式本机回环 CDP；受控 headless Chrome 的目标定位／PNG 检查通过；其他应用／窗口状态兼容性未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |
