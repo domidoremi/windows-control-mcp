@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.105`。
+Cargo ワークスペースのバージョン: `0.10.106`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -31,7 +31,7 @@ Cargo ワークスペースのバージョン: `0.10.105`。
 - Runtime `observe.waitFor.minChangeRatio` は閉区間 `0.0001..=1.0` 内の number でなければならず、省略時だけ `0.01` を使います。明示的な不正 type／範囲外値は、直列 workflow 内部呼出しも含め、capture、wake、native-session admission 前に `validation_failed`、`inputPath="$.minChangeRatio"`、`degradedReason="wait_min_change_ratio_invalid"` を返します。`route/captureRoute="none"`、unavailable／未完了観測、dispatch／condition verification なし、`visualChangeObserved=null` を保持します。他の condition が frame 比較を使わない場合も、値を黙って既定化／clamp してはなりません。直接 MCP 呼出しは既存の先行 schema 拒否と `validationReason` を保持し、この Runtime 分岐に入りません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
-- `target.resolve`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
+- `target.resolve`、`observe.snapshot`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
 - 侵入的操作（`executionMode="intrusive"`、`window.focus`、生 `SendInput`）は独立したゲート付き経路です。バックグラウンド経路は対象の自動アクティブ化やシステム入力注入を行ってはなりません。
 - 遮蔽された対象は WGC または明示した互換フォールバックで対象ウィンドウ自体を取得します。画面領域のピクセルを遮蔽対象の証拠として扱ってはなりません。
 - 最小化対象の既定は `report_only` で、新しいフレームを保証せず、暗黙に復帰しません。`background_wake` は非アクティブ復帰と安全な下位配置を明示的に試み、最小化状態を維持しません。通常デスクトップの復帰後取得には、復元済みの観測、`wakeForegroundPreserved=true`、降順 API の成功応答、および `wakeZOrderAtBottom=true` または既知の `false` と `wakeZOrderAboveShell=true` を必要とします。ゲート失敗／不明時は通常取得／メッセージ送信を阻止し、取得試行数をゼロとし、`PrintWindow` フォールバックを禁止します。専用非入力デスクトップの取得は下記の独立検査方針を使用し、不明セッションサンプルを保持済みと表示してはなりません。画面合成の安定待機は最大 50 ms とし、フレームの新鮮度を証明してはなりません。
@@ -138,6 +138,7 @@ Cargo ワークスペースのバージョン: `0.10.105`。
 - ページ拒否は `inputPath`、`windowRefreshApplied=false`、`nativeEventBufferDrained=false`、取得 attempt/production false、`verified=false` を保持します。符号なし整数 cursor は浮動小数へ変換せず検証し、整数値 float は native sequence index に収まる必要があります。有効 cursor は保持 buffer に合わせて補正し、未来の位置は現在末尾の空ページを返します。cached event のページ読み取りはイベントを消費せず、アプリ結果も検証しません。
 - OCR、画像照合、UIA 検索、`observe.waitFor` はキャプチャ経路、信頼性、フォールバックエラー、ウィンドウ状態、セッション観測を保持します。OCR/image の外側処理は内外の foreground/cursor サンプルを保守的に統合し、既知の `false` を優先し、それ以外の `null` は不明のまま保持します。外側の `true` で内側の不明／変化サンプルや Provider の安全でない状態を昇格してはなりません。内容の不在には `observationCompleted=true` と `observationStatus="not_found"` が必要です。対象ウィンドウの欠落、取得／復帰／認識エラー、プロパティ読み取り失敗、検索の打ち切りは不在の根拠になりません。条件一致は `conditionVerified=true`、`verified=false` を返し、原因や先行操作を検証しません。タイムアウトは `lastObservation` を保持します。同期ネイティブ Provider 呼び出しは復帰後に期限を確認し、`timeoutMs` で強制中断できません。
 - `observe.snapshot(includeFrameDiff=true)` は明示的なウィンドウハッシュまたはセッションヒントを要求します。取得とハッシュ計算は Runtime 状態の書き込みロック外で実行します。初回フレームや対象変更は基準を再設定し、取得失敗は基準を消去して `frame_capture_failed` を記録します。要求したフレーム取得の失敗はエラーを返し、更新済みのウィンドウ情報、`frameObservation`、`deltaEvents` を保持します。キャッシュ読み取りは再取得しません。失敗を含む全取得試行を `screenshotsStarted` に加算します。基準とフレーム変化は `verified=false` のままです。サイズ変更は `diff=null` を返し、画素差分を捏造しません。
+- `observe.snapshot.minimizedStrategy` は呼び出しごとに `report_only` が既定です。明示的な `background_wake` は `includeFrameDiff=true` を要求し、今回の取得に限り非アクティブのまま復元を試みます。復元はウィンドウ状態を変え、最新フレームの取得を保証しません。`frameObservation` は実際の復元、ウィンドウ状態、セッションの観測を記録します。キャッシュ読み取りでは復元しません。
 - `observe.snapshot` は `summary`、後続のセッション失効、ネイティブ UIA イベント読み取り失敗時も `evidence.frameObservation` にフレームの記録を保持します。外側のエラーは固有の経路と診断を維持します。記録済みのフレームがある場合、スナップショットの安全性にはその `backgroundSafe=true` と外側の前景、カーソル端点の維持が必要です。`dispatched=false` と `verified=false` を返します。
 - `observe.snapshot` は同じ対象で `captureRoute` が変わると、ハッシュが同じ場合も基準を再設定し、`baselineReset=true`、`baselineResetReason=capture_route_changed`、`previousCaptureRoute`、`visualChangeObserved=null` を返します。次のフレームが同じ経路なら比較を再開します。経路切り替えのテストは合成サンプルを使用し、実アプリの取得は未検証です。
 - ウィンドウ要約は `windowSummaryComplete` を返し、可視かつタイトル付きのトップレベルウィンドウに限定します。列挙失敗は以前の要約とイベントを保持します。不完全な列挙は `window_closed` の根拠になりません。以前の要約が不完全な場合、新しい項目は `window_opened` ではなく `window_observed` です。これらは列挙範囲内の所属変化であり、実際の作成や破棄を確認しません。不明な前面サンプルは取得不能/新規観測として報告し、確認済みの `active_window_changed` にしません。後続のフレーム取得はウィンドウ観測の時刻を更新しません。

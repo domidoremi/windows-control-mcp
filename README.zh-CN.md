@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.105`。
+Cargo 工作区版本：`0.10.106`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -31,7 +31,7 @@ Cargo 工作区版本：`0.10.105`。
 - Runtime `observe.waitFor.minChangeRatio` 必须为闭区间 `0.0001..=1.0` 内的数值，仅省略字段时使用 `0.01`。显式错误类型或越界数值在捕获、唤醒或 native session 准入前返回 `validation_failed`、`inputPath="$.minChangeRatio"` 和 `degradedReason="wait_min_change_ratio_invalid"`，包括串行工作流内部调用；保留 `route/captureRoute="none"`、不可用／未完成观察、无派发或条件验证及 `visualChangeObserved=null`。不得静默设默认值或夹紧参数，即使其他条件不使用帧比较。直接 MCP 请求保留原先更早的 Schema 拒绝及 `validationReason`，不进入该 Runtime 分支。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
 - `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
-- `target.resolve`、`observe.waitFor` 和 `screenshot.capture` 允许可选唤醒改变窗口状态，因此 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。`ToolRisk` 与 `_meta` 保持不变；`destructiveHint` 继续使用既有风险映射。
+- `target.resolve`、`observe.snapshot`、`observe.waitFor` 和 `screenshot.capture` 允许可选唤醒改变窗口状态，因此 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。`ToolRisk` 与 `_meta` 保持不变；`destructiveHint` 继续使用既有风险映射。
 - 侵入式动作（`executionMode="intrusive"`、`window.focus`、原始 `SendInput`）保持独立并受门控。后台路径不得自动激活目标或注入系统级输入。
 - 被遮挡窗口必须通过 WGC 或明确报告的兼容回退采集目标窗口自身画面；屏幕区域像素不得作为被遮挡目标的证据。
 - 最小化目标默认 `report_only`：不保证新帧，不隐式恢复。`background_wake` 明确尝试非激活恢复和安全底部位置，不保持最小化状态。普通桌面唤醒后的采集必须确认目标已恢复、`wakeForegroundPreserved=true`、降序 API 成功确认，以及 `wakeZOrderAtBottom=true`，或已知 `false` 且 `wakeZOrderAboveShell=true`。门控失败或未知必须阻止普通采集／消息投递，报告零次采集尝试，不得使用 `PrintWindow` 回退。自有非输入桌面采集使用下述独立检查策略，不得把未知会话样本标为保持。画面合成稳定等待最多 50 ms，不得证明帧新鲜度。
@@ -138,6 +138,7 @@ Cargo 工作区版本：`0.10.105`。
 - 分页拒绝保留 `inputPath`、`windowRefreshApplied=false`、`nativeEventBufferDrained=false`、采集 attempt／production false 和 `verified=false`。无符号整数 cursor 不经过浮点转换；整值浮点必须可由原生序列索引表示。有效 cursor 仍按保留缓冲区裁剪，未来位置返回位于当前末尾的空页。缓存事件分页不消费事件，也不验证应用结果。
 - OCR、图像匹配、UIA 搜索和 `observe.waitFor` 保留捕获路由、可靠性、回退错误、窗口状态及会话观测。OCR/image 外围保守合并内外 foreground/cursor 样本：已知 `false` 优先，其余 `null` 保持未知；外层 `true` 不得提升内层未知／变化样本或 Provider 不安全状态。内容不存在必须依据 `observationCompleted=true` 且 `observationStatus="not_found"`；窗口缺失、采集／唤醒／识别失败、属性读取失败或搜索截断不得证明内容不存在。等待条件满足时返回 `conditionVerified=true` 和 `verified=false`，仅证明观察到该条件，不验证原因或此前动作。超时保留 `lastObservation`。同步原生 Provider 调用在返回后检查截止时间，`timeoutMs` 不能强制取消该调用。
 - `observe.snapshot(includeFrameDiff=true)` 必须提供窗口哈希或会话提示。捕获和哈希计算在 Runtime 状态写锁之外执行。首帧或切换目标必须重新建立基线；捕获失败必须清除基线并记录 `frame_capture_failed`。请求的帧采集失败返回错误，并保留已刷新的窗口元数据、`frameObservation` 和 `deltaEvents`；缓存读取不重试截图。所有帧尝试（含失败）计入 `screenshotsStarted`。基线和帧变化始终保持 `verified=false`；尺寸变化返回 `diff=null`，不得伪造像素差分统计。
+- `observe.snapshot.minimizedStrategy` 每次调用默认 `report_only`。显式 `background_wake` 要求 `includeFrameDiff=true`，仅允许为本次采集尝试非激活恢复。恢复会改变窗口状态，不能保证画面新鲜度。`frameObservation` 记录实际唤醒、窗口状态和会话观测。缓存读取不会唤醒目标。
 - `observe.snapshot` 在 `evidence.frameObservation` 保留帧报告，覆盖 `summary`、后续会话过期及原生 UIA 事件读取失败。外层错误保留自身的路由和诊断。已有帧报告时，快照仅在该报告确认 `backgroundSafe=true` 且外层前台及光标端点保持时才可报告安全。快照返回 `dispatched=false` 和 `verified=false`。
 - `observe.snapshot` 在同一目标的 `captureRoute` 改变时重建基线，即使哈希相同也返回 `baselineReset=true`、`baselineResetReason=capture_route_changed`、`previousCaptureRoute` 和 `visualChangeObserved=null`。下一帧沿用新路由时恢复比较。路由切换测试使用合成样本，真实应用截图尚未验证。
 - 窗口摘要返回 `windowSummaryComplete`，范围仅限可见且有标题的顶层窗口。枚举失败保留此前摘要和事件；截断摘要不得证明 `window_closed`，此前摘要不完整时的新条目标记为 `window_observed`，不得标记为 `window_opened`。这些事件表示枚举范围内成员变化，不证明窗口实际创建或销毁。未知前台窗口采样标记为不可用/新观察，不得标记为已确认的 `active_window_changed`；后续帧捕获不得刷新此前窗口采样的时间戳。
