@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.76`。
+Cargo 工作区版本：`0.10.77`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -243,6 +243,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.77 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 新增四项真实窗口视觉等待转换验收及一项受控观察器生命周期测试。`cfg(test)` 观察器仅在真实捕获和元数据完成后读取不可变结果，限定单线程／单目标，抑制递归通知并在展开时清理。专属非激活窗口线程处理消息，两秒内确认绘制／销毁，清理等待上限三秒；在第二次成功捕获后改变夹具，不替换帧，不改变生产捕获／输入路由、Schema、目录或依赖。
+- 首次 30 秒资源门控期间可用内存从 5.33 降至 3.53 GiB，全局 Rust 构建进程两个、项目 target 进程零，未启动测试或创建验收日志，未终止无关进程。后续首次聚焦运行在 9.20 GiB、两类进程零时启动，58.74 秒后退出 101，1/5 通过。四项窗口测试失败均因新夹具把原始捕获元数据的 `route` 误读为 `captureRoute`，现已修正该断言。原始 Runtime 回执及清理在断言前完成；没有建立旧生产基线或发现新的生产缺陷。
+- 原始图像／文本存在回执在两次未匹配读取后绘制内容，第三次读取命中。独立检查的标记像素依次为 `288,288,576`；图像 score 为 `1.0`，原生 OCR 返回 `H ELLO`，去除空白后匹配 `HELLO`。两者 `matched=true`／`conditionVerified=true`，保留首次唤醒及最小化 `true→false` 端点，保持 `dispatched=false`／`verified=false`／`visualChangeObserved=null`。
+- 原始图像／文本不存在回执的前两次完整读取仍找到内容，随后所有者线程销毁窗口。第三次 Provider 读取保留原始 `target_not_found` 代码／消息，没有捕获，不建立内容不存在。末次原始失败与此前处理过的 `lastObservation` 分开；首次最小化端点仍为 true，缺失的末端点及净变化为 null，`windowStateChangeObserved=true` 和首次唤醒历史保持。两项条件及动作验证均为 false。
+- 四份原始回执独立记录操作前、后及清理后的前台 `104402658`、物理光标 `(1168,733)`、input tick `349116343` 相同。所有者线程均已 join，清理后原 HWND 不存在；窗口销毁／类注销 API 确认成功，不声称通用资源释放已验证。WGC 使用 384×292／448,512 RGBA bytes、五次清理 API 确认，成功 OCR 读取保留两次确认。唤醒位置为 `immediate_shell_predecessor`，不是绝对底部。严格持续会话安全、任意应用兼容性、持续最小化渲染及输入派发未验证。
+- 补充 CDP 诊断前的 workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 21.79 秒后退出 0（10.15 GiB、两类启动进程零）。
+- 首次完整串行工作区测试在 137.85 秒后退出 101（10.27 GiB、两类启动进程零）：core 466/467、共 534/535 项单元测试通过，包含全部五项新增视觉测试；实际 stdio lifecycle 入口通过六个用例。既有 CDP 失败键按下清理测试只记录两次请求，预期为三次。现补充结构化 Provider 错误及请求类型诊断，未改变派发逻辑。仅增诊断的聚焦检查在 11.90 秒后 1/1 通过（10.89 GiB、两类进程零）：press-key／hotkey 保留原始关闭响应错误及一／两次释放确认，`pendingReleaseCount=0`、派发 unknown、输入／动作验证 false。后续通过不归因首次少收请求，也不验证真实浏览器输入。
+
+- 最终 workspace／all-targets Clippy 在 9.08 秒后退出 0（11.00 GiB、两类启动进程零）。最终完整串行工作区测试在 106.93 秒后退出 0（10.89 GiB、两类进程零）：agent 8、core 467、dev 4、MCP 36、smoke 20，共 535 项单元测试全通过。Owned-worker 集成完成，实际 stdio 入口明确通过六项生命周期验收。最终四份真实窗口转换回执保持相同的三次读取命中／两次捕获后的终端失败、首次唤醒、独立端点观测及清理后原 HWND 不存在。此前 CDP 失败继续保留，未归因。
+- 串行 debug 工作区构建在 4.13 秒后退出 0（10.98 GiB、两类进程零）。四个实际可执行产物存在，五个工作区 artifact package ID 均为 `0.10.77`；生成的锁文件仅改变五个包版本。未构建发布包或替换已安装服务。
+- 实际 debug `workspace-check`／`publication-check` 在 2.65／0.35 秒后退出 0（11.02／11.01 GiB、两类进程零），均 `ok=true`／`issueCount=0`、catalog 35/35、跟踪内部路径为空。实际 core smoke 在 3.37 秒后退出 0（10.97 GiB、两类进程零），16/16 步骤通过，服务器版本 `0.10.77`。PID `21924` 自然退出 0、I/O 释放、无终止调用；独立查询确认不存在、项目 target 进程零。Runtime 环境前后均未设置，`RuntimeEnvironmentRestored=true`。这些检查不扩展应用兼容性或输入验证承诺；未执行远端同步或发布。
+- 完成回执记录与独立核对后，仅删除已检查为非链接的 1,359,532-byte `.codex/tmp/validation-0.10.77.log` 和包含隐藏项检查为空的 `.codex/tmp/smoke-core-0.10.77-runtime` 目录，未使用递归或 `Force`。独立查询确认两条原路径及 PID `21924` 不存在、项目 target 进程零；两份原有验收文件和四个 debug 可执行文件保留。2026-12-11 的自动审批推送拒绝继续有效，未重试。
 
 0.10.76 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
