@@ -909,13 +909,24 @@ mod imp {
         let pattern = if preferred.is_none() && let Ok(invoke) =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
         {
-            dispatch.call("InvokePattern.Invoke", true, || unsafe { invoke.Invoke() }.map_err(|e| {
+            let call = || unsafe { invoke.Invoke() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("InvokePattern.Invoke failed: {e}"),
                     "invoke",
                 )
-            }))?;
+            });
+            // Invoke may run the default action without selecting a list item.
+            if fresh_target.get("controlType").and_then(Value::as_str) == Some("ListItem")
+                && let Ok(sel) = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                }
+            {
+                out = with_selection_readback(dispatch, "InvokePattern.Invoke", "direct-target", "element",
+                    || unsafe { sel.CurrentIsSelected() }.ok().map(|state| state.as_bool()), call)?;
+            } else {
+                dispatch.call("InvokePattern.Invoke", true, call)?;
+            }
             "InvokePattern"
         } else if let Some(toggle) = if checkbox { preferred } else { get_toggle() }
         {
@@ -1256,7 +1267,7 @@ mod imp {
         match_mode: &str,
         search_scope: &str,
     ) -> Result<JsonObject, ProviderError> {
-        select_with_readback(dispatch, match_mode, search_scope,
+        with_selection_readback(dispatch, "SelectionItemPattern.Select", match_mode, search_scope,
             || unsafe { sel.CurrentIsSelected() }.ok().map(|state| state.as_bool()),
             || unsafe { sel.Select() }.map_err(|e| uia_error(
                 "intrusive_fallback_required", format!("SelectionItemPattern.Select failed: {e}"), action,
@@ -1264,15 +1275,16 @@ mod imp {
         )
     }
 
-    fn select_with_readback(
+    fn with_selection_readback(
         dispatch: &mut DispatchProgress,
+        primitive: &'static str,
         match_mode: &str,
         search_scope: &str,
         mut sample: impl FnMut() -> Option<bool>,
-        select: impl FnOnce() -> Result<(), ProviderError>,
+        operation: impl FnOnce() -> Result<(), ProviderError>,
     ) -> Result<JsonObject, ProviderError> {
         let before = sample();
-        let mut result = dispatch.call("SelectionItemPattern.Select", true, select)
+        let mut result = dispatch.call(primitive, true, operation)
             .map(|()| JsonObject::new());
         let after = sample();
         let acknowledged = result.is_ok();
@@ -1282,7 +1294,7 @@ mod imp {
         };
         payload.insert("selectionMatchMode".to_string(), json!(match_mode));
         payload.insert("selectionSearchScope".to_string(), json!(search_scope));
-        attach_selection_readback(payload, before, after, acknowledged);
+        attach_selection_readback(payload, before, after, acknowledged && primitive == "SelectionItemPattern.Select");
         result
     }
 
@@ -1538,7 +1550,7 @@ mod imp {
             for (ack, after) in [(true, Some(true)), (true, None), (false, Some(true))] {
                 let selected = std::cell::Cell::new(Some(false));
                 let result = observe_action(&JsonObject::new(), "uia-semantic", "uia_api_ack_only", |dispatch| {
-                    select_with_readback(dispatch, "direct-target", "element", || selected.get(), || {
+                    with_selection_readback(dispatch, "SelectionItemPattern.Select", "direct-target", "element", || selected.get(), || {
                         selected.set(after);
                         if ack { Ok(()) } else { Err(uia_error("intrusive_fallback_required", "unconfirmed", "invoke")) }
                     })
@@ -1560,6 +1572,20 @@ mod imp {
                 assert_eq!(out["verified"], json!(false));
                 assert_eq!(out.get("visualChangeObserved"), Some(&Value::Null));
             }
+        }
+
+        #[test]
+        fn list_item_invoke_observes_selection_without_claiming_select() {
+            let mut samples = [Some(false), Some(true)].into_iter();
+            let out = observe_action(&JsonObject::new(), "uia-semantic", "uia_api_ack_only", |dispatch| {
+                with_selection_readback(dispatch, "InvokePattern.Invoke", "direct-target", "element",
+                    || samples.next().unwrap(), || Ok(()))
+            }).unwrap();
+            assert_eq!(out["lastDispatchPrimitive"], json!("InvokePattern.Invoke"));
+            assert_eq!(out["selectionChangeObserved"], json!(true));
+            assert_eq!(out["selectionVerified"], json!(false));
+            assert_eq!(out["verified"], json!(false));
+            assert_eq!(out["verificationMethod"], json!("uia_invoke_selection_observation"));
         }
 
         #[test]

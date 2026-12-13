@@ -1439,8 +1439,11 @@ mod windows_test {
     }
 
     pub(super) fn selection_readback_fixture() {
+        let started = Instant::now();
         let before = SessionEndpoint::capture();
+        let mut previous = before;
         let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        record_session_stage("list-start", started, &mut previous);
         let resolve = |mut selectors: Value| {
             let found = good(&runtime, json!({
                 "action":"find", "sessionId":id, "windowHandleHash":hash, "selectors":selectors
@@ -1452,7 +1455,9 @@ mod windows_test {
         };
         let list = resolve(json!({"controlType":"List", "automationId":LIST_ID.to_string()}));
         let item = resolve(json!({"controlType":"ListItem", "name":"Item 03"}));
+        let click_item = resolve(json!({"controlType":"ListItem", "name":"Item 04"}));
         assert_eq!(desktop.list_state(hwnd, fixture_pid).0, -1);
+        record_session_stage("list-resolve", started, &mut previous);
         let mut results = Vec::new();
         for (selectors, text, index, changed) in [
             (&list, "Item 02", SELECTED_INDEX, Some(true)),
@@ -1473,7 +1478,23 @@ mod windows_test {
             results.push((result, index, observed, changed, step_before, step_after));
             if !expected_status { break; }
         }
+        record_session_stage("list-initial-selections", started, &mut previous);
+        let click = call(&runtime, json!({
+            "action":"interact", "sessionId":id, "windowHandleHash":hash,
+            "operation":"invoke", "selectors":click_item
+        }));
+        let clicked_index = desktop.list_state(hwnd, fixture_pid).0;
+        record_session_stage("list-invoke", started, &mut previous);
+        println!("list-invoke={} independentIndex={clicked_index}", semantic_evidence(&click));
+        let select = call(&runtime, json!({
+            "action":"interact", "sessionId":id, "windowHandleHash":hash,
+            "operation":"select", "selectors":click_item, "text":"Item 04"
+        }));
+        let selected_index = desktop.list_state(hwnd, fixture_pid).0;
+        record_session_stage("list-select", started, &mut previous);
+        println!("list-select={} independentIndex={selected_index}", semantic_evidence(&select));
         let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
+        record_session_stage("list-close", started, &mut previous);
         let mut steps_preserved = true;
         for (result, index, observed, changed, step_before, step_after) in results {
             assert_eq!(result["ok"], json!(changed.is_some()), "{}", result["error"]["code"]);
@@ -1500,6 +1521,31 @@ mod windows_test {
             }
         }
         assert!(steps_preserved, "foreground/cursor endpoints not confirmed for every selection step");
+        assert_eq!(click["ok"], json!(true), "{}", click["error"]["code"]);
+        assert_eq!(select["ok"], json!(true), "{}", select["error"]["code"]);
+        assert_eq!(clicked_index, 3);
+        assert_eq!(selected_index, 4);
+        assert_eq!(click["data"]["workerResult"]["lastDispatchPrimitive"], json!("InvokePattern.Invoke"));
+        assert_eq!(select["data"]["workerResult"]["lastDispatchPrimitive"], json!("SelectionItemPattern.Select"));
+        for (result, selected, method) in [
+            (&click, false, "uia_invoke_selection_observation"),
+            (&select, true, "uia_selection_readback"),
+        ] {
+            for receipt in [&result["data"], &result["evidence"]] {
+                assert_eq!(receipt["dispatched"], json!(true));
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(1));
+                assert_eq!(receipt["verificationMethod"], json!(method));
+                assert_eq!(receipt["itemSelectedBefore"], json!(false));
+                assert_eq!(receipt["itemSelectedAfter"], json!(selected));
+                assert_eq!(receipt["selectionChangeObserved"], json!(selected));
+                assert_eq!(receipt["selectionVerified"], json!(selected));
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
+                assert_eq!(receipt["verified"], json!(false));
+                assert_eq!(receipt["foregroundPreserved"], json!(true));
+                assert_eq!(receipt["cursorPreserved"], json!(true));
+            }
+        }
         assert_eq!(endpoints, (Some(true), Some(true)));
     }
 
