@@ -382,6 +382,11 @@ fn owned_last_operation_retains_native_stages_and_cleanup_without_pixels() {
         "captureFrameByteCount": 24, "captureFrameByteBudget": 16,
         "overBudgetFrameAllocationAttempted": false, "captureStage": "frame_budget",
         "wgcRuntimeLifetime": null, "wgcCleanup": { "apiAcknowledged": false },
+        "printWindowWorker": {
+            "workerRequestSubmitted": true, "frameProduced": null,
+            "workerExitObserved": false, "ioCompleted": null,
+            "resourceReleaseVerified": false,
+        },
         "wgcCleanupFailed": true, "dpiContextRestored": false,
         "workerCleanup": { "workerExitObserved": true, "workerIoReleased": false },
         "workerCleanupFailure": { "errorCode": "timeout" },

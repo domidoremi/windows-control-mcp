@@ -106,6 +106,7 @@ pub(crate) fn copy_native_capture_evidence(
         "captureFrameByteCount", "captureFrameByteBudget",
         "overBudgetFrameAllocationAttempted", "printWindowFallbackAttempted",
         "captureFrameReadbackCompleted", "captureOutputDelivered",
+        "printWindowWorker",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -351,6 +352,7 @@ mod imp {
         source_dimensions: (u32, u32),
         rgba: Vec<u8>,
         all_black: bool,
+        worker: Option<JsonObject>,
     }
 
     /// In-memory RGBA frame captured from a background window via WGC+D3D11 or PrintWindow.
@@ -373,6 +375,7 @@ mod imp {
         pub(crate) minimized_strategy: MinimizedStrategy,
         pub(crate) window_wake: Option<BackgroundWakeOutcome>,
         pub(crate) print_window_source_dimensions: Option<(u32, u32)>,
+        pub(crate) print_window_worker: Option<JsonObject>,
         pub(crate) frame_byte_budget: Option<FrameByteBudget>,
     }
 
@@ -395,6 +398,9 @@ mod imp {
             evidence.insert("intrusiveFallbackRequired".to_string(), json!(false));
             if let Some(source) = self.print_window_source_dimensions {
                 attach_print_window_source_dimensions(&mut evidence, source, (self.width, self.height));
+            }
+            if let Some(worker) = &self.print_window_worker {
+                evidence.insert("printWindowWorker".to_string(), json!(worker));
             }
             attach_capture_context(
                 &mut evidence,
@@ -427,6 +433,19 @@ mod imp {
         evidence.insert("captureFrameDimensions".to_string(), json!({ "width": width, "height": height }));
         evidence.insert("captureFrameByteCount".to_string(), json!(byte_count));
         evidence.insert("captureFrameByteBudget".to_string(), json!(frame_budget.map(FrameByteBudget::max_bytes)));
+        evidence
+    }
+
+    fn print_window_frame_evidence(
+        frame: &PrintWindowFrame, delivered: bool, frame_budget: FrameByteBudget,
+    ) -> JsonObject {
+        let mut evidence = completed_frame_evidence(
+            frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, delivered,
+            Some(frame_budget),
+        );
+        if let Some(worker) = &frame.worker {
+            evidence.insert("printWindowWorker".to_string(), json!(worker));
+        }
         evidence
     }
 
@@ -538,6 +557,37 @@ mod imp {
     }
 
     fn capture_via_print_window_rgba(
+        hwnd: HWND, frame_budget: FrameByteBudget,
+    ) -> Result<Option<PrintWindowFrame>, ProviderError> {
+        let captured = crate::providers::print_window_worker::capture(hwnd, frame_budget)?;
+        let frame = captured.frame;
+        let analysis = analyze_frame_reliability(&frame.rgba, frame.width, frame.height);
+        Ok(Some(PrintWindowFrame {
+            bounds: NormalizedBounds {
+                left: frame.left, top: frame.top, width: frame.width, height: frame.height,
+                negative_origin: frame.left < 0 || frame.top < 0, empty: false,
+            },
+            source_dimensions: (frame.source_width, frame.source_height),
+            rgba: frame.rgba, all_black: analysis.all_black,
+            worker: Some(captured.evidence),
+        }))
+    }
+
+    pub(crate) fn serve_print_window_worker(args: &[String]) -> Result<(), ProviderError> {
+        crate::providers::print_window_worker::serve(args, |hwnd, budget| {
+            capture_via_print_window_rgba_direct(hwnd, budget).map(|frame| {
+                frame.map(|frame| crate::providers::print_window_worker::CapturedFrame {
+                    width: frame.bounds.width, height: frame.bounds.height,
+                    left: frame.bounds.left, top: frame.bounds.top,
+                    source_width: frame.source_dimensions.0,
+                    source_height: frame.source_dimensions.1,
+                    all_black: frame.all_black, rgba: frame.rgba,
+                })
+            })
+        })
+    }
+
+    fn capture_via_print_window_rgba_direct(
         hwnd: HWND, frame_budget: FrameByteBudget,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         finish_print_window_dpi_scope(dpi::with_per_monitor_v2_observed(|| {
@@ -670,7 +720,9 @@ mod imp {
         let source_dimensions = (width, height);
         let rgba = bgra_to_physical_rgba(src, source_dimensions, (bounds.width, bounds.height));
         let analysis = analyze_frame_reliability(&rgba, bounds.width, bounds.height);
-        Ok(Some(PrintWindowFrame { bounds, source_dimensions, rgba, all_black: analysis.all_black }))
+        Ok(Some(PrintWindowFrame {
+            bounds, source_dimensions, rgba, all_black: analysis.all_black, worker: None,
+        }))
     }
 
     /// Capture an in-memory RGBA frame from a background window without writing a PNG file.
@@ -884,6 +936,7 @@ mod imp {
                         minimized_strategy: MinimizedStrategy::ReportOnly,
                         window_wake: None,
                         print_window_source_dimensions: None,
+                        print_window_worker: None,
                         frame_byte_budget: Some(frame_budget),
                     });
                 }
@@ -921,14 +974,12 @@ mod imp {
                 minimized_strategy: MinimizedStrategy::ReportOnly,
                 window_wake: None,
                 print_window_source_dimensions: Some(frame.source_dimensions),
+                print_window_worker: frame.worker,
                 frame_byte_budget: Some(frame_budget),
             }),
             other => {
                 let progress = match &other {
-                    Ok(Some(frame)) => Some(completed_frame_evidence(
-                        frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, false,
-                        Some(frame_budget),
-                    )),
+                    Ok(Some(frame)) => Some(print_window_frame_evidence(frame, false, frame_budget)),
                     Ok(None) => Some(JsonObject::from_iter([
                         ("captureProduced".to_string(), json!(false)),
                         ("captureFrameReadbackCompleted".to_string(), json!(false)),
@@ -1046,10 +1097,7 @@ mod imp {
         let (pw_ok, pw_black, captured_bounds, source_dimensions, capture_progress) = if let Some(frame) = print_frame {
             write_rgba_png(output_path, frame.bounds.width, frame.bounds.height, &frame.rgba)
                 .map_err(|mut error| {
-                    error.payload.extend(completed_frame_evidence(
-                        frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, false,
-                        Some(frame_budget),
-                    ));
+                    error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
                     error.payload.insert("route".to_string(), json!("print-window"));
                     error.payload.insert("captureStage".to_string(), json!("output_write"));
                     error.payload.insert("wgcError".to_string(), json!(wgc_error));
@@ -1067,10 +1115,7 @@ mod imp {
                 })?;
             (
                 true, frame.all_black, frame.bounds, Some(frame.source_dimensions),
-                completed_frame_evidence(
-                    frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, true,
-                    Some(frame_budget),
-                ),
+                print_window_frame_evidence(&frame, true, frame_budget),
             )
         } else {
             let mut progress = JsonObject::new();
@@ -1764,6 +1809,8 @@ pub use imp::{
 
 #[cfg(windows)]
 pub(crate) use imp::capture_window_rgba_with_budget;
+#[cfg(windows)]
+pub(crate) use imp::serve_print_window_worker;
 
 #[cfg(not(windows))]
 pub fn screenshot_capture(
@@ -1804,6 +1851,10 @@ mod evidence_tests {
             "overBudgetFrameAllocationAttempted": false,
             "captureStage": "frame_budget", "wgcRuntimeLifetime": null,
             "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+            "printWindowWorker": {
+                "workerRequestSubmitted": true, "frameProduced": null,
+                "resourceReleaseVerified": false, "desktop": { "bindingVerified": false },
+            },
             "wgcCleanupFailed": true, "dpiContextRestored": null,
             "backgroundSafe": false, "foregroundPreserved": null, "cursorPreserved": false,
             "sessionObservationReason": "worker_sample",
@@ -1820,6 +1871,7 @@ mod evidence_tests {
             "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
             "overBudgetFrameAllocationAttempted", "captureStage", "wgcRuntimeLifetime",
             "wgcCleanup", "wgcCleanupFailed", "dpiContextRestored",
+            "printWindowWorker",
         ] {
             assert_eq!(destination.get(key), source.get(key), "{key}");
         }
@@ -1903,6 +1955,7 @@ mod evidence_tests {
             window_minimized_before: None, window_minimized_after: None,
             minimized_strategy: MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None,
+            print_window_worker: None,
             frame_byte_budget: None,
         };
         let evidence = frame.capture_evidence();

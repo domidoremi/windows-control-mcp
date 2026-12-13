@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -12,7 +14,8 @@ use windows::Win32::UI::HiDpi::{
     LogicalToPhysicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowInfo, HWND_BOTTOM,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowInfo, HWND_BOTTOM,
+    MSG, PM_REMOVE, PeekMessageW,
     IsIconic, RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     ShowWindow, UnregisterClassW, WINDOWINFO, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
     WNDPROC, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
@@ -135,10 +138,33 @@ impl Drop for PrintFixtureDpi {
     }
 }
 
-struct PrintFixtureWindow(HWND);
+struct PrintFixtureWindow(HWND, Arc<AtomicBool>, Option<std::thread::JoinHandle<bool>>);
+
+static PENDING_PRINT_FIXTURE: Mutex<Option<std::thread::JoinHandle<bool>>> = Mutex::new(None);
+
 impl Drop for PrintFixtureWindow {
     fn drop(&mut self) {
-        let _ = unsafe { DestroyWindow(self.0) };
+        self.1.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.2.as_ref().is_some_and(|thread| !thread.is_finished())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Some(thread) = self.2.take() else { return; };
+        if thread.is_finished() {
+            let destroyed = thread.join().unwrap_or(false);
+            eprintln!("print-fixture-cleanup joined=true destroyAcknowledged={destroyed}");
+            if !std::thread::panicking() {
+                assert!(destroyed, "Print fixture owner-thread destruction must complete.");
+            }
+        } else {
+            *PENDING_PRINT_FIXTURE.lock().unwrap() = Some(thread);
+            eprintln!("print-fixture-cleanup joined=false pendingThreadRetained=true");
+            if !std::thread::panicking() {
+                panic!("Print fixture owner thread did not finish; it remains retained.");
+            }
+        }
     }
 }
 
@@ -178,6 +204,13 @@ fn print_fixture_with_proc(
     RECT,
     NormalizedBounds,
 ) {
+    {
+        let mut pending = PENDING_PRINT_FIXTURE.lock().unwrap();
+        if pending.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+            assert!(pending.take().unwrap().join().unwrap());
+        }
+        assert!(pending.is_none(), "Do not create another fixture while owner-thread cleanup is pending.");
+    }
     let _creation = PrintFixtureDpi::enter(context);
     let class_name: Vec<u16> = format!("WcmPrintGeometry_{}\0", crate::result::trace_id())
         .encode_utf16()
@@ -189,40 +222,47 @@ fn print_fixture_with_proc(
     };
     assert_ne!(unsafe { RegisterClassW(&class) }, 0);
     let class = PrintFixtureClass(class_name);
-    let window = PrintFixtureWindow(
-        unsafe {
+    let owner_class = class.0.clone();
+    let owner_context = context.0 as isize;
+    let stop = Arc::new(AtomicBool::new(false));
+    let owner_stop = Arc::clone(&stop);
+    let (ready, receive) = std::sync::mpsc::sync_channel(1);
+    let owner = std::thread::spawn(move || {
+        let _creation = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT(owner_context as *mut std::ffi::c_void));
+        let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                PCWSTR(class.0.as_ptr()),
-                PCWSTR::null(),
-                WS_OVERLAPPEDWINDOW,
-                100,
-                100,
-                400,
-                300,
-                None,
-                None,
-                None,
-                None,
+                WS_EX_NOACTIVATE, PCWSTR(owner_class.as_ptr()), PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, None, None, None, None,
             )
+        }.unwrap();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ).unwrap();
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = UpdateWindow(hwnd);
         }
-        .unwrap(),
-    );
-    unsafe {
-        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            window.0,
-            Some(HWND_BOTTOM),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .unwrap();
-        let _ = InvalidateRect(Some(window.0), None, true);
-        let _ = UpdateWindow(window.0);
-    }
+        ready.send(hwnd.0 as isize).unwrap();
+        while !owner_stop.load(Ordering::Acquire) {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        unsafe { DestroyWindow(hwnd) }.is_ok()
+    });
+    let raw = match receive.recv_timeout(Duration::from_secs(3)) {
+        Ok(raw) => raw,
+        Err(error) => {
+            stop.store(true, Ordering::Release);
+            *PENDING_PRINT_FIXTURE.lock().unwrap() = Some(owner);
+            panic!("Print fixture startup failed; owner thread retained: {error}");
+        }
+    };
+    let window = PrintFixtureWindow(HWND(raw as *mut std::ffi::c_void), stop, Some(owner));
     std::thread::sleep(Duration::from_millis(120));
     let _query = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut info = WINDOWINFO {
@@ -1113,6 +1153,27 @@ fn print_native_geometry(hwnd: HWND) -> serde_json::Value {
     })
 }
 
+fn assert_print_worker_completed(evidence: &JsonObject) {
+    let worker = &evidence["printWindowWorker"];
+    for key in [
+        "workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+        "workerExitObserved", "ioCompleted", "ipcHandlesReleased",
+    ] {
+        assert_eq!(worker[key], json!(true), "printWindowWorker.{key}");
+    }
+    for key in [
+        "workerTerminationAttempted", "cleanupPending", "pendingProcessRetained",
+        "resourceReleaseVerified", "dispatched", "verified", "systemInputDispatched",
+    ] {
+        assert_eq!(worker[key], json!(false), "printWindowWorker.{key}");
+    }
+    let desktop = &worker["desktop"];
+    assert_eq!(desktop["bindingVerified"], json!(true));
+    assert_eq!(desktop["cleanupCompleted"], json!(true));
+    assert_eq!(desktop["desktopSwitchAttempted"], json!(false));
+    assert_eq!(desktop["threadDesktopName"], desktop["expectedDesktopName"]);
+}
+
 #[test]
 fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
     for target_context in [
@@ -1167,6 +1228,7 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
             );
             record_print_session(before, &mut evidence);
             let frame = result.unwrap();
+            assert_print_worker_completed(&evidence);
             assert_eq!(
                 evidence["printWindowSourceDimensions"]["width"],
                 evidence["nativeGeometry"]["outer"]["width"]
@@ -2014,6 +2076,7 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
             (outcome.width, outcome.height),
         );
         record_print_session(before, &mut evidence);
+        assert_print_worker_completed(&evidence);
         assert_eq!(outcome.route, "print-window");
         for key in [
             "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
@@ -2146,6 +2209,7 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
 
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let frame = PrintWindowFrame {
+        worker: None,
         bounds,
         source_dimensions: (1, 1),
         rgba: [1, 2, 3, 255].repeat(4),

@@ -39,6 +39,12 @@ pub fn run_owned_desktop_worker(desktop: &str, job: &str) -> Result<(), provider
     providers::isolated_desktop::serve_worker(desktop, job)
 }
 
+/// Internal, single-request PrintWindow process. It has no MCP or network listener.
+#[cfg(windows)]
+pub fn run_print_window_capture_worker(args: &[String]) -> Result<(), providers::ProviderError> {
+    providers::screenshot::serve_print_window_worker(args)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

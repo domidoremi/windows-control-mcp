@@ -4,6 +4,14 @@ use std::io;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some("--print-window-capture-worker") {
+        if let Err(err) = wcm_core::run_print_window_capture_worker(&args[1..]) {
+            eprintln!("PrintWindow capture worker failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--owned-desktop-worker") {
         if args.len() != 3 {
             eprintln!("Owned desktop worker requires desktop and job names.");

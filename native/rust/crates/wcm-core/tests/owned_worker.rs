@@ -165,6 +165,34 @@ mod windows_test {
         }
     }
 
+    fn session_stage_observation(
+        stage: &str, elapsed_ms: u128, before: SessionEndpoint, after: SessionEndpoint,
+    ) -> Value {
+        json!({
+            "stage":stage,"elapsedMs":elapsed_ms,
+            "foregroundBefore":before.foreground,"foregroundAfter":after.foreground,
+            "cursorBefore":before.cursor,"cursorAfter":after.cursor,
+            "foregroundPreserved":before.foreground.zip(after.foreground).map(|(a,b)| a == b),
+            "cursorPreserved":before.cursor.zip(after.cursor).map(|(a,b)| a == b),
+            "lastInputTickBefore":before.input_tick,"lastInputTickAfter":after.input_tick,
+            "lastInputTickChanged":before.input_tick.zip(after.input_tick).map(|(a,b)| a != b),
+            "lastInputTickObservationScope":"session_snapshot_not_input_origin_or_continuity",
+            "cursorCoordinateUnits":"physical_pixels","cursorSamplingApi":"GetPhysicalCursorPos",
+            "cursorSampleDpiAwareness":"per_monitor_v2",
+            "observationScope":"adjacent_read_only_fixture_session_endpoints",
+            "samplingInputDispatched":false,"samplingDesktopSwitchAttempted":false,
+            "causeEstablished":false,"strictSessionAcceptancePerformed":false,
+        })
+    }
+
+    fn record_session_stage(stage: &str, started: Instant, previous: &mut SessionEndpoint) {
+        let after = SessionEndpoint::capture();
+        println!("owned-session-stage={}", session_stage_observation(
+            stage, started.elapsed().as_millis(), *previous, after,
+        ));
+        *previous = after;
+    }
+
     fn capture_observation(parent: &Value) -> Value {
         let native = &parent["workerResult"];
         let mut capture = serde_json::Map::new();
@@ -187,6 +215,7 @@ mod windows_test {
             "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
             "captureOutputDelivered", "printWindowFallbackAttempted", "captureFrameDimensions",
             "captureFrameByteCount", "captureFrameByteBudget", "captureStage", "wgcError", "wgcCleanup",
+            "printWindowWorker",
             "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
         ] {
             capture.insert(key.to_string(), native[key].clone());
@@ -570,6 +599,8 @@ mod windows_test {
             "observationStatus":"no_change_observed","verified":false,
             "backgroundSafe":false,"workerBackgroundSafe":false,
             "workerResult":{"frameHash":"unchanged-synthetic-hash","captureReliable":true,
+                "printWindowWorker":{"workerObservationScope":"current_request",
+                    "workerRequestSubmitted":true,"workerExitObserved":true,"resourceReleaseVerified":false},
                 "sessionObservationReason":"synthetic-unavailable"}
         }});
         let before = DecodedRgba {
@@ -583,7 +614,25 @@ mod windows_test {
         assert_eq!(unchanged["beforeCapture"]["workerForegroundPreserved"], Value::Null);
         assert_eq!(unchanged["beforeCapture"]["workerBackgroundSafe"], json!(false));
         assert_eq!(unchanged["afterCapture"]["providerVerified"], json!(false));
+        assert_eq!(
+            unchanged["afterCapture"]["printWindowWorker"],
+            result["data"]["workerResult"]["printWindowWorker"],
+        );
         assert_eq!(unchanged["strictSessionAcceptancePerformed"], json!(false));
+        let endpoint = SessionEndpoint {
+            foreground: Some(1), cursor: Some((-100, 20)), input_tick: Some(7),
+        };
+        let changed_endpoint = SessionEndpoint { cursor: Some((-100, 19)), ..endpoint };
+        let stage = session_stage_observation("capture_only_preflight", 12, endpoint, changed_endpoint);
+        assert_eq!(stage["cursorPreserved"], json!(false));
+        assert_eq!(stage["foregroundPreserved"], json!(true));
+        assert_eq!(stage["lastInputTickChanged"], json!(false));
+        assert_eq!(stage["causeEstablished"], json!(false));
+        assert_eq!(stage["strictSessionAcceptancePerformed"], json!(false));
+        let unknown_stage = session_stage_observation("unavailable", 13, endpoint, SessionEndpoint::default());
+        for key in ["cursorPreserved", "foregroundPreserved", "lastInputTickChanged"] {
+            assert_eq!(unknown_stage[key], Value::Null, "{key}");
+        }
 
         let rgb = DecodedRgba {
             width: 2, height: 1, rgba: vec![0, 255, 0, 255, 255, 0, 0, 255],
@@ -1182,6 +1231,8 @@ mod windows_test {
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
         assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
         let cursor_before = sample_physical_cursor();
+        let session_trace_started = Instant::now();
+        let mut session_trace_previous = SessionEndpoint::capture();
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1305,6 +1356,33 @@ mod windows_test {
             assert_eq!(first["data"].get(key), Some(native), "{key}");
             assert_eq!(first["evidence"].get(key), Some(native), "{key}");
             assert_eq!(first_inspected["data"]["lastOperation"].get(key), Some(native), "{key}");
+        }
+        if first["data"]["workerResult"]["captureRoute"] == json!("print-window") {
+            let worker = first["data"]["workerResult"].get("printWindowWorker").unwrap();
+            assert_eq!(first["data"].get("printWindowWorker"), Some(worker));
+            assert_eq!(first["evidence"].get("printWindowWorker"), Some(worker));
+            assert_eq!(
+                first_inspected["data"]["lastOperation"].get("printWindowWorker"),
+                Some(worker),
+            );
+            for key in [
+                "workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+                "workerExitObserved", "ioCompleted", "ipcHandlesReleased",
+            ] {
+                assert_eq!(worker[key], json!(true), "printWindowWorker.{key}");
+            }
+            for key in [
+                "workerTerminationAttempted", "cleanupPending", "pendingProcessRetained",
+                "resourceReleaseVerified", "dispatched", "verified", "systemInputDispatched",
+            ] {
+                assert_eq!(worker[key], json!(false), "printWindowWorker.{key}");
+            }
+            let worker_desktop = &worker["desktop"];
+            assert_eq!(worker_desktop["bindingVerified"], json!(true));
+            assert_eq!(worker_desktop["cleanupCompleted"], json!(true));
+            assert_eq!(worker_desktop["desktopSwitchAttempted"], json!(false));
+            assert_eq!(worker_desktop["expectedDesktopName"], created["data"]["desktopName"]);
+            assert_eq!(worker_desktop["threadDesktopName"], created["data"]["desktopName"]);
         }
         assert!(!first_inspected["data"]["lastOperation"].as_object().unwrap().contains_key("workerResult"));
         assert!(!first_inspected["data"]["lastOperation"].as_object().unwrap().contains_key("pngBase64"));
@@ -1958,6 +2036,7 @@ mod windows_test {
             json!(false),
             "Missing-selection rejection changed the controlled frame: {missing_selection_frame_comparison}",
         );
+        record_session_stage("before_scroll", session_trace_started, &mut session_trace_previous);
         let scrolled = good(
             &runtime,
             json!({
@@ -1965,6 +2044,7 @@ mod windows_test {
                 "operation":"scroll","selectors":list_selectors,"direction":"down","units":2
             }),
         );
+        record_session_stage("after_scroll_reply", session_trace_started, &mut session_trace_previous);
         assert_eq!(scrolled["data"]["dispatched"], json!(true));
         assert_eq!(scrolled["data"]["verified"], json!(false));
         let scroll_after = desktop.list_state(hwnd, fixture_pid);
@@ -1974,20 +2054,26 @@ mod windows_test {
         );
         assert_eq!(scroll_after.0, SELECTED_INDEX);
 
+        record_session_stage("after_scroll_state_readback", session_trace_started, &mut session_trace_previous);
         desktop.prepare_frame(hwnd);
+        record_session_stage("after_semantic_frame_prepare", session_trace_started, &mut session_trace_previous);
         let semantic_frame = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
+        record_session_stage("after_semantic_capture_reply", session_trace_started, &mut session_trace_previous);
         assert_eq!(semantic_frame["data"]["visualChangeObserved"], json!(true));
         let semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        record_session_stage("after_semantic_geometry_readback", session_trace_started, &mut session_trace_previous);
         // Check the prior operation's frame before any read-only rejection.
         // Both the preflight and the later rejection retain exact whole-frame equality.
         let read_only_preflight = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
+        record_session_stage("after_capture_only_preflight_reply", session_trace_started, &mut session_trace_previous);
         let read_only_preflight_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        record_session_stage("after_preflight_geometry_readback", session_trace_started, &mut session_trace_previous);
         let semantic_preflight_pixels = decode_frame(&semantic_frame);
         let read_only_preflight_pixels = decode_frame(&read_only_preflight);
         let mut read_only_preflight_comparison = capture_frame_comparison(
@@ -2017,6 +2103,7 @@ mod windows_test {
         let read_only_baseline_geometry = read_only_preflight_geometry;
         let read_only_before = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
         assert_eq!(read_only_before, READ_ONLY_VALUE);
+        record_session_stage("before_read_only_rejection", session_trace_started, &mut session_trace_previous);
         let read_only_failure = call(
             &runtime,
             json!({
@@ -2025,6 +2112,7 @@ mod windows_test {
                 "selectors":{"controlType":"Edit","automationId":READ_ONLY_ID.to_string()}
             }),
         );
+        record_session_stage("after_read_only_rejection_reply", session_trace_started, &mut session_trace_previous);
         assert_eq!(read_only_failure["ok"], json!(false));
         assert_eq!(
             read_only_failure["error"]["code"],
@@ -2041,6 +2129,7 @@ mod windows_test {
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
+        record_session_stage("after_read_only_capture_reply", session_trace_started, &mut session_trace_previous);
         let failed_semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let read_only_baseline_pixels = decode_frame(&read_only_baseline);
         let failed_semantic_pixels = decode_frame(&failed_semantic_stable);
@@ -2131,8 +2220,11 @@ mod windows_test {
             json!(true)
         );
         assert!(direct_selection_frame["data"]["visualChangeObserved"].is_boolean());
+        record_session_stage("before_cleanup", session_trace_started, &mut session_trace_previous);
         desktop.close();
+        record_session_stage("after_fixture_desktop_handle_close", session_trace_started, &mut session_trace_previous);
         let closed = good(&runtime, json!({"action":"close","sessionId":id}));
+        record_session_stage("after_owned_session_close", session_trace_started, &mut session_trace_previous);
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
         assert_eq!(
@@ -2309,6 +2401,8 @@ mod windows_test {
         acceptance["cursorSampleDpiAwareness"] = json!("per_monitor_v2");
         acceptance["cursorSamplingApi"] = json!("GetPhysicalCursorPos");
         acceptance["stableFrameComparison"] = stable_frame_comparison;
+        acceptance["printWindowWorker"] =
+            second["data"]["workerResult"]["printWindowWorker"].clone();
         println!("owned-worker-ipc-acceptance={acceptance}");
         assert_eq!(foreground_before, foreground_after);
         assert_eq!(

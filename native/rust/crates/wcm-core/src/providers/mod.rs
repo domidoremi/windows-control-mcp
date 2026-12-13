@@ -15,6 +15,8 @@ pub(crate) mod isolated_desktop;
 pub mod maa;
 pub mod ocr;
 pub mod screenshot;
+#[cfg(windows)]
+pub(crate) mod print_window_worker;
 pub mod uia;
 pub(crate) mod uia_events;
 pub mod vision;

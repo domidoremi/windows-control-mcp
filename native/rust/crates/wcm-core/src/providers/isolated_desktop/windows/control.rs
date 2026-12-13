@@ -1479,6 +1479,11 @@ mod tests {
                 "printWindowResampled": false, "wgcError": "controlled_wgc_failure",
                 "wgcRuntimeLifetime": null,
                 "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+                "printWindowWorker": {
+                    "workerRequestSubmitted": true, "frameProduced": null,
+                    "workerExitObserved": false, "ioCompleted": null,
+                    "resourceReleaseVerified": false,
+                },
                 "wgcCleanupFailed": true, "degradedReason": "controlled_failure",
                 "intrusiveFallbackRequired": false, "backgroundSafe": false,
                 "foregroundPreserved": null, "cursorPreserved": false,
@@ -1525,6 +1530,7 @@ mod tests {
                 "captureDimensionLimit", "dpiContextRestored", "dpiContextError",
                 "printWindowFrameProduced", "printWindowSourceDimensions", "printWindowNativeBounds",
                 "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
+                "printWindowWorker",
                 "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
                 "minimizedWakeApplied", "visualChangeObserved",
                 "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
@@ -1664,6 +1670,7 @@ mod tests {
             minimized_strategy: MinimizedStrategy::ReportOnly,
             window_wake: None,
             print_window_source_dimensions: None,
+            print_window_worker: None,
             frame_byte_budget: None,
         }
     }
