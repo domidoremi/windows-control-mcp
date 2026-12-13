@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.72`。
+Cargo ワークスペースのバージョン: `0.10.73`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -27,6 +27,7 @@ Cargo ワークスペースのバージョン: `0.10.72`。
 - PNG 画像 template は decode 後 alpha ≥128 の pixel を一つ以上含まなければなりません。空の matching mask は target capture／最小化 wake 前に `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"` を返し、入力 source 処理を保持、`captureRoute="none"`、`observationCompleted=false` とします。存在／不存在 wait は `matched=false`、`conditionVerified=false`、`verified=false` を保持し、無効 template で `image_absent` を確定してはなりません。制約は template validation のみに属し、共有 PNG decoder を変更せず、入力を許可せず、session 保持を検証しません。
 - PNG テンプレート照合は `alpha < 128` の pixel を除外し、粗候補を正確な score の高速化にのみ使用します。Exact な満点一致は直ちに完了し、同 score の位置順序は保証しません。非満点一致または `target_not_found` を返すには、比較予算内で選択領域の全合法整数 pixel 起点を処理しなければなりません。粗格子、疎な score、上位八候補で不存在や全体の最高 score を確定してはなりません。画像観測は成功・失敗とも `dispatched=false`、`verified=false`、`visualChangeObserved=null` を返し、入力送出、frame change の確定、操作結果の検証を行いません。
 - Direct、coarse、refinement、exact の全段階は固定 50,000,000 回の sample-pixel 比較予算を共有し、誤差枝刈り前の比較も計数します。一単位は mask に含む template pixel（`alpha >= 128`）と frame pixel の RGB 三 channel の比較です。解析／待機結果の `imageMatch` は `attempted`、`completed`、`sampleComparisons`、`sampleComparisonBudget`、`budgetExceeded`、`phase`、`bestCandidateScore`、`budgetScope` を保持します。枯渇は `budget_exceeded`、`degradedReason="image_match_budget_exceeded"`、未完了観測を返し、target cache、`image_absent` 検証、入力送出、侵入型 fallback を行ってはなりません。保持した候補 score は閾値を満たす観測済み exact score であり、完了した全体結果ではありません。Capture、wake、状態、false／unknown session evidence を維持し、既存 capture 劣化理由は別の `captureDegradedReason` に保持します。復旧は `query.region` の縮小、識別性の高い template、必要に応じた `minScore` の引き上げです。この予算は capture、PNG decode、mask preparation を含まず、呼出し全体の時間・process memory 上限でもありません。
+- Image `target.resolve` の `degradedReason="minimized_no_frame"` は capture failure、dispatch なし、unavailable 観測を保持しなければなりません。`nextAction` は `report_only` と明示 `query.minimizedStrategy=background_wake` を示し、復元は window state を変更し新 frame を保証しないと記述し、互換 semantic API または別途承認した isolation を提示します。`minScore` を下げて欠落 frame を生成できるとしてはなりません。助言自体は wake、input、intrusive fallback を起動してはなりません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
 - `target.resolve`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
@@ -239,6 +240,18 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.73 作業記録：
+
+- Image 解決は `minimized_no_frame` に限って欠落 frame の復旧助言を選びます。不変の `report_only` default、明示非激活 wake、window state 変更、新 frame 非保証、互換 semantic／別途承認した isolation を示します。閾値変更で欠落 frame を生成できません。変更は image 解決助言と回帰断言のみ；capture／input route、wait 助言、schema、tool count、依存は不変です。
+- 旧 0.10.72 native baseline は 24.15 秒後に終了 101（空き 9.05 GiB、build／project-target process 零）、0/1 合格。欠落 frame の助言は “lower minScore if needed” のままで、明示 wake policy を含みませんでした。Report-only receipt は `provider_unavailable`、`minimized_no_frame`、`route/captureRoute="none"`、capture／dispatch／wake なし、最小化 `true→true` を保持。後の同じ fixture の明示 wake は最小化を `false` に変えてから未完了予算 error を返しました。最終助言断言の失敗は、その state change を取り消しません。
+- 最終 workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 35.78 秒後に終了 0（8.73 GiB、両開始 count 零）。完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 206.08 秒後に終了 0（8.11 GiB、両 count 零）：core 446/446、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。Owned-worker は完了し、実 MCP stdio lifecycle は六 case 合格を報告しました。
+- 最終実自有 window report-only receipt は元の `provider_unavailable`／`minimized_no_frame`、unavailable／未完了観測、`dispatched=false`、`verified=false`、`visualChangeObserved=null`、`imageMatch`／返却 target なし、不変の最小化を保持しました。新助言は明示 wake parameter、state change、新 frame 非保証を示します。後の明示 wake は `true→false`、`wgc-d3d11`、50,000,000 比較、`budget_exceeded` を保持し、input dispatch／不存在検証を行いません。
+- Image fixture の記録端点から清理後まで foreground `104402658`、物理 cursor `(1168,733)`、input tick `349116343` は同値で、独立 lookup は HWND 不在を確認しました。WGC は 384×292／448,512 RGBA bytes と五 cleanup API 確認、`resourceReleaseVerified=false` を保持。Frame freshness、継続 session 安全、実アプリ受け入れは未検証です。
+- 不変の owned-worker stable、recovery、欠落選択、read-only PNG pair は同一 hash、RGB／alpha 変更零を保持しました。Worker exit／I/O release を観測し、PrintWindow fallback は元 WGC error、unknown Worker session 端点、`backgroundSafe=false`、Provider `verified=false` を保持。Fixture 合格は歴史的な受け入れ失敗を帰因／修復しません。
+- 直列 debug build は 6.31 秒後に終了 0（8.25 GiB、両 count 零）、四実 executable と五 `0.10.73` Cargo package ID を確認しました。実 `workspace-check`／`publication-check` は 0.74／0.72 秒後に終了 0（8.98／8.27 GiB、両 count 零）、各 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。Lockfile は五 workspace package version だけ変更しました。
+- 最初の core-smoke preflight は空き 8.87 GiB、build process 一つ／project-target 零で startup を阻止し、runtime directory／child を作成せず process を終了させませんでした。Build 終了後、実 core smoke は 7.17 秒で 14/14 steps 合格（7.55 GiB、両 count 零）、server version `0.10.73`。PID `60692` は termination なしで自然終了 0、I/O release、独立 lookup は不在／project-target process 零を確認しました。明示 null-string 復元は task shell 環境を保持；元 gate 拒否と先行 0.10.72 false 復元 receipt は不変です。Packaging、publication、installed service replacement は行っていません。
+- Receipt の記録と独立確認後、`.codex/tmp/validation-0.10.73.log` と、hidden 項目を含めて空で非 link の `.codex/tmp/smoke-core-0.10.73-runtime` directory のみを削除しました。独立 path 確認で両方の不在を確認し、既存 CDP 受け入れ script、describe receipt、Rust debug cache と四 executable は保持しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.72 作業記録：
 
