@@ -411,6 +411,7 @@ mod imp {
             frame.bounds.width, frame.bounds.height, frame.rgba.len(), true, delivered,
             Some(frame_budget),
         );
+        evidence.insert("allBlackFrame".to_string(), json!(frame.all_black));
         if let Some(worker) = &frame.worker {
             evidence.insert("printWindowWorker".to_string(), json!(worker));
         }
@@ -526,11 +527,11 @@ mod imp {
 
     fn capture_via_print_window_rgba(
         hwnd: HWND, frame_budget: FrameByteBudget,
-    ) -> Result<Option<PrintWindowFrame>, ProviderError> {
+    ) -> Result<PrintWindowFrame, ProviderError> {
         let captured = crate::providers::print_window_worker::capture(hwnd, frame_budget)?;
         let frame = captured.frame;
         let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
-        Ok(Some(PrintWindowFrame {
+        Ok(PrintWindowFrame {
             bounds: NormalizedBounds {
                 left: frame.left, top: frame.top, width: frame.width, height: frame.height,
                 negative_origin: frame.left < 0 || frame.top < 0, empty: false,
@@ -538,7 +539,7 @@ mod imp {
             source_dimensions: (frame.source_width, frame.source_height),
             rgba: frame.rgba, all_black,
             worker: Some(captured.evidence),
-        }))
+        })
     }
 
     pub(crate) fn serve_print_window_worker(args: &[String]) -> Result<(), ProviderError> {
@@ -925,8 +926,15 @@ mod imp {
             Err(wgc::CaptureError::Native(err)) => (Some(err), false),
         };
         let fallback = capture_via_print_window_rgba(hwnd, frame_budget);
+        finish_print_window_memory(fallback, wgc_black, wgc_error, wgc_cleanup, frame_budget)
+    }
+
+    fn finish_print_window_memory(
+        fallback: Result<PrintWindowFrame, ProviderError>, wgc_black: bool,
+        wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
+    ) -> Result<InMemoryFrame, ProviderError> {
         match fallback {
-            Ok(Some(frame)) if !frame.all_black => Ok(InMemoryFrame {
+            Ok(frame) if !frame.all_black => Ok(InMemoryFrame {
                 route: "print-window",
                 degraded_reason: Some(if wgc_black {
                     "wgc_black_frame_used_print_window"
@@ -952,25 +960,19 @@ mod imp {
                 frame_byte_budget: Some(frame_budget),
             }),
             other => {
-                let progress = match &other {
-                    Ok(Some(frame)) => Some(print_window_frame_evidence(frame, false, frame_budget)),
-                    Ok(None) => Some(JsonObject::from_iter([
-                        ("captureProduced".to_string(), json!(false)),
-                        ("captureFrameReadbackCompleted".to_string(), json!(false)),
-                    ])),
-                    Err(_) => None,
-                };
                 let mut err = match other {
                     Err(err) => err,
-                    _ => ProviderError::unavailable(
-                        "Background capture failed or returned an all-black frame via WGC and PrintWindow.",
-                    ),
+                    Ok(frame) => {
+                        let mut err = ProviderError::unavailable("PrintWindow returned an all-black frame.");
+                        err.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
+                        attach_print_window_source_dimensions(
+                            &mut err.payload, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
+                        );
+                        err
+                    }
                 };
-                if let Some(progress) = progress {
-                    err.payload.extend(progress);
-                }
                 capture_failure_progress(&mut err, true, frame_budget);
-                err.payload.entry("route".to_string()).or_insert(json!("none"));
+                err.payload.entry("route".to_string()).or_insert(json!("print-window"));
                 err.payload.insert("captureReliable".to_string(), json!(false));
                 err.payload.entry(
                     "degradedReason".to_string(),
@@ -1040,14 +1042,14 @@ mod imp {
                     return Ok(CaptureOutcome {
                         route: "wgc-d3d11",
                         method: "wgc-d3d11-capture",
-                        reliable: true,
+                        reliable: !all_black,
                         background_safe: true,
                         width: frame.width,
                         height: frame.height,
                         left: bounds.left,
                         top: bounds.top,
-                        warning: None,
-                        degraded_reason: None,
+                        warning: all_black.then_some("blank_or_black_frame_detected"),
+                        degraded_reason: all_black.then_some("wgc_black_frame"),
                         intrusive_fallback_required: false,
                         all_black,
                         border_disabled: Some(frame.border_disabled),
@@ -1085,97 +1087,59 @@ mod imp {
                 err.payload.entry("degradedReason".to_string()).or_insert(json!("print_window_capture_failed"));
                 err
             })?;
-        let (pw_ok, pw_black, captured_bounds, source_dimensions, capture_progress) = if let Some(frame) = print_frame {
-            write_rgba_png(output_path, frame.bounds.width, frame.bounds.height, &frame.rgba)
-                .map_err(|mut error| {
-                    error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
-                    error.payload.insert("route".to_string(), json!("print-window"));
-                    error.payload.insert("captureStage".to_string(), json!("output_write"));
-                    error.payload.insert("wgcError".to_string(), json!(wgc_error));
-                    error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                    error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
-                    error.payload.insert("captureBounds".to_string(), json!({
-                        "left": frame.bounds.left, "top": frame.bounds.top,
-                        "width": frame.bounds.width, "height": frame.bounds.height,
-                    }));
-                    error.payload.insert("printWindowFrameProduced".to_string(), json!(true));
-                    attach_print_window_source_dimensions(
-                        &mut error.payload, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
-                    );
-                    error
-                })?;
-            (
-                true, frame.all_black, frame.bounds, Some(frame.source_dimensions),
-                print_window_frame_evidence(&frame, true, frame_budget),
-            )
-        } else {
-            let mut progress = JsonObject::new();
-            for key in ["captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered"] {
-                progress.insert(key.to_string(), json!(false));
-            }
-            for key in ["captureAttempted", "printWindowFallbackAttempted"] {
-                progress.insert(key.to_string(), json!(true));
-            }
-            progress.insert("captureFrameByteBudget".to_string(), json!(frame_budget.max_bytes()));
-            write_placeholder_png(output_path, &progress, "background_capture_unavailable_or_black")
-                .map_err(|mut error| {
-                    error.payload.insert("wgcError".to_string(), json!(wgc_error));
-                    error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                    error
-                })?;
-            (false, true, bounds, None, progress)
-        };
-        if pw_ok && (!pw_black || (captured_bounds.width <= 1 && captured_bounds.height <= 1)) {
-            let degraded = if wgc_returned_black {
-                Some("wgc_black_frame_used_print_window")
-            } else {
-                Some("wgc_unavailable_used_print_window")
-            };
-            return Ok(CaptureOutcome {
-                route: "print-window",
-                method: "print-window-render-full-content",
-                reliable: true,
-                background_safe: true,
-                width: captured_bounds.width,
-                height: captured_bounds.height,
-                left: captured_bounds.left,
-                top: captured_bounds.top,
-                warning: degraded,
-                degraded_reason: degraded,
-                intrusive_fallback_required: false,
-                all_black: pw_black,
-                border_disabled: None,
-                cursor_disabled: None,
-                d3d_driver: None,
-                wgc_error,
-                wgc_runtime_lifetime: None,
-                wgc_cleanup: Some(wgc_cleanup),
-                print_window_source_dimensions: source_dimensions,
-                capture_progress,
-            });
-        }
+        write_print_window_frame(output_path, print_frame, wgc_returned_black, wgc_error, wgc_cleanup, frame_budget)
+    }
 
+    fn write_print_window_frame(
+        output_path: &Path, frame: PrintWindowFrame, wgc_returned_black: bool,
+        wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
+    ) -> Result<CaptureOutcome, ProviderError> {
+        write_rgba_png(output_path, frame.bounds.width, frame.bounds.height, &frame.rgba)
+            .map_err(|mut error| {
+                error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
+                error.payload.insert("route".to_string(), json!("print-window"));
+                error.payload.insert("captureStage".to_string(), json!("output_write"));
+                error.payload.insert("wgcError".to_string(), json!(wgc_error));
+                error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
+                error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
+                error.payload.insert("captureBounds".to_string(), json!({
+                    "left": frame.bounds.left, "top": frame.bounds.top,
+                    "width": frame.bounds.width, "height": frame.bounds.height,
+                }));
+                error.payload.insert("printWindowFrameProduced".to_string(), json!(true));
+                attach_print_window_source_dimensions(
+                    &mut error.payload, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
+                );
+                error
+            })?;
+        let degraded = if frame.all_black {
+            "background_capture_unavailable_or_black"
+        } else if wgc_returned_black {
+            "wgc_black_frame_used_print_window"
+        } else {
+            "wgc_unavailable_used_print_window"
+        };
         Ok(CaptureOutcome {
-            route: "none",
-            method: "background-capture-failed",
-            reliable: false,
+            route: "print-window",
+            method: "print-window-render-full-content",
+            reliable: !frame.all_black,
             background_safe: true,
-            width: captured_bounds.width,
-            height: captured_bounds.height,
-            left: captured_bounds.left,
-            top: captured_bounds.top,
-            warning: Some("blank_or_black_frame_detected"),
-            degraded_reason: Some("background_capture_unavailable_or_black"),
-            intrusive_fallback_required: true,
-            all_black: true,
+            width: frame.bounds.width,
+            height: frame.bounds.height,
+            left: frame.bounds.left,
+            top: frame.bounds.top,
+            warning: Some(if frame.all_black { "blank_or_black_frame_detected" } else { degraded }),
+            degraded_reason: Some(degraded),
+            intrusive_fallback_required: frame.all_black,
+            all_black: frame.all_black,
             border_disabled: None,
             cursor_disabled: None,
             d3d_driver: None,
             wgc_error,
             wgc_runtime_lifetime: None,
             wgc_cleanup: Some(wgc_cleanup),
-            print_window_source_dimensions: source_dimensions,
-            capture_progress,
+            print_window_source_dimensions: Some(frame.source_dimensions),
+            capture_progress: print_window_frame_evidence(&frame, true, frame_budget),
         })
     }
 
@@ -1645,6 +1609,70 @@ mod imp {
         }
 
         #[test]
+        fn synthetic_fallback_frames_keep_route_and_reject_black_visual_input() {
+            let budget = FrameByteBudget::default();
+            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+                "wcm-fallback-{}.png", crate::result::trace_id(),
+            )));
+            for (size, red, wgc_black) in [(1, 0, false), (2, 0, true), (2, 1, false), (2, 255, true)] {
+                let bounds = normalize_capture_bounds(0, 0, size, size);
+                let pixels = [red, 0, 0, 255].repeat((size * size) as usize);
+                let frame = || PrintWindowFrame {
+                    bounds, source_dimensions: (bounds.width, bounds.height), rgba: pixels.clone(),
+                    all_black: is_black_frame(&pixels, bounds.width, bounds.height), worker: None,
+                };
+                let wgc_error = Some("controlled WGC fallback".to_string());
+                let cleanup = controlled_wgc_cleanup(false).payload();
+                let mut outcome = write_print_window_frame(
+                    &output.0, frame(), wgc_black, wgc_error.clone(), cleanup.clone(), budget,
+                ).unwrap();
+                record_png_output(&mut outcome.capture_progress, outcome.width, outcome.height);
+                let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+                assert_eq!(image.rgba, pixels);
+                assert_eq!(outcome.route, "print-window");
+                assert_eq!(outcome.reliable, red != 0);
+                assert_eq!(outcome.capture_progress["pngPlaceholder"], json!(false));
+                assert_eq!(outcome.capture_progress["allBlackFrame"], json!(red == 0));
+                let memory = finish_print_window_memory(Ok(frame()), wgc_black, wgc_error, cleanup, budget);
+                if red == 0 {
+                    let mut error = memory.unwrap_err();
+                    attach_memory_capture_failure(&mut error, Some(false), Some(false),
+                        SessionObservation::default(), CaptureOptions::default(), None);
+                    assert_eq!(error.payload["captureRoute"], json!("print-window"));
+                    assert_eq!(error.payload["degradedReason"], json!("background_capture_unavailable_or_black"));
+                    assert_eq!(error.payload["allBlackFrame"], json!(true));
+                    assert_eq!(error.payload["captureProduced"], json!(true));
+                    assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+                    assert_eq!(error.payload["captureReliable"], json!(false));
+                    assert_eq!(error.payload["observationStatus"], json!("unavailable"));
+                } else {
+                    let memory = memory.unwrap();
+                    assert_eq!(memory.rgba, pixels);
+                    assert_eq!(memory.degraded_reason, outcome.degraded_reason);
+                    assert_eq!(memory.route, outcome.route);
+                }
+            }
+        }
+
+        #[test]
+        fn synthetic_black_wgc_pixel_reports_degradation_without_fallback() {
+            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+                "wcm-black-wgc-{}.png", crate::result::trace_id(),
+            )));
+            let frame = wgc::CapturedFrame {
+                width: 1, height: 1, rgba: vec![0, 0, 0, 255], ..controlled_wgc_frame()
+            };
+            let outcome = capture_window_background_from_wgc_result(
+                HWND::default(), normalize_capture_bounds(0, 0, 1, 1), &output.0, Ok(frame),
+                controlled_wgc_cleanup(false), FrameByteBudget::default(),
+            ).unwrap();
+            assert_eq!(outcome.route, "wgc-d3d11");
+            assert!(!outcome.reliable);
+            assert_eq!(outcome.degraded_reason, Some("wgc_black_frame"));
+            assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));
+        }
+
+        #[test]
         fn placeholder_png_preserves_missing_frame_reason_on_write_failure() {
             let output = PrintFixturePng(std::env::temp_dir().join(format!(
                 "wcm-placeholder-{}.png", crate::result::trace_id(),
@@ -1657,15 +1685,12 @@ mod imp {
             assert_eq!(image.rgba, [0; 4]);
 
             let blocked = output.0.join("shot.png");
-            for reason in ["minimized_no_frame", "empty_window_bounds", "background_capture_unavailable_or_black"] {
-                let attempted = reason == "background_capture_unavailable_or_black";
-                progress.insert("captureAttempted".into(), json!(attempted));
-                progress.insert("printWindowFallbackAttempted".into(), json!(attempted));
+            for reason in ["minimized_no_frame", "empty_window_bounds"] {
                 let error = write_placeholder_png(&blocked, &progress, reason).unwrap_err();
                 assert_eq!(error.payload["captureStage"], json!("output_write"));
                 assert_eq!(error.payload["degradedReason"], json!("capture_output_write_failed"));
                 assert_eq!(error.payload["pngPlaceholderReason"], json!(reason));
-                assert_eq!(error.payload["captureAttempted"], json!(attempted));
+                assert_eq!(error.payload["captureAttempted"], json!(false));
                 assert_eq!(error.payload["captureProduced"], json!(false));
                 assert_eq!(error.payload["captureOutputCompleted"], json!(false));
                 assert!(!error.payload.contains_key("pngPlaceholder"));

@@ -866,6 +866,7 @@ fn retained_desktop_content(content: &Value) -> Value {
         "route",
         "captureRoute",
         "captureMethod",
+        "allBlackFrame",
         "captureReliable",
         "backgroundSafe",
         "degradedReason",
@@ -1319,6 +1320,16 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_details_retain_black_frame_source() {
+        let evidence = json!({
+            "captureRoute":"print-window", "captureProduced":true, "allBlackFrame":true,
+            "captureReliable":false, "pngPlaceholder":false,
+        });
+        let retained = retained_desktop_content(&json!({"ok":true, "evidence":evidence}));
+        assert_eq!(retained["evidence"], evidence);
+    }
 
     #[test]
     fn desktop_details_retain_placeholder_dimensions_without_pixels() {
