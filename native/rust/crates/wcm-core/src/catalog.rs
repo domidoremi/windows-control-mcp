@@ -524,8 +524,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
-                    "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "default": 0 },
-                    "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "default": -120 },
+                    "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls right. Omitted means zero. UIA supports one nonzero axis per call." },
+                    "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120." },
                     "text": { "type": "string" },
                     "key": { "type": "string" },
                     "keys": {
