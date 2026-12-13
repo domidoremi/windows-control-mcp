@@ -52,6 +52,7 @@ const WORKER_NAME: &str = "windows-control-mcp-native.exe";
 const WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PROGRESS_RECORDS: u8 = 8;
 const IO_BYTES: usize = 64 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(1);
@@ -125,6 +126,9 @@ struct FrameHeader {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
+    Progress {
+        progress: Progress,
+    },
     Frame {
         frame: FrameHeader,
     },
@@ -148,9 +152,57 @@ struct Envelope {
     reply: Reply,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureStage {
+    TargetIdentityQuery,
+    PhysicalGeometryQuery,
+    NativeGeometryQuery,
+    FrameAllocation,
+    PrintWindowCall,
+    GdiFlush,
+    FrameReadback,
+}
+
+pub(crate) type ProgressCallback<'a> =
+    dyn FnMut(CaptureStage) -> Result<(), ProviderError> + 'a;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    stage: CaptureStage,
+    sequence: u8,
+    elapsed_ms: u64,
+}
+
+fn attach_progress(evidence: &mut JsonObject, progress: Option<&Progress>) {
+    evidence.insert(
+        "workerProgressScope".to_string(),
+        json!("worker_reported_program_boundary"),
+    );
+    evidence.insert("workerProgressLimit".to_string(), json!(MAX_PROGRESS_RECORDS));
+    evidence.insert(
+        "workerProgressCount".to_string(),
+        json!(progress.map_or(0, |progress| progress.sequence)),
+    );
+    evidence.insert(
+        "workerLastStage".to_string(),
+        json!(progress.map(|progress| progress.stage)),
+    );
+    evidence.insert(
+        "workerLastStageSequence".to_string(),
+        json!(progress.map(|progress| progress.sequence)),
+    );
+    evidence.insert(
+        "workerLastStageElapsedMs".to_string(),
+        json!(progress.map(|progress| progress.elapsed_ms)),
+    );
+}
+
 struct ReplyReader {
     header: Vec<u8>,
     envelope: Option<Envelope>,
+    progress: Option<Progress>,
     pixels: Vec<u8>,
     expected_bytes: usize,
     target: Target,
@@ -169,6 +221,7 @@ impl ReplyReader {
         Self {
             header: Vec::new(),
             envelope: None,
+            progress: None,
             pixels: Vec::new(),
             expected_bytes: 0,
             target,
@@ -179,7 +232,7 @@ impl ReplyReader {
     }
 
     fn push(&mut self, mut bytes: &[u8]) -> Result<(), ProviderError> {
-        if self.envelope.is_none() {
+        while self.envelope.is_none() && !bytes.is_empty() {
             let end = bytes.iter().position(|byte| *byte == b'\n');
             let count = end.unwrap_or(bytes.len());
             if count > MAX_HEADER_BYTES.saturating_sub(self.header.len()) {
@@ -198,6 +251,8 @@ impl ReplyReader {
                     format!("Worker header is invalid: {error}"),
                 )
             })?;
+            self.header.clear();
+            bytes = &bytes[end + 1..];
             if envelope.version != crate::SERVER_VERSION
                 || envelope.worker_process != self.worker_process
                 || envelope.target_process != self.target.process
@@ -213,6 +268,34 @@ impl ReplyReader {
                     "print_window_worker_identity_mismatch",
                     "Worker reply version or identity does not match the request.",
                 ));
+            }
+            if let Reply::Progress { progress } = &envelope.reply {
+                if envelope.desktop.get("bindingVerified") != Some(&json!(true))
+                    || envelope
+                        .desktop
+                        .get("threadDesktopName")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(self.expected_desktop.as_str())
+                {
+                    return Err(failure(
+                        "print_window_worker_desktop_unverified",
+                        "Worker progress desktop binding was not confirmed.",
+                    ));
+                }
+                if progress.sequence > MAX_PROGRESS_RECORDS
+                    || progress.sequence
+                        != self.progress.map_or(1, |previous| previous.sequence + 1)
+                    || self
+                        .progress
+                        .is_some_and(|previous| progress.elapsed_ms < previous.elapsed_ms)
+                {
+                    return Err(failure(
+                        "print_window_worker_progress_invalid",
+                        "Worker progress exceeds its limit or has invalid sequence/timing.",
+                    ));
+                }
+                self.progress = Some(*progress);
+                continue;
             }
             if let Reply::Frame { frame } = &envelope.reply {
                 if envelope.desktop.get("bindingVerified") != Some(&json!(true))
@@ -234,7 +317,6 @@ impl ReplyReader {
                     })?;
             }
             self.envelope = Some(envelope);
-            bytes = &bytes[end + 1..];
         }
         if bytes.len() > self.expected_bytes.saturating_sub(self.pixels.len()) {
             return Err(failure(
@@ -248,6 +330,7 @@ impl ReplyReader {
 
     fn produced(&self) -> Option<bool> {
         match &self.envelope.as_ref()?.reply {
+            Reply::Progress { .. } => None,
             Reply::Frame { .. } => Some(true),
             Reply::NoFrame => Some(false),
             Reply::Error { payload, .. } => payload
@@ -259,6 +342,7 @@ impl ReplyReader {
 
     fn readback_completed(&self) -> Option<bool> {
         match &self.envelope.as_ref()?.reply {
+            Reply::Progress { .. } => None,
             Reply::Frame { .. } => Some(self.pixels.len() == self.expected_bytes),
             Reply::NoFrame => Some(false),
             Reply::Error { payload, .. } => payload
@@ -271,10 +355,14 @@ impl ReplyReader {
         let envelope = self.envelope.ok_or_else(|| {
             failure(
                 "print_window_worker_reply_invalid",
-                "Worker closed IPC without a reply header.",
+                "Worker closed IPC without a final reply header.",
             )
         })?;
         match envelope.reply {
+            Reply::Progress { .. } => Err(failure(
+                "print_window_worker_reply_invalid",
+                "Worker closed IPC without a final reply header.",
+            )),
             Reply::Frame { frame } => {
                 if self.pixels.len() != self.expected_bytes {
                     return Err(failure(
@@ -676,6 +764,7 @@ impl CaptureChild {
                 break;
             }
             let pushed = reader.push(&self.io.buffer[..completed.bytes]);
+            attach_progress(&mut self.evidence, reader.progress.as_ref());
             self.evidence.insert(
                 "workerReplyReceived".to_string(),
                 json!(reader.envelope.is_some()),
@@ -689,11 +778,24 @@ impl CaptureChild {
             if let Some(envelope) = &reader.envelope {
                 self.evidence
                     .insert("desktop".to_string(), json!(envelope.desktop));
+                if let Reply::Error { code, message, payload } = &envelope.reply
+                    && payload.get("workerProgressWriteFailed") == Some(&json!(true))
+                {
+                    self.evidence.insert("workerProgressWriteFailure".to_string(), json!({
+                        "stage":payload.get("workerProgressWriteStage"),
+                        "sequence":payload.get("workerProgressWriteSequence"),
+                        "code":code,"message":message,
+                    }));
+                }
             }
             pushed?;
         }
         self.evidence
-            .insert("workerReplyCompleted".to_string(), json!(true));
+            .insert("workerIpcEofObserved".to_string(), json!(true));
+        self.evidence.insert(
+            "workerReplyCompleted".to_string(),
+            json!(reader.envelope.is_some() && reader.pixels.len() == reader.expected_bytes),
+        );
         loop {
             self.query_exit()?;
             if self.status.is_some() {
@@ -984,7 +1086,7 @@ fn current_desktop_name() -> Result<String, ProviderError> {
 
 fn capture_on_desktop(
     expected: &str,
-    capture: impl FnOnce() -> Result<Option<CapturedFrame>, ProviderError>,
+    capture: impl FnOnce(&JsonObject) -> Result<Option<CapturedFrame>, ProviderError>,
 ) -> (Result<Option<CapturedFrame>, ProviderError>, JsonObject) {
     let mut data = json!({
         "expectedDesktopName":expected,"threadDesktopName":null,
@@ -1007,7 +1109,7 @@ fn capture_on_desktop(
     data.insert("threadDesktopName".to_string(), json!(previous_name));
     if previous_name == expected {
         data.insert("bindingVerified".to_string(), json!(true));
-        return (capture(), data);
+        return (capture(&data), data);
     }
     let name: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
     let opened = match unsafe {
@@ -1041,7 +1143,7 @@ fn capture_on_desktop(
             ));
         }
         data.insert("bindingVerified".to_string(), json!(true));
-        capture()
+        capture(&data)
     });
     data.insert("restoreAttempted".to_string(), json!(true));
     let restored = unsafe { SetThreadDesktop(previous) };
@@ -1128,19 +1230,25 @@ fn worker_not_created(mut error: ProviderError) -> ProviderError {
     ] {
         error.payload.insert(key.to_string(), json!(false));
     }
+    let mut evidence = json!({
+        "executionPolicy":"isolated_process_bounded_wait",
+        "workerObservationScope":"current_request",
+        "workerProcessCreationAttempted":false,"workerProcessCreationSucceeded":false,
+        "workerRequestSubmitted":false,"workerReplyReceived":false,"workerReplyCompleted":false,
+        "workerIpcEofObserved":false,
+        "frameProduced":false,"frameReadbackCompleted":false,
+        "cleanupPending":false,"pendingProcessRetained":false,
+        "resourceReleaseVerified":false,
+        "dispatched":false,"verified":false,"systemInputDispatched":false,
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    attach_progress(&mut evidence, None);
     error
         .payload
         .entry("printWindowWorker".to_string())
-        .or_insert(json!({
-            "executionPolicy":"isolated_process_bounded_wait",
-            "workerObservationScope":"current_request",
-            "workerProcessCreationAttempted":false,"workerProcessCreationSucceeded":false,
-            "workerRequestSubmitted":false,"workerReplyReceived":false,"workerReplyCompleted":false,
-            "frameProduced":false,"frameReadbackCompleted":false,
-            "cleanupPending":false,"pendingProcessRetained":false,
-            "resourceReleaseVerified":false,
-            "dispatched":false,"verified":false,"systemInputDispatched":false,
-        }));
+        .or_insert(json!(evidence));
     error
 }
 
@@ -1213,6 +1321,7 @@ fn capture_using(
         "workerProcessId":child.id(),"workerWaitTimeoutMs":WAIT_TIMEOUT.as_millis(),
         "workerCleanupTimeoutMs":CLEANUP_TIMEOUT.as_millis(),
         "workerRequestSubmitted":false,"workerReplyReceived":false,"workerReplyCompleted":false,
+        "workerIpcEofObserved":false,
         "workerTerminationAttempted":false,"workerTerminationAcknowledged":null,
         "ioCancellationAttempted":false,"ioCancellationAcknowledged":null,
         "frameProduced":null,"frameReadbackCompleted":null,
@@ -1222,6 +1331,7 @@ fn capture_using(
     .as_object()
     .cloned()
     .unwrap_or_default();
+    attach_progress(&mut evidence, None);
     let deadline = Instant::now() + WAIT_TIMEOUT;
     state.active = Some(CaptureChild {
         child,
@@ -1283,7 +1393,11 @@ fn capture_using(
 
 pub(crate) fn serve(
     args: &[String],
-    capture: impl FnOnce(HWND, FrameByteBudget) -> Result<Option<CapturedFrame>, ProviderError>,
+    capture: impl FnOnce(
+        HWND,
+        FrameByteBudget,
+        &mut ProgressCallback<'_>,
+    ) -> Result<Option<CapturedFrame>, ProviderError>,
 ) -> Result<(), ProviderError> {
     if args.len() != 7 {
         return Err(failure(
@@ -1347,8 +1461,24 @@ pub(crate) fn serve(
             "Worker admission byte is invalid.",
         ));
     }
-    let (result, desktop) = capture_on_desktop(&args[6], || {
+    let admitted = Instant::now();
+    let (result, desktop) = capture_on_desktop(&args[6], |desktop| {
         let target = HWND(hwnd as *mut std::ffi::c_void);
+        let mut progress = ProgressWriter {
+            pipe: &mut pipe,
+            target: Target { hwnd, process, thread },
+            desktop: json!({
+                "expectedDesktopName":desktop["expectedDesktopName"],
+                "threadDesktopName":desktop["threadDesktopName"],
+                "bindingVerified":desktop["bindingVerified"],
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+            admitted,
+            sequence: 0,
+        };
+        progress.report(CaptureStage::TargetIdentityQuery)?;
         let mut actual_process = 0;
         let actual_thread = unsafe { GetWindowThreadProcessId(target, Some(&mut actual_process)) };
         if actual_process != process || actual_thread != thread {
@@ -1361,7 +1491,11 @@ pub(crate) fn serve(
                 .insert("printWindowFrameProduced".to_string(), json!(false));
             return Err(error);
         }
-        capture(target, FrameByteBudget::new(max_bytes))
+        capture(
+            target,
+            FrameByteBudget::new(max_bytes),
+            &mut |stage| progress.report(stage),
+        )
     });
     let (reply, pixels) = match result {
         Ok(Some(frame)) => (
@@ -1430,7 +1564,55 @@ fn open_worker_pipe(name: &str, parent: u32) -> Result<File, ProviderError> {
     Ok(File::from(pipe))
 }
 
-fn write_reply(pipe: &mut File, envelope: Envelope, pixels: &[u8]) -> Result<(), ProviderError> {
+struct ProgressWriter<'a> {
+    pipe: &'a mut dyn Write,
+    target: Target,
+    desktop: JsonObject,
+    admitted: Instant,
+    sequence: u8,
+}
+
+impl ProgressWriter<'_> {
+    fn report(&mut self, stage: CaptureStage) -> Result<(), ProviderError> {
+        if self.sequence >= MAX_PROGRESS_RECORDS {
+            return Err(failure(
+                "print_window_worker_progress_invalid",
+                "Worker progress exceeds its record limit.",
+            ));
+        }
+        let sequence = self.sequence + 1;
+        write_reply(
+            self.pipe,
+            Envelope {
+                version: crate::SERVER_VERSION.to_string(),
+                worker_process: std::process::id(),
+                target_process: self.target.process,
+                target_thread: self.target.thread,
+                target_window: self.target.hwnd,
+                desktop: self.desktop.clone(),
+                reply: Reply::Progress {
+                    progress: Progress {
+                        stage,
+                        sequence,
+                        elapsed_ms: u64::try_from(self.admitted.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    },
+                },
+            },
+            &[],
+        )
+        .map_err(|mut error| {
+            error.payload.insert("workerProgressWriteFailed".to_string(), json!(true));
+            error.payload.insert("workerProgressWriteStage".to_string(), json!(stage));
+            error.payload.insert("workerProgressWriteSequence".to_string(), json!(sequence));
+            error
+        })?;
+        self.sequence = sequence;
+        Ok(())
+    }
+}
+
+fn write_reply(pipe: &mut dyn Write, envelope: Envelope, pixels: &[u8]) -> Result<(), ProviderError> {
     let mut header = serde_json::to_vec(&envelope).map_err(|error| {
         failure(
             "print_window_worker_reply_failed",
@@ -1513,6 +1695,210 @@ mod tests {
         packet
     }
 
+    fn progress_envelope(sequence: u8, elapsed_ms: u64) -> Envelope {
+        let mut envelope = envelope(target(), 43);
+        envelope.desktop.insert(
+            "threadDesktopName".to_string(),
+            json!("fixture-desktop"),
+        );
+        envelope.reply = Reply::Progress {
+            progress: Progress {
+                stage: CaptureStage::NativeGeometryQuery,
+                sequence,
+                elapsed_ms,
+            },
+        };
+        envelope
+    }
+
+    #[test]
+    fn worker_progress_and_final_frame_survive_split_and_coalesced_reads() {
+        let mut bytes = packet(&progress_envelope(1, 0), &[]);
+        bytes.extend(packet(&progress_envelope(2, 1), &[]));
+        bytes.extend(packet(&envelope(target(), 43), &[12; 16]));
+        for chunk_size in [1, 7, bytes.len()] {
+            let mut reader = test_reader(FrameByteBudget::default());
+            for chunk in bytes.chunks(chunk_size) {
+                reader.push(chunk).unwrap();
+            }
+            assert_eq!(reader.progress.unwrap().sequence, 2);
+            assert_eq!(reader.produced(), Some(true));
+            assert_eq!(reader.readback_completed(), Some(true));
+            assert_eq!(reader.finish().unwrap().rgba, [12; 16]);
+        }
+    }
+
+    #[test]
+    fn worker_progress_without_final_reply_never_establishes_frame_completion() {
+        for suffix in [&b""[..], &b"{\"version\":"[..]] {
+            let mut bytes = packet(&progress_envelope(1, 3), &[]);
+            bytes.extend_from_slice(suffix);
+            let mut reader = test_reader(FrameByteBudget::new(1));
+            reader.push(&bytes).unwrap();
+            assert_eq!(reader.progress.unwrap().sequence, 1);
+            assert!(reader.envelope.is_none());
+            assert_eq!(reader.pixels.capacity(), 0);
+            assert_eq!(reader.expected_bytes, 0);
+            assert_eq!(reader.produced(), None);
+            assert_eq!(reader.readback_completed(), None);
+            let mut evidence = JsonObject::new();
+            attach_progress(&mut evidence, reader.progress.as_ref());
+            assert_eq!(evidence["workerProgressCount"], json!(1));
+            assert_eq!(evidence["workerLastStage"], json!("native_geometry_query"));
+            assert_eq!(evidence["workerLastStageElapsedMs"], json!(3));
+            let error = reader.finish().unwrap_err();
+            assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        }
+        let bytes = packet(&progress_envelope(1, 0), &[]);
+        let mut truncated = test_reader(FrameByteBudget::default());
+        truncated.push(&bytes[..bytes.len() - 1]).unwrap();
+        assert!(truncated.progress.is_none());
+        assert!(truncated.finish().is_err());
+    }
+
+    #[test]
+    fn worker_progress_requires_request_identity_and_reported_desktop_binding() {
+        for index in 0..9 {
+            let mut reply = progress_envelope(2, 4);
+            match index {
+                0 => reply.version = "0.0.0".to_string(),
+                1 => reply.worker_process += 1,
+                2 => reply.target_process += 1,
+                3 => reply.target_thread += 1,
+                4 => reply.target_window += 1,
+                5 => {
+                    reply.desktop.insert("expectedDesktopName".to_string(), json!("other"));
+                }
+                6 => {
+                    reply.desktop.insert("threadDesktopName".to_string(), json!("other"));
+                }
+                7 => {
+                    reply.desktop.insert("bindingVerified".to_string(), json!(false));
+                }
+                _ => {
+                    reply.desktop.remove("bindingVerified");
+                }
+            }
+            let mut reader = test_reader(FrameByteBudget::default());
+            reader.push(&packet(&progress_envelope(1, 2), &[])).unwrap();
+            let error = reader.push(&packet(&reply, &[])).unwrap_err();
+            assert_eq!(
+                error.payload["degradedReason"],
+                json!(if index < 6 {
+                    "print_window_worker_identity_mismatch"
+                } else {
+                    "print_window_worker_desktop_unverified"
+                }),
+            );
+            assert_eq!(reader.progress.unwrap().sequence, 1);
+            assert_eq!(reader.produced(), None);
+            assert_eq!(reader.pixels.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn worker_progress_bounds_sequence_timing_and_each_header_without_allocating_pixels() {
+        for (first, next) in [
+            (None, (0, 0)),
+            (None, (2, 0)),
+            (Some((1, 2)), (1, 3)),
+            (Some((1, 2)), (3, 3)),
+            (Some((1, 2)), (2, 1)),
+        ] {
+            let mut reader = test_reader(FrameByteBudget::default());
+            if let Some((sequence, elapsed)) = first {
+                reader.push(&packet(&progress_envelope(sequence, elapsed), &[])).unwrap();
+            }
+            let error = reader.push(&packet(&progress_envelope(next.0, next.1), &[])).unwrap_err();
+            assert_eq!(error.payload["degradedReason"], json!("print_window_worker_progress_invalid"));
+            assert_eq!(reader.progress.map(|progress| progress.sequence), first.map(|first| first.0));
+            assert_eq!(reader.pixels.capacity(), 0);
+        }
+        let mut reader = test_reader(FrameByteBudget::new(1));
+        for sequence in 1..=MAX_PROGRESS_RECORDS {
+            // Every header fits, even when the total stream exceeds one header's bound.
+            let mut bytes = serde_json::to_vec(&progress_envelope(sequence, 3)).unwrap();
+            bytes.extend_from_slice(&[b' '; 3_000]);
+            bytes.push(b'\n');
+            reader.push(&bytes).unwrap();
+            assert!(reader.header.is_empty());
+            assert_eq!(reader.pixels.capacity(), 0);
+        }
+        let error = reader.push(&packet(&progress_envelope(MAX_PROGRESS_RECORDS + 1, 3), &[])).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_progress_invalid"));
+        assert_eq!(reader.progress.unwrap().sequence, MAX_PROGRESS_RECORDS);
+        let error = reader.push(&vec![b' '; MAX_HEADER_BYTES + 1]).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+        assert_eq!(reader.progress.unwrap().sequence, MAX_PROGRESS_RECORDS);
+        assert!(reader.header.is_empty());
+    }
+
+    #[test]
+    fn worker_progress_rejects_unknown_stages_and_data_after_final_frame() {
+        for unknown_field in [false, true] {
+            let mut value = serde_json::to_value(progress_envelope(1, 0)).unwrap();
+            if unknown_field {
+                value["reply"]["progress"]["unexpected"] = json!(true);
+            } else {
+                value["reply"]["progress"]["stage"] = json!("unknown_stage");
+            }
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.push(b'\n');
+            let mut reader = test_reader(FrameByteBudget::default());
+            let error = reader.push(&bytes).unwrap_err();
+            assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+            assert!(reader.progress.is_none());
+        }
+        let mut reader = test_reader(FrameByteBudget::default());
+        reader.push(&packet(&envelope(target(), 43), &[12; 16])).unwrap();
+        let error = reader.push(&packet(&progress_envelope(1, 0), &[])).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+        assert!(reader.progress.is_none());
+        assert_eq!(reader.produced(), Some(true));
+    }
+
+    #[test]
+    fn worker_progress_writer_stops_on_limit_or_write_failure() {
+        struct FailedWriter;
+        impl Write for FailedWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let desktop = progress_envelope(1, 0).desktop;
+        let mut failed = FailedWriter;
+        let mut reporter = ProgressWriter {
+            pipe: &mut failed,
+            target: target(),
+            desktop: desktop.clone(),
+            admitted: Instant::now(),
+            sequence: 0,
+        };
+        let error = reporter.report(CaptureStage::FrameAllocation).unwrap_err();
+        assert_eq!(error.payload["workerProgressWriteFailed"], json!(true));
+        assert_eq!(error.payload["workerProgressWriteStage"], json!("frame_allocation"));
+        assert_eq!(error.payload["workerProgressWriteSequence"], json!(1));
+        assert_eq!(reporter.sequence, 0);
+        let mut bytes = Vec::new();
+        let mut reporter = ProgressWriter {
+            pipe: &mut bytes,
+            target: target(),
+            desktop,
+            admitted: Instant::now(),
+            sequence: 0,
+        };
+        for _ in 0..MAX_PROGRESS_RECORDS {
+            reporter.report(CaptureStage::FrameAllocation).unwrap();
+        }
+        let error = reporter.report(CaptureStage::FrameAllocation).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_progress_invalid"));
+        assert_eq!(reporter.sequence, MAX_PROGRESS_RECORDS);
+        assert_eq!(bytes.split(|byte| *byte == b'\n').filter(|part| !part.is_empty()).count(), 8);
+    }
+
     #[test]
     fn split_worker_frame_preserves_exact_bytes_and_extent() {
         let pixels = vec![12; 16];
@@ -1589,7 +1975,7 @@ mod tests {
             ]
             .map(str::to_string);
             let error =
-                serve(&args, |_, _| panic!("Invalid desktop must not capture.")).unwrap_err();
+                serve(&args, |_, _, _| panic!("Invalid desktop must not capture.")).unwrap_err();
             assert_eq!(
                 error.payload["degradedReason"],
                 json!("print_window_worker_arguments_invalid"),
@@ -1715,6 +2101,8 @@ mod tests {
             "workerProcessId": 99, "workerObservationScope": "current_request",
             "workerRequestSubmitted": true, "workerReplyReceived": true,
             "frameProduced": true, "frameReadbackCompleted": null,
+            "workerProgressCount": 3, "workerLastStage": "native_geometry_query",
+            "workerLastStageSequence": 3, "workerLastStageElapsedMs": 7,
             "workerExitObserved": false, "ioCompleted": false,
             "cleanupPending": true, "resourceReleaseVerified": false,
         })
@@ -1735,6 +2123,8 @@ mod tests {
             "workerProcessCreationSucceeded",
             "workerRequestSubmitted",
             "workerReplyReceived",
+            "workerReplyCompleted",
+            "workerIpcEofObserved",
             "frameProduced",
             "frameReadbackCompleted",
             "dispatched",
@@ -1746,6 +2136,10 @@ mod tests {
         assert_eq!(current["pendingProcessRetained"], json!(true));
         assert_eq!(current["previousWorkerCleanup"], json!(previous));
         assert!(current.get("workerProcessId").is_none());
+        assert_eq!(current["workerProgressCount"], json!(0));
+        for key in ["workerLastStage", "workerLastStageSequence", "workerLastStageElapsedMs"] {
+            assert_eq!(current[key], serde_json::Value::Null, "{key}");
+        }
     }
 
     #[test]
@@ -1766,6 +2160,8 @@ mod tests {
         assert_eq!(worker["workerStateObserved"], json!(false));
         assert_eq!(worker["cleanupPending"], serde_json::Value::Null);
         assert_eq!(worker["pendingProcessRetained"], serde_json::Value::Null);
+        assert_eq!(worker["workerProgressCount"], json!(0));
+        assert_eq!(worker["workerLastStage"], serde_json::Value::Null);
     }
 
     fn transport_command(pipe: &str, target: Target, mode: &str, desktop: &str) -> Command {
@@ -1808,14 +2204,59 @@ mod tests {
         if mode == "exit_without_reply" {
             return;
         }
-        if mode == "reply_then_stall" {
+        if matches!(mode.as_str(),
+            "progress_then_stall" | "progress_then_exit" | "progress_then_short_header" | "progress_error_reply"
+        ) {
+            // A wire-only boundary; this process never queries or captures the target.
+            let mut reply = progress_envelope(1, 0);
+            reply.worker_process = std::process::id();
+            reply.target_window = target.hwnd;
+            reply.target_process = target.process;
+            reply.target_thread = target.thread;
+            for key in ["expectedDesktopName", "threadDesktopName"] {
+                reply.desktop.insert(key.to_string(), json!(std::env::var(DESKTOP_ENV).unwrap()));
+            }
+            write_reply(&mut pipe, reply, &[]).unwrap();
+            if mode == "progress_then_exit" {
+                return;
+            }
+            if mode == "progress_then_short_header" {
+                pipe.write_all(b"{\"version\":").unwrap();
+                return;
+            }
+            if mode == "progress_error_reply" {
+                let mut reply = envelope(target, std::process::id());
+                reply.desktop.insert(
+                    "expectedDesktopName".to_string(),
+                    json!(std::env::var(DESKTOP_ENV).unwrap()),
+                );
+                let mut error = failure(
+                    "print_window_worker_reply_failed",
+                    "original reported progress write failure",
+                );
+                error.payload.insert("workerProgressWriteFailed".to_string(), json!(true));
+                error.payload.insert("workerProgressWriteStage".to_string(), json!("frame_allocation"));
+                error.payload.insert("workerProgressWriteSequence".to_string(), json!(2));
+                reply.reply = Reply::Error {
+                    code: error.code,
+                    message: error.message,
+                    payload: error.payload,
+                };
+                write_reply(&mut pipe, reply, &[]).unwrap();
+                return;
+            }
+        } else if matches!(mode.as_str(), "reply_then_stall" | "short_frame_then_exit") {
             // Synthetic wire frame only; this process does not call PrintWindow.
             let mut reply = envelope(target, std::process::id());
             reply.desktop.insert(
                 "expectedDesktopName".to_string(),
                 json!(std::env::var(DESKTOP_ENV).unwrap()),
             );
-            write_reply(&mut pipe, reply, &[12; 16]).unwrap();
+            let pixels: &[u8] = if mode == "short_frame_then_exit" { &[12; 15] } else { &[12; 16] };
+            write_reply(&mut pipe, reply, pixels).unwrap();
+            if mode == "short_frame_then_exit" {
+                return;
+            }
         } else {
             assert_eq!(mode, "no_reply");
         }
@@ -1853,6 +2294,19 @@ mod tests {
         assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
         assert!(evidence["workerWaitCalls"].as_u64().unwrap() > 0);
         assert!(evidence["workerWaitTimeouts"].as_u64().unwrap() > 0);
+        assert_eq!(evidence["workerIpcEofObserved"], json!(false));
+        assert_eq!(evidence["workerReplyCompleted"], json!(false));
+        assert_eq!(evidence["workerProgressScope"], json!("worker_reported_program_boundary"));
+        assert_eq!(evidence["workerProgressLimit"], json!(MAX_PROGRESS_RECORDS));
+        if mode == "progress_then_stall" {
+            assert_eq!(evidence["workerProgressCount"], json!(1));
+            assert_eq!(evidence["workerLastStage"], json!("native_geometry_query"));
+            assert_eq!(evidence["workerReplyReceived"], json!(false));
+            assert_eq!(evidence["frameReadbackCompleted"], serde_json::Value::Null);
+        } else {
+            assert_eq!(evidence["workerProgressCount"], json!(0));
+            assert_eq!(evidence["workerLastStage"], serde_json::Value::Null);
+        }
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
         assert!(started.elapsed() < Duration::from_secs(6));
         assert!(WORKER.lock().unwrap().active.is_none());
@@ -1869,29 +2323,98 @@ mod tests {
     }
 
     #[test]
-    fn early_worker_exit_keeps_missing_reply_failure_and_completed_cleanup() {
+    fn worker_progress_survives_timeout_without_a_final_reply_or_frame() {
+        assert_transport_timeout("progress_then_stall", serde_json::Value::Null);
+    }
+
+    #[test]
+    fn reported_progress_write_failure_keeps_original_error_and_completed_transport() {
         let error = capture_using(
             target(), FrameByteBudget::default(),
-            |pipe, target, _, desktop| transport_command(pipe, target, "exit_without_reply", desktop),
+            |pipe, target, _, desktop| transport_command(pipe, target, "progress_error_reply", desktop),
         ).unwrap_err();
-        let evidence = &error.payload["printWindowWorker"];
-        eprintln!("print-worker-early-exit-acceptance={}", json!({
-            "fixture":"exit_without_reply","nativeCapturePerformed":false,
-            "expectedApplicationResultVerified":false,"strictSessionAcceptancePerformed":false,
-            "error":error.payload,
+        assert_eq!(error.message, "original reported progress write failure");
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_failed"));
+        let worker = &error.payload["printWindowWorker"];
+        for key in ["workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+            "workerIpcEofObserved", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
+            assert_eq!(worker[key], json!(true), "{key}");
+        }
+        assert_eq!(worker["workerLastStageSequence"], json!(1));
+        assert_eq!(worker["workerLastStage"], json!("native_geometry_query"));
+        assert_eq!(worker["workerProgressWriteFailure"], json!({
+            "stage":"frame_allocation","sequence":2,
+            "code":"provider_unavailable","message":"original reported progress write failure",
         }));
-        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+        assert_eq!(worker["frameProduced"], serde_json::Value::Null);
+        assert_eq!(worker["frameReadbackCompleted"], serde_json::Value::Null);
+        assert_eq!(worker["workerExitCode"], json!(0));
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
-        for key in ["workerRequestSubmitted", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
-            assert_eq!(evidence[key], json!(true), "{key}");
-        }
-        for key in ["workerTerminationAttempted", "cleanupPending", "pendingProcessRetained",
-            "resourceReleaseVerified", "dispatched", "verified"] {
-            assert_eq!(evidence[key], json!(false), "{key}");
-        }
-        assert_eq!(evidence["workerExitCode"], json!(0));
-        assert_eq!(evidence["frameProduced"], serde_json::Value::Null);
-        assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
+        assert_eq!(worker["resourceReleaseVerified"], json!(false));
+        assert_eq!(worker["verified"], json!(false));
         assert!(WORKER.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn truncated_worker_frame_observes_eof_without_a_completed_reply_or_delivery() {
+        let error = capture_using(
+            target(), FrameByteBudget::default(),
+            |pipe, target, _, desktop| transport_command(pipe, target, "short_frame_then_exit", desktop),
+        ).unwrap_err();
+        let worker = &error.payload["printWindowWorker"];
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+        for key in ["workerReplyReceived", "workerIpcEofObserved", "workerExitObserved",
+            "ioCompleted", "ipcHandlesReleased", "frameProduced"] {
+            assert_eq!(worker[key], json!(true), "{key}");
+        }
+        for key in ["workerReplyCompleted", "frameReadbackCompleted", "cleanupPending",
+            "pendingProcessRetained", "resourceReleaseVerified", "verified"] {
+            assert_eq!(worker[key], json!(false), "{key}");
+        }
+        assert_eq!(worker["workerExitCode"], json!(0));
+        assert_eq!(error.payload["captureProduced"], json!(true));
+        assert_eq!(error.payload["captureFrameReadbackCompleted"], json!(false));
+        assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        assert!(WORKER.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn early_worker_exit_keeps_missing_reply_failure_and_completed_cleanup() {
+        for mode in ["exit_without_reply", "progress_then_exit", "progress_then_short_header"] {
+            let error = capture_using(
+                target(), FrameByteBudget::default(),
+                |pipe, target, _, desktop| transport_command(pipe, target, mode, desktop),
+            ).unwrap_err();
+            let evidence = &error.payload["printWindowWorker"];
+            eprintln!("print-worker-early-exit-acceptance={}", json!({
+                "fixture":mode,"nativeCapturePerformed":false,
+                "expectedApplicationResultVerified":false,"strictSessionAcceptancePerformed":false,
+                "error":error.payload,
+            }));
+            assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+            assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+            for key in ["workerRequestSubmitted", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
+                assert_eq!(evidence[key], json!(true), "{key}");
+            }
+            for key in ["workerTerminationAttempted", "cleanupPending", "pendingProcessRetained",
+                "resourceReleaseVerified", "dispatched", "verified"] {
+                assert_eq!(evidence[key], json!(false), "{key}");
+            }
+            assert_eq!(evidence["workerExitCode"], json!(0));
+            assert_eq!(evidence["frameProduced"], serde_json::Value::Null);
+            assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
+            assert_eq!(evidence["workerReplyReceived"], json!(false));
+            assert_eq!(evidence["workerReplyCompleted"], json!(false));
+            assert_eq!(evidence["workerIpcEofObserved"], json!(true));
+            assert_eq!(evidence["frameReadbackCompleted"], serde_json::Value::Null);
+            if mode != "exit_without_reply" {
+                assert_eq!(evidence["workerProgressCount"], json!(1));
+                assert_eq!(evidence["workerLastStage"], json!("native_geometry_query"));
+            } else {
+                assert_eq!(evidence["workerProgressCount"], json!(0));
+                assert_eq!(evidence["workerLastStage"], serde_json::Value::Null);
+            }
+            assert!(WORKER.lock().unwrap().active.is_none());
+        }
     }
 }

@@ -1186,6 +1186,7 @@ fn assert_print_worker_completed(evidence: &JsonObject) {
     let worker = &evidence["printWindowWorker"];
     for key in [
         "workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+        "workerIpcEofObserved",
         "workerExitObserved", "ioCompleted", "ipcHandlesReleased",
     ] {
         assert_eq!(worker[key], json!(true), "printWindowWorker.{key}");
@@ -1201,6 +1202,12 @@ fn assert_print_worker_completed(evidence: &JsonObject) {
     assert_eq!(desktop["cleanupCompleted"], json!(true));
     assert_eq!(desktop["desktopSwitchAttempted"], json!(false));
     assert_eq!(desktop["threadDesktopName"], desktop["expectedDesktopName"]);
+    assert_eq!(worker["workerProgressScope"], json!("worker_reported_program_boundary"));
+    assert_eq!(worker["workerProgressLimit"], json!(8));
+    assert_eq!(worker["workerProgressCount"], json!(7));
+    assert_eq!(worker["workerLastStage"], json!("frame_readback"));
+    assert_eq!(worker["workerLastStageSequence"], json!(7));
+    assert!(worker["workerLastStageElapsedMs"].as_u64().is_some());
 }
 
 #[test]
@@ -1277,6 +1284,23 @@ fn print_window_worker_reports_full_content_capture_while_owner_messages_are_pau
     assert!(!PRINT_OWNER_PAUSE_EXPIRED.load(Ordering::Acquire));
     assert!(!window_present_after_cleanup);
     assert_eq!(capture["printWindowWorker"]["workerWaitMechanism"], json!("native_event_and_process"));
+    let progress = &capture["printWindowWorker"];
+    assert_eq!(progress["workerProgressScope"], json!("worker_reported_program_boundary"));
+    assert_eq!(progress["workerProgressLimit"], json!(8));
+    let progress_count = progress["workerProgressCount"].as_u64().unwrap();
+    assert!(progress_count <= 8);
+    if progress_count == 0 {
+        for key in ["workerLastStage", "workerLastStageSequence", "workerLastStageElapsedMs"] {
+            assert_eq!(progress[key], serde_json::Value::Null, "{key}");
+        }
+    } else {
+        assert_eq!(progress["workerLastStageSequence"], json!(progress_count));
+        assert!(progress["workerLastStageElapsedMs"].as_u64().is_some());
+        assert!(matches!(progress["workerLastStage"].as_str(), Some(
+            "target_identity_query" | "physical_geometry_query" | "native_geometry_query"
+            | "frame_allocation" | "print_window_call" | "gdi_flush" | "frame_readback"
+        )));
+    }
     match result {
         Ok(frame) => {
             assert_print_worker_completed(&capture);
@@ -1299,6 +1323,9 @@ fn print_window_worker_reports_full_content_capture_while_owner_messages_are_pau
             for key in ["cleanupPending", "pendingProcessRetained", "resourceReleaseVerified", "verified"] {
                 assert_eq!(worker[key], json!(false), "{key}");
             }
+            assert_eq!(worker["workerReplyReceived"], json!(false));
+            assert_eq!(worker["workerReplyCompleted"], json!(false));
+            assert_eq!(worker["workerIpcEofObserved"], json!(false));
         }
     }
 }
@@ -2115,6 +2142,7 @@ fn print_window_budget_checks_both_pixel_planes_before_native_allocation() {
         ] {
             let error = capture_print_window_rgba_in_scope(
                 HWND::default(), physical, native, budget,
+                &mut |_| panic!("An over-budget frame must not report allocation or call native APIs."),
             ).unwrap_err();
             assert_eq!(error.code, "budget_exceeded");
             assert_eq!(error.payload["route"], json!("print-window"));

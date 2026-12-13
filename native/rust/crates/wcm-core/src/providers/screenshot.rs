@@ -136,6 +136,7 @@ mod imp {
     use crate::providers::ProviderError;
     use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::dpi;
+    use crate::providers::print_window_worker::{CaptureStage, ProgressCallback};
     use crate::providers::wgc;
     use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
@@ -574,8 +575,8 @@ mod imp {
     }
 
     pub(crate) fn serve_print_window_worker(args: &[String]) -> Result<(), ProviderError> {
-        crate::providers::print_window_worker::serve(args, |hwnd, budget| {
-            capture_via_print_window_rgba_direct(hwnd, budget).map(|frame| {
+        crate::providers::print_window_worker::serve(args, |hwnd, budget, progress| {
+            capture_via_print_window_rgba_direct(hwnd, budget, progress).map(|frame| {
                 frame.map(|frame| crate::providers::print_window_worker::CapturedFrame {
                     width: frame.bounds.width, height: frame.bounds.height,
                     left: frame.bounds.left, top: frame.bounds.top,
@@ -588,9 +589,10 @@ mod imp {
     }
 
     fn capture_via_print_window_rgba_direct(
-        hwnd: HWND, frame_budget: FrameByteBudget,
+        hwnd: HWND, frame_budget: FrameByteBudget, progress: &mut ProgressCallback<'_>,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         finish_print_window_dpi_scope(dpi::with_per_monitor_v2_observed(|| {
+            progress(CaptureStage::PhysicalGeometryQuery)?;
             let mut outer = windows::Win32::Foundation::RECT::default();
             unsafe { GetWindowRect(hwnd, &mut outer) }.map_err(|native_error| {
                 let mut error = ProviderError::unavailable(format!(
@@ -605,6 +607,7 @@ mod imp {
             ))?;
             let mut native_start = POINT { x: outer.left, y: outer.top };
             let mut native_end = POINT { x: outer.right, y: outer.bottom };
+            progress(CaptureStage::NativeGeometryQuery)?;
             if !unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut native_start) }.as_bool()
                 || !unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut native_end) }.as_bool()
             {
@@ -629,7 +632,7 @@ mod imp {
                 }));
                 error
             })?;
-            capture_print_window_rgba_in_scope(hwnd, bounds, native_bounds, frame_budget)
+            capture_print_window_rgba_in_scope(hwnd, bounds, native_bounds, frame_budget, progress)
                 .map_err(|mut error| {
                     error.payload.insert("captureBounds".to_string(), json!({
                         "left": bounds.left, "top": bounds.top, "width": bounds.width, "height": bounds.height,
@@ -644,7 +647,7 @@ mod imp {
 
     fn capture_print_window_rgba_in_scope(
         hwnd: HWND, bounds: NormalizedBounds, native_bounds: NormalizedBounds,
-        frame_budget: FrameByteBudget,
+        frame_budget: FrameByteBudget, progress: &mut ProgressCallback<'_>,
     ) -> Result<Option<PrintWindowFrame>, ProviderError> {
         // PrintWindow's compositor path can ignore the DC mapping mode and render in the
         // target's native DPI units. Capture that complete extent, then resample explicitly.
@@ -659,6 +662,7 @@ mod imp {
                 error
             })?;
         }
+        progress(CaptureStage::FrameAllocation)?;
         let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
         if screen_dc.0.is_invalid() {
             return Err(ProviderError::unavailable("GetDC failed"));
@@ -707,14 +711,17 @@ mod imp {
             dc: mem_dc.0,
             prev,
         };
+        progress(CaptureStage::PrintWindowCall)?;
         if !unsafe { PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
             return Ok(None);
         }
+        progress(CaptureStage::GdiFlush)?;
         if !unsafe { GdiFlush() }.as_bool() {
             let mut error = ProviderError::unavailable("GdiFlush reported a failed PrintWindow batch.");
             error.payload.insert("captureStage".to_string(), json!("gdi_flush"));
             return Err(error);
         }
+        progress(CaptureStage::FrameReadback)?;
         let pixel_count = (width as usize).saturating_mul(height as usize);
         let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4) };
         let source_dimensions = (width, height);
@@ -1853,6 +1860,15 @@ mod evidence_tests {
             "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
             "printWindowWorker": {
                 "workerRequestSubmitted": true, "frameProduced": null,
+                "workerIpcEofObserved": true, "workerReplyCompleted": false,
+                "workerProgressScope": "worker_reported_program_boundary",
+                "workerProgressLimit": 8, "workerProgressCount": 1,
+                "workerLastStage": "native_geometry_query",
+                "workerLastStageSequence": 1, "workerLastStageElapsedMs": 0,
+                "workerProgressWriteFailure": {
+                    "stage": "frame_allocation", "sequence": 2,
+                    "code": "provider_unavailable", "message": "original progress write failure",
+                },
                 "resourceReleaseVerified": false, "desktop": { "bindingVerified": false },
             },
             "wgcCleanupFailed": true, "dpiContextRestored": null,
