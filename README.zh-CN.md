@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.101`。
+Cargo 工作区版本：`0.10.102`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -117,6 +117,7 @@ Cargo 工作区版本：`0.10.101`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
 - `action.interact(verifyVisualChange=true)` 的 `verification.beforeCapture`、`verification.afterCapture` 和 `verification.error.evidence` 中，每个已记录样本都必须确认 `backgroundSafe=true`。任一样本缺少该标志或未确认安全，动作顶层均返回 `backgroundSafe=false`。未执行的截图不增加限制。外层前台和光标端点、原始样本、派发及预期结果验证分别保留。
+- `action.interact` 根据动作首尾的最小化状态计算 `windowStateChanged`，缺少任一端点时返回 `null`。已记录的唤醒结果保留在 `minimizedWakeApplied` 和 `wokeFromMinimized`，即使窗口再次最小化也保留。未请求唤醒时，观察到窗口恢复可同时返回 `wokeFromMinimized=true` 和 `minimizedWakeApplied=false`。
 - 旧工具 `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 在成功及失败时均报告包装器完整调用区间的会话／最小化端点；不同的 Provider 区间保留在 `providerObservation`。已知 `backgroundSafe=false` 不得被外围保持端点提升，原始派发、清理及错误证据保持不变。状态变化不建立变化原因或验证请求动作。
 - Win32 后台指针命中最多下降 16 级子窗口。深度 16 的叶窗口仍可使用；若还有更深子窗口，必须在任何消息原语前返回 `provider_unavailable` 和 `degradedReason="child_hit_test_depth_exceeded"`。失败经 action-evidence 复制及全部证据级别保留 `childHitTestDepth`、`childHitTestDepthLimit`、`childHitTestTruncated=true`、零原语尝试／确认、`dispatched=false`、`verified=false` 和未回退状态。坐标转换失败不得重试为祖先命中。UIA／CDP 路由及应用兼容性边界保持不变。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。
@@ -160,6 +161,7 @@ Cargo 工作区版本：`0.10.101`。
 - `automation.step` 和 `workflow.run` 在执行前检查 `expectedPlanId`。`dryRun` 不占用幂等键。显式 `idempotencyKey` 不得为空白。每个 Runtime 去掉键两端的空白，按工具分别在首步前登记。同一计划并发复用该键返回 `observation_cancelled` 和 `degradedReason="idempotency_in_progress"`。执行中或缓存中的键若对应另一计划（包括改变计划的恢复补丁），返回 `validation_failed`。
 - `evidence.stepsRun` 统计本次实际调用，包含失败的调用。回放保留历史 `data.stepsRun`，本次报告 `evidence.stepsRun=0`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。每个工具在内存中最多缓存 100 个成功结果。失败会释放幂等键，已产生的效果不会回滚。重试前必须检查前序回执。缓存淘汰或新建 Runtime 后可以再次执行。
 - `automation.step` 每次实际 resolve 后在 `evidence.resolveResult` 保留完整结果，每次实际 action 后在 `evidence.actionResult` 保留完整结果。各阶段的 route、wake、cleanup、前台／光标和安全字段必须分开保留，不得扁平化覆盖。resolve 失败返回 `actionAttempted=false`、`dispatched=false`，但可保留已应用的唤醒。阶段成功或 API 确认不得设置全流程 `verified=true`。`summary` 沿用既有对象／长字符串递归精简；数组字段生成 `<field>Count` 和适用的字符串预览。`standard`／`debug` 保留原始结果。回放不新增观测。
+- `automation.step` 后续预览或截图失败时，重试前必须检查 `actionResult.evidence.dispatched`。成功的只读预览返回 `dispatched=false`。已确认派发或派发状态未知时，必须先检查目标状态。
 - `workflow.run` 在索引对象 `evidence.stepReceipts.<index>` 保留每个已调用步骤的 `index`、`tool` 和 `result`。结果仅排除顶层 `data`；原始错误、trace ID、派发、唤醒、清理和会话证据保持步骤作用域，`summary` 也保留该结构。`evidence.stepsRun` 计入失败调用；失败后不得执行后续步骤。工作流固定 `verified=false`，不覆盖各步骤的验证状态。失败工作流不得声称全流程 `dispatched=false`；重试和恢复补丁必须先检查前序派发回执。成功 `data.steps` 与幂等缓存的数据保持不变。回放只返回已存成功数据，不新增调用或回执。
 
 ## 自有桌面生命周期与原生 Worker

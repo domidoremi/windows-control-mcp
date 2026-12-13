@@ -311,7 +311,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Run one bounded closed-loop automation step: resolve a target, optionally act, and optionally verify.",
+            description: "Resolve a target, preview or act, then optionally observe. Check actionResult.evidence.dispatched before retrying after an observation failure. Preview does not dispatch input.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
@@ -538,7 +538,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only",
-                        "description": "Applies to explicit background messages. background_wake can restore the target without activation and records the state change."
+                        "description": "Applies to explicit background messages. background_wake attempts to restore without activation. minimizedWakeApplied records the wake. windowStateChanged compares initial and final minimized states, or is null if either sample is missing."
                     },
                     "verifyVisualChange": { "type": "boolean", "default": false, "description": "Compare reliable before/after frames from the same capture route for explicit background messages. Route changes return visualChangeObserved=null. Every recorded capture must report backgroundSafe=true for the action to report backgroundSafe=true. Frame differences never verify the intended action." },
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
