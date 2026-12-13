@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.125`。
+Cargo 工作区版本：`0.10.126`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -88,6 +88,7 @@ args = []
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
 | `evidence.diff` | `frame_changed` 比较同路径、同尺寸的帧。任一 RGB 通道差值达到 `channelThreshold` 就计为一个变化像素。`changedRatio` 大于零即记录变化，达到 `minChangeRatio` 才满足比例条件。尺寸变化也满足条件，此时 `resized=true`、`diff=null`。 |
+| `verification.changeRatioMet` | `action.interact` 的后台消息路径启用 `verifyVisualChange` 后，任一 RGB 通道差值达到 16 就计入变化。变化比例达到 `verifyMinChangeRatio` 返回 `true`，低于门槛返回 `false`。尺寸变化或帧不可比时无比例可用。达标不能验证操作结果。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
 | `selectionChangeObserved`、`selectionVerified` | UIA 列表项的 `InvokePattern` 可在调用前后读取选中状态。即使观察到变化，也只记录变化。只有 `SelectionItemPattern.Select` 得到确认且读回已选中，才验证选中结果。重复选中同一项可以没有变化。 |
 | `expansionChangeObserved`、`expansionVerified` | UIA 调用 `ExpandCollapsePattern` 时，叶节点或未知状态不派发。只有收到应答并读回预期的展开或折叠状态才通过验证。仅部分展开时记录变化。 |
