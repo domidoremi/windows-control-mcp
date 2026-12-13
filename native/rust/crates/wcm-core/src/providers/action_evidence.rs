@@ -185,6 +185,7 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "route", "adapter", "dispatched", "dispatchStage", "dispatchPrimitiveAttempts",
         "dispatchPrimitiveAcknowledgements", "lastDispatchPrimitive", "partialDispatchPossible",
         "verified", "visualChangeObserved", "verificationMethod", "fallbackAttempted",
+        "valueReadBefore", "valueReadAfter", "valueChangeObserved", "expectedValueObserved", "valueVerified",
         "intrusiveFallbackRequired", "foregroundPreserved", "cursorPreserved", "foregroundChanged",
         "pointerMoved", "backgroundSafe", "sessionObservationReason", "degradedReason",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",

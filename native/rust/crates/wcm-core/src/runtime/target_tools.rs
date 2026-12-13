@@ -1434,18 +1434,15 @@ impl Runtime {
                 return match semantic_res {
                     Ok(mut payload) => {
                         payload.insert("route".to_string(), json!("uia-semantic"));
-                        payload.insert("dispatched".to_string(), json!(true));
-                        payload.insert("verified".to_string(), json!(false));
-                        payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
+                        payload.entry("dispatched".to_string()).or_insert(json!(true));
+                        payload.entry("verified".to_string()).or_insert(json!(false));
+                        payload.entry("verificationMethod".to_string()).or_insert(json!("uia_api_ack_only"));
                         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
                         payload.insert("timeoutMs".to_string(), json!(timeout_ms));
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("windows-rust"));
                         ev.insert("route".to_string(), json!("uia-semantic"));
                         ev.insert("executionMode".to_string(), json!(execution_mode));
-                        ev.insert("dispatched".to_string(), json!(true));
-                        ev.insert("verified".to_string(), json!(false));
-                        ev.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
                         ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
                         for key in ["direction", "amount", "pattern"] {
@@ -3140,6 +3137,45 @@ mod tests {
         let no_op = BackgroundAction::parse("scroll", zero_scroll.as_object().unwrap(), None).unwrap();
         assert!(no_op.is_no_op());
         assert!(no_op.validate_before_wake(bg_input::CoordSpace::Screen).is_ok());
+    }
+
+    #[test]
+    fn uia_text_routes_preserve_scoped_readback_at_each_evidence_level() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.set_target("edit", json!({"route":"uia"}).as_object().unwrap().clone());
+        let write = |_: &JsonObject, _: &str, _: u64| {
+            Ok(json!({
+                "verificationMethod":"uia_value_readback", "dispatched":true, "verified":false,
+                "route":"uia-semantic", "valueReadBefore":"observed", "valueReadAfter":"observed",
+                "valueChangeObserved":false, "expectedValueObserved":true, "valueVerified":true,
+                "visualChangeObserved":null
+            }).as_object().unwrap().clone())
+        };
+        let args = json!({"targetId":"edit", "value":"fixture text"});
+        let args = args.as_object().unwrap();
+        let legacy = runtime.observe_legacy_action(args, || runtime.action_set_value_dispatch_with_uia(
+            &crate::catalog::tool_by_name("action.setValue").unwrap(), crate::result::now_ms(), args,
+            &LegacySemanticUiaOps { set_value: &write, ..LegacySemanticUiaOps::live() },
+        ));
+        let interact = runtime.action_interact_dispatch_with_uia(
+            &crate::catalog::tool_by_name("action.interact").unwrap(), crate::result::now_ms(),
+            json!({"targetId":"edit", "action":"typeText", "text":"fixture text"}).as_object().unwrap(),
+            &mut None, &UiaSemanticOps { set_value: &write, ..UiaSemanticOps::live() },
+        );
+        for result in [legacy, interact] {
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for level in ["standard", "summary"] {
+                let view = crate::result::apply_evidence_level(result.clone(), Some(level), None);
+                for key in ["evidence", if level == "standard" { "data" } else { "summary" }] {
+                    assert_eq!(view[key]["verificationMethod"], json!("uia_value_readback"));
+                    assert_eq!(view[key]["valueVerified"], json!(true));
+                    assert_eq!(view[key]["valueChangeObserved"], json!(false));
+                    assert_eq!(view[key]["expectedValueObserved"], json!(true));
+                    assert_eq!(view[key]["verified"], json!(false));
+                }
+                assert!(!Value::Object(view).to_string().contains("fixture text"));
+            }
+        }
     }
 
     #[test]

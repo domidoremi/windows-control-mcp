@@ -13,6 +13,7 @@ mod imp {
         SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
         SafeArrayUnaccessData,
     };
+    use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
         ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
@@ -24,7 +25,7 @@ mod imp {
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-        UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+        UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
         UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
         UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
@@ -1030,9 +1031,46 @@ mod imp {
         value: &str,
         timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+        observe_action(target, "uia-semantic", "uia_value_readback", |dispatch| {
             uia_set_value_dispatch(target, value, timeout_ms, dispatch)
         })
+    }
+
+    type ValueSample = Result<BSTR, &'static str>;
+
+    fn sample_value(protection: Option<VARIANT>, read: impl FnOnce() -> Option<BSTR>) -> ValueSample {
+        // Ignore UIA defaults. Unsupported properties may be a reserved COM object.
+        match protection.filter(|v| v.vt() == VT_BOOL).and_then(|v| bool::try_from(&v).ok()) {
+            Some(false) => {}
+            Some(true) => return Err("protected_control"),
+            None => return Err("protection_unknown"),
+        }
+        let value = read().ok_or("read_failed")?;
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        // BSTR deref maps both a missing pointer and an allocated empty value to [].
+        let raw = value.into_raw();
+        if raw.is_null() {
+            return Err("missing_value");
+        }
+        Ok(unsafe { BSTR::from_raw(raw) })
+    }
+
+    fn attach_value_readback(
+        out: &mut JsonObject,
+        before: &ValueSample,
+        after: &ValueSample,
+        expected: &BSTR,
+        acknowledged: bool,
+    ) {
+        let changed = before.as_ref().ok().zip(after.as_ref().ok()).map(|(a, b)| a != b);
+        let matched = after.as_ref().ok().map(|value| value == expected);
+        out.insert("valueReadBefore".to_string(), json!(before.as_ref().err().copied().unwrap_or("observed")));
+        out.insert("valueReadAfter".to_string(), json!(after.as_ref().err().copied().unwrap_or("observed")));
+        out.insert("valueChangeObserved".to_string(), json!(changed));
+        out.insert("expectedValueObserved".to_string(), json!(matched));
+        out.insert("valueVerified".to_string(), json!(acknowledged && matched == Some(true)));
     }
 
     fn uia_set_value_dispatch(
@@ -1069,14 +1107,25 @@ mod imp {
             ));
         }
         let bstr = allocate_set_value_bstr(value)?;
-        dispatch.call("ValuePattern.SetValue", true, || unsafe { value_pat.SetValue(&bstr) }.map_err(|e| {
-            uia_error(
+        let sample = || sample_value(
+            unsafe { el.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok(),
+            || unsafe { value_pat.CurrentValue() }.ok(),
+        );
+        let before = sample();
+        let write = dispatch.call("ValuePattern.SetValue", true, || {
+            unsafe { value_pat.SetValue(&bstr) }.map_err(|e| uia_error(
                 "intrusive_fallback_required",
-                format!("ValuePattern.SetValue failed: {e}"),
+                format!("ValuePattern.SetValue failed: {:?}", e.code()),
                 "setValue",
-            )
-        }))?;
+            ))
+        });
+        let after = sample();
+        if let Err(mut error) = write {
+            attach_value_readback(&mut error.payload, &before, &after, &bstr, false);
+            return Err(error);
+        }
         let mut out = JsonObject::new();
+        attach_value_readback(&mut out, &before, &after, &bstr, true);
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-uia"));
@@ -1243,6 +1292,44 @@ mod imp {
             let g2 = ComGuard::init().unwrap();
             drop(g2);
             drop(g1);
+        }
+
+        #[test]
+        fn value_sampling_requires_explicit_unprotected_state_and_non_null_value() {
+            for (property, reason) in [
+                (None, "protection_unknown"),
+                (Some(VARIANT::from(0_i32)), "protection_unknown"),
+                (Some(VARIANT::from(true)), "protected_control"),
+            ] {
+                let sample = sample_value(property, || panic!("protected value read"));
+                assert_eq!(sample.unwrap_err(), reason);
+            }
+            let read = |value| sample_value(Some(VARIANT::from(false)), || value);
+            assert_eq!(read(None).unwrap_err(), "read_failed");
+            assert_eq!(read(Some(BSTR::new())).unwrap_err(), "missing_value");
+            assert!(read(Some(allocate_set_value_bstr("").unwrap())).unwrap().is_empty());
+        }
+
+        #[test]
+        fn value_readback_separates_ack_change_and_exact_match_without_text() {
+            let sample = |s| Ok(allocate_set_value_bstr(s).unwrap());
+            for (before, after, expected, ack, change, matched, verified) in [
+                (sample("initial"), sample("🦀中文"), "🦀中文", true, json!(true), json!(true), true),
+                (sample("initial"), sample("initial"), "initial", true, json!(false), json!(true), true),
+                (sample("initial"), sample(""), "", true, json!(true), json!(true), true),
+                (sample("initial"), sample("e\u{301}"), "é", true, json!(true), json!(false), false),
+                (sample("initial"), Err("missing_value"), "", true, Value::Null, Value::Null, false),
+                (Err("read_failed"), sample("initial"), "initial", true, Value::Null, json!(true), true),
+                (sample("initial"), sample(""), "", false, json!(true), json!(true), false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_value_readback(&mut out, &before, &after, &allocate_set_value_bstr(expected).unwrap(), ack);
+                assert_eq!(out["valueChangeObserved"], change);
+                assert_eq!(out["expectedValueObserved"], matched);
+                assert_eq!(out["valueVerified"], json!(verified));
+                let receipt = Value::Object(out).to_string();
+                assert!(!receipt.contains("initial") && !receipt.contains("🦀中文"));
+            }
         }
 
         #[test]
