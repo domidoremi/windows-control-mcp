@@ -1747,7 +1747,7 @@ impl DomInputPlan {
                 dy: dom_integer_arg(
                     args,
                     "deltaY",
-                    -120,
+                    super::default_scroll_delta_y(args),
                     i64::from(i32::MIN)..=i64::from(i32::MAX),
                 )? as i32,
             }),
@@ -5085,7 +5085,18 @@ mod tests {
         assert_eq!(wheel["deltaY"], json!(120));
         assert_eq!(wheel["verified"], json!(false));
 
+        for (args, dx, dy) in [(json!({"deltaX":-15.0}), -15., 0.), (json!({}), 0., 120.)] {
+            let mock = MockCdp::start(vec![Some(json!({}))]);
+            let wheel = dom_input_dispatch(&mock.target, "scroll", args.as_object().unwrap()).unwrap();
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["params"]["deltaX"], json!(dx));
+            assert_eq!(requests[0]["params"]["deltaY"], json!(dy));
+            assert_eq!(wheel["dispatched"], json!(true));
+        }
+
         for zero_args in [
+            json!({ "deltaX": 0.0 }),
             json!({ "deltaY": 0 }),
             json!({ "deltaX": 0, "deltaY": 0 }),
             json!({ "deltaX": 0.0, "deltaY": 0.0 }),
