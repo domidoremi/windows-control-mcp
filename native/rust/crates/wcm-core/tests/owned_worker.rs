@@ -1888,6 +1888,38 @@ mod windows_test {
         );
         assert_eq!(semantic_frame["data"]["visualChangeObserved"], json!(true));
         let semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        // Check the prior operation's frame before any read-only rejection.
+        // Both the preflight and the later rejection retain exact whole-frame equality.
+        let read_only_preflight = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        let read_only_preflight_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let semantic_preflight_pixels = decode_frame(&semantic_frame);
+        let read_only_preflight_pixels = decode_frame(&read_only_preflight);
+        let mut read_only_preflight_comparison = capture_frame_comparison(
+            &semantic_frame, &semantic_preflight_pixels,
+            &read_only_preflight, &read_only_preflight_pixels,
+        );
+        read_only_preflight_comparison["fixtureRegions"] = fixture_region_comparison(
+            &semantic_frame, &semantic_preflight_pixels, semantic_geometry,
+            &read_only_preflight, &read_only_preflight_pixels, read_only_preflight_geometry,
+        );
+        read_only_preflight_comparison["readOnlyRejectionAttempted"] = json!(false);
+        read_only_preflight_comparison["observationStage"] = json!("before_read_only_rejection");
+        println!("owned-read-only-preflight-frame-comparison={read_only_preflight_comparison}");
+        assert_eq!(
+            read_only_preflight["data"]["visualChangeObserved"],
+            read_only_preflight_comparison["decodedFrameChanged"],
+            "Preflight observation must match independently decoded frames: {read_only_preflight_comparison}",
+        );
+        assert_eq!(
+            read_only_preflight_comparison["decodedFrameChanged"],
+            json!(false),
+            "Prior-operation frame changed before read-only rejection: {read_only_preflight_comparison}",
+        );
+        let semantic_frame = read_only_preflight;
+        let semantic_geometry = read_only_preflight_geometry;
         let read_only_before = desktop.text(hwnd, fixture_pid, READ_ONLY_ID);
         assert_eq!(read_only_before, READ_ONLY_VALUE);
         let read_only_failure = call(
@@ -2060,6 +2092,7 @@ mod windows_test {
             "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
         semantic_checks["readOnlyFrameComparison"] = read_only_frame_comparison;
+        semantic_checks["readOnlyPreflightFrameComparison"] = read_only_preflight_comparison;
         semantic_checks["missingSelectionFrameComparison"] = missing_selection_frame_comparison;
         let mut wake_checks = json!({
             "explicitCaptureReceipt":explicit_wake_receipt,
