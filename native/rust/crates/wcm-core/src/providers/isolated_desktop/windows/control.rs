@@ -615,6 +615,8 @@ fn finish_worker_reply(
     for key in [
         "dispatched", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
         "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
+        "verificationMethod", "valueReadBefore", "valueReadAfter", "valueChangeObserved",
+        "expectedValueObserved", "valueVerified",
         "observationCompleted", "observationStatus", "baselineReset",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",
@@ -957,6 +959,9 @@ fn complete_native_operation(
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
             payload.insert("backgroundSafe".to_string(), json!(false));
+            if payload.contains_key("valueVerified") {
+                payload.insert("valueVerified".to_string(), json!(false));
+            }
             if payload.contains_key("captureReliable") {
                 payload.insert("captureReliable".to_string(), json!(false));
             }
@@ -1442,6 +1447,34 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_value_readback_retains_observations_but_requires_post_identity() {
+        for stable in [true, false] {
+            let native = json!({
+                "route":"uia-semantic", "dispatched":true, "verificationMethod":"uia_value_readback",
+                "valueReadBefore":"observed", "valueReadAfter":"observed", "valueChangeObserved":false,
+                "expectedValueObserved":true, "valueVerified":true
+            });
+            let identity = if stable { Ok(HWND::default()) } else { Err(invalid("changed")) };
+            let result = complete_native_operation(
+                None, false, &mut VecDeque::new(), Ok(native.as_object().unwrap().clone()), Some(identity),
+            );
+            assert_eq!(result.is_ok(), stable);
+            let reply = WireReply::from_result("value".to_string(), result);
+            let data = finish_worker_reply(JsonObject::new(), reply, false).unwrap_or_else(|err| err.payload);
+            let last = super::super::last_operation(&data, None);
+            for receipt in [&data, &last] {
+                assert_eq!(receipt["verified"], json!(false));
+                assert_eq!(receipt["dispatched"], json!(true));
+                assert_eq!(receipt["valueChangeObserved"], json!(false));
+                assert_eq!(receipt["expectedValueObserved"], json!(true));
+                assert_eq!(receipt["valueVerified"], json!(stable));
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(stable));
+                assert_eq!(receipt["verificationMethod"], json!("uia_value_readback"));
+            }
+        }
+    }
 
     #[test]
     fn worker_non_capture_reply_does_not_claim_capture_stage() {

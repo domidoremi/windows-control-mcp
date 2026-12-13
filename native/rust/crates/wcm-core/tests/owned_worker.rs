@@ -12,6 +12,10 @@ fn main() {
             }
         }
         Some("--owned-control-fixture") => windows_test::fixture(),
+        Some("--value-readback-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::value_readback_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -1184,6 +1188,9 @@ mod windows_test {
             "primitiveAcknowledgements":data["dispatchPrimitiveAcknowledgements"],
             "workerNativeRoute":data["workerNativeRoute"],
             "providerVerified":data["verified"],
+            "valueReadBefore":data["valueReadBefore"], "valueReadAfter":data["valueReadAfter"],
+            "valueChangeObserved":data["valueChangeObserved"],
+            "expectedValueObserved":data["expectedValueObserved"], "valueVerified":data["valueVerified"],
             "foregroundPreserved":data["foregroundPreserved"],
             "cursorPreserved":data["cursorPreserved"],
             "backgroundSafe":data["backgroundSafe"],
@@ -1227,12 +1234,19 @@ mod windows_test {
         }
     }
 
-    pub(super) fn acceptance() {
-        let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
-        assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
-        let cursor_before = sample_physical_cursor();
-        let session_trace_started = Instant::now();
-        let mut session_trace_previous = SessionEndpoint::capture();
+    struct OwnedFixture {
+        runtime: Runtime,
+        created: Value,
+        started: Value,
+        launched: Value,
+        id: String,
+        hash: String,
+        desktop: FixtureDesktop,
+        fixture_pid: u32,
+        hwnd: HWND,
+    }
+
+    fn start_owned_fixture() -> OwnedFixture {
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1306,6 +1320,68 @@ mod windows_test {
         let desktop = FixtureDesktop::open(created["data"]["desktopName"].as_str().unwrap());
         let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
         let hwnd = desktop.window(fixture_pid, &hash);
+        OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd }
+    }
+
+    pub(super) fn value_readback_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        let found = good(&runtime, json!({
+            "action":"find", "sessionId":id, "windowHandleHash":hash,
+            "selectors":{"controlType":"Edit","automationId":EDIT_ID.to_string()}
+        }));
+        let runtime_id = found["data"]["workerResult"]["target"]["runtimeIdHash"].as_str().unwrap();
+        assert!(!runtime_id.is_empty());
+        assert_eq!(desktop.text(hwnd, fixture_pid, EDIT_ID), EDIT_INITIAL);
+        let mut results = Vec::new();
+        for (text, changed) in [(EDIT_VALUE, true), (EDIT_VALUE, false), ("", true)] {
+            let result = call(&runtime, json!({
+                "action":"interact", "sessionId":id, "windowHandleHash":hash,
+                "operation":"setValue", "text":text,
+                "selectors":{"controlType":"Edit", "automationId":EDIT_ID.to_string(), "runtimeIdHash":runtime_id}
+            }));
+            let observed = desktop.text(hwnd, fixture_pid, EDIT_ID) == text;
+            println!("value-receipt={} independentMatch={observed}", semantic_evidence(&result));
+            let success = result["ok"] == json!(true);
+            results.push((result, changed, observed));
+            if !success { break; }
+        }
+        desktop.close();
+        let closed = good(&runtime, json!({"action":"close", "sessionId":id}));
+        assert_eq!(closed["data"]["closed"], json!(true));
+        assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], json!(true));
+        let after = SessionEndpoint::capture();
+        let foreground = before.foreground.zip(after.foreground).map(|(a,b)| a == b);
+        let cursor = before.cursor.zip(after.cursor).map(|(a,b)| a == b);
+        println!("cleanupVerified=true foregroundPreserved={foreground:?} cursorPreserved={cursor:?}");
+        for (result, changed, observed) in results {
+            assert_eq!(result["ok"], json!(true), "{}", result["error"]["code"]);
+            assert!(observed);
+            for section in ["data", "evidence"] {
+                let receipt = &result[section];
+                assert_eq!(receipt["workerNativeRoute"], json!("uia-semantic"));
+                assert_eq!(receipt["dispatched"], json!(true));
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(receipt["valueChangeObserved"], json!(changed));
+                assert_eq!(receipt["expectedValueObserved"], json!(true));
+                assert_eq!(receipt["valueVerified"], json!(true));
+                assert_eq!(receipt["verified"], json!(false));
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
+            }
+        }
+        assert_eq!(foreground, Some(true));
+        assert_eq!(cursor, Some(true));
+    }
+
+    pub(super) fn acceptance() {
+        let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
+        assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
+        let cursor_before = sample_physical_cursor();
+        let session_trace_started = Instant::now();
+        let mut session_trace_previous = SessionEndpoint::capture();
+        let OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd } = start_owned_fixture();
         let foreign = call(
             &runtime,
             json!({
