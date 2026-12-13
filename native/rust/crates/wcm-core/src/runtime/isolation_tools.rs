@@ -18,7 +18,8 @@ impl Runtime {
         if matches!(
             args.get("action").and_then(Value::as_str),
             Some("launch" | "startWorker")
-        ) && let Some(mut blocked) = self.intrusive_action_preflight(tool, started_at, args)
+        ) && crate::providers::isolated_desktop::request_args_valid(args)
+            && let Some(mut blocked) = self.intrusive_action_preflight(tool, started_at, args)
         {
             if let Some(ev) = blocked.get_mut("evidence").and_then(Value::as_object_mut) {
                 for (key, value) in crate::providers::isolated_desktop::evidence(
@@ -130,6 +131,28 @@ mod tests {
         let invalid =
             runtime.run_tool("isolation.session", &json!({"action":"create","ttlMs":1.5}));
         assert_eq!(invalid["error"]["code"], json!("validation_failed"));
+        for (bad_args, expected_path) in [
+            (json!({"action": 123}), "$.action"),
+            (
+                json!({"action": "launch", "sessionId": "missing", "executable": "missing.exe", "arguments": [1]}),
+                "$.arguments[0]",
+            ),
+            (
+                json!({"action": "interact", "sessionId": "missing", "windowHandleHash": "0123456789abcdef", "operation": false}),
+                "$.operation",
+            ),
+            (
+                json!({"action": "interact", "sessionId": "missing", "windowHandleHash": "0123456789abcdef", "operation": "scroll", "direction": 1}),
+                "$.direction",
+            ),
+        ] {
+            let rejected = runtime.run_tool("isolation.session", &bad_args);
+            assert_eq!(rejected["error"]["code"], json!("validation_failed"), "{bad_args}");
+            assert_eq!(rejected["evidence"]["inputPath"], json!(expected_path), "{bad_args}");
+            assert_eq!(rejected["evidence"]["requestSubmitted"], json!(false), "{bad_args}");
+            assert_eq!(rejected["evidence"]["dispatched"], json!(false), "{bad_args}");
+            assert_eq!(rejected["evidence"]["verified"], json!(false), "{bad_args}");
+        }
         #[cfg(windows)]
         {
             let idle = runtime.run_tool("isolation.session", &json!({}));

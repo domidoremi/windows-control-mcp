@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ProviderError, bounded_integer, invalid};
+use super::{ProviderError, bounded_integer, invalid_at};
 use crate::providers::screenshot::MinimizedStrategy;
 use crate::types::JsonObject;
 
@@ -56,7 +56,7 @@ impl ControlCommand {
             let source = match args.get("selectors") {
                 None => return Ok(JsonObject::new()),
                 Some(Value::Object(source)) => source,
-                _ => return Err(invalid("selectors must be an object.")),
+                _ => return Err(invalid_at("$.selectors", "selectors must be an object.")),
             };
             for (key, value) in source {
                 if !matches!(
@@ -66,7 +66,8 @@ impl ControlCommand {
                     .as_str()
                     .is_some_and(|text| text.len() <= 1024 && !text.contains('\0'))
                 {
-                    return Err(invalid(
+                    return Err(invalid_at(
+                        format!("$.selectors.{key}"),
                         "selectors only accepts bounded UIA string selectors; the window scope is supplied by the owned session.",
                     ));
                 }
@@ -84,7 +85,8 @@ impl ControlCommand {
                         MinimizedStrategy::BackgroundWake
                     }
                     _ => {
-                        return Err(invalid(
+                        return Err(invalid_at(
+                            "$.minimizedStrategy",
                             "minimizedStrategy must be report_only or background_wake.",
                         ));
                     }
@@ -92,7 +94,7 @@ impl ControlCommand {
                 let include_pixels = match args.get("includePixels") {
                     None => false,
                     Some(Value::Bool(value)) => *value,
-                    _ => return Err(invalid("includePixels must be a boolean.")),
+                    _ => return Err(invalid_at("$.includePixels", "includePixels must be a boolean.")),
                 };
                 Ok(Self::Capture {
                     include_pixels,
@@ -108,16 +110,24 @@ impl ControlCommand {
                     .get("executionMode")
                     .is_some_and(|value| value.as_str() != Some("semantic"))
                 {
-                    return Err(invalid(
+                    return Err(invalid_at(
+                        "$.executionMode",
                         "The isolated worker only accepts executionMode=semantic; system input and message fallback are not available.",
                     ));
                 }
-                let operation = args
-                    .get("operation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("invoke");
+                let operation = match args.get("operation") {
+                    None => "invoke",
+                    Some(Value::String(value)) => value.as_str(),
+                    Some(_) => {
+                        return Err(invalid_at(
+                            "$.operation",
+                            "Isolated interaction supports invoke, setValue, scroll, or select.",
+                        ));
+                    }
+                };
                 if !matches!(operation, "invoke" | "setValue" | "scroll" | "select") {
-                    return Err(invalid(
+                    return Err(invalid_at(
+                        "$.operation",
                         "Isolated interaction supports invoke, setValue, scroll, or select.",
                     ));
                 }
@@ -127,25 +137,36 @@ impl ControlCommand {
                         Some(text.clone())
                     }
                     _ => {
-                        return Err(invalid(
+                        return Err(invalid_at(
+                            "$.text",
                             "text must be a string without NUL characters, at most 16,384 bytes.",
                         ));
                     }
                 };
                 if operation == "setValue" && text.is_none() {
-                    return Err(invalid(
+                    return Err(invalid_at(
+                        "$.text",
                         "setValue requires explicit text; an empty string clears the value.",
                     ));
                 }
                 if operation == "select" && text.as_ref().is_none_or(|text| text.is_empty()) {
-                    return Err(invalid("select requires non-empty text."));
+                    return Err(invalid_at("$.text", "select requires non-empty text."));
                 }
-                let direction = args
-                    .get("direction")
-                    .and_then(Value::as_str)
-                    .unwrap_or("down");
+                let direction = match args.get("direction") {
+                    None => "down",
+                    Some(Value::String(value)) => value.as_str(),
+                    Some(_) => {
+                        return Err(invalid_at(
+                            "$.direction",
+                            "direction must be up, down, left, or right.",
+                        ));
+                    }
+                };
                 if !matches!(direction, "up" | "down" | "left" | "right") {
-                    return Err(invalid("direction must be up, down, left, or right."));
+                    return Err(invalid_at(
+                        "$.direction",
+                        "direction must be up, down, left, or right.",
+                    ));
                 }
                 Ok(Self::Interact {
                     operation: operation.to_string(),
@@ -156,7 +177,7 @@ impl ControlCommand {
                     timeout_ms: bounded_integer(args, "timeoutMs", 1_000, 0, 2_000)?,
                 })
             }
-            _ => Err(invalid("Unsupported isolated control action.")),
+            _ => Err(invalid_at("$.action", "Unsupported isolated control action.")),
         }
     }
 }

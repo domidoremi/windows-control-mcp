@@ -48,24 +48,84 @@ enum Request {
 
 impl Request {
     pub(super) fn parse(args: &JsonObject) -> Result<Self, ProviderError> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("inspect");
+        let action = match args.get("action") {
+            None => "inspect",
+            Some(Value::String(value)) => value.as_str(),
+            Some(_) => {
+                return Err(invalid_at(
+                    "$.action",
+                    "isolation.session action must be create, launch, inspect, close, startWorker, capture, find, or interact.",
+                ));
+            }
+        };
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "action"
+                    | "sessionId"
+                    | "windowHandleHash"
+                    | "ttlMs"
+                    | "memoryLimitMiB"
+                    | "executable"
+                    | "arguments"
+                    | "cwd"
+                    | "includePixels"
+                    | "minimizedStrategy"
+                    | "operation"
+                    | "executionMode"
+                    | "selectors"
+                    | "text"
+                    | "direction"
+                    | "units"
+                    | "timeoutMs"
+                    | "acknowledgeIntrusive"
+                    | "reason"
+                    | "evidenceLevel"
+                    | "maxOutputTokens"
+            ) {
+                return Err(invalid_at(
+                    format!("$.{key}"),
+                    &format!("Unsupported isolation.session field '{key}'."),
+                ));
+            }
+        }
+        let ttl_ms = bounded_integer(args, "ttlMs", 60_000, 1_000, 600_000)?;
+        let memory_mib = bounded_integer(args, "memoryLimitMiB", 512, 128, 1_024)?;
+        let _ = bounded_integer(args, "units", 3, 1, 20)?;
+        let _ = bounded_integer(args, "timeoutMs", 1_000, 0, 2_000)?;
+        if let Some(ack) = args.get("acknowledgeIntrusive")
+            && !ack.is_boolean()
+        {
+            return Err(invalid_at(
+                "$.acknowledgeIntrusive",
+                "isolation.session.acknowledgeIntrusive must be a boolean.",
+            ));
+        }
+        if let Some(reason) = args.get("reason")
+            && !reason.is_string()
+        {
+            return Err(invalid_at(
+                "$.reason",
+                "isolation.session.reason must be a string.",
+            ));
+        }
         let id = || -> Result<String, ProviderError> {
             args.get("sessionId")
                 .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty() && id.len() <= 128 && !id.contains('\0'))
                 .map(ToString::to_string)
                 .ok_or_else(|| {
-                    invalid("This action requires a non-empty sessionId of at most 128 bytes.")
+                    invalid_at(
+                        "$.sessionId",
+                        "This action requires a non-empty sessionId of at most 128 bytes.",
+                    )
                 })
         };
         match action {
             "create" => Ok(Self::Create {
                 id: format!("isolated:{}", crate::trace_id()),
-                ttl_ms: bounded_integer(args, "ttlMs", 60_000, 1_000, 600_000)?,
-                memory_mib: bounded_integer(args, "memoryLimitMiB", 512, 128, 1_024)?,
+                ttl_ms,
+                memory_mib,
             }),
             "launch" => {
                 let id = id()?;
@@ -73,30 +133,43 @@ impl Request {
                     .get("executable")
                     .and_then(Value::as_str)
                     .filter(|path| !path.is_empty() && !path.contains('\0'))
-                    .ok_or_else(|| invalid("launch requires an absolute local executable path."))?
+                    .ok_or_else(|| {
+                        invalid_at(
+                            "$.executable",
+                            "launch requires an absolute local executable path.",
+                        )
+                    })?
                     .to_string();
                 let arguments = match args.get("arguments") {
                     None => Vec::new(),
                     Some(Value::Array(items)) if items.len() <= 64 => items
                         .iter()
-                        .map(|item| {
+                        .enumerate()
+                        .map(|(index, item)| {
                             item.as_str()
                                 .filter(|s| !s.contains('\0'))
                                 .map(ToString::to_string)
                                 .ok_or_else(|| {
-                                    invalid(
+                                    invalid_at(
+                                        format!("$.arguments[{index}]"),
                                         "Every argument must be a string without NUL characters.",
                                     )
                                 })
                         })
                         .collect::<Result<Vec<_>, _>>()?,
-                    _ => return Err(invalid("arguments must be an array of at most 64 strings.")),
+                    _ => {
+                        return Err(invalid_at(
+                            "$.arguments",
+                            "arguments must be an array of at most 64 strings.",
+                        ));
+                    }
                 };
                 let cwd = match args.get("cwd") {
                     None => None,
                     Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => Some(s.clone()),
                     _ => {
-                        return Err(invalid(
+                        return Err(invalid_at(
+                            "$.cwd",
                             "cwd must be a non-empty absolute local directory path.",
                         ));
                     }
@@ -108,7 +181,13 @@ impl Request {
                         .sum::<usize>()
                     > 30_000
                 {
-                    return Err(invalid(
+                    let path = if arguments.is_empty() {
+                        "$.executable"
+                    } else {
+                        "$.arguments"
+                    };
+                    return Err(invalid_at(
+                        path,
                         "The encoded command line exceeds the 30,000 UTF-16-unit budget.",
                     ));
                 }
@@ -131,7 +210,12 @@ impl Request {
             "capture" | "find" | "interact" => {
                 let hash = args.get("windowHandleHash").and_then(Value::as_str)
                     .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                    .ok_or_else(|| invalid("Owned control requires the 16-digit windowHandleHash returned by this session's inspect."))?;
+                    .ok_or_else(|| {
+                        invalid_at(
+                            "$.windowHandleHash",
+                            "Owned control requires the 16-digit windowHandleHash returned by this session's inspect.",
+                        )
+                    })?;
                 Ok(Self::Control {
                     id: id()?,
                     hash: hash.to_ascii_lowercase(),
@@ -139,7 +223,8 @@ impl Request {
                     command: control::ControlCommand::parse(action, args)?,
                 })
             }
-            _ => Err(invalid(
+            _ => Err(invalid_at(
+                "$.action",
                 "isolation.session action must be create, launch, inspect, close, startWorker, capture, find, or interact.",
             )),
         }
@@ -181,22 +266,19 @@ fn bounded_integer(
 ) -> Result<u64, ProviderError> {
     match args.get(key) {
         None => Ok(default),
-        Some(value) => value
-            .as_f64()
-            .filter(|number| number.fract() == 0.0 && (min as f64..=max as f64).contains(number))
+        Some(value) => crate::plan::integral_json_i64(value, (min as i64)..=(max as i64))
             .map(|number| number as u64)
             .ok_or_else(|| {
-                let mut error = invalid(&format!("{key} must be an integer in {min}..={max}."));
-                error.payload.insert("inputPath".to_string(), json!(format!("$.{key}")));
-                for field in [
-                    "captureAttempted", "captureProduced",
-                    "minimizedWakeAttempted", "minimizedWakeApplied",
-                ] {
-                    error.payload.insert(field.to_string(), json!(false));
-                }
-                error
+                invalid_at(
+                    format!("$.{key}"),
+                    &format!("{key} must be an integer in {min}..={max}."),
+                )
             }),
     }
+}
+
+pub(crate) fn request_args_valid(args: &JsonObject) -> bool {
+    Request::parse(args).is_ok()
 }
 
 pub(crate) fn evidence(action: &str, id: Option<&str>) -> JsonObject {
@@ -234,6 +316,22 @@ pub(crate) fn evidence(action: &str, id: Option<&str>) -> JsonObject {
 
 pub(super) fn invalid(message: &str) -> ProviderError {
     ProviderError::new("validation_failed", message, evidence("validation", None))
+}
+
+pub(super) fn invalid_at(input_path: impl Into<String>, message: &str) -> ProviderError {
+    let mut error = invalid(message);
+    error
+        .payload
+        .insert("inputPath".to_string(), json!(input_path.into()));
+    for field in [
+        "captureAttempted",
+        "captureProduced",
+        "minimizedWakeAttempted",
+        "minimizedWakeApplied",
+    ] {
+        error.payload.insert(field.to_string(), json!(false));
+    }
+    error
 }
 
 #[cfg(not(windows))]
@@ -347,20 +445,37 @@ mod tests {
 
     #[test]
     fn isolation_requests_validate_numbers_and_arguments_without_silent_filtering() {
-        for bad in [
-            json!({"action":"create","ttlMs":999}),
-            json!({"action":"create","ttlMs":1.5}),
-            json!({"action":"create","memoryLimitMiB":1025}),
-            json!({"action":"launch","sessionId":"s","executable":"x","arguments":[1]}),
-            json!({"action":"launch","sessionId":"s","executable":"x","arguments":["\0"]}),
-            json!({"action":"close","sessionId":""}),
-            json!({"action":"inspect","sessionId":null}),
-            json!({"action":"unknown"}),
+        for (bad, expected_path) in [
+            (json!({"action":123}), "$.action"),
+            (json!({"action":null}), "$.action"),
+            (json!({"action":"unknown"}), "$.action"),
+            (json!({"action":"inspect","extraField":true}), "$.extraField"),
+            (json!({"action":"create","ttlMs":999}), "$.ttlMs"),
+            (json!({"action":"create","ttlMs":1.5}), "$.ttlMs"),
+            (json!({"action":"create","memoryLimitMiB":1025}), "$.memoryLimitMiB"),
+            (json!({"action":"launch","sessionId":"s","executable":"x","arguments":[1]}), "$.arguments[0]"),
+            (json!({"action":"launch","sessionId":"s","executable":"x","arguments":["ok","\0"]}), "$.arguments[1]"),
+            (json!({"action":"launch","sessionId":"s","executable":"x","cwd":""}), "$.cwd"),
+            (json!({"action":"close","sessionId":""}), "$.sessionId"),
+            (json!({"action":"inspect","sessionId":null}), "$.sessionId"),
+            (json!({"action":"capture","sessionId":"s","windowHandleHash":"bad"}), "$.windowHandleHash"),
+            (json!({"action":"capture","sessionId":"s","windowHandleHash":"0123456789abcdef","minimizedStrategy":"wake"}), "$.minimizedStrategy"),
+            (json!({"action":"capture","sessionId":"s","windowHandleHash":"0123456789abcdef","includePixels":"true"}), "$.includePixels"),
+            (json!({"action":"find","sessionId":"s","windowHandleHash":"0123456789abcdef","selectors":1}), "$.selectors"),
+            (json!({"action":"find","sessionId":"s","windowHandleHash":"0123456789abcdef","selectors":{"unknown":"x"}}), "$.selectors.unknown"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","executionMode":"intrusive"}), "$.executionMode"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","operation":123}), "$.operation"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","operation":"unknown"}), "$.operation"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","operation":"setValue"}), "$.text"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","operation":"scroll","direction":99}), "$.direction"),
+            (json!({"action":"interact","sessionId":"s","windowHandleHash":"0123456789abcdef","operation":"scroll","direction":"diagonal"}), "$.direction"),
         ] {
-            assert_eq!(
-                Request::parse(bad.as_object().unwrap()).unwrap_err().code,
-                "validation_failed"
-            );
+            let err = Request::parse(bad.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.code, "validation_failed", "{bad}");
+            assert_eq!(err.payload["inputPath"], json!(expected_path), "{bad}");
+            assert_eq!(err.payload["requestSubmitted"], json!(false), "{bad}");
+            assert_eq!(err.payload["dispatched"], json!(false), "{bad}");
+            assert_eq!(err.payload["verified"], json!(false), "{bad}");
         }
         let create = Request::parse(json!({"action":"create"}).as_object().unwrap()).unwrap();
         assert!(matches!(
