@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.104`。
+Cargo 工作区版本：`0.10.105`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -131,6 +131,7 @@ Cargo 工作区版本：`0.10.104`。
 - `frame_changed` 只比较与首帧采集路由相同的样本。其他路由的样本记录 `comparisonSkippedReason=capture_route_changed`、`observationCompleted=false`，`visualChangeObserved`、`resized` 和 `diff` 为 `null`。等待沿用原始基线和截止时间，后续匹配、失败及超时均保留累计跳过次数 `routeMismatchCount`。唤醒、前台和光标观测包含被跳过的样本。
 - 原生 text/image `observe.waitFor` 查询使用固定的非空窗口哈希时，返回 `visualWaitObservationScope="fixed_window_provider_samples"`。窗口状态端点、已观察变化、唤醒历史和前台／光标样本复用帧等待的保守累计规则，但范围是完整 Provider 读取。`firstVisualObservation`／`latestVisualObservation` 保留原始首末 Provider payload，失败时包含原始错误代码／消息；原始字段缺失保持缺失，Provider 读取不得暗示已发生捕获。顶层捕获诊断描述末次读取；终端 Provider 失败保留原始阶段／错误及此前已处理的 `lastObservation`。最新真实唤醒诊断替换旧诊断。后续安全样本或外层端点不得提升累计的 `backgroundSafe=false`；已知 `false` 优先，其余未知会话样本保持未知。这些等待返回 `dispatched=false`、`verified=false`、`visualChangeObserved=null`；只有已完成的匹配观察才能设置 `conditionVerified=true`。UIA／窗口等待及捕获／输入路由保持不变。采样累计不证明持续会话安全、新帧或任意应用兼容性。
 - `observe.start.ttlMs` 使用整数 Schema，范围为 1000–1800000 ms，仅缺省时使用默认值 300000 ms。`1000.0` 等整值 JSON 必须保留请求寿命。小数、错误类型及越界值在窗口枚举、原生订阅和会话存储前返回 `validation_failed`；拒绝保留 `inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` 及未采集／投递／验证阶段。
+- `observe.start.windowHandleHash`、`hints.windowHandleHash` 和 `observe.snapshot.windowHandleHash` 一旦提供就必须是去除首尾空白后非空的字符串。仅省略显式目标时允许使用提示目标。无效值在枚举窗口、订阅、读取原生事件或采集帧之前返回 `validation_failed` 和 `inputPath`，会话游标及帧基线保持不变。
 - `window.list.limit` 使用整数 Schema，范围为 1–200，仅缺省时使用默认值 50。`1.0` 等整值 JSON 保留请求枚举预算；显式非法值在枚举前返回 `validation_failed`，保留 `inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未采集／投递／验证阶段及 `visualChangeObserved=null`。成功结果将原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` 同步到 data 与 evidence，summary 响应保留这些标量。枚举完成不验证应用结果，必须保留 `dispatched=false`、`verified=false`；失败或截断不得证明窗口不存在。
 - `observe.events.cursor` 和 `limit` 使用整数 Schema：cursor 下限／默认值为 0，limit 范围 1–100、默认值 25。`1.0` 等整值 JSON 必须保留请求位置与页大小，仅缺省字段使用默认值。负数／无法表示的 cursor、小数、错误类型及越界 limit 在会话查找、窗口刷新或原生事件消费前返回 `validation_failed`。
 - `observe.events` 仅在本页包含帧事件时返回 `evidence.frameReceipts`，以原始 `seq` 为键。摘要模式保留各帧已有的采集路由、错误、基线或变化状态、唤醒及会话观测。外层前台和光标观测仅描述本次读取。读取事件不派发操作，也不验证预期结果。

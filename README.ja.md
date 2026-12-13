@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.104`。
+Cargo ワークスペースのバージョン: `0.10.105`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -131,6 +131,7 @@ Cargo ワークスペースのバージョン: `0.10.104`。
 - `frame_changed` は最初の取得経路と同じサンプルだけを比較します。別経路では `comparisonSkippedReason=capture_route_changed`、`observationCompleted=false` を記録し、`visualChangeObserved`、`resized`、`diff` は `null` です。元の基準と期限を維持し、以降の一致、失敗、タイムアウトにもスキップ回数 `routeMismatchCount` を保持します。復元、前面、カーソルの観測にはスキップしたサンプルも含めます。
 - 固定された空でない window hash を持つ native text/image `observe.waitFor` query は `visualWaitObservationScope="fixed_window_provider_samples"` を返します。window-state 端点、観測変化、wake 履歴、foreground/cursor sample は frame wait と同じ保守的合成を使いますが、範囲は完全な Provider 読取りです。`firstVisualObservation`／`latestVisualObservation` は最初／最新の元 Provider payload と、失敗時の元 error code/message を保持します。元の欠落 field は欠落したままで、Provider 読取りから capture 実行を推定してはなりません。最上位 capture 診断は最新読取りを表し、終端 Provider failure は元 stage/error と以前の処理済み `lastObservation` を保持します。最新の実 wake 診断が旧診断を置換します。後の安全 sample や外側端点で累積 `backgroundSafe=false` を昇格してはならず、既知の `false` を優先、他の不明 session sample は不明のままです。`dispatched=false`、`verified=false`、`visualChangeObserved=null` を返し、完了した一致観測だけが `conditionVerified=true` を設定します。UIA/window wait と capture/input route は不変です。sample 合成は継続 session 安全性、新規 frame、任意 app 互換性を証明しません。
 - `observe.start.ttlMs` は整数 schema、範囲 1000–1800000 ms、省略時だけ既定値 300000 ms を使用します。`1000.0` のような整数値 JSON は要求寿命を保持しなければなりません。小数、型違い、範囲外は window 列挙、native 購読、session 保存前に `validation_failed` を返し、`inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` と未取得/送信/検証段階を保持します。
+- `observe.start.windowHandleHash`、`hints.windowHandleHash`、`observe.snapshot.windowHandleHash` は指定時に前後の空白を除いて空でない文字列を要求します。明示的な対象を省略した場合だけヒントを使用します。不正な値は列挙、購読、ネイティブイベントの取得、フレーム取得の前に `validation_failed` と `inputPath` を返します。セッションのカーソルとフレームの基準は変更しません。
 - `window.list.limit` は整数 schema、範囲 1–200、省略時だけ既定値 50 を使用します。`1.0` のような整数値 JSON は要求列挙予算を保持します。不正な明示値は列挙前に `validation_failed` を返し、`inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未取得/送信/検証段階と `visualChangeObserved=null` を保持します。成功結果は原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` を data/evidence にコピーし、summary もこれらの scalar を保持します。列挙完了は app 結果の検証ではなく、`dispatched=false` と `verified=false` を維持します。列挙失敗/打ち切りは window 不在の根拠にしてはなりません。
 - `observe.events.cursor` と `limit` は整数 schema を使用します。cursor の下限/既定は 0、limit は 1–100/既定 25 です。`1.0` のような整数値 JSON は要求した位置/ページ数を保持し、省略時だけ既定値を使います。負数/表現不能 cursor、小数、型違い、範囲外 limit は session 検索、window 更新、native event drain 前に `validation_failed` を返します。
 - `observe.events` はページにフレームイベントがある場合だけ、元の `seq` をキーとする `evidence.frameReceipts` を返します。要約でも各フレームの取得経路、エラー、基準または変化の状態、復元とセッションの観測記録を保持します。外側の前面とカーソルの観測は今回の読み取りに限られます。読み取りで操作の送信や期待結果の検証は行いません。
