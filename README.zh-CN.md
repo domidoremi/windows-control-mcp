@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.80`。
+Cargo 工作区版本：`0.10.81`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -55,6 +55,7 @@ Cargo 工作区版本：`0.10.80`。
 - 捕获 Worker 必须使用调用者记录的线程桌面名称。在不调用 `SwitchDesktop` 的条件下绑定、捕获前读回名称，再恢复并读回原桌面后关闭自有打开的句柄。绑定或清理失败／未知必须阻止帧交付。调用者自己拥有目标 HWND 线程时返回 `print_window_same_thread_target`，不创建 Worker；生产等待路径不得通过泵目标消息绕过此边界。
 - `printWindowWorker` 保留请求提交、帧产出／回读、桌面绑定／恢复、取消／终止 API 确认、实际子进程退出及 I/O 完成。成功必须满足完整回执、管道 EOF、退出码 0 和父级 IPC 所有权释放。取消或终止确认本身不建立完成。待清理子进程句柄及固定堆上的 I/O 分配必须保留在单一 Worker 槽位并阻止替换；清理重试仅操作该保留子进程，不操作目标应用。`ipcHandlesReleased=true` 表示父级所有权释放；`resourceReleaseVerified=false`、`dispatched=false`、`verified=false` 固定。捕获、视觉消费者和自有 Worker 中继必须保留 false／未知生命周期值。
 - `workerObservationScope="current_request"` 区分新请求与保留的清理工作。清理未完成的拒绝将本次创建／提交／产帧阶段报告为 false，仅在 `previousWorkerCleanup` 中保留旧子进程原始证据。Worker 忙碌或状态被毒化时，既有清理／保留状态保持未知；不得将旧帧报告为本次新产帧或暗示既有资源已释放。
+- Worker 使用 `WaitForMultipleObjects` 等待保留的子进程和当前 overlapped I/O 事件，使用剩余有界期限，不周期休眠、不泵消息。已观察退出的子进程必须从待定 I/O 等待中移除。`workerWaitMechanism="native_event_and_process"`、`workerWaitCalls`、`workerWaitSignals` 和 `workerWaitTimeouts` 记录实际等待；信号不证明 I/O 完成或帧交付。完成查询失败且 I/O 仍待定、退出查询失败或原生等待失败时，必须停止清理观察，保留原始失败与待定资源所有权，供后续显式清理尝试处理。
 - `virtualDesktop.onCurrentDesktop` 为 `true`、`false` 或未知时的 `null`。`queryErrors` 保留失败操作及 HRESULT，独立成功的元数据继续可用；按索引组织的 `queryErrorDetails` 在摘要证据中保留诊断。COM 管理器创建失败返回未知元数据、原操作及 HRESULT。`queryComplete=true` 仅表示查询调用未报告错误，不验证迁移或隔离执行；元数据的 `verified=false` 保持不变。
 - `window.isolation(action="move_to_desktop")` 使用 `route="windows-virtual-desktop"`，通过同一 COM 管理器查询迁移前后位置。`desktopId` 是规范化的请求 ID；`virtualDesktopBefore` 与 `virtualDesktop` 保存实际元数据。`desktopChanged` 与兼容字段 `moved` 比较两个已知 ID（`true` / `false` / `null`），不据此认定变化由 API 引起。`expectedDesktopObserved` 比较最终 ID 与请求 ID，仅此独立检查可设置顶层 `verified=true`，不验证隔离执行或应用交互。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
@@ -248,6 +249,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.81 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 捕获 Worker 的 2 ms 休眠轮询已替换为有界原生事件／进程等待。当前 I/O 事件与保留的子进程句柄在等待期间保持所有权；已观察退出的进程从后续 I/O 等待中移除。信号、等待次数与超时独立于 I/O 完成。未确认的完成查询、退出查询或等待失败停止清理观察并保留待定资源。本轮未运行 CPU 或吞吐基准。
+- 14 项聚焦 Worker 测试通过。两项真实合成传输子进程超时分别为 2,517 ms（`reply_then_stall`，四次等待／三个信号／一次超时）与 2,513 ms（`no_reply`，三次等待／两个信号／一次超时）；清理确认取消／终止，观察退出码 1、释放 I/O，未交付帧。新增的提前退出子进程记录三次信号等待、自然退出 0，保留缺失回执错误、未知产帧及完成清理。这些传输夹具未执行原生捕获或应用／会话验收。
+- 新增自有窗口夹具，在生产 full-content 捕获前暂停目标消息线程。2,514 ms 后返回 `provider_unavailable`／`print_window_worker_timeout`，目标仍暂停，记录三次等待／两个信号／一次超时、未交付帧及未知产帧／回读。子进程 `51492` 取消／终止确认、退出码 1 及 I/O／IPC 释放均已观察；目标单独释放并销毁。前台 `21433612`、光标 `(1279,720)` 端点保持。两次 `WM_PRINT` 计数均零，因此保持 `nativePrintCallBlockingVerified=false`：当前记录不能定位被阻塞的原生阶段，也不验证新帧或预期应用效果。
+- 八项聚焦 `PrintWindow` 测试通过。其余六次实际内存／PNG 捕获保持标记／几何检查，均记录三次信号等待、零超时，前台 `21433612` 和光标 `(1279,720)` 前后相同。这些样本不证明连续会话保持，也不证明修复 0.10.80 光标差异。
+- 初次编译拒绝原生 `WAIT_TIMEOUT` 导入与既有期限常量冲突，已用别名修正。临时 wrapper 参数变量修正最初遗漏 splatting，一次 Clippy／build 仅显示 Cargo 帮助；产物检查阻止继续，两个记录已明确作废为未执行，后续 helper 要求编译 profile 完成证据。最终实际 offline workspace／all-targets Clippy 在 58.71 秒后退出 0（空闲 6.12 GiB）；locked debug build 在 37.04 秒后退出 0（8.26 GiB），确认四个可执行产物／五个 `0.10.81` package ID。锁文件仅改变五个版本。
+- 完整串行、no-fail-fast 工作区测试在 128.71 秒后退出 0（9.69 GiB）：552 项单元测试全部通过（agent 8、core 484、dev 4、MCP 36、smoke 20），另含 owned-worker IPC 和六项实际 stdio 生命周期。IPC 调用者保持前台 `21433612`、光标 `(675,918)`；14 项阶段样本端点／输入 tick 均保持，五组原始帧 RGB／alpha 差异零，受控标题／标记／值／选择／滚动方向检查通过。Worker 原生会话安全、Provider 验证和帧新鲜度仍未验证；最终捕获子进程 `60080` 记录三次信号等待、成功退出和 IPC 释放，`resourceReleaseVerified=false`。
+- 实际 debug workspace／publication 检查分别在 0.83／0.25 秒后退出 0，问题数零。实际 debug core smoke 在 1.72 秒后以 16/16 通过（9.42 GiB），实际版本 `0.10.81`；PID `20328` 自然退出 0、I/O 释放、无终止调用且独立查询不存在。Runtime 环境前后未设置，恢复已验证。独立样本 `2026-12-13T18:09:27.3286122+09:00` 确认 22 个已记录 PID 均不存在、Rust 构建／项目 target 进程零、空闲 8.62 GiB。仅删除已检查的 helper 和空 smoke runtime；保留 `.codex/tmp/validation-0.10.81.log`、历史日志、既有验收文件和构建缓存。
+- 既有光标及 0.10.78 帧差异仍未归因。暂停目标的结果仅验证捕获子进程有界失败／清理，不验证精确的 PrintWindow 阻塞位置、任意应用兼容性、最小化实时渲染或连续会话安全。未打包、发布、替换已安装服务或远端同步；2026-12-11 自动审批推送拒绝仍有效，未重试。
 
 0.10.80 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

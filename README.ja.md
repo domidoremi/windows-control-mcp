@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.80`。
+Cargo ワークスペースのバージョン: `0.10.81`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -55,6 +55,7 @@ Cargo ワークスペースのバージョン: `0.10.80`。
 - 取得 Worker は呼出し側が記録した thread desktop 名を使わなければなりません。`SwitchDesktop` を呼ばずに接続し、取得前に名前を再読取りし、元の desktop を復元して再読取りした後に開いた専用ハンドルを閉じます。接続/清理の失敗・不明は frame 交付を阻止します。呼出し側が target HWND の thread を所有する場合は `print_window_same_thread_target` を返し、Worker を作りません。生産待機経路は target message を pump してこの境界を迂回してはなりません。
 - `printWindowWorker` は request submission、frame production/readback、desktop binding/restoration、cancel/termination API 応答、実際の child exit と I/O 完了を保持します。成功には完全応答、pipe EOF、exit code 0 と親 IPC 所有権解放が必要です。取消/終了 API 応答だけで完了を確立してはなりません。清理中 child handle と固定ヒープ I/O allocation は一つの Worker slot に保持し、置換を阻止します。清理再試行は保持した child のみを扱い、target application を扱いません。`ipcHandlesReleased=true` は親所有権解放を示し、`resourceReleaseVerified=false`、`dispatched=false`、`verified=false` は固定です。取得、視覚消費側と専用 Worker relay は false/不明の lifecycle 値を保持しなければなりません。
 - `workerObservationScope="current_request"` は新しい要求と保持した清理を区別します。清理未完了の拒否は今回の creation/submission/frame 段階を false とし、以前の child の原証拠は `previousWorkerCleanup` のみに保持します。busy/poisoned Worker state は既存の清理/保持を不明のままにし、以前の frame を新しい生成結果として報告したり、既存資源の解放を示してはなりません。
+- Worker は保持した child process と現在の overlapped I/O event を `WaitForMultipleObjects` で残りの有界期限まで待ち、周期 sleep や message pump を行いません。観測済み exit の child は未完了 I/O wait から除きます。`workerWaitMechanism="native_event_and_process"`、`workerWaitCalls`、`workerWaitSignals`、`workerWaitTimeouts` は実 wait 活動を記録し、signal は I/O 完了や frame 交付を確立しません。I/O が未完了のまま completion query が失敗した場合、exit query／native wait が失敗した場合は清理観測を停止し、元の失敗と pending 所有権を後続の明示的清理まで保持します。
 - `virtualDesktop.onCurrentDesktop` は `true`、`false`、不明時の `null` です。`queryErrors` は失敗操作と HRESULT を保持し、独立して成功したメタデータを残します。索引付き `queryErrorDetails` は要約証拠にも診断を保持します。COM manager 作成失敗は不明メタデータ、元の操作、HRESULT を返します。`queryComplete=true` は問い合わせがエラーを返さなかったことだけを表し、移動や分離実行を検証しません。メタデータの `verified=false` を維持します。
 - `window.isolation(action="move_to_desktop")` は `route="windows-virtual-desktop"` と同じ COM manager で移動前後を照会します。`desktopId` は正規化した要求 ID、`virtualDesktopBefore` と `virtualDesktop` は実際のメタデータです。`desktopChanged` と互換フィールド `moved` は既知の二つの ID を比較し（`true` / `false` / `null`）、API が変化を起こしたとは断定しません。`expectedDesktopObserved` は最終 ID と要求 ID を比較し、この独立確認のみがトップレベル `verified=true` を設定できます。分離実行やアプリ操作を検証しません。
 - API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
@@ -248,6 +249,17 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.81 作業記録：
+
+- Capture Worker の 2 ms sleep polling を有界の原生 event／process wait に置換しました。現在の I/O event と保持 child handle の所有権を wait 中も維持し、観測済み exit は後続 I/O wait から除きます。signal／call／timeout は I/O 完了と分離します。未確認 completion query、exit query、wait failure は清理観測を停止して pending 所有権を保持。CPU／throughput benchmark は未実行です。
+- Focused Worker test 14 件は成功。実合成 transport-child timeout は 2,517 ms（`reply_then_stall`、wait 四／signal 三／timeout 一）と 2,513 ms（`no_reply`、wait 三／signal 二／timeout 一）。取消／終了応答、exit code 1、I/O 解放を観測し、frame は交付しません。追加 early-exit child は signal wait 三、自然 exit 0、missing-reply error／frame 不明と清理完了を保持。原生 capture、app／session 受入れは実行しません。
+- 新 owned-window fixture は production full-content capture 前に target message-owner thread を pause します。2,514 ms 後に `provider_unavailable`／`print_window_worker_timeout`、owner は pause 維持、wait 三／signal 二／timeout 一、frame 未交付、production／readback 不明。Child `51492` は取消／終了応答、exit code 1、I/O／IPC 解放を観測し、target は別に release／destroy しました。Foreground `21433612` と cursor `(1279,720)` の端点は保持。両 `WM_PRINT` count は零、`nativePrintCallBlockingVerified=false` を維持し、阻止された原生 stage、新鮮 frame、期待 app 効果は確立しません。
+- Focused `PrintWindow` test 八件は成功。他六回の実 memory／PNG capture は marker／geometry 検査を保持し、signal wait 三、timeout 零、foreground `21433612`、cursor `(1279,720)` 前後一致を記録。連続 session 保持や 0.10.80 cursor 差異の修復を証明しません。
+- 最初の compile は原生 `WAIT_TIMEOUT` import と既存 deadline constant の競合を拒否し、alias で修正しました。Temporary wrapper の argument variable 修正は最初 splatting を漏らし、Clippy／build 一回は Cargo help のみでした。Artifact 検査で停止し、両記録を未実行として明示失効、以後 helper は compiler profile 完了証拠を要求します。最終実 offline workspace／all-targets Clippy は 58.71 秒後に exit 0（空き 6.12 GiB）、locked debug build は 37.04 秒後に exit 0（8.26 GiB）、実 executable 四件／`0.10.81` package ID 五件を確認。Lockfile は五 version のみ変更しました。
+- 完全直列・no-fail-fast workspace test は 128.71 秒後に exit 0（9.69 GiB）。Unit test 552 件全成功（agent 8、core 484、dev 4、MCP 36、smoke 20）、owned-worker IPC と実 stdio lifecycle 六件も成功。IPC caller は foreground `21433612`、cursor `(675,918)` を保持し、14 stage の端点／input tick も保持、原 frame 五組の RGB／alpha 差異は零、制御 title／marker／value／selection／scroll 方向を検証しました。Worker 原生 session 安全、Provider 検証、frame 鮮度は未検証。最終 capture child `60080` は signal wait 三、正常 exit／IPC 解放、`resourceReleaseVerified=false` を記録しました。
+- 実 debug workspace／publication check は 0.83／0.25 秒後に exit 0、issue 零。実 debug core smoke は 1.72 秒で 16/16 成功（9.42 GiB）、実 version `0.10.81`。PID `20328` は自然 exit 0、I/O 解放、termination なし、独立不存在。Runtime environment は前後とも未設定で復元を検証しました。独立 sample `2026-12-13T18:09:27.3286122+09:00` は記録済み PID 22 件すべて不存在、Rust-build／project-target 零、空き 8.62 GiB。検査済み helper と空 smoke runtime のみ除去し、`.codex/tmp/validation-0.10.81.log`、過去 log、既存 acceptance file と build cache は保持しました。
+- 過去の cursor／0.10.78 frame 差異は未帰属。Paused target は capture-child の有界失敗／清理のみを検証し、正確な PrintWindow 阻止位置、任意 app 互換性、最小化 live rendering、連続 session 安全を検証しません。Packaging、publication、installed service 置換、remote sync は未実行。2026-12-11 の automatic push denial は有効で再試行していません。
 
 2026-12-13（Asia/Tokyo）の 0.10.80 作業記録：
 
