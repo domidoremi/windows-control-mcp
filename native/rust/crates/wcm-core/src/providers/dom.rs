@@ -2873,7 +2873,15 @@ mod tests {
             let requests = mock.finish();
             let error = result.unwrap_err();
             let failed_request_index = expected_keys.len();
-            assert_eq!(requests.len(), failed_request_index + 1 + expected_keys.len(), "{requests:?}");
+            println!("cdp_failed_down_release={}", json!({
+                "action": action, "error": { "code": error.code, "message": error.message },
+                "provider": error.payload,
+                "requests": requests.iter().map(|request| json!({
+                    "method": request["method"], "type": request["params"]["type"],
+                    "key": request["params"]["key"], "modifiers": request["params"]["modifiers"],
+                })).collect::<Vec<_>>(),
+            }));
+            assert_eq!(requests.len(), failed_request_index + 1 + expected_keys.len(), "{action}: {error:?}; {requests:?}");
             assert_eq!(requests[failed_request_index]["params"]["type"], json!("rawKeyDown"));
             for (request, (key, modifiers)) in requests[(failed_request_index + 1)..].iter()
                 .zip(expected_keys.iter().zip(&expected_modifiers))
