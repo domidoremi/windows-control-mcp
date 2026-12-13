@@ -763,7 +763,7 @@ impl Runtime {
         let mut window_refresh_applied = false;
         let session = if refresh || include_frame_diff {
             let Some(previous) = self.live_session(session_id) else {
-                return self.missing_observation_session(tool, started_at);
+                return self.missing_observation_read(tool, started_at, None);
             };
             let watch_hash = if include_frame_diff {
                 let watch_hash = explicit_watch_hash.or_else(|| previous.hints
@@ -815,35 +815,12 @@ impl Runtime {
                 }
                 delta_events = emitted;
             }) else {
-                let mut ev = JsonObject::new();
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                if let Some(prepared) = prepared_frame {
-                    retain_snapshot_frame(&mut ev, prepared.evidence);
-                }
-                return failure(
-                    tool,
-                    started_at,
-                    "target_not_found",
-                    "Observation session was not found or expired.",
-                    "Call observe.start to create a fresh session.",
-                    ev,
-                    false,
-                );
+                return self.missing_observation_read(tool, started_at, prepared_frame);
             };
             updated
         } else {
             let Some(session) = self.live_session(session_id) else {
-                let mut ev = JsonObject::new();
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return failure(
-                    tool,
-                    started_at,
-                    "target_not_found",
-                    "Observation session was not found or expired.",
-                    "Call observe.start to create a fresh session.",
-                    ev,
-                    false,
-                );
+                return self.missing_observation_read(tool, started_at, None);
             };
             session
         };
@@ -933,6 +910,27 @@ impl Runtime {
         success(tool, started_at, data, evidence)
     }
 
+    fn missing_observation_read(
+        &self, tool: &ToolDefinition, started_at: i64, prepared_frame: Option<FrameObservation>,
+    ) -> JsonObject {
+        let mut result = self.missing_observation_session(tool, started_at);
+        if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("degradedReason".to_string(), json!("observation_session_unavailable"));
+            if let Some(frame) = prepared_frame {
+                let mut report = frame.evidence;
+                report.insert("observationCompleted".to_string(), json!(false));
+                report.insert("observationStatus".to_string(), json!("session_unavailable"));
+                report.insert("visualChangeObserved".to_string(), Value::Null);
+                evidence.insert("windowRefreshApplied".to_string(), json!(false));
+                evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+                retain_snapshot_frame(evidence, report);
+            } else {
+                mark_observation_read_skipped(evidence);
+            }
+        }
+        result
+    }
+
     fn missing_observation_session(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
         let mut evidence = JsonObject::new();
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
@@ -1001,7 +999,7 @@ impl Runtime {
         let mut refresh_applied = false;
         let session = if refresh {
             if self.live_session(session_id).is_none() {
-                return self.missing_observation_session(tool, started_at);
+                return self.missing_observation_read(tool, started_at, None);
             }
             let curr_windows = match collect_lightweight_window_summary(64) {
                 Ok(summary) => summary,
@@ -1020,32 +1018,12 @@ impl Runtime {
                     s.push_event(ev);
                 }
             }) else {
-                let mut ev = JsonObject::new();
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return failure(
-                    tool,
-                    started_at,
-                    "target_not_found",
-                    "Observation session was not found or expired.",
-                    "Call observe.start to create a fresh session.",
-                    ev,
-                    false,
-                );
+                return self.missing_observation_read(tool, started_at, None);
             };
             updated
         } else {
             let Some(session) = self.live_session(session_id) else {
-                let mut ev = JsonObject::new();
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return failure(
-                    tool,
-                    started_at,
-                    "target_not_found",
-                    "Observation session was not found or expired.",
-                    "Call observe.start to create a fresh session.",
-                    ev,
-                    false,
-                );
+                return self.missing_observation_read(tool, started_at, None);
             };
             session
         };
@@ -1127,14 +1105,7 @@ impl Runtime {
         let mut failure = self.validation_failure(tool, started_at, message);
         if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
             evidence.insert("inputPath".to_string(), json!(input_path));
-            evidence.insert("windowRefreshApplied".to_string(), json!(false));
-            evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
-            screenshot::mark_capture_not_attempted(evidence);
-            evidence.insert("minimizedWakeAttempted".to_string(), json!(false));
-            evidence.insert("minimizedWakeApplied".to_string(), json!(false));
-            evidence.insert("visualChangeObserved".to_string(), Value::Null);
-            evidence.insert("dispatched".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
+            mark_observation_read_skipped(evidence);
         }
         failure
     }
@@ -2202,6 +2173,17 @@ fn frame_condition_observation(
     });
     payload.insert("diff".to_string(), json!(diff));
     (changed, payload)
+}
+
+fn mark_observation_read_skipped(evidence: &mut JsonObject) {
+    screenshot::mark_capture_not_attempted(evidence);
+    for key in ["windowRefreshApplied", "nativeEventBufferDrained", "minimizedWakeAttempted",
+        "minimizedWakeApplied", "observationCompleted", "dispatched", "verified"] {
+        evidence.insert(key.to_string(), json!(false));
+    }
+    evidence.insert("route".to_string(), json!("none"));
+    evidence.insert("observationStatus".to_string(), json!("unavailable"));
+    evidence.insert("visualChangeObserved".to_string(), Value::Null);
 }
 
 fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
@@ -3523,6 +3505,58 @@ mod tests {
             }).as_object().unwrap().clone(),
             outcome: Ok((route, hash.to_string())),
         }
+    }
+
+    #[test]
+    fn incremental_frame_missing_session_rejects_reads_without_attempting_a_wake() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut expired = session();
+        expired.expires_at = 0;
+        runtime.store_session(expired).unwrap();
+        for (tool, args) in [
+            ("observe.snapshot", json!({
+                "sessionId": "test", "includeFrameDiff": true, "windowHandleHash": "nonexistent-frame-target",
+                "minimizedStrategy": "background_wake",
+            })),
+            ("observe.snapshot", json!({"sessionId": "test"})),
+            ("observe.events", json!({"sessionId": "test", "refresh": true})),
+            ("observe.events", json!({"sessionId": "test"})),
+        ] {
+            let result = runtime.run_tool(tool, &args);
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(summary["error"]["code"], "target_not_found");
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["degradedReason"], "observation_session_unavailable");
+            assert_eq!(evidence["captureRoute"], "none");
+            assert!(evidence.get("frameObservation").is_none());
+            assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["captureAttempted", "minimizedWakeAttempted", "minimizedWakeApplied",
+                "windowRefreshApplied", "nativeEventBufferDrained", "dispatched", "verified"] {
+                assert_eq!(evidence[key], false, "{tool}/{key}");
+            }
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn incremental_frame_session_loss_after_capture_keeps_wake_without_claiming_comparison() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.snapshot").unwrap();
+        let mut frame = frame_on_route("target", "hash", "wgc-d3d11");
+        frame.evidence.insert("minimizedWakeApplied".to_string(), json!(true));
+        frame.evidence.insert("captureProduced".to_string(), json!(true));
+        frame.evidence.insert("cursorPreserved".to_string(), json!(false));
+        let result = runtime.missing_observation_read(&tool, now_ms(), Some(frame));
+        let evidence = &result["evidence"];
+        assert!(evidence.get("minimizedWakeApplied").is_none());
+        assert_eq!(evidence["windowRefreshApplied"], false);
+        let sample = &evidence["frameObservation"];
+        assert_eq!(sample["captureProduced"], true);
+        assert_eq!(sample["minimizedWakeApplied"], true);
+        assert_eq!(sample["cursorPreserved"], false);
+        assert_eq!(sample["observationStatus"], "session_unavailable");
+        assert_eq!(sample["observationCompleted"], false);
+        assert_eq!(sample.get("visualChangeObserved"), Some(&Value::Null));
     }
 
     #[test]
