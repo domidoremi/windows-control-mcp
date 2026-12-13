@@ -303,7 +303,6 @@ mod imp {
         warning: Option<&'static str>,
         degraded_reason: Option<&'static str>,
         intrusive_fallback_required: bool,
-        all_black: bool,
         border_disabled: Option<bool>,
         cursor_disabled: Option<bool>,
         d3d_driver: Option<&'static str>,
@@ -357,6 +356,7 @@ mod imp {
             );
             evidence.insert("route".to_string(), json!(self.route));
             record_cursor_setting(&mut evidence, self.cursor_setting.as_ref());
+            evidence.insert("allBlackFrame".to_string(), json!(self.all_black));
             evidence.insert("captureReliable".to_string(), json!(!self.all_black));
             if let Some(reason) = self.degraded_reason {
                 evidence.insert("degradedReason".to_string(), json!(reason));
@@ -1045,12 +1045,17 @@ mod imp {
             Ok(frame) => {
                 let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
                 if !all_black || (frame.width <= 1 && frame.height <= 1) {
+                    let frame_evidence = |delivered| {
+                        let mut progress = completed_frame_evidence(
+                            frame.width, frame.height, frame.rgba.len(), false, delivered,
+                            Some(frame_budget),
+                        );
+                        progress.insert("allBlackFrame".to_string(), json!(all_black));
+                        progress
+                    };
                     write_rgba_png(output_path, frame.width, frame.height, &frame.rgba)
                         .map_err(|mut err| {
-                            err.payload.extend(completed_frame_evidence(
-                                frame.width, frame.height, frame.rgba.len(), false, false,
-                                Some(frame_budget),
-                            ));
+                            err.payload.extend(frame_evidence(false));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("captureStage".to_string(), json!("output_write"));
                             err.payload.insert("wgcRuntimeLifetime".to_string(), json!(frame.runtime_lifetime));
@@ -1070,7 +1075,6 @@ mod imp {
                         warning: all_black.then_some("blank_or_black_frame_detected"),
                         degraded_reason: all_black.then_some("wgc_black_frame"),
                         intrusive_fallback_required: false,
-                        all_black,
                         border_disabled: Some(frame.border_disabled),
                         cursor_disabled: Some(frame.cursor_disabled),
                         d3d_driver: Some(frame.driver_kind),
@@ -1078,10 +1082,7 @@ mod imp {
                         wgc_runtime_lifetime: Some(frame.runtime_lifetime),
                         wgc_cleanup: Some(wgc_cleanup),
                         print_window_source_dimensions: None,
-                        capture_progress: completed_frame_evidence(
-                            frame.width, frame.height, frame.rgba.len(), false, true,
-                            Some(frame_budget),
-                        ),
+                        capture_progress: frame_evidence(true),
                     });
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
@@ -1150,7 +1151,6 @@ mod imp {
             warning: Some(if frame.all_black { "blank_or_black_frame_detected" } else { degraded }),
             degraded_reason: Some(degraded),
             intrusive_fallback_required: frame.all_black,
-            all_black: frame.all_black,
             border_disabled: None,
             cursor_disabled: None,
             d3d_driver: None,
@@ -1269,8 +1269,9 @@ mod imp {
     }
 
     fn write_placeholder_png(
-        path: &Path, progress: &JsonObject, reason: &'static str,
+        path: &Path, progress: &mut JsonObject, reason: &'static str,
     ) -> Result<(), ProviderError> {
+        progress.insert("allBlackFrame".to_string(), serde_json::Value::Null);
         write_rgba_png(path, 1, 1, &[0; 4]).map_err(|mut error| {
             error.payload.extend(progress.clone());
             error.payload.insert("route".to_string(), json!("none"));
@@ -1370,9 +1371,8 @@ mod imp {
             warning,
             degraded_reason,
             intrusive_fallback_required,
-            all_black,
         ) = if minimized {
-            write_placeholder_png(output_path, &capture_progress, "minimized_no_frame")?;
+            write_placeholder_png(output_path, &mut capture_progress, "minimized_no_frame")?;
             (
                 "none",
                 "minimized-window-metadata-only",
@@ -1384,10 +1384,9 @@ mod imp {
                 Some("window_is_minimized"),
                 Some("minimized_no_frame"),
                 false,
-                true,
             )
         } else if bounds.empty {
-            write_placeholder_png(output_path, &capture_progress, "empty_window_bounds")?;
+            write_placeholder_png(output_path, &mut capture_progress, "empty_window_bounds")?;
             (
                 "none",
                 "empty-window-bounds",
@@ -1399,7 +1398,6 @@ mod imp {
                 Some("window_has_empty_bounds"),
                 Some("empty_window_bounds"),
                 false,
-                true,
             )
         } else {
             let outcome = capture_window_background(
@@ -1409,7 +1407,7 @@ mod imp {
                 output_path,
             )?;
             let state = if visible { "visible" } else { "hidden" };
-            let reliable = outcome.reliable && visible && !outcome.all_black;
+            let reliable = outcome.reliable && visible;
             border_disabled = outcome.border_disabled;
             cursor_disabled = outcome.cursor_disabled;
             d3d_driver = outcome.d3d_driver;
@@ -1431,7 +1429,6 @@ mod imp {
                 outcome.warning,
                 outcome.degraded_reason,
                 outcome.intrusive_fallback_required,
-                outcome.all_black,
             )
         };
 
@@ -1475,7 +1472,6 @@ mod imp {
         out.insert("dpi".to_string(), json!(window_dpi));
         out.insert("dpiScale".to_string(), json!(dpi::dpi_scale(window_dpi)));
         out.insert("dpiAwareness".to_string(), json!(dpi_awareness));
-        out.insert("allBlackFrame".to_string(), json!(all_black));
         if let Some(warn) = warning {
             out.insert("captureWarning".to_string(), json!(warn));
         }
@@ -1688,6 +1684,7 @@ mod imp {
             assert_eq!(outcome.route, "wgc-d3d11");
             assert!(!outcome.reliable);
             assert_eq!(outcome.degraded_reason, Some("wgc_black_frame"));
+            assert_eq!(outcome.capture_progress["allBlackFrame"], json!(true));
             assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));
         }
 
@@ -1698,14 +1695,16 @@ mod imp {
             )));
             let mut progress = JsonObject::new();
             mark_capture_not_attempted(&mut progress);
-            write_placeholder_png(&output.0, &progress, "minimized_no_frame").unwrap();
+            write_placeholder_png(&output.0, &mut progress, "minimized_no_frame").unwrap();
+            assert_eq!(progress.get("allBlackFrame"), Some(&serde_json::Value::Null));
             let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
             assert_eq!((image.width, image.height), (1, 1));
             assert_eq!(image.rgba, [0; 4]);
 
             let blocked = output.0.join("shot.png");
             for reason in ["minimized_no_frame", "empty_window_bounds"] {
-                let error = write_placeholder_png(&blocked, &progress, reason).unwrap_err();
+                let error = write_placeholder_png(&blocked, &mut progress, reason).unwrap_err();
+                assert_eq!(error.payload.get("allBlackFrame"), Some(&serde_json::Value::Null));
                 assert_eq!(error.payload["captureStage"], json!("output_write"));
                 assert_eq!(error.payload["degradedReason"], json!("capture_output_write_failed"));
                 assert_eq!(error.payload["pngPlaceholderReason"], json!(reason));

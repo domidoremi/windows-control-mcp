@@ -1069,7 +1069,7 @@ mod tests {
         let payload = json!({
             "route":"none", "captureProduced":false, "captureReliable":false,
             "width":640, "height":480, "degradedReason":"minimized_no_frame",
-            "pngPlaceholder":true, "pngDimensions":{"width":1,"height":1},
+            "pngPlaceholder":true, "pngDimensions":{"width":1,"height":1}, "allBlackFrame":null,
         }).as_object().unwrap().clone();
         let mut png = Vec::new();
         {
@@ -1083,6 +1083,7 @@ mod tests {
         let payload = prepare_screenshot_pixels(payload, true, png.len(), || Ok(png.as_slice())).unwrap();
         let evidence = window_capture_evidence(&payload);
         assert_eq!(evidence["pngPlaceholder"], json!(true));
+        assert_eq!(evidence.get("allBlackFrame"), Some(&Value::Null));
         assert_eq!(evidence["pngDimensions"], json!({"width":1,"height":1}));
         assert_eq!(evidence["pngInlinePrepared"], json!(true));
         assert_eq!(evidence["captureProduced"], json!(false));

@@ -570,7 +570,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "windowHandleHash": { "type": "string" },
                     "targetId": { "type": "string" },
-                    "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64 with a 16 MiB encoded-byte limit. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true). Read or budget failure returns an error with capture evidence. Use evidenceLevel=standard or debug to retain data. pngInlinePrepared reports local preparation only." },
+                    "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64 with a 16 MiB encoded-byte limit. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read or budget failure returns an error with capture evidence. Use evidenceLevel=standard or debug to retain data. pngInlinePrepared reports local preparation only." },
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",

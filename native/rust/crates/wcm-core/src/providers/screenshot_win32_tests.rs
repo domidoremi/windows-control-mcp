@@ -2125,6 +2125,7 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     assert_eq!(evidence["printWindowFallbackAttempted"], json!(false));
     assert_eq!(evidence["captureFrameDimensions"], json!({ "width": 2, "height": 2 }));
     assert_eq!(evidence["captureFrameByteCount"], json!(16));
+    assert_eq!(evidence["allBlackFrame"], json!(false));
     assert_eq!(evidence["captureFrameByteBudget"], json!(FrameByteBudget::default().max_bytes()));
     assert_eq!(evidence["wgcCleanup"]["primitiveAttempts"], json!(5));
     assert_eq!(evidence["wgcCleanup"]["apiAcknowledged"], json!(true));
@@ -2141,10 +2142,9 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
     assert_eq!((image.width, image.height), (2, 2));
     assert_eq!(image.rgba, vec![255; 16]);
-    assert_eq!(
-        outcome.capture_progress,
-        completed_frame_evidence(2, 2, 16, false, true, Some(FrameByteBudget::default())),
-    );
+    let mut expected = completed_frame_evidence(2, 2, 16, false, true, Some(FrameByteBudget::default()));
+    expected.insert("allBlackFrame".to_string(), json!(false));
+    assert_eq!(outcome.capture_progress, expected);
     assert_eq!(outcome.wgc_cleanup.unwrap()["apiAcknowledged"], json!(true));
 }
 
