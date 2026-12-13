@@ -1061,9 +1061,7 @@ impl Runtime {
                 if let Some(ref wake) = wake {
                     wake.attach(payload);
                 }
-                let route_safe = !intrusive && payload.get("backgroundSafe")
-                    .and_then(Value::as_bool).unwrap_or(true);
-                observation.attach(payload, route_safe);
+                attach_interaction_session(payload, observation, intrusive);
                 payload.insert("foregroundChanged".to_string(), json!(observation.foreground_preserved.map(|preserved| !preserved)));
                 payload.insert("pointerMoved".to_string(), json!(observation.cursor_preserved.map(|preserved| !preserved)));
             }
@@ -2323,6 +2321,22 @@ impl<'a> BackgroundAction<'a> {
     }
 }
 
+fn attach_interaction_session(payload: &mut JsonObject, observation: window::SessionObservation, intrusive: bool) {
+    let route_safe = !intrusive && payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true)
+        && visual_capture_samples_safe(payload);
+    observation.attach(payload, route_safe);
+}
+
+fn visual_capture_samples_safe(payload: &JsonObject) -> bool {
+    let Some(check) = payload.get("verification") else { return true };
+    if check.get("method").and_then(Value::as_str) != Some("frame-diff-observation") {
+        return true;
+    }
+    // A skipped check has no samples unless a baseline was already taken.
+    [check.get("beforeCapture"), check.get("afterCapture"), check.pointer("/error/evidence")]
+        .into_iter().flatten().all(|sample| sample.get("backgroundSafe").and_then(Value::as_bool) == Some(true))
+}
+
 #[cfg(windows)]
 fn frame_capture_evidence(frame: &screenshot::InMemoryFrame) -> JsonObject {
     frame.capture_evidence()
@@ -2877,6 +2891,41 @@ mod tests {
             print_window_worker: None,
             frame_byte_budget: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_capture_samples_constrain_background_safety_even_with_preserved_outer_endpoints() {
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        let mut safe = frame(1, 1, [20, 200, 20, 255]);
+        safe.session_observation = outer;
+        let mut changed = safe.clone();
+        changed.session_observation.foreground_preserved = Some(false);
+        let mut unknown = safe.clone();
+        unknown.session_observation.cursor_preserved = None;
+        let error = crate::providers::ProviderError::unavailable("no session sample");
+        for (check, expected) in [
+            (frame_diff_observation(&safe, &safe, 0.01), true),
+            (frame_diff_observation(&changed, &safe, 0.01), false),
+            (frame_diff_observation(&safe, &unknown, 0.01), false),
+            (skipped_visual_observation(&changed, Some(true)), false),
+            (skipped_visual_observation(&safe, Some(false)), true),
+            (failed_visual_observation("before", &error), false),
+        ] {
+            for (provider_safe, intrusive) in [(true, false), (false, false), (true, true)] {
+                let mut payload = json!({"verification":check,"backgroundSafe":provider_safe})
+                    .as_object().unwrap().clone();
+                attach_interaction_session(&mut payload, outer, intrusive);
+                assert_eq!(payload["backgroundSafe"], json!(expected && provider_safe && !intrusive));
+                assert_eq!(payload["foregroundPreserved"], json!(true));
+                assert_eq!(payload["cursorPreserved"], json!(true));
+                assert_eq!(payload["verification"], json!(check));
+            }
+        }
+        let mut no_capture = json!({"verification":{"method":"frame-diff-observation","status":"not_performed"}})
+            .as_object().unwrap().clone();
+        attach_interaction_session(&mut no_capture, outer, false);
+        assert_eq!(no_capture["backgroundSafe"], json!(true));
     }
 
     #[cfg(windows)]
