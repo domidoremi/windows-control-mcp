@@ -684,8 +684,7 @@ impl Runtime {
         let observation = window::SessionSnapshot::capture().observation_since(before);
         for key in ["data", "evidence"] {
             if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
-                let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
-                observation.attach(payload, route_safe);
+                attach_snapshot_session(payload, observation);
             }
         }
         result
@@ -805,8 +804,8 @@ impl Runtime {
             }) else {
                 let mut ev = JsonObject::new();
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
-                if let Some(prepared) = &prepared_frame {
-                    ev.insert("frameObservation".to_string(), json!(prepared.evidence));
+                if let Some(prepared) = prepared_frame {
+                    retain_snapshot_frame(&mut ev, prepared.evidence);
                 }
                 return failure(
                     tool,
@@ -838,9 +837,15 @@ impl Runtime {
 
         let native = match self.drain_native_events(session) {
             Ok(native) => native,
-            Err(error) => return self.windows_provider_failure(
-                tool, started_at, &error, "Inspect native UIA event diagnostics; the cached observation remains available.",
-            ),
+            Err(mut error) => {
+                if let Some(report) = frame_report {
+                    retain_snapshot_frame(&mut error.payload, report);
+                }
+                return self.windows_provider_failure(
+                    tool, started_at, &error,
+                    "Inspect native UIA event diagnostics and any frameObservation before retrying. Start a new session if it expired.",
+                );
+            }
         };
         let native_drained = native.status.is_some();
         let session = native.session;
@@ -897,9 +902,8 @@ impl Runtime {
         if let Some(report) = frame_report {
             copy_observation_evidence(&report, &mut data);
             copy_observation_evidence(&report, &mut evidence);
-            data.insert("frameObservation".to_string(), json!(report));
-            data.insert("verified".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
+            retain_snapshot_frame(&mut data, report.clone());
+            retain_snapshot_frame(&mut evidence, report);
         }
         if let Some(prepared) = prepared_frame
             && let Err(error) = prepared.outcome
@@ -2184,6 +2188,18 @@ fn frame_condition_observation(
     (changed, payload)
 }
 
+fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
+    payload.insert("frameObservation".to_string(), Value::Object(report));
+    payload.insert("dispatched".to_string(), json!(false));
+    payload.insert("verified".to_string(), json!(false));
+}
+
+fn attach_snapshot_session(payload: &mut JsonObject, observation: window::SessionObservation) {
+    let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true)
+        && payload.get("frameObservation").is_none_or(|frame| frame.get("backgroundSafe") == Some(&Value::Bool(true)));
+    observation.attach(payload, route_safe);
+}
+
 fn prepare_frame_observation(window_hash: &str) -> FrameObservation {
     #[cfg(windows)]
     let captured = screenshot::capture_window_rgba(window_hash);
@@ -3356,6 +3372,32 @@ mod tests {
     }
 
     #[test]
+    fn incremental_frame_report_survives_native_event_failure_and_summary() {
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        for safe in [Some(false), None, Some(true)] {
+            let mut native = json!({"route":"uia-native-events", "nativeUiaEvents":{"registered":false}})
+                .as_object().unwrap().clone();
+            let mut frame = json!({
+                "route":"wgc", "visualChangeObserved":true, "verified":false,
+                "foregroundPreserved":safe, "cursorPreserved":true, "minimizedWakeApplied":true
+            }).as_object().unwrap().clone();
+            if let Some(safe) = safe {
+                frame.insert("backgroundSafe".to_string(), json!(safe));
+            }
+            retain_snapshot_frame(&mut native, frame.clone());
+            attach_snapshot_session(&mut native, outer);
+            let summary = crate::result::summarize_evidence(Some(&Value::Object(native)));
+            assert_eq!(summary["frameObservation"], Value::Object(frame));
+            assert_eq!(summary["route"], "uia-native-events");
+            assert_eq!(summary["nativeUiaEvents"]["registered"], false);
+            assert_eq!(summary["foregroundPreserved"], true);
+            assert_eq!(summary["backgroundSafe"], safe == Some(true));
+            assert_eq!(summary["verified"], false);
+            assert_eq!(summary["dispatched"], false);
+        }
+    }
+
+    #[test]
     fn incremental_frame_baselines_are_per_window_and_reset_after_failures() {
         let mut session = session();
         let (first, event) = apply_frame_observation(&mut session, &frame_observation("a", "one"));
@@ -3905,6 +3947,9 @@ mod tests {
         assert_eq!(snapshot["ok"], json!(false));
         assert_eq!(snapshot["error"]["code"], json!("target_not_found"));
         assert_eq!(snapshot["data"]["frameObservation"]["observationCompleted"], json!(false));
+        assert_eq!(snapshot["evidence"]["frameObservation"], snapshot["data"]["frameObservation"]);
+        assert_eq!(snapshot["evidence"]["frameObservation"]["error"]["code"], "target_not_found");
+        assert_eq!(snapshot["evidence"]["dispatched"], false);
         assert_eq!(snapshot["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
         let deltas = snapshot["data"]["deltaEvents"].as_array().unwrap();
         let frame_event = deltas.iter().find(|event| event["type"] == "frame_capture_failed").unwrap();
