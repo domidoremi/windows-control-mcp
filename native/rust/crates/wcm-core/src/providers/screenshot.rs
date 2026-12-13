@@ -99,6 +99,8 @@ pub(crate) fn copy_native_capture_evidence(
     for key in [
         "captureRoute", "captureReliable", "degradedReason", "intrusiveFallbackRequired",
         "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
+        "captureCursorRequested", "wgcCursorSettingAcknowledged", "wgcCursorSettingError",
+        "wgcCursorDisabled", "wgcBorderDisabled", "d3dDriver", "allBlackFrame",
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
         "dpiContextError", "printWindowFrameProduced", "printWindowSourceDimensions",
         "printWindowResampled", "printWindowNativeBounds",
@@ -988,9 +990,26 @@ mod imp {
     ) -> Result<CaptureOutcome, ProviderError> {
         let frame_budget = FrameByteBudget::default();
         let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, frame_budget);
-        capture_window_background_from_wgc_result(
+        let result = capture_window_background_from_wgc_result(
             hwnd, bounds, output_path, attempt.result, attempt.cleanup, frame_budget,
-        )
+        );
+        with_cursor_setting(result, attempt.cursor_setting)
+    }
+
+    fn with_cursor_setting(
+        mut result: Result<CaptureOutcome, ProviderError>, setting: Option<Result<(), String>>,
+    ) -> Result<CaptureOutcome, ProviderError> {
+        let progress = match &mut result {
+            Ok(outcome) => &mut outcome.capture_progress,
+            Err(error) => &mut error.payload,
+        };
+        if let Some(setting) = setting {
+            progress.insert("wgcCursorSettingAcknowledged".to_string(), json!(setting.is_ok()));
+            if let Err(message) = setting {
+                progress.insert("wgcCursorSettingError".to_string(), json!(message));
+            }
+        }
+        result
     }
 
     fn capture_window_background_from_wgc_result(
@@ -1198,6 +1217,8 @@ mod imp {
             Ok(payload) => payload,
             Err(err) => &mut err.payload,
         };
+        payload.insert("captureCursorRequested".to_string(), json!(options.capture_cursor));
+        payload.entry("wgcCursorSettingAcknowledged".to_string()).or_insert(serde_json::Value::Null);
         attach_capture_context(
             payload, options, minimized_before, minimized_after, observation, wake.as_ref(),
         );

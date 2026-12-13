@@ -2641,7 +2641,9 @@ mod tests {
         let mock = MockCdp::start(vec![Some(json!({"data":BASE64_STANDARD.encode(&png)}))]);
         let runtime = crate::runtime::Runtime::new(env);
         runtime.set_target("fixture", mock.target.clone());
-        let result = runtime.run_tool("screenshot.capture", &json!({"targetId":"fixture","includePixels":true}));
+        let result = runtime.run_tool("screenshot.capture", &json!({
+            "targetId":"fixture", "includePixels":true, "captureCursor":true,
+        }));
         let requests = mock.finish();
         let path = std::path::PathBuf::from(result["data"]["path"].as_str().unwrap());
         let file_bytes = std::fs::read(&path).unwrap();
@@ -2659,6 +2661,10 @@ mod tests {
         assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
         assert_eq!(result["evidence"]["pngReadCompleted"], json!(true));
         assert_eq!(result["evidence"]["pngInlinePrepared"], json!(true));
+        for section in ["data", "evidence"] {
+            assert_eq!(result[section]["captureCursorRequested"], json!(true));
+            assert_eq!(result[section].get("wgcCursorSettingAcknowledged"), Some(&Value::Null));
+        }
         assert_eq!(result["evidence"]["verified"], json!(false));
         assert!(!result["evidence"].as_object().unwrap().contains_key("pngBase64"));
         for key in ["foregroundPreserved", "cursorPreserved", "sessionObservationReason"] {
@@ -2686,6 +2692,8 @@ mod tests {
         assert_eq!(result["error"]["code"], json!("provider_unavailable"));
         let evidence = &result["evidence"];
         assert_eq!(evidence["route"], json!("dom"));
+        assert_eq!(evidence["captureCursorRequested"], json!(false));
+        assert_eq!(evidence.get("wgcCursorSettingAcknowledged"), Some(&Value::Null));
         assert_eq!(evidence["captureStage"], json!("output_directory"));
         assert_eq!(evidence["cdpCaptureAcknowledged"], json!(true));
         assert_eq!(evidence["pngValidationCompleted"], json!(true));

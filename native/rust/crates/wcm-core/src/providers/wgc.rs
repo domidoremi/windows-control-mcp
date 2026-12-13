@@ -27,6 +27,7 @@ pub(crate) enum CaptureError {
 pub(crate) struct CaptureAttempt {
     pub result: Result<CapturedFrame, CaptureError>,
     pub cleanup: super::winrt::NativeCleanupReport,
+    pub cursor_setting: Option<Result<(), String>>,
 }
 
 #[cfg(windows)]
@@ -429,9 +430,12 @@ mod imp {
         frame_budget: FrameByteBudget,
     ) -> CaptureAttempt {
         let cleanup = NativeCleanupLog::default();
-        let result = capture_window_frame_dispatch(hwnd, capture_cursor, frame_budget, &cleanup);
+        let mut cursor_setting = None;
+        let result = capture_window_frame_dispatch(
+            hwnd, capture_cursor, frame_budget, &cleanup, &mut cursor_setting,
+        );
         // Dispatch has released all local guards, including the event registration and apartment.
-        CaptureAttempt { result, cleanup: cleanup.snapshot() }
+        CaptureAttempt { result, cleanup: cleanup.snapshot(), cursor_setting }
     }
 
     fn capture_window_frame_dispatch(
@@ -439,6 +443,7 @@ mod imp {
         capture_cursor: bool,
         frame_budget: FrameByteBudget,
         cleanup: &NativeCleanupLog,
+        cursor_setting: &mut Option<Result<(), String>>,
     ) -> Result<CapturedFrame, CaptureError> {
         let _apartment = WinRtApartmentGuard::initialize_mta()
             .map_err(|e| format!("WGC RoInitialize(MTA) failed: {e}"))?;
@@ -501,12 +506,10 @@ mod imp {
 
         // Disable the yellow capture border on Windows 11 (best-effort; ignored on older builds).
         let border_disabled = session.SetIsBorderRequired(false).is_ok();
-        let cursor_disabled = if capture_cursor {
-            let _ = session.SetIsCursorCaptureEnabled(true);
-            false
-        } else {
-            session.SetIsCursorCaptureEnabled(false).is_ok()
-        };
+        let setting = session.SetIsCursorCaptureEnabled(capture_cursor)
+            .map_err(|error| format!("SetIsCursorCaptureEnabled({capture_cursor}) failed: {error}"));
+        let cursor_disabled = !capture_cursor && setting.is_ok();
+        *cursor_setting = Some(setting);
 
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         let tx_cell = Arc::new(Mutex::new(Some(tx)));

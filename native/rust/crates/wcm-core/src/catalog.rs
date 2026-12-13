@@ -571,7 +571,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "windowHandleHash": { "type": "string" },
                     "targetId": { "type": "string" },
                     "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64 with a 16 MiB encoded-byte limit. Read or budget failure returns an error with capture evidence. Use evidenceLevel=standard or debug to retain data; pngInlinePrepared reports local preparation, not client delivery." },
-                    "captureCursor": { "type": "boolean", "default": false },
+                    "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",
                         "enum": ["report_only", "background_wake"],

@@ -2008,6 +2008,35 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
 }
 
 #[test]
+fn file_cursor_setting_keeps_acknowledgement_separate_from_capture_and_session_failures() {
+    for (setting, expected) in [
+        (None, json!(null)), (Some(Ok(())), json!(true)),
+        (Some(Err("controlled setter rejection".to_string())), json!(false)),
+    ] {
+        let mut error = ProviderError::unavailable("controlled fallback failure");
+        error.payload.insert("route".to_string(), json!("print-window"));
+        let result = with_cursor_setting(Err(error), setting).map(|outcome| outcome.capture_progress);
+        let error = finish_file_capture(
+            result, CaptureOptions { capture_cursor: true, ..CaptureOptions::default() },
+            Some(false), Some(false),
+            SessionObservation { foreground_preserved: Some(true), cursor_preserved: None }, None,
+        ).unwrap_err();
+        assert_eq!(error.message, "controlled fallback failure");
+        assert_eq!(error.payload["route"], json!("print-window"));
+        assert_eq!(error.payload["captureCursorRequested"], json!(true));
+        assert_eq!(error.payload["wgcCursorSettingAcknowledged"], expected);
+        assert_eq!(error.payload["cursorPreserved"], json!(null));
+        assert_eq!(error.payload["foregroundPreserved"], json!(true));
+        assert_eq!(error.payload["minimizedWakeAttempted"], json!(false));
+        if expected == json!(false) {
+            assert_eq!(error.payload["wgcCursorSettingError"], json!("controlled setter rejection"));
+        } else {
+            assert!(!error.payload.contains_key("wgcCursorSettingError"));
+        }
+    }
+}
+
+#[test]
 fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     let bounds = normalize_capture_bounds(0, 0, 256, 128);
     let mut source = wgc::CapturedFrame {
@@ -2028,10 +2057,12 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     let output = PrintFixturePng(std::env::temp_dir().join(format!(
         "wcm-sparse-wgc-{}.png", crate::result::trace_id(),
     )));
-    let outcome = capture_window_background_from_wgc_result(
+    let result = capture_window_background_from_wgc_result(
         HWND::default(), bounds, &output.0, Ok(source), controlled_wgc_cleanup(false), budget,
-    ).unwrap();
+    );
+    let outcome = with_cursor_setting(result, Some(Ok(()))).unwrap();
     assert_eq!(outcome.route, "wgc-d3d11");
+    assert_eq!(outcome.capture_progress["wgcCursorSettingAcknowledged"], json!(true));
     assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
     assert_eq!(image.rgba, frame.rgba);

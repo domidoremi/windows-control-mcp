@@ -831,6 +831,8 @@ impl Runtime {
                 let before_session = window::SessionSnapshot::capture();
                 return match dom::dom_screenshot(&target, &out_path) {
                     Ok(mut payload) => {
+                        payload.insert("captureCursorRequested".to_string(), json!(capture_cursor));
+                        payload.insert("wgcCursorSettingAcknowledged".to_string(), Value::Null);
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
                         payload.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
                         payload.insert("minimizedStrategyScope".to_string(), json!("not_applied_dom_route"));
@@ -849,7 +851,8 @@ impl Runtime {
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("dom"));
                         ev.insert("route".to_string(), json!("dom"));
-                        for key in ["captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
+                        for key in ["captureCursorRequested", "wgcCursorSettingAcknowledged",
+                            "captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
                             "sessionObservationReason", "minimizedStrategy", "minimizedStrategyScope",
                             "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted", "minimizedWakeApplied"]
                             .into_iter().chain(PNG_EVIDENCE_FIELDS).chain(dom::SCREENSHOT_EVIDENCE_FIELDS) {
@@ -861,6 +864,8 @@ impl Runtime {
                         success(tool, started_at, payload, ev)
                     }
                     Err(mut err) => {
+                        err.payload.insert("captureCursorRequested".to_string(), json!(capture_cursor));
+                        err.payload.insert("wgcCursorSettingAcknowledged".to_string(), Value::Null);
                         err.payload.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
                         err.payload.insert("minimizedStrategyScope".to_string(), json!("not_applied_dom_route"));
                         err.payload.insert("windowStateChanged".to_string(), Value::Null);
@@ -1005,6 +1010,8 @@ mod tests {
     fn window_capture_evidence_retains_cleanup_and_withheld_output_without_promoting_session_state() {
         let payload = json!({
             "route": "wgc-d3d11", "captureReliable": false,
+            "captureCursorRequested": true, "wgcCursorSettingAcknowledged": false,
+            "wgcCursorSettingError": "controlled setter failure",
             "wgcCleanup": {
                 "apiAcknowledged": false, "resourceReleaseVerified": false,
                 "errors": [{ "resource": "Direct3D11CaptureFramePool.RemoveFrameArrived" }],
