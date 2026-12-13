@@ -368,6 +368,76 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
         });
     }
 
+    if cfg!(windows) {
+        let t0 = Instant::now();
+        let early_reply = client.tools_call("observe.waitFor", json!({
+            "condition": "frame_changed", "evidenceLevel": "debug",
+        }))?;
+        let early_rejection = structured_content(&early_reply, "observe.waitFor(frame_changed missing selector)")?;
+        let early_evidence = &early_rejection["evidence"];
+        if early_reply.pointer("/result/isError") != Some(&json!(true))
+            || early_rejection["ok"] != json!(false)
+            || early_rejection["error"]["code"] != json!("validation_failed")
+            || early_evidence.get("visualChangeObserved") != Some(&Value::Null)
+            || early_evidence.get("beforeCapture").is_some()
+            || early_evidence.get("afterCapture").is_some()
+            || early_evidence.get("lastObservation").is_some()
+        {
+            return Err(format!("early frame wait rejection fabricated capture evidence: {early_rejection}"));
+        }
+        for key in ["dispatched", "observationCompleted", "matched", "conditionVerified", "verified"] {
+            if early_evidence[key] != json!(false) {
+                return Err(format!("early frame wait rejection omitted false {key}: {early_rejection}"));
+            }
+        }
+        let reply = client.tools_call("observe.waitFor", json!({
+            "condition": "frame_changed", "windowHandleHash": "not-a-window",
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }))?;
+        let rejected = structured_content(&reply, "observe.waitFor(frame_changed missing target)")?;
+        let evidence = &rejected["evidence"];
+        let after_capture = &evidence["afterCapture"];
+        if reply.pointer("/result/isError") != Some(&json!(true))
+            || rejected["ok"] != json!(false)
+            || rejected["error"]["code"] != json!("target_not_found")
+            || evidence["frameWaitObservationScope"] != json!("capture_samples")
+            || after_capture["error"]["code"] != rejected["error"]["code"]
+            || after_capture["error"]["message"] != rejected["error"]["message"]
+            || after_capture["route"] != json!("none")
+            || evidence.get("beforeCapture").is_some()
+            || evidence.get("lastObservation").is_some()
+        {
+            return Err(format!("frame wait lost its raw failed capture or invented a baseline: {rejected}"));
+        }
+        for key in [
+            "captureAttempted", "captureProduced", "captureOutputDelivered",
+            "minimizedWakeAttempted", "minimizedWakeApplied",
+        ] {
+            if evidence[key] != json!(false) || after_capture[key] != json!(false) {
+                return Err(format!("missing-target frame wait fabricated {key}: {rejected}"));
+            }
+        }
+        for key in ["dispatched", "observationCompleted", "matched", "conditionVerified", "verified"] {
+            if evidence[key] != json!(false) {
+                return Err(format!("missing-target frame wait omitted false {key}: {rejected}"));
+            }
+        }
+        if evidence.get("visualChangeObserved") != Some(&Value::Null)
+            || evidence.get("windowStateChanged") != Some(&Value::Null)
+            || evidence.get("windowStateChangeObserved") != Some(&Value::Null)
+        {
+            return Err(format!("missing-target frame wait fabricated a sampled change: {rejected}"));
+        }
+        steps.push(SmokeStep {
+            name: "observe.waitFor.frame-failure-evidence".to_string(),
+            ok: true,
+            duration_ms: t0.elapsed().as_millis(),
+            detail: Some(json!({
+                "beforeCaptureRejection": early_rejection, "failedCapture": rejected,
+            })),
+        });
+    }
+
     let t0 = Instant::now();
     let cleanup = client.finish()?;
     steps.push(SmokeStep {

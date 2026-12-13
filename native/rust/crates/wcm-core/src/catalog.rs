@@ -270,7 +270,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a condition without activating a window. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
+            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
