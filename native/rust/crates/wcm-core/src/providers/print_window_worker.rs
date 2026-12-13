@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, WIN32_ERROR,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT as WAIT_STATUS_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -36,7 +37,7 @@ use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenDesktopW, SetThreadDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, GetCurrentThreadId, ResetEvent,
+    CREATE_NO_WINDOW, CreateEventW, GetCurrentThreadId, ResetEvent, WaitForMultipleObjects,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{HRESULT, PCWSTR};
@@ -50,7 +51,6 @@ const WORKER_ENV: &str = "WINDOWS_CONTROL_MCP_PRINT_WINDOW_WORKER_BIN";
 const WORKER_NAME: &str = "windows-control-mcp-native.exe";
 const WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(1_500);
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_BYTES: usize = 64 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
@@ -543,9 +543,62 @@ struct CaptureChild {
     status: Option<ExitStatus>,
     evidence: JsonObject,
     expected_desktop: String,
+    wait_observation: WaitObservation,
+}
+
+#[derive(Default)]
+struct WaitObservation {
+    calls: u64,
+    signals: u64,
+    timeouts: u64,
 }
 
 impl CaptureChild {
+    fn wait_for_progress(&mut self, deadline: Instant) -> Result<(), ProviderError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let mut handles = [HANDLE::default(); 2];
+        let mut count = 0;
+        if self.io.pending {
+            handles[count] = handle(&self.io.event);
+            count += 1;
+        }
+        // An observed exit must not repeatedly wake a still-pending pipe wait.
+        if self.status.is_none() {
+            handles[count] = HANDLE(self.child.as_raw_handle());
+            count += 1;
+        }
+        if count == 0 {
+            return Err(failure(
+                "print_window_worker_wait_invalid",
+                "No pending I/O or child exit remains to wait for.",
+            ));
+        }
+        self.wait_observation.calls = self.wait_observation.calls.saturating_add(1);
+        let timeout = remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+        let result = unsafe { WaitForMultipleObjects(&handles[..count], false, timeout) };
+        if result == WAIT_FAILED {
+            return Err(native_failure(
+                "WaitForMultipleObjects",
+                windows::core::Error::from_win32(),
+            ));
+        }
+        if result == WAIT_STATUS_TIMEOUT {
+            self.wait_observation.timeouts = self.wait_observation.timeouts.saturating_add(1);
+            return Ok(());
+        }
+        if (WAIT_OBJECT_0.0..WAIT_OBJECT_0.0 + count as u32).contains(&result.0) {
+            self.wait_observation.signals = self.wait_observation.signals.saturating_add(1);
+            return Ok(());
+        }
+        Err(failure(
+            "print_window_worker_wait_failed",
+            format!("Native worker wait returned unexpected status {}.", result.0),
+        ))
+    }
+
     fn query_exit(&mut self) -> Result<(), ProviderError> {
         if self.status.is_none() {
             self.status = self.child.try_wait().map_err(|error| {
@@ -585,9 +638,7 @@ impl CaptureChild {
                     "PrintWindow worker wait deadline expired.",
                 ));
             }
-            std::thread::sleep(
-                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-            );
+            self.wait_for_progress(deadline)?;
         }
     }
 
@@ -654,9 +705,7 @@ impl CaptureChild {
                     "Worker replied but did not exit before its wait deadline.",
                 ));
             }
-            std::thread::sleep(
-                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-            );
+            self.wait_for_progress(deadline)?;
         }
         if self.status.as_ref().and_then(ExitStatus::code) != Some(0) {
             return Err(failure(
@@ -712,15 +761,41 @@ impl CaptureChild {
             {
                 self.evidence
                     .insert("ioCompletionFailure".to_string(), json!(error.message));
+                if self.io.pending {
+                    // A signaled event plus an unconfirmed completion must not spin.
+                    // Keep the pinned allocation for a later explicit cleanup attempt.
+                    break;
+                }
             }
             if let Err(error) = self.query_exit() {
                 self.evidence
                     .insert("workerExitQueryFailure".to_string(), json!(error.message));
+                break;
             }
-            if self.status.is_none() || self.io.pending {
-                std::thread::sleep(POLL_INTERVAL);
+            if (self.status.is_none() || self.io.pending)
+                && let Err(error) = self.wait_for_progress(deadline)
+            {
+                self.evidence
+                    .insert("workerCleanupWaitFailure".to_string(), json!(error.message));
+                break;
             }
         }
+        self.evidence.insert(
+            "workerWaitMechanism".to_string(),
+            json!("native_event_and_process"),
+        );
+        self.evidence.insert(
+            "workerWaitCalls".to_string(),
+            json!(self.wait_observation.calls),
+        );
+        self.evidence.insert(
+            "workerWaitSignals".to_string(),
+            json!(self.wait_observation.signals),
+        );
+        self.evidence.insert(
+            "workerWaitTimeouts".to_string(),
+            json!(self.wait_observation.timeouts),
+        );
         self.evidence.insert(
             "workerExitObserved".to_string(),
             json!(self.status.is_some()),
@@ -1154,6 +1229,7 @@ fn capture_using(
         status: None,
         evidence: evidence.clone(),
         expected_desktop,
+        wait_observation: WaitObservation::default(),
     });
     let active = state.active.as_mut().ok_or_else(|| {
         failure(
@@ -1729,6 +1805,9 @@ mod tests {
             process: parts[1].parse().unwrap(),
             thread: parts[2].parse().unwrap(),
         };
+        if mode == "exit_without_reply" {
+            return;
+        }
         if mode == "reply_then_stall" {
             // Synthetic wire frame only; this process does not call PrintWindow.
             let mut reply = envelope(target, std::process::id());
@@ -1771,6 +1850,9 @@ mod tests {
         assert_eq!(evidence["ipcHandlesReleased"], json!(true));
         assert_eq!(evidence["cleanupPending"], json!(false));
         assert_eq!(evidence["pendingProcessRetained"], json!(false));
+        assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
+        assert!(evidence["workerWaitCalls"].as_u64().unwrap() > 0);
+        assert!(evidence["workerWaitTimeouts"].as_u64().unwrap() > 0);
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
         assert!(started.elapsed() < Duration::from_secs(6));
         assert!(WORKER.lock().unwrap().active.is_none());
@@ -1784,5 +1866,32 @@ mod tests {
     #[test]
     fn received_frame_is_withheld_until_worker_exit() {
         assert_transport_timeout("reply_then_stall", json!(true));
+    }
+
+    #[test]
+    fn early_worker_exit_keeps_missing_reply_failure_and_completed_cleanup() {
+        let error = capture_using(
+            target(), FrameByteBudget::default(),
+            |pipe, target, _, desktop| transport_command(pipe, target, "exit_without_reply", desktop),
+        ).unwrap_err();
+        let evidence = &error.payload["printWindowWorker"];
+        eprintln!("print-worker-early-exit-acceptance={}", json!({
+            "fixture":"exit_without_reply","nativeCapturePerformed":false,
+            "expectedApplicationResultVerified":false,"strictSessionAcceptancePerformed":false,
+            "error":error.payload,
+        }));
+        assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
+        assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+        for key in ["workerRequestSubmitted", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
+            assert_eq!(evidence[key], json!(true), "{key}");
+        }
+        for key in ["workerTerminationAttempted", "cleanupPending", "pendingProcessRetained",
+            "resourceReleaseVerified", "dispatched", "verified"] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        assert_eq!(evidence["workerExitCode"], json!(0));
+        assert_eq!(evidence["frameProduced"], serde_json::Value::Null);
+        assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
+        assert!(WORKER.lock().unwrap().active.is_none());
     }
 }

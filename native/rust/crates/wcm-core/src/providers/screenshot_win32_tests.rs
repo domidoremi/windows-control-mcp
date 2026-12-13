@@ -15,14 +15,43 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowInfo, HWND_BOTTOM,
-    MSG, PM_REMOVE, PeekMessageW,
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     IsIconic, RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-    ShowWindow, UnregisterClassW, WINDOWINFO, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
+    ShowWindow, UnregisterClassW, WINDOWINFO, WM_APP, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
     WNDPROC, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
 static PRINT_WINDOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+const PAUSE_PRINT_OWNER: u32 = WM_APP + 74;
+static PRINT_OWNER_PAUSED: AtomicBool = AtomicBool::new(false);
+static PRINT_OWNER_RELEASE: AtomicBool = AtomicBool::new(false);
+static PRINT_OWNER_RETURNED: AtomicBool = AtomicBool::new(false);
+static PRINT_OWNER_PAUSE_EXPIRED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn paused_print_owner_proc(
+    hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+) -> LRESULT {
+    if message == PAUSE_PRINT_OWNER {
+        PRINT_OWNER_PAUSED.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !PRINT_OWNER_RELEASE.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        PRINT_OWNER_PAUSE_EXPIRED.store(!PRINT_OWNER_RELEASE.load(Ordering::Acquire), Ordering::Release);
+        PRINT_OWNER_RETURNED.store(true, Ordering::Release);
+        return LRESULT(0);
+    }
+    unsafe { print_fixture_proc(hwnd, message, wparam, lparam) }
+}
+
+struct PrintOwnerRelease;
+
+impl Drop for PrintOwnerRelease {
+    fn drop(&mut self) {
+        PRINT_OWNER_RELEASE.store(true, Ordering::Release);
+    }
+}
 
 unsafe extern "system" fn print_fixture_proc(
     hwnd: HWND,
@@ -1172,6 +1201,106 @@ fn assert_print_worker_completed(evidence: &JsonObject) {
     assert_eq!(desktop["cleanupCompleted"], json!(true));
     assert_eq!(desktop["desktopSwitchAttempted"], json!(false));
     assert_eq!(desktop["threadDesktopName"], desktop["expectedDesktopName"]);
+}
+
+#[test]
+fn print_window_worker_reports_full_content_capture_while_owner_messages_are_paused() {
+    PRINT_OWNER_PAUSED.store(false, Ordering::Release);
+    PRINT_OWNER_RELEASE.store(false, Ordering::Release);
+    PRINT_OWNER_RETURNED.store(false, Ordering::Release);
+    PRINT_OWNER_PAUSE_EXPIRED.store(false, Ordering::Release);
+    let (_class, window, _, _, visible) = print_fixture_with_proc(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, Some(paused_print_owner_proc),
+    );
+    let (marker_center, edge_center) = print_marker_centers(window.0);
+    // Release before the window guard joins its owner, including assertion unwinding.
+    let release = PrintOwnerRelease;
+    unsafe { PostMessageW(Some(window.0), PAUSE_PRINT_OWNER, WPARAM(0), LPARAM(0)) }.unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !PRINT_OWNER_PAUSED.load(Ordering::Acquire) {
+        assert!(Instant::now() < ready_deadline, "Owned target did not enter its pause.");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let before = SessionSnapshot::capture();
+    let print_calls_before = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+    let started = Instant::now();
+    let result = capture_window_rgba_from_wgc_result(
+        window.0, visible, Err("controlled WGC unavailable".to_string().into()),
+        NativeCleanupReport::default(), FrameByteBudget::default(),
+    );
+    let elapsed_ms = started.elapsed().as_millis();
+    let after = SessionSnapshot::capture();
+    let print_calls_after = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+    let owner_remained_paused = !PRINT_OWNER_RETURNED.load(Ordering::Acquire);
+    drop(release);
+    let return_deadline = Instant::now() + Duration::from_secs(3);
+    while !PRINT_OWNER_RETURNED.load(Ordering::Acquire) {
+        assert!(Instant::now() < return_deadline, "Owned target did not acknowledge release.");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let raw_hwnd = window.0;
+    drop(window);
+    let window_present_after_cleanup = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(raw_hwnd))
+    }.as_bool();
+    let mut session = JsonObject::new();
+    after.observation_since(before).attach(&mut session, true);
+    session.insert("foregroundBefore".to_string(), json!(before.foreground));
+    session.insert("foregroundAfter".to_string(), json!(after.foreground));
+    session.insert("cursorBefore".to_string(), json!(before.cursor));
+    session.insert("cursorAfter".to_string(), json!(after.cursor));
+    let capture = result.as_ref().map(InMemoryFrame::capture_evidence)
+        .unwrap_or_else(|error| error.payload.clone());
+    let marker_observation = result.as_ref().ok().map(|frame| {
+        let marker = print_pixel_at_screen(&frame.rgba, frame.width, (frame.left, frame.top), marker_center);
+        let edge = print_pixel_at_screen(&frame.rgba, frame.width, (frame.left, frame.top), edge_center);
+        json!({
+            "markerPixel":marker,"edgePixel":edge,
+            "expectedMarkerResultVerified":marker == [240, 32, 16, 255] && edge == [16, 240, 32, 255],
+        })
+    });
+    eprintln!("print-worker-paused-owner-acceptance={}", json!({
+        "resultKind":if result.is_ok() {"frame"} else {"error"},
+        "elapsedMs":elapsed_ms,"capture":capture,"fixtureSessionObservation":session,
+        "originalError":result.as_ref().err().map(|error| json!({"code":error.code,"message":error.message})),
+        "markerObservation":marker_observation,"visualChangeObserved":null,
+        "ownerPausedBeforeCapture":true,"ownerRemainedPausedAtReturn":owner_remained_paused,
+        "ownerReleaseAcknowledged":PRINT_OWNER_RETURNED.load(Ordering::Acquire),
+        "ownerPauseExpired":PRINT_OWNER_PAUSE_EXPIRED.load(Ordering::Acquire),
+        "windowPresentAfterCleanup":window_present_after_cleanup,
+        "fixturePrintMessagesBefore":print_calls_before,"fixturePrintMessagesAfter":print_calls_after,
+        "nativePrintWindowFlags":PW_RENDERFULLCONTENT.0,"wgcNativeCapturePerformed":false,
+        "nativePrintCallBlockingVerified":false,"frameFreshnessVerified":false,
+        "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
+    }));
+    assert!(owner_remained_paused);
+    assert!(!PRINT_OWNER_PAUSE_EXPIRED.load(Ordering::Acquire));
+    assert!(!window_present_after_cleanup);
+    assert_eq!(capture["printWindowWorker"]["workerWaitMechanism"], json!("native_event_and_process"));
+    match result {
+        Ok(frame) => {
+            assert_print_worker_completed(&capture);
+            assert_eq!(
+                print_pixel_at_screen(&frame.rgba, frame.width, (frame.left, frame.top), marker_center),
+                &[240, 32, 16, 255],
+            );
+            assert_eq!(
+                print_pixel_at_screen(&frame.rgba, frame.width, (frame.left, frame.top), edge_center),
+                &[16, 240, 32, 255],
+            );
+        }
+        Err(error) => {
+            assert_eq!(error.payload["degradedReason"], json!("print_window_worker_timeout"));
+            assert_eq!(error.payload["captureOutputDelivered"], json!(false));
+            let worker = &error.payload["printWindowWorker"];
+            for key in ["workerRequestSubmitted", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
+                assert_eq!(worker[key], json!(true), "{key}");
+            }
+            for key in ["cleanupPending", "pendingProcessRetained", "resourceReleaseVerified", "verified"] {
+                assert_eq!(worker[key], json!(false), "{key}");
+            }
+        }
+    }
 }
 
 #[test]
