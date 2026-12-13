@@ -12,6 +12,10 @@ fn main() {
             }
         }
         Some("--owned-control-fixture") => windows_test::fixture(),
+        Some("--toggle-readback-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::toggle_readback_fixture();
+        }
         Some("--value-readback-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::value_readback_fixture();
@@ -78,7 +82,7 @@ mod windows_test {
         GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetClientRect, GetPhysicalCursorPos, GetDlgItem,
+        BM_GETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetClientRect, GetPhysicalCursorPos, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindow, GetWindowInfo, GetWindowThreadProcessId,
         GW_HWNDLAST, HMENU, HWND_BOTTOM, HWND_TOP, LB_ADDSTRING,
         LB_GETCURSEL, LB_GETTOPINDEX, LBS_NOTIFY, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
@@ -95,6 +99,7 @@ mod windows_test {
     const EDIT_ID: i32 = 78;
     const LIST_ID: i32 = 79;
     const READ_ONLY_ID: i32 = 80;
+    const CHECKBOX_ID: i32 = 82;
     const EDIT_INITIAL: &str = "Initial owned text";
     const EDIT_VALUE: &str = "Owned value 中文";
     const READ_ONLY_VALUE: &str = "Read-only owned text";
@@ -1258,6 +1263,10 @@ mod windows_test {
     }
 
     fn start_owned_fixture() -> OwnedFixture {
+        start_owned_fixture_with_args(&["--owned-control-fixture"])
+    }
+
+    fn start_owned_fixture_with_args(arguments: &[&str]) -> OwnedFixture {
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1304,7 +1313,7 @@ mod windows_test {
             &runtime,
             json!({
                 "action":"launch","sessionId":id,"executable":executable.to_string_lossy(),
-                "arguments":["--owned-control-fixture"],
+                "arguments":arguments,
                 "acknowledgeIntrusive":true,"reason":"Launch only the synthetic owned native button."
             }),
         );
@@ -1371,6 +1380,59 @@ mod windows_test {
                 assert_eq!(receipt["valueVerified"], json!(true));
                 assert_eq!(receipt["verified"], json!(false));
                 assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
+            }
+        }
+        assert_eq!(endpoints, (Some(true), Some(true)));
+    }
+
+    pub(super) fn toggle_readback_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } =
+            start_owned_fixture_with_args(&["--owned-control-fixture", "--checkbox"]);
+        let mut selectors = json!({"controlType":"CheckBox", "automationId":CHECKBOX_ID.to_string()});
+        let found = good(&runtime, json!({
+            "action":"find", "sessionId":id, "windowHandleHash":hash, "selectors":selectors
+        }));
+        let runtime_id = found["data"]["workerResult"]["target"]["runtimeIdHash"].as_str().unwrap();
+        assert!(!runtime_id.is_empty());
+        selectors["runtimeIdHash"] = json!(runtime_id);
+        let state = || read_message(desktop.child(hwnd, fixture_pid, CHECKBOX_ID), BM_GETCHECK, WPARAM(0), LPARAM(0));
+        let initial = state();
+        let mut results = Vec::new();
+        for (expected_before, expected_after, expected_check) in [("off", "on", 1), ("on", "off", 0)] {
+            let result = call(&runtime, json!({
+                "action":"interact", "sessionId":id, "windowHandleHash":hash,
+                "operation":"invoke", "selectors":selectors
+            }));
+            let observed = state();
+            let receipt = &result["evidence"];
+            println!("toggle {} -> {} independentCheck={observed} method={} primitive={} foreground={} cursor={} workerSafe={}",
+                receipt["toggleStateBefore"], receipt["toggleStateAfter"], receipt["verificationMethod"],
+                result["data"]["workerResult"]["lastDispatchPrimitive"],
+                receipt["foregroundPreserved"], receipt["cursorPreserved"], receipt["workerBackgroundSafe"]);
+            let ok = result["ok"] == json!(true);
+            results.push((result, expected_before, expected_after, expected_check, observed));
+            if !ok { break; }
+        }
+        let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
+        assert_eq!(initial, 0);
+        for (result, previous, current, expected, observed) in results {
+            assert_eq!(result["ok"], json!(true), "{}", result["error"]["code"]);
+            assert_eq!(observed, expected);
+            assert_eq!(result["data"]["workerResult"]["lastDispatchPrimitive"], json!("TogglePattern.Toggle"));
+            for receipt in [&result["data"], &result["evidence"]] {
+                assert_eq!(receipt["dispatched"], json!(true));
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(1));
+                assert_eq!(receipt["verificationMethod"], json!("uia_toggle_readback"));
+                assert_eq!(receipt["toggleStateBefore"], json!(previous));
+                assert_eq!(receipt["toggleStateAfter"], json!(current));
+                assert_eq!(receipt["toggleChangeObserved"], json!(true));
+                assert_eq!(receipt["toggleChangeVerified"], json!(true));
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
+                assert_eq!(receipt["verified"], json!(false));
+                assert_eq!(receipt["foregroundPreserved"], json!(true));
+                assert_eq!(receipt["cursorPreserved"], json!(true));
             }
         }
         assert_eq!(endpoints, (Some(true), Some(true)));
@@ -2860,6 +2922,15 @@ mod windows_test {
         }
         .unwrap();
         let class: Vec<u16> = "BUTTON".encode_utf16().chain(Some(0)).collect();
+        if std::env::args().nth(2).as_deref() == Some("--checkbox") {
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE, PCWSTR(class.as_ptr()), windows::core::w!("Toggle marker"),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    16, 16, 144, 28, Some(hwnd), Some(HMENU(CHECKBOX_ID as usize as *mut _)), None, None,
+                )
+            }.unwrap();
+        }
         let title: Vec<u16> = "Commit marker".encode_utf16().chain(Some(0)).collect();
         let _button = unsafe {
             CreateWindowExW(
