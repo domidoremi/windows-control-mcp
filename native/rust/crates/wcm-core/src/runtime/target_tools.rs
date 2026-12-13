@@ -2363,16 +2363,19 @@ fn skipped_visual_observation(
 fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot::InMemoryFrame, min_ratio: f64) -> JsonObject {
     let resized = before.width != after.width || before.height != after.height;
     let reliable = !before.all_black && !after.all_black;
-    let diff = (!resized).then(|| vision::compute_frame_diff(&before.rgba, &after.rgba, after.width, after.height, 16));
+    let same_route = before.route == after.route;
+    let comparable = reliable && same_route;
+    let diff = (comparable && !resized).then(|| vision::compute_frame_diff(&before.rgba, &after.rgba, after.width, after.height, 16));
     let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_ratio);
     json!({
         "method": "frame-diff-observation",
-        "status": if !reliable { "unavailable" } else if changed { "change_observed" } else { "no_change_observed" },
+        "status": if !comparable { "unavailable" } else if changed { "change_observed" } else { "no_change_observed" },
         "verified": false,
-        "reason": "frame_change_does_not_verify_intended_outcome",
+        "reason": if !same_route { "capture_route_changed" } else if !reliable { "capture_unreliable" } else { "frame_change_does_not_verify_intended_outcome" },
         "captureReliable": reliable,
-        "visualChangeObserved": reliable.then_some(changed),
-        "resized": resized,
+        "observationCompleted": comparable,
+        "visualChangeObserved": comparable.then_some(changed),
+        "resized": comparable.then_some(resized),
         "changedRatio": diff.as_ref().map(|diff| diff.changed_ratio),
         "changedPixels": diff.as_ref().map(|diff| diff.changed_pixels),
         "captureRoute": after.route,
@@ -2873,6 +2876,42 @@ mod tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_diff_requires_reliable_frames_from_the_same_route() {
+        let before = frame(4, 4, [20, 200, 20, 255]);
+        for size in [4, 5] {
+            let mut fallback = frame(size, size, [20, 20, 240, 255]);
+            fallback.route = "print-window";
+            fallback.degraded_reason = Some("wgc_unavailable");
+            fallback.session_observation.foreground_preserved = Some(false);
+            for (first, last) in [(&before, &fallback), (&fallback, &before)] {
+                let report = frame_diff_observation(first, last, 0.001);
+                assert_eq!(report["status"], json!("unavailable"));
+                assert_eq!(report["reason"], json!("capture_route_changed"));
+                assert_eq!(report["verified"], json!(false));
+                assert_eq!(report["observationCompleted"], json!(false));
+                assert_eq!(report["captureReliable"], json!(true));
+                assert_eq!(report["beforeCapture"]["route"], json!(first.route));
+                assert_eq!(report["afterCapture"]["route"], json!(last.route));
+                let sample = if first.route == fallback.route { "beforeCapture" } else { "afterCapture" };
+                assert_eq!(report[sample]["degradedReason"], json!("wgc_unavailable"));
+                assert_eq!(report[sample]["foregroundPreserved"], json!(false));
+                for key in ["visualChangeObserved", "resized", "changedRatio", "changedPixels"] {
+                    assert_eq!(report[key], Value::Null, "{key}");
+                }
+            }
+            let mut black = frame(size, size, [0, 0, 0, 255]);
+            black.all_black = true;
+            let report = frame_diff_observation(&before, &black, 0.001);
+            assert_eq!(report["captureReliable"], json!(false));
+            assert_eq!(report["reason"], json!("capture_unreliable"));
+            assert_eq!(report["changedPixels"], Value::Null);
+            assert_eq!(report["resized"], Value::Null);
+            assert_eq!(report["visualChangeObserved"], Value::Null);
         }
     }
 
