@@ -532,6 +532,7 @@ impl Runtime {
             active_window_hash: active_hash.clone(),
             last_frame_hash: None,
             last_frame_window_hash: None,
+            last_frame_route: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
             native_uia,
@@ -2002,7 +2003,7 @@ struct FrameObservation {
     window_hash: String,
     observed_at: Instant,
     evidence: JsonObject,
-    outcome: Result<String, crate::providers::ProviderError>,
+    outcome: Result<(&'static str, String), crate::providers::ProviderError>,
 }
 
 #[cfg(windows)]
@@ -2185,14 +2186,14 @@ fn prepare_frame_observation(window_hash: &str) -> FrameObservation {
         evidence.insert("height".to_string(), json!(frame.height));
         let hash = hash_rgba_frame(&frame.rgba, frame.width, frame.height);
         evidence.insert("frameHash".to_string(), json!(hash));
-        (evidence, hash)
+        (evidence, (frame.route, hash))
     });
     #[cfg(not(windows))]
-    let frame: Result<(JsonObject, String), crate::providers::ProviderError> = Err(
+    let frame: Result<(JsonObject, (&'static str, String)), crate::providers::ProviderError> = Err(
         crate::providers::ProviderError::unavailable("Frame observation requires Windows."),
     );
     let (mut evidence, outcome) = match frame {
-        Ok((evidence, hash)) => (evidence, Ok(hash)),
+        Ok((evidence, baseline)) => (evidence, Ok(baseline)),
         Err(err) => {
             let mut evidence = err.payload.clone();
             evidence.insert("captureReliable".to_string(), json!(false));
@@ -2228,14 +2229,22 @@ fn apply_frame_observation(
         Err(_) => {
             let reset = session.last_frame_hash.take().is_some();
             session.last_frame_window_hash = None;
+            session.last_frame_route = None;
             report.insert("baselineReset".to_string(), json!(reset));
             ("unavailable", Some("frame_capture_failed"), None)
         }
-        Ok(hash) => {
+        Ok((route, hash)) => {
             let same_window = session.last_frame_window_hash.as_deref() == Some(prepared.window_hash.as_str());
-            let has_baseline = same_window && session.last_frame_hash.is_some();
+            let same_route = session.last_frame_route == Some(*route);
+            if same_window && !same_route && session.last_frame_hash.is_some() {
+                report.insert("baselineReset".to_string(), json!(true));
+                report.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
+                report.insert("previousCaptureRoute".to_string(), json!(session.last_frame_route));
+            }
+            let has_baseline = same_window && same_route && session.last_frame_hash.is_some();
             let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
             session.last_frame_window_hash = Some(prepared.window_hash.clone());
+            session.last_frame_route = Some(*route);
             session.last_frame_hash = Some(hash.clone());
             if !has_baseline {
                 ("baseline_established", Some("frame_baseline_established"), None)
@@ -2263,6 +2272,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "route", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
         "truncationReason", "providerReadError", "enumerationScope",
         "beforeCapture", "afterCapture", "visualChangeObserved", "resized", "imageMatch",
+        "baselineReset", "baselineResetReason", "previousCaptureRoute",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
         "wakeObservationScope", "visualWaitObservationScope",
         "firstVisualObservation", "latestVisualObservation",
@@ -3190,7 +3200,7 @@ mod tests {
             cursor: 0, dropped_events: 0, events: Vec::new(), hints: JsonObject::new(),
             window_summary: Vec::new(), window_summary_complete: false, active_window_hash: None,
             last_window_observed_at: None,
-            last_frame_hash: None, last_frame_window_hash: None, screenshots_started: 0,
+            last_frame_hash: None, last_frame_window_hash: None, last_frame_route: None, screenshots_started: 0,
             last_frame_observed_at: None,
             native_uia: None,
         }
@@ -3318,14 +3328,18 @@ mod tests {
     }
 
     fn frame_observation(window: &str, hash: &str) -> FrameObservation {
+        frame_on_route(window, hash, "test-frame")
+    }
+
+    fn frame_on_route(window: &str, hash: &str, route: &'static str) -> FrameObservation {
         FrameObservation {
             window_hash: window.to_string(),
             observed_at: Instant::now(),
             evidence: json!({
                 "verified": false, "windowHandleHash": window, "frameHash": hash,
-                "captureReliable": true, "captureRoute": "test-frame",
+                "captureReliable": true, "captureRoute": route,
             }).as_object().unwrap().clone(),
-            outcome: Ok(hash.to_string()),
+            outcome: Ok((route, hash.to_string())),
         }
     }
 
@@ -3358,6 +3372,7 @@ mod tests {
         assert_eq!(event.unwrap()["type"], json!("frame_capture_failed"));
         assert!(session.last_frame_hash.is_none());
         assert!(session.last_frame_window_hash.is_none());
+        assert!(session.last_frame_route.is_none());
 
         let (recovered, _) = apply_frame_observation(&mut session, &frame_observation("b", "four"));
         assert_eq!(recovered["observationStatus"], json!("baseline_established"));
@@ -3365,9 +3380,39 @@ mod tests {
     }
 
     #[test]
+    fn incremental_frame_route_switch_restarts_comparison_even_with_identical_hashes() {
+        let mut session = session();
+        let old = frame_on_route("a", "old", "wgc-d3d11");
+        apply_frame_observation(&mut session, &old);
+        for (previous, current, hash) in [
+            ("wgc-d3d11", "print-window", "different"),
+            ("print-window", "wgc-d3d11", "same"),
+        ] {
+            let (report, event) = apply_frame_observation(&mut session, &frame_on_route("a", hash, current));
+            let event = event.unwrap();
+            assert_eq!(event["type"], json!("frame_baseline_established"));
+            let mut evidence = JsonObject::new();
+            copy_observation_evidence(&report, &mut evidence);
+            for view in [&report, &event, &evidence] {
+                assert_eq!(view["baselineReset"], json!(true));
+                assert_eq!(view["baselineResetReason"], json!("capture_route_changed"));
+                assert_eq!(view["previousCaptureRoute"], json!(previous));
+                assert_eq!(view["captureRoute"], json!(current));
+                assert_eq!(view["visualChangeObserved"], Value::Null);
+                assert_eq!(view["verified"], json!(false));
+            }
+            let (same, event) = apply_frame_observation(&mut session, &frame_on_route("a", hash, current));
+            assert!(event.is_none());
+            assert_eq!(same["visualChangeObserved"], json!(false));
+            let (next, _) = apply_frame_observation(&mut session, &frame_on_route("a", "same", current));
+            assert_eq!(next["visualChangeObserved"], json!(hash != "same"));
+        }
+    }
+
+    #[test]
     fn delayed_frame_observations_cannot_replace_a_newer_baseline() {
         let mut session = session();
-        let older = frame_observation("a", "old");
+        let older = frame_on_route("a", "old", "other-route");
         let mut newer = frame_observation("a", "new");
         newer.observed_at = older.observed_at + Duration::from_millis(1);
         apply_frame_observation(&mut session, &newer);
@@ -3377,6 +3422,7 @@ mod tests {
         assert_eq!(event.unwrap()["type"], json!("frame_observation_discarded"));
         assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
         assert_eq!(session.screenshots_started, 2);
+        assert_eq!(session.last_frame_route, Some("test-frame"));
 
         let mut failed = older;
         failed.outcome = Err(crate::providers::ProviderError::unavailable("Old failure."));
