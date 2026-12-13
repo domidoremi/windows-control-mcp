@@ -844,7 +844,7 @@ fn populate_pre_dispatch_validation_evidence(
     evidence.insert("verified".to_string(), json!(false));
     if matches!(
         tool.name,
-        "target.resolve" | "observe.waitFor" | "automation.step" | "screenshot.capture"
+        "target.resolve" | "observe.snapshot" | "observe.waitFor" | "automation.step" | "screenshot.capture"
     ) {
         evidence.insert("route".to_string(), json!("none"));
         evidence.insert("captureRoute".to_string(), json!("none"));

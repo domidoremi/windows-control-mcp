@@ -132,7 +132,7 @@ mod tests {
             ("capabilities.list", "read", true, false),
             ("provider.health", "read", true, false),
             ("observe.start", "observe", true, false),
-            ("observe.snapshot", "observe", true, false),
+            ("observe.snapshot", "observe", false, false),
             ("observe.events", "observe", true, false),
             ("observe.stop", "observe", true, false),
             ("observe.waitFor", "observe", false, false),

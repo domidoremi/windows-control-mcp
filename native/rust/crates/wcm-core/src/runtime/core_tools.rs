@@ -731,6 +731,19 @@ impl Runtime {
                 );
             }
         };
+        let minimized_strategy = match args.get("minimizedStrategy") {
+            None => screenshot::MinimizedStrategy::ReportOnly,
+            Some(Value::String(raw)) if raw == "report_only" => screenshot::MinimizedStrategy::ReportOnly,
+            Some(Value::String(raw)) if raw == "background_wake" && include_frame_diff => {
+                screenshot::MinimizedStrategy::BackgroundWake
+            }
+            Some(_) => {
+                return self.observe_read_validation_failure(
+                    tool, started_at, "$.minimizedStrategy",
+                    "observe.snapshot.minimizedStrategy must be report_only or background_wake. Background wake requires includeFrameDiff=true.",
+                );
+            }
+        };
         let explicit_watch_hash = match args.get("windowHandleHash") {
             None => None,
             Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
@@ -780,7 +793,7 @@ impl Runtime {
             let sampled_at = now_ms();
             if let Some(watch_hash) = watch_hash {
                 // Capture and hash before acquiring the runtime state write lock.
-                prepared_frame = Some(prepare_frame_observation(&watch_hash));
+                prepared_frame = Some(prepare_frame_observation(&watch_hash, minimized_strategy));
             }
             let Some(updated) = self.update_session(session_id, |s| {
                 let (mut emitted, applied) = refresh_window_summary(
@@ -1117,6 +1130,9 @@ impl Runtime {
             evidence.insert("windowRefreshApplied".to_string(), json!(false));
             evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
             screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("minimizedWakeAttempted".to_string(), json!(false));
+            evidence.insert("minimizedWakeApplied".to_string(), json!(false));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
             evidence.insert("dispatched".to_string(), json!(false));
             evidence.insert("verified".to_string(), json!(false));
         }
@@ -2200,9 +2216,11 @@ fn attach_snapshot_session(payload: &mut JsonObject, observation: window::Sessio
     observation.attach(payload, route_safe);
 }
 
-fn prepare_frame_observation(window_hash: &str) -> FrameObservation {
+fn prepare_frame_observation(window_hash: &str, minimized_strategy: screenshot::MinimizedStrategy) -> FrameObservation {
     #[cfg(windows)]
-    let captured = screenshot::capture_window_rgba(window_hash);
+    let captured = screenshot::capture_window_rgba_with_options(
+        window_hash, screenshot::CaptureOptions { minimized_strategy, capture_cursor: false },
+    );
     let observed_at = Instant::now();
     #[cfg(windows)]
     let frame = captured.map(|frame| {
@@ -2230,6 +2248,8 @@ fn prepare_frame_observation(window_hash: &str) -> FrameObservation {
             (evidence, Err(err))
         }
     };
+    #[cfg(not(windows))]
+    evidence.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
     evidence.insert("windowHandleHash".to_string(), json!(window_hash));
     evidence.insert("timestampMs".to_string(), json!(now_ms()));
     evidence.insert("verified".to_string(), json!(false));
@@ -4103,6 +4123,62 @@ mod tests {
         let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
         assert_eq!(cached["ok"], json!(true));
         assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
+    }
+
+    #[test]
+    fn requested_frame_rejects_invalid_or_inapplicable_wake_before_refresh() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.store_session(session()).unwrap();
+        for (strategy, include_frame) in [
+            (json!("background_wake"), false), (json!("restore"), true),
+            (json!(" background_wake"), true), (Value::Null, true), (json!(true), true),
+        ] {
+            let failed = runtime.run_tool("observe.snapshot", &json!({
+                "sessionId": "test", "windowHandleHash": "nonexistent-frame-target", "refresh": true,
+                "minimizedStrategy": strategy, "includeFrameDiff": include_frame,
+            }));
+            assert_eq!(failed["error"]["code"], "validation_failed");
+            let evidence = &failed["evidence"];
+            assert_eq!(evidence["inputPath"], "$.minimizedStrategy");
+            for key in ["windowRefreshApplied", "nativeEventBufferDrained", "captureAttempted",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified"] {
+                assert_eq!(evidence[key], false, "{key}");
+            }
+            assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+        }
+        let cached = runtime.run_tool("observe.snapshot", &json!({
+            "sessionId": "test", "minimizedStrategy": "report_only",
+        }));
+        assert_eq!(cached["evidence"]["cacheOnly"], true);
+        assert_eq!(cached["data"]["eventCursor"], 0);
+        assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn requested_frame_wake_is_scoped_to_one_sample_and_preserved_in_failure_receipts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut observed = session();
+        observed.hints.insert("windowHandleHash".to_string(), json!("nonexistent-frame-target"));
+        runtime.store_session(observed).unwrap();
+        for expected in ["background_wake", "report_only"] {
+            let mut args = json!({ "sessionId": "test", "includeFrameDiff": true });
+            if expected == "background_wake" {
+                args["minimizedStrategy"] = json!(expected);
+            }
+            let snapshot = runtime.run_tool("observe.snapshot", &args);
+            assert_eq!(snapshot["error"]["code"], "target_not_found");
+            let frame = &snapshot["evidence"]["frameObservation"];
+            assert_eq!(frame["minimizedStrategy"], expected);
+            assert_eq!(frame["minimizedWakeAttempted"], false);
+            assert_eq!(frame["minimizedWakeApplied"], false);
+            assert_eq!(frame["verified"], false);
+            let seq = snapshot["data"]["eventCursor"].as_u64().unwrap() - 1;
+            let page = runtime.run_tool("observe.events", &json!({ "sessionId": "test", "cursor": seq }));
+            let receipt = &page["evidence"]["frameReceipts"][seq.to_string()];
+            assert_eq!(receipt["minimizedStrategy"], expected);
+            assert_eq!(receipt["minimizedWakeApplied"], false);
+        }
     }
 
     #[test]

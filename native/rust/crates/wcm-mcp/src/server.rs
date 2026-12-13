@@ -182,7 +182,7 @@ pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
     let read_only = risk_read_only
         && !matches!(
             tool.name,
-            "target.resolve" | "observe.waitFor" | "screenshot.capture"
+            "target.resolve" | "observe.snapshot" | "observe.waitFor" | "screenshot.capture"
         );
     let mut meta = serde_json::Map::new();
     meta.insert(

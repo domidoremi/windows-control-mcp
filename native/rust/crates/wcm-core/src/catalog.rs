@@ -240,6 +240,10 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "sessionId": { "type": "string" },
                     "refresh": { "type": "boolean", "default": false },
                     "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. A route switch establishes a new baseline with visualChangeObserved=null. Recorded samples remain in evidence.frameObservation even if native event collection subsequently fails." },
+                    "minimizedStrategy": {
+                        "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only",
+                        "description": "Only explicit background_wake with includeFrameDiff=true permits a non-activating restore for this frame. Restoration changes window state and does not guarantee a fresh frame. Inspect frameObservation for wake and session observations."
+                    },
                     "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank explicit frame target. Omit to use the session window hint." }
                 }),
                 &["sessionId"],

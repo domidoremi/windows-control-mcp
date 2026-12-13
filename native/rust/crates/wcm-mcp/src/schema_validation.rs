@@ -34,7 +34,7 @@ pub fn validation_failure_evidence(
     evidence.insert("actual".to_string(), json!(issue.actual));
     if matches!(
         tool.name,
-        "target.resolve" | "observe.waitFor" | "automation.step" | "screenshot.capture"
+        "target.resolve" | "observe.snapshot" | "observe.waitFor" | "automation.step" | "screenshot.capture"
     ) {
         // The MCP server returns validation failures before Runtime::run_tool.
         evidence.insert("route".to_string(), json!("none"));
@@ -643,6 +643,12 @@ mod tests {
                 json!({ "resolve": { "kind": "text", "query": query } }),
                 "/resolve/query",
                 "$.resolve.query.minimizedStrategy",
+            ),
+            (
+                "observe.snapshot",
+                json!({ "sessionId": "session", "includeFrameDiff": true }),
+                "",
+                "$.minimizedStrategy",
             ),
             (
                 "screenshot.capture",
