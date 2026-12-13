@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.71`。
+Cargo ワークスペースのバージョン: `0.10.72`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -25,7 +25,8 @@ Cargo ワークスペースのバージョン: `0.10.71`。
 
 - Image `query.minScore` は任意で、明示値は `[0.1, 1.0]` 内の number を要求し、省略時のみ `0.9` を使用します。明示 null、誤 type、範囲外値を default／clamp してはなりません。Runtime image validation は template 処理／capture／wake 前に `image_min_score_invalid` を返します。`target.resolve`、`observe.waitFor`、`automation.step.resolve` の共有 visual-query schema は同じ境界を宣言；schema 拒否は Runtime 前で、session 端点は未観測です。両 failure は dispatch/capture/wake なし、unavailable/incomplete 観測を保持し、image wait で存在／不存在を検証してはなりません。
 - PNG 画像 template は decode 後 alpha ≥128 の pixel を一つ以上含まなければなりません。空の matching mask は target capture／最小化 wake 前に `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"` を返し、入力 source 処理を保持、`captureRoute="none"`、`observationCompleted=false` とします。存在／不存在 wait は `matched=false`、`conditionVerified=false`、`verified=false` を保持し、無効 template で `image_absent` を確定してはなりません。制約は template validation のみに属し、共有 PNG decoder を変更せず、入力を許可せず、session 保持を検証しません。
-- Alpha ≥128 の pixel を一つ以上含む PNG テンプレートの粗候補は、正確な mask score の高速化にのみ使用します。精密化で満点を得た場合を除き、最高 score または `target_not_found` を返す前に、選択領域の全合法整数 pixel 起点を検査しなければなりません。粗格子、疎な sample score、上位八候補で不存在を確定してはなりません。追加 exact scan は alpha mask（`alpha < 128`）、score threshold、取得 route、MCP schema を変更せず、入力操作や frame freshness を検証しません。非満点／未一致検索は長くなる場合があり、検索全体の時間・process memory 上限は追加しません。
+- PNG テンプレート照合は `alpha < 128` の pixel を除外し、粗候補を正確な score の高速化にのみ使用します。Exact な満点一致は直ちに完了し、同 score の位置順序は保証しません。非満点一致または `target_not_found` を返すには、比較予算内で選択領域の全合法整数 pixel 起点を処理しなければなりません。粗格子、疎な score、上位八候補で不存在や全体の最高 score を確定してはなりません。画像観測は成功・失敗とも `dispatched=false`、`verified=false`、`visualChangeObserved=null` を返し、入力送出、frame change の確定、操作結果の検証を行いません。
+- Direct、coarse、refinement、exact の全段階は固定 50,000,000 回の sample-pixel 比較予算を共有し、誤差枝刈り前の比較も計数します。一単位は mask に含む template pixel（`alpha >= 128`）と frame pixel の RGB 三 channel の比較です。解析／待機結果の `imageMatch` は `attempted`、`completed`、`sampleComparisons`、`sampleComparisonBudget`、`budgetExceeded`、`phase`、`bestCandidateScore`、`budgetScope` を保持します。枯渇は `budget_exceeded`、`degradedReason="image_match_budget_exceeded"`、未完了観測を返し、target cache、`image_absent` 検証、入力送出、侵入型 fallback を行ってはなりません。保持した候補 score は閾値を満たす観測済み exact score であり、完了した全体結果ではありません。Capture、wake、状態、false／unknown session evidence を維持し、既存 capture 劣化理由は別の `captureDegradedReason` に保持します。復旧は `query.region` の縮小、識別性の高い template、必要に応じた `minScore` の引き上げです。この予算は capture、PNG decode、mask preparation を含まず、呼出し全体の時間・process memory 上限でもありません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
 - `target.resolve`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
@@ -238,6 +239,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.72 作業記録：
+
+- 全照合段階は 50,000,000 回の sample-pixel 比較予算を共有します。境界回帰は零予算、誤差枝刈り、段階遷移、予算を丁度使い切る完了、mask、region、exact 満点の早期完了を検査します。枯渇は未完了観測と閾値を満たす exact 候補 score を保持し、target 保存や画像不存在の確定を行ってはなりません。解決／条件一致待機は `imageMatch`、`dispatched=false`、`verified=false`、`visualChangeObserved=null` を `conditionVerified` と分離します。
+- 均一 near-match witness は 512×256 frame と 24×24 template を使用します。旧 matcher は 5,151 ms で完了しました。Exact scan 比較下界 65,627,712 は解析値で、旧実装の実測 count ではありません。有界 focused 実行は実測 50,000,000 比較で停止、1,338 ms、phase `exact`、候補 score `0.996078431372549` でした。単一 fixture の測定であり、一般的な遅延／性能保証ではありません。
+- 非激活の自有 WGC window fixture は 256×160 region の全 40,960 pixels を独立検査しました。128×128 near-match template の exact search 下界は解析値 69,746,688 比較です。解決、存在待機、不存在待機、明示 wake は全て実測 50,000,000 比較で `budget_exceeded` を返し、target／検証済み不存在を返しません。既定 `report_only` は最小化を保持し、capture／matching を開始しません。明示 wake は最小化 `true→false`、適用済み wake、未完了検索を保持しました。
+- Region を 128×128 に縮めた非満点照合は 36,864 比較で完了しました。`minScore=1.0` の不存在観測は 4,098 比較で完了し、wait `conditionVerified=true`、Provider `verified=false` です。先行 50 ms fixture deadline は 53 ms 後に失敗し、完了／not-found の最終観測を保持しました。Fixture wait は 3,000 ms に変更し、製品 deadline 検査／断言を変更していません。
+- Owned-worker 受け入れには別段階の失敗があります。最初の欠落選択 stable 断言は不変の選択／scroll 読戻しを保持しましたが、元 frame pair 比較を保存しませんでした。後の invoke 後 stable pair は `[235,118,59,12]` 内の 424 RGB pixels が変化し、後の完全 workspace 実行は recovery で `[34,155,138,14]` 内の 1,089 RGB pixels が変化しました。後二つの元 PNG 比較は production `visualChangeObserved=true` と一致し、差分の誤検出ではありません。共通原因は確定していません。
+- 協力可能な自有 fixture は `WM_PAINT`／`WM_PRINTCLIENT` で全 client 背景と marker を描画し、system-color class brush と child clipping を使用します。五つの baseline capture 前だけ同期 `RedrawWindow` で children を再描画し、stable／拒否操作後の capture 前には挿入しません。元 PNG 比較と不変 frame 断言を保持しました。製品閾値、システム animation／theme、物理入力、desktop switch は変更していません。中間 receipt macro の recursion-limit compile failure は macro 外の JSON 拡張で修正し、上限を引き上げていません。
+- 最終 workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 1.68 秒後に終了 0（空き 11.47 GiB、build／project-target process 零）。完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 86.81 秒後に終了 0（11.41 GiB、両開始 count 零）：core 446/446、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。Owned-worker target は完了し、実 MCP stdio lifecycle は六 case 合格を報告しました。先行完全実行は 66.15 秒後に終了 101、失敗事実を上記に保持します。
+- 最終 owned-worker stable、recovery、欠落選択、read-only frame pair は元 PNG hash が同一、RGB／alpha 変更 pixel 零でした。欠落選択は `(2,0)→(2,0)` と dispatch 零を保持。Semantic 期待値／選択／scroll／marker は dispatch と frame change から独立して合格し、Worker exit／I/O release を観測しました。PrintWindow fallback は WGC 非正寸法 error、親 foreground／cursor 保持、unknown Worker 端点、`backgroundSafe=false`、Provider `verified=false` を保持し、継続 session／実アプリ受け入れを確立しません。
+- 最終 image receipt は `wgc-d3d11`、384×292／448,512 RGBA bytes、PrintWindow fallback なし、五つの cleanup API 確認を保持しました。記録端点から清理後まで foreground `104402658`、物理 cursor `(1168,733)`、input tick `349116343` は同値で、独立 lookup は fixture HWND 不在を確認しました。`resourceReleaseVerified=false`；frame freshness、継続 session 安全、実アプリ受け入れは未検証です。任意アプリ互換性や最小化を維持した live rendering を確立しません。
+- 直列 debug build は 5.64 秒後に終了 0（11.16 GiB、両開始 count 零）。最初の artifact 検査は誤った MCP filename を使用し、確認で宣言済み `windows-control-mcp-native.exe`、四 debug executable、五 `0.10.72` Cargo package ID を取得しました。実 debug `workspace-check`／`publication-check` は 1.36／0.38 秒後に終了 0（10.31／10.41 GiB、両 count 零）、各 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。Lockfile は五 workspace package version だけ変更し、依存は不変です。
+- 実 debug core smoke は 3.84 秒で 14/14 steps 合格（10.31 GiB、両開始 count 零）、server version `0.10.72` を初期化しました。Child PID `30460` は termination なしで自然終了 0、I/O release、独立 lookup は process 不在／project-target process 零を確認しました。Task shell の環境復元比較は false；独立 probe は absent→empty string 変換を再現し、明示 null-string removal が不在を復元すると確認しました。新 shell は runtime override を継承せず、元 false receipt を書き換えていません。Packaging、publication、installed service replacement は実行していません。
+- 上記事実を保持後、検査済み非リンクの 1,133,195-byte task log と空 smoke runtime directory を非再帰／force なしで削除しました。独立 lookup は両元 path 不在と、既存受け入れ file 二つ、再利用 debug cache、四 executable の保持を確認しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.71 作業記録：
 

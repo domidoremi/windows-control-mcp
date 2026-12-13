@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.71`。
+Cargo 工作区版本：`0.10.72`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -25,7 +25,8 @@ Cargo 工作区版本：`0.10.71`。
 
 - 图像 `query.minScore` 可选，显式值必须是 `[0.1, 1.0]` 内的数字，仅缺失时使用 `0.9`；显式 null、错误类型和越界值不得静默默认或裁剪。Runtime 图像验证在模板处理／捕获／唤醒前返回 `image_min_score_invalid`。`target.resolve`、`observe.waitFor` 和 `automation.step.resolve` 的共享视觉查询 Schema 声明相同边界；Schema 拒绝先于 Runtime，会话端点未被观测。两类失败均保留无派发／捕获／唤醒及不可用／未完成观测，图像等待不得验证存在或不存在。
 - PNG 图像模板必须至少包含一个解码后 alpha ≥128 的像素。空匹配掩码在目标捕获或最小化唤醒前返回 `validation_failed`／`template_mask_empty`、`templatePngStage="mask_validation"`；保留输入来源处理记录，`captureRoute="none"`、`observationCompleted=false`。存在／不存在等待保持 `matched=false`、`conditionVerified=false`、`verified=false`，无效模板不得建立 `image_absent`。约束仅属于模板验证层，不改变共享 PNG 解码器，不授权输入，也不验证会话保持。
-- 对至少包含一个 alpha ≥128 像素的模板，PNG 匹配仅使用粗候选加速精确掩码评分。除非精修得到满分匹配，返回最高分或 `target_not_found` 前必须检查所选区域内每个合法整像素起点；粗网格对齐、稀疏样本分数及前八候选不得建立内容不存在。追加精确搜索不改变 alpha 掩码（`alpha < 128`）、分数阈值、捕获路由或 MCP Schema，不验证输入动作或帧新鲜度。非满分／未命中搜索可能耗时更长；不新增完整搜索耗时或进程内存上限。
+- PNG 模板匹配忽略 `alpha < 128` 的像素，仅使用粗候选加速精确评分。精确满分匹配立即完成；同分位置不保证特定位置顺序。返回非满分匹配或 `target_not_found` 前，必须在比较预算内处理所选区域的每个合法整像素起点；粗网格对齐、稀疏分数及前八候选不得建立内容不存在或全局最高分。图像模板观察在成功和失败时均返回 `dispatched=false`、`verified=false`、`visualChangeObserved=null`；定位不派发输入、不建立帧变化，也不验证动作结果。
+- 图像搜索的 direct、coarse、refinement、exact 阶段共享固定 50,000,000 次样本像素比较预算，提前误差剪枝前已比较的像素也计数。一个单位比较一个已纳入掩码的模板像素（`alpha >= 128`）与帧像素的三个 RGB 通道。解析／等待结果的 `imageMatch` 保留 `attempted`、`completed`、`sampleComparisons`、`sampleComparisonBudget`、`budgetExceeded`、`phase`、`bestCandidateScore`、`budgetScope`。耗尽返回 `budget_exceeded`、`degradedReason="image_match_budget_exceeded"` 和未完成观测，不得缓存目标、验证 `image_absent`、派发输入或执行侵入式回退。保留的候选分数仅为已观察到的、达到阈值的精确分数，不是完成的全局结果。捕获、唤醒、状态及 false／unknown 会话证据保持不变；原有捕获降级原因单独保留为 `captureDegradedReason`。恢复路径为缩小 `query.region`、使用更有区分度的模板，或按实际需求提高 `minScore`。预算不包含捕获、PNG 解码、掩码准备，也不是整次调用耗时或进程内存上限。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
 - `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
 - `target.resolve`、`observe.waitFor` 和 `screenshot.capture` 允许可选唤醒改变窗口状态，因此 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。`ToolRisk` 与 `_meta` 保持不变；`destructiveHint` 继续使用既有风险映射。
@@ -238,6 +239,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.72 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 模板匹配的全部搜索阶段共享 50,000,000 次样本像素比较预算。边界回归覆盖零预算、误差剪枝、阶段转换、恰好用完预算、掩码、区域及精确满分提前完成。耗尽保留未完成观测和达到阈值的精确候选分数，不得存储目标或建立图像不存在。解析和命中等待保留 `imageMatch`、`dispatched=false`、`verified=false`、`visualChangeObserved=null`，与 `conditionVerified` 分开。
+- 均匀近似匹配 witness 使用 512×256 帧和 24×24 模板。旧匹配器完成用时 5,151 ms；精确扫描比较下界 65,627,712 为解析推导，不是旧实现的实测计数。有界 focused 运行在实际 50,000,000 次比较处停止，用时 1,338 ms、phase `exact`、候选分数 `0.996078431372549`。这些是单夹具测量，不是通用延迟或性能保证。
+- 非激活自有窗口 WGC 夹具独立核对 256×160 区域的全部 40,960 个像素。128×128 近似模板的精确搜索比较下界为解析值 69,746,688。解析、存在等待、不存在等待及显式唤醒均在实际 50,000,000 次比较处返回 `budget_exceeded`，不返回目标或验证不存在。默认 `report_only` 保持最小化，不启动捕获或匹配；显式唤醒保留最小化 `true→false`、已应用唤醒及未完成搜索。
+- 区域缩至 128×128 后，非满分匹配以 36,864 次比较完成。`minScore` 提高至 1.0 后，不存在观测以 4,098 次比较完成，等待 `conditionVerified=true`、Provider `verified=false`。此前 50 ms 夹具 deadline 在 53 ms 后失败，保留已完成／not-found 的最后观测；夹具等待现使用 3,000 ms，未改变产品 deadline 检查或断言。
+- Owned-worker 验收有不同阶段的失败：最初缺失选择稳定断言保留未变的选择／滚动读回，但未记录原帧对比较；后续 invoke 后稳定帧在 `[235,118,59,12]` 内改变 424 个 RGB 像素；再后完整工作区测试在恢复阶段失败，`[34,155,138,14]` 内改变 1,089 个 RGB 像素。后两次原 PNG 比较与生产 `visualChangeObserved=true` 一致，不是差分误报。尚未建立这些失败的共同原因。
+- 可合作自有夹具现对 `WM_PAINT`／`WM_PRINTCLIENT` 绘制完整客户区背景和 marker，使用系统色 class brush，并裁剪子窗口区域。五次基线捕获前使用同步 `RedrawWindow` 包含子窗口；稳定帧或拒绝操作后的捕获前不插入重绘。原 PNG 比较和无变化断言保持不变。未改变产品阈值、系统动画／主题、物理输入或桌面切换。中间回执宏触及 recursion limit 的编译失败已通过宏外扩展 JSON 对象修复，未提高递归上限。
+- 最终 workspace／all-targets Clippy（`-j 1 -- -D warnings`）1.68 秒后退出 0（可用 11.47 GiB、构建／项目 target 进程零）。完整串行 workspace 测试（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）86.81 秒后退出 0（11.41 GiB、两类启动进程零）：core 446/446、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20。Owned-worker target 完成，实际 MCP stdio 生命周期报告六项通过。此前完整运行 66.15 秒后退出 101，失败事实保留如上。
+- 最终 owned-worker 稳定、恢复、缺失选择和只读帧对的原 PNG hash 均相同，RGB／alpha 变化像素均为零。缺失选择保持 `(2,0)→(2,0)` 和零派发。语义期望值／选择／滚动及 marker 检查独立于派发与帧变化通过；Worker 退出和 I/O 释放已观测。PrintWindow 回退保留 WGC 非正尺寸错误、父端前台／光标保持、未知 Worker 端点、`backgroundSafe=false`、Provider `verified=false`，不建立持续会话或真实应用验收。
+- 最终图像回执保留 `wgc-d3d11`、384×292／448,512 RGBA bytes、未回退 PrintWindow 和五次清理 API 确认。记录端点到清理后保持前台 `104402658`、物理光标 `(1168,733)`、input tick `349116343`；独立查询确认夹具 HWND 不存在。`resourceReleaseVerified=false`；帧新鲜度、持续会话安全和真实应用验收仍未验证。这些观测不建立任意应用兼容性或仍最小化时的实时渲染。
+- 串行 debug 构建 5.64 秒后退出 0（11.16 GiB、两类启动进程零）。首次产物核对使用了错误 MCP 文件名；检查确认实际声明的 `windows-control-mcp-native.exe`、四个 debug 可执行文件和五个 `0.10.72` Cargo package ID。实际 debug `workspace-check`／`publication-check` 在 1.36／0.38 秒后退出 0（10.31／10.41 GiB、两类进程零），均 `ok=true`／`issueCount=0`，catalog 35/35、跟踪内部路径为空。锁文件仅改变五个工作区包版本，依赖未变。
+- 实际 debug core smoke 3.84 秒后通过 14/14 steps（10.31 GiB、两类启动进程零），初始化服务器版本 `0.10.72`。Child PID `30460` 未经终止自然退出 0、I/O 释放；独立查询确认进程不存在、项目 target 进程零。任务 shell 的环境恢复比较返回 false：隔离探针复现缺失值转空串，并确认显式 null-string 删除恢复缺失。新 shell 未继承 runtime override；未改写原 false 回执。未打包、发布或替换已安装服务。
+- 保留上述事实后，已检查为非链接的 1,133,195-byte 本轮日志和空 smoke runtime 目录以非递归／无 force 方式删除。独立查询确认两条原路径不存在，两份原有验收文件、可复用 debug 缓存和四个可执行文件保留。
 
 0.10.71 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
