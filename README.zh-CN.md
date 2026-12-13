@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.90`。
+Cargo 工作区版本：`0.10.91`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -147,8 +147,9 @@ Cargo 工作区版本：`0.10.90`。
 - 单次工具调用默认使用 `evidenceLevel=summary` 并附带 `outputBudget` 元数据；需要完整数据时显式传入 `standard` 或 `debug`。
 - `screenshot.capture` 在节流和唤醒前拒绝空白选择器。若同时提供 `targetId` 与 `windowHandleHash`，目标必须存在且绑定相同的原生窗口。目标缺失返回 `target_not_found`，DOM 目标、缺少绑定或哈希不一致返回 `validation_failed` 和 `screenshot_target_window_conflict`。两种失败均保留 `captureAttempted=false`、`minimizedWakeAttempted=false`。
 - `automation.step` 仅转发与动作兼容且已规范化的参数。`preview` 不接受动作参数，`click` 只接受 `timeoutMs`，`scroll` 接受 `direction`、`amount` 和 `timeoutMs`，`setValue`／`select` 接受 `value` 和 `timeoutMs`。`workflow.run` 的步骤和恢复补丁结构错误返回带索引的 `inputPath` 及 `stepsRun=0`。
-- `automation.step` 与 `workflow.run` 强制执行确定性 `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` 幂等回放及命名空间上限淘汰。
-- `automation.step` 每次实际 resolve 后在 `evidence.resolveResult` 保留完整结果，每次实际 action 后在 `evidence.actionResult` 保留完整结果。各阶段的 route、wake、cleanup、前台／光标和安全字段必须分开保留，不得扁平化覆盖。resolve 失败返回 `actionAttempted=false`、`dispatched=false`，但可保留已应用的唤醒。阶段成功或 API 确认不得设置全流程 `verified=true`。`summary` 沿用既有对象／长字符串递归精简；数组字段生成 `<field>Count` 和适用的字符串预览。`standard`／`debug` 保留原始结果。回放不新增观测，回放逻辑未改。
+- `automation.step` 和 `workflow.run` 在执行前检查 `expectedPlanId`。`dryRun` 不占用幂等键。显式 `idempotencyKey` 不得为空白。每个 Runtime 去掉键两端的空白，按工具分别在首步前登记。同一计划并发复用该键返回 `observation_cancelled` 和 `degradedReason="idempotency_in_progress"`。执行中或缓存中的键若对应另一计划（包括改变计划的恢复补丁），返回 `validation_failed`。
+- `evidence.stepsRun` 统计本次实际调用，包含失败的调用。回放保留历史 `data.stepsRun`，本次报告 `evidence.stepsRun=0`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。每个工具在内存中最多缓存 100 个成功结果。失败会释放幂等键，已产生的效果不会回滚。重试前必须检查前序回执。缓存淘汰或新建 Runtime 后可以再次执行。
+- `automation.step` 每次实际 resolve 后在 `evidence.resolveResult` 保留完整结果，每次实际 action 后在 `evidence.actionResult` 保留完整结果。各阶段的 route、wake、cleanup、前台／光标和安全字段必须分开保留，不得扁平化覆盖。resolve 失败返回 `actionAttempted=false`、`dispatched=false`，但可保留已应用的唤醒。阶段成功或 API 确认不得设置全流程 `verified=true`。`summary` 沿用既有对象／长字符串递归精简；数组字段生成 `<field>Count` 和适用的字符串预览。`standard`／`debug` 保留原始结果。回放不新增观测。
 - `workflow.run` 在索引对象 `evidence.stepReceipts.<index>` 保留每个已调用步骤的 `index`、`tool` 和 `result`。结果仅排除顶层 `data`；原始错误、trace ID、派发、唤醒、清理和会话证据保持步骤作用域，`summary` 也保留该结构。`evidence.stepsRun` 计入失败调用；失败后不得执行后续步骤。工作流固定 `verified=false`，不覆盖各步骤的验证状态。失败工作流不得声称全流程 `dispatched=false`；重试和恢复补丁必须先检查前序派发回执。成功 `data.steps` 与幂等缓存的数据保持不变。回放只返回已存成功数据，不新增调用或回执。
 
 ## 自有桌面生命周期与原生 Worker

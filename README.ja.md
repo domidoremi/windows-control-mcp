@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.90`。
+Cargo ワークスペースのバージョン: `0.10.91`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -147,8 +147,9 @@ Cargo ワークスペースのバージョン: `0.10.90`。
 - 各ツール呼び出しの既定は `evidenceLevel=summary` + `outputBudget` メタデータであり、完全なデータが必要な場合のみ `standard` または `debug` を指定します。
 - `screenshot.capture` は頻度制限と復元の前に空白のセレクターを拒否します。`targetId` と `windowHandleHash` を併用する場合、対象は存在し、同じネイティブウィンドウに紐付く必要があります。対象がない場合は `target_not_found`、DOM 対象、紐付けなし、ハッシュ不一致の場合は `validation_failed` と `screenshot_target_window_conflict` を返します。いずれも `captureAttempted=false` と `minimizedWakeAttempted=false` を保持します。
 - `automation.step` は操作に対応する正規化済みの引数だけを渡します。`preview` は操作パラメーターを受け付けません。`click` は `timeoutMs` のみ、`scroll` は `direction`、`amount`、`timeoutMs`、`setValue`／`select` は `value` と `timeoutMs` を受け付けます。`workflow.run` のステップまたは復旧パッチの構造エラーは、添字付きの `inputPath` と `stepsRun=0` を返します。
-- `automation.step` および `workflow.run` は決定的な `planId`、`dryRun`、`expectedPlanId`、`idempotencyKey` リプレイ、名前空間単位の上限退避を強制します。
-- `automation.step` は実際の resolve ごとに完全な結果を `evidence.resolveResult`、実際の action ごとに完全な結果を `evidence.actionResult` に保持します。段階別の route、wake、cleanup、前景／カーソル、安全項目は分けて保持し、平坦化して上書きしてはなりません。resolve 失敗は `actionAttempted=false`、`dispatched=false` を返しますが、適用済み復帰を保持できます。段階の成功や API 確認で全工程の `verified=true` を設定してはなりません。`summary` は既存のオブジェクト／長文字列の再帰的簡略化を維持し、配列項目は `<field>Count` と適用可能な文字列プレビューを生成します。`standard`／`debug` は元の結果を保持します。リプレイは観測を追加せず、リプレイロジックは未変更です。
+- `automation.step` と `workflow.run` は実行前に `expectedPlanId` を確認します。`dryRun` はキーを予約しません。`idempotencyKey` を指定する場合、空文字列と空白のみの値は無効です。各 Runtime はキーの前後の空白を除き、最初のステップの前にツールごとに予約します。同じ計画の同時実行は `observation_cancelled` と `degradedReason="idempotency_in_progress"` を返します。実行中またはキャッシュ内のキーに異なる計画を指定した場合は、復旧パッチによる計画変更も含め `validation_failed` を返します。
+- `evidence.stepsRun` は失敗を含め、今回の呼び出し回数を記録します。リプレイは過去の `data.stepsRun` を維持し、今回は `evidence.stepsRun=0`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。各ツールは成功結果をメモリに最大 100 件保持します。失敗時は予約を解除します。実行済みの操作は取り消されないため、再試行前に各段階の記録を確認する必要があります。キャッシュからの削除後や新しい Runtime では再実行が可能です。
+- `automation.step` は実際の resolve ごとに完全な結果を `evidence.resolveResult`、実際の action ごとに完全な結果を `evidence.actionResult` に保持します。段階別の route、wake、cleanup、前景／カーソル、安全項目は分けて保持し、平坦化して上書きしてはなりません。resolve 失敗は `actionAttempted=false`、`dispatched=false` を返しますが、適用済み復帰を保持できます。段階の成功や API 確認で全工程の `verified=true` を設定してはなりません。`summary` は既存のオブジェクト／長文字列の再帰的簡略化を維持し、配列項目は `<field>Count` と適用可能な文字列プレビューを生成します。`standard`／`debug` は元の結果を保持します。リプレイは観測を追加しません。
 - `workflow.run` は呼び出した各ステップの `index`、`tool`、`result` を索引オブジェクト `evidence.stepReceipts.<index>` に保持します。結果はトップレベルの `data` だけを除外し、元のエラー、trace ID、送出、復帰、清理、セッション証拠をステップ別に保持します。`summary` でも構造を維持します。`evidence.stepsRun` は失敗した呼び出しを含み、失敗後のステップを実行してはなりません。ワークフローの `verified=false` は各ステップの検証状態を上書きしません。失敗を全工程の `dispatched=false` としてはならず、再試行や復旧パッチは先行送出の受領記録を確認する必要があります。成功時の `data.steps` と冪等キャッシュのデータは未変更です。リプレイは保存済み成功データだけを返し、新しい呼び出しや受領記録を生成しません。
 
 ## 専用デスクトップのライフサイクルと原生 Worker
