@@ -798,10 +798,24 @@ mod imp {
         }
 
         #[test]
+        fn missing_bitmap_close_withholds_completed_recognition() {
+            let cleanup = NativeCleanupLog::default();
+            cleanup.register("SoftwareBitmap.Close");
+            let err = complete_ocr_recognition(Ok(sample_recognition()), cleanup.snapshot()).unwrap_err();
+            assert_eq!(err.payload["ocrRecognitionCompleted"], json!(true));
+            assert_eq!(err.payload["ocrResultDelivered"], json!(false));
+            assert_eq!(err.payload["ocrCleanup"]["pendingPrimitives"], json!(["SoftwareBitmap.Close"]));
+            assert_eq!(err.payload["ocrCleanup"]["observationComplete"], json!(false));
+            assert_eq!(err.payload["ocrCleanup"]["apiAcknowledged"], json!(null));
+        }
+
+        #[test]
         fn acknowledged_cleanup_delivers_recognition_without_verifying_release() {
             let (recognition, cleanup) =
                 complete_with_fake_closes(Ok(sample_recognition()), false).unwrap();
             assert_eq!(recognition, sample_recognition());
+            assert_eq!(cleanup["registeredPrimitives"], json!(2));
+            assert_eq!(cleanup["pendingPrimitives"], json!([]));
             assert_eq!(cleanup["primitiveAttempts"], json!(2));
             assert_eq!(cleanup["primitiveAcknowledgements"], json!(2));
             assert_eq!(cleanup["apiAcknowledged"], json!(true));
