@@ -49,7 +49,9 @@ mod windows_test {
     use wcm_core::{Runtime, types::RuntimeEnv};
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
+        BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+        GetSysColorBrush, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
+        RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS,
@@ -63,15 +65,15 @@ mod windows_test {
         GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetPhysicalCursorPos, GetDlgItem,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_READONLY, GetClientRect, GetPhysicalCursorPos, GetDlgItem,
         GetForegroundWindow, GetMessageW, GetWindow, GetWindowInfo, GetWindowThreadProcessId,
         GW_HWNDLAST, HMENU, HWND_BOTTOM, HWND_TOP, LB_ADDSTRING,
         LB_GETCURSEL, LB_GETTOPINDEX, LBS_NOTIFY, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
         SMTO_BLOCK, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
         TranslateMessage, WINDOW_STYLE, WM_COMMAND, WM_GETTEXT,
-        WM_APP, WM_PAINT, WM_WINDOWPOSCHANGING, WINDOWINFO, WINDOWPOS, WNDCLASSW, WS_BORDER,
-        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+        WM_APP, WM_PAINT, WM_PRINTCLIENT, WM_WINDOWPOSCHANGING, WINDOWINFO, WINDOWPOS, WNDCLASSW, WS_BORDER,
+        WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -86,6 +88,7 @@ mod windows_test {
     const LIST_NAME: &str = "Item 02";
     const SELECTED_INDEX: isize = 2;
     const REJECT_BOTTOM_MESSAGE: u32 = WM_APP + 49;
+    const PREPARE_FRAME_MESSAGE: u32 = WM_APP + 50;
 
     fn call(runtime: &Runtime, args: Value) -> Value {
         Value::Object(runtime.run_tool("isolation.session", &args))
@@ -1002,6 +1005,16 @@ mod windows_test {
                 read_only_client:dpi::client_rect_in_screen(read_only),
             }
         }
+
+        fn prepare_frame(&self, parent: HWND) {
+            // Complete the cooperative fixture's pending child paints only before
+            // a baseline, never after a stable-frame or rejected-operation capture.
+            assert_eq!(
+                read_message(parent, PREPARE_FRAME_MESSAGE, WPARAM(0), LPARAM(0)),
+                1,
+                "Owned fixture repaint must complete before its baseline capture.",
+            );
+        }
     }
 
     fn read_message(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> usize {
@@ -1150,6 +1163,11 @@ mod windows_test {
             );
             thread::sleep(Duration::from_millis(20));
         };
+        // This controller only opens the verified fixture's non-input desktop.
+        // It does not change the caller's thread desktop or the input desktop.
+        let desktop = FixtureDesktop::open(created["data"]["desktopName"].as_str().unwrap());
+        let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
+        let hwnd = desktop.window(fixture_pid, &hash);
         let foreign = call(
             &runtime,
             json!({
@@ -1158,6 +1176,7 @@ mod windows_test {
         );
         assert_eq!(foreign["error"]["code"], json!("target_not_found"));
         assert_eq!(foreign["evidence"]["dispatched"], json!(false));
+        desktop.prepare_frame(hwnd);
         let first = good(
             &runtime,
             json!({
@@ -1273,6 +1292,7 @@ mod windows_test {
             );
             thread::sleep(Duration::from_millis(20));
         }
+        desktop.prepare_frame(hwnd);
         let second = good(
             &runtime,
             json!({
@@ -1335,14 +1355,6 @@ mod windows_test {
             json!("no_change_observed")
         );
 
-        // A test-only controller opens this session's non-input desktop and
-        // matches the launched fixture PID and inspected hash before state changes.
-        // It never changes the caller's thread desktop or input desktop.
-        let desktop = FixtureDesktop::open(created["data"]["desktopName"].as_str().unwrap());
-        let hwnd = desktop.window(
-            launched["data"]["processId"].as_u64().unwrap() as u32,
-            &hash,
-        );
         let minimized_visible_before = unsafe { ShowWindow(hwnd, SW_MINIMIZE) }.as_bool();
         let minimized = await_minimized(&runtime, &id, &hash, true);
         let failed_capture = call(
@@ -1406,6 +1418,7 @@ mod windows_test {
         let restored_visible_before = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) }.as_bool();
         let restored = await_minimized(&runtime, &id, &hash, false);
         assert_eq!(restored["title"], json!(CLICKED));
+        desktop.prepare_frame(hwnd);
         let recovered = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
@@ -1698,7 +1711,6 @@ mod windows_test {
         );
         assert_eq!(rejected_recovery["data"]["observationStatus"], json!("baseline_established"));
         assert_eq!(rejected_recovery["data"]["visualChangeObserved"], Value::Null);
-        let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
         let initial_value = desktop.text(hwnd, fixture_pid, EDIT_ID);
         assert_eq!(initial_value, EDIT_INITIAL);
         let edit_found = good(
@@ -1777,11 +1789,15 @@ mod windows_test {
             selected["data"]["workerResult"]["selectionSearchScope"],
             json!("descendants")
         );
+        desktop.prepare_frame(hwnd);
         let selection_frame = good(
             &runtime,
-            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(selection_frame["data"]["visualChangeObserved"], json!(true));
+        let selection_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let selection_foreground_before = unsafe { GetForegroundWindow() };
+        let selection_cursor_before = sample_physical_cursor();
         let missing_selection = call(
             &runtime,
             json!({
@@ -1811,11 +1827,43 @@ mod windows_test {
         assert_eq!(selection_after_missing, selection_after);
         let missing_selection_stable = good(
             &runtime,
-            json!({"action":"capture","sessionId":id,"windowHandleHash":hash}),
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        let missing_selection_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let selection_pixels = decode_frame(&selection_frame);
+        let missing_selection_pixels = decode_frame(&missing_selection_stable);
+        let mut missing_selection_frame_comparison = capture_frame_comparison(
+            &selection_frame, &selection_pixels, &missing_selection_stable, &missing_selection_pixels,
+        );
+        let selection_foreground_after = unsafe { GetForegroundWindow() };
+        let selection_cursor_after = sample_physical_cursor();
+        missing_selection_frame_comparison["fixtureRegions"] = fixture_region_comparison(
+            &selection_frame, &selection_pixels, selection_geometry,
+            &missing_selection_stable, &missing_selection_pixels, missing_selection_geometry,
+        );
+        missing_selection_frame_comparison["selectionStateBefore"] =
+            json!([selection_after.0, selection_after.1]);
+        missing_selection_frame_comparison["selectionStateAfter"] =
+            json!([selection_after_missing.0, selection_after_missing.1]);
+        missing_selection_frame_comparison["rejection"] = semantic_evidence(&missing_selection);
+        missing_selection_frame_comparison["foregroundBefore"] =
+            json!(selection_foreground_before.0 as isize);
+        missing_selection_frame_comparison["foregroundAfter"] =
+            json!(selection_foreground_after.0 as isize);
+        missing_selection_frame_comparison["cursorBefore"] =
+            json!([selection_cursor_before.x, selection_cursor_before.y]);
+        missing_selection_frame_comparison["cursorAfter"] =
+            json!([selection_cursor_after.x, selection_cursor_after.y]);
+        println!("owned-missing-selection-frame-comparison={missing_selection_frame_comparison}");
+        assert_eq!(
+            missing_selection_stable["data"]["visualChangeObserved"],
+            missing_selection_frame_comparison["decodedFrameChanged"],
+            "Missing-selection observation must match independently decoded frames: {missing_selection_frame_comparison}",
         );
         assert_eq!(
             missing_selection_stable["data"]["visualChangeObserved"],
-            json!(false)
+            json!(false),
+            "Missing-selection rejection changed the controlled frame: {missing_selection_frame_comparison}",
         );
         let scrolled = good(
             &runtime,
@@ -1833,6 +1881,7 @@ mod windows_test {
         );
         assert_eq!(scroll_after.0, SELECTED_INDEX);
 
+        desktop.prepare_frame(hwnd);
         let semantic_frame = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
@@ -2011,6 +2060,7 @@ mod windows_test {
             "directSelectionFrameChangeObserved":direct_selection_frame["data"]["visualChangeObserved"],
         });
         semantic_checks["readOnlyFrameComparison"] = read_only_frame_comparison;
+        semantic_checks["missingSelectionFrameComparison"] = missing_selection_frame_comparison;
         let mut wake_checks = json!({
             "explicitCaptureReceipt":explicit_wake_receipt,
             "fixtureMinimizeCallIssued":true,
@@ -2115,6 +2165,11 @@ mod windows_test {
                 "systemInputDispatched":false,"desktopSwitchAttempted":false,
                 "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false
             });
+        acceptance["fixtureFramePreparation"] = json!({
+            "method":"RedrawWindow","apiAcknowledged":true,
+            "beforeBaselineCaptures":5,"afterStableOrRejectedCaptures":0,
+            "scope":"owned-fixture-only",
+        });
         acceptance["cursorCoordinateUnits"] = json!("physical_pixels");
         acceptance["cursorSampleDpiAwareness"] = json!("per_monitor_v2");
         acceptance["cursorSamplingApi"] = json!("GetPhysicalCursorPos");
@@ -2224,6 +2279,14 @@ mod windows_test {
             wp: WPARAM,
             lp: LPARAM,
         ) -> LRESULT {
+            if message == PREPARE_FRAME_MESSAGE {
+                return LRESULT(unsafe {
+                    RedrawWindow(
+                        Some(hwnd), None, None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    )
+                }.as_bool() as isize);
+            }
             if message == REJECT_BOTTOM_MESSAGE {
                 REJECT_BOTTOM.store(wp.0 != 0, std::sync::atomic::Ordering::Release);
                 return LRESULT(1);
@@ -2244,9 +2307,17 @@ mod windows_test {
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
                 return LRESULT(0);
             }
-            if message == WM_PAINT {
+            if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
                 let mut paint = PAINTSTRUCT::default();
-                let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+                let dc = if message == WM_PAINT {
+                    unsafe { BeginPaint(hwnd, &mut paint) }
+                } else {
+                    HDC(wp.0 as *mut core::ffi::c_void)
+                };
+                let mut client = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+                    let _ = unsafe { FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW)) };
+                }
                 let color = if CLICKED_STATE.load(std::sync::atomic::Ordering::Acquire) {
                     COLORREF(32 | (240 << 8) | (32 << 16))
                 } else {
@@ -2261,7 +2332,9 @@ mod windows_test {
                 };
                 let _ = unsafe { FillRect(dc, &rect, brush) };
                 let _ = unsafe { DeleteObject(brush.into()) };
-                let _ = unsafe { EndPaint(hwnd, &paint) };
+                if message == WM_PAINT {
+                    let _ = unsafe { EndPaint(hwnd, &paint) };
+                }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, message, wp, lp) }
@@ -2274,6 +2347,7 @@ mod windows_test {
         let wnd = WNDCLASSW {
             lpfnWndProc: Some(proc),
             lpszClassName: PCWSTR(class.as_ptr()),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
             ..Default::default()
         };
         assert_ne!(unsafe { RegisterClassW(&wnd) }, 0);
@@ -2304,7 +2378,7 @@ mod windows_test {
                 WS_EX_NOACTIVATE,
                 PCWSTR(class.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 120,
                 120,
                 360,

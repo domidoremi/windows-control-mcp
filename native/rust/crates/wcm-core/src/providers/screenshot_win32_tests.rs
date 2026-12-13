@@ -342,13 +342,212 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
     for evidence in [&resolved["evidence"], &present["evidence"], &absent["evidence"]] {
         assert_eq!(evidence["captureRoute"], json!("wgc-d3d11"));
         assert_eq!(evidence["captureReliable"], json!(true));
+        assert_eq!(evidence["imageMatch"]["completed"], json!(true));
+        assert_eq!(evidence["imageMatch"]["budgetExceeded"], json!(false));
+        assert_eq!(evidence["imageMatch"]["bestCandidateScore"], json!(1.0));
     }
-    assert_ne!(resolved["evidence"]["verified"], json!(true));
+    assert_eq!(resolved["data"]["imageMatch"], resolved["evidence"]["imageMatch"]);
+    assert_eq!(resolved["data"]["target"]["imageMatch"], resolved["evidence"]["imageMatch"]);
+    assert_eq!(present["data"]["imageMatch"], present["evidence"]["imageMatch"]);
+    assert_eq!(resolved["evidence"]["verified"], json!(false));
+    for destination in [&resolved["data"], &resolved["evidence"], &resolved["data"]["target"]] {
+        assert_eq!(destination["dispatched"], json!(false));
+        assert_eq!(destination["verified"], json!(false));
+        assert_eq!(destination["visualChangeObserved"], serde_json::Value::Null);
+        assert!(destination.get("visualChangeObserved").is_some());
+    }
     for evidence in [&present["evidence"], &absent["evidence"]] {
         assert_eq!(evidence["verified"], json!(false));
     }
     assert!(!minimized_after);
     assert!(!window_present_after);
+}
+
+#[test]
+fn live_image_match_budget_preserves_incomplete_observation_and_background_wake() {
+    use base64::Engine as _;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let input_tick = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    };
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let (_class, window, _, client, _) = print_fixture_with_proc(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, Some(template_fixture_proc),
+    );
+    let before = SessionSnapshot::capture();
+    let input_before = input_tick();
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let local_left = u32::try_from(client.left + 64 - baseline.left).unwrap();
+    let local_top = u32::try_from(client.top + 64 - baseline.top).unwrap();
+    assert!(local_left + 256 <= baseline.width && local_top + 160 <= baseline.height);
+    for y in local_top..local_top + 160 {
+        for x in local_left..local_left + 256 {
+            let offset = ((y * baseline.width + x) * 4) as usize;
+            assert_eq!(&baseline.rgba[offset..offset + 4], &[127, 127, 127, 255]);
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 128, 128);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[126, 126, 126, 255].repeat(128 * 128)).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut query = json!({
+        "windowHandleHash": hash,
+        "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+        "minScore": 0.9,
+        "region": { "left": local_left, "top": local_top, "width": 256, "height": 160 },
+    });
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let resolve = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "standard",
+    }));
+    let present = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_present", "query": query,
+        "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "summary",
+    }));
+    let absent = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_absent", "query": query,
+        "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+    let minimized_before_report = unsafe { IsIconic(window.0) }.as_bool();
+    let report_only = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "debug",
+    }));
+    let minimized_after_report = unsafe { IsIconic(window.0) }.as_bool();
+    query["minimizedStrategy"] = json!("background_wake");
+    let woke = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "debug",
+    }));
+    let minimized_after_wake = unsafe { IsIconic(window.0) }.as_bool();
+    query["region"]["width"] = json!(128);
+    query["region"]["height"] = json!(128);
+    let narrowed = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "query": query, "evidenceLevel": "debug",
+    }));
+    query["minScore"] = json!(1.0);
+    let completed_absence = runtime.run_tool("observe.waitFor", &json!({
+        "condition": "image_absent", "query": query,
+        "timeoutMs": 3000, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let after = SessionSnapshot::capture();
+    let input_after = input_tick();
+    let observation = after.observation_since(before);
+    let raw_hwnd = window.0;
+    drop(window);
+    let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
+    let after_cleanup = SessionSnapshot::capture();
+    let input_after_cleanup = input_tick();
+    println!("live_image_match_budget={}", json!({
+        "resolveResult": &resolve, "presentResult": &present, "absentResult": &absent,
+        "reportOnlyResult": &report_only, "backgroundWakeResult": &woke,
+        "narrowedRegionResult": &narrowed, "completedAbsenceResult": &completed_absence,
+        "baselineCapture": baseline.capture_evidence(),
+        "independentlyCheckedRegionPixels": 256 * 160,
+        "regionDimensions": [256, 160], "templateDimensions": [128, 128],
+        "minimumExactSampleComparisonsForUniformRegion": 129u64 * 33 * 128 * 128,
+        "fixtureSetupForegroundBefore": setup_before.foreground,
+        "fixtureSetupCursorBefore": setup_before.cursor,
+        "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+        "foregroundAfterCleanup": after_cleanup.foreground,
+        "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+        "cursorAfterCleanup": after_cleanup.cursor,
+        "inputTickBefore": input_before, "inputTickAfter": input_after,
+        "inputTickAfterCleanup": input_after_cleanup,
+        "independentForegroundPreserved": observation.foreground_preserved,
+        "independentCursorPreserved": observation.cursor_preserved,
+        "minimizedBeforeReport": minimized_before_report,
+        "minimizedAfterReport": minimized_after_report,
+        "minimizedAfterWake": minimized_after_wake,
+        "windowPresentAfterCleanup": window_present_after_cleanup,
+        "strictSessionAcceptancePerformed": false,
+        "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false,
+        "inputDispatchPerformed": false,
+    }));
+    for result in [&resolve, &present, &absent, &woke] {
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("budget_exceeded"));
+        assert_eq!(result["error"]["nextAction"], json!(crate::providers::vision::IMAGE_MATCH_BUDGET_NEXT_ACTION));
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["route"], json!("image-template"));
+        assert_eq!(evidence["degradedReason"], json!("image_match_budget_exceeded"));
+        assert_eq!(evidence["observationCompleted"], json!(false));
+        assert_eq!(evidence["observationStatus"], json!("incomplete"));
+        assert_eq!(evidence["imageMatch"]["sampleComparisons"], json!(50_000_000));
+        assert_eq!(evidence["imageMatch"]["sampleComparisonBudget"], json!(50_000_000));
+        assert_eq!(evidence["imageMatch"]["phase"], json!("exact"));
+        assert_eq!(evidence["imageMatch"]["attempted"], json!(true));
+        assert_eq!(evidence["imageMatch"]["completed"], json!(false));
+        assert_eq!(evidence["imageMatch"]["budgetExceeded"], json!(true));
+        assert!((evidence["imageMatch"]["bestCandidateScore"].as_f64().unwrap()
+            - (1.0 - 1.0 / 255.0)).abs() < 1e-12);
+        for key in ["captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered"] {
+            assert_eq!(evidence[key], json!(true), "{key}");
+        }
+        for key in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+            assert!(evidence.get(key).is_some(), "{key}");
+        }
+        for key in ["verified", "dispatched", "intrusiveFallbackRequired"] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        assert_eq!(evidence["visualChangeObserved"], serde_json::Value::Null);
+        assert!(evidence.get("visualChangeObserved").is_some());
+        assert!(evidence.get("target").is_none() && !result.contains_key("data"));
+    }
+    for result in [&present, &absent] {
+        assert_eq!(result["evidence"]["matched"], json!(false));
+        assert_eq!(result["evidence"]["conditionVerified"], json!(false));
+        assert_eq!(result["evidence"]["attempts"], json!(1));
+    }
+    assert_eq!(report_only["ok"], json!(false));
+    assert_eq!(report_only["evidence"]["captureAttempted"], json!(false));
+    assert_eq!(report_only["evidence"]["dispatched"], json!(false));
+    assert_eq!(report_only["evidence"]["verified"], json!(false));
+    assert_eq!(report_only["evidence"]["visualChangeObserved"], serde_json::Value::Null);
+    assert!(report_only["evidence"].get("visualChangeObserved").is_some());
+    assert!(report_only["evidence"].get("imageMatch").is_none());
+    assert!(minimized_before_report && minimized_after_report);
+    for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized", "windowStateChanged"] {
+        assert_eq!(woke["evidence"][key], json!(true), "{key}");
+    }
+    assert_eq!(woke["evidence"]["windowMinimizedBefore"], json!(true));
+    assert_eq!(woke["evidence"]["windowMinimizedAfter"], json!(false));
+    assert_eq!(narrowed["ok"], json!(true));
+    assert_eq!(narrowed["data"]["imageMatch"], narrowed["evidence"]["imageMatch"]);
+    assert_eq!(narrowed["data"]["target"]["imageMatch"], narrowed["evidence"]["imageMatch"]);
+    assert_eq!(narrowed["evidence"]["imageMatch"]["completed"], json!(true));
+    assert_eq!(narrowed["evidence"]["imageMatch"]["sampleComparisons"], json!(36_864));
+    assert_eq!(narrowed["evidence"]["imageMatch"]["budgetExceeded"], json!(false));
+    assert!((narrowed["data"]["score"].as_f64().unwrap() - (1.0 - 1.0 / 255.0)).abs() < 1e-12);
+    for destination in [&narrowed["data"], &narrowed["evidence"], &narrowed["data"]["target"]] {
+        assert_eq!(destination["dispatched"], json!(false));
+        assert_eq!(destination["verified"], json!(false));
+        assert_eq!(destination["visualChangeObserved"], serde_json::Value::Null);
+        assert!(destination.get("visualChangeObserved").is_some());
+    }
+    assert_eq!(completed_absence["ok"], json!(true));
+    assert_eq!(completed_absence["data"]["conditionVerified"], json!(true));
+    assert_eq!(completed_absence["data"]["verified"], json!(false));
+    assert_eq!(completed_absence["evidence"]["verified"], json!(false));
+    assert_eq!(completed_absence["data"]["imageMatch"], completed_absence["evidence"]["imageMatch"]);
+    assert_eq!(completed_absence["evidence"]["imageMatch"]["completed"], json!(true));
+    assert_eq!(completed_absence["evidence"]["imageMatch"]["sampleComparisons"], json!(4098));
+    assert_eq!(completed_absence["evidence"]["imageMatch"]["bestCandidateScore"], serde_json::Value::Null);
+    assert_eq!(completed_absence["data"]["lastObservation"]["observationStatus"], json!("not_found"));
+    assert!(!minimized_after_wake && !window_present_after_cleanup);
 }
 
 #[test]
