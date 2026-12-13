@@ -540,7 +540,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "default": "report_only",
                         "description": "Applies to explicit background messages. background_wake can restore the target without activation and records the state change."
                     },
-                    "verifyVisualChange": { "type": "boolean", "default": false, "description": "Observe before/after window frames for explicit background messages; never marks the intended action verified." },
+                    "verifyVisualChange": { "type": "boolean", "default": false, "description": "Compare reliable before/after frames from the same capture route for explicit background messages. Route changes return visualChangeObserved=null. Frame differences never verify the intended action." },
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
                     "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },

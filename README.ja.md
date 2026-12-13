@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.99`。
+Cargo ワークスペースのバージョン: `0.10.100`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -113,6 +113,7 @@ Cargo ワークスペースのバージョン: `0.10.99`。
 - 明示的 Win32 バックグラウンド経路は `x`、`y`、`toX`、`toY`、`deltaX`、`deltaY`、`durationMs`、`steps`、`verifyDelayMs` の整数値 JSON 数字を保持し、ホイール増分 `0.0` も同じゼロ値として扱います。省略した任意設定だけが既定値を使います。小数、null、型違い、範囲外は復帰/送信/取得前に `validation_failed` を返し、座標/時間の schema 範囲は維持します。符号付き 16 ビットのメッセージ座標検査と Provider の時間制限は独立して維持します。入力値の保持はアプリ受理を検証しません。
 - `action.interact` の MCP schema 拒否は `inputPath`、原語試行/確認 0、`dispatched=false`、`captureAttempted=false`、`captureProduced=false`、`visualChangeObserved=null`、`verified=false` を保持します。Runtime のバックグラウンド入力拒否も未送信/未取得の段階を保持し、観測不能な対象状態を捏造しません。
 - `verifyVisualChange=true` は成功した明示的バックグラウンドメッセージ処理でのみ前後フレームを観測します。`verifyDelayMs`（20–1000、既定 80）と `verifyMinChangeRatio`（0.0001–1、既定 0.001）が比較を制御します。`visualChangeObserved` と `verification.method="frame-diff-observation"` は `verified=true` を設定してはなりません。アニメーションやサイズ変更は要求した操作とは独立して発生し、取得エラーとフォールバック経路を `verification` に保持します。
+- 操作前後の比較には同じ経路の信頼できる 2 フレームを要求します。経路変更時は `captureReliable=true` でも `verification.status=unavailable`、`verification.reason=capture_route_changed`、`verification.observationCompleted=false` を返します。同じ経路で信頼できないフレームがある場合は `capture_unreliable` を記録します。どちらも `beforeCapture`、`afterCapture` と送信結果を保持し、`visualChangeObserved`、`resized`、`changedPixels`、`changedRatio` は `null`、`verified=false` です。
 - `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
 - `action.interact` の Provider 観測区間と外側ルーターの端点比較が異なる場合、`providerObservation` は元のセッション/ウィンドウ状態を保持します。外側の端点維持によって内部で観測した変化を消去してはなりません。
 - 旧 tool `action.click`、`action.scroll`、`action.setValue`、`action.select` は成功／失敗の両方で router 呼出し全体の session／minimized-state 端点を報告します。異なる Provider 区間は `providerObservation` に保持し、既知の `backgroundSafe=false` を外側の保持端点で引き上げてはなりません。元の dispatch、cleanup、error 証拠は変更せず、状態変化は原因や要求 action の検証を確立しません。

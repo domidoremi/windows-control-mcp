@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.99`。
+Cargo 工作区版本：`0.10.100`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -113,6 +113,7 @@ Cargo 工作区版本：`0.10.99`。
 - 显式 Win32 后台路由必须保留 `x`、`y`、`toX`、`toY`、`deltaX`、`deltaY`、`durationMs`、`steps` 和 `verifyDelayMs` 的整值 JSON 数字，包括滚轮增量 `0.0`。仅缺省的可选参数使用默认值。小数、null、错误类型或越界设置在唤醒／派发／采集前返回 `validation_failed`；坐标和时长 Schema 范围保持不变。有符号 16 位消息坐标检查与 Provider 时序限制独立保持。参数保留不证明应用已接受操作。
 - MCP 对 `action.interact` 的 Schema 拒绝保留 `inputPath`、零原语尝试／确认、`dispatched=false`、`captureAttempted=false`、`captureProduced=false`、`visualChangeObserved=null` 和 `verified=false`。Runtime 后台输入拒绝保留同样的未投递／未采集阶段，不伪造无法观测的目标状态。
 - `verifyVisualChange=true` 仅对成功的显式后台消息操作执行帧观测。`verifyDelayMs`（20–1000，默认 80）和 `verifyMinChangeRatio`（0.0001–1，默认 0.001）控制前后帧比较。`visualChangeObserved` 和 `verification.method="frame-diff-observation"` 不得使 `verified=true`；动画或尺寸变化可以独立于请求动作发生。采集错误与回退路由保留在 `verification` 中。
+- 操作前后必须取得同一路由的两帧可靠画面才可比较。切换路由时，即使 `captureReliable=true` 也返回 `verification.status=unavailable`、`verification.reason=capture_route_changed` 和 `verification.observationCompleted=false`。同路由存在不可靠帧时原因是 `capture_unreliable`。两种情况都保留 `beforeCapture`、`afterCapture` 和派发结果，`visualChangeObserved`、`resized`、`changedPixels`、`changedRatio` 均为 `null`，`verified=false`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
 - 旧工具 `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 在成功及失败时均报告包装器完整调用区间的会话／最小化端点；不同的 Provider 区间保留在 `providerObservation`。已知 `backgroundSafe=false` 不得被外围保持端点提升，原始派发、清理及错误证据保持不变。状态变化不建立变化原因或验证请求动作。
