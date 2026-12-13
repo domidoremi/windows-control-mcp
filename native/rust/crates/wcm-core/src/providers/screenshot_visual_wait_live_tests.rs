@@ -400,11 +400,51 @@ struct TransitionSamples {
     successful_captures: usize,
     captures: Vec<serde_json::Value>,
     mutation: Option<Result<JsonObject, String>>,
+    first_pixels: Option<CapturedPixels>,
+}
+
+/// Retains one real frame; comparisons do not call the production diff implementation.
+struct CapturedPixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl CapturedPixels {
+    fn compare(&self, frame: &InMemoryFrame) -> serde_json::Value {
+        let dimensions_match = self.width == frame.width && self.height == frame.height;
+        let byte_counts_match = self.rgba.len() == frame.rgba.len();
+        let (rgb_changed, alpha_changed) = if dimensions_match && byte_counts_match {
+            let pairs = self
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(frame.rgba.as_chunks::<4>().0.iter());
+            let rgb_changed = pairs
+                .clone()
+                .filter(|(before, after)| before[..3] != after[..3])
+                .count();
+            let alpha_changed = pairs
+                .filter(|(before, after)| before[3] != after[3])
+                .count();
+            (Some(rgb_changed), Some(alpha_changed))
+        } else {
+            (None, None)
+        };
+        json!({
+            "comparisonScope": "same_capture_rgba_rgb_exact",
+            "dimensionsMatch": dimensions_match, "byteCountsMatch": byte_counts_match,
+            "comparedPixels": self.rgba.len() / 4,
+            "rgbChangedPixels": rgb_changed, "alphaChangedPixels": alpha_changed,
+        })
+    }
 }
 
 fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     use base64::Engine as _;
 
+    let frame_wait = condition == "frame_changed";
     let disappearance = matches!(mutation, FixtureMutation::Destroy);
     let _dpi = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let setup_before = SessionSnapshot::capture();
@@ -417,7 +457,9 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     unsafe { GetWindowInfo(fixture.hwnd, &mut info) }.unwrap();
     let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
     let baseline_marker_pixels = checked_marker_pixels(&baseline, info.rcClient);
-    let query = if condition.starts_with("image_") {
+    let query = if frame_wait {
+        json!({ "windowHandleHash": hash, "minimizedStrategy": "background_wake" })
+    } else if condition.starts_with("image_") {
         let rgba: Vec<_> = (0..24)
             .flat_map(|_| {
                 (0..24).flat_map(|x| {
@@ -462,9 +504,25 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
             match result {
                 Ok(frame) => {
                     samples.successful_captures += 1;
+                    let pixel_comparison = if frame_wait {
+                        samples
+                            .first_pixels
+                            .as_ref()
+                            .map(|pixels| pixels.compare(frame))
+                    } else {
+                        None
+                    };
+                    if frame_wait && samples.first_pixels.is_none() {
+                        samples.first_pixels = Some(CapturedPixels {
+                            width: frame.width,
+                            height: frame.height,
+                            rgba: frame.rgba.clone(),
+                        });
+                    }
                     samples.captures.push(json!({
                     "capture": frame.capture_evidence(),
                     "independentlyCheckedMatchingMarkerPixels": checked_marker_pixels(frame, info.rcClient),
+                    "independentPixelComparison": pixel_comparison,
                 }));
                     if samples.successful_captures == 2 {
                         let (reply, receive) = mpsc::channel();
@@ -489,13 +547,15 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         }),
     );
     let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
-    let result = runtime.run_tool(
-        "observe.waitFor",
-        &json!({
-            "condition": condition, "query": query, "timeoutMs": 6000,
-            "intervalMs": 50, "evidenceLevel": "debug",
-        }),
-    );
+    let mut args = json!({
+        "condition": condition, "query": query, "timeoutMs": 6000,
+        "intervalMs": 50, "evidenceLevel": "debug",
+    });
+    if frame_wait {
+        args["minChangeRatio"] = json!(0.001);
+        args["channelThreshold"] = json!(1);
+    }
+    let result = runtime.run_tool("observe.waitFor", &args);
     drop(scope);
     let after = SessionSnapshot::capture();
     let input_after = transition_input_tick();
@@ -528,30 +588,61 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
             "independentCursorPreserved": after.observation_since(before).cursor_preserved,
             "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
             "frameFreshnessVerified": false, "inputDispatchPerformed": false,
+            "retainedRawComparisonBaselines": usize::from(samples.first_pixels.is_some()),
         })
     );
     assert!(!window_present_after_cleanup);
     assert_eq!(cleanup["destroyWindowAcknowledged"], json!(true));
     assert_eq!(cleanup["unregisterClassAcknowledged"], json!(true));
     assert!(samples.mutation.as_ref().is_some_and(Result::is_ok));
+    assert_eq!(samples.first_pixels.is_some(), frame_wait);
     assert_eq!(
         baseline_marker_pixels,
         if disappearance { 576 } else { 288 }
     );
     assert!(minimized_before);
     let evidence = &result["evidence"];
-    let first = &evidence["firstVisualObservation"];
-    let latest = &evidence["latestVisualObservation"];
+    let first = &evidence[if frame_wait {
+        "beforeCapture"
+    } else {
+        "firstVisualObservation"
+    }];
+    let latest = &evidence[if frame_wait {
+        "afterCapture"
+    } else {
+        "latestVisualObservation"
+    }];
     assert!(
         evidence["attempts"]
             .as_u64()
-            .is_some_and(|attempts| attempts >= 3),
+            .is_some_and(|attempts| attempts >= if frame_wait { 2 } else { 3 }),
         "{result:?}"
     );
-    assert_eq!(
-        evidence["visualWaitObservationScope"],
-        json!("fixed_window_provider_samples")
-    );
+    if frame_wait {
+        assert_eq!(
+            evidence["frameWaitObservationScope"],
+            json!("capture_samples")
+        );
+        assert!(evidence.get("visualWaitObservationScope").is_none());
+        assert_eq!(first, &samples.captures[0]["capture"]);
+        assert_eq!(evidence["attempts"], json!(samples.captures.len() - 1));
+        assert!(samples.captures[0]["independentPixelComparison"].is_null());
+        let unchanged = &samples.captures[1]["independentPixelComparison"];
+        assert_eq!(
+            unchanged["comparisonScope"],
+            json!("same_capture_rgba_rgb_exact")
+        );
+        assert_eq!(unchanged["dimensionsMatch"], json!(true));
+        assert_eq!(unchanged["byteCountsMatch"], json!(true));
+        assert_eq!(unchanged["rgbChangedPixels"], json!(0));
+        assert_eq!(unchanged["alphaChangedPixels"], json!(0));
+    } else {
+        assert_eq!(
+            evidence["visualWaitObservationScope"],
+            json!("fixed_window_provider_samples")
+        );
+        assert!(evidence.get("frameWaitObservationScope").is_none());
+    }
     assert_eq!(evidence["windowMinimizedBefore"], json!(true));
     assert_eq!(evidence["windowStateChangeObserved"], json!(true));
     for key in [
@@ -565,17 +656,25 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     }
     assert_eq!(first["windowMinimizedBefore"], json!(true));
     assert_eq!(first["windowMinimizedAfter"], json!(false));
-    assert_eq!(first["captureRoute"], json!("wgc-d3d11"));
+    assert_eq!(
+        first[if frame_wait { "route" } else { "captureRoute" }],
+        json!("wgc-d3d11")
+    );
     assert_eq!(first["captureProduced"], json!(true));
-    assert_eq!(first["observationCompleted"], json!(true));
+    if !frame_wait {
+        assert_eq!(first["observationCompleted"], json!(true));
+    }
     for key in ["dispatched", "verified"] {
         assert_eq!(evidence[key], json!(false), "{key}");
     }
     assert_eq!(
         evidence.get("visualChangeObserved"),
-        Some(&serde_json::Value::Null)
+        Some(&if frame_wait && !disappearance {
+            json!(true)
+        } else {
+            serde_json::Value::Null
+        })
     );
-    assert!(evidence.get("frameWaitObservationScope").is_none());
     for sample in samples.captures.iter().take(2) {
         assert_eq!(sample["capture"]["route"], json!("wgc-d3d11"));
         assert_eq!(
@@ -601,15 +700,30 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         ] {
             assert_eq!(latest[key], json!(false), "{key}");
         }
-        assert_eq!(first["observationStatus"], json!("found"));
-        assert_eq!(
-            evidence["lastObservation"]["observationStatus"],
-            json!("found")
-        );
-        assert_eq!(
-            evidence["lastObservation"]["latestVisualObservation"]["captureProduced"],
-            json!(true)
-        );
+        if frame_wait {
+            assert_eq!(
+                evidence["lastObservation"]["observationStatus"],
+                json!("no_change_observed")
+            );
+            assert_eq!(
+                evidence["lastObservation"]["visualChangeObserved"],
+                json!(false)
+            );
+            assert_eq!(
+                evidence["lastObservation"]["afterCapture"],
+                samples.captures[1]["capture"]
+            );
+        } else {
+            assert_eq!(first["observationStatus"], json!("found"));
+            assert_eq!(
+                evidence["lastObservation"]["observationStatus"],
+                json!("found")
+            );
+            assert_eq!(
+                evidence["lastObservation"]["latestVisualObservation"]["captureProduced"],
+                json!(true)
+            );
+        }
         assert_eq!(evidence["windowMinimizedAfter"], serde_json::Value::Null);
         assert_eq!(evidence["windowStateChanged"], serde_json::Value::Null);
         assert_eq!(evidence["matched"], json!(false));
@@ -619,10 +733,30 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         assert!(window_present_after);
         assert_eq!(minimized_after, Some(false));
         assert_eq!(result["ok"], json!(true), "{result:?}");
-        assert_eq!(first["observationStatus"], json!("not_found"));
-        assert_eq!(first["error"]["code"], json!("target_not_found"));
-        assert_eq!(latest["observationStatus"], json!("found"));
-        assert_eq!(latest["captureRoute"], json!("wgc-d3d11"));
+        if frame_wait {
+            assert_eq!(latest, &samples.captures.last().unwrap()["capture"]);
+            let comparison = &samples.captures.last().unwrap()["independentPixelComparison"];
+            assert_eq!(comparison["dimensionsMatch"], json!(true));
+            assert_eq!(comparison["byteCountsMatch"], json!(true));
+            assert_eq!(comparison["alphaChangedPixels"], json!(0));
+            let changed = comparison["rgbChangedPixels"].as_u64().unwrap();
+            let pixels = comparison["comparedPixels"].as_u64().unwrap();
+            assert!(changed >= 288);
+            let diff = &result["data"]["diff"];
+            assert_eq!(diff["changedPixels"], json!(changed));
+            assert_eq!(diff["sampledPixels"], json!(pixels));
+            assert!(
+                (diff["changedRatio"].as_f64().unwrap() - changed as f64 / pixels as f64).abs()
+                    < 1e-12
+            );
+            assert_eq!(result["data"]["lastObservation"]["diff"], *diff);
+            assert_eq!(result["data"]["visualChangeObserved"], json!(true));
+        } else {
+            assert_eq!(first["observationStatus"], json!("not_found"));
+            assert_eq!(first["error"]["code"], json!("target_not_found"));
+            assert_eq!(latest["observationStatus"], json!("found"));
+            assert_eq!(latest["captureRoute"], json!("wgc-d3d11"));
+        }
         assert_eq!(
             samples.captures.last().unwrap()["independentlyCheckedMatchingMarkerPixels"],
             json!(576)
@@ -636,7 +770,9 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
             assert_eq!(destination["verified"], json!(false));
             assert_eq!(destination["dispatched"], json!(false));
         }
-        if condition == "image_present" {
+        if frame_wait {
+            assert_eq!(evidence["observationStatus"], json!("condition_met"));
+        } else if condition == "image_present" {
             assert_eq!(result["data"]["score"], json!(1.0));
         } else {
             assert!(
@@ -669,6 +805,16 @@ fn live_visual_wait_transition_image_absent_rejects_disappeared_window() {
 #[test]
 fn live_visual_wait_transition_text_absent_rejects_disappeared_window() {
     run_visual_wait_transition("text_absent", FixtureMutation::Destroy);
+}
+
+#[test]
+fn live_frame_wait_transition_matches_drawn_pixels_and_retains_initial_wake() {
+    run_visual_wait_transition("frame_changed", FixtureMutation::Reveal);
+}
+
+#[test]
+fn live_frame_wait_transition_window_loss_retains_baseline_and_failure() {
+    run_visual_wait_transition("frame_changed", FixtureMutation::Destroy);
 }
 
 #[test]
