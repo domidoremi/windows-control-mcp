@@ -319,7 +319,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "resolve": {
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["uia", "dom", "text", "image", "window-region", "point"] },
+                            "kind": { "type": "string", "enum": ["uia", "dom", "text", "ocr", "image", "window-region", "point"] },
                             "query": visual_query_schema(),
                             "bounds": bounds_schema(),
                             "guardBounds": bounds_schema(),
@@ -336,19 +336,45 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                             "type": { "type": "string", "enum": ["preview", "click", "scroll", "setValue", "select"] },
                             "value": { "type": "string" },
                             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                            "amount": { "type": "number", "minimum": 1, "maximum": 20, "default": 3 },
-                            "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                            "amount": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+                            "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                         },
                         "required": ["type"],
                         "additionalProperties": false
                     },
-                    "verify": { "type": "object", "additionalProperties": true },
+                    "verify": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "preview": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Read-only target.preview observation after a non-preview action; does not verify the intended application outcome."
+                            },
+                            "screenshot": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Run screenshot.capture(targetId=...) after the action; records capture/wake/session evidence without setting verified=true."
+                            },
+                            "minimizedStrategy": {
+                                "type": "string",
+                                "enum": ["report_only", "background_wake"],
+                                "default": "report_only",
+                                "description": "Explicit minimized-window policy forwarded when verify.screenshot=true."
+                            },
+                            "expected": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "description": "Reserved; non-empty expected assertions are rejected with validation_failed. Use observe.waitFor for explicit condition reads."
+                            }
+                        }
+                    },
                     "budget": {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "maxSteps": { "type": "number", "minimum": 1, "maximum": 4, "default": 4 },
-                            "maxScreenshots": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+                            "maxSteps": { "type": "integer", "minimum": 1, "maximum": 4, "default": 4 },
+                            "maxScreenshots": { "type": "integer", "minimum": 0, "maximum": 1, "default": 1 }
                         }
                     }
                 }),
@@ -370,6 +396,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "query": visual_query_schema(),
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
+                    "windowHandleHash": { "type": "string" },
                     "sessionId": { "type": "string" },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                 }),
@@ -379,7 +406,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.preview",
             title: "Preview Target",
-            description: "Return read-only target preview evidence without executing an action.",
+            description: "Return read-only target preview evidence without executing an action or capturing frames. includeScreenshot=true is rejected; use screenshot.capture(targetId=...) for explicit target capture.",
             capability: "target.preview",
             provider: "resolver",
             risk: ToolRisk::Observe,
@@ -388,7 +415,11 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "targetId": { "type": "string" },
-                    "includeScreenshot": { "type": "boolean", "default": false }
+                    "includeScreenshot": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Must be omitted or false. target.preview never captures screenshots; includeScreenshot=true returns validation_failed."
+                    }
                 }),
                 &["targetId"],
             ),
@@ -405,7 +436,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "targetId": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -426,8 +457,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "targetId": { "type": "string" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "amount": { "type": "number", "minimum": 1, "maximum": 20, "default": 3 },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "amount": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -494,7 +525,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "items": { "type": "string" }
                     },
                     "combo": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 },
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 },
                     "minimizedStrategy": {
                         "type": "string",
                         "enum": ["report_only", "background_wake"],
@@ -584,10 +615,10 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "desktopId": { "type": "string" },
                     "cdpPorts": {
                         "type": "array",
-                        "items": { "type": "number", "minimum": 1, "maximum": 65535 },
+                        "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
                         "maxItems": 16
                     },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 2000, "default": 150 }
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 150 }
                 }),
                 &[],
             ),
@@ -639,7 +670,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "includeText": { "type": "boolean", "default": false },
-                    "maxChars": { "type": "number", "minimum": 0, "maximum": 200000, "default": 200000 }
+                    "maxChars": { "type": "integer", "minimum": 0, "maximum": 200000, "default": 200000 }
                 }),
                 &[],
             ),
@@ -742,8 +773,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER"),
             input_schema: object_schema(
                 json!({
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
+                    "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
+                    "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -762,8 +793,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER"),
             input_schema: object_schema(
                 json!({
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
+                    "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
+                    "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }
@@ -784,7 +815,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "cwd": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 100, "maximum": 60000, "default": 5000 },
+                    "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 5000 },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }
                 }),
@@ -851,7 +882,15 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "recoveryPatches": {
                         "type": "array",
                         "maxItems": 8,
-                        "items": { "type": "object", "additionalProperties": false }
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "stepIndex": { "type": "integer", "minimum": 0, "maximum": 19 },
+                                "arguments": { "type": "object", "additionalProperties": true }
+                            },
+                            "required": ["stepIndex"],
+                            "additionalProperties": false
+                        }
                     },
                     "dryRun": { "type": "boolean" },
                     "expectedPlanId": { "type": "string" },
@@ -882,8 +921,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "action": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["success", "failure"] },
                     "since": { "type": "string" },
-                    "limit": { "type": "number", "minimum": 1, "maximum": 50, "default": 10 },
-                    "maxScan": { "type": "number", "minimum": 1, "maximum": 1000, "default": 200 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "maxScan": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
                     "includeSummary": { "type": "boolean", "default": false }
                 }),
                 &[],
@@ -923,7 +962,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "targetId": { "type": "string" },
                     "value": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                 }),
                 &["targetId", "value"],
             ),
@@ -941,7 +980,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "targetId": { "type": "string" },
                     "value": { "type": "string" },
-                    "timeoutMs": { "type": "number", "minimum": 50, "maximum": 5000, "default": 800 }
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                 }),
                 &["targetId", "value"],
             ),

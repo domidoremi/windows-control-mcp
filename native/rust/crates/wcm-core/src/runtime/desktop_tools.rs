@@ -104,6 +104,43 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     evidence
 }
 
+fn populate_non_capture_evidence(evidence: &mut JsonObject) {
+    evidence.insert("route".to_string(), json!("none"));
+    evidence.insert("captureRoute".to_string(), json!("none"));
+    evidence.insert("observationStatus".to_string(), json!("unavailable"));
+    evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    screenshot::mark_capture_not_attempted(evidence);
+    for key in [
+        "minimizedWakeAttempted",
+        "minimizedWakeApplied",
+        "dispatched",
+        "observationCompleted",
+        "intrusiveFallbackRequired",
+        "verified",
+    ] {
+        evidence.insert(key.to_string(), json!(false));
+    }
+}
+
+fn screenshot_validation_failure(
+    runtime: &Runtime,
+    tool: &ToolDefinition,
+    started_at: i64,
+    input_path: &'static str,
+    message: &str,
+    degraded_reason: Option<&'static str>,
+) -> JsonObject {
+    let mut result = runtime.validation_failure(tool, started_at, message);
+    if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+        evidence.insert("inputPath".to_string(), json!(input_path));
+        populate_non_capture_evidence(evidence);
+        if let Some(reason) = degraded_reason {
+            evidence.insert("degradedReason".to_string(), json!(reason));
+        }
+    }
+    result
+}
+
 impl Runtime {
     pub(super) fn window_list(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
         self.window_list_with_provider(tool, started_at, args, window::window_list)
@@ -139,10 +176,28 @@ impl Runtime {
                 limit as usize
             }
         };
-        let include_untitled = args
-            .get("includeUntitled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let include_untitled = match args.get("includeUntitled") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                let mut failure = self.validation_failure(
+                    tool,
+                    started_at,
+                    "window.list.includeUntitled must be a boolean.",
+                );
+                if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+                    evidence.insert("inputPath".to_string(), json!("$.includeUntitled"));
+                    evidence.insert("route".to_string(), json!("none"));
+                    evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+                    evidence.insert("observationCompleted".to_string(), json!(false));
+                    screenshot::mark_capture_not_attempted(evidence);
+                    evidence.insert("dispatched".to_string(), json!(false));
+                    evidence.insert("verified".to_string(), json!(false));
+                    evidence.insert("visualChangeObserved".to_string(), Value::Null);
+                }
+                return failure;
+            }
+        };
         match enumerate(limit, include_untitled) {
             Ok(payload) => {
                 let windows = payload
@@ -208,14 +263,23 @@ impl Runtime {
     }
 
     pub(super) fn window_focus(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if hash.is_empty() {
-            return self.validation_failure(tool, started_at, "window.focus requires windowHandleHash.");
-        }
+        let hash = match args.get("windowHandleHash") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "window.focus requires windowHandleHash.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.windowHandleHash"));
+                    ev.insert("foregroundChanged".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -243,14 +307,23 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if hash.is_empty() {
-            return self.validation_failure(tool, started_at, "window.restore requires windowHandleHash.");
-        }
+        let hash = match args.get("windowHandleHash") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "window.restore requires windowHandleHash.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.windowHandleHash"));
+                    ev.insert("restoreApplied".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -276,16 +349,55 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let include_text = args
-            .get("includeText")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let max_chars = args
-            .get("maxChars")
-            .and_then(Value::as_u64)
-            .unwrap_or(200_000)
-            .min(200_000) as usize;
-        match clipboard::clipboard_get(max_chars, include_text) {
+        self.clipboard_get_with_provider(tool, started_at, args, clipboard::clipboard_get)
+    }
+
+    fn clipboard_get_with_provider(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        read_clipboard: impl FnOnce(usize, bool) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        let include_text = match args.get("includeText") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "clipboard.get.includeText must be a boolean.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.includeText"));
+                    ev.insert("clipboardReadAttempted".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
+        let max_chars = match args.get("maxChars") {
+            None => 200_000usize,
+            Some(value) => {
+                let Some(parsed) = crate::plan::integral_json_i64(value, 0..=200_000) else {
+                    let mut res = self.validation_failure(
+                        tool,
+                        started_at,
+                        "clipboard.get.maxChars must be an integer between 0 and 200000.",
+                    );
+                    if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                        ev.insert("inputPath".to_string(), json!("$.maxChars"));
+                        ev.insert("clipboardReadAttempted".to_string(), json!(false));
+                        ev.insert("dispatched".to_string(), json!(false));
+                        ev.insert("verified".to_string(), json!(false));
+                    }
+                    return res;
+                };
+                parsed as usize
+            }
+        };
+        match read_clipboard(max_chars, include_text) {
             Ok(payload) => {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("windows-rust"));
@@ -314,7 +426,10 @@ impl Runtime {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             let mut ev = JsonObject::new();
             ev.insert("provider".to_string(), json!("windows-rust"));
+            ev.insert("inputPath".to_string(), json!("$.text"));
             ev.insert("wroteText".to_string(), json!(false));
+            ev.insert("dispatched".to_string(), json!(false));
+            ev.insert("verified".to_string(), json!(false));
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
@@ -352,8 +467,22 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let Some((x, y)) = extract_xy(args) else {
-            return self.validation_failure(tool, started_at, "pointer.move requires numeric x and y.");
+        let (x, y) = match extract_xy(args) {
+            Ok(coords) => coords,
+            Err(input_path) => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "pointer.move requires integer x and y within i32 bounds.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(input_path));
+                    ev.insert("pointerMoved".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
         };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
@@ -381,8 +510,22 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let Some((x, y)) = extract_xy(args) else {
-            return self.validation_failure(tool, started_at, "pointer.click requires numeric x and y.");
+        let (x, y) = match extract_xy(args) {
+            Ok(coords) => coords,
+            Err(input_path) => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "pointer.click requires integer x and y within i32 bounds.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(input_path));
+                    ev.insert("pointerClicked".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
         };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
@@ -405,10 +548,20 @@ impl Runtime {
     }
 
     pub(super) fn input_type(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-        if text.is_empty() {
-            return self.validation_failure(tool, started_at, "input.type requires non-empty text.");
-        }
+        let text = match args.get("text") {
+            Some(Value::String(raw)) if !raw.is_empty() => raw.as_str(),
+            _ => {
+                let mut res =
+                    self.validation_failure(tool, started_at, "input.type requires non-empty text.");
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.text"));
+                    ev.insert("keyboardInput".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -429,14 +582,19 @@ impl Runtime {
     }
 
     pub(super) fn input_key(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let key = args
-            .get("key")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if key.is_empty() {
-            return self.validation_failure(tool, started_at, "input.key requires key.");
-        }
+        let key = match args.get("key") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                let mut res = self.validation_failure(tool, started_at, "input.key requires key.");
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.key"));
+                    ev.insert("keyboardInput".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -462,6 +620,186 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        let include_pixels = match args.get("includePixels") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.includePixels",
+                    "screenshot.capture.includePixels must be a boolean.",
+                    None,
+                );
+            }
+        };
+        let capture_cursor = match args.get("captureCursor") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.captureCursor",
+                    "screenshot.capture.captureCursor must be a boolean.",
+                    None,
+                );
+            }
+        };
+        let minimized_strategy = match args.get("minimizedStrategy") {
+            None => screenshot::MinimizedStrategy::ReportOnly,
+            Some(Value::String(raw)) if raw == "report_only" => screenshot::MinimizedStrategy::ReportOnly,
+            Some(Value::String(raw)) if raw == "background_wake" => {
+                screenshot::MinimizedStrategy::BackgroundWake
+            }
+            Some(_) => {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.minimizedStrategy",
+                    "screenshot.capture.minimizedStrategy must be report_only or background_wake.",
+                    Some("minimized_strategy_invalid"),
+                );
+            }
+        };
+        if let Some(reason_val) = args.get("reason")
+            && !reason_val.is_string()
+        {
+            return screenshot_validation_failure(
+                self,
+                tool,
+                started_at,
+                "$.reason",
+                "screenshot.capture.reason must be a string.",
+                None,
+            );
+        }
+        let explicit_window_hash = match args.get("windowHandleHash") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return screenshot_validation_failure(
+                        self,
+                        tool,
+                        started_at,
+                        "$.windowHandleHash",
+                        "screenshot.capture.windowHandleHash must be a non-empty string when provided.",
+                        None,
+                    );
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.windowHandleHash",
+                    "screenshot.capture.windowHandleHash must be a string.",
+                    None,
+                );
+            }
+        };
+        let target_id_opt = match args.get("targetId") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return screenshot_validation_failure(
+                        self,
+                        tool,
+                        started_at,
+                        "$.targetId",
+                        "screenshot.capture.targetId must be a non-empty string when provided.",
+                        None,
+                    );
+                }
+                Some((raw.as_str(), trimmed))
+            }
+            Some(_) => {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.targetId",
+                    "screenshot.capture.targetId must be a string.",
+                    None,
+                );
+            }
+        };
+        let mut window_hash = explicit_window_hash.clone().unwrap_or_default();
+        let mut dom_target: Option<JsonObject> = None;
+        if let Some((raw_target_id, trimmed_target_id)) = target_id_opt {
+            let Some(target) = self.get_target(trimmed_target_id) else {
+                let mut res = self.missing_target_failure(tool, started_at, raw_target_id);
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    populate_non_capture_evidence(ev);
+                }
+                return res;
+            };
+            if target.get("route").and_then(Value::as_str) == Some("dom") {
+                if explicit_window_hash.is_some() {
+                    return screenshot_validation_failure(
+                        self,
+                        tool,
+                        started_at,
+                        "$.windowHandleHash",
+                        "screenshot.capture cannot combine an explicit windowHandleHash with a DOM targetId.",
+                        Some("screenshot_target_window_conflict"),
+                    );
+                }
+                dom_target = Some(target);
+            } else if let Some(h) = target
+                .get("windowHandleHash")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(ref explicit_hash) = explicit_window_hash {
+                    if explicit_hash != h {
+                        return screenshot_validation_failure(
+                            self,
+                            tool,
+                            started_at,
+                            "$.windowHandleHash",
+                            "screenshot.capture explicit windowHandleHash conflicts with targetId's windowHandleHash.",
+                            Some("screenshot_target_window_conflict"),
+                        );
+                    }
+                } else {
+                    window_hash = h.to_string();
+                }
+            } else if explicit_window_hash.is_some() {
+                return screenshot_validation_failure(
+                    self,
+                    tool,
+                    started_at,
+                    "$.windowHandleHash",
+                    "screenshot.capture cannot combine an explicit windowHandleHash with a targetId that has no windowHandleHash.",
+                    Some("screenshot_target_window_conflict"),
+                );
+            }
+        }
+        if dom_target.is_none() && window_hash.is_empty() {
+            let input_path = if target_id_opt.is_some() {
+                "$.targetId"
+            } else {
+                "$.windowHandleHash"
+            };
+            return screenshot_validation_failure(
+                self,
+                tool,
+                started_at,
+                input_path,
+                "screenshot.capture requires an explicit windowHandleHash or targetId with a supported capture route.",
+                None,
+            );
+        }
+
         let now = now_ms();
         let last = self.last_screenshot_timestamp();
         let bypass_throttle = self
@@ -473,6 +811,7 @@ impl Runtime {
             ev.insert("provider".to_string(), json!("windows-rust"));
             ev.insert("minIntervalMs".to_string(), json!(SCREENSHOT_MIN_INTERVAL_MS));
             ev.insert("nativeRuntime".to_string(), json!("rust"));
+            populate_non_capture_evidence(&mut ev);
             return failure(
                 tool,
                 started_at,
@@ -484,30 +823,7 @@ impl Runtime {
             );
         }
 
-        let include_pixels = args
-            .get("includePixels")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let capture_cursor = args
-            .get("captureCursor")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let minimized_strategy = screenshot::MinimizedStrategy::parse(
-            args.get("minimizedStrategy").and_then(Value::as_str),
-        );
-        let mut window_hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if window_hash.is_empty()
-            && let Some(target_id) = args.get("targetId").and_then(Value::as_str)
-        {
-            let Some(target) = self.get_target(target_id.trim()) else {
-                return self.missing_target_failure(tool, started_at, target_id);
-            };
-            if target.get("route").and_then(Value::as_str) == Some("dom") {
+        if let Some(target) = dom_target {
                 let runtime_dir = crate::audit::runtime_dir(&self.env);
                 let out_path = runtime_dir
                     .join("screenshots")
@@ -516,9 +832,12 @@ impl Runtime {
                 return match dom::dom_screenshot(&target, &out_path) {
                     Ok(mut payload) => {
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut payload, true);
+                        payload.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
+                        payload.insert("minimizedStrategyScope".to_string(), json!("not_applied_dom_route"));
                         payload.insert("windowStateChanged".to_string(), Value::Null);
                         payload.insert("wokeFromMinimized".to_string(), json!(false));
                         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+                        payload.insert("minimizedWakeApplied".to_string(), json!(false));
                         self.set_last_screenshot_timestamp(now_ms());
                         let payload = match prepare_screenshot_pixels(
                             payload, include_pixels, MAX_PNG_BYTES, || File::open(&out_path),
@@ -531,7 +850,8 @@ impl Runtime {
                         ev.insert("provider".to_string(), json!("dom"));
                         ev.insert("route".to_string(), json!("dom"));
                         for key in ["captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
-                            "sessionObservationReason", "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted"]
+                            "sessionObservationReason", "minimizedStrategy", "minimizedStrategyScope",
+                            "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted", "minimizedWakeApplied"]
                             .into_iter().chain(PNG_EVIDENCE_FIELDS).chain(dom::SCREENSHOT_EVIDENCE_FIELDS) {
                             if let Some(value) = payload.get(key) {
                                 ev.insert(key.to_string(), value.clone());
@@ -541,25 +861,17 @@ impl Runtime {
                         success(tool, started_at, payload, ev)
                     }
                     Err(mut err) => {
+                        err.payload.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
+                        err.payload.insert("minimizedStrategyScope".to_string(), json!("not_applied_dom_route"));
                         err.payload.insert("windowStateChanged".to_string(), Value::Null);
                         err.payload.insert("wokeFromMinimized".to_string(), json!(false));
                         err.payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+                        err.payload.insert("minimizedWakeApplied".to_string(), json!(false));
                         window::SessionSnapshot::capture().observation_since(before_session).attach(&mut err.payload, true);
                         self.windows_provider_failure(tool, started_at, &err,
                             "Inspect captureStage and the original error; verify the CDP endpoint or output path before retrying.")
                     },
                 };
-            }
-            if let Some(h) = target.get("windowHandleHash").and_then(Value::as_str) {
-                window_hash = h.to_string();
-            }
-        }
-        if window_hash.is_empty() {
-            return self.validation_failure(
-                tool,
-                started_at,
-                "screenshot.capture requires an explicit windowHandleHash or targetId with a supported capture route.",
-            );
         }
 
         let out_path = crate::audit::runtime_dir(&self.env)
@@ -985,6 +1297,265 @@ mod tests {
             expected["wakeZOrderBoundary"] = json!(boundary);
             let evidence = window_capture_evidence(source.as_object().unwrap());
             assert_eq!(json!(evidence), expected);
+        }
+    }
+
+    #[test]
+    fn screenshot_capture_validates_inputs_before_throttle_and_preserves_non_capture_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let initial_ts = now_ms();
+        runtime.set_last_screenshot_timestamp(initial_ts);
+
+        for (args, expected_path, expected_reason) in [
+            (
+                json!({ "windowHandleHash": "fixture", "minimizedStrategy": "restore" }),
+                "$.minimizedStrategy",
+                Some("minimized_strategy_invalid"),
+            ),
+            (
+                json!({ "windowHandleHash": "fixture", "minimizedStrategy": true }),
+                "$.minimizedStrategy",
+                Some("minimized_strategy_invalid"),
+            ),
+            (
+                json!({ "windowHandleHash": "fixture", "includePixels": "true" }),
+                "$.includePixels",
+                None,
+            ),
+            (
+                json!({ "windowHandleHash": "fixture", "captureCursor": 1 }),
+                "$.captureCursor",
+                None,
+            ),
+            (
+                json!({ "windowHandleHash": "fixture", "reason": 42 }),
+                "$.reason",
+                None,
+            ),
+            (json!({ "windowHandleHash": 123 }), "$.windowHandleHash", None),
+            (json!({ "windowHandleHash": "   " }), "$.windowHandleHash", None),
+            (
+                json!({ "windowHandleHash": "   ", "targetId": "missing-target" }),
+                "$.windowHandleHash",
+                None,
+            ),
+            (json!({ "targetId": 123 }), "$.targetId", None),
+            (json!({ "targetId": "   " }), "$.targetId", None),
+            (json!({}), "$.windowHandleHash", None),
+        ] {
+            let res = runtime.run_tool("screenshot.capture", &args);
+            assert_eq!(res["ok"], json!(false), "{args}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(runtime.last_screenshot_timestamp(), initial_ts, "{args}");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(ev["route"], json!("none"));
+            assert_eq!(ev["captureRoute"], json!("none"));
+            for key in [
+                "captureAttempted",
+                "captureProduced",
+                "captureFrameReadbackCompleted",
+                "captureOutputDelivered",
+                "printWindowFallbackAttempted",
+                "captureReliable",
+                "minimizedWakeAttempted",
+                "minimizedWakeApplied",
+                "dispatched",
+                "observationCompleted",
+                "intrusiveFallbackRequired",
+                "verified",
+            ] {
+                assert_eq!(ev[key], json!(false), "{args}/{key}");
+            }
+            assert_eq!(ev["visualChangeObserved"], Value::Null);
+            if let Some(reason) = expected_reason {
+                assert_eq!(ev["degradedReason"], json!(reason), "{args}");
+            }
+        }
+
+        let missing = runtime.run_tool("screenshot.capture", &json!({ "targetId": "missing-target" }));
+        assert_eq!(missing["error"]["code"], json!("target_not_found"));
+        assert_eq!(missing["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(missing["evidence"]["captureRoute"], json!("none"));
+        assert_eq!(missing["evidence"]["minimizedWakeAttempted"], json!(false));
+        assert_eq!(missing["evidence"]["verified"], json!(false));
+        let missing_dual = runtime.run_tool(
+            "screenshot.capture",
+            &json!({ "windowHandleHash": "hash-a", "targetId": "missing-target" }),
+        );
+        assert_eq!(missing_dual["error"]["code"], json!("target_not_found"));
+        assert_eq!(missing_dual["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(runtime.last_screenshot_timestamp(), initial_ts);
+
+        runtime.set_target(
+            "uia-hash-a",
+            json!({ "route": "uia", "windowHandleHash": "hash-a" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        runtime.set_target(
+            "dom-node",
+            json!({ "route": "dom", "wsUrl": "ws://127.0.0.1:1/devtools/page/1" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        runtime.set_target(
+            "point-no-hash",
+            json!({ "route": "point" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        for conflict_args in [
+            json!({ "windowHandleHash": "hash-b", "targetId": "uia-hash-a" }),
+            json!({ "windowHandleHash": "hash-a", "targetId": "dom-node" }),
+            json!({ "windowHandleHash": "hash-a", "targetId": "point-no-hash" }),
+        ] {
+            let conflict = runtime.run_tool("screenshot.capture", &conflict_args);
+            assert_eq!(conflict["error"]["code"], json!("validation_failed"), "{conflict_args}");
+            assert_eq!(conflict["evidence"]["inputPath"], json!("$.windowHandleHash"));
+            assert_eq!(
+                conflict["evidence"]["degradedReason"],
+                json!("screenshot_target_window_conflict")
+            );
+            assert_eq!(conflict["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(conflict["evidence"]["minimizedWakeAttempted"], json!(false));
+            assert_eq!(runtime.last_screenshot_timestamp(), initial_ts);
+        }
+
+        // Consistent dual selector reaches the throttle check instead of failing conflict validation.
+        let consistent_throttled = runtime.run_tool(
+            "screenshot.capture",
+            &json!({ "windowHandleHash": "hash-a", "targetId": "uia-hash-a" }),
+        );
+        assert_eq!(consistent_throttled["error"]["code"], json!("budget_exceeded"));
+
+        let throttled = runtime.run_tool(
+            "screenshot.capture",
+            &json!({ "windowHandleHash": "valid-candidate-throttled" }),
+        );
+        assert_eq!(throttled["error"]["code"], json!("budget_exceeded"));
+        assert_eq!(throttled["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(throttled["evidence"]["captureRoute"], json!("none"));
+        assert_eq!(throttled["evidence"]["minimizedWakeAttempted"], json!(false));
+    }
+
+    #[test]
+    fn clipboard_get_and_pointer_tools_preserve_integral_floats_and_reject_invalid_bounds_before_preflight() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let clip_tool = crate::catalog::tool_by_name("clipboard.get").unwrap();
+        for (args, expected_max, expected_text) in [
+            (json!({}), 200_000, false),
+            (json!({ "maxChars": 0, "includeText": true }), 0, true),
+            (json!({ "maxChars": 128.0, "includeText": false }), 128, false),
+            (json!({ "maxChars": 200_000.0 }), 200_000, false),
+        ] {
+            let res = runtime.clipboard_get_with_provider(
+                &clip_tool,
+                now_ms(),
+                args.as_object().unwrap(),
+                |max_chars, include_text| {
+                    assert_eq!(max_chars, expected_max, "{args}");
+                    assert_eq!(include_text, expected_text, "{args}");
+                    Ok(json!({ "hasText": false }).as_object().unwrap().clone())
+                },
+            );
+            assert_eq!(res["ok"], json!(true), "{args}");
+        }
+        for (args, expected_path) in [
+            (json!({ "maxChars": -1 }), "$.maxChars"),
+            (json!({ "maxChars": 200_001 }), "$.maxChars"),
+            (json!({ "maxChars": 12.5 }), "$.maxChars"),
+            (json!({ "maxChars": "100" }), "$.maxChars"),
+            (json!({ "includeText": "true" }), "$.includeText"),
+        ] {
+            let called = std::cell::Cell::new(false);
+            let res = runtime.clipboard_get_with_provider(
+                &clip_tool,
+                now_ms(),
+                args.as_object().unwrap(),
+                |_, _| {
+                    called.set(true);
+                    Ok(JsonObject::new())
+                },
+            );
+            assert!(!called.get(), "{args}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["clipboardReadAttempted"], json!(false));
+        }
+
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER".to_string(), "1".to_string());
+        let pointer_rt = Runtime::new(env);
+        for tool_name in ["pointer.move", "pointer.click"] {
+            for (args, expected_path) in [
+                (json!({ "x": 1.5, "y": 2 }), "$.x"),
+                (json!({ "x": 1, "y": 2.5 }), "$.y"),
+                (json!({ "x": i64::from(i32::MAX) + 1, "y": 0 }), "$.x"),
+                (json!({ "x": 0, "y": i64::from(i32::MIN) - 1 }), "$.y"),
+            ] {
+                let res = pointer_rt.run_tool(tool_name, &args);
+                assert_eq!(res["error"]["code"], json!("validation_failed"), "{tool_name} {args}");
+                assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{tool_name} {args}");
+                assert_eq!(res["evidence"]["dispatched"], json!(false));
+            }
+            let preflight_blocked = pointer_rt.run_tool(tool_name, &json!({ "x": 10.0, "y": -20.0 }));
+            assert_eq!(preflight_blocked["error"]["code"], json!("intrusive_ack_required"));
+        }
+    }
+
+    #[test]
+    fn window_list_clipboard_set_and_intrusive_desktop_tools_validate_arguments_before_dispatch() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
+        let runtime = Runtime::new(env);
+        let wl_tool = crate::catalog::tool_by_name("window.list").unwrap();
+        for bad_untitled in [json!("true"), json!(1), Value::Null] {
+            let called = std::cell::Cell::new(false);
+            let res = runtime.window_list_with_provider(
+                &wl_tool,
+                now_ms(),
+                json!({ "includeUntitled": bad_untitled }).as_object().unwrap(),
+                |_, _| {
+                    called.set(true);
+                    Ok(JsonObject::new())
+                },
+            );
+            assert!(!called.get(), "{bad_untitled}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"));
+            assert_eq!(res["evidence"]["inputPath"], json!("$.includeUntitled"));
+            assert_eq!(res["evidence"]["windowEnumerationAttempted"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+
+        let bad_clip = runtime.run_tool("clipboard.set", &json!({ "text": 123 }));
+        assert_eq!(bad_clip["error"]["code"], json!("validation_failed"));
+        assert_eq!(bad_clip["evidence"]["inputPath"], json!("$.text"));
+        assert_eq!(bad_clip["evidence"]["wroteText"], json!(false));
+        assert_eq!(bad_clip["evidence"]["dispatched"], json!(false));
+        assert_eq!(bad_clip["evidence"]["verified"], json!(false));
+
+        for (tool_name, args, expected_path, non_exec_field) in [
+            ("window.focus", json!({}), "$.windowHandleHash", "foregroundChanged"),
+            ("window.focus", json!({ "windowHandleHash": "   " }), "$.windowHandleHash", "foregroundChanged"),
+            ("window.focus", json!({ "windowHandleHash": 1 }), "$.windowHandleHash", "foregroundChanged"),
+            ("window.restore", json!({}), "$.windowHandleHash", "restoreApplied"),
+            ("window.restore", json!({ "windowHandleHash": " " }), "$.windowHandleHash", "restoreApplied"),
+            ("input.type", json!({ "text": "" }), "$.text", "keyboardInput"),
+            ("input.type", json!({ "text": 42 }), "$.text", "keyboardInput"),
+            ("input.key", json!({ "key": "  " }), "$.key", "keyboardInput"),
+            ("input.key", json!({ "key": false }), "$.key", "keyboardInput"),
+        ] {
+            let res = runtime.run_tool(tool_name, &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{tool_name}: {args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{tool_name}: {args}");
+            assert_eq!(res["evidence"][non_exec_field], json!(false), "{tool_name}: {args}");
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
         }
     }
 }

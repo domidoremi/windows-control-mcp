@@ -24,47 +24,196 @@ impl Runtime {
         args: &JsonObject,
         find_uia: impl FnOnce(&JsonObject, u64) -> Result<JsonObject, ProviderError>,
     ) -> JsonObject {
-        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind_hint = args.get("kind").and_then(Value::as_str).unwrap_or("");
         let timeout_ms = match args.get("timeoutMs") {
             None => 800,
             Some(value) => {
                 let Some(timeout_ms) = interaction_integer_value(value, 50..=5000) else {
-                    let mut rejected = self.validation_failure(
-                        tool, started_at,
+                    return self.target_resolve_validation_failure(
+                        tool,
+                        started_at,
+                        kind_hint,
+                        "$.timeoutMs",
+                        "target_resolve_timeout_invalid",
                         "target.resolve.timeoutMs must be an integer between 50 and 5000.",
                     );
-                    if let Some(evidence) = rejected.get_mut("evidence").and_then(Value::as_object_mut) {
-                        evidence.insert("inputPath".to_string(), json!("$.timeoutMs"));
-                        evidence.insert("kind".to_string(), json!(kind));
-                        evidence.insert("route".to_string(), json!("none"));
-                        evidence.insert("degradedReason".to_string(), json!("target_resolve_timeout_invalid"));
-                        for key in [
-                            "resolverAttempted", "targetResolved", "targetStored",
-                            "uiaInitializationAttempted", "uiaSearchAttempted",
-                            "templatePngReadAttempted", "templatePngDecodeAttempted",
-                            "templatePngValidationAttempted", "minimizedWakeAttempted",
-                            "minimizedWakeApplied", "dispatched", "verified", "observationCompleted",
-                            "backgroundSafe", "intrusiveFallbackRequired",
-                        ] {
-                            evidence.insert(key.to_string(), json!(false));
-                        }
-                        screenshot::mark_capture_not_attempted(evidence);
-                        evidence.insert("observationStatus".to_string(), json!("unavailable"));
-                        evidence.insert("visualChangeObserved".to_string(), Value::Null);
-                    }
-                    return rejected;
                 };
                 timeout_ms as u64
             }
         };
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "kind"
+                    | "query"
+                    | "bounds"
+                    | "guardBounds"
+                    | "windowHandleHash"
+                    | "sessionId"
+                    | "timeoutMs"
+                    | "evidenceLevel"
+                    | "maxOutputTokens"
+            ) {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind_hint,
+                    &format!("$.{key}"),
+                    "target_resolve_argument_invalid",
+                    &format!("Unsupported target.resolve field '{key}'."),
+                );
+            }
+        }
+        let kind = match args.get("kind").and_then(Value::as_str) {
+            Some(raw)
+                if matches!(
+                    raw,
+                    "uia" | "dom" | "text" | "ocr" | "image" | "window-region" | "point"
+                ) =>
+            {
+                raw
+            }
+            _ => {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind_hint,
+                    "$.kind",
+                    "target_resolve_kind_invalid",
+                    "target.resolve.kind must be one of uia, dom, text, ocr, image, window-region, or point.",
+                );
+            }
+        };
+        let mut query = match args.get("query") {
+            None => JsonObject::new(),
+            Some(Value::Object(obj)) => obj.clone(),
+            Some(_) => {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    "$.query",
+                    "target_resolve_query_invalid",
+                    "target.resolve.query must be an object.",
+                );
+            }
+        };
+        if let Some(session_val) = args.get("sessionId")
+            && !session_val.is_string()
+        {
+            return self.target_resolve_validation_failure(
+                tool,
+                started_at,
+                kind,
+                "$.sessionId",
+                "target_resolve_session_id_invalid",
+                "target.resolve.sessionId must be a string.",
+            );
+        }
+        if let Some(hash_val) = args.get("windowHandleHash") {
+            let Some(trimmed) = hash_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return self.target_resolve_validation_failure(
+                    tool,
+                    started_at,
+                    kind,
+                    "$.windowHandleHash",
+                    "target_resolve_window_handle_hash_invalid",
+                    "target.resolve.windowHandleHash must be a non-empty string when provided.",
+                );
+            };
+            if let Some(existing) = query.get("windowHandleHash") {
+                let Some(existing_trimmed) = existing
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return self.target_resolve_validation_failure(
+                        tool,
+                        started_at,
+                        kind,
+                        "$.query.windowHandleHash",
+                        "target_resolve_window_handle_hash_invalid",
+                        "target.resolve query.windowHandleHash must be a non-empty string when provided.",
+                    );
+                };
+                if existing_trimmed != trimmed {
+                    return self.target_resolve_validation_failure(
+                        tool,
+                        started_at,
+                        kind,
+                        "$.windowHandleHash",
+                        "target_resolve_window_handle_hash_conflict",
+                        "target.resolve.windowHandleHash conflicts with query.windowHandleHash.",
+                    );
+                }
+            } else {
+                query.insert("windowHandleHash".to_string(), json!(trimmed));
+            }
+        }
+        let parsed_bounds = match args.get("bounds") {
+            None => None,
+            Some(bounds_val) => {
+                match crate::plan::parse_validated_bounds(
+                    bounds_val,
+                    "$.bounds",
+                    kind == "window-region",
+                ) {
+                    Ok(parsed) => Some(parsed),
+                    Err((path, message)) => {
+                        return self.target_resolve_validation_failure(
+                            tool,
+                            started_at,
+                            kind,
+                            &path,
+                            "target_bounds_invalid",
+                            &message,
+                        );
+                    }
+                }
+            }
+        };
+        let parsed_guard = match args.get("guardBounds") {
+            None => None,
+            Some(guard_val) => {
+                match crate::plan::parse_validated_bounds(guard_val, "$.guardBounds", false) {
+                    Ok(parsed) => Some(parsed),
+                    Err((path, message)) => {
+                        return self.target_resolve_validation_failure(
+                            tool,
+                            started_at,
+                            kind,
+                            &path,
+                            "target_guard_bounds_invalid",
+                            &message,
+                        );
+                    }
+                }
+            }
+        };
+        if let (Some((bounds, _)), Some((guard, _))) = (&parsed_bounds, &parsed_guard)
+            && !bounds.within(guard)
+        {
+            let mut rejected = self.target_resolve_validation_failure(
+                tool,
+                started_at,
+                kind,
+                "$.bounds",
+                "target_bounds_outside_guard_bounds",
+                "target.resolve bounds must lie within guardBounds.",
+            );
+            if let Some(ev) = rejected.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("guardBoundsChecked".to_string(), json!(true));
+                ev.insert("withinGuardBounds".to_string(), json!(false));
+            }
+            return rejected;
+        }
 
         let mut result = match kind {
             "uia" => {
-                let query = args
-                    .get("query")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
                 match find_uia(&query, timeout_ms) {
                     Ok(payload) => {
                         let mut target = payload
@@ -115,19 +264,9 @@ impl Runtime {
                 }
             }
             "dom" => {
-                let query = args
-                    .get("query")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
                 self.resolve_dom_target(tool, started_at, &query)
             }
             "text" | "ocr" => {
-                let query = args
-                    .get("query")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
                 match ocr::ocr_find_in_window(&query) {
                     Ok(payload) => {
                         let target = payload
@@ -172,11 +311,6 @@ impl Runtime {
                 }
             }
             "image" => {
-                let query = args
-                    .get("query")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
                 match vision::image_find_in_window(&query) {
                     Ok(payload) => {
                         let target = payload
@@ -241,26 +375,44 @@ impl Runtime {
                 }
             }
             "point" | "window-region" => (|| {
-                let Some(bounds) = args.get("bounds").and_then(Value::as_object) else {
-                    return self.validation_failure(
+                let Some((_, normalized_bounds)) = parsed_bounds else {
+                    return self.target_resolve_validation_failure(
                         tool,
                         started_at,
+                        kind,
+                        "$.bounds",
+                        "target_bounds_missing",
                         &format!("target.resolve(kind={kind}) requires bounds."),
                     );
+                };
+                let resolved_window_hash = match query.get("windowHandleHash") {
+                    None => None,
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                        Some(raw.trim().to_string())
+                    }
+                    Some(_) => {
+                        return self.target_resolve_validation_failure(
+                            tool,
+                            started_at,
+                            kind,
+                            "$.query.windowHandleHash",
+                            "target_resolve_window_handle_hash_invalid",
+                            "target.resolve query.windowHandleHash must be a non-empty string when provided.",
+                        );
+                    }
                 };
                 let target_id = format!("{kind}:{}", trace_id());
                 let mut target = JsonObject::new();
                 target.insert("targetId".to_string(), json!(target_id));
                 target.insert("kind".to_string(), json!(kind));
                 target.insert("route".to_string(), json!(kind));
-                target.insert("bounds".to_string(), Value::Object(bounds.clone()));
-                if let Some(guard) = args.get("guardBounds") {
-                    target.insert("guardBounds".to_string(), guard.clone());
+                target.insert("bounds".to_string(), Value::Object(normalized_bounds));
+                let guard_checked = parsed_guard.is_some();
+                if let Some((_, normalized_guard)) = parsed_guard {
+                    target.insert("guardBounds".to_string(), Value::Object(normalized_guard));
                 }
-                if let Some(query) = args.get("query").and_then(Value::as_object)
-                    && let Some(h) = query.get("windowHandleHash")
-                {
-                    target.insert("windowHandleHash".to_string(), h.clone());
+                if let Some(h) = resolved_window_hash {
+                    target.insert("windowHandleHash".to_string(), json!(h));
                 }
                 self.set_target(target_id.clone(), target.clone());
 
@@ -268,26 +420,33 @@ impl Runtime {
                 data.insert("targetId".to_string(), json!(target_id));
                 data.insert("kind".to_string(), json!(kind));
                 data.insert("target".to_string(), Value::Object(target));
+                data.insert("resolverAttempted".to_string(), json!(true));
+                data.insert("targetResolved".to_string(), json!(true));
+                data.insert("targetStored".to_string(), json!(true));
+                data.insert("guardBoundsChecked".to_string(), json!(guard_checked));
+                data.insert(
+                    "withinGuardBounds".to_string(),
+                    if guard_checked { json!(true) } else { Value::Null },
+                );
+                data.insert("dispatched".to_string(), json!(false));
+                data.insert("verified".to_string(), json!(false));
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("resolver"));
                 ev.insert("route".to_string(), json!(kind));
+                ev.insert("resolverAttempted".to_string(), json!(true));
+                ev.insert("targetResolved".to_string(), json!(true));
+                ev.insert("targetStored".to_string(), json!(true));
+                ev.insert("guardBoundsChecked".to_string(), json!(guard_checked));
+                ev.insert(
+                    "withinGuardBounds".to_string(),
+                    if guard_checked { json!(true) } else { Value::Null },
+                );
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 success(tool, started_at, data, ev)
             })(),
-            _ => {
-                let mut ev = JsonObject::new();
-                ev.insert("kind".to_string(), json!(kind));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                failure(
-                    tool,
-                    started_at,
-                    "provider_unavailable",
-                    format!("Target resolver for kind={kind} is not yet configured."),
-                    "Use kind=uia, kind=point, or kind=window-region, or configure the DOM/OCR provider.",
-                    ev,
-                    true,
-                )
-            }
+            _ => unreachable!("target.resolve kind was validated before dispatch"),
         };
         // This is a UIA search budget, not a deadline for the other resolvers.
         for section in ["data", "evidence"] {
@@ -301,16 +460,91 @@ impl Runtime {
         result
     }
 
+    fn target_resolve_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        kind: &str,
+        input_path: &str,
+        degraded_reason: &str,
+        message: &str,
+    ) -> JsonObject {
+        let mut rejected = self.validation_failure(tool, started_at, message);
+        if let Some(evidence) = rejected.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(input_path));
+            evidence.insert("kind".to_string(), json!(kind));
+            evidence.insert("route".to_string(), json!("none"));
+            evidence.insert("degradedReason".to_string(), json!(degraded_reason));
+            for key in [
+                "resolverAttempted",
+                "targetResolved",
+                "targetStored",
+                "uiaInitializationAttempted",
+                "uiaSearchAttempted",
+                "templatePngReadAttempted",
+                "templatePngDecodeAttempted",
+                "templatePngValidationAttempted",
+                "minimizedWakeAttempted",
+                "minimizedWakeApplied",
+                "dispatched",
+                "verified",
+                "observationCompleted",
+                "backgroundSafe",
+                "intrusiveFallbackRequired",
+            ] {
+                evidence.insert(key.to_string(), json!(false));
+            }
+            screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("observationStatus".to_string(), json!("unavailable"));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        }
+        rejected
+    }
+
     pub(super) fn target_preview(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
+        let target_id = match args.get("targetId") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                return self.target_preview_validation_failure(
+                    tool,
+                    started_at,
+                    "$.targetId",
+                    "target.preview requires a non-empty string targetId.",
+                );
+            }
+        };
+        match args.get("includeScreenshot") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return self.target_preview_validation_failure(
+                    tool,
+                    started_at,
+                    "$.includeScreenshot",
+                    "target.preview is read-only and does not capture screenshots; call screenshot.capture with targetId instead of includeScreenshot=true.",
+                );
+            }
+            Some(_) => {
+                return self.target_preview_validation_failure(
+                    tool,
+                    started_at,
+                    "$.includeScreenshot",
+                    "target.preview.includeScreenshot must be a boolean.",
+                );
+            }
+        }
         let Some(target) = self.get_target(target_id) else {
             let mut ev = JsonObject::new();
             ev.insert("targetId".to_string(), json!(target_id));
+            ev.insert("previewOnly".to_string(), json!(true));
+            ev.insert("captureAttempted".to_string(), json!(false));
+            ev.insert("captureProduced".to_string(), json!(false));
+            ev.insert("dispatched".to_string(), json!(false));
+            ev.insert("verified".to_string(), json!(false));
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
@@ -326,11 +560,38 @@ impl Runtime {
         data.insert("targetId".to_string(), json!(target_id));
         data.insert("target".to_string(), Value::Object(target));
         data.insert("previewOnly".to_string(), json!(true));
+        data.insert("captureAttempted".to_string(), json!(false));
+        data.insert("captureProduced".to_string(), json!(false));
+        data.insert("dispatched".to_string(), json!(false));
+        data.insert("verified".to_string(), json!(false));
         let mut ev = JsonObject::new();
         ev.insert("provider".to_string(), json!("resolver"));
         ev.insert("previewOnly".to_string(), json!(true));
+        ev.insert("captureAttempted".to_string(), json!(false));
+        ev.insert("captureProduced".to_string(), json!(false));
+        ev.insert("dispatched".to_string(), json!(false));
+        ev.insert("verified".to_string(), json!(false));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, ev)
+    }
+
+    fn target_preview_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &'static str,
+        message: &str,
+    ) -> JsonObject {
+        let mut res = self.validation_failure(tool, started_at, message);
+        if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+            ev.insert("inputPath".to_string(), json!(input_path));
+            ev.insert("previewOnly".to_string(), json!(true));
+            ev.insert("captureAttempted".to_string(), json!(false));
+            ev.insert("captureProduced".to_string(), json!(false));
+            ev.insert("dispatched".to_string(), json!(false));
+            ev.insert("verified".to_string(), json!(false));
+        }
+        res
     }
 
     pub(super) fn action_click(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
@@ -338,12 +599,24 @@ impl Runtime {
     }
 
     fn action_click_dispatch(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.action_click_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+    }
+
+    fn action_click_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        uia_ops: &LegacySemanticUiaOps<'_>,
+    ) -> JsonObject {
+        let target_id = match parse_legacy_target_id(args, tool.name) {
+            Ok(id) => id,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
+        let timeout_ms = match parse_legacy_timeout_ms(args, tool.name) {
+            Ok(ms) => ms,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
         let Some(target) = self.get_target(target_id) else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
@@ -371,12 +644,13 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match uia::uia_invoke(&target, timeout_ms) {
+            return match (uia_ops.invoke)(&target, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
                     ev.insert("mode".to_string(), json!("rust-uia"));
                     ev.insert("hostTransport".to_string(), json!("in-process"));
+                    ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     if let Some(p) = payload.get("pattern") {
                         ev.insert("pattern".to_string(), p.clone());
@@ -423,18 +697,51 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
-        let direction = args.get("direction").and_then(Value::as_str).unwrap_or("down");
-        let amount = args
-            .get("amount")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .clamp(1, 20) as usize;
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.action_scroll_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+    }
+
+    fn action_scroll_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        uia_ops: &LegacySemanticUiaOps<'_>,
+    ) -> JsonObject {
+        let target_id = match parse_legacy_target_id(args, tool.name) {
+            Ok(id) => id,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
+        let direction = match args.get("direction") {
+            Some(Value::String(raw)) if matches!(raw.as_str(), "up" | "down" | "left" | "right") => {
+                raw.as_str()
+            }
+            _ => {
+                return self.legacy_action_validation_failure(
+                    tool,
+                    started_at,
+                    "$.direction",
+                    "action.scroll.direction must be up, down, left, or right.",
+                );
+            }
+        };
+        let amount = match args.get("amount") {
+            None => 3usize,
+            Some(val) => {
+                let Some(parsed) = interaction_integer_value(val, 1..=20) else {
+                    return self.legacy_action_validation_failure(
+                        tool,
+                        started_at,
+                        "$.amount",
+                        "action.scroll.amount must be an integer between 1 and 20.",
+                    );
+                };
+                parsed as usize
+            }
+        };
+        let timeout_ms = match parse_legacy_timeout_ms(args, tool.name) {
+            Ok(ms) => ms,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
         let Some(target) = self.get_target(target_id) else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
@@ -462,7 +769,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match uia::uia_scroll(&target, direction, amount, timeout_ms) {
+            return match (uia_ops.scroll)(&target, direction, amount, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -470,6 +777,7 @@ impl Runtime {
                     ev.insert("hostTransport".to_string(), json!("in-process"));
                     ev.insert("direction".to_string(), json!(direction));
                     ev.insert("amount".to_string(), json!(amount));
+                    ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
@@ -513,13 +821,32 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
-        let value = args.get("value").and_then(Value::as_str).unwrap_or("");
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.action_set_value_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+    }
+
+    fn action_set_value_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        uia_ops: &LegacySemanticUiaOps<'_>,
+    ) -> JsonObject {
+        let target_id = match parse_legacy_target_id(args, tool.name) {
+            Ok(id) => id,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
+        let Some(value) = args.get("value").and_then(Value::as_str) else {
+            return self.legacy_action_validation_failure(
+                tool,
+                started_at,
+                "$.value",
+                "action.setValue.value must be a string.",
+            );
+        };
+        let timeout_ms = match parse_legacy_timeout_ms(args, tool.name) {
+            Ok(ms) => ms,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
         let Some(target) = self.get_target(target_id) else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
@@ -536,7 +863,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match uia::uia_set_value(&target, value, timeout_ms) {
+            return match (uia_ops.set_value)(&target, value, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -544,6 +871,7 @@ impl Runtime {
                     ev.insert("hostTransport".to_string(), json!("in-process"));
                     ev.insert("pattern".to_string(), json!("ValuePattern"));
                     ev.insert("valueLength".to_string(), json!(value.len()));
+                    ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
@@ -587,13 +915,32 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
-        let value = args.get("value").and_then(Value::as_str).unwrap_or("");
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.action_select_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+    }
+
+    fn action_select_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        uia_ops: &LegacySemanticUiaOps<'_>,
+    ) -> JsonObject {
+        let target_id = match parse_legacy_target_id(args, tool.name) {
+            Ok(id) => id,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
+        let Some(value) = args.get("value").and_then(Value::as_str) else {
+            return self.legacy_action_validation_failure(
+                tool,
+                started_at,
+                "$.value",
+                "action.select.value must be a string.",
+            );
+        };
+        let timeout_ms = match parse_legacy_timeout_ms(args, tool.name) {
+            Ok(ms) => ms,
+            Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
+        };
         let Some(target) = self.get_target(target_id) else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
@@ -610,7 +957,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match uia::uia_select(&target, value, timeout_ms) {
+            return match (uia_ops.select)(&target, value, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -618,6 +965,7 @@ impl Runtime {
                     ev.insert("hostTransport".to_string(), json!("in-process"));
                     ev.insert("pattern".to_string(), json!("SelectionItemPattern"));
                     ev.insert("valueLength".to_string(), json!(value.len()));
+                    ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
@@ -730,31 +1078,188 @@ impl Runtime {
         args: &JsonObject,
         wake_outcome: &mut Option<window::BackgroundWakeOutcome>,
     ) -> JsonObject {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let execution_mode = args
-            .get("executionMode")
-            .and_then(Value::as_str)
-            .unwrap_or("auto")
-            .trim();
-        if !matches!(execution_mode, "auto" | "background" | "semantic" | "intrusive") {
-            return self.validation_failure(tool, started_at, "Unsupported action.interact executionMode.");
-        }
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(800)
-            .clamp(50, 5000);
+        self.action_interact_dispatch_with_uia(
+            tool,
+            started_at,
+            args,
+            wake_outcome,
+            &UiaSemanticOps::live(),
+        )
+    }
 
-        let target_opt = args
-            .get("targetId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|id| (id.to_string(), self.get_target(id)));
+    fn action_interact_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        wake_outcome: &mut Option<window::BackgroundWakeOutcome>,
+        uia_ops: &UiaSemanticOps<'_>,
+    ) -> JsonObject {
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "action"
+                    | "executionMode"
+                    | "windowHandleHash"
+                    | "targetId"
+                    | "x"
+                    | "y"
+                    | "toX"
+                    | "toY"
+                    | "coordSpace"
+                    | "button"
+                    | "durationMs"
+                    | "steps"
+                    | "deltaX"
+                    | "deltaY"
+                    | "text"
+                    | "key"
+                    | "keys"
+                    | "combo"
+                    | "timeoutMs"
+                    | "minimizedStrategy"
+                    | "verifyVisualChange"
+                    | "verifyDelayMs"
+                    | "verifyMinChangeRatio"
+                    | "acknowledgeIntrusive"
+                    | "expectedImpact"
+                    | "reason"
+            ) {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some(&format!("$.{key}")),
+                    &format!("Unsupported action.interact field '{key}'."),
+                );
+            }
+        }
+        let action = match args.get("action").and_then(Value::as_str).map(str::trim) {
+            Some(raw)
+                if matches!(
+                    raw,
+                    "click"
+                        | "doubleClick"
+                        | "rightClick"
+                        | "longPress"
+                        | "drag"
+                        | "hover"
+                        | "scroll"
+                        | "typeText"
+                        | "pressKey"
+                        | "hotkey"
+                ) =>
+            {
+                raw
+            }
+            _ => {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some("$.action"),
+                    "action.interact.action must be one of click, doubleClick, rightClick, longPress, drag, hover, scroll, typeText, pressKey, or hotkey.",
+                );
+            }
+        };
+        let execution_mode = match args.get("executionMode") {
+            None => "auto",
+            Some(Value::String(raw)) => raw.trim(),
+            Some(_) => {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some("$.executionMode"),
+                    "Unsupported action.interact executionMode.",
+                );
+            }
+        };
+        if !matches!(execution_mode, "auto" | "background" | "semantic" | "intrusive") {
+            return self.action_interact_validation_failure(
+                tool,
+                started_at,
+                Some("$.executionMode"),
+                "Unsupported action.interact executionMode.",
+            );
+        }
+        let timeout_ms = match args.get("timeoutMs") {
+            None => 800,
+            Some(value) => {
+                let Some(timeout_ms) = interaction_integer_value(value, 50..=5000) else {
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.timeoutMs"),
+                        "action.interact.timeoutMs must be an integer between 50 and 5000.",
+                    );
+                };
+                timeout_ms as u64
+            }
+        };
+        if let Some(hash_val) = args.get("windowHandleHash")
+            && hash_val.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        {
+            return self.action_interact_validation_failure(
+                tool,
+                started_at,
+                Some("$.windowHandleHash"),
+                "action.interact.windowHandleHash must be a non-empty string when provided.",
+            );
+        }
+        let verify_visual = match args.get("verifyVisualChange") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some("$.verifyVisualChange"),
+                    "action.interact.verifyVisualChange must be a boolean.",
+                );
+            }
+        };
+        let verify_delay_ms = match parse_interact_integer_arg(args, "verifyDelayMs", 80, 20..=1000) {
+            Ok(value) => value as u64,
+            Err((path, message)) => {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some(path),
+                    &message,
+                );
+            }
+        };
+        let verify_min_ratio = match args.get("verifyMinChangeRatio") {
+            None => 0.001,
+            Some(value) => {
+                let Some(ratio) = value
+                    .as_f64()
+                    .filter(|ratio| ratio.is_finite() && (0.0001..=1.0).contains(ratio))
+                else {
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.verifyMinChangeRatio"),
+                        "action.interact.verifyMinChangeRatio must be a number between 0.0001 and 1.0.",
+                    );
+                };
+                ratio
+            }
+        };
+
+        let target_opt = match args.get("targetId") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| (trimmed.to_string(), self.get_target(trimmed)))
+            }
+            Some(_) => {
+                return self.action_interact_validation_failure(
+                    tool,
+                    started_at,
+                    Some("$.targetId"),
+                    "action.interact.targetId must be a string.",
+                );
+            }
+        };
 
         if let Some((ref id, None)) = target_opt {
             return self.missing_target_failure(tool, started_at, id);
@@ -768,6 +1273,11 @@ impl Runtime {
 
         // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
         if execution_mode == "intrusive" {
+            if let Some(invalid) =
+                self.validate_intrusive_interact_args(tool, started_at, action, args, target.as_ref())
+            {
+                return invalid;
+            }
             if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
                 return blocked;
             }
@@ -780,24 +1290,41 @@ impl Runtime {
         {
             return match dom::dom_input_dispatch(t, action, args) {
                 Ok(mut payload) => {
-                    payload.insert("dispatched".to_string(), json!(true));
+                    let dispatched = payload
+                        .get("dispatched")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let verification_method = if dispatched { "cdp_ack_only" } else { "none" };
+                    payload.insert("dispatched".to_string(), json!(dispatched));
                     payload.insert("verified".to_string(), json!(false));
-                    payload.insert("verificationMethod".to_string(), json!("cdp_ack_only"));
+                    payload.insert(
+                        "verificationMethod".to_string(),
+                        json!(verification_method),
+                    );
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
                     ev.insert("route".to_string(), json!("cdp-input"));
                     ev.insert("executionMode".to_string(), json!(execution_mode));
-                    ev.insert("dispatched".to_string(), json!(true));
+                    ev.insert("dispatched".to_string(), json!(dispatched));
                     ev.insert("verified".to_string(), json!(false));
-                    ev.insert("verificationMethod".to_string(), json!("cdp_ack_only"));
+                    ev.insert(
+                        "verificationMethod".to_string(),
+                        json!(verification_method),
+                    );
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     copy_action_evidence(&payload, &mut ev);
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.interaction_provider_failure(
-                    tool, started_at, &err, "cdp-input",
-                    "Inspect CDP state before retrying; the failed request may have partially executed.",
-                ),
+                Err(err) => {
+                    let next_action = if err.code == "validation_failed" {
+                        "Correct the invalid DOM interaction argument and retry; no CDP command was dispatched."
+                    } else if err.payload.get("dispatched") == Some(&json!(false)) {
+                        "Verify the DOM target and CDP endpoint before retrying; no CDP command was dispatched."
+                    } else {
+                        "Inspect CDP state before retrying; the failed request may have partially executed."
+                    };
+                    self.interaction_provider_failure(tool, started_at, &err, "cdp-input", next_action)
+                }
             };
         }
 
@@ -807,21 +1334,83 @@ impl Runtime {
             && let Some(ref t) = target
         {
             let semantic_res = match action {
-                "click" => Some(uia::uia_invoke(t, timeout_ms)),
+                "click" => Some((uia_ops.invoke)(t, timeout_ms)),
                 "typeText" => {
                     let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                     if text.is_empty() {
-                        return self.validation_failure(
+                        return self.action_interact_validation_failure(
                             tool,
                             started_at,
+                            Some("$.text"),
                             "action.interact(typeText) requires non-empty text.",
                         );
                     }
-                    Some(uia::uia_set_value(t, text, timeout_ms))
+                    Some((uia_ops.set_value)(t, text, timeout_ms))
                 }
                 "scroll" => {
-                    let dy = args.get("deltaY").and_then(Value::as_i64).unwrap_or(-120);
-                    let dx = args.get("deltaX").and_then(Value::as_i64).unwrap_or(0);
+                    let dx = match parse_interact_integer_arg(
+                        args,
+                        "deltaX",
+                        0,
+                        i64::from(i32::MIN)..=i64::from(i32::MAX),
+                    ) {
+                        Ok(value) => value as i32,
+                        Err((path, message)) => {
+                            return self.action_interact_validation_failure(
+                                tool,
+                                started_at,
+                                Some(path),
+                                &message,
+                            );
+                        }
+                    };
+                    let dy = match parse_interact_integer_arg(
+                        args,
+                        "deltaY",
+                        -120,
+                        i64::from(i32::MIN)..=i64::from(i32::MAX),
+                    ) {
+                        Ok(value) => value as i32,
+                        Err((path, message)) => {
+                            return self.action_interact_validation_failure(
+                                tool,
+                                started_at,
+                                Some(path),
+                                &message,
+                            );
+                        }
+                    };
+                    if dx == 0 && dy == 0 {
+                        let mut payload = JsonObject::new();
+                        payload.insert("ok".to_string(), json!(true));
+                        payload.insert("provider".to_string(), json!("windows-rust"));
+                        payload.insert("mode".to_string(), json!("rust-uia"));
+                        payload.insert("route".to_string(), json!("uia-semantic"));
+                        payload.insert("action".to_string(), json!("scroll"));
+                        payload.insert("dispatched".to_string(), json!(false));
+                        payload.insert("dispatchStage".to_string(), json!("before_dispatch"));
+                        payload.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+                        payload.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+                        payload.insert("partialDispatchPossible".to_string(), json!(false));
+                        payload.insert("fallbackAttempted".to_string(), json!(false));
+                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        payload.insert("noOp".to_string(), json!(true));
+                        payload.insert("noOpReason".to_string(), json!("zero_scroll_delta"));
+                        payload.insert("deltaX".to_string(), json!(0));
+                        payload.insert("deltaY".to_string(), json!(0));
+                        payload.insert("timeoutMs".to_string(), json!(timeout_ms));
+                        payload.insert("verified".to_string(), json!(false));
+                        payload.insert("verificationMethod".to_string(), json!("none"));
+                        payload.insert("visualChangeObserved".to_string(), Value::Null);
+                        let mut ev = JsonObject::new();
+                        ev.insert("provider".to_string(), json!("windows-rust"));
+                        ev.insert("route".to_string(), json!("uia-semantic"));
+                        ev.insert("executionMode".to_string(), json!(execution_mode));
+                        ev.insert("timeoutMs".to_string(), json!(timeout_ms));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        copy_action_evidence(&payload, &mut ev);
+                        return success(tool, started_at, payload, ev);
+                    }
                     let dir = if dy > 0 {
                         "up"
                     } else if dy < 0 {
@@ -831,7 +1420,13 @@ impl Runtime {
                     } else {
                         "right"
                     };
-                    Some(uia::uia_scroll(t, dir, 3, timeout_ms))
+                    Some((uia_ops.scroll)(t, dir, 3, timeout_ms).map(|mut payload| {
+                        payload.entry("direction".to_string()).or_insert(json!(dir));
+                        payload.entry("amount".to_string()).or_insert(json!(3));
+                        payload.insert("deltaX".to_string(), json!(dx));
+                        payload.insert("deltaY".to_string(), json!(dy));
+                        payload
+                    }))
                 }
                 _ => None,
             };
@@ -843,6 +1438,7 @@ impl Runtime {
                         payload.insert("verified".to_string(), json!(false));
                         payload.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
                         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                        payload.insert("timeoutMs".to_string(), json!(timeout_ms));
                         let mut ev = JsonObject::new();
                         ev.insert("provider".to_string(), json!("windows-rust"));
                         ev.insert("route".to_string(), json!("uia-semantic"));
@@ -850,7 +1446,13 @@ impl Runtime {
                         ev.insert("dispatched".to_string(), json!(true));
                         ev.insert("verified".to_string(), json!(false));
                         ev.insert("verificationMethod".to_string(), json!("uia_api_ack_only"));
+                        ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                         ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        for key in ["direction", "amount", "pattern"] {
+                            if let Some(val) = payload.get(key) {
+                                ev.insert(key.to_string(), val.clone());
+                            }
+                        }
                         copy_action_evidence(&payload, &mut ev);
                         success(tool, started_at, payload, ev)
                     }
@@ -913,9 +1515,10 @@ impl Runtime {
             .unwrap_or("");
 
         if window_hash.is_empty() {
-            return self.validation_failure(
+            return self.action_interact_validation_failure(
                 tool,
                 started_at,
+                Some("$.windowHandleHash"),
                 "action.interact requires windowHandleHash or a targetId with windowHandleHash/DOM route.",
             );
         }
@@ -924,11 +1527,38 @@ impl Runtime {
         {
             let prepared = match BackgroundAction::parse(action, args, target.as_ref()) {
                 Ok(prepared) => prepared,
-                Err(message) => return self.background_input_validation_failure(tool, started_at, &message),
+                Err((path, message)) => {
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some(path),
+                        &message,
+                    );
+                }
             };
-            let coord_space = bg_input::CoordSpace::parse(
-                args.get("coordSpace").and_then(Value::as_str),
-            );
+            let coord_space = match args.get("coordSpace") {
+                None => bg_input::CoordSpace::Screen,
+                Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "screen" => bg_input::CoordSpace::Screen,
+                    "client" => bg_input::CoordSpace::Client,
+                    _ => {
+                        return self.action_interact_validation_failure(
+                            tool,
+                            started_at,
+                            Some("$.coordSpace"),
+                            "action.interact.coordSpace must be screen or client.",
+                        );
+                    }
+                },
+                Some(_) => {
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.coordSpace"),
+                        "action.interact.coordSpace must be screen or client.",
+                    );
+                }
+            };
             if let Err(err) = prepared.validate_before_wake(coord_space) {
                 return self.interaction_provider_failure(
                     tool, started_at, &err, "win32-bg-message",
@@ -936,24 +1566,29 @@ impl Runtime {
                 );
             }
             let no_op = prepared.is_no_op();
-            let minimized_strategy = args
-                .get("minimizedStrategy")
-                .and_then(Value::as_str)
-                .unwrap_or("report_only")
-                .trim();
-            let verify_visual = args
-                .get("verifyVisualChange")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let verify_delay_ms = match background_integer_argument(args, "verifyDelayMs", 80, 20..=1000) {
-                Ok(value) => value as u64,
-                Err(message) => return self.background_input_validation_failure(tool, started_at, &message),
+            let minimized_strategy = match args.get("minimizedStrategy") {
+                None => "report_only",
+                Some(Value::String(raw)) => match raw.trim() {
+                    "report_only" => "report_only",
+                    "background_wake" => "background_wake",
+                    _ => {
+                        return self.action_interact_validation_failure(
+                            tool,
+                            started_at,
+                            Some("$.minimizedStrategy"),
+                            "action.interact.minimizedStrategy must be report_only or background_wake.",
+                        );
+                    }
+                },
+                Some(_) => {
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.minimizedStrategy"),
+                        "action.interact.minimizedStrategy must be report_only or background_wake.",
+                    );
+                }
             };
-            let verify_min_ratio = args
-                .get("verifyMinChangeRatio")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.001)
-                .clamp(0.0001, 1.0);
 
             if !no_op && window::is_window_minimized(window_hash) == Some(true) {
                 if minimized_strategy == "background_wake" {
@@ -1122,12 +1757,18 @@ impl Runtime {
         self.windows_provider_failure(tool, started_at, &err, next_action)
     }
 
-    #[cfg(windows)]
-    fn background_input_validation_failure(
-        &self, tool: &ToolDefinition, started_at: i64, message: &str,
+    fn action_interact_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: Option<&str>,
+        message: &str,
     ) -> JsonObject {
         let mut result = self.validation_failure(tool, started_at, message);
         if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+            if let Some(path) = input_path {
+                evidence.insert("inputPath".to_string(), json!(path));
+            }
             screenshot::mark_capture_not_attempted(evidence);
             evidence.insert("route".to_string(), json!("none"));
             evidence.insert("dispatched".to_string(), json!(false));
@@ -1142,6 +1783,101 @@ impl Runtime {
         result
     }
 
+    fn legacy_action_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &'static str,
+        message: &str,
+    ) -> JsonObject {
+        let mut result = self.validation_failure(tool, started_at, message);
+        if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(input_path));
+            evidence.insert("route".to_string(), json!("none"));
+            evidence.insert("dispatched".to_string(), json!(false));
+            evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            evidence.insert("partialDispatchPossible".to_string(), json!(false));
+            evidence.insert("fallbackAttempted".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        }
+        result
+    }
+
+    fn validate_intrusive_interact_args(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        action: &str,
+        args: &JsonObject,
+        target: Option<&JsonObject>,
+    ) -> Option<JsonObject> {
+        match action {
+            "click" => {
+                if extract_point_from_args_or_target(args, target).is_none() {
+                    let path = if args.contains_key("x") || args.contains_key("y") {
+                        let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
+                        if args
+                            .get("x")
+                            .and_then(|v| interaction_integer_value(v, i32_range))
+                            .is_some()
+                        {
+                            "$.y"
+                        } else {
+                            "$.x"
+                        }
+                    } else {
+                        "$.x"
+                    };
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some(path),
+                        "Intrusive click requires i32 x/y or non-empty target bounds.",
+                    ));
+                }
+                None
+            }
+            "typeText" => {
+                if args.get("text").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.text"),
+                        "Intrusive typeText requires non-empty text.",
+                    ));
+                }
+                None
+            }
+            "pressKey" => {
+                if args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.key"),
+                        "Intrusive pressKey requires non-empty key.",
+                    ));
+                }
+                None
+            }
+            other => Some(self.action_interact_validation_failure(
+                tool,
+                started_at,
+                Some("$.action"),
+                &format!(
+                    "Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."
+                ),
+            )),
+        }
+    }
+
     fn action_interact_intrusive(
         &self,
         tool: &ToolDefinition,
@@ -1153,9 +1889,10 @@ impl Runtime {
         match action {
             "click" => {
                 let Some((x, y)) = extract_point_from_args_or_target(args, target) else {
-                    return self.validation_failure(
+                    return self.action_interact_validation_failure(
                         tool,
                         started_at,
+                        Some("$.x"),
                         "Intrusive click requires x/y or target bounds.",
                     );
                 };
@@ -1172,7 +1909,12 @@ impl Runtime {
             "typeText" => {
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 if text.is_empty() {
-                    return self.validation_failure(tool, started_at, "Intrusive typeText requires text.");
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.text"),
+                        "Intrusive typeText requires text.",
+                    );
                 }
                 match input::keyboard_type(text) {
                     Ok(mut payload) => {
@@ -1187,7 +1929,12 @@ impl Runtime {
             "pressKey" => {
                 let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
                 if key.is_empty() {
-                    return self.validation_failure(tool, started_at, "Intrusive pressKey requires key.");
+                    return self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.key"),
+                        "Intrusive pressKey requires key.",
+                    );
                 }
                 match input::keyboard_key(key) {
                     Ok(mut payload) => {
@@ -1199,9 +1946,10 @@ impl Runtime {
                     Err(err) => self.windows_provider_failure(tool, started_at, &err, "Focus target and retry."),
                 }
             }
-            other => self.validation_failure(
+            other => self.action_interact_validation_failure(
                 tool,
                 started_at,
+                Some("$.action"),
                 &format!("Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."),
             ),
         }
@@ -1254,11 +2002,13 @@ fn extract_point_from_args_or_target(
         .and_then(|t| t.get("bounds"))
         .and_then(Value::as_object)
     {
-        let left = bounds.get("left")?.as_i64()?;
-        let top = bounds.get("top")?.as_i64()?;
-        let width = bounds.get("width")?.as_i64()?;
-        let height = bounds.get("height")?.as_i64()?;
-        if width <= 0 || height <= 0 {
+        let left = interaction_integer_value(bounds.get("left")?, i64::MIN..=i64::MAX)?;
+        let top = interaction_integer_value(bounds.get("top")?, i64::MIN..=i64::MAX)?;
+        let width = interaction_integer_value(bounds.get("width")?, 0..=i64::MAX)?;
+        let height = interaction_integer_value(bounds.get("height")?, 0..=i64::MAX)?;
+        let is_point_target =
+            target.and_then(|t| t.get("kind")).and_then(Value::as_str) == Some("point");
+        if !is_point_target && (width <= 0 || height <= 0) {
             return None;
         }
         return Some((
@@ -1270,20 +2020,113 @@ fn extract_point_from_args_or_target(
 }
 
 fn interaction_integer_value(value: &Value, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
-    let number = value.as_f64()?;
-    (number.fract() == 0.0 && (*range.start() as f64..=*range.end() as f64).contains(&number))
-        .then_some(number as i64)
+    crate::plan::integral_json_i64(value, range)
 }
 
-#[cfg(windows)]
-fn background_integer_argument(
-    args: &JsonObject, name: &str, default: i64, range: std::ops::RangeInclusive<i64>,
-) -> Result<i64, String> {
+fn parse_legacy_target_id<'a>(
+    args: &'a JsonObject,
+    tool_name: &str,
+) -> Result<&'a str, (&'static str, String)> {
+    match args.get("targetId") {
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Ok(raw.trim()),
+        _ => Err((
+            "$.targetId",
+            format!("{tool_name}.targetId must be a non-empty string."),
+        )),
+    }
+}
+
+fn parse_legacy_timeout_ms(
+    args: &JsonObject,
+    tool_name: &str,
+) -> Result<u64, (&'static str, String)> {
+    let Some(value) = args.get("timeoutMs") else {
+        return Ok(800);
+    };
+    interaction_integer_value(value, 50..=5000)
+        .map(|ms| ms as u64)
+        .ok_or_else(|| {
+            (
+                "$.timeoutMs",
+                format!("{tool_name}.timeoutMs must be an integer between 50 and 5000."),
+            )
+        })
+}
+
+type UiaInvokeFn<'a> = &'a dyn Fn(&JsonObject, u64) -> Result<JsonObject, ProviderError>;
+type UiaSetValueFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
+type UiaSelectFn<'a> = &'a dyn Fn(&JsonObject, &str, u64) -> Result<JsonObject, ProviderError>;
+type UiaScrollFn<'a> =
+    &'a dyn Fn(&JsonObject, &str, usize, u64) -> Result<JsonObject, ProviderError>;
+
+struct LegacySemanticUiaOps<'a> {
+    invoke: UiaInvokeFn<'a>,
+    scroll: UiaScrollFn<'a>,
+    set_value: UiaSetValueFn<'a>,
+    select: UiaSelectFn<'a>,
+}
+
+impl LegacySemanticUiaOps<'static> {
+    fn live() -> Self {
+        Self {
+            invoke: &uia::uia_invoke,
+            scroll: &uia::uia_scroll,
+            set_value: &uia::uia_set_value,
+            select: &uia::uia_select,
+        }
+    }
+}
+
+struct UiaSemanticOps<'a> {
+    invoke: UiaInvokeFn<'a>,
+    set_value: UiaSetValueFn<'a>,
+    scroll: UiaScrollFn<'a>,
+}
+
+impl UiaSemanticOps<'static> {
+    fn live() -> Self {
+        Self {
+            invoke: &uia::uia_invoke,
+            set_value: &uia::uia_set_value,
+            scroll: &uia::uia_scroll,
+        }
+    }
+}
+
+fn interact_field_path(name: &str) -> &'static str {
+    match name {
+        "x" => "$.x",
+        "y" => "$.y",
+        "toX" => "$.toX",
+        "toY" => "$.toY",
+        "button" => "$.button",
+        "durationMs" => "$.durationMs",
+        "steps" => "$.steps",
+        "deltaX" => "$.deltaX",
+        "deltaY" => "$.deltaY",
+        "verifyDelayMs" => "$.verifyDelayMs",
+        _ => "$",
+    }
+}
+
+fn parse_interact_integer_arg(
+    args: &JsonObject,
+    name: &str,
+    default: i64,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<i64, (&'static str, String)> {
     let Some(value) = args.get(name) else {
         return Ok(default);
     };
     interaction_integer_value(value, range.clone()).ok_or_else(|| {
-        format!("action.interact.{name} must be an integer between {} and {}.", range.start(), range.end())
+        (
+            interact_field_path(name),
+            format!(
+                "action.interact.{name} must be an integer between {} and {}.",
+                range.start(),
+                range.end()
+            ),
+        )
     })
 }
 
@@ -1335,16 +2178,60 @@ impl<'a> BackgroundAction<'a> {
     }
 
     /// Prepare inputs before any wake or dispatch changes the target window.
-    fn parse(action: &str, args: &'a JsonObject, target: Option<&JsonObject>) -> Result<Self, String> {
-        let point = || extract_point_from_args_or_target(args, target).ok_or_else(|| {
-            format!("action.interact({action}) requires i32 x/y or non-empty target bounds.")
-        });
-        let button = if action == "rightClick" {
-            bg_input::MouseButton::Right
-        } else {
-            bg_input::MouseButton::parse(args.get("button").and_then(Value::as_str))
+    fn parse(
+        action: &str,
+        args: &'a JsonObject,
+        target: Option<&JsonObject>,
+    ) -> Result<Self, (&'static str, String)> {
+        let point = || {
+            extract_point_from_args_or_target(args, target).ok_or_else(|| {
+                let path = if args.contains_key("x") || args.contains_key("y") {
+                    let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
+                    if args
+                        .get("x")
+                        .and_then(|v| interaction_integer_value(v, i32_range))
+                        .is_some()
+                    {
+                        "$.y"
+                    } else {
+                        "$.x"
+                    }
+                } else {
+                    "$.x"
+                };
+                (
+                    path,
+                    format!("action.interact({action}) requires i32 x/y or non-empty target bounds."),
+                )
+            })
         };
-        let duration = |default| background_integer_argument(args, "durationMs", default, 0..=10000)
+        let button = match args.get("button") {
+            None => {
+                if action == "rightClick" {
+                    bg_input::MouseButton::Right
+                } else {
+                    bg_input::MouseButton::Left
+                }
+            }
+            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                "left" => bg_input::MouseButton::Left,
+                "right" => bg_input::MouseButton::Right,
+                "middle" => bg_input::MouseButton::Middle,
+                _ => {
+                    return Err((
+                        "$.button",
+                        "action.interact.button must be left, right, or middle.".to_string(),
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err((
+                    "$.button",
+                    "action.interact.button must be left, right, or middle.".to_string(),
+                ));
+            }
+        };
+        let duration = |default| parse_interact_integer_arg(args, "durationMs", default, 0..=10000)
             .map(|value| value as u64);
         match action {
             "click" | "rightClick" | "doubleClick" => {
@@ -1361,38 +2248,57 @@ impl<'a> BackgroundAction<'a> {
             }
             "drag" => {
                 let start = point()?;
-                let end = args.get("toX")
-                    .and_then(|value| interaction_integer_value(value, i64::from(i32::MIN)..=i64::from(i32::MAX)))
-                    .zip(args.get("toY").and_then(|value| interaction_integer_value(value, i64::from(i32::MIN)..=i64::from(i32::MAX))))
-                    .ok_or("action.interact(drag) requires i32 toX and toY.")?;
-                let steps = background_integer_argument(args, "steps", 10, 1..=200)? as usize;
-                Ok(Self::Drag(start, (end.0 as i32, end.1 as i32), button, duration(150)?, steps))
+                let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
+                let to_x = args
+                    .get("toX")
+                    .and_then(|value| interaction_integer_value(value, i32_range.clone()))
+                    .ok_or_else(|| {
+                        (
+                            "$.toX",
+                            "action.interact(drag) requires i32 toX and toY.".to_string(),
+                        )
+                    })?;
+                let to_y = args
+                    .get("toY")
+                    .and_then(|value| interaction_integer_value(value, i32_range))
+                    .ok_or_else(|| {
+                        (
+                            "$.toY",
+                            "action.interact(drag) requires i32 toX and toY.".to_string(),
+                        )
+                    })?;
+                let steps = parse_interact_integer_arg(args, "steps", 10, 1..=200)? as usize;
+                Ok(Self::Drag(start, (to_x as i32, to_y as i32), button, duration(150)?, steps))
             }
             "scroll" => {
                 let (x, y) = point()?;
-                let dx = background_integer_argument(args, "deltaX", 0, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
-                let dy = background_integer_argument(args, "deltaY", -120, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
+                let dx = parse_interact_integer_arg(args, "deltaX", 0, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
+                let dy = parse_interact_integer_arg(args, "deltaY", -120, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
                 Ok(Self::Scroll(x, y, dx, dy))
             }
             "typeText" => {
                 let text = args.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())
-                    .ok_or("action.interact(typeText) requires non-empty text.")?;
+                    .ok_or_else(|| ("$.text", "action.interact(typeText) requires non-empty text.".to_string()))?;
                 Ok(Self::TypeText(text))
             }
             "pressKey" => {
                 let key = args.get("key").and_then(Value::as_str).map(str::trim)
                     .filter(|key| bg_input::parse_virtual_key(key).is_some())
-                    .ok_or("action.interact(pressKey) requires a supported key.")?;
+                    .ok_or_else(|| ("$.key", "action.interact(pressKey) requires a supported key.".to_string()))?;
                 Ok(Self::PressKey(key, duration(0)?))
             }
             "hotkey" => {
-                let keys = extract_hotkey_args(args)?;
+                let hotkey_path = if args.contains_key("keys") { "$.keys" } else { "$.combo" };
+                let keys = extract_hotkey_args(args).map_err(|msg| (hotkey_path, msg))?;
                 if keys.is_empty() || keys.iter().any(|key| bg_input::parse_virtual_key(key).is_none()) {
-                    return Err("action.interact(hotkey) requires supported keys or a combo string.".to_string());
+                    return Err((
+                        hotkey_path,
+                        "action.interact(hotkey) requires supported keys or a combo string.".to_string(),
+                    ));
                 }
                 Ok(Self::Hotkey(keys))
             }
-            _ => Err(format!("Unsupported action.interact action: {action}")),
+            _ => Err(("$.action", format!("Unsupported action.interact action: {action}"))),
         }
     }
 
@@ -1931,7 +2837,12 @@ mod tests {
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(), "1".to_string());
         let runtime = Runtime::new(env);
         for tool in ["action.click", "action.scroll", "action.setValue", "action.select"] {
-            let result = runtime.run_tool(tool, &json!({ "targetId": "missing", "direction": "left", "value": "fixture" }));
+            let args = match tool {
+                "action.click" => json!({ "targetId": "missing" }),
+                "action.scroll" => json!({ "targetId": "missing", "direction": "left" }),
+                _ => json!({ "targetId": "missing", "value": "fixture" }),
+            };
+            let result = runtime.run_tool(tool, &args);
             assert_eq!(result["ok"], json!(false));
             assert_eq!(result["evidence"]["route"], json!("none"));
             assert_eq!(result["evidence"]["dispatched"], json!(false));
@@ -2101,23 +3012,25 @@ mod tests {
             ("verifyDelayMs", 80, 20, 1000),
         ] {
             assert_eq!(
-                background_integer_argument(&JsonObject::new(), field, default, minimum..=maximum).unwrap(),
+                parse_interact_integer_arg(&JsonObject::new(), field, default, minimum..=maximum).unwrap(),
                 default,
             );
             for value in [json!(minimum), json!(maximum), json!(minimum as f64), json!(maximum as f64)] {
                 let mut args = JsonObject::new();
                 args.insert(field.to_string(), value.clone());
-                let parsed = background_integer_argument(&args, field, default, minimum..=maximum).unwrap();
+                let parsed = parse_interact_integer_arg(&args, field, default, minimum..=maximum).unwrap();
                 assert_eq!(parsed as f64, value.as_f64().unwrap());
             }
             for value in [Value::Null, json!(true), json!("100"), json!(minimum as f64 + 0.5), json!(minimum - 1), json!(maximum + 1)] {
                 let mut args = JsonObject::new();
                 args.insert(field.to_string(), value.clone());
-                assert!(background_integer_argument(&args, field, default, minimum..=maximum).is_err(), "{field}: {value}");
+                let (path, _) = parse_interact_integer_arg(&args, field, default, minimum..=maximum)
+                    .expect_err(&format!("{field}: {value}"));
+                assert_eq!(path, format!("$.{field}"), "{field}: {value}");
             }
         }
         let args = json!({ "verifyDelayMs": 100.0 });
-        assert_eq!(background_integer_argument(args.as_object().unwrap(), "verifyDelayMs", 80, 20..=1000).unwrap(), 100);
+        assert_eq!(parse_interact_integer_arg(args.as_object().unwrap(), "verifyDelayMs", 80, 20..=1000).unwrap(), 100);
     }
 
     #[cfg(windows)]
@@ -2227,5 +3140,636 @@ mod tests {
         let no_op = BackgroundAction::parse("scroll", zero_scroll.as_object().unwrap(), None).unwrap();
         assert!(no_op.is_no_op());
         assert!(no_op.validate_before_wake(bg_input::CoordSpace::Screen).is_ok());
+    }
+
+    #[test]
+    fn action_interact_timeout_and_semantic_scroll_preserve_integral_values_and_reject_invalid_inputs() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target(
+            "semantic-uia",
+            json!({
+                "route": "uia",
+                "windowHandleHash": "not-a-window",
+                "automationId": "synthetic-semantic-uia"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        );
+
+        // Reject invalid timeoutMs before any UIA call or target lookup side effects.
+        for invalid_timeout in [
+            Value::Null,
+            json!(true),
+            json!("50"),
+            json!([]),
+            json!({}),
+            json!(50.5),
+            json!(49),
+            json!(5001),
+            json!(-1),
+            json!(u64::MAX),
+        ] {
+            let uia_calls = std::cell::Cell::new(0);
+            let invoke = |_: &JsonObject, _: u64| -> Result<JsonObject, ProviderError> {
+                uia_calls.set(uia_calls.get() + 1);
+                Ok(JsonObject::new())
+            };
+            let set_value = |_: &JsonObject, _: &str, _: u64| -> Result<JsonObject, ProviderError> {
+                uia_calls.set(uia_calls.get() + 1);
+                Ok(JsonObject::new())
+            };
+            let scroll = |_: &JsonObject, _: &str, _: usize, _: u64| -> Result<JsonObject, ProviderError> {
+                uia_calls.set(uia_calls.get() + 1);
+                Ok(JsonObject::new())
+            };
+            let ops = UiaSemanticOps {
+                invoke: &invoke,
+                set_value: &set_value,
+                scroll: &scroll,
+            };
+            let args = json!({
+                "action": "click",
+                "targetId": "semantic-uia",
+                "executionMode": "semantic",
+                "timeoutMs": invalid_timeout,
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            let mut wake = None;
+            let result = runtime.action_interact_dispatch_with_uia(
+                &tool,
+                crate::result::now_ms(),
+                &args,
+                &mut wake,
+                &ops,
+            );
+            assert_eq!(result["ok"], json!(false), "{result:?}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(result["evidence"]["inputPath"], json!("$.timeoutMs"));
+            assert_eq!(result["evidence"]["route"], json!("none"));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(result["evidence"]["partialDispatchPossible"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            assert_eq!(uia_calls.get(), 0);
+            assert!(wake.is_none());
+        }
+
+        // Preserve integral JSON floats for timeoutMs and semantic scroll deltaX/deltaY without direction inversion.
+        for (args, expected_dir, expected_timeout, expected_dx, expected_dy) in [
+            (
+                json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 120.0, "timeoutMs": 50.0 }),
+                "up",
+                50_u64,
+                0,
+                120,
+            ),
+            (
+                json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "auto", "deltaY": -120.0, "timeoutMs": 5000.0 }),
+                "down",
+                5000_u64,
+                0,
+                -120,
+            ),
+            (
+                json!({ "action": "scroll", "targetId": "semantic-uia", "deltaX": -40.0, "deltaY": 0.0 }),
+                "left",
+                800_u64,
+                -40,
+                0,
+            ),
+            (
+                json!({ "action": "scroll", "targetId": "semantic-uia", "deltaX": 40.0, "deltaY": 0 }),
+                "right",
+                800_u64,
+                40,
+                0,
+            ),
+        ] {
+            let observed = std::cell::RefCell::new(None);
+            let invoke = |_: &JsonObject, _: u64| -> Result<JsonObject, ProviderError> {
+                panic!("unexpected invoke");
+            };
+            let set_value = |_: &JsonObject, _: &str, _: u64| -> Result<JsonObject, ProviderError> {
+                panic!("unexpected set_value");
+            };
+            let scroll = |_: &JsonObject, dir: &str, amount: usize, timeout_ms: u64| -> Result<JsonObject, ProviderError> {
+                *observed.borrow_mut() = Some((dir.to_string(), amount, timeout_ms));
+                Ok(json!({ "action": "scroll", "direction": dir, "amount": amount })
+                    .as_object()
+                    .cloned()
+                    .unwrap())
+            };
+            let ops = UiaSemanticOps {
+                invoke: &invoke,
+                set_value: &set_value,
+                scroll: &scroll,
+            };
+            let mut wake = None;
+            let result = runtime.action_interact_dispatch_with_uia(
+                &tool,
+                crate::result::now_ms(),
+                args.as_object().unwrap(),
+                &mut wake,
+                &ops,
+            );
+            assert_eq!(
+                *observed.borrow(),
+                Some((expected_dir.to_string(), 3, expected_timeout))
+            );
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["route"], json!("uia-semantic"));
+                assert_eq!(result[section]["dispatched"], json!(true));
+                assert_eq!(result[section]["verified"], json!(false));
+                assert_eq!(result[section]["verificationMethod"], json!("uia_api_ack_only"));
+                assert_eq!(result[section]["direction"], json!(expected_dir));
+                assert_eq!(result[section]["amount"], json!(3));
+                assert_eq!(result[section]["deltaX"], json!(expected_dx));
+                assert_eq!(result[section]["deltaY"], json!(expected_dy));
+                assert_eq!(result[section]["timeoutMs"], json!(expected_timeout));
+            }
+        }
+
+        // Zero semantic scroll delta is a non-dispatched no-op and must not scroll right.
+        for zero_args in [
+            json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 0 }),
+            json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "auto", "deltaX": 0.0, "deltaY": 0.0, "verifyVisualChange": true }),
+        ] {
+            let result = runtime.run_tool("action.interact", &zero_args);
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["route"], json!("uia-semantic"));
+                assert_eq!(result[section]["dispatched"], json!(false));
+                assert_eq!(result[section]["dispatchStage"], json!("before_dispatch"));
+                assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(result[section]["noOp"], json!(true));
+                assert_eq!(result[section]["noOpReason"], json!("zero_scroll_delta"));
+                assert_eq!(result[section]["deltaX"], json!(0));
+                assert_eq!(result[section]["deltaY"], json!(0));
+                assert_eq!(result[section]["verified"], json!(false));
+                assert_eq!(result[section]["verificationMethod"], json!("none"));
+            }
+        }
+
+        // Explicit invalid deltaX/deltaY on semantic scroll reject before invoking UIA.
+        for (field, invalid_val, expected_path) in [
+            ("deltaX", json!(0.5), "$.deltaX"),
+            ("deltaX", json!("0"), "$.deltaX"),
+            ("deltaY", Value::Null, "$.deltaY"),
+            ("deltaY", json!(i64::from(i32::MAX) + 1), "$.deltaY"),
+        ] {
+            let mut args = json!({
+                "action": "scroll",
+                "targetId": "semantic-uia",
+                "executionMode": "semantic"
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            args.insert(field.to_string(), invalid_val);
+            let result = runtime.run_tool("action.interact", &Value::Object(args));
+            assert_eq!(result["ok"], json!(false), "{result:?}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(result["evidence"]["inputPath"], json!(expected_path));
+            assert_eq!(result["evidence"]["route"], json!("none"));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_action_rejects_invalid_button_coord_space_strategy_and_ratio_before_wake() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (extra, expected_path) in [
+            (json!({ "button": "primary" }), "$.button"),
+            (json!({ "button": 2 }), "$.button"),
+            (json!({ "coordSpace": "window" }), "$.coordSpace"),
+            (json!({ "coordSpace": true }), "$.coordSpace"),
+            (json!({ "minimizedStrategy": "restore" }), "$.minimizedStrategy"),
+            (json!({ "minimizedStrategy": 1 }), "$.minimizedStrategy"),
+            (json!({ "verifyVisualChange": "true" }), "$.verifyVisualChange"),
+            (json!({ "verifyMinChangeRatio": 0.0 }), "$.verifyMinChangeRatio"),
+            (json!({ "verifyMinChangeRatio": 1.5 }), "$.verifyMinChangeRatio"),
+            (json!({ "verifyMinChangeRatio": "0.01" }), "$.verifyMinChangeRatio"),
+        ] {
+            let mut args = json!({
+                "action": "click",
+                "executionMode": "background",
+                "windowHandleHash": "not-a-window",
+                "x": 10,
+                "y": 20,
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            for (k, v) in extra.as_object().unwrap() {
+                args.insert(k.clone(), v.clone());
+            }
+            let result = runtime.run_tool("action.interact", &Value::Object(args));
+            assert_eq!(result["ok"], json!(false), "{result:?}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(result["evidence"]["inputPath"], json!(expected_path));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(result["evidence"]["minimizedWakeAttempted"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn legacy_semantic_actions_preserve_integral_floats_and_reject_invalid_inputs_before_dispatch() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(),
+            "1".to_string(),
+        );
+        let runtime = Runtime::new(env);
+        runtime.set_target(
+            "semantic-uia",
+            json!({
+                "route": "uia",
+                "windowHandleHash": "not-a-window",
+                "automationId": "synthetic-legacy-semantic-uia"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        );
+
+        // Preserve integral JSON floats for timeoutMs and scroll amount without losing budgets.
+        let click_tool = crate::catalog::tool_by_name("action.click").unwrap();
+        let scroll_tool = crate::catalog::tool_by_name("action.scroll").unwrap();
+        let set_val_tool = crate::catalog::tool_by_name("action.setValue").unwrap();
+        let select_tool = crate::catalog::tool_by_name("action.select").unwrap();
+
+        let observed_click = std::cell::Cell::new(0_u64);
+        let observed_scroll = std::cell::RefCell::new(None);
+        let observed_set_val = std::cell::RefCell::new(None);
+        let observed_select = std::cell::RefCell::new(None);
+
+        let invoke = |_: &JsonObject, timeout_ms: u64| -> Result<JsonObject, ProviderError> {
+            observed_click.set(timeout_ms);
+            Ok(json!({ "route": "uia-semantic", "dispatched": true, "verified": false })
+                .as_object()
+                .cloned()
+                .unwrap())
+        };
+        let scroll = |_: &JsonObject, dir: &str, amount: usize, timeout_ms: u64| -> Result<JsonObject, ProviderError> {
+            *observed_scroll.borrow_mut() = Some((dir.to_string(), amount, timeout_ms));
+            Ok(json!({ "route": "uia-semantic", "dispatched": true, "verified": false })
+                .as_object()
+                .cloned()
+                .unwrap())
+        };
+        let set_value = |_: &JsonObject, val: &str, timeout_ms: u64| -> Result<JsonObject, ProviderError> {
+            *observed_set_val.borrow_mut() = Some((val.to_string(), timeout_ms));
+            Ok(json!({ "route": "uia-semantic", "dispatched": true, "verified": false })
+                .as_object()
+                .cloned()
+                .unwrap())
+        };
+        let select = |_: &JsonObject, val: &str, timeout_ms: u64| -> Result<JsonObject, ProviderError> {
+            *observed_select.borrow_mut() = Some((val.to_string(), timeout_ms));
+            Ok(json!({ "route": "uia-semantic", "dispatched": true, "verified": false })
+                .as_object()
+                .cloned()
+                .unwrap())
+        };
+        let ops = LegacySemanticUiaOps {
+            invoke: &invoke,
+            scroll: &scroll,
+            set_value: &set_value,
+            select: &select,
+        };
+
+        let res_click = runtime.action_click_dispatch_with_uia(
+            &click_tool,
+            crate::result::now_ms(),
+            json!({ "targetId": "semantic-uia", "timeoutMs": 50.0 }).as_object().unwrap(),
+            &ops,
+        );
+        assert_eq!(res_click["ok"], json!(true));
+        assert_eq!(observed_click.get(), 50);
+        assert_eq!(res_click["evidence"]["timeoutMs"], json!(50));
+
+        let res_scroll = runtime.action_scroll_dispatch_with_uia(
+            &scroll_tool,
+            crate::result::now_ms(),
+            json!({ "targetId": "semantic-uia", "direction": "up", "amount": 7.0, "timeoutMs": 1200.0 })
+                .as_object()
+                .unwrap(),
+            &ops,
+        );
+        assert_eq!(res_scroll["ok"], json!(true));
+        assert_eq!(*observed_scroll.borrow(), Some(("up".to_string(), 7, 1200)));
+        assert_eq!(res_scroll["evidence"]["amount"], json!(7));
+        assert_eq!(res_scroll["evidence"]["timeoutMs"], json!(1200));
+
+        let res_set = runtime.action_set_value_dispatch_with_uia(
+            &set_val_tool,
+            crate::result::now_ms(),
+            json!({ "targetId": "semantic-uia", "value": "", "timeoutMs": 60.0 })
+                .as_object()
+                .unwrap(),
+            &ops,
+        );
+        assert_eq!(res_set["ok"], json!(true));
+        assert_eq!(*observed_set_val.borrow(), Some((String::new(), 60)));
+        assert_eq!(res_set["evidence"]["timeoutMs"], json!(60));
+
+        let res_select = runtime.action_select_dispatch_with_uia(
+            &select_tool,
+            crate::result::now_ms(),
+            json!({ "targetId": "semantic-uia", "value": "opt-1", "timeoutMs": 5000.0 })
+                .as_object()
+                .unwrap(),
+            &ops,
+        );
+        assert_eq!(res_select["ok"], json!(true));
+        assert_eq!(*observed_select.borrow(), Some(("opt-1".to_string(), 5000)));
+        assert_eq!(res_select["evidence"]["timeoutMs"], json!(5000));
+
+        // Reject invalid explicit inputs before target lookup or provider dispatch.
+        for (tool_name, args, expected_path) in [
+            ("action.click", json!({ "timeoutMs": 800 }), "$.targetId"),
+            ("action.click", json!({ "targetId": " ", "timeoutMs": 800 }), "$.targetId"),
+            ("action.click", json!({ "targetId": "missing", "timeoutMs": 49 }), "$.timeoutMs"),
+            ("action.click", json!({ "targetId": "semantic-uia", "timeoutMs": 50.5 }), "$.timeoutMs"),
+            ("action.click", json!({ "targetId": "semantic-uia", "timeoutMs": "50" }), "$.timeoutMs"),
+            ("action.scroll", json!({ "targetId": "missing" }), "$.direction"),
+            ("action.scroll", json!({ "targetId": "semantic-uia", "direction": "sideways" }), "$.direction"),
+            ("action.scroll", json!({ "targetId": "semantic-uia", "direction": 1 }), "$.direction"),
+            ("action.scroll", json!({ "targetId": "missing", "direction": "down", "amount": 0 }), "$.amount"),
+            ("action.scroll", json!({ "targetId": "semantic-uia", "direction": "down", "amount": 21 }), "$.amount"),
+            ("action.scroll", json!({ "targetId": "semantic-uia", "direction": "down", "amount": 2.5 }), "$.amount"),
+            ("action.scroll", json!({ "targetId": "semantic-uia", "direction": "down", "timeoutMs": 5001 }), "$.timeoutMs"),
+            ("action.setValue", json!({ "targetId": "missing" }), "$.value"),
+            ("action.setValue", json!({ "targetId": "semantic-uia", "value": 123 }), "$.value"),
+            ("action.setValue", json!({ "targetId": "semantic-uia", "value": "ok", "timeoutMs": null }), "$.timeoutMs"),
+            ("action.select", json!({ "targetId": "missing" }), "$.value"),
+            ("action.select", json!({ "targetId": "semantic-uia", "value": false }), "$.value"),
+            ("action.select", json!({ "targetId": "semantic-uia", "value": "ok", "timeoutMs": 10 }), "$.timeoutMs"),
+        ] {
+            let result = runtime.run_tool(tool_name, &args);
+            assert_eq!(result["ok"], json!(false), "{tool_name}: {args}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{tool_name}: {args}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["inputPath"], json!(expected_path), "{tool_name}: {args}");
+            assert_eq!(evidence["route"], json!("none"));
+            assert_eq!(evidence["dispatched"], json!(false));
+            assert_eq!(evidence["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], json!(0));
+            assert_eq!(evidence["partialDispatchPossible"], json!(false));
+            assert_eq!(evidence["verified"], json!(false));
+            assert_eq!(evidence["visualChangeObserved"], Value::Null);
+            assert!(evidence.get("foregroundPreserved").is_some());
+            assert!(evidence.get("cursorPreserved").is_some());
+            assert!(!result.contains_key("data"));
+        }
+    }
+
+    #[test]
+    fn target_preview_rejects_include_screenshot_and_reports_read_only_non_capture_evidence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut stored = JsonObject::new();
+        stored.insert("targetId".to_string(), json!("point:test-preview"));
+        stored.insert("kind".to_string(), json!("point"));
+        stored.insert("route".to_string(), json!("point"));
+        runtime.set_target("point:test-preview", stored);
+
+        for ok_args in [
+            json!({ "targetId": "point:test-preview" }),
+            json!({ "targetId": "point:test-preview", "includeScreenshot": false }),
+        ] {
+            let ok_res = runtime.run_tool("target.preview", &ok_args);
+            assert_eq!(ok_res["ok"], json!(true), "{ok_args}");
+            for section in [&ok_res["data"], &ok_res["evidence"]] {
+                assert_eq!(section["previewOnly"], json!(true));
+                assert_eq!(section["captureAttempted"], json!(false));
+                assert_eq!(section["captureProduced"], json!(false));
+                assert_eq!(section["dispatched"], json!(false));
+                assert_eq!(section["verified"], json!(false));
+            }
+        }
+
+        let missing = runtime.run_tool("target.preview", &json!({ "targetId": "point:missing" }));
+        assert_eq!(missing["error"]["code"], json!("target_not_found"));
+        assert_eq!(missing["evidence"]["previewOnly"], json!(true));
+        assert_eq!(missing["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(missing["evidence"]["dispatched"], json!(false));
+        assert_eq!(missing["evidence"]["verified"], json!(false));
+
+        for (bad_args, expected_path) in [
+            (json!({}), "$.targetId"),
+            (json!({ "targetId": "  " }), "$.targetId"),
+            (json!({ "targetId": 99 }), "$.targetId"),
+            (
+                json!({ "targetId": "point:test-preview", "includeScreenshot": true }),
+                "$.includeScreenshot",
+            ),
+            (
+                json!({ "targetId": "point:test-preview", "includeScreenshot": "false" }),
+                "$.includeScreenshot",
+            ),
+        ] {
+            let res = runtime.run_tool("target.preview", &bad_args);
+            assert_eq!(res["ok"], json!(false), "{bad_args}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{bad_args}");
+            assert_eq!(res["evidence"]["previewOnly"], json!(true));
+            assert_eq!(res["evidence"]["captureAttempted"], json!(false));
+            assert_eq!(res["evidence"]["captureProduced"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn target_resolve_enforces_geometry_guard_bounds_and_common_inputs_before_target_storage() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+
+        // Valid guarded point (including zero-extent point and top-level windowHandleHash) stores normalized target.
+        let guarded_ok = runtime.run_tool(
+            "target.resolve",
+            &json!({
+                "kind": "point",
+                "bounds": { "left": 25.0, "top": 30.0, "width": 0.0, "height": 0.0 },
+                "guardBounds": { "left": 0, "top": 0, "width": 100, "height": 100 },
+                "windowHandleHash": "0123456789abcdef"
+            }),
+        );
+        assert_eq!(guarded_ok["ok"], json!(true), "{guarded_ok:?}");
+        let stored_id = guarded_ok["data"]["targetId"].as_str().unwrap();
+        let stored = runtime.get_target(stored_id).unwrap();
+        assert_eq!(
+            stored["bounds"],
+            json!({ "left": 25, "top": 30, "width": 0, "height": 0 })
+        );
+        assert_eq!(stored["windowHandleHash"], json!("0123456789abcdef"));
+        assert_eq!(
+            extract_point_from_args_or_target(&JsonObject::new(), Some(&stored)),
+            Some((25, 30))
+        );
+        for section in [&guarded_ok["data"], &guarded_ok["evidence"]] {
+            assert_eq!(section["resolverAttempted"], json!(true));
+            assert_eq!(section["targetResolved"], json!(true));
+            assert_eq!(section["targetStored"], json!(true));
+            assert_eq!(section["guardBoundsChecked"], json!(true));
+            assert_eq!(section["withinGuardBounds"], json!(true));
+            assert_eq!(section["dispatched"], json!(false));
+            assert_eq!(section["verified"], json!(false));
+        }
+
+        let before_count = runtime.state.read().unwrap().targets.len();
+        for (bad_args, expected_path) in [
+            (json!({}), "$.kind"),
+            (json!({ "kind": 123 }), "$.kind"),
+            (json!({ "kind": "unknown" }), "$.kind"),
+            (json!({ "kind": "point", "extraField": true }), "$.extraField"),
+            (json!({ "kind": "uia", "query": "not-an-object" }), "$.query"),
+            (json!({ "kind": "point", "sessionId": 42, "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.sessionId"),
+            (json!({ "kind": "point", "windowHandleHash": "   ", "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.windowHandleHash"),
+            (
+                json!({
+                    "kind": "point",
+                    "windowHandleHash": "aaaa",
+                    "query": { "windowHandleHash": "bbbb" },
+                    "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 }
+                }),
+                "$.windowHandleHash",
+            ),
+            (json!({ "kind": "point" }), "$.bounds"),
+            (json!({ "kind": "point", "bounds": "bad" }), "$.bounds"),
+            (json!({ "kind": "point", "bounds": { "left": 0, "top": 0, "width": 1 } }), "$.bounds.height"),
+            (json!({ "kind": "point", "bounds": { "left": 0, "top": 0, "width": -1, "height": 1 } }), "$.bounds.width"),
+            (json!({ "kind": "point", "bounds": { "left": 0, "top": 0, "width": 1, "height": 1, "extra": 2 } }), "$.bounds.extra"),
+            (json!({ "kind": "window-region", "bounds": { "left": 0, "top": 0, "width": 0, "height": 10 } }), "$.bounds.width"),
+            (json!({ "kind": "window-region", "bounds": { "left": 0, "top": 0, "width": 10, "height": 0 } }), "$.bounds.height"),
+            (
+                json!({
+                    "kind": "point",
+                    "bounds": { "left": 10, "top": 10, "width": 20, "height": 20 },
+                    "guardBounds": { "left": 0, "top": 0, "width": -5, "height": 100 }
+                }),
+                "$.guardBounds.width",
+            ),
+            (
+                json!({
+                    "kind": "point",
+                    "bounds": { "left": 90, "top": 10, "width": 20, "height": 20 },
+                    "guardBounds": { "left": 0, "top": 0, "width": 100, "height": 100 }
+                }),
+                "$.bounds",
+            ),
+            (
+                json!({
+                    "kind": "window-region",
+                    "bounds": { "left": 0, "top": 0, "width": 10, "height": 10 },
+                    "query": { "windowHandleHash": 123 }
+                }),
+                "$.query.windowHandleHash",
+            ),
+        ] {
+            let res = runtime.run_tool("target.resolve", &bad_args);
+            assert_eq!(res["ok"], json!(false), "{bad_args}: {res:?}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_args}");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], json!(expected_path), "{bad_args}: {ev}");
+            assert_eq!(ev["route"], json!("none"), "{bad_args}");
+            for key in [
+                "resolverAttempted",
+                "targetResolved",
+                "targetStored",
+                "captureAttempted",
+                "captureProduced",
+                "minimizedWakeAttempted",
+                "minimizedWakeApplied",
+                "dispatched",
+                "verified",
+            ] {
+                assert_eq!(ev[key], json!(false), "{bad_args}/{key}");
+            }
+            assert!(!res.contains_key("data"), "{bad_args}");
+        }
+        assert_eq!(runtime.state.read().unwrap().targets.len(), before_count);
+    }
+
+    #[test]
+    fn action_interact_rejects_unknown_fields_invalid_action_hash_and_intrusive_arguments_before_preflight_or_dispatch() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.set_target(
+            "uia-btn",
+            json!({
+                "route": "uia",
+                "windowHandleHash": "not-a-window",
+                "automationId": "btn-ok"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        );
+        for (bad_args, expected_path) in [
+            (json!({ "action": "click", "unexpectedField": true }), "$.unexpectedField"),
+            (json!({ "action": 123 }), "$.action"),
+            (json!({ "action": "tripleClick", "targetId": "uia-btn" }), "$.action"),
+            (json!({ "action": "click", "windowHandleHash": 123 }), "$.windowHandleHash"),
+            (json!({ "action": "click", "windowHandleHash": "   " }), "$.windowHandleHash"),
+            (
+                json!({ "action": "click", "targetId": "uia-btn", "verifyVisualChange": "true" }),
+                "$.verifyVisualChange",
+            ),
+            (
+                json!({ "action": "click", "targetId": "uia-btn", "verifyDelayMs": 10 }),
+                "$.verifyDelayMs",
+            ),
+            (
+                json!({ "action": "click", "targetId": "uia-btn", "verifyMinChangeRatio": 2.0 }),
+                "$.verifyMinChangeRatio",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "background", "x": 10, "y": 20 }),
+                "$.windowHandleHash",
+            ),
+            (
+                json!({ "action": "drag", "executionMode": "intrusive", "x": 10, "y": 20, "toX": 30, "toY": 40 }),
+                "$.action",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "intrusive", "x": 10 }),
+                "$.y",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "intrusive", "x": 1.5, "y": 20 }),
+                "$.x",
+            ),
+            (
+                json!({ "action": "typeText", "executionMode": "intrusive", "text": 123 }),
+                "$.text",
+            ),
+            (
+                json!({ "action": "pressKey", "executionMode": "intrusive", "key": "   " }),
+                "$.key",
+            ),
+        ] {
+            let res = runtime.run_tool("action.interact", &bad_args);
+            assert_eq!(res["ok"], json!(false), "{bad_args}: {res:?}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_args}: {res:?}");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], json!(expected_path), "{bad_args}: {ev}");
+            assert_eq!(ev["route"], json!("none"), "{bad_args}");
+            assert_eq!(ev["dispatched"], json!(false), "{bad_args}");
+            assert_eq!(ev["dispatchStage"], json!("before_dispatch"), "{bad_args}");
+            assert_eq!(ev["dispatchPrimitiveAttempts"], json!(0), "{bad_args}");
+            assert_eq!(ev["captureAttempted"], json!(false), "{bad_args}");
+            assert_eq!(ev["verified"], json!(false), "{bad_args}");
+        }
     }
 }

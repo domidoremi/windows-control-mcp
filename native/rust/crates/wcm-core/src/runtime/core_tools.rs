@@ -190,10 +190,23 @@ impl Runtime {
     }
 
     pub(super) fn capabilities(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let include_hidden = args
-            .get("includeHidden")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let include_hidden = match args.get("includeHidden") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "capabilities.list.includeHidden must be a boolean.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.includeHidden"));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         let mut visible_tools: Vec<&str> = Vec::new();
         let mut enabled_optional_tools: Vec<&str> = Vec::new();
         for item in self.list_tools() {
@@ -295,17 +308,38 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let requested: Vec<String> = args
-            .get("providers")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut requested: Vec<String> = Vec::new();
+        if let Some(providers_val) = args.get("providers") {
+            let Some(items) = providers_val.as_array() else {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "provider.health.providers must be an array of strings.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.providers"));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            };
+            for (idx, item) in items.iter().enumerate() {
+                let Some(name) = item.as_str() else {
+                    let mut res = self.validation_failure(
+                        tool,
+                        started_at,
+                        "provider.health.providers items must be strings.",
+                    );
+                    if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                        ev.insert("inputPath".to_string(), json!(format!("$.providers[{idx}]")));
+                        ev.insert("dispatched".to_string(), json!(false));
+                        ev.insert("verified".to_string(), json!(false));
+                    }
+                    return res;
+                };
+                requested.push(name.to_string());
+            }
+        }
 
         let mut providers = JsonObject::new();
         let all_statuses = [
@@ -356,41 +390,83 @@ impl Runtime {
                         && (1_000.0..=1_800_000.0).contains(number)
                 });
                 let Some(ttl) = ttl else {
-                    let mut failure = self.validation_failure(
-                        tool, started_at, "observe.start.ttlMs must be an integer between 1000 and 1800000.",
+                    return self.observe_start_validation_failure(
+                        tool,
+                        started_at,
+                        "$.ttlMs",
+                        "observe.start.ttlMs must be an integer between 1000 and 1800000.",
                     );
-                    if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
-                        evidence.insert("inputPath".to_string(), json!("$.ttlMs"));
-                        evidence.insert("sessionStored".to_string(), json!(false));
-                        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
-                        evidence.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
-                        screenshot::mark_capture_not_attempted(evidence);
-                        evidence.insert("dispatched".to_string(), json!(false));
-                        evidence.insert("verified".to_string(), json!(false));
-                    }
-                    return failure;
                 };
                 ttl as i64
             }
         };
-        let include_window_summary = args
-            .get("includeWindowSummary")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let mut hints = args
-            .get("hints")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let include_uia_events = args.get("includeUiaEvents").and_then(Value::as_bool).unwrap_or(false);
-        let uia_hash = args.get("windowHandleHash").and_then(Value::as_str)
-            .map(str::trim).filter(|hash| !hash.is_empty())
-            .or_else(|| hints.get("windowHandleHash").and_then(Value::as_str)
-                .map(str::trim).filter(|hash| !hash.is_empty()))
-            .map(str::to_string);
+        let include_window_summary = match args.get("includeWindowSummary") {
+            None => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.includeWindowSummary",
+                    "observe.start.includeWindowSummary must be a boolean.",
+                );
+            }
+        };
+        let include_uia_events = match args.get("includeUiaEvents") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.includeUiaEvents",
+                    "observe.start.includeUiaEvents must be a boolean.",
+                );
+            }
+        };
+        let mut hints = match args.get("hints") {
+            None => JsonObject::new(),
+            Some(Value::Object(obj)) => obj.clone(),
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.hints",
+                    "observe.start.hints must be an object.",
+                );
+            }
+        };
+        let direct_hash = match args.get("windowHandleHash") {
+            None => None,
+            Some(Value::String(raw)) => Some(raw.trim()).filter(|h| !h.is_empty()).map(str::to_string),
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.windowHandleHash",
+                    "observe.start.windowHandleHash must be a string.",
+                );
+            }
+        };
+        let hint_hash = match hints.get("windowHandleHash") {
+            None => None,
+            Some(Value::String(raw)) => Some(raw.trim()).filter(|h| !h.is_empty()).map(str::to_string),
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.hints.windowHandleHash",
+                    "observe.start.hints.windowHandleHash must be a string.",
+                );
+            }
+        };
+        let uia_hash = direct_hash.or(hint_hash);
         if include_uia_events && uia_hash.is_none() {
-            return self.validation_failure(
-                tool, started_at, "observe.start(includeUiaEvents=true) requires windowHandleHash.",
+            return self.observe_start_validation_failure(
+                tool,
+                started_at,
+                "$.windowHandleHash",
+                "observe.start(includeUiaEvents=true) requires windowHandleHash.",
             );
         }
         if let Some(hash) = &uia_hash {
@@ -546,6 +622,26 @@ impl Runtime {
         success(tool, started_at, data, evidence)
     }
 
+    fn observe_start_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &str,
+        message: &str,
+    ) -> JsonObject {
+        let mut failure = self.validation_failure(tool, started_at, message);
+        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(input_path));
+            evidence.insert("sessionStored".to_string(), json!(false));
+            evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+            evidence.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
+            screenshot::mark_capture_not_attempted(evidence);
+            evidence.insert("dispatched".to_string(), json!(false));
+            evidence.insert("verified".to_string(), json!(false));
+        }
+        failure
+    }
+
     fn drain_native_events(&self, session: ObservationSession) -> Result<NativeObservation, crate::providers::ProviderError> {
         let Some(subscription) = &session.native_uia else {
             return Ok(NativeObservation { session, events: Vec::new(), status: None });
@@ -600,20 +696,53 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let refresh = args
-            .get("refresh")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let include_frame_diff = args
-            .get("includeFrameDiff")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let explicit_watch_hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
+        let session_id = match args.get("sessionId") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.sessionId",
+                    "observe.snapshot requires a non-empty string sessionId.",
+                );
+            }
+        };
+        let refresh = match args.get("refresh") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.refresh",
+                    "observe.snapshot.refresh must be a boolean.",
+                );
+            }
+        };
+        let include_frame_diff = match args.get("includeFrameDiff") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.includeFrameDiff",
+                    "observe.snapshot.includeFrameDiff must be a boolean.",
+                );
+            }
+        };
+        let explicit_watch_hash = match args.get("windowHandleHash") {
+            None => None,
+            Some(Value::String(raw)) => Some(raw.trim()).filter(|s| !s.is_empty()).map(ToString::to_string),
+            Some(_) => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.windowHandleHash",
+                    "observe.snapshot.windowHandleHash must be a string.",
+                );
+            }
+        };
 
         let mut delta_events: Vec<JsonObject> = Vec::new();
         let mut prepared_frame = None;
@@ -628,8 +757,11 @@ impl Runtime {
                     .get("windowHandleHash").and_then(Value::as_str)
                     .filter(|hash| !hash.trim().is_empty()).map(|hash| hash.trim().to_string()));
                 let Some(watch_hash) = watch_hash else {
-                    return self.validation_failure(
-                        tool, started_at, "includeFrameDiff requires windowHandleHash or a session window hint.",
+                    return self.observe_read_validation_failure(
+                        tool,
+                        started_at,
+                        "$.windowHandleHash",
+                        "includeFrameDiff requires windowHandleHash or a session window hint.",
                     );
                 };
                 Some(watch_hash)
@@ -823,11 +955,29 @@ impl Runtime {
             Ok(value) => value,
             Err(failure) => return failure,
         };
-        let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let refresh = args
-            .get("refresh")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let session_id = match args.get("sessionId") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.sessionId",
+                    "observe.events requires a non-empty string sessionId.",
+                );
+            }
+        };
+        let refresh = match args.get("refresh") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return self.observe_read_validation_failure(
+                    tool,
+                    started_at,
+                    "$.refresh",
+                    "observe.events.refresh must be a boolean.",
+                );
+            }
+        };
         let mut refresh_applied = false;
         let session = if refresh {
             if self.live_session(session_id).is_none() {
@@ -941,23 +1091,51 @@ impl Runtime {
         if let Some(number) = parsed {
             return Ok(number);
         }
-        let mut failure = self.validation_failure(
-            tool, started_at,
+        Err(self.observe_read_validation_failure(
+            tool,
+            started_at,
+            &format!("$.{name}"),
             &format!("observe.events.{name} must be an integer between {} and {}.", range.start(), range.end()),
-        );
+        ))
+    }
+
+    fn observe_read_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &str,
+        message: &str,
+    ) -> JsonObject {
+        let mut failure = self.validation_failure(tool, started_at, message);
         if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
-            evidence.insert("inputPath".to_string(), json!(format!("$.{name}")));
+            evidence.insert("inputPath".to_string(), json!(input_path));
             evidence.insert("windowRefreshApplied".to_string(), json!(false));
             evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
             screenshot::mark_capture_not_attempted(evidence);
             evidence.insert("dispatched".to_string(), json!(false));
             evidence.insert("verified".to_string(), json!(false));
         }
-        Err(failure)
+        failure
     }
 
     pub(super) fn observe_stop(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let session_id = args.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let session_id = match args.get("sessionId") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+            _ => {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    "observe.stop requires a non-empty string sessionId.",
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.sessionId"));
+                    ev.insert("releasedBuffers".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         let native = self.live_session(session_id).and_then(|session| session.native_uia);
         let before = window::SessionSnapshot::capture();
         let native_before = native.as_ref().map(uia_events::NativeSubscription::status);
@@ -1038,6 +1216,28 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "condition"
+                    | "sessionId"
+                    | "windowHandleHash"
+                    | "query"
+                    | "timeoutMs"
+                    | "intervalMs"
+                    | "eventFallbackMs"
+                    | "minChangeRatio"
+                    | "channelThreshold"
+            ) {
+                return self.wait_validation_failure(
+                    tool,
+                    started_at,
+                    &format!("$.{key}"),
+                    "wait_argument_invalid",
+                    &format!("Unsupported observe.waitFor field '{key}'."),
+                );
+            }
+        }
         let condition = args
             .get("condition")
             .and_then(Value::as_str)
@@ -1055,9 +1255,11 @@ impl Runtime {
                 | "window_present"
                 | "window_absent"
         ) {
-            return self.validation_failure(
+            return self.wait_validation_failure(
                 tool,
                 started_at,
+                "$.condition",
+                "wait_condition_invalid",
                 "observe.waitFor requires a valid condition.",
             );
         }
@@ -1079,18 +1281,59 @@ impl Runtime {
             Err(failure) => return failure,
         };
 
-        let mut query = args
-            .get("query")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(hash) = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            && !query.contains_key("windowHandleHash")
-        {
-            query.insert("windowHandleHash".to_string(), json!(hash));
+        let mut query = match args.get("query") {
+            None => JsonObject::new(),
+            Some(Value::Object(obj)) => obj.clone(),
+            Some(_) => {
+                return self.wait_validation_failure(
+                    tool,
+                    started_at,
+                    "$.query",
+                    "wait_query_invalid",
+                    "observe.waitFor.query must be an object.",
+                );
+            }
+        };
+        if let Some(hash_val) = args.get("windowHandleHash") {
+            let Some(trimmed) = hash_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return self.wait_validation_failure(
+                    tool,
+                    started_at,
+                    "$.windowHandleHash",
+                    "wait_window_handle_hash_invalid",
+                    "observe.waitFor.windowHandleHash must be a non-empty string when provided.",
+                );
+            };
+            if let Some(existing) = query.get("windowHandleHash") {
+                let Some(existing_trimmed) = existing
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return self.wait_validation_failure(
+                        tool,
+                        started_at,
+                        "$.query.windowHandleHash",
+                        "wait_window_handle_hash_invalid",
+                        "observe.waitFor query.windowHandleHash must be a non-empty string when provided.",
+                    );
+                };
+                if !existing_trimmed.eq_ignore_ascii_case(trimmed) {
+                    return self.wait_validation_failure(
+                        tool,
+                        started_at,
+                        "$.windowHandleHash",
+                        "wait_window_handle_hash_conflict",
+                        "observe.waitFor.windowHandleHash conflicts with query.windowHandleHash.",
+                    );
+                }
+            } else {
+                query.insert("windowHandleHash".to_string(), json!(trimmed));
+            }
         }
         let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {
             Ok(pacer) => pacer,
@@ -1103,6 +1346,40 @@ impl Runtime {
         );
         pacer.attach(&mut result);
         result
+    }
+
+    fn wait_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &str,
+        degraded_reason: &str,
+        message: &str,
+    ) -> JsonObject {
+        let mut failure = self.validation_failure(tool, started_at, message);
+        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!(input_path));
+            evidence.insert("route".to_string(), json!("none"));
+            evidence.insert("degradedReason".to_string(), json!(degraded_reason));
+            screenshot::mark_capture_not_attempted(evidence);
+            for key in [
+                "minimizedWakeAttempted",
+                "minimizedWakeApplied",
+                "dispatched",
+                "observationCompleted",
+                "matched",
+                "conditionVerified",
+                "verified",
+                "intrusiveFallbackRequired",
+            ] {
+                evidence.insert(key.to_string(), json!(false));
+            }
+            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+            evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        }
+        failure
     }
 
     fn wait_integer_argument(
@@ -1118,20 +1395,12 @@ impl Runtime {
         if let Some(number) = number {
             return Ok(number as u64);
         }
-        let mut failure = self.validation_failure(
+        Err(self.wait_validation_failure(
             tool, started_at,
+            &format!("$.{name}"),
+            "wait_integer_argument_invalid",
             &format!("observe.waitFor.{name} must be an integer between {} and {}.", range.start(), range.end()),
-        );
-        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
-            evidence.insert("inputPath".to_string(), json!(format!("$.{name}")));
-            screenshot::mark_capture_not_attempted(evidence);
-            evidence.insert("dispatched".to_string(), json!(false));
-            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-            evidence.insert("conditionVerified".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
-        }
-        Err(failure)
+        ))
     }
 
     fn wait_min_change_ratio(
@@ -1143,28 +1412,12 @@ impl Runtime {
         if let Some(ratio) = value.as_f64().filter(|ratio| (0.0001..=1.0).contains(ratio)) {
             return Ok(ratio);
         }
-        let mut failure = self.validation_failure(
+        Err(self.wait_validation_failure(
             tool, started_at,
+            "$.minChangeRatio",
+            "wait_min_change_ratio_invalid",
             "observe.waitFor.minChangeRatio must be a number between 0.0001 and 1.0.",
-        );
-        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
-            evidence.insert("inputPath".to_string(), json!("$.minChangeRatio"));
-            evidence.insert("route".to_string(), json!("none"));
-            evidence.insert("degradedReason".to_string(), json!("wait_min_change_ratio_invalid"));
-            screenshot::mark_capture_not_attempted(evidence);
-            for key in [
-                "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
-                "observationCompleted", "matched", "conditionVerified", "verified",
-                "intrusiveFallbackRequired",
-            ] {
-                evidence.insert(key.to_string(), json!(false));
-            }
-            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-            evidence.insert("visualChangeObserved".to_string(), Value::Null);
-            evidence.insert("observationStatus".to_string(), json!("unavailable"));
-        }
-        Err(failure)
+        ))
     }
 
     fn wait_pacer(
@@ -1176,19 +1429,33 @@ impl Runtime {
             return Ok(pacer);
         };
         let Some(session_id) = session_argument.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
-            return Err(self.validation_failure(tool, started_at, "Native wait requires a nonempty sessionId."));
+            return Err(self.wait_validation_failure(
+                tool,
+                started_at,
+                "$.sessionId",
+                "wait_session_id_invalid",
+                "Native wait requires a nonempty sessionId.",
+            ));
         };
         if !matches!(condition, "uia_present" | "uia_absent") {
-            return Err(self.validation_failure(
-                tool, started_at, "sessionId selects native UIA waiting and supports only uia_present/uia_absent.",
+            return Err(self.wait_validation_failure(
+                tool,
+                started_at,
+                "$.sessionId",
+                "wait_session_condition_unsupported",
+                "sessionId selects native UIA waiting and supports only uia_present/uia_absent.",
             ));
         }
         let fallback_ms = self.wait_integer_argument(
             tool, started_at, args, "eventFallbackMs", 2000, 50..=10000,
         )?;
         if fallback_ms < interval_ms {
-            return Err(self.validation_failure(
-                tool, started_at, "eventFallbackMs must be at least intervalMs for native UIA waiting.",
+            return Err(self.wait_validation_failure(
+                tool,
+                started_at,
+                "$.eventFallbackMs",
+                "wait_event_fallback_below_interval",
+                "eventFallbackMs must be at least intervalMs for native UIA waiting.",
             ));
         }
         let Some(session) = self.live_session(session_id) else {
@@ -1208,16 +1475,26 @@ impl Runtime {
         };
         let status = subscription.status();
         let hash = status.get("windowHandleHash").and_then(Value::as_str).unwrap_or("");
-        if query.get("windowHandleHash").is_some_and(|selected| !selected.is_string()) {
-            return Err(self.validation_failure(
-                tool, started_at, "The native wait query's windowHandleHash must be a string.",
+        if let Some(selected) = query.get("windowHandleHash")
+            && selected.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        {
+            return Err(self.wait_validation_failure(
+                tool,
+                started_at,
+                "$.query.windowHandleHash",
+                "wait_window_handle_hash_invalid",
+                "The native wait query's windowHandleHash must be a non-empty string.",
             ));
         }
         let selected_hash = query.get("windowHandleHash").and_then(Value::as_str)
             .map(str::trim).filter(|hash| !hash.is_empty());
         if selected_hash.is_some_and(|selected| !selected.eq_ignore_ascii_case(hash)) {
-            return Err(self.validation_failure(
-                tool, started_at, "The wait query must use the native observation session's target window.",
+            return Err(self.wait_validation_failure(
+                tool,
+                started_at,
+                "$.query.windowHandleHash",
+                "wait_session_window_mismatch",
+                "The wait query must use the native observation session's target window.",
             ));
         }
         let hash = hash.to_string();
@@ -1246,9 +1523,11 @@ impl Runtime {
 
         if condition == "frame_changed" {
             if window_hash.is_empty() {
-                return self.validation_failure(
+                return self.wait_validation_failure(
                     tool,
                     started_at,
+                    "$.windowHandleHash",
+                    "wait_window_handle_hash_missing",
                     "observe.waitFor(condition=frame_changed) requires windowHandleHash.",
                 );
             }
@@ -1477,11 +1756,54 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("inspect")
-            .trim();
+        self.window_isolation_with_discover(
+            tool,
+            started_at,
+            args,
+            dom::discover_loopback_cdp_endpoints,
+        )
+    }
+
+    fn window_isolation_validation_failure(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        input_path: &str,
+        message: &str,
+    ) -> JsonObject {
+        let mut res = self.validation_failure(tool, started_at, message);
+        if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+            ev.insert("inputPath".to_string(), json!(input_path));
+            ev.insert("route".to_string(), json!("none"));
+            ev.insert("cdpDiscoveryAttempted".to_string(), json!(false));
+            ev.insert("dispatched".to_string(), json!(false));
+            ev.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            ev.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            ev.insert("minimizedWakeAttempted".to_string(), json!(false));
+            ev.insert("verified".to_string(), json!(false));
+        }
+        res
+    }
+
+    fn window_isolation_with_discover(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        discover_cdp: impl FnOnce(&[u16], Duration) -> Vec<JsonObject>,
+    ) -> JsonObject {
+        let action = match args.get("action") {
+            None => "inspect",
+            Some(Value::String(raw)) => raw.trim(),
+            Some(_) => {
+                return self.window_isolation_validation_failure(
+                    tool,
+                    started_at,
+                    "$.action",
+                    "window.isolation action must be inspect, capability_matrix, discover_cdp, or move_to_desktop.",
+                );
+            }
+        };
 
         match action {
             "capability_matrix" => {
@@ -1497,37 +1819,74 @@ impl Runtime {
                 success(tool, started_at, data, ev)
             }
             "discover_cdp" => {
-                let timeout_ms = args
-                    .get("timeoutMs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(150)
-                    .clamp(50, 2000);
-                let ports: Vec<u16> = args
-                    .get("cdpPorts")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_u64)
-                            .filter_map(|p| u16::try_from(p).ok())
-                            .filter(|&p| p > 0)
-                            .take(16)
-                            .collect()
-                    })
-                    .filter(|v: &Vec<u16>| !v.is_empty())
-                    .unwrap_or_else(|| vec![9222, 9223, 9229, 9333]);
-                let endpoints = dom::discover_loopback_cdp_endpoints(
+                let timeout_ms = match args.get("timeoutMs") {
+                    None => 150u64,
+                    Some(value) => {
+                        let Some(parsed) = crate::plan::integral_json_i64(value, 50..=2000) else {
+                            return self.window_isolation_validation_failure(
+                                tool,
+                                started_at,
+                                "$.timeoutMs",
+                                "window.isolation.timeoutMs must be an integer between 50 and 2000.",
+                            );
+                        };
+                        parsed as u64
+                    }
+                };
+                let ports: Vec<u16> = match args.get("cdpPorts") {
+                    None => vec![9222, 9223, 9229, 9333],
+                    Some(Value::Array(arr)) => {
+                        if arr.len() > 16 {
+                            return self.window_isolation_validation_failure(
+                                tool,
+                                started_at,
+                                "$.cdpPorts",
+                                "window.isolation.cdpPorts must contain at most 16 ports.",
+                            );
+                        }
+                        let mut parsed_ports = Vec::with_capacity(arr.len());
+                        for (idx, item) in arr.iter().enumerate() {
+                            let Some(port) = crate::plan::integral_json_i64(item, 1..=65535) else {
+                                return self.window_isolation_validation_failure(
+                                    tool,
+                                    started_at,
+                                    &format!("$.cdpPorts[{idx}]"),
+                                    "window.isolation.cdpPorts items must be integers between 1 and 65535.",
+                                );
+                            };
+                            parsed_ports.push(port as u16);
+                        }
+                        if parsed_ports.is_empty() {
+                            vec![9222, 9223, 9229, 9333]
+                        } else {
+                            parsed_ports
+                        }
+                    }
+                    Some(_) => {
+                        return self.window_isolation_validation_failure(
+                            tool,
+                            started_at,
+                            "$.cdpPorts",
+                            "window.isolation.cdpPorts must be an array of integers between 1 and 65535.",
+                        );
+                    }
+                };
+                let endpoints = discover_cdp(
                     &ports,
                     Duration::from_millis(timeout_ms),
                 );
                 let mut data = JsonObject::new();
                 data.insert("action".to_string(), json!("discover_cdp"));
                 data.insert("probedPorts".to_string(), json!(ports));
+                data.insert("timeoutMs".to_string(), json!(timeout_ms));
                 data.insert("count".to_string(), json!(endpoints.len()));
                 data.insert(
                     "endpoints".to_string(),
                     Value::Array(endpoints.into_iter().map(Value::Object).collect()),
                 );
                 let mut ev = JsonObject::new();
+                ev.insert("cdpDiscoveryAttempted".to_string(), json!(true));
+                ev.insert("timeoutMs".to_string(), json!(timeout_ms));
                 ev.insert("loopbackOnly".to_string(), json!(true));
                 ev.insert("backgroundSafe".to_string(), json!(true));
                 ev.insert("nonIntrusive".to_string(), json!(true));
@@ -1535,10 +1894,18 @@ impl Runtime {
                 success(tool, started_at, data, ev)
             }
             "inspect" => {
-                let window_hash = args
-                    .get("windowHandleHash")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
+                let window_hash = match args.get("windowHandleHash") {
+                    None => None,
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim()),
+                    Some(_) => {
+                        return self.window_isolation_validation_failure(
+                            tool,
+                            started_at,
+                            "$.windowHandleHash",
+                            "window.isolation.windowHandleHash must be a non-empty string when provided.",
+                        );
+                    }
+                };
                 match window::window_isolation_inspect(window_hash) {
                     Ok(mut data) => {
                         data.insert("action".to_string(), json!("inspect"));
@@ -1559,22 +1926,26 @@ impl Runtime {
                 let Some(window_hash) = args
                     .get("windowHandleHash")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 else {
-                    return self.validation_failure(
+                    return self.window_isolation_validation_failure(
                         tool,
                         started_at,
+                        "$.windowHandleHash",
                         "window.isolation(action=move_to_desktop) requires windowHandleHash.",
                     );
                 };
                 let Some(desktop_id) = args
                     .get("desktopId")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 else {
-                    return self.validation_failure(
+                    return self.window_isolation_validation_failure(
                         tool,
                         started_at,
+                        "$.desktopId",
                         "window.isolation(action=move_to_desktop) requires desktopId.",
                     );
                 };
@@ -1594,9 +1965,10 @@ impl Runtime {
                     ),
                 }
             }
-            _ => self.validation_failure(
+            _ => self.window_isolation_validation_failure(
                 tool,
                 started_at,
+                "$.action",
                 "window.isolation action must be inspect, capability_matrix, discover_cdp, or move_to_desktop.",
             ),
         }
@@ -1919,13 +2291,39 @@ fn evaluate_presence_observation(
 
 fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
     let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
-    if !selector_keys.iter().any(|key| query.contains_key(*key))
-        || selector_keys.iter().any(|key| query.get(*key).is_some_and(|value|
-            value.as_str().is_none_or(|value| value.trim().is_empty())))
-    {
-        return Err(crate::providers::ProviderError::new(
-            "validation_failed", "Window conditions require a non-empty window selector.", JsonObject::new(),
-        ));
+    let window_validation_err = |input_path: &str, message: &str| {
+        let mut payload = JsonObject::new();
+        payload.insert("ok".to_string(), json!(false));
+        payload.insert("code".to_string(), json!("validation_failed"));
+        payload.insert("route".to_string(), json!("none"));
+        payload.insert("inputPath".to_string(), json!(input_path));
+        payload.insert("degradedReason".to_string(), json!("window_selector_invalid"));
+        screenshot::mark_capture_not_attempted(&mut payload);
+        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+        payload.insert("minimizedWakeApplied".to_string(), json!(false));
+        payload.insert("observationCompleted".to_string(), json!(false));
+        payload.insert("observationStatus".to_string(), json!("unavailable"));
+        payload.insert("dispatched".to_string(), json!(false));
+        payload.insert("verified".to_string(), json!(false));
+        payload.insert("visualChangeObserved".to_string(), Value::Null);
+        Err(crate::providers::ProviderError::new(
+            "validation_failed",
+            message,
+            payload,
+        ))
+    };
+    if !selector_keys.iter().any(|key| query.contains_key(*key)) {
+        return window_validation_err("$.query", "Window conditions require a non-empty window selector.");
+    }
+    for key in selector_keys {
+        if let Some(value) = query.get(key)
+            && value.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        {
+            return window_validation_err(
+                &format!("$.query.{key}"),
+                &format!("Window query.{key} must be a non-empty string."),
+            );
+        }
     }
     let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
     let list = match &target_hash {
@@ -3796,6 +4194,86 @@ mod tests {
         assert_eq!(unchanged["afterCapture"]["captureFrameByteCount"], json!(4));
     }
 
+    #[test]
+    fn window_isolation_discover_cdp_preserves_integral_floats_and_rejects_invalid_ports_and_timeouts() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.isolation").unwrap();
+        for (args, expected_ports, expected_timeout) in [
+            (
+                json!({ "action": "discover_cdp" }),
+                vec![9222u16, 9223, 9229, 9333],
+                150u64,
+            ),
+            (
+                json!({ "action": "discover_cdp", "cdpPorts": [], "timeoutMs": 50.0 }),
+                vec![9222, 9223, 9229, 9333],
+                50,
+            ),
+            (
+                json!({ "action": "discover_cdp", "cdpPorts": [9222.0, 65535], "timeoutMs": 2000.0 }),
+                vec![9222, 65535],
+                2000,
+            ),
+        ] {
+            let res = runtime.window_isolation_with_discover(
+                &tool,
+                now_ms(),
+                args.as_object().unwrap(),
+                |ports, timeout| {
+                    assert_eq!(ports, expected_ports.as_slice(), "{args}");
+                    assert_eq!(timeout, Duration::from_millis(expected_timeout), "{args}");
+                    Vec::new()
+                },
+            );
+            assert_eq!(res["ok"], json!(true), "{args}");
+            assert_eq!(res["data"]["probedPorts"], json!(expected_ports));
+            assert_eq!(res["data"]["timeoutMs"], json!(expected_timeout));
+            assert_eq!(res["evidence"]["cdpDiscoveryAttempted"], json!(true));
+            assert_eq!(res["evidence"]["timeoutMs"], json!(expected_timeout));
+        }
+
+        for (args, expected_path) in [
+            (json!({ "action": 123 }), "$.action"),
+            (json!({ "action": "unknown" }), "$.action"),
+            (json!({ "action": "inspect", "windowHandleHash": 42 }), "$.windowHandleHash"),
+            (json!({ "action": "inspect", "windowHandleHash": "   " }), "$.windowHandleHash"),
+            (json!({ "action": "discover_cdp", "timeoutMs": 49 }), "$.timeoutMs"),
+            (json!({ "action": "discover_cdp", "timeoutMs": 2001 }), "$.timeoutMs"),
+            (json!({ "action": "discover_cdp", "timeoutMs": 100.5 }), "$.timeoutMs"),
+            (json!({ "action": "discover_cdp", "cdpPorts": "9222" }), "$.cdpPorts"),
+            (json!({ "action": "discover_cdp", "cdpPorts": [0] }), "$.cdpPorts[0]"),
+            (json!({ "action": "discover_cdp", "cdpPorts": [65536] }), "$.cdpPorts[0]"),
+            (json!({ "action": "discover_cdp", "cdpPorts": [9222, 9223.5] }), "$.cdpPorts[1]"),
+            (
+                json!({
+                    "action": "discover_cdp",
+                    "cdpPorts": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+                }),
+                "$.cdpPorts",
+            ),
+            (json!({ "action": "move_to_desktop" }), "$.windowHandleHash"),
+            (json!({ "action": "move_to_desktop", "windowHandleHash": "abc" }), "$.desktopId"),
+        ] {
+            let called = std::cell::Cell::new(false);
+            let res = runtime.window_isolation_with_discover(
+                &tool,
+                now_ms(),
+                args.as_object().unwrap(),
+                |_, _| {
+                    called.set(true);
+                    Vec::new()
+                },
+            );
+            assert!(!called.get(), "{args}");
+            assert_eq!(res["ok"], json!(false), "{args}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["cdpDiscoveryAttempted"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn unavailable_window_enumeration_preserves_session_state_and_returns_failure() {
@@ -3813,5 +4291,130 @@ mod tests {
         }
         let start = runtime.run_tool("observe.start", &json!({}));
         assert_eq!(start["error"]["code"], json!("provider_unavailable"));
+    }
+
+    #[test]
+    fn capabilities_provider_health_and_observe_session_tools_reject_malformed_inputs_before_side_effects() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+
+        let bad_caps = runtime.run_tool("capabilities.list", &json!({ "includeHidden": "true" }));
+        assert_eq!(bad_caps["error"]["code"], json!("validation_failed"));
+        assert_eq!(bad_caps["evidence"]["inputPath"], json!("$.includeHidden"));
+        assert_eq!(bad_caps["evidence"]["dispatched"], json!(false));
+        assert_eq!(bad_caps["evidence"]["verified"], json!(false));
+
+        for (args, expected_path) in [
+            (json!({ "providers": "core" }), "$.providers"),
+            (json!({ "providers": [123] }), "$.providers[0]"),
+            (json!({ "providers": ["core", false] }), "$.providers[1]"),
+        ] {
+            let res = runtime.run_tool("provider.health", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+        let filtered = runtime.run_tool("provider.health", &json!({ "providers": ["core"] }));
+        assert_eq!(filtered["ok"], json!(true));
+        assert_eq!(filtered["data"]["providers"].as_object().unwrap().len(), 1);
+
+        for (args, expected_path) in [
+            (
+                json!({ "ttlMs": 999, "includeWindowSummary": "false" }),
+                "$.ttlMs",
+            ),
+            (
+                json!({ "includeWindowSummary": "false" }),
+                "$.includeWindowSummary",
+            ),
+            (
+                json!({ "includeWindowSummary": false, "includeUiaEvents": "true" }),
+                "$.includeUiaEvents",
+            ),
+            (
+                json!({ "includeWindowSummary": false, "hints": [] }),
+                "$.hints",
+            ),
+            (
+                json!({ "includeWindowSummary": false, "windowHandleHash": 12 }),
+                "$.windowHandleHash",
+            ),
+            (
+                json!({ "includeWindowSummary": false, "hints": { "windowHandleHash": true } }),
+                "$.hints.windowHandleHash",
+            ),
+            (
+                json!({ "includeWindowSummary": false, "includeUiaEvents": true }),
+                "$.windowHandleHash",
+            ),
+        ] {
+            let res = runtime.run_tool("observe.start", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["sessionStored"], json!(false));
+            assert_eq!(res["evidence"]["windowEnumerationAttempted"], json!(false));
+            assert_eq!(res["evidence"]["nativeUiaSubscriptionAttempted"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+
+        for (tool_name, args, expected_path) in [
+            ("observe.snapshot", json!({}), "$.sessionId"),
+            ("observe.snapshot", json!({ "sessionId": "  " }), "$.sessionId"),
+            ("observe.snapshot", json!({ "sessionId": 10 }), "$.sessionId"),
+            ("observe.snapshot", json!({ "sessionId": "s1", "refresh": "true" }), "$.refresh"),
+            ("observe.snapshot", json!({ "sessionId": "s1", "includeFrameDiff": 1 }), "$.includeFrameDiff"),
+            ("observe.snapshot", json!({ "sessionId": "s1", "windowHandleHash": false }), "$.windowHandleHash"),
+            ("observe.events", json!({}), "$.sessionId"),
+            ("observe.events", json!({ "sessionId": " " }), "$.sessionId"),
+            ("observe.events", json!({ "sessionId": "s1", "refresh": "false" }), "$.refresh"),
+            ("observe.stop", json!({}), "$.sessionId"),
+            ("observe.stop", json!({ "sessionId": "" }), "$.sessionId"),
+            ("observe.stop", json!({ "sessionId": 5 }), "$.sessionId"),
+        ] {
+            let res = runtime.run_tool(tool_name, &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{tool_name}: {args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{tool_name}: {args}");
+            assert_eq!(res["evidence"]["dispatched"], json!(false), "{tool_name}: {args}");
+            assert_eq!(res["evidence"]["verified"], json!(false), "{tool_name}: {args}");
+        }
+
+        for (bad_wait, expected_path) in [
+            (json!({ "condition": "window_present", "unexpected": 1 }), "$.unexpected"),
+            (json!({ "condition": "unknown_cond" }), "$.condition"),
+            (json!({ "condition": "window_present", "query": "bad" }), "$.query"),
+            (json!({ "condition": "window_present", "windowHandleHash": 123 }), "$.windowHandleHash"),
+            (json!({ "condition": "window_present", "windowHandleHash": "   " }), "$.windowHandleHash"),
+            (
+                json!({
+                    "condition": "window_present",
+                    "windowHandleHash": "h1",
+                    "query": { "windowHandleHash": "h2" }
+                }),
+                "$.windowHandleHash",
+            ),
+            (json!({ "condition": "frame_changed" }), "$.windowHandleHash"),
+            (json!({ "condition": "window_present", "query": {} }), "$.query"),
+            (
+                json!({ "condition": "window_absent", "query": { "titleContains": 123 } }),
+                "$.query.titleContains",
+            ),
+            (
+                json!({ "condition": "window_absent", "query": { "processName": "   " } }),
+                "$.query.processName",
+            ),
+        ] {
+            let res = runtime.run_tool("observe.waitFor", &bad_wait);
+            assert_eq!(res["ok"], json!(false), "{bad_wait}: {res:?}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_wait}: {res:?}");
+            let ev = &res["evidence"];
+            assert_eq!(ev["inputPath"], json!(expected_path), "{bad_wait}: {ev}");
+            assert_eq!(ev["captureAttempted"], json!(false), "{bad_wait}");
+            assert_eq!(ev["dispatched"], json!(false), "{bad_wait}");
+            assert_eq!(ev["matched"], json!(false), "{bad_wait}");
+            assert_eq!(ev["conditionVerified"], json!(false), "{bad_wait}");
+            assert_eq!(ev["verified"], json!(false), "{bad_wait}");
+        }
     }
 }

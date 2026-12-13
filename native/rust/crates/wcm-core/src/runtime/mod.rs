@@ -281,7 +281,6 @@ impl Runtime {
 
     pub fn run_tool(&self, name: &str, raw_args: &Value) -> JsonObject {
         let started_at = now_ms();
-        let args = strip_response_control_args(raw_args);
         let Some(tool) = tool_by_name(name) else {
             let unknown = unknown_tool();
             let mut ev = JsonObject::new();
@@ -346,6 +345,43 @@ impl Runtime {
                 ev,
                 true,
             );
+        }
+        if !raw_args.is_object() && !raw_args.is_null() {
+            let mut res = self.validation_failure(
+                &tool,
+                started_at,
+                &format!("{name} requires a JSON object arguments payload."),
+            );
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!("$"));
+                populate_pre_dispatch_validation_evidence(&tool, raw_args, "$", ev);
+            }
+            return res;
+        }
+        let args = strip_response_control_args(raw_args);
+        if !matches!(
+            name,
+            "target.resolve"
+                | "action.interact"
+                | "observe.waitFor"
+                | "dom.find"
+                | "isolation.session"
+                | "automation.step"
+                | "workflow.run"
+        ) && let Some(allowed) = tool.input_schema.get("properties").and_then(Value::as_object)
+            && let Some(unknown_key) = args.keys().find(|key| !allowed.contains_key(*key))
+        {
+            let input_path = format!("$.{unknown_key}");
+            let mut res = self.validation_failure(
+                &tool,
+                started_at,
+                &format!("Unsupported {name} field '{unknown_key}'."),
+            );
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!(input_path));
+                populate_pre_dispatch_validation_evidence(&tool, raw_args, &input_path, ev);
+            }
+            return res;
         }
 
         match name {
@@ -504,6 +540,66 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> Option<JsonObject> {
+        if let Some(ack_val) = args.get("acknowledgeIntrusive")
+            && !ack_val.is_boolean()
+        {
+            let mut res = self.validation_failure(
+                tool,
+                started_at,
+                &format!("{}.acknowledgeIntrusive must be a boolean.", tool.name),
+            );
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!("$.acknowledgeIntrusive"));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return Some(res);
+        }
+        if let Some(reason_val) = args.get("reason")
+            && !reason_val.is_string()
+        {
+            let mut res = self.validation_failure(
+                tool,
+                started_at,
+                &format!("{}.reason must be a string.", tool.name),
+            );
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!("$.reason"));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return Some(res);
+        }
+        if let Some(impacts_val) = args.get("expectedImpact") {
+            let Some(items) = impacts_val.as_array() else {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    &format!("{}.expectedImpact must be an array of strings.", tool.name),
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.expectedImpact"));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return Some(res);
+            };
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_string() {
+                    let mut res = self.validation_failure(
+                        tool,
+                        started_at,
+                        &format!("{}.expectedImpact items must be strings.", tool.name),
+                    );
+                    if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                        ev.insert("inputPath".to_string(), json!(format!("$.expectedImpact[{idx}]")));
+                        ev.insert("dispatched".to_string(), json!(false));
+                        ev.insert("verified".to_string(), json!(false));
+                    }
+                    return Some(res);
+                }
+            }
+        }
         if is_tool_enabled_by_profile(tool, &self.env) {
             return None;
         }
@@ -734,13 +830,213 @@ fn unknown_tool() -> ToolDefinition {
         input_schema: JsonObject::new(),
     }
 }
-fn extract_xy(args: &JsonObject) -> Option<(i32, i32)> {
-    let x = args.get("x").and_then(Value::as_f64)?;
-    let y = args.get("y").and_then(Value::as_f64)?;
-    if !x.is_finite() || !y.is_finite() {
-        return None;
+
+fn populate_pre_dispatch_validation_evidence(
+    tool: &ToolDefinition,
+    raw_args: &Value,
+    input_path: &str,
+    evidence: &mut JsonObject,
+) {
+    evidence.insert("requestedTool".to_string(), json!(tool.name));
+    evidence.insert("dispatched".to_string(), json!(false));
+    evidence.insert("verified".to_string(), json!(false));
+    if matches!(
+        tool.name,
+        "target.resolve" | "observe.waitFor" | "automation.step" | "screenshot.capture"
+    ) {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("captureRoute".to_string(), json!("none"));
+        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        for field in [
+            "templatePngReadAttempted",
+            "templatePngDecodeAttempted",
+            "templatePngValidationAttempted",
+            "captureAttempted",
+            "captureProduced",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "printWindowFallbackAttempted",
+            "captureReliable",
+            "minimizedWakeAttempted",
+            "minimizedWakeApplied",
+            "observationCompleted",
+            "intrusiveFallbackRequired",
+        ] {
+            evidence.insert(field.to_string(), json!(false));
+        }
+        if tool.name == "observe.waitFor" {
+            evidence.insert("matched".to_string(), json!(false));
+            evidence.insert("conditionVerified".to_string(), json!(false));
+        }
     }
-    Some((x.trunc() as i32, y.trunc() as i32))
+    if tool.name == "action.interact" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("partialDispatchPossible".to_string(), json!(false));
+        evidence.insert("fallbackAttempted".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
+    if matches!(
+        tool.name,
+        "action.click" | "action.scroll" | "action.setValue" | "action.select"
+    ) {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("partialDispatchPossible".to_string(), json!(false));
+        evidence.insert("fallbackAttempted".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
+    if tool.name == "observe.start" {
+        evidence.insert("sessionStored".to_string(), json!(false));
+        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+        evidence.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+    }
+    if matches!(tool.name, "observe.snapshot" | "observe.events") {
+        evidence.insert("windowRefreshApplied".to_string(), json!(false));
+        evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+    }
+    if tool.name == "observe.stop" {
+        evidence.insert("releasedBuffers".to_string(), json!(false));
+    }
+    if tool.name == "target.preview" {
+        evidence.insert("previewOnly".to_string(), json!(true));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+    }
+    if tool.name == "window.list" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
+        evidence.insert("observationCompleted".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
+    if tool.name == "window.isolation" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("cdpDiscoveryAttempted".to_string(), json!(false));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("minimizedWakeAttempted".to_string(), json!(false));
+    }
+    if tool.name == "clipboard.get" {
+        evidence.insert("clipboardReadAttempted".to_string(), json!(false));
+    }
+    if tool.name == "clipboard.set" {
+        evidence.insert("wroteText".to_string(), json!(false));
+    }
+    if tool.name == "window.focus" {
+        evidence.insert("foregroundChanged".to_string(), json!(false));
+    }
+    if tool.name == "window.restore" {
+        evidence.insert("restoreApplied".to_string(), json!(false));
+    }
+    if matches!(tool.name, "input.type" | "input.key") {
+        evidence.insert("keyboardInput".to_string(), json!(false));
+    }
+    if matches!(tool.name, "pointer.move" | "pointer.click") {
+        let pointer_flag = if tool.name == "pointer.move" {
+            "pointerMoved"
+        } else {
+            "pointerClicked"
+        };
+        evidence.insert(pointer_flag.to_string(), json!(false));
+    }
+    if tool.name == "exec.run" {
+        evidence.insert("processSpawnAttempted".to_string(), json!(false));
+    }
+    if tool.name == "admin.request" {
+        evidence.insert("requestCreated".to_string(), json!(false));
+        evidence.insert("elevated".to_string(), json!(false));
+    }
+    if tool.name == "maa.run" {
+        evidence.insert("pipelineExecuted".to_string(), json!(false));
+    }
+    if tool.name == "dom.find" {
+        evidence.insert("domPageMatched".to_string(), json!(false));
+        evidence.insert("domEvaluateAttempted".to_string(), json!(false));
+        evidence.insert("domEvaluateResultReceived".to_string(), json!(false));
+    }
+    if tool.name == "audit.query" {
+        evidence.insert("auditScanAttempted".to_string(), json!(false));
+    }
+    if tool.name == "workflow.run" {
+        evidence.insert("stepsRun".to_string(), json!(0));
+    }
+    if tool.name == "isolation.session" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("captureRoute".to_string(), json!("none"));
+        for field in [
+            "requestSubmitted",
+            "requestExecutionStarted",
+            "requestExpiredBeforeExecution",
+            "captureAttempted",
+            "captureProduced",
+            "minimizedWakeAttempted",
+            "minimizedWakeApplied",
+            "desktopSwitchAttempted",
+            "systemInputDispatched",
+            "observationCompleted",
+        ] {
+            evidence.insert(field.to_string(), json!(false));
+        }
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("observationStatus".to_string(), json!("unavailable"));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
+    if tool.name == "target.resolve"
+        || (tool.name == "automation.step"
+            && (input_path == "$.resolve" || input_path.starts_with("$.resolve.")))
+    {
+        let resolve_args = if tool.name == "target.resolve" {
+            Some(raw_args)
+        } else {
+            raw_args.get("resolve")
+        };
+        let kind = resolve_args
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        evidence.insert("kind".to_string(), json!(kind));
+        for key in [
+            "resolverAttempted",
+            "targetResolved",
+            "targetStored",
+            "uiaInitializationAttempted",
+            "uiaSearchAttempted",
+            "backgroundSafe",
+        ] {
+            evidence.insert(key.to_string(), json!(false));
+        }
+    }
+}
+fn extract_xy(args: &JsonObject) -> Result<(i32, i32), &'static str> {
+    let coord_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
+    let Some(x) = args
+        .get("x")
+        .and_then(|v| crate::plan::integral_json_i64(v, coord_range.clone()))
+    else {
+        return Err("$.x");
+    };
+    let Some(y) = args
+        .get("y")
+        .and_then(|v| crate::plan::integral_json_i64(v, coord_range))
+    else {
+        return Err("$.y");
+    };
+    Ok((x as i32, y as i32))
 }
 
 #[cfg(test)]
@@ -817,5 +1113,112 @@ mod tests {
         assert!(rt.live_session("newest-short-ttl").is_some());
         assert!(rt.live_session("s:5").is_none());
         assert_eq!(rt.state.read().unwrap().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn run_tool_rejects_non_object_arguments_and_validates_intrusive_envelope_types_in_auto_profiles() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
+        let rt = Runtime::new(env);
+
+        assert_eq!(rt.run_tool("health", &Value::Null)["ok"], json!(true));
+        assert_eq!(rt.run_tool("health", &json!({}))["ok"], json!(true));
+        for bad_raw in [json!(42), json!("bad"), json!(true), json!([1, 2])] {
+            let res = rt.run_tool("health", &bad_raw);
+            assert_eq!(res["ok"], json!(false), "{bad_raw}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{bad_raw}");
+            assert_eq!(res["evidence"]["inputPath"], json!("$"), "{bad_raw}");
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+
+        // Even under system-auto, malformed intrusive envelope fields must fail before provider calls.
+        for (args, expected_path) in [
+            (
+                json!({ "windowHandleHash": "0000000000000000", "acknowledgeIntrusive": "true" }),
+                "$.acknowledgeIntrusive",
+            ),
+            (
+                json!({ "windowHandleHash": "0000000000000000", "reason": 123 }),
+                "$.reason",
+            ),
+            (
+                json!({ "windowHandleHash": "0000000000000000", "expectedImpact": "foregroundChange" }),
+                "$.expectedImpact",
+            ),
+            (
+                json!({ "windowHandleHash": "0000000000000000", "expectedImpact": ["foregroundChange", 7] }),
+                "$.expectedImpact[1]",
+            ),
+        ] {
+            let res = rt.run_tool("window.focus", &args);
+            assert_eq!(res["ok"], json!(false), "{args}");
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+
+        let mut full_env = RuntimeEnv::new();
+        full_env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
+        for tool_def in crate::catalog::tool_catalog() {
+            if let Some(enable_env) = tool_def.enable_env {
+                full_env.insert(enable_env.to_string(), "1".to_string());
+            }
+        }
+        let full_rt = Runtime::new(full_env);
+        for tool_def in crate::catalog::tool_catalog() {
+            let unknown_res = full_rt.run_tool(
+                tool_def.name,
+                &json!({ "__unexpectedTopField": 1, "evidenceLevel": "standard" }),
+            );
+            assert_eq!(unknown_res["ok"], json!(false), "{}", tool_def.name);
+            assert_eq!(
+                unknown_res["error"]["code"],
+                json!("validation_failed"),
+                "{}",
+                tool_def.name
+            );
+            assert_eq!(
+                unknown_res["evidence"]["inputPath"],
+                json!("$.__unexpectedTopField"),
+                "{}",
+                tool_def.name
+            );
+            assert_eq!(
+                unknown_res["evidence"]["dispatched"],
+                json!(false),
+                "{}",
+                tool_def.name
+            );
+            assert_eq!(
+                unknown_res["evidence"]["verified"],
+                json!(false),
+                "{}",
+                tool_def.name
+            );
+
+            let non_obj_res = full_rt.run_tool(tool_def.name, &json!(["not", "an", "object"]));
+            assert_eq!(non_obj_res["ok"], json!(false), "{}", tool_def.name);
+            assert_eq!(
+                non_obj_res["error"]["code"],
+                json!("validation_failed"),
+                "{}",
+                tool_def.name
+            );
+            assert_eq!(non_obj_res["evidence"]["inputPath"], json!("$"), "{}", tool_def.name);
+            assert_eq!(non_obj_res["evidence"]["dispatched"], json!(false), "{}", tool_def.name);
+            assert_eq!(non_obj_res["evidence"]["verified"], json!(false), "{}", tool_def.name);
+        }
+        let screenshot_non_obj = full_rt.run_tool("screenshot.capture", &json!(123));
+        assert_eq!(screenshot_non_obj["evidence"]["captureAttempted"], json!(false));
+        assert_eq!(screenshot_non_obj["evidence"]["captureRoute"], json!("none"));
+        let preview_unknown = full_rt.run_tool(
+            "target.preview",
+            &json!({ "targetId": "point:1", "includeSummary": "true" }),
+        );
+        assert_eq!(preview_unknown["evidence"]["inputPath"], json!("$.includeSummary"));
+        assert_eq!(preview_unknown["evidence"]["previewOnly"], json!(true));
+        assert_eq!(preview_unknown["evidence"]["captureAttempted"], json!(false));
     }
 }
