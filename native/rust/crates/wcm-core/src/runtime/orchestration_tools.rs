@@ -4,15 +4,120 @@ use crate::admin::{create_admin_request, validate_admin_request_args};
 use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
 use crate::audit::{query_audit_records_checked, write_audit_record};
 use crate::exec::{run_argv_command, validate_exec_run_args};
-use crate::plan::{build_automation_plan_checked, build_workflow_plan_checked, plan_diff};
+use crate::plan::{
+    AutomationPlan, WorkflowPlan, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
+};
 use crate::providers::{dom, maa, screenshot};
 use crate::result::{failure, success};
 use crate::types::{JsonObject, ToolDefinition};
 
-use super::{
-    AUTOMATION_STEP_REPLAY_PREFIX, CompletedIdempotencyRecord, Runtime, WORKFLOW_RUN_REPLAY_PREFIX,
-};
+use super::{CompletedIdempotencyRecord, Runtime};
+
+struct PlanReservation<'a> {
+    runtime: &'a Runtime,
+    key: String,
+}
+
+impl Drop for PlanReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.runtime.state.write() {
+            state.in_flight_plans.remove(&self.key);
+        }
+    }
+}
+
+fn skipped_plan_evidence(plan_id: &str) -> JsonObject {
+    let mut ev = JsonObject::new();
+    ev.insert("planId".to_string(), json!(plan_id));
+    ev.insert("nativeRuntime".to_string(), json!("rust"));
+    ev.insert("stepsRun".to_string(), json!(0));
+    ev.insert("route".to_string(), json!("none"));
+    ev.insert("actionAttempted".to_string(), json!(false));
+    ev.insert("captureAttempted".to_string(), json!(false));
+    ev.insert("minimizedWakeAttempted".to_string(), json!(false));
+    ev.insert("dispatched".to_string(), json!(false));
+    ev.insert("visualChangeObserved".to_string(), Value::Null);
+    ev.insert("verified".to_string(), json!(false));
+    ev
+}
+
 impl Runtime {
+    fn run_idempotent_plan(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        key: &str,
+        plan_id: &str,
+        execute: impl FnOnce() -> JsonObject,
+    ) -> JsonObject {
+        if key.is_empty() {
+            return execute();
+        }
+        let replay_key = format!("{}:{key}", tool.name);
+        // Check the cache and reserve the key atomically. Nested tools need this lock too.
+        let reservation = {
+            let Ok(mut state) = self.state.write() else {
+                let mut ev = skipped_plan_evidence(plan_id);
+                ev.insert("degradedReason".to_string(), json!("idempotency_state_unavailable"));
+                return failure(
+                    tool, started_at, "internal_error", "Idempotency state is unavailable.",
+                    "Inspect the prior execution before restarting the runtime.", ev, false,
+                );
+            };
+            let active = state.in_flight_plans.get(&replay_key);
+            let cached = state.completed_idempotency_keys.get(&replay_key);
+            if let Some(recorded) = active.or_else(|| cached.map(|record| &record.plan_id)) {
+                let mut ev = skipped_plan_evidence(plan_id);
+                ev.insert("idempotencyInFlight".to_string(), json!(active.is_some()));
+                if recorded != plan_id {
+                    ev.insert("inputPath".to_string(), json!("$.idempotencyKey"));
+                    ev.insert("recordedPlanId".to_string(), json!(recorded));
+                    return failure(
+                        tool, started_at, "validation_failed",
+                        format!("idempotencyKey is bound to a different {} plan.", tool.name),
+                        "Inspect the existing plan before using another key for a different operation.",
+                        ev, true,
+                    );
+                }
+                if active.is_some() {
+                    ev.insert("degradedReason".to_string(), json!("idempotency_in_progress"));
+                    return failure(
+                        tool, started_at, "observation_cancelled",
+                        "Another request is executing this plan with the same idempotencyKey.",
+                        "Wait for the original result and inspect its dispatch evidence before retrying.",
+                        ev, true,
+                    );
+                }
+                if let Some(record) = cached {
+                    let mut data = record.data.clone();
+                    data.insert("replayed".to_string(), json!(true));
+                    ev.insert("replayed".to_string(), json!(true));
+                    if tool.name == "workflow.run" {
+                        ev.insert("sourceAuditId".to_string(), json!(record.source_audit_id));
+                    }
+                    return success(tool, started_at, data, ev);
+                }
+            }
+            state.in_flight_plans.insert(replay_key.clone(), plan_id.to_string());
+            PlanReservation { runtime: self, key: replay_key }
+        };
+
+        let result = execute();
+        if result.get("ok") == Some(&Value::Bool(true))
+            && let Some(data) = result.get("data").and_then(Value::as_object)
+        {
+            self.remember_completed_idempotency_record(
+                &reservation.key,
+                CompletedIdempotencyRecord {
+                    plan_id: plan_id.to_string(),
+                    data: data.clone(),
+                    source_audit_id: data.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string(),
+                },
+            );
+        }
+        result
+    }
+
     pub(super) fn dom_find(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
         for key in args.keys() {
             if !matches!(
@@ -351,6 +456,7 @@ impl Runtime {
                 let mut result = self.validation_failure(tool, started_at, &err.message);
                 if let Some(ev) = result.get_mut("evidence").and_then(Value::as_object_mut) {
                     ev.insert("inputPath".to_string(), json!(err.input_path));
+                    ev.insert("stepsRun".to_string(), json!(0));
                     ev.insert("route".to_string(), json!("none"));
                     ev.insert("captureRoute".to_string(), json!("none"));
                     ev.insert("observationStatus".to_string(), json!("unavailable"));
@@ -372,16 +478,13 @@ impl Runtime {
             }
         };
         if plan.planned_steps > plan.max_steps || plan.planned_screenshots > plan.max_screenshots {
-            let mut ev = JsonObject::new();
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
                 started_at,
                 "budget_exceeded",
                 "automation.step plan exceeded maxSteps or maxScreenshots budget.",
                 "Adjust budget.maxSteps or budget.maxScreenshots and retry.",
-                ev,
+                skipped_plan_evidence(&plan.current_plan_id),
                 true,
             );
         }
@@ -412,10 +515,8 @@ impl Runtime {
                 json!(plan.current_plan_id),
                 true,
             );
-            let mut ev = JsonObject::new();
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
+            let mut ev = skipped_plan_evidence(&plan.current_plan_id);
             ev.insert("planDiff".to_string(), Value::Object(diff));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
                 started_at,
@@ -458,40 +559,23 @@ impl Runtime {
                         .collect(),
                 ),
             );
-            let mut ev = JsonObject::new();
+            let mut ev = skipped_plan_evidence(&plan.current_plan_id);
             ev.insert("planDiff".to_string(), Value::Object(diff));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             return success(tool, started_at, data, ev);
         }
 
-        if !idempotency_key.is_empty() {
-            let replay_key = format!("{AUTOMATION_STEP_REPLAY_PREFIX}{idempotency_key}");
-            if let Some(record) = self.get_completed_idempotency_record(&replay_key) {
-                if record.plan_id != plan.current_plan_id {
-                    let mut ev = JsonObject::new();
-                    ev.insert("planId".to_string(), json!(plan.current_plan_id));
-                    ev.insert("recordedPlanId".to_string(), json!(record.plan_id));
-                    ev.insert("nativeRuntime".to_string(), json!("rust"));
-                    return failure(
-                        tool,
-                        started_at,
-                        "validation_failed",
-                        "idempotencyKey was already used for a different automation.step plan.",
-                        "Use a new idempotencyKey for the updated plan.",
-                        ev,
-                        true,
-                    );
-                }
-                let mut data = record.data;
-                data.insert("replayed".to_string(), json!(true));
-                let mut ev = JsonObject::new();
-                ev.insert("replayed".to_string(), json!(true));
-                ev.insert("planId".to_string(), json!(plan.current_plan_id));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return success(tool, started_at, data, ev);
-            }
-        }
+        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, || {
+            self.execute_automation_plan(tool, started_at, args, &plan)
+        })
+    }
 
+    fn execute_automation_plan(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        plan: &AutomationPlan,
+    ) -> JsonObject {
         // Execute resolve -> action
         let resolve_args = args.get("resolve").cloned().unwrap_or_else(|| json!({}));
         let resolve_res = self.run_tool("target.resolve", &resolve_args);
@@ -550,10 +634,8 @@ impl Runtime {
             );
         }
 
-        let mut steps_run: usize = 2;
         let mut preview_res: Option<JsonObject> = None;
         if plan.verify_preview {
-            steps_run = steps_run.saturating_add(1);
             let res = self.run_tool("target.preview", &json!({ "targetId": target_id }));
             if res.get("ok") != Some(&json!(true)) {
                 let code = res
@@ -584,7 +666,6 @@ impl Runtime {
 
         let mut screenshot_res: Option<JsonObject> = None;
         if plan.verify_screenshot {
-            steps_run = steps_run.saturating_add(1);
             let res = self.run_tool(
                 "screenshot.capture",
                 &json!({
@@ -624,19 +705,6 @@ impl Runtime {
         data.insert("actionType".to_string(), json!(plan.action_type));
         data.insert("targetId".to_string(), json!(target_id));
         data.insert("replayed".to_string(), json!(false));
-        data.insert("stepsRun".to_string(), json!(steps_run));
-
-        if !idempotency_key.is_empty() {
-            let replay_key = format!("{AUTOMATION_STEP_REPLAY_PREFIX}{idempotency_key}");
-            self.remember_completed_idempotency_record(
-                replay_key,
-                CompletedIdempotencyRecord {
-                    plan_id: plan.current_plan_id.clone(),
-                    data: data.clone(),
-                    source_audit_id: String::new(),
-                },
-            );
-        }
         let ev = automation_step_stage_evidence_with_verify(
             &plan.current_plan_id,
             &resolve_res,
@@ -644,6 +712,7 @@ impl Runtime {
             preview_res.as_ref(),
             screenshot_res.as_ref(),
         );
+        data.insert("stepsRun".to_string(), ev["stepsRun"].clone());
         success(tool, started_at, data, ev)
     }
 
@@ -664,7 +733,6 @@ impl Runtime {
         };
         for (field, path) in [
             ("expectedPlanId", "$.expectedPlanId"),
-            ("idempotencyKey", "$.idempotencyKey"),
             ("recoveryPatchSourceAuditId", "$.recoveryPatchSourceAuditId"),
             ("reason", "$.reason"),
         ] {
@@ -744,10 +812,8 @@ impl Runtime {
                 json!(plan.current_plan_id),
                 true,
             );
-            let mut ev = JsonObject::new();
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
+            let mut ev = skipped_plan_evidence(&plan.current_plan_id);
             ev.insert("planDiff".to_string(), Value::Object(diff));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
             return failure(
                 tool,
                 started_at,
@@ -768,40 +834,22 @@ impl Runtime {
                 "appliedRecoveryPatchCount".to_string(),
                 json!(plan.applied_patch_count),
             );
-            let mut ev = JsonObject::new();
-            ev.insert("planId".to_string(), json!(plan.current_plan_id));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
-            return success(tool, started_at, data, ev);
+            return success(tool, started_at, data, skipped_plan_evidence(&plan.current_plan_id));
         }
 
-        if !idempotency_key.is_empty() {
-            let replay_key = format!("{WORKFLOW_RUN_REPLAY_PREFIX}{idempotency_key}");
-            if let Some(record) = self.get_completed_idempotency_record(&replay_key) {
-                if record.plan_id != plan.current_plan_id {
-                    let mut ev = JsonObject::new();
-                    ev.insert("planId".to_string(), json!(plan.current_plan_id));
-                    ev.insert("recordedPlanId".to_string(), json!(record.plan_id));
-                    ev.insert("nativeRuntime".to_string(), json!("rust"));
-                    return failure(
-                        tool,
-                        started_at,
-                        "validation_failed",
-                        "idempotencyKey was already used for a different workflow.run plan.",
-                        "Use a new idempotencyKey for the updated workflow.",
-                        ev,
-                        true,
-                    );
-                }
-                let mut data = record.data;
-                data.insert("replayed".to_string(), json!(true));
-                let mut ev = JsonObject::new();
-                ev.insert("replayed".to_string(), json!(true));
-                ev.insert("sourceAuditId".to_string(), json!(record.source_audit_id));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                return success(tool, started_at, data, ev);
-            }
-        }
+        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, || {
+            self.execute_workflow_plan(tool, started_at, &plan, idempotency_key, patch_source_audit_id)
+        })
+    }
 
+    fn execute_workflow_plan(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        plan: &WorkflowPlan,
+        idempotency_key: &str,
+        patch_source_audit_id: &str,
+    ) -> JsonObject {
         let mut step_results: Vec<Value> = Vec::with_capacity(plan.steps.len());
         let mut step_receipts = JsonObject::new();
         for (idx, step) in plan.steps.iter().enumerate() {
@@ -886,17 +934,6 @@ impl Runtime {
         data.insert("replayed".to_string(), json!(false));
         data.insert("auditId".to_string(), json!(audit_id));
 
-        if !idempotency_key.is_empty() {
-            let replay_key = format!("{WORKFLOW_RUN_REPLAY_PREFIX}{idempotency_key}");
-            self.remember_completed_idempotency_record(
-                replay_key,
-                CompletedIdempotencyRecord {
-                    plan_id: plan.current_plan_id.clone(),
-                    data: data.clone(),
-                    source_audit_id: audit_id.clone(),
-                },
-            );
-        }
         let mut ev = workflow_run_evidence(&plan.current_plan_id, step_receipts);
         ev.insert("auditId".to_string(), json!(audit_id));
         success(tool, started_at, data, ev)
@@ -947,6 +984,8 @@ fn automation_step_stage_evidence_with_verify(
     evidence.insert("planId".to_string(), json!(plan_id));
     evidence.insert("nativeRuntime".to_string(), json!("rust"));
     // Keep stage endpoints separate; later action safety must not replace resolve observations.
+    let steps_run = 1 + [action_result, preview_result, screenshot_result].into_iter().flatten().count();
+    evidence.insert("stepsRun".to_string(), json!(steps_run));
     evidence.insert("resolveResult".to_string(), Value::Object(resolve_result.clone()));
     evidence.insert("actionAttempted".to_string(), json!(action_result.is_some()));
     if let Some(result) = action_result {
@@ -972,6 +1011,132 @@ mod tests {
     use crate::result::summarize_evidence;
 
     use super::*;
+
+    fn point_plan() -> Value {
+        json!({
+            "resolve": {"kind":"point", "bounds":{"left":5,"top":5,"width":10,"height":10}},
+            "action": {"type":"preview"}, "idempotencyKey":"shared"
+        })
+    }
+
+    #[test]
+    fn idempotency_blocks_concurrent_workflow_before_target_creation_or_audit() {
+        let dir = std::env::temp_dir().join(format!("wcm-plan-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let runtime = Runtime::new(env);
+        let tool = crate::tool_by_name("workflow.run").unwrap();
+        let args = json!({
+            "steps": [{"tool":"target.resolve", "arguments":point_plan()["resolve"]}],
+            "idempotencyKey":" shared "
+        });
+        let plan = build_workflow_plan_checked(args.as_object().unwrap()).unwrap();
+        let mut patched = args.clone();
+        patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"timeoutMs":100}}]);
+        let audit = dir.join("audit.jsonl");
+        let start = crate::now_ms();
+        let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, || {
+            // Hold the first reservation, without holding a Runtime lock or relying on sleeps.
+            assert!(runtime.state.try_write().is_ok());
+            let pending = std::thread::scope(|scope| {
+                scope.spawn(|| runtime.run_tool(tool.name, &args)).join().unwrap()
+            });
+            assert_eq!(pending["error"]["code"], "observation_cancelled");
+            assert_eq!(pending["evidence"]["degradedReason"], "idempotency_in_progress");
+            assert_eq!(pending["evidence"]["idempotencyInFlight"], true);
+            assert_eq!(pending["evidence"]["stepsRun"], 0);
+            assert_eq!(pending["evidence"]["dispatched"], false);
+            assert!(pending["evidence"].get("stepReceipts").is_none());
+            let conflict = runtime.run_tool(tool.name, &patched);
+            assert_eq!(conflict["error"]["code"], "validation_failed");
+            assert_eq!(conflict["evidence"]["recordedPlanId"], plan.current_plan_id);
+            assert_eq!(conflict["evidence"]["idempotencyInFlight"], true);
+            assert!(runtime.state.read().unwrap().targets.is_empty());
+            assert!(!audit.exists());
+            // The same key in a nested tool must not conflict with the outer workflow.
+            assert_eq!(runtime.run_tool("automation.step", &point_plan())["ok"], true);
+            runtime.execute_workflow_plan(&tool, start, &plan, "shared", "")
+        });
+        assert_eq!(original["ok"], true);
+        let replay = runtime.run_tool(tool.name, &args);
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["stepsRun"], 1);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["sourceAuditId"], original["data"]["auditId"]);
+        let conflict = runtime.run_tool(tool.name, &patched);
+        assert_eq!(conflict["error"]["code"], "validation_failed");
+        assert_eq!(conflict["evidence"]["idempotencyInFlight"], false);
+        assert_eq!(conflict["evidence"]["inputPath"], "$.idempotencyKey");
+        assert_eq!(runtime.state.read().unwrap().targets.len(), 2);
+        assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
+        std::fs::remove_file(audit).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn idempotency_releases_failed_steps_and_distinguishes_replay_from_a_new_observation() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let mut args = point_plan();
+        args["verify"] = json!({"screenshot":true});
+        // This point has no window binding. The two earlier stages must survive the failure.
+        let failed = runtime.run_tool("automation.step", &args);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["evidence"]["stepsRun"], 3);
+        assert_eq!(failed["evidence"]["actionResult"]["evidence"]["previewOnly"], true);
+        assert_eq!(failed["evidence"]["screenshotResult"]["evidence"]["captureAttempted"], false);
+        assert_eq!(failed["evidence"]["failedStep"], "screenshot.capture");
+
+        let args = point_plan();
+        let mut dry = args.clone();
+        dry["dryRun"] = json!(true);
+        let planned = runtime.run_tool("automation.step", &dry);
+        assert_eq!(planned["evidence"]["stepsRun"], 0);
+        let first = runtime.run_tool("automation.step", &args);
+        assert_eq!(first["data"]["replayed"], false);
+        assert_eq!(first["evidence"]["stepsRun"], 2);
+        assert_eq!(first["data"]["planId"], planned["data"]["planId"]);
+        let replay = runtime.run_tool("automation.step", &args);
+        assert_eq!(replay["data"]["targetId"], first["data"]["targetId"]);
+        assert_eq!(replay["data"]["stepsRun"], 2);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["replayed"], true);
+        assert_eq!(replay["evidence"]["visualChangeObserved"], Value::Null);
+        for field in ["captureAttempted", "minimizedWakeAttempted", "actionAttempted", "dispatched", "verified"] {
+            assert_eq!(replay["evidence"][field], false, "{field}");
+        }
+        for field in ["actionResult", "resolveResult", "foregroundPreserved", "cursorPreserved"] {
+            assert!(replay["evidence"].get(field).is_none());
+        }
+        assert_eq!(runtime.state.read().unwrap().targets.len(), 2);
+    }
+
+    #[test]
+    fn idempotency_releases_on_unwind_and_refuses_unavailable_state() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let tool = crate::tool_by_name("automation.step").unwrap();
+        let args = point_plan();
+        let plan = build_automation_plan_checked(args.as_object().unwrap()).unwrap();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.run_idempotent_plan(&tool, crate::now_ms(), "shared", &plan.current_plan_id, || {
+                let pending = runtime.run_tool(tool.name, &args);
+                assert_eq!(pending["error"]["code"], "observation_cancelled");
+                panic!("controlled plan unwind");
+            });
+        }));
+        assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"controlled plan unwind"));
+        let first = runtime.run_tool(tool.name, &args);
+        assert_eq!(first["data"]["replayed"], false);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = runtime.state.write().unwrap();
+            panic!("controlled storage poison");
+        }));
+        let blocked = runtime.run_tool(tool.name, &args);
+        assert_eq!(blocked["error"]["code"], "internal_error");
+        assert_eq!(blocked["evidence"]["degradedReason"], "idempotency_state_unavailable");
+        assert_eq!(blocked["evidence"]["stepsRun"], 0);
+        assert_eq!(blocked["evidence"]["dispatched"], false);
+    }
 
     #[test]
     fn step_evidence_keeps_resolve_wake_when_action_fails() {

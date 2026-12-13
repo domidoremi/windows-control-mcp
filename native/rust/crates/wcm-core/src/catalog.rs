@@ -107,6 +107,14 @@ fn visual_query_schema() -> Value {
     })
 }
 
+fn idempotency_key_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional non-blank key, trimmed and scoped to this tool and Runtime. Concurrent reuse is rejected. Only completed successes are replayed while cached. Inspect prior dispatch before retrying a failure."
+    })
+}
+
 fn expected_impact_schema() -> Value {
     json!({
         "type": "array",
@@ -315,7 +323,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "reason": { "type": "string" },
                     "dryRun": { "type": "boolean", "default": false },
                     "expectedPlanId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" },
+                    "idempotencyKey": idempotency_key_schema(),
                     "resolve": {
                         "type": "object",
                         "properties": {
@@ -894,7 +902,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "dryRun": { "type": "boolean" },
                     "expectedPlanId": { "type": "string" },
-                    "idempotencyKey": { "type": "string" },
+                    "idempotencyKey": idempotency_key_schema(),
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }

@@ -80,6 +80,7 @@ struct RuntimeState {
     targets: HashMap<String, JsonObject>,
     target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
+    in_flight_plans: HashMap<String, String>,
     completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
     completed_idempotency_order: Vec<String>,
     last_screenshot_at: i64,
@@ -970,7 +971,7 @@ fn populate_pre_dispatch_validation_evidence(
     if tool.name == "audit.query" {
         evidence.insert("auditScanAttempted".to_string(), json!(false));
     }
-    if tool.name == "workflow.run" {
+    if matches!(tool.name, "automation.step" | "workflow.run") {
         evidence.insert("stepsRun".to_string(), json!(0));
     }
     if tool.name == "isolation.session" {

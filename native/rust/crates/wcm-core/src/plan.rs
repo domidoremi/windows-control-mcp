@@ -335,6 +335,14 @@ pub fn build_automation_plan(args: &JsonObject) -> Result<AutomationPlan, String
     build_automation_plan_checked(args).map_err(|err| err.message)
 }
 
+fn validate_idempotency_key(args: &JsonObject) -> Result<(), &'static str> {
+    match args.get("idempotencyKey") {
+        None => Ok(()),
+        Some(Value::String(key)) if !key.trim().is_empty() => Ok(()),
+        _ => Err("idempotencyKey must be a non-blank string when provided."),
+    }
+}
+
 pub fn build_automation_plan_checked(
     args: &JsonObject,
 ) -> Result<AutomationPlan, AutomationPlanError> {
@@ -367,11 +375,12 @@ pub fn build_automation_plan_checked(
             "automation.step.dryRun must be a boolean.",
         ));
     }
+    validate_idempotency_key(args)
+        .map_err(|message| AutomationPlanError::new("$.idempotencyKey", message))?;
     for (field, path) in [
         ("goal", "$.goal"),
         ("reason", "$.reason"),
         ("expectedPlanId", "$.expectedPlanId"),
-        ("idempotencyKey", "$.idempotencyKey"),
     ] {
         if let Some(val) = args.get(field)
             && !val.is_string()
@@ -867,6 +876,8 @@ pub fn build_workflow_plan_checked(
             ));
         }
     }
+    validate_idempotency_key(args)
+        .map_err(|message| WorkflowPlanError::new("$.idempotencyKey", message))?;
     let Some(raw_steps) = args.get("steps").and_then(Value::as_array) else {
         return Err(WorkflowPlanError::new(
             "$.steps",
