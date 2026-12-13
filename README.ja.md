@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.122`。
+Cargo ワークスペースのバージョン `0.10.123`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -85,6 +85,7 @@ args = []
 | `route`、`captureRoute`、`captureReliable`、`degradedReason` | 実際の操作経路と取得経路、フレームの信頼性、機能が制限された理由。失敗時にも確認します。 |
 | `allBlackFrame` | 代替画像には判定対象のフレームがないため `allBlackFrame=null` です。黒画面の判定には RGB のみを使います。`print-window` が黒一色のフレームを返すと、取得経路を保持し `captureReliable=false` を記録します。黒一色でない場合も、対象ウィンドウと内容の更新を別途確認します。 |
 | `dispatched=true` | プロバイダーが操作を送信しました。アプリ側の処理結果は別途確認します。 |
+| `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |
 | `selectionChangeObserved`、`selectionVerified` | UIA のリスト項目で `InvokePattern` を使う場合、読み取れる選択状態の変化のみを記録します。`SelectionItemPattern.Select` の成功と選択済みの読み戻しがそろうと選択を確認します。選択済みの項目では状態が変わらない場合があります。 |
