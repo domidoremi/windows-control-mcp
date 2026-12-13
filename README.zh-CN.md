@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.92`。
+Cargo 工作区版本：`0.10.93`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -182,6 +182,8 @@ Cargo 工作区版本：`0.10.92`。
 - `find` 与 `interact` 强制使用自有会话的窗口作用域，仅接受有界字符串选择器 `name`、`automationId`、`controlType`、`className`、`runtimeIdHash`。语义操作包括 `invoke`、`setValue`、`scroll`、`select`，要求 `executionMode=semantic`，`timeoutMs` 为 0–2000。隔离消息／系统输入、DOM/CDP、OCR、条件等待与事件观察尚未实现。
 - 隔离 `setValue` 要求显式 `text`，接受 `""` 作为清空请求；`select` 要求非空文本。两种文本操作继续拒绝缺失／null、NUL 字符及超过 16,384 UTF-8 字节的输入。UIA 设置值必须为包括空字符串在内的输入分配非空指针 BSTR；分配失败在投递前返回，不执行回退。API 确认保持 `verified=false`，不证明控件的最终值。
 - UIA 容器 `select` 必须将请求值与完整后代 Name 进行区分大小写、保留空白的精确比较（`selectionMatchMode="container-exact-name"`、`selectionSearchScope="descendants"`）。即使容器自身同名，也不得匹配容器；遍历预算仍计入根节点。一般 UIA `find` 保留子树范围及 `name` 的 ASCII 大小写不敏感子串匹配。可直接选择的目标使用 `selectionMatchMode="direct-target"` 和 `selectionSearchScope="element"`，选择重新解析的元素本身；该模式不将文本作为子项查找。隔离调用在 `workerResult` 保留这些字段；精确查找和 `SelectionItemPattern` 失败也保留这些字段。查找失败保留遍历诊断与此前展开确认，不选择前缀相似项，不重试、不回退。匹配模式与搜索范围不验证最终选择结果。
+- UIA `action.select` 和隔离 `select` 在 `Select` 前后立即读取同一项的 `CurrentIsSelected`。`itemSelectedBefore`、`itemSelectedAfter` 在读取失败时返回 `null`。`selectionChangeObserved` 需要前后两个样本。`selectionVerified` 要求收到确认且 `itemSelectedAfter=true`，隔离路径还要求操作后窗口身份复核通过。验证范围仅限该项，直接选择时以目标项为准，不验证传入文本。查找失败没有选择样本。重复选择已选项可以验证成功且无变化。不会自动重试或回退。
+- 非输入桌面测试 `--value-readback-fixture` 和 `--selection-readback-fixture` 仅执行语义操作，通过 Edit 和 ListBox 独立读回。首次列表测试在零派发的查找失败步骤观察到光标端点不同。增加观测后的复测中，四步的前台和光标端点均一致。首次差异原因未明。Worker 无法观测用户会话，保留 `backgroundSafe=false`。
 - 窗口枚举失败或截断仍保留资源元数据，返回 `windowDiscoveryComplete=false`、`windowEnumerationSucceeded` 和索引化的 `windowReadErrorDetails`。没有原生错误的 `FALSE` 仍表示不完整，不证明不存在。标题读取失败／进程线程身份变化保留诊断。已释放的桌面句柄不得变成空句柄并枚举调用方桌面。
 - 进程准入不证明持续存活或应用成功。启动／快照保留 `processAlive`／`alive`，独立观测终止后通过保留的进程句柄读取 `processExitCode`／`exitCode`。较晚的观测错误保留已完成的准入及资源元数据，不自动重放或重新封存已准入的进程。
 - 前台、物理光标及调用方桌面的端点观测保留未知／失败状态，`continuousSessionSafetyVerified=false`。Worker 原生观测通过 `workerResult`、`workerBackgroundSafe` 和 `workerSessionObservationReason` 与父进程采样分开保留。顶层 `backgroundSafe` 同时要求原生安全以及父进程／调用方端点保持；父进程明确保持不得覆盖原生 `false`。因此 Worker 观测未知时，父进程 `foregroundPreserved`、`cursorPreserved` 可以为 `true`，而 `backgroundSafe=false`。Windows 上 `isolatedInteractionImplemented=true`、`isolatedCaptureImplemented=true` 表示有界 Worker 能力，不表示 Worker 已就绪或应用验收通过。`securityBoundary=false`：同用户执行平面不是文件、网络、凭据或权限沙箱。代理启动的进程，以及不遵循普通 `CreateProcess` Job 继承契约的应用，不纳入准入或控制承诺。

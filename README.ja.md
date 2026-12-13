@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.92`。
+Cargo ワークスペースのバージョン: `0.10.93`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -182,6 +182,8 @@ Cargo ワークスペースのバージョン: `0.10.92`。
 - `find` と `interact` は専用セッションのウィンドウ範囲を強制し、有界文字列 selector `name`、`automationId`、`controlType`、`className`、`runtimeIdHash` のみを受けます。セマンティック操作は `invoke`、`setValue`、`scroll`、`select`、`executionMode=semantic`、`timeoutMs` は 0–2000 です。隔離メッセージ/システム入力、DOM/CDP、OCR、条件待機、イベント観測は未実装です。
 - 隔離 `setValue` は明示的 `text` を要求し、`""` を空値設定要求として受け付けます。`select` は空でない文字列を要求します。両操作は省略/null、NUL 文字、16,384 UTF-8 バイトを超える入力を拒否します。UIA 値設定は空文字列にも非 null ポインタの BSTR を割り当てなければなりません。割り当て失敗は送出前に返り、fallback を実行しません。API 応答は `verified=false` を維持し、コントロールの最終値を証明しません。
 - UIA コンテナの `select` は要求値と子孫の完全な Name を、大文字小文字を区別し空白を保持して一致判定しなければなりません（`selectionMatchMode="container-exact-name"`、`selectionSearchScope="descendants"`）。コンテナ自体が同名でも検索対象から除外し、走査予算には root を含めます。一般 UIA `find` は subtree 範囲と `name` の ASCII 大文字小文字を区別しない部分文字列照合を維持します。直接選択可能な対象は `selectionMatchMode="direct-target"` と `selectionSearchScope="element"` で再解決した要素自体を選び、このモードでは text による子項検索を行いません。隔離呼出しはこれらの項目を `workerResult` に保持し、完全一致検索と `SelectionItemPattern` の失敗も同じ項目を保持します。検索失敗は走査診断と先行する展開応答を保持し、接頭辞一致の項目選択、再試行、fallback を実行しません。照合モードと検索範囲は最終選択結果を検証しません。
+- UIA の `action.select` と隔離 `select` は `Select` の直前と直後に同じ項目の `CurrentIsSelected` を読み取ります。読み取りに失敗した `itemSelectedBefore` または `itemSelectedAfter` は `null` になります。`selectionChangeObserved` には前後の値が必要です。`selectionVerified` は応答と `itemSelectedAfter=true` を要求し、隔離実行では処理後のウィンドウ識別確認も要求します。検証対象はその項目のみです。直接選択では指定文字列を検証しません。検索失敗時には選択の観測値がありません。選択済みの項目は状態変化なしで検証できます。自動再試行や代替経路の実行は行いません。
+- 非入力デスクトップの `--value-readback-fixture` と `--selection-readback-fixture` はセマンティック操作だけを実行し、Edit と ListBox の状態を独立に読み取ります。初回のリスト試験では送出なしの検索失敗時にカーソル位置の差がありました。観測追加後の再試験では全 4 ステップで前景とカーソルの開始時と終了時の値が一致しました。初回の差の原因は未確定です。Worker はユーザーセッションを観測できず、`backgroundSafe=false` を維持しました。
 - ウィンドウ列挙の失敗/切り詰めは資源情報を保持し、`windowDiscoveryComplete=false`、`windowEnumerationSucceeded`、索引化した `windowReadErrorDetails` を返します。原生エラーのない `FALSE` も未完了であり、不在を証明しません。タイトル読取り失敗/プロセス・スレッド変更は診断を保持します。解放済みデスクトップを null ハンドルにして呼出元デスクトップを列挙してはなりません。
 - プロセス受入れは継続稼働やアプリ成功を証明しません。起動/スナップショットは `processAlive`/`alive` を保持し、終了を独立観測した後に保持プロセスハンドルから `processExitCode`/`exitCode` を読みます。後続観測エラーは完了した受入れと資源情報を保持し、受入れ済みプロセスを自動再生/再封鎖しません。
 - 前景、物理カーソル、呼出元デスクトップの端点観測は不明/失敗を保持し、`continuousSessionSafetyVerified=false` とします。Worker 原生観測は `workerResult`、`workerBackgroundSafe`、`workerSessionObservationReason` で親のサンプルと区別します。最上位 `backgroundSafe` は原生の安全状態と親/呼出元端点保持の両方を要求し、既知の親保持が原生 `false` を置き換えてはなりません。Worker 観測が不明な場合、親の `foregroundPreserved`、`cursorPreserved` が `true` でも `backgroundSafe=false` になります。Windows の `isolatedInteractionImplemented=true` と `isolatedCaptureImplemented=true` は有界 Worker 能力であり、Worker の準備完了/アプリ受入れを示しません。`securityBoundary=false` であり、同一ユーザーの実行面はファイル、ネットワーク、資格情報、権限のサンドボックスではありません。ブローカー経由のプロセスや通常の `CreateProcess` Job 継承契約に従わないアプリの受入れ/操作は保証しません。

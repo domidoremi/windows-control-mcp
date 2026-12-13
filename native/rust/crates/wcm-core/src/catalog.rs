@@ -651,7 +651,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "cwd": { "type": "string" },
                 "includePixels": { "type": "boolean", "default": false },
                 "minimizedStrategy": { "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only", "description": "Capture only. Explicit background_wake may restore the target without activation; failed safety checks retain the resulting state and do not continue capture." },
-                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "setValue reports immediate UIA value readback separately from dispatch. valueVerified requires acknowledgement, an exact match and the post-dispatch window identity check." },
+                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "setValue and select report immediate UIA readback separately from dispatch. valueVerified and selectionVerified require acknowledgement, matching state and a successful post-dispatch window identity check." },
                 "executionMode": { "type": "string", "enum": ["semantic"], "default": "semantic" },
                 "selectors": { "type": "object", "properties": {
                     "name": { "type": "string" }, "automationId": { "type": "string" },
@@ -978,7 +978,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.select",
             title: "Select",
-            description: "Optional UIA/DOM select action, hidden by default. Retains partial expansion/selection evidence and session observations; API acknowledgement does not verify the intended selection.",
+            description: "Optional UIA/DOM select action, hidden by default. Retains partial expansion and session observations. UIA selectionChangeObserved compares the same item's selected state before and after Select. selectionVerified requires acknowledgement and itemSelectedAfter=true for the resolved item. Direct mode selects the target itself.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
