@@ -656,7 +656,7 @@ impl Runtime {
                     started_at,
                     code,
                     "automation.step verify target.preview failed.",
-                    "Inspect previewResult.error and prior stage receipts; action dispatch already completed.",
+                    "Inspect previewResult.error and actionResult.evidence.dispatched before retrying. Check the target state if dispatch is confirmed or unknown.",
                     ev,
                     true,
                 );
@@ -692,7 +692,7 @@ impl Runtime {
                     started_at,
                     code,
                     "automation.step verify screenshot.capture failed.",
-                    "Inspect screenshotResult.error and prior stage receipts; action dispatch already completed.",
+                    "Inspect screenshotResult.error and actionResult.evidence.dispatched before retrying. Check the target state if dispatch is confirmed or unknown.",
                     ev,
                     true,
                 );
@@ -1724,6 +1724,14 @@ mod tests {
         assert_eq!(ev["failedStep"], json!("screenshot.capture"));
         assert_eq!(ev["resolveResult"]["ok"], json!(true));
         assert_eq!(ev["actionResult"]["ok"], json!(true));
+        assert_eq!(ev["actionResult"]["evidence"]["dispatched"], json!(false));
+        let guidance = verify_cap_fail["error"]["nextAction"].as_str().unwrap();
+        assert!(guidance.contains("actionResult.evidence.dispatched"));
+        assert!(!guidance.contains("dispatch already completed"));
+        let receipt = workflow_step_receipt(0, "automation.step", &verify_cap_fail);
+        let summary = summarize_evidence(Some(&receipt));
+        assert_eq!(summary["result"]["error"]["nextAction"], guidance);
+        assert_eq!(summary["result"]["evidence"]["actionResult"]["evidence"]["dispatched"], false);
         assert_eq!(ev["screenshotResult"]["ok"], json!(false));
         assert_eq!(ev["screenshotResult"]["evidence"]["captureAttempted"], json!(false));
         for field in [
