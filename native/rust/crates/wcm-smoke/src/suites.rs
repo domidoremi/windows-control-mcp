@@ -436,6 +436,56 @@ pub fn run_core_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> 
                 "beforeCaptureRejection": early_rejection, "failedCapture": rejected,
             })),
         });
+
+        let t0 = Instant::now();
+        let mut visual_rejections = Vec::new();
+        for (condition, expected_code) in [
+            ("text_absent", "target_not_found"), ("image_absent", "validation_failed"),
+        ] {
+            let reply = client.tools_call("observe.waitFor", json!({
+                "condition": condition, "timeoutMs": 50, "intervalMs": 50,
+                "query": { "windowHandleHash": "not-a-window", "text": "expected", "templateBase64": "!" },
+                "evidenceLevel": "debug",
+            }))?;
+            let rejected = structured_content(&reply, "observe.waitFor(visual provider failure)")?;
+            let evidence = &rejected["evidence"];
+            let raw = &evidence["latestVisualObservation"];
+            if reply.pointer("/result/isError") != Some(&json!(true))
+                || rejected["ok"] != json!(false)
+                || rejected["error"]["code"] != json!(expected_code)
+                || evidence["attempts"] != json!(1)
+                || evidence["visualWaitObservationScope"] != json!("fixed_window_provider_samples")
+                || evidence["firstVisualObservation"] != *raw
+                || raw["error"]["code"] != rejected["error"]["code"]
+                || raw["error"]["message"] != rejected["error"]["message"]
+                || evidence.get("lastObservation").is_some()
+                || evidence.get("frameWaitObservationScope").is_some()
+            {
+                return Err(format!("visual wait lost original provider failure evidence: {rejected}"));
+            }
+            for key in ["dispatched", "observationCompleted", "matched", "conditionVerified", "verified"] {
+                if evidence[key] != json!(false) {
+                    return Err(format!("visual provider failure omitted false {key}: {rejected}"));
+                }
+            }
+            for key in ["captureAttempted", "captureProduced", "captureOutputDelivered"] {
+                if evidence[key] != json!(false) || raw[key] != json!(false) {
+                    return Err(format!("visual provider failure fabricated {key}: {rejected}"));
+                }
+            }
+            if evidence.get("visualChangeObserved") != Some(&Value::Null)
+                || evidence.get("windowStateChanged") != Some(&Value::Null)
+            {
+                return Err(format!("visual provider failure fabricated a sampled change: {rejected}"));
+            }
+            visual_rejections.push(rejected.clone());
+        }
+        steps.push(SmokeStep {
+            name: "observe.waitFor.visual-failure-evidence".to_string(),
+            ok: true,
+            duration_ms: t0.elapsed().as_millis(),
+            detail: Some(json!(visual_rejections)),
+        });
     }
 
     let t0 = Instant::now();

@@ -364,6 +364,128 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
 }
 
 #[test]
+fn live_visual_wait_sequence_retains_initial_background_wake() {
+    use base64::Engine as _;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let input_tick = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    };
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let (_class, window, _, client, _) = print_fixture_with_proc(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, Some(template_fixture_proc),
+    );
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let local_left = u32::try_from(client.left + 13 - baseline.left).unwrap();
+    let local_top = u32::try_from(client.top + 17 - baseline.top).unwrap();
+    let mut template_rgba = Vec::with_capacity(24 * 24 * 4);
+    for y in 0..24 {
+        for x in 0..24 {
+            let channel = if x % 2 == 0 { 0 } else { 255 };
+            let pixel = [channel, channel, channel, 255];
+            template_rgba.extend_from_slice(&pixel);
+            let offset = (((local_top + y) * baseline.width + local_left + x) * 4) as usize;
+            assert_eq!(&baseline.rgba[offset..offset + 4], &pixel, "pixel ({x},{y})");
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 24, 24);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&template_rgba).unwrap();
+        writer.finish().unwrap();
+    }
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let before = SessionSnapshot::capture();
+    let input_before = input_tick();
+    let mut records = Vec::new();
+    for condition in ["image_absent", "text_present"] {
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        let minimized_before = unsafe { IsIconic(window.0) }.as_bool();
+        let query = if condition == "image_absent" {
+            json!({
+                "windowHandleHash": hash, "minimizedStrategy": "background_wake",
+                "templateBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+                "minScore": 1.0,
+                "region": { "left": local_left, "top": local_top, "width": 24, "height": 24 },
+            })
+        } else {
+            json!({
+                "windowHandleHash": hash, "minimizedStrategy": "background_wake",
+                "text": "WCM_UNRENDERED_VISUAL_WAIT_SENTINEL_010076",
+            })
+        };
+        let result = runtime.run_tool("observe.waitFor", &json!({
+            "condition": condition, "query": query, "timeoutMs": 1500,
+            "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        records.push(json!({
+            "condition": condition, "result": result,
+            "independentMinimizedBefore": minimized_before,
+            "independentMinimizedAfter": unsafe { IsIconic(window.0) }.as_bool(),
+        }));
+    }
+    let after = SessionSnapshot::capture();
+    let input_after = input_tick();
+    let raw_hwnd = window.0;
+    drop(window);
+    let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
+    let after_cleanup = SessionSnapshot::capture();
+    let input_after_cleanup = input_tick();
+    println!("live_visual_wait_sequence={}", json!({
+        "records": &records, "baselineCapture": baseline.capture_evidence(),
+        "independentlyCheckedMarkerPixels": 24 * 24,
+        "fixtureSetupForegroundBefore": setup_before.foreground,
+        "fixtureSetupCursorBefore": setup_before.cursor,
+        "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+        "foregroundAfterCleanup": after_cleanup.foreground,
+        "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+        "cursorAfterCleanup": after_cleanup.cursor,
+        "inputTickBefore": input_before, "inputTickAfter": input_after,
+        "inputTickAfterCleanup": input_after_cleanup,
+        "independentForegroundPreserved": after.observation_since(before).foreground_preserved,
+        "independentCursorPreserved": after.observation_since(before).cursor_preserved,
+        "windowPresentAfterCleanup": window_present_after_cleanup,
+        "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false, "inputDispatchPerformed": false,
+    }));
+    for record in records {
+        let result = &record["result"];
+        let evidence = &result["evidence"];
+        assert_eq!(result["error"]["code"], json!("timeout"), "{result}");
+        assert!(evidence["attempts"].as_u64().is_some_and(|attempts| attempts > 1), "{result}");
+        assert_eq!(record["independentMinimizedBefore"], json!(true));
+        assert_eq!(record["independentMinimizedAfter"], json!(false));
+        assert_eq!(evidence["windowMinimizedBefore"], json!(true), "{result}");
+        assert_eq!(evidence["windowMinimizedAfter"], json!(false));
+        assert_eq!(evidence["windowStateChanged"], json!(true));
+        assert_eq!(evidence["windowStateChangeObserved"], json!(true));
+        assert_eq!(evidence["minimizedWakeAttempted"], json!(true));
+        assert_eq!(evidence["minimizedWakeApplied"], json!(true));
+        assert_eq!(evidence["wokeFromMinimized"], json!(true));
+        assert_eq!(evidence["visualWaitObservationScope"], json!("fixed_window_provider_samples"));
+        assert_eq!(evidence["firstVisualObservation"]["minimizedWakeApplied"], json!(true));
+        assert_eq!(evidence["latestVisualObservation"]["minimizedWakeAttempted"], json!(false));
+        assert_eq!(evidence["latestVisualObservation"]["captureProduced"], json!(true));
+        for key in ["dispatched", "matched", "conditionVerified", "verified"] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        assert_eq!(evidence["visualChangeObserved"], serde_json::Value::Null);
+        assert!(evidence.get("frameWaitObservationScope").is_none());
+    }
+    assert!(!window_present_after_cleanup);
+}
+
+#[test]
 fn live_frame_wait_sequence_retains_baseline_background_wake() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;

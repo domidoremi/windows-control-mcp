@@ -1352,6 +1352,14 @@ impl Runtime {
                     "window_present" | "window_absent" => find_matching_window(&query),
                     _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
                 };
+                #[cfg(windows)]
+                let observation = if matches!(
+                    condition, "text_present" | "text_absent" | "image_present" | "image_absent",
+                ) && !window_hash.trim().is_empty() {
+                    retain_visual_wait_observation(last_observation.as_ref(), observation)
+                } else {
+                    observation
+                };
                 let (matched, payload) = match evaluate_presence_observation(condition, observation) {
                     Ok(evaluated) => evaluated,
                     Err(err) => return self.wait_for_provider_failure(
@@ -1625,9 +1633,44 @@ struct FrameObservation {
     outcome: Result<String, crate::providers::ProviderError>,
 }
 
-/// Sequence fields cover sampled captures, not continuous user-session or window-state safety.
 #[cfg(windows)]
 fn retain_frame_wait_capture_evidence(
+    prior: Option<&JsonObject>, current: &JsonObject, payload: &mut JsonObject,
+) {
+    retain_wait_sequence_evidence(prior, current, payload);
+    payload.insert("frameWaitObservationScope".to_string(), json!("capture_samples"));
+}
+
+/// Called only for visual providers whose query fixes the same target window for every read.
+#[cfg(windows)]
+fn retain_visual_wait_observation(
+    prior: Option<&JsonObject>,
+    mut observation: Result<JsonObject, crate::providers::ProviderError>,
+) -> Result<JsonObject, crate::providers::ProviderError> {
+    let mut current = match &observation {
+        Ok(payload) => payload.clone(),
+        Err(err) => err.payload.clone(),
+    };
+    if let Err(err) = &observation {
+        current.insert("error".to_string(), json!({ "code": err.code, "message": err.message }));
+    }
+    let first = prior.and_then(|prior| prior.get("firstVisualObservation")).cloned()
+        .unwrap_or_else(|| json!(current));
+    let payload = match &mut observation {
+        Ok(payload) => payload,
+        Err(err) => &mut err.payload,
+    };
+    retain_wait_sequence_evidence(prior, &current, payload);
+    payload.insert("visualWaitObservationScope".to_string(), json!("fixed_window_provider_samples"));
+    payload.insert("firstVisualObservation".to_string(), first);
+    payload.insert("latestVisualObservation".to_string(), json!(current));
+    payload.insert("visualChangeObserved".to_string(), Value::Null);
+    observation
+}
+
+/// Sequence fields cover sampled observations, not continuous session or window-state safety.
+#[cfg(windows)]
+fn retain_wait_sequence_evidence(
     prior: Option<&JsonObject>, current: &JsonObject, payload: &mut JsonObject,
 ) {
     let observed_any = |samples: &[Option<bool>]| {
@@ -1663,7 +1706,6 @@ fn retain_frame_wait_capture_evidence(
     payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
     payload.insert("windowStateChanged".to_string(), json!(net_change));
     payload.insert("windowStateChangeObserved".to_string(), json!(change_observed));
-    payload.insert("frameWaitObservationScope".to_string(), json!("capture_samples"));
     payload.insert("dispatched".to_string(), json!(false));
     payload.insert("verified".to_string(), json!(false));
 
@@ -1850,7 +1892,8 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "truncationReason", "providerReadError", "enumerationScope",
         "beforeCapture", "afterCapture", "visualChangeObserved", "resized", "imageMatch",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
-        "wakeObservationScope",
+        "wakeObservationScope", "visualWaitObservationScope",
+        "firstVisualObservation", "latestVisualObservation",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -3180,6 +3223,215 @@ mod tests {
             assert_eq!(result[destination]["backgroundSafe"], json!(false));
             assert_eq!(result[destination]["conditionVerified"], json!(true));
             assert_eq!(result[destination]["verified"], json!(false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_keeps_first_wake_and_raw_results_when_a_condition_matches() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        for (condition, route) in [("text_present", "winrt-ocr"), ("image_present", "image-template")] {
+            let first = json!({
+                "route": route, "captureRoute": "wgc-d3d11", "captureProduced": true,
+                "observationCompleted": true, "observationStatus": "not_found",
+                "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
+                "minimizedWakeAttempted": true, "minimizedWakeApplied": true, "wokeFromMinimized": true,
+                "wakeForegroundPreserved": true, "zOrderLowered": true,
+                "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+            }).as_object().cloned().unwrap();
+            let negative = crate::providers::ProviderError::new("target_not_found", "No matching content.", first.clone());
+            let observed = retain_visual_wait_observation(None, Err(negative));
+            let (matched, prior) = evaluate_presence_observation(condition, observed).unwrap();
+            assert!(!matched);
+            let latest = json!({
+                "route": route, "captureRoute": "print-window", "captureProduced": true,
+                "observationCompleted": true, "observationStatus": "found",
+                "windowMinimizedBefore": false, "windowMinimizedAfter": false, "windowStateChanged": false,
+                "minimizedWakeAttempted": false, "minimizedWakeApplied": false, "wokeFromMinimized": false,
+                "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+                "target": { "targetId": "latest-visual-target", "kind": "image" },
+            }).as_object().cloned().unwrap();
+            let observation = retain_visual_wait_observation(Some(&prior), Ok(latest.clone()));
+            let (matched, payload) = evaluate_presence_observation(condition, observation).unwrap();
+            assert!(matched);
+            let result = runtime.wait_for_matched(&tool, now_ms(), condition, 2, Instant::now(), payload);
+            for destination in [&result["data"], &result["evidence"], &result["data"]["lastObservation"]] {
+                assert_eq!(destination["visualWaitObservationScope"], json!("fixed_window_provider_samples"));
+                assert_eq!(destination["windowMinimizedBefore"], json!(true));
+                assert_eq!(destination["windowMinimizedAfter"], json!(false));
+                assert_eq!(destination["windowStateChanged"], json!(true));
+                assert_eq!(destination["windowStateChangeObserved"], json!(true));
+                assert_eq!(destination["minimizedWakeAttempted"], json!(true));
+                assert_eq!(destination["minimizedWakeApplied"], json!(true));
+                assert_eq!(destination["wokeFromMinimized"], json!(true));
+                assert_eq!(destination["wakeObservationScope"], json!("latest_recorded_wake_attempt"));
+                assert_eq!(destination["firstVisualObservation"], prior["firstVisualObservation"]);
+                assert_eq!(destination["firstVisualObservation"]["error"]["code"], json!("target_not_found"));
+                assert_eq!(destination["latestVisualObservation"], json!(latest));
+                assert_eq!(destination["captureRoute"], json!("print-window"));
+                assert_eq!(destination["dispatched"], json!(false));
+                assert_eq!(destination["verified"], json!(false));
+                assert_eq!(destination.get("visualChangeObserved"), Some(&Value::Null));
+                assert!(destination.get("frameWaitObservationScope").is_none());
+            }
+            assert_eq!(result["data"]["conditionVerified"], json!(true));
+            assert_eq!(result["data"]["target"], latest["target"]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_keeps_intermediate_state_and_unsafe_or_unknown_session_samples() {
+        let first = json!({
+            "windowMinimizedBefore": false, "windowMinimizedAfter": false, "windowStateChanged": false,
+            "minimizedWakeAttempted": false, "minimizedWakeApplied": false, "wokeFromMinimized": false,
+            "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+            "observationCompleted": true, "observationStatus": "not_found",
+        }).as_object().cloned().unwrap();
+        for (foreground, cursor) in [
+            (None, Some(true)), (Some(false), Some(true)),
+            (Some(true), None), (Some(true), Some(false)), (Some(true), Some(true)),
+        ] {
+            let prior = retain_visual_wait_observation(None, Ok(first.clone())).unwrap();
+            let middle = json!({
+                "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
+                "minimizedWakeAttempted": true, "minimizedWakeApplied": true, "wokeFromMinimized": true,
+                "foregroundPreserved": foreground, "cursorPreserved": cursor, "backgroundSafe": false,
+                "observationCompleted": true, "observationStatus": "not_found",
+            }).as_object().cloned().unwrap();
+            let prior = retain_visual_wait_observation(Some(&prior), Ok(middle)).unwrap();
+            let mut latest = retain_visual_wait_observation(Some(&prior), Ok(first.clone())).unwrap();
+            assert_eq!(latest["windowStateChanged"], json!(false));
+            assert_eq!(latest["windowStateChangeObserved"], json!(true));
+            assert_eq!(latest["minimizedWakeApplied"], json!(true));
+            assert_eq!(latest["foregroundPreserved"], json!(foreground));
+            assert_eq!(latest["cursorPreserved"], json!(cursor));
+            assert_eq!(latest["backgroundSafe"], json!(false));
+            assert_eq!(latest["firstVisualObservation"], json!(first));
+            assert_eq!(latest["latestVisualObservation"], json!(first));
+            let outer = window::SessionObservation {
+                foreground_preserved: Some(true), cursor_preserved: Some(true),
+            };
+            retain_wait_observation(&mut latest, outer);
+            let route_safe = latest["backgroundSafe"] == json!(true);
+            outer.attach(&mut latest, route_safe);
+            assert_eq!(latest["backgroundSafe"], json!(false));
+            if foreground != Some(true) || cursor != Some(true) {
+                assert_eq!(latest["providerObservation"]["foregroundPreserved"], json!(foreground));
+                assert_eq!(latest["providerObservation"]["cursorPreserved"], json!(cursor));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_failure_keeps_latest_diagnostics_and_prior_wake_without_verification() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let first = json!({
+            "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
+            "minimizedWakeAttempted": true, "minimizedWakeApplied": true, "wokeFromMinimized": true,
+            "zOrderLowered": true, "wakeZOrderBoundary": "immediate_shell_predecessor",
+            "foregroundPreserved": null, "cursorPreserved": true, "backgroundSafe": false,
+            "observationCompleted": true, "observationStatus": "not_found",
+            "wgcCleanup": { "primitiveAcknowledgements": 5, "resourceReleaseVerified": false },
+        }).as_object().cloned().unwrap();
+        let prior = retain_visual_wait_observation(None, Ok(first)).unwrap();
+        let current = json!({
+            "windowMinimizedBefore": true, "windowMinimizedAfter": true, "windowStateChanged": false,
+            "minimizedWakeAttempted": true, "minimizedWakeApplied": false, "wokeFromMinimized": false,
+            "wakeError": "latest wake failed", "captureStage": "background_wake",
+            "captureAttempted": false, "captureProduced": false, "captureReliable": false,
+            "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": false,
+            "observationCompleted": false, "observationStatus": "unavailable",
+        }).as_object().cloned().unwrap();
+        let original = crate::providers::ProviderError::new("provider_unavailable", "Latest provider failed.", current.clone());
+        let error = retain_visual_wait_observation(Some(&prior), Err(original)).unwrap_err();
+        let error = evaluate_presence_observation("image_absent", Err(error)).unwrap_err();
+        let result = runtime.wait_for_provider_failure(&tool, now_ms(), error, 3, Instant::now(), Some(prior.clone()));
+        for level in ["summary", "standard", "debug"] {
+            let formatted = crate::result::apply_evidence_level(result.clone(), Some(level), Some(&json!(1)));
+            let evidence = &formatted["evidence"];
+            assert_eq!(formatted["error"]["code"], json!("provider_unavailable"));
+            assert_eq!(formatted["error"]["message"], json!("Latest provider failed."));
+            assert_eq!(evidence["lastObservation"], json!(prior));
+            assert_eq!(evidence["firstVisualObservation"], prior["firstVisualObservation"]);
+            assert_eq!(evidence["latestVisualObservation"]["minimizedWakeApplied"], json!(false));
+            assert_eq!(evidence["latestVisualObservation"]["error"]["code"], json!("provider_unavailable"));
+            assert_eq!(evidence["latestVisualObservation"]["error"]["message"], json!("Latest provider failed."));
+            assert_eq!(evidence["captureStage"], json!("background_wake"));
+            assert_eq!(evidence["wakeError"], json!("latest wake failed"));
+            assert_eq!(evidence["minimizedWakeApplied"], json!(true));
+            assert_eq!(evidence["windowStateChanged"], json!(false));
+            assert_eq!(evidence["windowStateChangeObserved"], json!(true));
+            assert_eq!(evidence["foregroundPreserved"], Value::Null);
+            assert_eq!(evidence["backgroundSafe"], json!(false));
+            assert!(evidence.get("wakeZOrderBoundary").is_none());
+            assert!(evidence.get("wgcCleanup").is_none());
+            for key in ["dispatched", "observationCompleted", "matched", "conditionVerified", "verified"] {
+                assert_eq!(evidence[key], json!(false), "{key}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_does_not_fabricate_missing_state_or_capture_samples() {
+        let first = json!({
+            "windowMinimizedAfter": false, "windowStateChanged": null,
+            "foregroundPreserved": null, "cursorPreserved": true, "backgroundSafe": false,
+            "captureAttempted": false, "captureProduced": false,
+            "observationCompleted": false, "observationStatus": "unavailable",
+        }).as_object().cloned().unwrap();
+        let prior = retain_visual_wait_observation(None, Ok(first.clone())).unwrap();
+        let current = json!({
+            "windowMinimizedBefore": false, "windowMinimizedAfter": false, "windowStateChanged": false,
+            "minimizedWakeAttempted": false, "minimizedWakeApplied": false, "wokeFromMinimized": false,
+            "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+            "captureAttempted": true, "captureProduced": true,
+            "observationCompleted": true, "observationStatus": "not_found",
+        }).as_object().cloned().unwrap();
+        let latest = retain_visual_wait_observation(Some(&prior), Ok(current.clone())).unwrap();
+        for key in [
+            "windowMinimizedBefore", "windowStateChanged", "windowStateChangeObserved",
+            "foregroundPreserved", "minimizedWakeAttempted", "minimizedWakeApplied",
+        ] {
+            assert_eq!(latest.get(key), Some(&Value::Null), "{key}");
+        }
+        assert_eq!(latest["backgroundSafe"], json!(false));
+        assert_eq!(latest["captureProduced"], json!(true));
+        assert_eq!(latest["firstVisualObservation"], json!(first));
+        assert_eq!(latest["latestVisualObservation"], json!(current));
+        assert_eq!(latest["firstVisualObservation"]["captureProduced"], json!(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_scope_does_not_apply_to_uia_window_queries_or_missing_selectors() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for arguments in [
+            json!({
+                "condition": "window_absent", "timeoutMs": 50, "intervalMs": 50,
+                "query": { "windowHandleHash": "not-a-visual-wait-window" },
+            }),
+            json!({
+                "condition": "uia_absent", "timeoutMs": 50, "intervalMs": 50,
+                "query": { "windowHandleHash": "not-a-visual-wait-window", "name": "expected" },
+            }),
+            json!({ "condition": "text_absent", "query": { "text": "expected" } }),
+            json!({ "condition": "image_absent", "query": { "templateBase64": "!" } }),
+        ] {
+            let result = runtime.run_tool("observe.waitFor", &arguments);
+            let evidence = result.get("evidence").unwrap();
+            for destination in result.get("data").into_iter().chain(std::iter::once(evidence)) {
+                for key in [
+                    "visualWaitObservationScope", "firstVisualObservation", "latestVisualObservation",
+                    "frameWaitObservationScope",
+                ] {
+                    assert!(destination.get(key).is_none(), "{arguments}: {key}: {result:?}");
+                }
+            }
         }
     }
 
