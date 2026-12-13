@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.112`.
+Cargo workspace version: `0.10.113`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -61,6 +61,8 @@ args = []
 ```
 
 Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false` still allows a local PNG. Set it to `true` to read `data.pngBase64` with a 16 MiB encoded limit. Use only on trusted desktops. Window titles, images and recognized text can contain private data.
+
+For window captures, `pngPlaceholder=true` means the file contains a transparent 1×1 placeholder. Skip it for visual checks. `pngDimensions` gives the file dimensions, which can differ from the window bounds. If writing the placeholder fails, `pngPlaceholderReason` records why no frame was available.
 
 ## Choose a route
 

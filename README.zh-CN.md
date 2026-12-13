@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.112`。
+Cargo 工作区版本：`0.10.113`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -61,6 +61,8 @@ args = []
 ```
 
 先检查 `structuredContent.ok`、`error` 和 `evidence`。`includePixels=false` 仍可生成本地 PNG。需要内联图像时设为 `true`，从 `data.pngBase64` 读取，编码后上限 16 MiB。仅在可信桌面使用，窗口标题、截图和识别文本可能含有隐私数据。
+
+窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
 
 ## 按应用和窗口状态选择路径
 
