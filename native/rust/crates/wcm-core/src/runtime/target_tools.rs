@@ -1367,7 +1367,7 @@ impl Runtime {
                     let dy = match parse_interact_integer_arg(
                         args,
                         "deltaY",
-                        -120,
+                        crate::providers::default_scroll_delta_y(args),
                         i64::from(i32::MIN)..=i64::from(i32::MAX),
                     ) {
                         Ok(value) => value as i32,
@@ -1380,6 +1380,12 @@ impl Runtime {
                             );
                         }
                     };
+                    if dx != 0 && dy != 0 {
+                        return self.action_interact_validation_failure(
+                            tool, started_at, Some("$.deltaY"),
+                            "UIA semantic scroll supports one axis per call. Supply only deltaX or deltaY.",
+                        );
+                    }
                     if dx == 0 && dy == 0 {
                         let mut payload = JsonObject::new();
                         payload.insert("ok".to_string(), json!(true));
@@ -2270,7 +2276,10 @@ impl<'a> BackgroundAction<'a> {
             "scroll" => {
                 let (x, y) = point()?;
                 let dx = parse_interact_integer_arg(args, "deltaX", 0, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
-                let dy = parse_interact_integer_arg(args, "deltaY", -120, i64::from(i32::MIN)..=i64::from(i32::MAX))? as i32;
+                let dy = parse_interact_integer_arg(
+                    args, "deltaY", crate::providers::default_scroll_delta_y(args),
+                    i64::from(i32::MIN)..=i64::from(i32::MAX),
+                )? as i32;
                 Ok(Self::Scroll(x, y, dx, dy))
             }
             "typeText" => {
@@ -2929,6 +2938,11 @@ mod tests {
         let args = json!({ "x": 1, "y": 2, "deltaX": 35.0, "deltaY": -10.0 });
         let parsed = BackgroundAction::parse("scroll", args.as_object().unwrap(), None).unwrap();
         assert!(matches!(parsed, BackgroundAction::Scroll(1, 2, 35, -10)));
+        for dx in [0, 35, -35] {
+            let args = json!({"x":1, "y":2, "deltaX":dx});
+            let parsed = BackgroundAction::parse("scroll", args.as_object().unwrap(), None).unwrap();
+            assert!(matches!(parsed, BackgroundAction::Scroll(1, 2, actual, 0) if actual == dx));
+        }
     }
 
     #[cfg(windows)]
@@ -3256,6 +3270,9 @@ mod tests {
 
         // Preserve integral JSON floats for timeoutMs and semantic scroll deltaX/deltaY without direction inversion.
         for (args, expected_dir, expected_timeout, expected_dx, expected_dy) in [
+            (json!({"action":"scroll", "targetId":"semantic-uia"}), "down", 800, 0, -120),
+            (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":-40.0}), "left", 800, -40, 0),
+            (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":40}), "right", 800, 40, 0),
             (
                 json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 120.0, "timeoutMs": 50.0 }),
                 "up",
@@ -3332,6 +3349,7 @@ mod tests {
 
         // Zero semantic scroll delta is a non-dispatched no-op and must not scroll right.
         for zero_args in [
+            json!({ "action": "scroll", "targetId": "semantic-uia", "deltaX": 0.0 }),
             json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 0 }),
             json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "auto", "deltaX": 0.0, "deltaY": 0.0, "verifyVisualChange": true }),
         ] {
@@ -3351,6 +3369,14 @@ mod tests {
                 assert_eq!(result[section]["verificationMethod"], json!("none"));
             }
         }
+
+        let diagonal = runtime.run_tool("action.interact", &json!({
+            "action":"scroll", "targetId":"semantic-uia", "deltaX":40, "deltaY":-120,
+        }));
+        assert_eq!(diagonal["error"]["code"], json!("validation_failed"));
+        assert_eq!(diagonal["evidence"]["inputPath"], json!("$.deltaY"));
+        assert_eq!(diagonal["evidence"]["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(diagonal["evidence"]["dispatched"], json!(false));
 
         // Explicit invalid deltaX/deltaY on semantic scroll reject before invoking UIA.
         for (field, invalid_val, expected_path) in [

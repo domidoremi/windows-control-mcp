@@ -25,6 +25,11 @@ pub mod window;
 #[cfg(windows)]
 mod winrt;
 
+// Only a scroll with neither axis specified requests the default downward step.
+pub(crate) fn default_scroll_delta_y(args: &JsonObject) -> i64 {
+    if args.contains_key("deltaX") { 0 } else { -120 }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderError {
     pub code: String,
