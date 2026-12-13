@@ -1285,7 +1285,9 @@ fn dom_action_dispatch(
     Ok(out)
 }
 
-pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 25] = [
+pub(crate) const SCREENSHOT_EVIDENCE_FIELDS: [&str; 27] = [
+    "captureRoute",
+    "dispatched",
     "captureMethod",
     "captureAttempted",
     "cdpRequestWriteAttempted",
@@ -1330,6 +1332,8 @@ fn dom_screenshot_with_png_budget(
         "provider": "dom",
         "route": "dom",
         "captureMethod": "cdp-page-capture",
+        "captureRoute": "none",
+        "dispatched": false,
         "path": output_path.display().to_string(),
         "captureAttempted": false,
         "cdpRequestWriteAttempted": false,
@@ -1361,6 +1365,7 @@ fn dom_screenshot_with_png_budget(
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
         out.insert("captureStage".to_string(), json!("cdp_capture"));
+        out.insert("captureRoute".to_string(), json!("dom"));
         out.insert("captureAttempted".to_string(), json!(true));
         let res = ws_cdp_call(ws_url, "Page.captureScreenshot", json!({ "format": "png" }))
             .inspect_err(|error| {
@@ -2435,6 +2440,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("wcm-dom-shot-{}.png", crate::result::trace_id()));
         let missing = dom_screenshot(&JsonObject::new(), &path).unwrap_err();
         assert_eq!(missing.payload["captureStage"], json!("target_validation"));
+        assert_eq!(missing.payload["captureRoute"], json!("none"));
         assert_eq!(missing.payload["captureAttempted"], json!(false));
         assert_eq!(missing.payload["cdpRequestWriteAttempted"], json!(false));
         assert_eq!(missing.payload["captureOutputCompleted"], json!(false));
@@ -2445,6 +2451,7 @@ mod tests {
         let target = json!({ "wsUrl": format!("ws://{address}/page/fixture") }).as_object().cloned().unwrap();
         let closed = dom_screenshot(&target, &path).unwrap_err();
         assert_eq!(closed.payload["captureStage"], json!("cdp_capture"));
+        assert_eq!(closed.payload["captureRoute"], json!("dom"));
         assert_eq!(closed.payload["captureAttempted"], json!(true));
         assert_eq!(closed.payload["cdpRequestWriteAttempted"], json!(false));
         assert_eq!(closed.payload["cdpCaptureAcknowledged"], json!(false));
@@ -2455,6 +2462,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["method"], json!("Page.captureScreenshot"));
         assert_eq!(disconnected.payload["cdpRequestWriteAttempted"], json!(true));
+        assert_eq!(disconnected.payload["dispatched"], json!(false));
         assert_eq!(disconnected.payload["cdpCaptureAcknowledged"], json!(false));
         for error in [missing, closed, disconnected] {
             assert_eq!(error.code, "provider_unavailable");
@@ -2661,6 +2669,8 @@ mod tests {
         assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
         assert_eq!(result["evidence"]["pngReadCompleted"], json!(true));
         assert_eq!(result["evidence"]["pngInlinePrepared"], json!(true));
+        assert_eq!(result["evidence"]["dispatched"], json!(false));
+        assert_eq!(result["evidence"]["captureRoute"], json!("dom"));
         for section in ["data", "evidence"] {
             assert_eq!(result[section]["captureCursorRequested"], json!(true));
             assert_eq!(result[section].get("wgcCursorSettingAcknowledged"), Some(&Value::Null));

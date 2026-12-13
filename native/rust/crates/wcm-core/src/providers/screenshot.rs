@@ -1219,9 +1219,19 @@ mod imp {
         };
         payload.insert("captureCursorRequested".to_string(), json!(options.capture_cursor));
         payload.entry("wgcCursorSettingAcknowledged".to_string()).or_insert(serde_json::Value::Null);
+        // A single screenshot does not dispatch an input action or compare two frames.
+        payload.insert("dispatched".to_string(), json!(false));
+        payload.insert("visualChangeObserved".to_string(), serde_json::Value::Null);
+        payload.insert("verified".to_string(), json!(false));
         attach_capture_context(
             payload, options, minimized_before, minimized_after, observation, wake.as_ref(),
         );
+        let route = payload["route"].clone();
+        payload.entry("captureRoute".to_string()).or_insert(route);
+        if payload.get("captureReliable") == Some(&json!(false)) {
+            payload.insert("observationCompleted".to_string(), json!(false));
+            payload.insert("observationStatus".to_string(), json!("unavailable"));
+        }
         result
     }
 
@@ -1661,6 +1671,11 @@ mod imp {
             let tmp = std::env::temp_dir().join("wcm-shot-missing.png");
             let err = screenshot_capture("nonexistent-window-hash", &tmp).unwrap_err();
             assert_eq!(err.code, "target_not_found");
+            for key in ["dispatched", "verified", "observationCompleted", "captureAttempted"] {
+                assert_eq!(err.payload.get(key), Some(&json!(false)), "{key}");
+            }
+            assert_eq!(err.payload.get("visualChangeObserved"), Some(&serde_json::Value::Null));
+            assert_eq!(err.payload["observationStatus"], json!("unavailable"));
             assert_eq!(err.payload.get("captureReliable"), Some(&json!(false)));
             let observed_preserved = err.payload.get("foregroundPreserved") == Some(&json!(true))
                 && err.payload.get("cursorPreserved") == Some(&json!(true));
@@ -1738,6 +1753,10 @@ mod imp {
                     };
                     assert_eq!(result.is_err(), failed);
                     assert_eq!(payload["route"], json!("print-window"));
+                    assert_eq!(payload["captureRoute"], json!("print-window"));
+                    assert_eq!(payload["dispatched"], json!(false));
+                    assert_eq!(payload["verified"], json!(false));
+                    assert_eq!(payload["visualChangeObserved"], json!(null));
                     assert_eq!(payload["captureReliable"], json!(!failed));
                     assert_eq!(payload["wgcError"], json!("Controlled WGC failure"));
                     assert_eq!(payload["minimizedStrategy"], json!("background_wake"));

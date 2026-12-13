@@ -83,6 +83,9 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     for key in [
         "route",
         "captureMethod",
+        "dispatched",
+        "verified",
+        "visualChangeObserved",
         "wokeFromMinimized",
         "minimizedWakeAttempted",
         "minimizedWakeApplied",
@@ -1010,6 +1013,7 @@ mod tests {
     fn window_capture_evidence_retains_cleanup_and_withheld_output_without_promoting_session_state() {
         let payload = json!({
             "route": "wgc-d3d11", "captureReliable": false,
+            "dispatched": false, "verified": false, "visualChangeObserved": null,
             "captureCursorRequested": true, "wgcCursorSettingAcknowledged": false,
             "wgcCursorSettingError": "controlled setter failure",
             "wgcCleanup": {
