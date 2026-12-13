@@ -1128,8 +1128,12 @@ impl Runtime {
                 return res;
             }
         };
-        let native = self.live_session(session_id).and_then(|session| session.native_uia);
         let before = window::SessionSnapshot::capture();
+        // A live-session lookup prunes expired entries before stop can account for them.
+        // Clone only the lease and release the lock before waiting on the UIA worker.
+        let native = self.state.read().ok().and_then(|state| {
+            state.sessions.get(session_id).and_then(|session| session.native_uia.clone())
+        });
         let native_before = native.as_ref().map(uia_events::NativeSubscription::status);
         let hash = native_before.as_ref().and_then(|status| status.get("windowHandleHash")).and_then(Value::as_str);
         let minimized_before = crate::providers::action_evidence::minimized_state(hash);
@@ -1142,32 +1146,50 @@ impl Runtime {
                         minimized_before, crate::providers::action_evidence::minimized_state(hash),
                     );
                     error.payload.insert("route".to_string(), json!("uia-native-events"));
+                    error.payload.insert("releasedBuffers".to_string(), json!(false));
+                    error.payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(false));
+                    error.payload.insert("dispatched".to_string(), json!(false));
                     error.payload.insert("verified".to_string(), json!(false));
                     return self.windows_provider_failure(
                         tool, started_at, &error,
-                        "Native handler removal was not acknowledged; the session is retained for a later explicit stop.",
+                        "Native handler removal was not acknowledged. Retry observe.stop if the session is still available.",
                     );
                 }
             }
         } else { None };
-        let existed = self.delete_session(session_id);
+        let removed = self.delete_session(session_id);
+        let expired = removed.ok().flatten();
+        let existed = expired.is_some();
         let mut data = JsonObject::new();
         data.insert("sessionId".to_string(), json!(session_id));
         data.insert("stopped".to_string(), json!(existed));
         let mut evidence = JsonObject::new();
         evidence.insert("releasedBuffers".to_string(), json!(existed));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        evidence.insert("sessionExpired".to_string(), json!(expired));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+        let after = window::SessionSnapshot::capture();
+        let minimized_after = crate::providers::action_evidence::minimized_state(hash);
+        crate::providers::action_evidence::attach_session(&mut evidence, before, after, minimized_before, minimized_after);
         if let Some(status) = native_status {
             data.insert("nativeUiaEvents".to_string(), json!(status));
             evidence.insert("nativeUiaEvents".to_string(), json!(status));
-            let after = window::SessionSnapshot::capture();
-            let minimized_after = crate::providers::action_evidence::minimized_state(hash);
+            crate::providers::action_evidence::attach_session(&mut data, before, after, minimized_before, minimized_after);
             for payload in [&mut data, &mut evidence] {
-                crate::providers::action_evidence::attach_session(payload, before, after, minimized_before, minimized_after);
                 payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(true));
                 payload.insert("route".to_string(), json!("uia-native-events"));
                 payload.insert("verified".to_string(), json!(false));
             }
+        } else {
+            evidence.insert("route".to_string(), json!("none"));
+        }
+        if removed.is_err() {
+            evidence.insert("degradedReason".to_string(), json!("observation_storage_unavailable"));
+            return failure(
+                tool, started_at, "provider_unavailable", "Observation session storage is unavailable.",
+                "Inspect native handler cleanup diagnostics and restart the runtime.", evidence, false,
+            );
         }
         success(tool, started_at, data, evidence)
     }
@@ -3120,6 +3142,44 @@ mod tests {
     }
 
     #[test]
+    fn observation_stop_accounts_for_expired_buffers_only_once() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut expired = session();
+        expired.expires_at = 0;
+        runtime.store_session(expired).unwrap();
+        for first in [true, false] {
+            let result = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+            assert_eq!(result["data"]["stopped"], first);
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["releasedBuffers"], first);
+            assert_eq!(evidence.get("sessionExpired"), Some(&json!(first.then_some(true))));
+            assert_eq!(evidence["route"], "none");
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["verified"], false);
+            assert!(evidence.get("nativeHandlerRemovalAcknowledged").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observation_stop_expired_lease_requires_cleanup_acknowledgement() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut expired = session();
+        expired.expires_at = 0;
+        expired.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+        runtime.store_session(expired).unwrap();
+        let failed = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+        assert_eq!(failed["ok"], false);
+        let evidence = &failed["evidence"];
+        assert_eq!(evidence["nativeUiaEvents"]["callbacksCancelled"], true);
+        assert_eq!(evidence["nativeHandlerRemovalAcknowledged"], false);
+        assert_eq!(evidence["releasedBuffers"], false);
+        assert_eq!(evidence["dispatched"], false);
+        assert!(runtime.state.read().unwrap().sessions.contains_key("test"));
+    }
+
+    #[test]
     fn unavailable_session_storage_must_not_report_a_created_session() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3132,6 +3192,10 @@ mod tests {
         assert_eq!(failed["evidence"]["sessionStored"], json!(false));
         assert_eq!(failed["evidence"]["verified"], json!(false));
         assert!(failed["evidence"]["sessionId"].as_str().is_some());
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+        assert_eq!(stopped["ok"], false);
+        assert_eq!(stopped["error"]["code"], "provider_unavailable");
+        assert_eq!(stopped["evidence"]["releasedBuffers"], false);
     }
 
     #[cfg(windows)]
@@ -3161,7 +3225,7 @@ mod tests {
                 "expire_read" => assert!(runtime.live_session("native-lifecycle").is_none()),
                 "expire_update" => assert!(runtime.update_session("native-lifecycle", |_| {}).is_none()),
                 "prune" => runtime.store_session(session()).unwrap(),
-                "delete" => assert!(runtime.delete_session("native-lifecycle")),
+                "delete" => assert!(runtime.delete_session("native-lifecycle").unwrap().is_some()),
                 _ => unreachable!(),
             }
             assert!(runtime.live_session("native-lifecycle").is_none());

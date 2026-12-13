@@ -237,16 +237,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn delete_session(&self, session_id: &str) -> bool {
-        self.state
-            .write()
-            .is_ok_and(|mut guard| {
-                let Some(session) = guard.sessions.remove(session_id) else {
-                    return false;
-                };
-                session.cancel_native_subscription();
-                true
-            })
+    // Return the TTL state of the entry removed by this call, if any.
+    fn delete_session(&self, session_id: &str) -> Result<Option<bool>, ()> {
+        let removed = self.state.write().map_err(|_| ())?.sessions.remove(session_id);
+        Ok(removed.map(|session| {
+            let expired = now_ms() >= session.expires_at;
+            session.cancel_native_subscription();
+            expired
+        }))
     }
 
     fn live_session(&self, session_id: &str) -> Option<ObservationSession> {
