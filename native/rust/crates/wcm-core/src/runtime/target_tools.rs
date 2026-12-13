@@ -1053,14 +1053,7 @@ impl Runtime {
                         "reason": "visual_check_requires_successful_explicit_background_message_dispatch"
                     }));
                 }
-                payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
-                payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
-                payload.insert("windowStateChanged".to_string(), json!(minimized_before.zip(minimized_after).map(|(a, b)| a != b)));
-                payload.insert("wokeFromMinimized".to_string(), json!(minimized_before.zip(minimized_after).map(|(a, b)| a && !b)));
-                payload.insert("minimizedWakeAttempted".to_string(), json!(false));
-                if let Some(ref wake) = wake {
-                    wake.attach(payload);
-                }
+                attach_interaction_window_state(payload, minimized_before, minimized_after, wake.as_ref());
                 attach_interaction_session(payload, observation, intrusive);
                 payload.insert("foregroundChanged".to_string(), json!(observation.foreground_preserved.map(|preserved| !preserved)));
                 payload.insert("pointerMoved".to_string(), json!(observation.cursor_preserved.map(|preserved| !preserved)));
@@ -2321,6 +2314,22 @@ impl<'a> BackgroundAction<'a> {
     }
 }
 
+fn attach_interaction_window_state(
+    payload: &mut JsonObject, before: Option<bool>, after: Option<bool>, wake: Option<&window::BackgroundWakeOutcome>,
+) {
+    if let Some(wake) = wake {
+        wake.attach(payload);
+    } else {
+        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+        payload.insert("minimizedWakeApplied".to_string(), json!(false));
+        payload.insert("wokeFromMinimized".to_string(), json!(before.zip(after).map(|(a, b)| a && !b)));
+    }
+    // A recorded wake can be followed by another minimize or a lost final sample.
+    payload.insert("windowMinimizedBefore".to_string(), json!(before));
+    payload.insert("windowMinimizedAfter".to_string(), json!(after));
+    payload.insert("windowStateChanged".to_string(), json!(before.zip(after).map(|(a, b)| a != b)));
+}
+
 fn attach_interaction_session(payload: &mut JsonObject, observation: window::SessionObservation, intrusive: bool) {
     let route_safe = !intrusive && payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true)
         && visual_capture_samples_safe(payload);
@@ -2891,6 +2900,35 @@ mod tests {
             print_window_worker: None,
             frame_byte_budget: None,
         }
+    }
+
+    #[test]
+    fn interaction_window_state_keeps_wake_history_separate_from_net_change() {
+        let wake = window::BackgroundWakeOutcome {
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(false),
+            applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
+            z_order_above_shell: None, error: Some("foreground changed".to_string()),
+        };
+        for (after, changed) in [(Some(true), Some(false)), (Some(false), Some(true)), (None, None)] {
+            let mut payload = json!({"dispatched":false,"verified":false}).as_object().unwrap().clone();
+            attach_interaction_window_state(&mut payload, Some(true), after, Some(&wake));
+            assert_eq!(payload["windowMinimizedBefore"], true);
+            assert_eq!(payload["windowMinimizedAfter"], json!(after));
+            assert_eq!(payload["windowStateChanged"], json!(changed));
+            assert_eq!(payload["minimizedWakeAttempted"], true);
+            assert_eq!(payload["minimizedWakeApplied"], true);
+            assert_eq!(payload["wokeFromMinimized"], true);
+            assert_eq!(payload["wakeForegroundPreserved"], false);
+            assert_eq!(payload["wakeError"], "foreground changed");
+            assert_eq!(payload["dispatched"], false);
+            assert_eq!(payload["verified"], false);
+        }
+        let mut payload = JsonObject::new();
+        attach_interaction_window_state(&mut payload, Some(true), Some(false), None);
+        assert_eq!(payload["minimizedWakeAttempted"], false);
+        assert_eq!(payload["minimizedWakeApplied"], false);
+        assert_eq!(payload["wokeFromMinimized"], true);
+        assert_eq!(payload["windowStateChanged"], true);
     }
 
     #[cfg(windows)]
