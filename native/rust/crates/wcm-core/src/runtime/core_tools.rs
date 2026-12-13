@@ -941,6 +941,8 @@ impl Runtime {
         for key in ["data", "evidence"] {
             if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
                 observation.attach(payload, true);
+                payload.insert("dispatched".to_string(), json!(false));
+                payload.insert("verified".to_string(), json!(false));
             }
         }
         result
@@ -1045,11 +1047,7 @@ impl Runtime {
         let effective_cursor = requested_cursor.max(session.dropped_events).min(session.cursor);
         let start_idx = effective_cursor.saturating_sub(session.dropped_events);
         let end_idx = start_idx.saturating_add(limit).min(session.events.len());
-        let events: Vec<Value> = session.events[start_idx..end_idx]
-            .iter()
-            .cloned()
-            .map(Value::Object)
-            .collect();
+        let events = &session.events[start_idx..end_idx];
         let next_cursor = effective_cursor + events.len();
 
         let mut data = JsonObject::new();
@@ -1058,12 +1056,16 @@ impl Runtime {
         data.insert("nextCursor".to_string(), json!(next_cursor));
         data.insert("totalEvents".to_string(), json!(session.cursor));
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
-        data.insert("events".to_string(), Value::Array(events));
+        data.insert("events".to_string(), Value::Array(events.iter().cloned().map(Value::Object).collect()));
         data.insert("bounded".to_string(), json!(true));
         data.insert("windowSummaryComplete".to_string(), json!(session.window_summary_complete));
         attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
 
         let mut evidence = JsonObject::new();
+        let receipts: JsonObject = events.iter().filter_map(frame_event_receipt).collect();
+        if !receipts.is_empty() {
+            evidence.insert("frameReceipts".to_string(), Value::Object(receipts));
+        }
         evidence.insert("bufferSize".to_string(), json!(session.events.len()));
         evidence.insert("refreshed".to_string(), json!(refresh));
         evidence.insert("windowRefreshApplied".to_string(), json!(refresh_applied));
@@ -1074,8 +1076,6 @@ impl Runtime {
             data.insert("nativeEventRoute".to_string(), json!("uia-native-events"));
             evidence.insert("nativeEventRoute".to_string(), json!("uia-native-events"));
             evidence.insert("nativeEventBufferDrained".to_string(), json!(true));
-            data.insert("verified".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
         }
         success(tool, started_at, data, evidence)
     }
@@ -2293,6 +2293,23 @@ fn apply_frame_observation(
     (report, event)
 }
 
+// Object keys preserve the original event sequence when summary mode drops arrays.
+fn frame_event_receipt(event: &JsonObject) -> Option<(String, Value)> {
+    match event.get("type")?.as_str()? {
+        "frame_baseline_established" | "frame_changed" | "frame_capture_failed" | "frame_observation_discarded" => {}
+        _ => return None,
+    }
+    let seq = event.get("seq")?.as_u64()?;
+    let mut receipt = JsonObject::new();
+    copy_observation_evidence(event, &mut receipt);
+    for key in ["type", "timestampMs", "windowHandleHash", "error", "baselineUnchanged", "discardedReason"] {
+        if let Some(value) = event.get(key) {
+            receipt.insert(key.to_string(), value.clone());
+        }
+    }
+    Some((seq.to_string(), Value::Object(receipt)))
+}
+
 fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) {
     screenshot::copy_capture_evidence(source, destination);
     for key in [
@@ -3315,6 +3332,67 @@ mod tests {
     }
 
     #[test]
+    fn event_pagination_summarizes_only_retained_frame_events_on_the_requested_page() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut observed = session();
+        for event in [
+            json!({ "type": "frame_capture_failed" }),
+            json!({ "type": "window_opened", "title": "unrelated" }),
+            json!({
+                "type": "frame_baseline_established", "baselineReset": true,
+                "previousCaptureRoute": "wgc", "captureRoute": "print_window",
+                "baselineResetReason": "capture_route_changed", "minimizedWakeApplied": true,
+                "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
+                "wgcCleanupFailed": true, "verified": false, "visualChangeObserved": null,
+            }),
+            json!({ "type": "frame_changed", "visualChangeObserved": true, "verified": false }),
+            json!({
+                "type": "frame_observation_discarded", "baselineUnchanged": true,
+                "discardedReason": "newer_frame_observation_already_applied",
+            }),
+        ] {
+            observed.push_event(event.as_object().unwrap().clone());
+        }
+        observed.events.remove(0);
+        observed.dropped_events = 1;
+        runtime.store_session(observed).unwrap();
+        let page = |cursor, limit| {
+            let result = runtime.run_tool("observe.events", &json!({
+                "sessionId": "test", "cursor": cursor, "limit": limit,
+            }));
+            crate::result::apply_evidence_level(result, Some("summary"), None)
+        };
+        let first = page(0, 2);
+        assert_eq!(first["summary"]["cursor"], 1);
+        assert_eq!(first["summary"]["nextCursor"], 3);
+        let receipts = first["evidence"]["frameReceipts"].as_object().unwrap();
+        assert_eq!(receipts.len(), 1);
+        let baseline = &receipts["2"];
+        assert_eq!(baseline["baselineResetReason"], "capture_route_changed");
+        assert_eq!(baseline["previousCaptureRoute"], "wgc");
+        assert_eq!(baseline["captureRoute"], "print_window");
+        assert_eq!(baseline["minimizedWakeApplied"], true);
+        assert_eq!(baseline["wgcCleanupFailed"], true);
+        assert_eq!(baseline["foregroundPreserved"], true);
+        assert_eq!(baseline["cursorPreserved"], false);
+        assert_eq!(baseline["backgroundSafe"], false);
+        assert_eq!(baseline.get("visualChangeObserved"), Some(&Value::Null));
+        let second = page(3, 2);
+        let evidence = &second["evidence"];
+        assert_eq!(evidence["frameReceipts"].as_object().unwrap().len(), 2);
+        assert_eq!(evidence["frameReceipts"]["3"]["visualChangeObserved"], true);
+        assert_eq!(evidence["frameReceipts"]["3"]["verified"], false);
+        assert_eq!(evidence["frameReceipts"]["4"]["baselineUnchanged"], true);
+        assert_eq!(evidence["frameReceipts"]["4"]["discardedReason"], "newer_frame_observation_already_applied");
+        assert_eq!(evidence["dispatched"], false);
+        assert_eq!(evidence["verified"], false);
+        assert!(!evidence.as_object().unwrap().contains_key("visualChangeObserved"));
+        for cursor in [1, 5] {
+            assert!(page(cursor, 1)["evidence"].get("frameReceipts").is_none());
+        }
+    }
+
+    #[test]
     fn event_pagination_index_conversion_preserves_exact_integer_bounds() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("observe.events").unwrap();
@@ -3959,6 +4037,13 @@ mod tests {
         let events = runtime.run_tool("observe.events", &json!({"sessionId": session_id, "limit": 100}));
         assert_eq!(events["ok"], json!(true));
         assert!(events["data"]["events"].as_array().unwrap().contains(frame_event));
+        let summary = crate::result::apply_evidence_level(events, Some("summary"), None);
+        let receipt = &summary["evidence"]["frameReceipts"][frame_event["seq"].to_string()];
+        assert_eq!(receipt["type"], "frame_capture_failed");
+        assert_eq!(receipt["error"], frame_event["error"]);
+        assert_eq!(receipt["observationStatus"], "unavailable");
+        assert_eq!(receipt["verified"], false);
+        assert_eq!(receipt["windowHandleHash"], "nonexistent-frame-target");
         let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
         assert_eq!(cached["ok"], json!(true));
         assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
