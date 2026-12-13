@@ -288,6 +288,8 @@ mod imp {
         })
     }
 
+    const REMOVE_FRAME_ARRIVED: &str = "Direct3D11CaptureFramePool.RemoveFrameArrived";
+
     struct FrameArrivedGuard<'a> {
         frame_pool: &'a Direct3D11CaptureFramePool,
         token: i64,
@@ -297,7 +299,7 @@ mod imp {
     impl Drop for FrameArrivedGuard<'_> {
         fn drop(&mut self) {
             self.cleanup.record(
-                "Direct3D11CaptureFramePool.RemoveFrameArrived",
+                REMOVE_FRAME_ARRIVED,
                 self.frame_pool.RemoveFrameArrived(self.token),
             );
         }
@@ -522,6 +524,7 @@ mod imp {
             .FrameArrived(&handler)
             .map_err(|e| format!("FrameArrived registration failed: {e}"))?;
 
+        cleanup.register(REMOVE_FRAME_ARRIVED);
         let _event_guard = FrameArrivedGuard {
             frame_pool: &frame_pool,
             token,
@@ -696,6 +699,13 @@ mod imp {
             );
             wrapper.Trim().unwrap();
             unsafe { ctx.d3d_device.GetDeviceRemovedReason() }.unwrap();
+            drop(wrapper);
+            let report = cleanup.snapshot().payload();
+            assert_eq!(report["registeredPrimitives"], serde_json::json!(2));
+            assert_eq!(report["pendingPrimitives"], serde_json::json!([]));
+            assert_eq!(report["primitiveAcknowledgements"], serde_json::json!(2));
+            assert_eq!(report["apiAcknowledged"], serde_json::json!(true));
+            assert_eq!(report["resourceReleaseVerified"], serde_json::json!(false));
         }
 
         #[test]
@@ -736,7 +746,8 @@ mod imp {
                 )
             }).join().unwrap();
             let cleanup = rejected.cleanup.payload();
-            assert_eq!(cleanup["primitiveAttempts"], serde_json::json!(1));
+            assert_eq!(cleanup["primitiveAttempts"], serde_json::json!(1),
+                "WGC budget probe result: {:?}, cleanup: {cleanup:?}", rejected.result.as_ref().err());
             assert_eq!(cleanup["apiAcknowledged"], serde_json::json!(true));
             assert_eq!(cleanup["resourceReleaseVerified"], serde_json::json!(false));
             let error = rejected.result.unwrap_err();

@@ -1516,8 +1516,10 @@ fn controlled_wgc_cleanup(reject_event_removal: bool) -> NativeCleanupReport {
         "Direct3D11CaptureFramePool.Close",
         "IDirect3DDevice.Close",
     ] {
+        cleanup.register(resource);
         cleanup.record(resource, Ok(()));
     }
+    cleanup.register("Direct3D11CaptureFramePool.RemoveFrameArrived");
     cleanup.record(
         "Direct3D11CaptureFramePool.RemoveFrameArrived",
         if reject_event_removal {

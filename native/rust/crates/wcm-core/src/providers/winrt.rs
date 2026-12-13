@@ -42,6 +42,8 @@ struct NativeCleanupFailure {
 /// Native cleanup acknowledgements do not independently verify resource release.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NativeCleanupReport {
+    registered: u32,
+    pending: Vec<&'static str>,
     attempts: u32,
     acknowledgements: u32,
     failures: Vec<NativeCleanupFailure>,
@@ -49,19 +51,25 @@ pub(crate) struct NativeCleanupReport {
 }
 
 impl NativeCleanupReport {
+    fn observation_complete(&self) -> bool {
+        !self.observation_failed && self.pending.is_empty()
+    }
+
     pub(crate) fn has_failure(&self) -> bool {
-        self.observation_failed || !self.failures.is_empty()
+        !self.observation_complete() || !self.failures.is_empty()
     }
 
     pub(crate) fn payload(&self) -> JsonObject {
         let acknowledged = if !self.failures.is_empty() {
             Some(false)
-        } else if self.observation_failed || self.attempts == 0 {
+        } else if !self.observation_complete() || self.attempts == 0 {
             None
         } else {
             Some(self.attempts == self.acknowledgements)
         };
         let mut payload = JsonObject::new();
+        payload.insert("registeredPrimitives".to_string(), json!(self.registered));
+        payload.insert("pendingPrimitives".to_string(), json!(self.pending));
         payload.insert("attempted".to_string(), json!(self.attempts > 0));
         payload.insert("primitiveAttempts".to_string(), json!(self.attempts));
         payload.insert(
@@ -69,7 +77,7 @@ impl NativeCleanupReport {
             json!(self.acknowledgements),
         );
         payload.insert("apiAcknowledged".to_string(), json!(acknowledged));
-        payload.insert("observationComplete".to_string(), json!(!self.observation_failed));
+        payload.insert("observationComplete".to_string(), json!(self.observation_complete()));
         payload.insert("resourceReleaseVerified".to_string(), json!(false));
         payload.insert(
             "verificationScope".to_string(),
@@ -101,8 +109,19 @@ impl NativeCleanupLog {
         }
     }
 
+    pub(crate) fn register(&self, resource: &'static str) {
+        let mut report = self.lock();
+        report.registered += 1;
+        report.pending.push(resource);
+    }
+
     pub(crate) fn record(&self, resource: &'static str, result: windows::core::Result<()>) {
         let mut report = self.lock();
+        if let Some(index) = report.pending.iter().rposition(|name| *name == resource) {
+            report.pending.remove(index);
+        } else {
+            report.observation_failed = true;
+        }
         report.attempts += 1;
         match result {
             Ok(()) => report.acknowledgements += 1,
@@ -135,6 +154,7 @@ impl<T> WinRtCloseGuard<T> {
         resource: &'static str,
         cleanup: &NativeCleanupLog,
     ) -> Self {
+        cleanup.register(resource);
         Self { value, close, resource, cleanup: cleanup.clone() }
     }
 }
@@ -288,9 +308,48 @@ mod tests {
         let report = NativeCleanupLog::default().snapshot();
         assert!(!report.has_failure());
         let payload = report.payload();
+        assert_eq!(payload["registeredPrimitives"], json!(0));
+        assert_eq!(payload["pendingPrimitives"], json!([]));
+        assert_eq!(payload["observationComplete"], json!(true));
         assert_eq!(payload["attempted"], json!(false));
         assert_eq!(payload["apiAcknowledged"], json!(null));
         assert_eq!(payload["resourceReleaseVerified"], json!(false));
+    }
+
+    #[test]
+    fn incomplete_guard_scope_does_not_promote_partial_acknowledgements() {
+        let cleanup = NativeCleanupLog::default();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let first = WinRtCloseGuard::new(TestResource(log.clone()), close, "Device.Close", &cleanup);
+        let pending = cleanup.snapshot();
+        assert!(pending.has_failure());
+        assert_eq!(pending.payload()["primitiveAttempts"], json!(0));
+        assert_eq!(pending.payload()["pendingPrimitives"], json!(["Device.Close"]));
+        drop(WinRtCloseGuard::new(TestResource(log), close, "Device.Close", &cleanup));
+        let partial = cleanup.snapshot().payload();
+        assert_eq!(partial["registeredPrimitives"], json!(2));
+        assert_eq!(partial["pendingPrimitives"], json!(["Device.Close"]));
+        assert_eq!(partial["primitiveAcknowledgements"], json!(1));
+        assert_eq!(partial["observationComplete"], json!(false));
+        assert_eq!(partial["apiAcknowledged"], json!(null));
+        drop(first);
+        let complete = cleanup.snapshot();
+        assert!(!complete.has_failure());
+        assert_eq!(complete.payload()["apiAcknowledged"], json!(true));
+        assert_eq!(complete.payload()["pendingPrimitives"], json!([]));
+    }
+
+    #[test]
+    fn unmatched_acknowledgement_cannot_replace_a_missing_event_removal() {
+        let cleanup = NativeCleanupLog::default();
+        cleanup.register("RemoveFrameArrived");
+        cleanup.record("Device.Close", Ok(()));
+        let report = cleanup.snapshot();
+        assert!(report.has_failure());
+        assert_eq!(report.payload()["pendingPrimitives"], json!(["RemoveFrameArrived"]));
+        cleanup.record("RemoveFrameArrived", Ok(()));
+        assert!(cleanup.snapshot().has_failure());
+        assert_eq!(cleanup.snapshot().payload()["apiAcknowledged"], json!(null));
     }
 
     #[test]
