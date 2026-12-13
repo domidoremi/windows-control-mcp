@@ -16,6 +16,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::value_readback_fixture();
         }
+        Some("--selection-readback-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::selection_readback_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -1191,6 +1195,9 @@ mod windows_test {
             "valueReadBefore":data["valueReadBefore"], "valueReadAfter":data["valueReadAfter"],
             "valueChangeObserved":data["valueChangeObserved"],
             "expectedValueObserved":data["expectedValueObserved"], "valueVerified":data["valueVerified"],
+            "selectionMatchMode":data["selectionMatchMode"], "itemSelectedBefore":data["itemSelectedBefore"],
+            "itemSelectedAfter":data["itemSelectedAfter"], "selectionChangeObserved":data["selectionChangeObserved"],
+            "selectionVerified":data["selectionVerified"],
             "foregroundPreserved":data["foregroundPreserved"],
             "cursorPreserved":data["cursorPreserved"],
             "backgroundSafe":data["backgroundSafe"],
@@ -1346,16 +1353,7 @@ mod windows_test {
             results.push((result, changed, observed));
             if !success { break; }
         }
-        desktop.close();
-        let closed = good(&runtime, json!({"action":"close", "sessionId":id}));
-        assert_eq!(closed["data"]["closed"], json!(true));
-        assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
-        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
-        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], json!(true));
-        let after = SessionEndpoint::capture();
-        let foreground = before.foreground.zip(after.foreground).map(|(a,b)| a == b);
-        let cursor = before.cursor.zip(after.cursor).map(|(a,b)| a == b);
-        println!("cleanupVerified=true foregroundPreserved={foreground:?} cursorPreserved={cursor:?}");
+        let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
         for (result, changed, observed) in results {
             assert_eq!(result["ok"], json!(true), "{}", result["error"]["code"]);
             assert!(observed);
@@ -1371,8 +1369,88 @@ mod windows_test {
                 assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
             }
         }
-        assert_eq!(foreground, Some(true));
-        assert_eq!(cursor, Some(true));
+        assert_eq!(endpoints, (Some(true), Some(true)));
+    }
+
+    pub(super) fn selection_readback_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        let resolve = |mut selectors: Value| {
+            let found = good(&runtime, json!({
+                "action":"find", "sessionId":id, "windowHandleHash":hash, "selectors":selectors
+            }));
+            let runtime_id = found["data"]["workerResult"]["target"]["runtimeIdHash"].as_str().unwrap();
+            assert!(!runtime_id.is_empty());
+            selectors["runtimeIdHash"] = json!(runtime_id);
+            selectors
+        };
+        let list = resolve(json!({"controlType":"List", "automationId":LIST_ID.to_string()}));
+        let item = resolve(json!({"controlType":"ListItem", "name":"Item 03"}));
+        assert_eq!(desktop.list_state(hwnd, fixture_pid).0, -1);
+        let mut results = Vec::new();
+        for (selectors, text, index, changed) in [
+            (&list, "Item 02", SELECTED_INDEX, Some(true)),
+            (&list, "Item 02", SELECTED_INDEX, Some(false)),
+            (&list, "Item 0", SELECTED_INDEX, None),
+            (&item, "Item 03", 3, Some(true)),
+        ] {
+            let step_before = SessionEndpoint::capture();
+            let result = call(&runtime, json!({
+                "action":"interact", "sessionId":id, "windowHandleHash":hash,
+                "operation":"select", "selectors":selectors, "text":text
+            }));
+            let step_after = SessionEndpoint::capture();
+            let observed = desktop.list_state(hwnd, fixture_pid).0;
+            let input_changed = step_before.input_tick.zip(step_after.input_tick).map(|(a,b)| a != b);
+            println!("selection-receipt={} independentIndex={observed} lastInputTickChanged={input_changed:?}", semantic_evidence(&result));
+            let expected_status = result["ok"] == json!(changed.is_some());
+            results.push((result, index, observed, changed, step_before, step_after));
+            if !expected_status { break; }
+        }
+        let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
+        let mut steps_preserved = true;
+        for (result, index, observed, changed, step_before, step_after) in results {
+            assert_eq!(result["ok"], json!(changed.is_some()), "{}", result["error"]["code"]);
+            assert_eq!(index, observed);
+            let receipt = &result["evidence"];
+            steps_preserved &= receipt["foregroundPreserved"] == json!(true)
+                && receipt["cursorPreserved"] == json!(true)
+                && step_before.foreground.zip(step_after.foreground).is_some_and(|(a,b)| a == b)
+                && step_before.cursor.zip(step_after.cursor).is_some_and(|(a,b)| a == b);
+            assert_eq!(receipt["verified"], json!(false));
+            assert_eq!(receipt["dispatched"], json!(changed.is_some()));
+            assert_eq!(receipt["selectionMatchMode"], json!(if index == 3 { "direct-target" } else { "container-exact-name" }));
+            if let Some(changed) = changed {
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(receipt["itemSelectedBefore"], json!(!changed));
+                assert_eq!(receipt["itemSelectedAfter"], json!(true));
+                assert_eq!(receipt["selectionChangeObserved"], json!(changed));
+                assert_eq!(receipt["selectionVerified"], json!(true));
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
+            } else {
+                assert_eq!(result["error"]["code"], json!("target_not_found"));
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(0));
+                assert!(receipt.get("selectionVerified").is_none());
+            }
+        }
+        assert!(steps_preserved, "foreground/cursor endpoints not confirmed for every selection step");
+        assert_eq!(endpoints, (Some(true), Some(true)));
+    }
+
+    fn close_semantic_fixture(
+        runtime: &Runtime, id: &str, desktop: FixtureDesktop, before: SessionEndpoint,
+    ) -> (Option<bool>, Option<bool>) {
+        desktop.close();
+        let closed = good(runtime, json!({"action":"close", "sessionId":id}));
+        assert_eq!(closed["data"]["closed"], json!(true));
+        assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], json!(true));
+        let after = SessionEndpoint::capture();
+        let foreground = before.foreground.zip(after.foreground).map(|(a,b)| a == b);
+        let cursor = before.cursor.zip(after.cursor).map(|(a,b)| a == b);
+        println!("cleanupVerified=true foregroundPreserved={foreground:?} cursorPreserved={cursor:?}");
+        (foreground, cursor)
     }
 
     pub(super) fn acceptance() {

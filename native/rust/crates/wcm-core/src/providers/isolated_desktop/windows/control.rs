@@ -612,11 +612,10 @@ fn finish_worker_reply(
     }
     data.insert("workerResult".to_string(), json!(reply.data));
     crate::providers::screenshot::copy_native_capture_evidence(&reply.data, &mut data);
+    crate::providers::action_evidence::copy_semantic_readback(&reply.data, &mut data);
     for key in [
         "dispatched", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
         "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
-        "verificationMethod", "valueReadBefore", "valueReadAfter", "valueChangeObserved",
-        "expectedValueObserved", "valueVerified",
         "observationCompleted", "observationStatus", "baselineReset",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",
@@ -959,8 +958,10 @@ fn complete_native_operation(
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
             payload.insert("backgroundSafe".to_string(), json!(false));
-            if payload.contains_key("valueVerified") {
-                payload.insert("valueVerified".to_string(), json!(false));
+            for key in ["valueVerified", "selectionVerified"] {
+                if let Some(verified) = payload.get_mut(key) {
+                    *verified = json!(false);
+                }
             }
             if payload.contains_key("captureReliable") {
                 payload.insert("captureReliable".to_string(), json!(false));
@@ -1447,6 +1448,26 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_selection_observation_survives_identity_failure_without_verification() {
+        let native = json!({
+            "selectionMatchMode":"direct-target", "selectionSearchScope":"element",
+            "itemSelectedBefore":false, "itemSelectedAfter":true, "selectionChangeObserved":true,
+            "selectionVerified":true, "dispatched":true, "verificationMethod":"uia_selection_readback"
+        });
+        let result = complete_native_operation(
+            None, false, &mut VecDeque::new(), Ok(native.as_object().unwrap().clone()), Some(Err(invalid("changed"))),
+        );
+        let reply = WireReply::from_result("select".to_string(), result);
+        let failed = finish_worker_reply(JsonObject::new(), reply, false).unwrap_err();
+        let last = super::super::last_operation(&failed.payload, Some(&failed.code));
+        assert_eq!(last["selectionVerified"], json!(false));
+        for key in ["itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionMatchMode",
+            "selectionSearchScope", "verificationMethod", "dispatched"] {
+            assert_eq!(last[key], native[key]);
+        }
+    }
 
     #[test]
     fn worker_value_readback_retains_observations_but_requires_post_identity() {
