@@ -133,6 +133,10 @@ pub fn plan_diff(
 pub struct AutomationPlan {
     pub action_type: String,
     pub action_tool_name: String,
+    pub action_call_args: JsonObject,
+    pub verify_preview: bool,
+    pub verify_screenshot: bool,
+    pub verify_minimized_strategy: String,
     pub max_steps: usize,
     pub max_screenshots: usize,
     pub planned_steps: usize,
@@ -143,87 +147,614 @@ pub struct AutomationPlan {
     pub current_plan_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationPlanError {
+    pub input_path: String,
+    pub message: String,
+}
+
+impl AutomationPlanError {
+    fn new(input_path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            input_path: input_path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for AutomationPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub(crate) fn integral_json_i64(
+    value: &Value,
+    range: std::ops::RangeInclusive<i64>,
+) -> Option<i64> {
+    if let Some(i) = value.as_i64() {
+        return range.contains(&i).then_some(i);
+    }
+    if let Some(u) = value.as_u64() {
+        let i = i64::try_from(u).ok()?;
+        return range.contains(&i).then_some(i);
+    }
+    let number = value.as_f64()?;
+    (number.is_finite()
+        && number.fract() == 0.0
+        && (*range.start() as f64..=*range.end() as f64).contains(&number))
+        .then_some(number as i64)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ValidatedBounds {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ValidatedBounds {
+    pub(crate) fn within(&self, guard: &Self) -> bool {
+        self.left >= guard.left
+            && self.top >= guard.top
+            && (self.left + self.width) <= (guard.left + guard.width)
+            && (self.top + self.height) <= (guard.top + guard.height)
+    }
+}
+
+fn normalize_bounds_coordinate(raw: &Value, parsed: f64) -> Value {
+    if raw.is_i64() || raw.is_u64() {
+        return raw.clone();
+    }
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
+    if parsed.fract() == 0.0 && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&parsed) {
+        return json!(parsed as i64);
+    }
+    json!(parsed)
+}
+
+pub(crate) fn parse_validated_bounds(
+    value: &Value,
+    base_path: &str,
+    require_positive_extent: bool,
+) -> Result<(ValidatedBounds, JsonObject), (String, String)> {
+    let Some(obj) = value.as_object() else {
+        return Err((
+            base_path.to_string(),
+            format!("{base_path} must be an object with left, top, width, and height."),
+        ));
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "left" | "top" | "width" | "height") {
+            return Err((
+                format!("{base_path}.{key}"),
+                format!("Unsupported bounds field '{key}' at {base_path}."),
+            ));
+        }
+    }
+    let parse_coord = |field: &str| -> Result<(f64, Value), (String, String)> {
+        let Some(raw) = obj.get(field) else {
+            return Err((
+                format!("{base_path}.{field}"),
+                format!("{base_path}.{field} is required."),
+            ));
+        };
+        let Some(num) = raw.as_f64().filter(|n| n.is_finite()) else {
+            return Err((
+                format!("{base_path}.{field}"),
+                format!("{base_path}.{field} must be a finite number."),
+            ));
+        };
+        Ok((num, normalize_bounds_coordinate(raw, num)))
+    };
+    let (left, left_val) = parse_coord("left")?;
+    let (top, top_val) = parse_coord("top")?;
+    let (width, width_val) = parse_coord("width")?;
+    let (height, height_val) = parse_coord("height")?;
+    if require_positive_extent {
+        if width <= 0.0 {
+            return Err((
+                format!("{base_path}.width"),
+                format!("{base_path}.width must be greater than 0 for window-region targets."),
+            ));
+        }
+        if height <= 0.0 {
+            return Err((
+                format!("{base_path}.height"),
+                format!("{base_path}.height must be greater than 0 for window-region targets."),
+            ));
+        }
+    } else {
+        if width < 0.0 {
+            return Err((
+                format!("{base_path}.width"),
+                format!("{base_path}.width must be >= 0."),
+            ));
+        }
+        if height < 0.0 {
+            return Err((
+                format!("{base_path}.height"),
+                format!("{base_path}.height must be >= 0."),
+            ));
+        }
+    }
+    if !(left + width).is_finite() {
+        return Err((
+            format!("{base_path}.width"),
+            format!("{base_path} horizontal extent overflows finite coordinates."),
+        ));
+    }
+    if !(top + height).is_finite() {
+        return Err((
+            format!("{base_path}.height"),
+            format!("{base_path} vertical extent overflows finite coordinates."),
+        ));
+    }
+    let mut normalized = JsonObject::new();
+    normalized.insert("left".to_string(), left_val);
+    normalized.insert("top".to_string(), top_val);
+    normalized.insert("width".to_string(), width_val);
+    normalized.insert("height".to_string(), height_val);
+    Ok((
+        ValidatedBounds {
+            left,
+            top,
+            width,
+            height,
+        },
+        normalized,
+    ))
+}
+
+fn parse_optional_plan_integer(
+    obj: &JsonObject,
+    key: &str,
+    default: usize,
+    range: std::ops::RangeInclusive<i64>,
+    input_path: &'static str,
+    label: &str,
+) -> Result<usize, AutomationPlanError> {
+    let Some(value) = obj.get(key) else {
+        return Ok(default);
+    };
+    let parsed = integral_json_i64(value, range.clone()).ok_or_else(|| {
+        AutomationPlanError::new(
+            input_path,
+            format!(
+                "{label} must be an integer between {} and {}.",
+                range.start(),
+                range.end()
+            ),
+        )
+    })?;
+    Ok(parsed as usize)
+}
+
 pub fn build_automation_plan(args: &JsonObject) -> Result<AutomationPlan, String> {
+    build_automation_plan_checked(args).map_err(|err| err.message)
+}
+
+pub fn build_automation_plan_checked(
+    args: &JsonObject,
+) -> Result<AutomationPlan, AutomationPlanError> {
+    for key in args.keys() {
+        if !matches!(
+            key.as_str(),
+            "goal"
+                | "reason"
+                | "dryRun"
+                | "expectedPlanId"
+                | "idempotencyKey"
+                | "resolve"
+                | "action"
+                | "verify"
+                | "budget"
+                | "evidenceLevel"
+                | "maxOutputTokens"
+        ) {
+            return Err(AutomationPlanError::new(
+                format!("$.{key}"),
+                format!("Unsupported automation.step field '{key}'."),
+            ));
+        }
+    }
+    if let Some(dry_run_val) = args.get("dryRun")
+        && !dry_run_val.is_boolean()
+    {
+        return Err(AutomationPlanError::new(
+            "$.dryRun",
+            "automation.step.dryRun must be a boolean.",
+        ));
+    }
+    for (field, path) in [
+        ("goal", "$.goal"),
+        ("reason", "$.reason"),
+        ("expectedPlanId", "$.expectedPlanId"),
+        ("idempotencyKey", "$.idempotencyKey"),
+    ] {
+        if let Some(val) = args.get(field)
+            && !val.is_string()
+        {
+            return Err(AutomationPlanError::new(
+                path,
+                format!("automation.step.{field} must be a string."),
+            ));
+        }
+    }
     let Some(resolve_args) = args.get("resolve").and_then(Value::as_object) else {
-        return Err("automation.step requires resolve.".to_string());
+        return Err(AutomationPlanError::new(
+            "$.resolve",
+            "automation.step requires resolve.",
+        ));
     };
     if resolve_args.is_empty() {
-        return Err("automation.step requires non-empty resolve.".to_string());
+        return Err(AutomationPlanError::new(
+            "$.resolve",
+            "automation.step requires non-empty resolve.",
+        ));
     }
-    let action_args = args
-        .get("action")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let action_type = action_args
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("preview")
-        .to_string();
+    if let Some(timeout_val) = resolve_args.get("timeoutMs")
+        && integral_json_i64(timeout_val, 50..=5000).is_none()
+    {
+        return Err(AutomationPlanError::new(
+            "$.resolve.timeoutMs",
+            "automation.step resolve.timeoutMs must be an integer between 50 and 5000.",
+        ));
+    }
+    for key in resolve_args.keys() {
+        if !matches!(
+            key.as_str(),
+            "kind"
+                | "query"
+                | "bounds"
+                | "guardBounds"
+                | "windowHandleHash"
+                | "sessionId"
+                | "timeoutMs"
+        ) {
+            return Err(AutomationPlanError::new(
+                format!("$.resolve.{key}"),
+                format!("Unsupported automation.step resolve field '{key}'."),
+            ));
+        }
+    }
+    let resolve_kind = match resolve_args.get("kind").and_then(Value::as_str) {
+        Some(kind)
+            if matches!(
+                kind,
+                "uia" | "dom" | "text" | "ocr" | "image" | "window-region" | "point"
+            ) =>
+        {
+            kind
+        }
+        _ => {
+            return Err(AutomationPlanError::new(
+                "$.resolve.kind",
+                "automation.step resolve.kind must be one of uia, dom, text, ocr, image, window-region, or point.",
+            ));
+        }
+    };
+    if let Some(query_val) = resolve_args.get("query")
+        && !query_val.is_object()
+    {
+        return Err(AutomationPlanError::new(
+            "$.resolve.query",
+            "automation.step resolve.query must be an object.",
+        ));
+    }
+    if let Some(session_val) = resolve_args.get("sessionId")
+        && !session_val.is_string()
+    {
+        return Err(AutomationPlanError::new(
+            "$.resolve.sessionId",
+            "automation.step resolve.sessionId must be a string.",
+        ));
+    }
+    if let Some(hash_val) = resolve_args.get("windowHandleHash")
+        && !hash_val.as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(AutomationPlanError::new(
+            "$.resolve.windowHandleHash",
+            "automation.step resolve.windowHandleHash must be a non-empty string when provided.",
+        ));
+    }
+    let parsed_bounds = if let Some(bounds_val) = resolve_args.get("bounds") {
+        let (bounds, _) = parse_validated_bounds(
+            bounds_val,
+            "$.resolve.bounds",
+            resolve_kind == "window-region",
+        )
+        .map_err(|(path, msg)| AutomationPlanError::new(path, msg))?;
+        Some(bounds)
+    } else {
+        None
+    };
+    if let Some(guard_val) = resolve_args.get("guardBounds") {
+        let (guard, _) = parse_validated_bounds(guard_val, "$.resolve.guardBounds", false)
+            .map_err(|(path, msg)| AutomationPlanError::new(path, msg))?;
+        if let Some(bounds) = parsed_bounds
+            && !bounds.within(&guard)
+        {
+            return Err(AutomationPlanError::new(
+                "$.resolve.bounds",
+                "automation.step resolve.bounds must lie within resolve.guardBounds.",
+            ));
+        }
+    }
+
+    let mut action_args = match args.get("action") {
+        None => JsonObject::new(),
+        Some(Value::Object(obj)) => obj.clone(),
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.action",
+                "automation.step action must be an object.",
+            ));
+        }
+    };
+    for key in action_args.keys() {
+        if !matches!(
+            key.as_str(),
+            "type" | "value" | "direction" | "amount" | "timeoutMs"
+        ) {
+            return Err(AutomationPlanError::new(
+                format!("$.action.{key}"),
+                format!("Unsupported automation.step action field '{key}'."),
+            ));
+        }
+    }
+    let action_type = match action_args.get("type") {
+        None if !args.contains_key("action") => "preview".to_string(),
+        None => {
+            return Err(AutomationPlanError::new(
+                "$.action.type",
+                "automation.step action requires action.type.",
+            ));
+        }
+        Some(Value::String(raw)) => raw.clone(),
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.action.type",
+                "automation.step action.type must be a string.",
+            ));
+        }
+    };
+    if let Some(timeout_val) = action_args.get("timeoutMs") {
+        let Some(timeout_ms) = integral_json_i64(timeout_val, 50..=5000) else {
+            return Err(AutomationPlanError::new(
+                "$.action.timeoutMs",
+                "automation.step action.timeoutMs must be an integer between 50 and 5000.",
+            ));
+        };
+        action_args.insert("timeoutMs".to_string(), json!(timeout_ms));
+    }
+    if let Some(amount_val) = action_args.get("amount") {
+        let Some(amount) = integral_json_i64(amount_val, 1..=20) else {
+            return Err(AutomationPlanError::new(
+                "$.action.amount",
+                "automation.step action.amount must be an integer between 1 and 20.",
+            ));
+        };
+        action_args.insert("amount".to_string(), json!(amount));
+    }
+    if let Some(dir_val) = action_args.get("direction") {
+        let Some(dir) = dir_val.as_str() else {
+            return Err(AutomationPlanError::new(
+                "$.action.direction",
+                "automation.step action.direction must be up, down, left, or right.",
+            ));
+        };
+        if !matches!(dir, "up" | "down" | "left" | "right") {
+            return Err(AutomationPlanError::new(
+                "$.action.direction",
+                "automation.step action.direction must be up, down, left, or right.",
+            ));
+        }
+    }
+    if let Some(val) = action_args.get("value")
+        && !val.is_string()
+    {
+        return Err(AutomationPlanError::new(
+            "$.action.value",
+            "automation.step action.value must be a string.",
+        ));
+    }
     let action_tool_name = match action_type.as_str() {
-        "preview" => "target.preview",
-        "click" => "action.click",
-        "scroll" => "action.scroll",
+        "preview" => {
+            for forbidden in ["value", "direction", "amount", "timeoutMs"] {
+                if action_args.contains_key(forbidden) {
+                    return Err(AutomationPlanError::new(
+                        format!("$.action.{forbidden}"),
+                        format!("automation.step action preview does not accept action.{forbidden}."),
+                    ));
+                }
+            }
+            "target.preview"
+        }
+        "click" => {
+            for forbidden in ["value", "direction", "amount"] {
+                if action_args.contains_key(forbidden) {
+                    return Err(AutomationPlanError::new(
+                        format!("$.action.{forbidden}"),
+                        format!("automation.step action click does not accept action.{forbidden}."),
+                    ));
+                }
+            }
+            "action.click"
+        }
+        "scroll" => {
+            if action_args.contains_key("value") {
+                return Err(AutomationPlanError::new(
+                    "$.action.value",
+                    "automation.step action scroll does not accept action.value.",
+                ));
+            }
+            if !action_args.get("direction").is_some_and(Value::is_string) {
+                return Err(AutomationPlanError::new(
+                    "$.action.direction",
+                    "automation.step action scroll requires action.direction (up, down, left, or right).",
+                ));
+            }
+            "action.scroll"
+        }
         "setValue" => {
+            for forbidden in ["direction", "amount"] {
+                if action_args.contains_key(forbidden) {
+                    return Err(AutomationPlanError::new(
+                        format!("$.action.{forbidden}"),
+                        format!("automation.step action setValue does not accept action.{forbidden}."),
+                    ));
+                }
+            }
             if !action_args.get("value").is_some_and(Value::is_string) {
-                return Err("automation.step action setValue requires action.value.".to_string());
+                return Err(AutomationPlanError::new(
+                    "$.action.value",
+                    "automation.step action setValue requires action.value.",
+                ));
             }
             "action.setValue"
         }
         "select" => {
+            for forbidden in ["direction", "amount"] {
+                if action_args.contains_key(forbidden) {
+                    return Err(AutomationPlanError::new(
+                        format!("$.action.{forbidden}"),
+                        format!("automation.step action select does not accept action.{forbidden}."),
+                    ));
+                }
+            }
             if !action_args.get("value").is_some_and(Value::is_string) {
-                return Err("automation.step action select requires action.value.".to_string());
+                return Err(AutomationPlanError::new(
+                    "$.action.value",
+                    "automation.step action select requires action.value.",
+                ));
             }
             "action.select"
         }
-        _ => return Err(format!("Unsupported automation.step action type: {action_type}")),
+        _ => {
+            return Err(AutomationPlanError::new(
+                "$.action.type",
+                format!("Unsupported automation.step action type: {action_type}"),
+            ));
+        }
     }
     .to_string();
+    let mut action_call_args = action_args.clone();
+    action_call_args.remove("type");
 
-    let verify_args = args
-        .get("verify")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let expected_verification = verify_args
-        .get("expected")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let budget_args = args
-        .get("budget")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let max_steps = budget_args
-        .get("maxSteps")
-        .and_then(Value::as_u64)
-        .unwrap_or(4)
-        .clamp(1, 4) as usize;
-    let max_screenshots = budget_args
-        .get("maxScreenshots")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .clamp(0, 1) as usize;
-    let want_screenshot = verify_args
-        .get("screenshot")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let want_preview = verify_args
-        .get("preview")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let verify_args = match args.get("verify") {
+        None => JsonObject::new(),
+        Some(Value::Object(obj)) => obj.clone(),
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.verify",
+                "automation.step verify must be an object.",
+            ));
+        }
+    };
+    for key in verify_args.keys() {
+        if !matches!(
+            key.as_str(),
+            "preview" | "screenshot" | "minimizedStrategy" | "expected"
+        ) {
+            return Err(AutomationPlanError::new(
+                format!("$.verify.{key}"),
+                format!("Unsupported automation.step verify field '{key}'."),
+            ));
+        }
+    }
+    let want_preview = match verify_args.get("preview") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.verify.preview",
+                "automation.step verify.preview must be a boolean.",
+            ));
+        }
+    };
+    let want_screenshot = match verify_args.get("screenshot") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.verify.screenshot",
+                "automation.step verify.screenshot must be a boolean.",
+            ));
+        }
+    };
+    let verify_minimized_strategy = match verify_args.get("minimizedStrategy") {
+        None => "report_only".to_string(),
+        Some(Value::String(raw)) if matches!(raw.as_str(), "report_only" | "background_wake") => {
+            raw.clone()
+        }
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.verify.minimizedStrategy",
+                "automation.step verify.minimizedStrategy must be report_only or background_wake.",
+            ));
+        }
+    };
+    match verify_args.get("expected") {
+        None => {}
+        Some(Value::Object(obj)) if obj.is_empty() => {}
+        Some(Value::Object(_)) => {
+            return Err(AutomationPlanError::new(
+                "$.verify.expected",
+                "automation.step verify.expected assertions are not implemented; use observe.waitFor for explicit condition reads.",
+            ));
+        }
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.verify.expected",
+                "automation.step verify.expected must be an empty object when provided.",
+            ));
+        }
+    }
+    let budget_args = match args.get("budget") {
+        None => JsonObject::new(),
+        Some(Value::Object(obj)) => obj.clone(),
+        Some(_) => {
+            return Err(AutomationPlanError::new(
+                "$.budget",
+                "automation.step budget must be an object.",
+            ));
+        }
+    };
+    for key in budget_args.keys() {
+        if !matches!(key.as_str(), "maxSteps" | "maxScreenshots") {
+            return Err(AutomationPlanError::new(
+                format!("$.budget.{key}"),
+                format!("Unsupported automation.step budget field '{key}'."),
+            ));
+        }
+    }
+    let max_steps = parse_optional_plan_integer(
+        &budget_args,
+        "maxSteps",
+        4,
+        1..=4,
+        "$.budget.maxSteps",
+        "automation.step budget.maxSteps",
+    )?;
+    let max_screenshots = parse_optional_plan_integer(
+        &budget_args,
+        "maxScreenshots",
+        1,
+        0..=1,
+        "$.budget.maxScreenshots",
+        "automation.step budget.maxScreenshots",
+    )?;
+    let verify_preview = want_preview && action_type != "preview";
     let planned_screenshots = usize::from(want_screenshot);
 
     let mut planned_tools = vec!["target.resolve".to_string(), action_tool_name.clone()];
-    if want_preview && action_type != "preview" {
+    if verify_preview {
         planned_tools.push("target.preview".to_string());
     }
     if planned_screenshots > 0 {
         planned_tools.push("screenshot.capture".to_string());
-    }
-    if !expected_verification.is_empty() {
-        planned_tools.push("automation.verify".to_string());
     }
 
     let planned_step_results: Vec<JsonObject> = planned_tools
@@ -258,6 +789,10 @@ pub fn build_automation_plan(args: &JsonObject) -> Result<AutomationPlan, String
     Ok(AutomationPlan {
         action_type,
         action_tool_name,
+        action_call_args,
+        verify_preview,
+        verify_screenshot: want_screenshot,
+        verify_minimized_strategy,
         max_steps,
         max_screenshots,
         planned_steps: planned_tools.len(),
@@ -284,53 +819,170 @@ pub struct WorkflowPlan {
     pub applied_patch_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowPlanError {
+    pub input_path: String,
+    pub message: String,
+}
+
+impl WorkflowPlanError {
+    fn new(input_path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            input_path: input_path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkflowPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub fn build_workflow_plan(args: &JsonObject) -> Result<WorkflowPlan, String> {
+    build_workflow_plan_checked(args).map_err(|err| err.message)
+}
+
+pub fn build_workflow_plan_checked(
+    args: &JsonObject,
+) -> Result<WorkflowPlan, WorkflowPlanError> {
+    for key in args.keys() {
+        if !matches!(
+            key.as_str(),
+            "steps"
+                | "recoveryPatches"
+                | "dryRun"
+                | "expectedPlanId"
+                | "idempotencyKey"
+                | "recoveryPatchSourceAuditId"
+                | "acknowledgeIntrusive"
+                | "reason"
+                | "evidenceLevel"
+                | "maxOutputTokens"
+        ) {
+            return Err(WorkflowPlanError::new(
+                format!("$.{key}"),
+                format!("Unsupported workflow.run field '{key}'."),
+            ));
+        }
+    }
     let Some(raw_steps) = args.get("steps").and_then(Value::as_array) else {
-        return Err("workflow.run requires 1-20 steps.".to_string());
+        return Err(WorkflowPlanError::new(
+            "$.steps",
+            "workflow.run requires 1-20 steps.",
+        ));
     };
     if raw_steps.is_empty() || raw_steps.len() > WORKFLOW_MAX_STEPS {
-        return Err("workflow.run requires 1-20 steps.".to_string());
+        return Err(WorkflowPlanError::new(
+            "$.steps",
+            "workflow.run requires 1-20 steps.",
+        ));
     }
 
     let mut steps = Vec::with_capacity(raw_steps.len());
-    for raw in raw_steps {
+    for (step_idx, raw) in raw_steps.iter().enumerate() {
         let Some(obj) = raw.as_object() else {
-            return Err("Each workflow step must be an object.".to_string());
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{step_idx}]"),
+                "Each workflow step must be an object.",
+            ));
         };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "tool" | "arguments") {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{step_idx}].{key}"),
+                    format!("Unsupported workflow step field '{key}'."),
+                ));
+            }
+        }
         let tool = obj
             .get("tool")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         if !is_workflow_allowlisted(&tool) {
-            return Err(format!("Workflow step tool '{tool}' is not allowlisted."));
+            return Err(WorkflowPlanError::new(
+                format!("$.steps[{step_idx}].tool"),
+                format!("Workflow step tool '{tool}' is not allowlisted."),
+            ));
         }
-        let arguments = obj
-            .get("arguments")
-            .map(strip_response_control_args)
-            .unwrap_or_default();
+        let arguments = match obj.get("arguments") {
+            None => JsonObject::new(),
+            Some(raw_args) if raw_args.is_object() => strip_response_control_args(raw_args),
+            Some(_) => {
+                return Err(WorkflowPlanError::new(
+                    format!("$.steps[{step_idx}].arguments"),
+                    "Each workflow step arguments field must be an object.",
+                ));
+            }
+        };
         steps.push(WorkflowStep { tool, arguments });
     }
 
     let mut applied_patch_count = 0usize;
-    if let Some(patches) = args.get("recoveryPatches").and_then(Value::as_array) {
+    if let Some(raw_patches) = args.get("recoveryPatches") {
+        let Some(patches) = raw_patches.as_array() else {
+            return Err(WorkflowPlanError::new(
+                "$.recoveryPatches",
+                "workflow.run recoveryPatches must be an array.",
+            ));
+        };
+        if patches.len() > 8 {
+            return Err(WorkflowPlanError::new(
+                "$.recoveryPatches",
+                "workflow.run recoveryPatches must contain at most 8 patches.",
+            ));
+        }
         let mut patched_indices = HashSet::new();
-        for patch in patches {
+        for (patch_idx, patch) in patches.iter().enumerate() {
             let Some(pobj) = patch.as_object() else {
-                return Err("Each recoveryPatch must be an object.".to_string());
+                return Err(WorkflowPlanError::new(
+                    format!("$.recoveryPatches[{patch_idx}]"),
+                    "Each recoveryPatch must be an object.",
+                ));
             };
-            let Some(idx) = pobj.get("stepIndex").and_then(Value::as_u64) else {
-                return Err("recoveryPatch requires numeric stepIndex.".to_string());
+            for key in pobj.keys() {
+                if !matches!(key.as_str(), "stepIndex" | "arguments") {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.recoveryPatches[{patch_idx}].{key}"),
+                        format!("Unsupported recoveryPatch field '{key}'."),
+                    ));
+                }
+            }
+            let Some(idx) = pobj
+                .get("stepIndex")
+                .and_then(|v| integral_json_i64(v, 0..=19))
+            else {
+                return Err(WorkflowPlanError::new(
+                    format!("$.recoveryPatches[{patch_idx}].stepIndex"),
+                    "recoveryPatch requires integer stepIndex between 0 and 19.",
+                ));
             };
             let idx = idx as usize;
             if idx >= steps.len() {
-                return Err(format!("recoveryPatch stepIndex {idx} is out of range."));
+                return Err(WorkflowPlanError::new(
+                    format!("$.recoveryPatches[{patch_idx}].stepIndex"),
+                    format!("recoveryPatch stepIndex {idx} is out of range."),
+                ));
             }
             if !patched_indices.insert(idx) {
-                return Err(format!("Duplicate recoveryPatch for stepIndex {idx}."));
+                return Err(WorkflowPlanError::new(
+                    format!("$.recoveryPatches[{patch_idx}].stepIndex"),
+                    format!("Duplicate recoveryPatch for stepIndex {idx}."),
+                ));
             }
-            if let Some(arg_updates) = pobj.get("arguments").and_then(Value::as_object) {
+            if let Some(raw_updates) = pobj.get("arguments") {
+                let Some(arg_updates) = raw_updates.as_object() else {
+                    return Err(WorkflowPlanError::new(
+                        format!("$.recoveryPatches[{patch_idx}].arguments"),
+                        "recoveryPatch arguments must be an object.",
+                    ));
+                };
                 for (k, v) in arg_updates {
+                    if matches!(k.as_str(), "evidenceLevel" | "maxOutputTokens") {
+                        continue;
+                    }
                     steps[idx].arguments.insert(k.clone(), v.clone());
                 }
             }
@@ -428,5 +1080,324 @@ mod tests {
         args.insert("steps".to_string(), json!([]));
         let err = build_workflow_plan(&args).unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn automation_plan_validates_action_and_budget_contracts_and_normalizes_integral_floats() {
+        let int_plan = build_automation_plan_checked(
+            json!({
+                "resolve": { "kind": "point" },
+                "action": { "type": "scroll", "direction": "down", "amount": 5, "timeoutMs": 500 },
+                "budget": { "maxSteps": 3, "maxScreenshots": 0 },
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let float_plan = build_automation_plan_checked(
+            json!({
+                "resolve": { "kind": "point" },
+                "action": { "type": "scroll", "direction": "down", "amount": 5.0, "timeoutMs": 500.0 },
+                "budget": { "maxSteps": 3.0, "maxScreenshots": 0.0 },
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(int_plan.max_steps, 3);
+        assert_eq!(int_plan.max_screenshots, 0);
+        assert_eq!(int_plan.current_plan_id, float_plan.current_plan_id);
+        assert_eq!(
+            float_plan.action_call_args,
+            json!({ "direction": "down", "amount": 5, "timeoutMs": 500 })
+                .as_object()
+                .cloned()
+                .unwrap()
+        );
+
+        for (args, expected_path) in [
+            (
+                json!({ "resolve": { "kind": "point" }, "unknownTop": 1 }),
+                "$.unknownTop",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "click", "extra": true } }),
+                "$.action.extra",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview", "timeoutMs": 500 } }),
+                "$.action.timeoutMs",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "click", "direction": "up" } }),
+                "$.action.direction",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "up", "value": "x" } }),
+                "$.action.value",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "setValue", "value": "x", "amount": 2 } }),
+                "$.action.amount",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "select", "value": "x", "direction": "down" } }),
+                "$.action.direction",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "budget": { "extraBudget": 1 } }),
+                "$.budget.extraBudget",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll" } }),
+                "$.action.direction",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "sideways" } }),
+                "$.action.direction",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "up", "amount": 2.5 } }),
+                "$.action.amount",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "up", "amount": 0 } }),
+                "$.action.amount",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "up", "amount": 21 } }),
+                "$.action.amount",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "click", "timeoutMs": 49 } }),
+                "$.action.timeoutMs",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "click", "timeoutMs": 50.5 } }),
+                "$.action.timeoutMs",
+            ),
+            (
+                json!({ "resolve": { "kind": "point", "timeoutMs": 50.5 }, "action": { "type": "preview" } }),
+                "$.resolve.timeoutMs",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxSteps": 0 } }),
+                "$.budget.maxSteps",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxSteps": 5 } }),
+                "$.budget.maxSteps",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxSteps": 2.5 } }),
+                "$.budget.maxSteps",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxScreenshots": -1 } }),
+                "$.budget.maxScreenshots",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxScreenshots": 2 } }),
+                "$.budget.maxScreenshots",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "preview" }, "budget": { "maxScreenshots": 0.5 } }),
+                "$.budget.maxScreenshots",
+            ),
+        ] {
+            let err = build_automation_plan_checked(args.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.input_path, expected_path, "{args}");
+        }
+    }
+
+    #[test]
+    fn workflow_plan_validates_recovery_patches_and_normalizes_integral_float_step_indices() {
+        let p_int = build_workflow_plan(
+            json!({
+                "steps": [{ "tool": "health", "arguments": { "evidenceLevel": "debug" } }],
+                "recoveryPatches": [{ "stepIndex": 0, "arguments": { "evidenceLevel": "summary" } }]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let p_float = build_workflow_plan(
+            json!({
+                "steps": [{ "tool": "health" }],
+                "recoveryPatches": [{ "stepIndex": 0.0, "arguments": {} }]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_int.applied_patch_count, 1);
+        assert_eq!(p_int.current_plan_id, p_float.current_plan_id);
+
+        for (invalid, expected_path) in [
+            (json!({ "steps": [{ "tool": "health" }], "unknownTop": 1 }), "$.unknownTop"),
+            (json!({}), "$.steps"),
+            (json!({ "steps": [] }), "$.steps"),
+            (json!({ "steps": ["bad"] }), "$.steps[0]"),
+            (json!({ "steps": [{ "tool": "health", "extra": true }] }), "$.steps[0].extra"),
+            (json!({ "steps": [{ "tool": "workflow.run" }] }), "$.steps[0].tool"),
+            (json!({ "steps": [{ "tool": "health", "arguments": "bad" }] }), "$.steps[0].arguments"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": "bad" }), "$.recoveryPatches"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": ["bad"] }), "$.recoveryPatches[0]"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": [{ "stepIndex": 0.5 }] }), "$.recoveryPatches[0].stepIndex"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": [{ "stepIndex": -1 }] }), "$.recoveryPatches[0].stepIndex"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": [{ "stepIndex": 1 }] }), "$.recoveryPatches[0].stepIndex"),
+            (
+                json!({
+                    "steps": [{ "tool": "health" }],
+                    "recoveryPatches": [{ "stepIndex": 0 }, { "stepIndex": 0 }]
+                }),
+                "$.recoveryPatches[1].stepIndex",
+            ),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": [{ "stepIndex": 0, "extra": 1 }] }), "$.recoveryPatches[0].extra"),
+            (json!({ "steps": [{ "tool": "health" }], "recoveryPatches": [{ "stepIndex": 0, "arguments": "bad" }] }), "$.recoveryPatches[0].arguments"),
+            (
+                json!({
+                    "steps": [{ "tool": "health" }],
+                    "recoveryPatches": [
+                        { "stepIndex": 0 }, { "stepIndex": 1 }, { "stepIndex": 2 }, { "stepIndex": 3 },
+                        { "stepIndex": 4 }, { "stepIndex": 5 }, { "stepIndex": 6 }, { "stepIndex": 7 },
+                        { "stepIndex": 8 }
+                    ]
+                }),
+                "$.recoveryPatches",
+            ),
+        ] {
+            let err = build_workflow_plan_checked(invalid.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.input_path, expected_path, "{invalid}");
+            assert!(build_workflow_plan(invalid.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn automation_plan_validates_verify_fields_and_eliminates_phantom_verify_step() {
+        let base_no_verify = build_automation_plan_checked(
+            json!({
+                "resolve": { "kind": "point" },
+                "action": { "type": "preview" }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            base_no_verify.planned_tools,
+            vec!["target.resolve", "target.preview"]
+        );
+        assert!(!base_no_verify.verify_preview);
+        assert!(!base_no_verify.verify_screenshot);
+
+        // Preview action with verify.preview=true does not schedule a redundant target.preview.
+        let preview_with_verify_preview = build_automation_plan_checked(
+            json!({
+                "resolve": { "kind": "point" },
+                "action": { "type": "preview" },
+                "verify": { "preview": true, "expected": {} }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!preview_with_verify_preview.verify_preview);
+        assert_eq!(
+            preview_with_verify_preview.planned_tools,
+            vec!["target.resolve", "target.preview"]
+        );
+
+        // Non-preview action with verify.preview=true and verify.screenshot=true schedules concrete tools.
+        let click_with_verify = build_automation_plan_checked(
+            json!({
+                "resolve": { "kind": "uia" },
+                "action": { "type": "click" },
+                "verify": {
+                    "preview": true,
+                    "screenshot": true,
+                    "minimizedStrategy": "background_wake"
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(click_with_verify.verify_preview);
+        assert!(click_with_verify.verify_screenshot);
+        assert_eq!(click_with_verify.verify_minimized_strategy, "background_wake");
+        assert_eq!(
+            click_with_verify.planned_tools,
+            vec![
+                "target.resolve",
+                "action.click",
+                "target.preview",
+                "screenshot.capture"
+            ]
+        );
+        assert!(!click_with_verify
+            .planned_tools
+            .iter()
+            .any(|t| t == "automation.verify"));
+
+        for (args, expected_path) in [
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": "bad" }),
+                "$.verify",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "unknown": true } }),
+                "$.verify.unknown",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "preview": "true" } }),
+                "$.verify.preview",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "screenshot": 1 } }),
+                "$.verify.screenshot",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "minimizedStrategy": "activate" } }),
+                "$.verify.minimizedStrategy",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "expected": { "text": "done" } } }),
+                "$.verify.expected",
+            ),
+            (
+                json!({ "resolve": { "kind": "point" }, "verify": { "expected": true } }),
+                "$.verify.expected",
+            ),
+            (
+                json!({ "resolve": { "kind": "unknown" } }),
+                "$.resolve.kind",
+            ),
+            (
+                json!({ "resolve": { "kind": "point", "extra": 1 } }),
+                "$.resolve.extra",
+            ),
+            (
+                json!({ "resolve": { "kind": "uia", "query": "bad" } }),
+                "$.resolve.query",
+            ),
+            (
+                json!({ "resolve": { "kind": "window-region", "bounds": { "left": 0, "top": 0, "width": 0, "height": 10 } } }),
+                "$.resolve.bounds.width",
+            ),
+            (
+                json!({
+                    "resolve": {
+                        "kind": "point",
+                        "bounds": { "left": 50, "top": 50, "width": 10, "height": 10 },
+                        "guardBounds": { "left": 0, "top": 0, "width": 40, "height": 40 }
+                    }
+                }),
+                "$.resolve.bounds",
+            ),
+        ] {
+            let err = build_automation_plan_checked(args.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.input_path, expected_path, "{args}");
+        }
     }
 }
