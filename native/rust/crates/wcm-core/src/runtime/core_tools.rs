@@ -1351,25 +1351,7 @@ impl Runtime {
         let mut failure = self.validation_failure(tool, started_at, message);
         if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
             evidence.insert("inputPath".to_string(), json!(input_path));
-            evidence.insert("route".to_string(), json!("none"));
-            evidence.insert("degradedReason".to_string(), json!(degraded_reason));
-            screenshot::mark_capture_not_attempted(evidence);
-            for key in [
-                "minimizedWakeAttempted",
-                "minimizedWakeApplied",
-                "dispatched",
-                "observationCompleted",
-                "matched",
-                "conditionVerified",
-                "verified",
-                "intrusiveFallbackRequired",
-            ] {
-                evidence.insert(key.to_string(), json!(false));
-            }
-            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-            evidence.insert("visualChangeObserved".to_string(), Value::Null);
-            evidence.insert("observationStatus".to_string(), json!("unavailable"));
+            mark_wait_skipped(evidence, degraded_reason);
         }
         failure
     }
@@ -1451,13 +1433,18 @@ impl Runtime {
             ));
         }
         let Some(session) = self.live_session(session_id) else {
-            return Err(self.missing_observation_session(tool, started_at));
+            let mut result = self.missing_observation_session(tool, started_at);
+            if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                mark_wait_skipped(evidence, "observation_session_unavailable");
+                evidence.insert("nativeEventsRequired".to_string(), json!(true));
+            }
+            return Err(result);
         };
         let Some(subscription) = session.native_uia else {
-            let evidence = json!({
-                "sessionId": session_id, "nativeEventsRequired": true,
-                "verified": false, "fallbackAttempted": false,
-            }).as_object().cloned().unwrap_or_default();
+            let mut evidence = JsonObject::new();
+            mark_wait_skipped(&mut evidence, "native_uia_subscription_unavailable");
+            evidence.insert("nativeEventsRequired".to_string(), json!(true));
+            evidence.insert("sessionId".to_string(), json!(session_id));
             return Err(failure(
                 tool, started_at, "provider_unavailable",
                 "The observation session has no native UIA subscription.",
@@ -2175,6 +2162,17 @@ fn frame_condition_observation(
     (changed, payload)
 }
 
+fn mark_wait_skipped(evidence: &mut JsonObject, reason: &str) {
+    mark_observation_read_skipped(evidence);
+    evidence.insert("degradedReason".to_string(), json!(reason));
+    for key in ["matched", "conditionVerified", "fallbackAttempted", "intrusiveFallbackRequired"] {
+        evidence.insert(key.to_string(), json!(false));
+    }
+    for key in ["attempts", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements"] {
+        evidence.insert(key.to_string(), json!(0));
+    }
+}
+
 fn mark_observation_read_skipped(evidence: &mut JsonObject) {
     screenshot::mark_capture_not_attempted(evidence);
     for key in ["windowRefreshApplied", "nativeEventBufferDrained", "minimizedWakeAttempted",
@@ -2722,9 +2720,22 @@ mod tests {
             "condition": "uia_present", "sessionId": session_id,
         }));
         assert_eq!(unavailable["error"]["code"], json!("provider_unavailable"));
-        assert_eq!(unavailable["evidence"]["nativeEventsRequired"], json!(true));
-        assert_eq!(unavailable["evidence"]["fallbackAttempted"], json!(false));
-        assert_eq!(unavailable["evidence"]["verified"], json!(false));
+        for (result, reason) in [
+            (missing, "observation_session_unavailable"),
+            (unavailable, "native_uia_subscription_unavailable"),
+        ] {
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["degradedReason"], reason);
+            assert_eq!(evidence["nativeEventsRequired"], true);
+            assert_eq!(evidence["route"], "none");
+            assert_eq!(evidence["attempts"], 0);
+            assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["fallbackAttempted", "dispatched", "captureAttempted", "minimizedWakeAttempted",
+                "minimizedWakeApplied", "observationCompleted", "matched", "conditionVerified", "verified"] {
+                assert_eq!(evidence[key], false, "{reason}/{key}");
+            }
+        }
         assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
     }
 
