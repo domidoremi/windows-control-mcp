@@ -519,6 +519,21 @@ fn live_image_match_budget_preserves_incomplete_observation_and_background_wake(
     assert_eq!(report_only["evidence"]["visualChangeObserved"], serde_json::Value::Null);
     assert!(report_only["evidence"].get("visualChangeObserved").is_some());
     assert!(report_only["evidence"].get("imageMatch").is_none());
+    assert_eq!(report_only["error"]["code"], json!("provider_unavailable"));
+    assert_eq!(report_only["evidence"]["degradedReason"], json!("minimized_no_frame"));
+    for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged", "intrusiveFallbackRequired"] {
+        assert_eq!(report_only["evidence"][key], json!(false), "{key}");
+    }
+    assert!(!report_only.contains_key("data"));
+    let minimized_next_action = report_only["error"]["nextAction"].as_str().unwrap();
+    assert!(
+        minimized_next_action.contains("query.minimizedStrategy=background_wake"),
+        "Missing-frame recovery must identify the explicit wake policy: {minimized_next_action}",
+    );
+    assert!(minimized_next_action.contains("report_only"));
+    assert!(minimized_next_action.contains("changes window state"));
+    assert!(minimized_next_action.contains("does not guarantee a fresh frame"));
+    assert!(!minimized_next_action.contains("lower minScore if needed"));
     assert!(minimized_before_report && minimized_after_report);
     for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized", "windowStateChanged"] {
         assert_eq!(woke["evidence"][key], json!(true), "{key}");

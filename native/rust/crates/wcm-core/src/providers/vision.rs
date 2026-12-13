@@ -25,6 +25,8 @@ pub(crate) const MAX_PNG_DECODED_PLANE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TEMPLATE_SAMPLE_COMPARISONS: u64 = 50_000_000;
 pub(crate) const IMAGE_MATCH_BUDGET_NEXT_ACTION: &str =
     "Narrow query.region, use a more distinctive template or raise minScore where suitable; the incomplete search does not establish image absence.";
+pub(crate) const IMAGE_MINIMIZED_NO_FRAME_NEXT_ACTION: &str =
+    "Keep report_only to preserve the minimized state, or explicitly set query.minimizedStrategy=background_wake to attempt non-activating restoration. Restoration changes window state and does not guarantee a fresh frame. Lowering minScore cannot supply a missing frame; use a compatible semantic API or a separately authorized isolated session if capture remains unavailable.";
 
 /// Decoded RGBA8 image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
