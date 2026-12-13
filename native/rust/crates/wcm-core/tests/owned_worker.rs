@@ -1195,8 +1195,8 @@ mod windows_test {
         };
         json!({
             "dispatched":data["dispatched"],
-            "dispatchStage":data["workerResult"]["dispatchStage"],
-            "lastDispatchPrimitive":data["workerResult"]["lastDispatchPrimitive"],
+            "dispatchStage":data["dispatchStage"],
+            "lastDispatchPrimitive":data["lastDispatchPrimitive"],
             "primitiveAttempts":data["dispatchPrimitiveAttempts"],
             "primitiveAcknowledgements":data["dispatchPrimitiveAcknowledgements"],
             "workerNativeRoute":data["workerNativeRoute"],
@@ -1421,6 +1421,8 @@ mod windows_test {
             assert_eq!(observed, expected);
             assert_eq!(result["data"]["workerResult"]["lastDispatchPrimitive"], json!("TogglePattern.Toggle"));
             for receipt in [&result["data"], &result["evidence"]] {
+                assert_eq!(receipt["dispatchStage"], json!("acknowledged"));
+                assert_eq!(receipt["lastDispatchPrimitive"], result["data"]["workerResult"]["lastDispatchPrimitive"]);
                 assert_eq!(receipt["dispatched"], json!(true));
                 assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
                 assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(1));
@@ -1532,6 +1534,8 @@ mod windows_test {
             (&select, true, "uia_selection_readback"),
         ] {
             for receipt in [&result["data"], &result["evidence"]] {
+                assert_eq!(receipt["dispatchStage"], json!("acknowledged"));
+                assert_eq!(receipt["lastDispatchPrimitive"], result["data"]["workerResult"]["lastDispatchPrimitive"]);
                 assert_eq!(receipt["dispatched"], json!(true));
                 assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
                 assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(1));

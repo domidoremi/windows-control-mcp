@@ -641,11 +641,10 @@ impl Registry {
 
 fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject {
     let mut operation = JsonObject::new();
-    crate::providers::action_evidence::copy_semantic_readback(payload, &mut operation);
+    crate::providers::action_evidence::copy_dispatch_and_readback(payload, &mut operation);
     for key in [
-        "action", "sessionId", "requestId", "dispatched",
+        "action", "sessionId", "requestId",
         "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
-        "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "partialDispatchPossible",
         "processId", "processCreationSucceeded", "processResumeAcknowledged",
         "processAdmissionVerified", "expectedDesktopObserved", "closed",
         "cleanupPending", "cleanupReason", "processCleanupVerified", "activeJobProcesses",

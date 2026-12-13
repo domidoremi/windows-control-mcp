@@ -612,10 +612,9 @@ fn finish_worker_reply(
     }
     data.insert("workerResult".to_string(), json!(reply.data));
     crate::providers::screenshot::copy_native_capture_evidence(&reply.data, &mut data);
-    crate::providers::action_evidence::copy_semantic_readback(&reply.data, &mut data);
+    crate::providers::action_evidence::copy_dispatch_and_readback(&reply.data, &mut data);
     for key in [
-        "dispatched", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
-        "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
+        "backgroundSafe", "visualChangeObserved",
         "observationCompleted", "observationStatus", "baselineReset",
         "baselineResetReason", "previousCaptureRoute",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
@@ -1464,6 +1463,34 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_dispatch_summary_preserves_primitive_stage_and_unknowns() {
+        for (stage, primitive, dispatched, attempts, acks) in [
+            ("before_dispatch", None, Some(false), 0, 0),
+            ("partial_or_unconfirmed", Some("SelectionItemPattern.Select"), None, 2, 1),
+            ("acknowledged", Some("InvokePattern.Invoke"), Some(true), 1, 1),
+        ] {
+            let native = json!({
+                "dispatchStage":stage, "lastDispatchPrimitive":primitive, "dispatched":dispatched,
+                "dispatchPrimitiveAttempts":attempts, "dispatchPrimitiveAcknowledgements":acks,
+                "partialDispatchPossible":dispatched.is_none()
+            });
+            let payload = native.as_object().unwrap().clone();
+            let result = if dispatched == Some(true) { Ok(payload) } else {
+                Err(ProviderError::new("provider_unavailable", "unconfirmed", payload))
+            };
+            let reply = WireReply::from_result("interact".to_string(), result);
+            let data = finish_worker_reply(JsonObject::new(), reply, false).unwrap_or_else(|err| err.payload);
+            let last = super::super::last_operation(&data, None);
+            for receipt in [&data, &last] {
+                for (key, value) in native.as_object().unwrap() {
+                    assert_eq!(receipt.get(key), Some(value), "{stage} {key}");
+                }
+                assert_eq!(receipt["verified"], json!(false));
+            }
+        }
+    }
 
     #[test]
     fn worker_expansion_preserves_observation_when_window_identity_changes() {

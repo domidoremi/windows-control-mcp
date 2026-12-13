@@ -188,8 +188,10 @@ pub(crate) fn observe_action(
     result
 }
 
-pub(crate) fn copy_semantic_readback(source: &JsonObject, destination: &mut JsonObject) {
+pub(crate) fn copy_dispatch_and_readback(source: &JsonObject, destination: &mut JsonObject) {
     for key in [
+        "dispatched", "dispatchStage", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
+        "lastDispatchPrimitive", "partialDispatchPossible",
         "verificationMethod", "valueReadBefore", "valueReadAfter", "valueChangeObserved",
         "expectedValueObserved", "valueVerified", "selectionMatchMode", "selectionSearchScope",
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
@@ -206,11 +208,9 @@ pub(crate) fn copy_semantic_readback(source: &JsonObject, destination: &mut Json
 }
 
 pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonObject) {
-    copy_semantic_readback(source, destination);
+    copy_dispatch_and_readback(source, destination);
     for key in [
-        "route", "adapter", "dispatched", "dispatchStage", "dispatchPrimitiveAttempts",
-        "dispatchPrimitiveAcknowledgements", "lastDispatchPrimitive", "partialDispatchPossible",
-        "verified", "visualChangeObserved", "fallbackAttempted",
+        "route", "adapter", "verified", "visualChangeObserved", "fallbackAttempted",
         "intrusiveFallbackRequired", "foregroundPreserved", "cursorPreserved", "foregroundChanged",
         "pointerMoved", "backgroundSafe", "sessionObservationReason", "degradedReason",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
