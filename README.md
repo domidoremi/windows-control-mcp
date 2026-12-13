@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.115`.
+Cargo workspace version: `0.10.116`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -87,6 +87,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `verified`, `valueVerified`, `conditionVerified` | Each tool checks a specific outcome. A matching control value confirms its current contents. Saving a file needs a separate check. |
 | `minimizedWakeAttempted`, `minimizedWakeApplied`, `windowStateChanged` | Wake attempt, observed restore and difference in minimized state between samples. |
 | `captureCursorRequested`, `wgcCursorSettingAcknowledged` | `captureCursor` applies only to WGC. OCR, template matching and frame waits request cursor exclusion. The setter reports `true` on success, `false` with `wgcCursorSettingError` on failure, and `null` if skipped. Check the final route and cursor pixels separately. |
+| `wgcCursorSettingFailureCount`, `lastWgcCursorSettingError` | For frame changes and fixed-window OCR or template searches, `observe.waitFor` counts failed setter calls and retains the latest error. Skipped calls do not count. Later success does not reset the count. |
 | `foregroundPreserved`, `cursorPreserved` | Sampled foreground and cursor state. Matching endpoints cannot rule out changes in between. |
 
 A single screenshot reports `dispatched=false`, `visualChangeObserved=null`, and `verified=false`. Check `captureAttempted` for the capture attempt and `minimizedWakeApplied` for a window restore.
