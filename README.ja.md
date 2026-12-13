@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.121`。
+Cargo ワークスペースのバージョン `0.10.122`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -88,6 +88,7 @@ args = []
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |
 | `selectionChangeObserved`、`selectionVerified` | UIA のリスト項目で `InvokePattern` を使う場合、読み取れる選択状態の変化のみを記録します。`SelectionItemPattern.Select` の成功と選択済みの読み戻しがそろうと選択を確認します。選択済みの項目では状態が変わらない場合があります。 |
+| `expansionChangeObserved`、`expansionVerified` | UIA の `ExpandCollapsePattern` による呼び出しでは、葉ノードと状態不明の項目には操作を送りません。応答があり、展開後または折りたたみ後の状態が期待値と一致した場合のみ検証に成功します。 |
 | `windowState` | Win32 の画像取得前の状態（`minimized`、`visible`、`hidden`）。要約と取得後のエラーにも記録し、未観測の場合は省略します。最終的な最小化状態は `windowMinimizedAfter` で確認します。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 復元の試行、実際の復元、前後の最小化状態の差をそれぞれ記録します。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` は WGC 専用です。OCR、テンプレート照合、画面変化の待機ではカーソルの除外を要求します。設定 API が成功した場合は `true`、失敗した場合は `false` と `wgcCursorSettingError`、未呼び出しの場合は `null` を返します。最終経路と画像内のカーソルは別途確認します。 |
