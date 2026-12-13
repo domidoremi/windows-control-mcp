@@ -549,7 +549,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "verifyVisualChange": { "type": "boolean", "default": false, "description": "Compare reliable before/after frames from the same capture route for explicit background messages. Route changes return visualChangeObserved=null. Every recorded capture must report backgroundSafe=true for the action to report backgroundSafe=true. Frame differences never verify the intended action." },
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
-                    "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001 },
+                    "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001, "description": "With verifyVisualChange, verification.changeRatioMet compares the changed pixel fraction to this threshold. Smaller changes still set visualChangeObserved=true. A resize or incomparable frames yield no pixel ratio. Meeting the threshold does not verify the action." },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
                     "expectedImpact": expected_impact_schema(),
                     "reason": { "type": "string" }

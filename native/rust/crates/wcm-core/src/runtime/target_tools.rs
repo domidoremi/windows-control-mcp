@@ -2384,12 +2384,15 @@ fn skipped_visual_observation(
 
 #[cfg(windows)]
 fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot::InMemoryFrame, min_ratio: f64) -> JsonObject {
+    const CHANNEL_THRESHOLD: u8 = 16;
     let resized = before.width != after.width || before.height != after.height;
     let reliable = !before.all_black && !after.all_black;
     let same_route = before.route == after.route;
     let comparable = reliable && same_route;
-    let diff = (comparable && !resized).then(|| vision::compute_frame_diff(&before.rgba, &after.rgba, after.width, after.height, 16));
-    let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_ratio);
+    let diff = (comparable && !resized).then(|| vision::compute_frame_diff(
+        &before.rgba, &after.rgba, after.width, after.height, CHANNEL_THRESHOLD,
+    ));
+    let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_pixels > 0);
     json!({
         "method": "frame-diff-observation",
         "status": if !comparable { "unavailable" } else if changed { "change_observed" } else { "no_change_observed" },
@@ -2399,6 +2402,10 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
         "observationCompleted": comparable,
         "visualChangeObserved": comparable.then_some(changed),
         "resized": comparable.then_some(resized),
+        "channelThreshold": CHANNEL_THRESHOLD,
+        "minChangeRatio": min_ratio,
+        "changeRatioMet": diff.as_ref().map(|diff| diff.changed_ratio >= min_ratio),
+        "sampledPixels": diff.as_ref().map(|diff| diff.sampled_pixels),
         "changedRatio": diff.as_ref().map(|diff| diff.changed_ratio),
         "changedPixels": diff.as_ref().map(|diff| diff.changed_pixels),
         "captureRoute": after.route,
@@ -2988,7 +2995,7 @@ mod tests {
                 let sample = if first.route == fallback.route { "beforeCapture" } else { "afterCapture" };
                 assert_eq!(report[sample]["degradedReason"], json!("wgc_unavailable"));
                 assert_eq!(report[sample]["foregroundPreserved"], json!(false));
-                for key in ["visualChangeObserved", "resized", "changedRatio", "changedPixels"] {
+                for key in ["visualChangeObserved", "resized", "changedRatio", "changedPixels", "sampledPixels", "changeRatioMet"] {
                     assert_eq!(report[key], Value::Null, "{key}");
                 }
             }
@@ -2997,9 +3004,31 @@ mod tests {
             let report = frame_diff_observation(&before, &black, 0.001);
             assert_eq!(report["captureReliable"], json!(false));
             assert_eq!(report["reason"], json!("capture_unreliable"));
+            assert_eq!(report["changeRatioMet"], Value::Null);
             assert_eq!(report["changedPixels"], Value::Null);
             assert_eq!(report["resized"], Value::Null);
             assert_eq!(report["visualChangeObserved"], Value::Null);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_action_reports_small_changes_without_claiming_the_threshold_or_action() {
+        let before = frame(2, 1, [20, 200, 20, 255]);
+        let mut after = before.clone();
+        after.rgba[0] += 16;
+        after.rgba[4] += 15;
+        for (min_ratio, met) in [(0.75, false), (0.5, true)] {
+            let report = frame_diff_observation(&before, &after, min_ratio);
+            assert_eq!(report["status"], json!("change_observed"));
+            assert_eq!(report["visualChangeObserved"], json!(true));
+            assert_eq!(report["channelThreshold"], json!(16));
+            assert_eq!(report["minChangeRatio"], json!(min_ratio));
+            assert_eq!(report["sampledPixels"], json!(2));
+            assert_eq!(report["changedPixels"], json!(1));
+            assert_eq!(report["changedRatio"], json!(0.5));
+            assert_eq!(report["changeRatioMet"], json!(met));
+            assert_eq!(report["verified"], json!(false));
         }
     }
 
@@ -3009,6 +3038,7 @@ mod tests {
         let before = frame(4, 4, [20, 200, 20, 255]);
         let same = frame_diff_observation(&before, &before, 0.001);
         assert_eq!(same["visualChangeObserved"], json!(false));
+        assert_eq!(same["changeRatioMet"], json!(false));
         assert_eq!(same["verified"], json!(false));
         let after = frame(4, 4, [20, 20, 240, 255]);
         let changed = frame_diff_observation(&before, &after, 0.001);
@@ -3019,6 +3049,7 @@ mod tests {
         assert_eq!(resized["visualChangeObserved"], json!(true));
         assert_eq!(resized["verified"], json!(false));
         assert_eq!(resized["changedRatio"], Value::Null);
+        assert_eq!(resized["changeRatioMet"], Value::Null);
     }
 
     #[cfg(windows)]
