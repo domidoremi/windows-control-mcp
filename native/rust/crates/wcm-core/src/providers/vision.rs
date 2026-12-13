@@ -22,6 +22,9 @@ use crate::types::JsonObject;
 
 const MAX_TEMPLATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_PNG_DECODED_PLANE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TEMPLATE_SAMPLE_COMPARISONS: u64 = 50_000_000;
+pub(crate) const IMAGE_MATCH_BUDGET_NEXT_ACTION: &str =
+    "Narrow query.region, use a more distinctive template or raise minScore where suitable; the incomplete search does not establish image absence.";
 
 /// Decoded RGBA8 image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,146 @@ pub struct TemplateMatch {
     pub width: u32,
     pub height: u32,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateSearchPhase {
+    NotStarted,
+    Direct,
+    Coarse,
+    Refinement,
+    Exact,
+}
+
+impl TemplateSearchPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Direct => "direct",
+            Self::Coarse => "coarse",
+            Self::Refinement => "refinement",
+            Self::Exact => "exact",
+        }
+    }
+}
+
+/// Completed search, including an exact perfect-match early completion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemplateSearchResult {
+    pub matched: Option<TemplateMatch>,
+    pub sample_comparisons: u64,
+    pub sample_comparison_budget: u64,
+    pub phase: TemplateSearchPhase,
+}
+
+impl TemplateSearchResult {
+    fn evidence(self) -> Value {
+        template_search_evidence(
+            self.sample_comparisons, self.sample_comparison_budget, self.phase,
+            self.matched.map(|matched| matched.score), true,
+        )
+    }
+}
+
+/// Incomplete search. A partial exact candidate does not establish the global maximum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemplateSearchBudgetExceeded {
+    pub sample_comparisons: u64,
+    pub sample_comparison_budget: u64,
+    pub phase: TemplateSearchPhase,
+    pub best_candidate_score: Option<f64>,
+}
+
+impl TemplateSearchBudgetExceeded {
+    pub(crate) fn into_provider_error(self, mut payload: JsonObject) -> ProviderError {
+        if let Some(reason) = payload.remove("degradedReason") {
+            payload.insert("captureDegradedReason".to_string(), reason);
+        }
+        let message = "Image matching exhausted its sample-comparison budget before completing the search.";
+        payload.extend(json!({
+            "ok": false,
+            "code": "budget_exceeded",
+            "message": message,
+            "route": "image-template",
+            "degradedReason": "image_match_budget_exceeded",
+            "observationCompleted": false,
+            "observationStatus": "incomplete",
+            "verified": false,
+            "dispatched": false,
+            "visualChangeObserved": null,
+            "intrusiveFallbackRequired": false,
+            "imageMatch": template_search_evidence(
+                self.sample_comparisons, self.sample_comparison_budget, self.phase,
+                self.best_candidate_score, false,
+            ),
+        }).as_object().cloned().unwrap_or_default());
+        ProviderError::new("budget_exceeded", message, payload)
+    }
+}
+
+fn template_search_evidence(
+    comparisons: u64, budget: u64, phase: TemplateSearchPhase,
+    best_candidate_score: Option<f64>, completed: bool,
+) -> Value {
+    json!({
+        "attempted": true,
+        "completed": completed,
+        "sampleComparisons": comparisons,
+        "sampleComparisonBudget": budget,
+        "budgetExceeded": !completed,
+        "phase": phase.as_str(),
+        "bestCandidateScore": best_candidate_score,
+        "budgetScope": "alpha_gte_128_pixel_rgb_comparisons_only",
+    })
+}
+
+struct TemplateSearchWork<'a> {
+    frame_rgba: &'a [u8],
+    frame_width: usize,
+    comparisons: u64,
+    budget: u64,
+    phase: TemplateSearchPhase,
+    best_candidate_score: Option<f64>,
+}
+
+impl TemplateSearchWork<'_> {
+    fn evaluate(
+        &mut self, ox: u32, oy: u32, samples: &[(u32, u32, u8, u8, u8)], max_allowed_err: u64,
+    ) -> Result<Option<f64>, TemplateSearchBudgetExceeded> {
+        let mut total_err = 0u64;
+        for &(tx, ty, tr, tg, tb) in samples {
+            if self.comparisons == self.budget {
+                return Err(TemplateSearchBudgetExceeded {
+                    sample_comparisons: self.comparisons,
+                    sample_comparison_budget: self.budget,
+                    phase: self.phase,
+                    best_candidate_score: self.best_candidate_score,
+                });
+            }
+            self.comparisons += 1;
+            let off = ((oy + ty) as usize * self.frame_width + (ox + tx) as usize) * 4;
+            let dr = (self.frame_rgba[off] as i32 - tr as i32).unsigned_abs() as u64;
+            let dg = (self.frame_rgba[off + 1] as i32 - tg as i32).unsigned_abs() as u64;
+            let db = (self.frame_rgba[off + 2] as i32 - tb as i32).unsigned_abs() as u64;
+            total_err += dr + dg + db;
+            if total_err > max_allowed_err {
+                return Ok(None);
+            }
+        }
+        let max_possible = samples.len() as u64 * 3 * 255;
+        Ok(Some(1.0 - total_err as f64 / max_possible as f64))
+    }
+
+    fn finish(self, best: Option<(u32, u32, f64)>, tpl_w: u32, tpl_h: u32) -> TemplateSearchResult {
+        TemplateSearchResult {
+            matched: best.map(|(x, y, score)| TemplateMatch {
+                left: x as i32, top: y as i32, width: tpl_w, height: tpl_h, score,
+            }),
+            sample_comparisons: self.comparisons,
+            sample_comparison_budget: self.budget,
+            phase: self.phase,
+        }
+    }
 }
 
 /// Pixel-level frame difference summary between two same-sized RGBA frames.
@@ -455,7 +598,9 @@ fn validate_template_png(
 ///
 /// Template pixels with `alpha < 128` are treated as transparent mask pixels and skipped.
 /// Returns the highest-scoring match whose similarity score (`0.0..=1.0`) is `>= min_score`.
-/// A non-perfect coarse result requires a complete exact search before returning.
+/// An exact perfect match completes immediately; tied locations have no positional guarantee.
+/// A non-perfect result requires a complete exact search. All search phases share a
+/// sample-pixel comparison budget; exhaustion returns an incomplete search, not absence.
 #[allow(clippy::too_many_arguments)]
 pub fn find_template_in_frame(
     frame_rgba: &[u8],
@@ -466,17 +611,36 @@ pub fn find_template_in_frame(
     tpl_h: u32,
     min_score: f64,
     region: Option<(u32, u32, u32, u32)>,
-) -> Option<TemplateMatch> {
+) -> Result<TemplateSearchResult, TemplateSearchBudgetExceeded> {
+    find_template_in_frame_with_budget(
+        frame_rgba, frame_w, frame_h, tpl_rgba, tpl_w, tpl_h, min_score, region,
+        MAX_TEMPLATE_SAMPLE_COMPARISONS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_template_in_frame_with_budget(
+    frame_rgba: &[u8], frame_w: u32, frame_h: u32, tpl_rgba: &[u8], tpl_w: u32, tpl_h: u32,
+    min_score: f64, region: Option<(u32, u32, u32, u32)>, sample_comparison_budget: u64,
+) -> Result<TemplateSearchResult, TemplateSearchBudgetExceeded> {
+    let mut work = TemplateSearchWork {
+        frame_rgba,
+        frame_width: frame_w as usize,
+        comparisons: 0,
+        budget: sample_comparison_budget,
+        phase: TemplateSearchPhase::NotStarted,
+        best_candidate_score: None,
+    };
     if frame_w == 0 || frame_h == 0 || tpl_w == 0 || tpl_h == 0 {
-        return None;
+        return Ok(work.finish(None, tpl_w, tpl_h));
     }
     if tpl_w > frame_w || tpl_h > frame_h {
-        return None;
+        return Ok(work.finish(None, tpl_w, tpl_h));
     }
     let frame_needed = (frame_w as usize).saturating_mul(frame_h as usize).saturating_mul(4);
     let tpl_needed = (tpl_w as usize).saturating_mul(tpl_h as usize).saturating_mul(4);
     if frame_rgba.len() < frame_needed || tpl_rgba.len() < tpl_needed {
-        return None;
+        return Ok(work.finish(None, tpl_w, tpl_h));
     }
 
     let (rx, ry, rw, rh) = match region {
@@ -491,7 +655,7 @@ pub fn find_template_in_frame(
     };
 
     if rw < tpl_w || rh < tpl_h {
-        return None;
+        return Ok(work.finish(None, tpl_w, tpl_h));
     }
 
     let max_x = rx + rw - tpl_w;
@@ -529,39 +693,16 @@ pub fn find_template_in_frame(
     }
 
     if exact_samples.is_empty() {
-        return None;
+        return Ok(work.finish(None, tpl_w, tpl_h));
     }
     if coarse_samples.is_empty() {
         coarse_samples.push(exact_samples[0]);
     }
 
-    let eval_samples = |ox: u32,
-                        oy: u32,
-                        samples: &[(u32, u32, u8, u8, u8)],
-                        max_allowed_err: u64|
-     -> Option<f64> {
-        let mut total_err: u64 = 0;
-        let fw = frame_w as usize;
-        for &(tx, ty, tr, tg, tb) in samples {
-            let fx = (ox + tx) as usize;
-            let fy = (oy + ty) as usize;
-            let off = (fy * fw + fx) * 4;
-            let dr = (frame_rgba[off] as i32 - tr as i32).unsigned_abs() as u64;
-            let dg = (frame_rgba[off + 1] as i32 - tg as i32).unsigned_abs() as u64;
-            let db = (frame_rgba[off + 2] as i32 - tb as i32).unsigned_abs() as u64;
-            total_err += dr + dg + db;
-            if total_err > max_allowed_err {
-                return None;
-            }
-        }
-        let max_possible = (samples.len() as u64) * 3 * 255;
-        let score = 1.0 - (total_err as f64 / max_possible as f64);
-        Some(score)
-    };
-
     let clamp_min_score = min_score.clamp(0.0, 1.0);
 
     if search_step == 1 {
+        work.phase = TemplateSearchPhase::Direct;
         let max_possible = (exact_samples.len() as u64) * 3 * 255;
         let mut best: Option<(u32, u32, f64)> = None;
         let mut best_floor = clamp_min_score;
@@ -569,21 +710,19 @@ pub fn find_template_in_frame(
         for oy in ry..=max_y {
             for ox in rx..=max_x {
                 let max_err = ((1.0 - best_floor) * max_possible as f64).ceil() as u64;
-                if let Some(score) = eval_samples(ox, oy, &exact_samples, max_err)
+                if let Some(score) = work.evaluate(ox, oy, &exact_samples, max_err)?
                     && score >= best_floor
                 {
                     best = Some((ox, oy, score));
                     best_floor = score;
+                    work.best_candidate_score = Some(score);
+                    if score == 1.0 {
+                        return Ok(work.finish(best, tpl_w, tpl_h));
+                    }
                 }
             }
         }
-        return best.map(|(x, y, score)| TemplateMatch {
-            left: x as i32,
-            top: y as i32,
-            width: tpl_w,
-            height: tpl_h,
-            score,
-        });
+        return Ok(work.finish(best, tpl_w, tpl_h));
     }
 
     const TOP_K: usize = 8;
@@ -592,11 +731,12 @@ pub fn find_template_in_frame(
     let coarse_max_err = ((1.0 - coarse_floor) * coarse_max_possible as f64).ceil() as u64;
     let mut top_candidates: Vec<(u32, u32, f64)> = Vec::with_capacity(TOP_K + 1);
 
+    work.phase = TemplateSearchPhase::Coarse;
     let mut oy = ry;
     while oy <= max_y {
         let mut ox = rx;
         while ox <= max_x {
-            if let Some(score) = eval_samples(ox, oy, &coarse_samples, coarse_max_err) {
+            if let Some(score) = work.evaluate(ox, oy, &coarse_samples, coarse_max_err)? {
                 let should_insert = top_candidates.len() < TOP_K
                     || top_candidates.last().is_some_and(|c| score > c.2);
                 if should_insert {
@@ -617,6 +757,7 @@ pub fn find_template_in_frame(
     let mut best: Option<(u32, u32, f64)> = None;
     let mut best_floor = clamp_min_score;
 
+    work.phase = TemplateSearchPhase::Refinement;
     for (cx, cy, _) in top_candidates {
         let x0 = cx.saturating_sub(search_step).max(rx);
         let y0 = cy.saturating_sub(search_step).max(ry);
@@ -626,11 +767,15 @@ pub fn find_template_in_frame(
         for fy in y0..=y1 {
             for fx in x0..=x1 {
                 let max_err = ((1.0 - best_floor) * exact_max_possible as f64).ceil() as u64;
-                if let Some(score) = eval_samples(fx, fy, &exact_samples, max_err)
+                if let Some(score) = work.evaluate(fx, fy, &exact_samples, max_err)?
                     && score >= best_floor
                 {
                     best = Some((fx, fy, score));
                     best_floor = score;
+                    work.best_candidate_score = Some(score);
+                    if score == 1.0 {
+                        return Ok(work.finish(best, tpl_w, tpl_h));
+                    }
                 }
             }
         }
@@ -638,30 +783,24 @@ pub fn find_template_in_frame(
 
     // The coarse grid, sparse scores and shortlist cannot establish absence or
     // a global maximum. Retain the fast path only for an exact perfect match.
-    if best.as_ref().is_none_or(|candidate| candidate.2 < 1.0) {
-        'exact_search: for fy in ry..=max_y {
-            for fx in rx..=max_x {
-                let max_err = ((1.0 - best_floor) * exact_max_possible as f64).ceil() as u64;
-                if let Some(score) = eval_samples(fx, fy, &exact_samples, max_err)
-                    && score >= best_floor
-                {
-                    best = Some((fx, fy, score));
-                    best_floor = score;
-                    if score == 1.0 {
-                        break 'exact_search;
-                    }
+    work.phase = TemplateSearchPhase::Exact;
+    for fy in ry..=max_y {
+        for fx in rx..=max_x {
+            let max_err = ((1.0 - best_floor) * exact_max_possible as f64).ceil() as u64;
+            if let Some(score) = work.evaluate(fx, fy, &exact_samples, max_err)?
+                && score >= best_floor
+            {
+                best = Some((fx, fy, score));
+                best_floor = score;
+                work.best_candidate_score = Some(score);
+                if score == 1.0 {
+                    return Ok(work.finish(best, tpl_w, tpl_h));
                 }
             }
         }
     }
 
-    best.map(|(x, y, score)| TemplateMatch {
-        left: x as i32,
-        top: y as i32,
-        width: tpl_w,
-        height: tpl_h,
-        score,
-    })
+    Ok(work.finish(best, tpl_w, tpl_h))
 }
 
 /// Compute pixel-level difference between two RGBA8 frames of equal dimensions.
@@ -831,12 +970,21 @@ fn complete_image_find_in_window(
             &mut err.payload
         }
     };
+    mark_image_observation(payload);
     let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
     observation.attach_with_prior(payload, route_safe);
     if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
+        mark_image_observation(target);
         observation.attach_with_prior(target, route_safe);
     }
     result
+}
+
+#[cfg(windows)]
+fn mark_image_observation(payload: &mut JsonObject) {
+    payload.insert("dispatched".to_string(), json!(false));
+    payload.insert("verified".to_string(), json!(false));
+    payload.insert("visualChangeObserved".to_string(), Value::Null);
 }
 
 #[cfg(windows)]
@@ -865,7 +1013,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
     })?;
 
     let frame = capture_window_rgba_with_options(window_handle_hash, capture_options)?;
-    let Some(matched) = find_template_in_frame(
+    let search = find_template_in_frame(
         &frame.rgba,
         frame.width,
         frame.height,
@@ -874,7 +1022,15 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         template.height,
         min_score,
         region,
-    ) else {
+    ).map_err(|budget| {
+        let mut payload = JsonObject::new();
+        frame.attach_capture_evidence(&mut payload);
+        payload.insert("minScore".to_string(), json!(min_score));
+        payload.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
+        budget.into_provider_error(payload)
+    })?;
+    let image_match = search.evidence();
+    let Some(matched) = search.matched else {
         let mut payload = JsonObject::new();
         payload.insert("ok".to_string(), json!(false));
         payload.insert("code".to_string(), json!("target_not_found"));
@@ -882,6 +1038,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         frame.attach_capture_evidence(&mut payload);
         payload.insert("observationCompleted".to_string(), json!(true));
         payload.insert("observationStatus".to_string(), json!("not_found"));
+        payload.insert("imageMatch".to_string(), image_match);
         payload.insert("minScore".to_string(), json!(min_score));
         payload.insert(
             "message".to_string(),
@@ -924,6 +1081,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         )),
     );
     target.insert("score".to_string(), json!(matched.score));
+    target.insert("imageMatch".to_string(), image_match.clone());
     frame.attach_capture_evidence(&mut target);
 
     let mut payload = JsonObject::new();
@@ -931,6 +1089,7 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
     payload.insert("target".to_string(), Value::Object(target));
     payload.insert("score".to_string(), json!(matched.score));
     payload.insert("route".to_string(), json!("image-template"));
+    payload.insert("imageMatch".to_string(), image_match);
     frame.attach_capture_evidence(&mut payload);
     payload.insert("observationCompleted".to_string(), json!(true));
     payload.insert("observationStatus".to_string(), json!("found"));
@@ -1004,6 +1163,12 @@ mod tests {
             }
             assert_eq!(completed["observationCompleted"], json!(true));
             assert_eq!(completed["observationStatus"], json!("found"));
+            for destination in [&completed, target] {
+                assert_eq!(destination["dispatched"], json!(false));
+                assert_eq!(destination["verified"], json!(false));
+                assert_eq!(destination["visualChangeObserved"], Value::Null);
+                assert!(destination.contains_key("visualChangeObserved"));
+            }
         }
     }
 
@@ -1070,6 +1235,10 @@ mod tests {
             }
             assert_eq!(err.payload["observationCompleted"], json!(false));
             assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(err.payload["dispatched"], json!(false));
+            assert_eq!(err.payload["verified"], json!(false));
+            assert_eq!(err.payload["visualChangeObserved"], Value::Null);
+            assert!(err.payload.contains_key("visualChangeObserved"));
             assert!(!err.payload.contains_key("target"));
         }
     }
@@ -1481,7 +1650,7 @@ mod tests {
         let frame = [255, 255, 255, 255, 40, 50, 60, 255];
         let matched = find_template_in_frame(
             &frame, 2, 1, &template.rgba, 2, 1, 1.0, None,
-        ).expect("alpha 128 must include a pixel and alpha 127 must mask it");
+        ).unwrap().matched.expect("alpha 128 must include a pixel and alpha 127 must mask it");
         assert_eq!((matched.left, matched.top, matched.score), (0, 0, 1.0));
     }
 
@@ -1733,9 +1902,11 @@ mod tests {
         let mut frame = make_solid(8, 8, [0, 0, 0, 255]);
         let template = make_solid(2, 2, [220, 30, 40, 255]);
         blit(&mut frame, 8, 4, 3, &template, 2, 2);
-        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).unwrap();
+        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region)
+            .unwrap().matched.unwrap();
         assert_eq!((matched.left, matched.top, matched.score), (4, 3, 1.0));
-        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, Some((0, 0, 2, 2))).is_none());
+        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, Some((0, 0, 2, 2)))
+            .unwrap().matched.is_none());
     }
 
     #[test]
@@ -1747,13 +1918,15 @@ mod tests {
             .as_object().unwrap().clone();
         let region = parse_region(&query).unwrap();
         assert_eq!(region, Some((4, 3, u32::MAX, u32::MAX)));
-        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).unwrap();
+        let matched = find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region)
+            .unwrap().matched.unwrap();
         assert_eq!((matched.left, matched.top, matched.score), (4, 3, 1.0));
         let query = json!({"region": {"left": u32::MAX, "top": u32::MAX, "width": 1, "height": 1}})
             .as_object().unwrap().clone();
         let region = parse_region(&query).unwrap();
         assert_eq!(region, Some((u32::MAX, u32::MAX, 1, 1)));
-        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region).is_none());
+        assert!(find_template_in_frame(&frame, 8, 8, &template, 2, 2, 1.0, region)
+            .unwrap().matched.is_none());
     }
 
     #[cfg(windows)]
@@ -1781,6 +1954,180 @@ mod tests {
     }
 
     #[test]
+    fn template_matching_uniform_near_match_work_witness() {
+        let frame = make_solid(512, 256, [128, 128, 128, 255]);
+        let template = make_solid(24, 24, [127, 127, 127, 255]);
+        let exact_origins = u64::from(512u32 - 24 + 1) * u64::from(256u32 - 24 + 1);
+        let minimum_exact_samples = exact_origins * 24 * 24;
+        let started = Instant::now();
+        let error = find_template_in_frame(&frame, 512, 256, &template, 24, 24, 0.9, None)
+            .expect_err("a partial near-match cannot bypass the comparison budget");
+        println!("image-template-work-witness={}", json!({
+            "frameDimensions": [512, 256], "templateDimensions": [24, 24],
+            "minimumExactSampleComparisonsForUniformInput": minimum_exact_samples,
+            "comparisonCountMeasured": true, "sampleComparisons": error.sample_comparisons,
+            "sampleComparisonBudget": error.sample_comparison_budget,
+            "elapsedMs": started.elapsed().as_millis(),
+            "phase": error.phase.as_str(), "bestCandidateScore": error.best_candidate_score,
+            "observationCompleted": false, "returnedTarget": false,
+            "realApplicationAcceptancePerformed": false,
+        }));
+        assert!(minimum_exact_samples > MAX_TEMPLATE_SAMPLE_COMPARISONS);
+        assert_eq!(error.sample_comparisons, MAX_TEMPLATE_SAMPLE_COMPARISONS);
+        assert_eq!(error.sample_comparison_budget, MAX_TEMPLATE_SAMPLE_COMPARISONS);
+        assert_eq!(error.phase, TemplateSearchPhase::Exact);
+        assert!((error.best_candidate_score.unwrap() - (1.0 - 1.0 / 255.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn template_matching_budget_direct_boundary_keeps_partial_candidates_incomplete() {
+        let frame = make_solid(2, 1, [128, 128, 128, 255]);
+        let template = make_solid(1, 1, [127, 127, 127, 255]);
+        for budget in [0, 1] {
+            let error = find_template_in_frame_with_budget(
+                &frame, 2, 1, &template, 1, 1, 0.9, None, budget,
+            ).unwrap_err();
+            assert_eq!(error.sample_comparisons, budget);
+            assert_eq!(error.phase, TemplateSearchPhase::Direct);
+            assert_eq!(error.best_candidate_score.is_some(), budget != 0);
+        }
+        let search = find_template_in_frame_with_budget(
+            &frame, 2, 1, &template, 1, 1, 0.9, None, 2,
+        ).unwrap();
+        let matched = search.matched.unwrap();
+        assert_eq!((matched.left, matched.top), (1, 0));
+        assert!((matched.score - (1.0 - 1.0 / 255.0)).abs() < 1e-12);
+        assert_eq!(search.sample_comparisons, 2);
+        assert_eq!(search.evidence()["completed"], json!(true));
+        assert_eq!(search.evidence()["budgetExceeded"], json!(false));
+    }
+
+    #[test]
+    fn template_matching_budget_is_shared_across_coarse_refinement_and_exact_search() {
+        let frame = make_solid(24, 24, [128, 128, 128, 255]);
+        let template = make_solid(24, 24, [127, 127, 127, 255]);
+        for (budget, phase, has_exact_candidate) in [
+            (143, TemplateSearchPhase::Coarse, false),
+            (144, TemplateSearchPhase::Refinement, false),
+            (719, TemplateSearchPhase::Refinement, false),
+            (720, TemplateSearchPhase::Exact, true),
+            (1295, TemplateSearchPhase::Exact, true),
+        ] {
+            let error = find_template_in_frame_with_budget(
+                &frame, 24, 24, &template, 24, 24, 0.9, None, budget,
+            ).unwrap_err();
+            assert_eq!(error.sample_comparisons, budget);
+            assert_eq!(error.phase, phase);
+            assert_eq!(error.best_candidate_score.is_some(), has_exact_candidate);
+        }
+        let search = find_template_in_frame_with_budget(
+            &frame, 24, 24, &template, 24, 24, 0.9, None, 1296,
+        ).unwrap();
+        assert_eq!(search.sample_comparisons, 1296);
+        assert_eq!(search.phase, TemplateSearchPhase::Exact);
+        assert!(search.matched.is_some());
+    }
+
+    #[test]
+    fn template_matching_budget_requires_exact_perfect_score_before_early_completion() {
+        let template = make_solid(24, 24, [127, 127, 127, 255]);
+        let error = find_template_in_frame_with_budget(
+            &template, 24, 24, &template, 24, 24, 1.0, None, 144,
+        ).unwrap_err();
+        assert_eq!(error.phase, TemplateSearchPhase::Refinement);
+        assert_eq!(error.best_candidate_score, None);
+        let search = find_template_in_frame_with_budget(
+            &template, 24, 24, &template, 24, 24, 1.0, None, 720,
+        ).unwrap();
+        assert_eq!(search.matched.unwrap().score, 1.0);
+        assert_eq!(search.sample_comparisons, 720);
+        assert_eq!(search.phase, TemplateSearchPhase::Refinement);
+
+        let frame = make_solid(3, 1, [127, 127, 127, 255]);
+        let search = find_template_in_frame_with_budget(
+            &frame, 3, 1, &template[..4], 1, 1, 1.0, None, 1,
+        ).unwrap();
+        assert_eq!(search.matched.unwrap().score, 1.0);
+        assert_eq!(search.sample_comparisons, 1);
+    }
+
+    #[test]
+    fn template_matching_budget_counts_error_pruning_and_completes_negative_searches() {
+        let frame = make_solid(2, 1, [255, 255, 255, 255]);
+        let template = make_solid(1, 1, [0, 0, 0, 255]);
+        let error = find_template_in_frame_with_budget(
+            &frame, 2, 1, &template, 1, 1, 1.0, None, 1,
+        ).unwrap_err();
+        assert_eq!(error.sample_comparisons, 1);
+        assert_eq!(error.best_candidate_score, None);
+        let search = find_template_in_frame_with_budget(
+            &frame, 2, 1, &template, 1, 1, 1.0, None, 2,
+        ).unwrap();
+        assert_eq!(search.matched, None);
+        assert_eq!(search.sample_comparisons, 2);
+        assert_eq!(search.evidence()["bestCandidateScore"], Value::Null);
+        assert_eq!(search.evidence()["completed"], json!(true));
+    }
+
+    #[test]
+    fn template_matching_budget_preserves_mask_region_and_no_candidate_completion() {
+        let frame = make_solid(2, 1, [127, 127, 127, 255]);
+        let template = [255, 255, 255, 127, 127, 127, 127, 128];
+        let search = find_template_in_frame_with_budget(
+            &frame, 2, 1, &template, 2, 1, 1.0, None, 1,
+        ).unwrap();
+        assert_eq!(search.sample_comparisons, 1);
+        assert_eq!(search.matched.unwrap().score, 1.0);
+
+        let frame = make_solid(4, 3, [128, 128, 128, 255]);
+        let template = make_solid(1, 1, [127, 127, 127, 255]);
+        let search = find_template_in_frame_with_budget(
+            &frame, 4, 3, &template, 1, 1, 0.9, Some((1, 1, 2, 1)), 2,
+        ).unwrap();
+        let matched = search.matched.unwrap();
+        assert_eq!((matched.left, matched.top), (2, 1));
+        assert_eq!(search.sample_comparisons, 2);
+        let empty = find_template_in_frame_with_budget(
+            &frame, 4, 3, &template, 1, 1, 0.9, Some((4, 3, 1, 1)), 0,
+        ).unwrap();
+        assert_eq!(empty.matched, None);
+        assert_eq!(empty.sample_comparisons, 0);
+        assert_eq!(empty.phase, TemplateSearchPhase::NotStarted);
+    }
+
+    #[test]
+    fn template_matching_budget_failure_retains_capture_state_without_promoting_a_candidate() {
+        let capture = json!({
+            "captureRoute": "print-window", "captureProduced": true, "captureReliable": true,
+            "degradedReason": "wgc_capture_failed", "wgcError": "original WGC error",
+            "minimizedWakeAttempted": true, "minimizedWakeApplied": true,
+            "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
+            "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
+        }).as_object().unwrap().clone();
+        let error = TemplateSearchBudgetExceeded {
+            sample_comparisons: 9, sample_comparison_budget: 9,
+            phase: TemplateSearchPhase::Exact, best_candidate_score: Some(0.99),
+        }.into_provider_error(capture.clone());
+        for (key, value) in capture {
+            if key != "degradedReason" {
+                assert_eq!(error.payload[&key], value, "{key}");
+            }
+        }
+        assert_eq!(error.code, "budget_exceeded");
+        assert_eq!(error.payload["captureDegradedReason"], json!("wgc_capture_failed"));
+        assert_eq!(error.payload["degradedReason"], json!("image_match_budget_exceeded"));
+        assert_eq!(error.payload["observationCompleted"], json!(false));
+        assert_eq!(error.payload["observationStatus"], json!("incomplete"));
+        assert_eq!(error.payload["imageMatch"]["bestCandidateScore"], json!(0.99));
+        for key in ["verified", "dispatched", "intrusiveFallbackRequired"] {
+            assert_eq!(error.payload[key], json!(false), "{key}");
+        }
+        assert_eq!(error.payload["visualChangeObserved"], Value::Null);
+        assert!(error.payload.contains_key("visualChangeObserved"));
+        assert!(!error.payload.contains_key("target"));
+    }
+
+    #[test]
     fn template_matching_finds_shifted_patch_with_coarse_to_fine() {
         let mut frame = make_solid(120, 90, [240, 240, 240, 255]);
         let mut tpl = make_solid(28, 24, [30, 120, 220, 255]);
@@ -1793,7 +2140,7 @@ mod tests {
         blit(&mut frame, 120, 53, 37, &tpl, 28, 24);
 
         let found = find_template_in_frame(&frame, 120, 90, &tpl, 28, 24, 0.95, None)
-            .expect("template should match");
+            .unwrap().matched.expect("template should match");
         assert_eq!(found.left, 53);
         assert_eq!(found.top, 37);
         assert_eq!(found.width, 28);
@@ -1802,7 +2149,7 @@ mod tests {
 
         let outside =
             find_template_in_frame(&frame, 120, 90, &tpl, 28, 24, 0.95, Some((0, 0, 40, 40)));
-        assert!(outside.is_none());
+        assert!(outside.unwrap().matched.is_none());
     }
 
     #[test]
@@ -1812,7 +2159,7 @@ mod tests {
         blit(&mut frame, 40, 15, 12, &tpl, 8, 8);
         tpl[0..4].copy_from_slice(&[0, 255, 0, 0]);
         let found = find_template_in_frame(&frame, 40, 40, &tpl, 8, 8, 0.99, None)
-            .expect("transparent corner should be ignored");
+            .unwrap().matched.expect("transparent corner should be ignored");
         assert_eq!((found.left, found.top), (15, 12));
         assert!((found.score - 1.0).abs() < 1e-6);
     }
@@ -1832,7 +2179,7 @@ mod tests {
             blit(&mut frame, frame_size, 5, 7, &template, size, size);
             let matched = find_template_in_frame(
                 &frame, frame_size, frame_size, &template, size, size, 1.0, None,
-            ).expect("coarse-grid rejection must not discard an exact off-grid match");
+            ).unwrap().matched.expect("coarse-grid rejection must not discard an exact off-grid match");
             assert_eq!((matched.left, matched.top), (5, 7), "size={size}");
             assert_eq!(matched.score, 1.0);
         }
@@ -1858,7 +2205,7 @@ mod tests {
             blit(&mut frame, width, 8 * 28, 0, &template, size, size);
             let matched = find_template_in_frame(
                 &frame, width, size, &template, size, size, 0.95, None,
-            ).expect("eight coarse-score ties must not hide a later exact match");
+            ).unwrap().matched.expect("eight coarse-score ties must not hide a later exact match");
             assert_eq!((matched.left, matched.top), (224, 0), "decoy={decoy_channel}");
             assert_eq!(matched.score, 1.0);
         }
@@ -1877,7 +2224,7 @@ mod tests {
         }
         let matched = find_template_in_frame(
             &frame, size, size, &template, size, size, 0.92, None,
-        ).expect("a sparse sample score must not replace the full masked score");
+        ).unwrap().matched.expect("a sparse sample score must not replace the full masked score");
         assert_eq!((matched.left, matched.top), (0, 0));
         assert!((matched.score - (1.0 - 76.0 / (4.0 * 255.0))).abs() < 1e-12);
     }
@@ -1898,12 +2245,12 @@ mod tests {
         template[..4].copy_from_slice(&[42, 73, 99, 127]);
         let matched = find_template_in_frame(
             &frame, 80, 50, &template, size, size, 1.0, Some((40, 12, 34, 34)),
-        ).unwrap();
+        ).unwrap().matched.unwrap();
         assert_eq!((matched.left, matched.top), (45, 17));
         assert_eq!(matched.score, 1.0);
         assert!(find_template_in_frame(
             &frame, 80, 50, &template, size, size, 1.0, Some((0, 0, 36, 40)),
-        ).is_none());
+        ).unwrap().matched.is_none());
     }
 
     #[test]

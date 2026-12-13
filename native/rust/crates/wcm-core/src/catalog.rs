@@ -94,7 +94,7 @@ fn visual_query_schema() -> Value {
                 "minimum": 0.1,
                 "maximum": 1.0,
                 "default": 0.9,
-                "description": "Image-template similarity threshold. Only an omitted field uses 0.9; malformed or out-of-range values are rejected before template decoding, capture or minimized-window wake. Non-image providers do not use this threshold."
+                "description": "Image-template similarity threshold. Only an omitted field uses 0.9; invalid values are rejected before template decoding, capture or wake. Each image search shares a fixed 50000000 alpha>=128 pixel RGB comparison budget across phases, excluding capture, PNG decode and mask preparation. Exhaustion returns budget_exceeded with incomplete imageMatch evidence, not image absence. An exact perfect match can complete early; tied locations have no positional guarantee. Image observation reports dispatched=false, verified=false and visualChangeObserved=null; it does not dispatch input or verify actions. Non-image providers do not use this threshold."
             },
             "minimizedStrategy": {
                 "type": "string",

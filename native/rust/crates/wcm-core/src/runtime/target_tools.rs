@@ -195,7 +195,10 @@ impl Runtime {
                         data.insert("targetId".to_string(), json!(target_id));
                         data.insert("kind".to_string(), json!("image"));
                         data.insert("target".to_string(), Value::Object(target));
-                        for key in ["score", "captureRoute", "latencyMs"] {
+                        for key in [
+                            "score", "captureRoute", "latencyMs", "imageMatch",
+                            "dispatched", "verified", "visualChangeObserved",
+                        ] {
                             if let Some(v) = payload.get(key) {
                                 data.insert(key.to_string(), v.clone());
                             }
@@ -210,10 +213,17 @@ impl Runtime {
                         if let Some(cr) = payload.get("captureRoute") {
                             ev.insert("captureRoute".to_string(), cr.clone());
                         }
+                        for key in ["imageMatch", "dispatched", "verified", "visualChangeObserved"] {
+                            if let Some(value) = payload.get(key) {
+                                ev.insert(key.to_string(), value.clone());
+                            }
+                        }
                         success(tool, started_at, data, ev)
                     }
                     Err(err) => {
-                        let next_action = if err.payload.contains_key("templatePngStage") {
+                        let next_action = if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_match_budget_exceeded") {
+                            vision::IMAGE_MATCH_BUDGET_NEXT_ACTION
+                        } else if err.payload.contains_key("templatePngStage") {
                             "Inspect templatePngStage and the original error; verify the input path/encoding and provide a complete PNG within its byte budgets."
                         } else if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_min_score_invalid") {
                             "Set query.minScore to a number between 0.1 and 1.0, or omit it to use 0.9; no template read, matching, capture or wake was attempted."

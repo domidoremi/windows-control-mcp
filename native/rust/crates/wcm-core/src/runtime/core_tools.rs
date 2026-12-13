@@ -1405,10 +1405,12 @@ impl Runtime {
         if let Some(last) = last {
             err.payload.insert("lastObservation".to_string(), json!(last));
         }
-        self.windows_provider_failure(
-            tool, started_at, &err,
-            "Inspect the provider and target state; an unavailable target or incomplete observation does not establish content absence.",
-        )
+        let next_action = if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_match_budget_exceeded") {
+            vision::IMAGE_MATCH_BUDGET_NEXT_ACTION
+        } else {
+            "Inspect the provider and target state; an unavailable target or incomplete observation does not establish content absence."
+        };
+        self.windows_provider_failure(tool, started_at, &err, next_action)
     }
 
     pub(super) fn window_isolation(
@@ -1707,7 +1709,8 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     for key in [
         "route", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
         "truncationReason", "providerReadError", "enumerationScope",
-        "beforeCapture", "afterCapture", "visualChangeObserved", "resized",
+        "beforeCapture", "afterCapture", "visualChangeObserved", "resized", "imageMatch",
+        "dispatched", "verified",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -2795,6 +2798,83 @@ mod tests {
         assert_eq!(result["evidence"]["lastObservation"], previous);
         assert_eq!(result["evidence"]["conditionVerified"], json!(false));
         assert_eq!(result["evidence"]["verified"], json!(false));
+    }
+
+    #[test]
+    fn image_match_budget_failure_does_not_verify_presence_or_absence_at_any_evidence_level() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let error = vision::TemplateSearchBudgetExceeded {
+            sample_comparisons: 7, sample_comparison_budget: 7,
+            phase: vision::TemplateSearchPhase::Exact, best_candidate_score: Some(0.99),
+        }.into_provider_error(json!({
+            "captureRoute": "wgc-d3d11", "captureProduced": true,
+            "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
+            "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
+        }).as_object().unwrap().clone());
+        for condition in ["image_present", "image_absent"] {
+            assert_eq!(
+                evaluate_presence_observation(condition, Err(error.clone())).unwrap_err().code,
+                "budget_exceeded",
+            );
+        }
+        let previous = json!({"observationCompleted": true, "observationStatus": "not_found"});
+        let result = runtime.wait_for_provider_failure(
+            &tool, now_ms(), error, 2, Instant::now(), Some(previous.as_object().unwrap().clone()),
+        );
+        for level in ["summary", "standard", "debug"] {
+            let formatted = crate::result::apply_evidence_level(
+                result.clone(), Some(level), Some(&json!(1)),
+            );
+            assert_eq!(formatted["ok"], json!(false));
+            assert_eq!(formatted["error"]["code"], json!("budget_exceeded"));
+            assert_eq!(formatted["error"]["nextAction"], json!(vision::IMAGE_MATCH_BUDGET_NEXT_ACTION));
+            let evidence = &formatted["evidence"];
+            assert_eq!(evidence["imageMatch"], result["evidence"]["imageMatch"]);
+            assert_eq!(evidence["observationCompleted"], json!(false));
+            assert_eq!(evidence["observationStatus"], json!("incomplete"));
+            assert_eq!(evidence["lastObservation"], previous);
+            assert_eq!(evidence["foregroundPreserved"], Value::Null);
+            assert_eq!(evidence["cursorPreserved"], json!(false));
+            assert_eq!(evidence["windowStateChanged"], json!(true));
+            assert_eq!(evidence["attempts"], json!(2));
+            for key in ["matched", "conditionVerified", "verified", "backgroundSafe"] {
+                assert_eq!(evidence[key], json!(false), "{key}");
+            }
+            assert!(!formatted.contains_key("data"));
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn completed_image_observations_keep_comparison_evidence_in_matched_waits() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let image_match = json!({
+            "attempted": true, "completed": true, "sampleComparisons": 2,
+            "sampleComparisonBudget": 2, "budgetExceeded": false, "phase": "direct",
+            "bestCandidateScore": null, "budgetScope": "alpha_gte_128_pixel_rgb_comparisons_only",
+        });
+        let payload = json!({
+            "route": "image-template", "observationCompleted": true, "observationStatus": "not_found",
+            "imageMatch": image_match, "dispatched": false, "verified": false, "visualChangeObserved": null,
+        }).as_object().unwrap().clone();
+        let error = crate::providers::ProviderError::new(
+            "target_not_found", "No image match.", payload.clone(),
+        );
+        assert!(evaluate_presence_observation("image_absent", Err(error)).unwrap().0);
+        let result = runtime.wait_for_matched(
+            &tool, now_ms(), "image_absent", 1, Instant::now(), payload,
+        );
+        for destination in [&result["data"], &result["evidence"], &result["data"]["lastObservation"]] {
+            assert_eq!(destination["imageMatch"], image_match);
+            assert_eq!(destination["dispatched"], json!(false));
+            assert_eq!(destination["verified"], json!(false));
+            assert_eq!(destination["visualChangeObserved"], Value::Null);
+            assert!(destination.get("visualChangeObserved").is_some());
+        }
+        assert_eq!(result["data"]["conditionVerified"], json!(true));
+        assert_eq!(result["data"]["verified"], json!(false));
     }
 
     #[cfg(windows)]
