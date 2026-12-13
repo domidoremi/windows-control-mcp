@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.111`。
+Cargo ワークスペースのバージョン `0.10.112`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -85,6 +85,8 @@ args = []
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 復元の試行、実際の復元、前後の最小化状態の差をそれぞれ記録します。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` は WGC 専用です。設定 API が成功した場合は `true`、失敗した場合は `false` と `wgcCursorSettingError`、未呼び出しの場合は `null` を返します。最終経路と画像内のカーソルは別途確認します。 |
 | `foregroundPreserved`、`cursorPreserved` | 観測時の前面ウィンドウとカーソルの状態です。前後が一致しても途中の変化は否定できません。 |
+
+単一のスクリーンショットでは `dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。取得の試行は `captureAttempted`、最小化からの復元は `minimizedWakeApplied` で確認します。
 
 ### 条件の成立を待つ
 
