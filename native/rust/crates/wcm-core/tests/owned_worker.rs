@@ -20,6 +20,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::selection_readback_fixture();
         }
+        Some("--scroll-readback-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::scroll_readback_fixture();
+        }
         Some("--physical-cursor-fixture") => windows_test::cursor_fixture(),
         Some("--frame-comparison-fixture") => {
             assert_eq!(args.len(), 1);
@@ -1434,6 +1438,64 @@ mod windows_test {
             }
         }
         assert!(steps_preserved, "foreground/cursor endpoints not confirmed for every selection step");
+        assert_eq!(endpoints, (Some(true), Some(true)));
+    }
+
+    pub(super) fn scroll_readback_fixture() {
+        let before = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop, fixture_pid, hwnd, .. } = start_owned_fixture();
+        let found = good(&runtime, json!({
+            "action":"find", "sessionId":id, "windowHandleHash":hash,
+            "selectors":{"controlType":"List", "automationId":LIST_ID.to_string()}
+        }));
+        let runtime_id = found["data"]["workerResult"]["target"]["runtimeIdHash"].as_str().unwrap();
+        assert!(!runtime_id.is_empty());
+        let mut results = Vec::new();
+        for (direction, units) in [("down", 2), ("up", 2), ("up", 1)] {
+            let initial = desktop.list_state(hwnd, fixture_pid);
+            let result = call(&runtime, json!({
+                "action":"interact", "sessionId":id, "windowHandleHash":hash,
+                "operation":"scroll", "direction":direction, "units":units,
+                "selectors":{"controlType":"List", "automationId":LIST_ID.to_string(), "runtimeIdHash":runtime_id}
+            }));
+            let observed = desktop.list_state(hwnd, fixture_pid);
+            let receipt = &result["evidence"];
+            println!("scroll-receipt={}", json!({
+                "direction":direction, "beforeIndex":initial.1, "afterIndex":observed.1,
+                "beforePercent":receipt["scrollPercentBefore"], "afterPercent":receipt["scrollPercentAfter"],
+                "dispatched":receipt["dispatched"], "acknowledgements":receipt["dispatchPrimitiveAcknowledgements"],
+                "changed":receipt["scrollChangeObserved"], "verifiedDirection":receipt["scrollDirectionVerified"],
+                "foregroundPreserved":receipt["foregroundPreserved"], "cursorPreserved":receipt["cursorPreserved"],
+                "backgroundSafe":receipt["backgroundSafe"], "error":result["error"]["code"]
+            }));
+            let ok = result["ok"] == json!(true);
+            results.push((direction, units, initial, observed, result));
+            if !ok { break; }
+        }
+        let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
+        assert_eq!(results.len(), 3);
+        for (direction, units, initial, observed, result) in results {
+            let receipt = &result["evidence"];
+            let moved = units == 2;
+            assert_eq!(initial.0, observed.0);
+            assert_eq!(initial.1 != observed.1, moved);
+            assert_eq!(observed.1 > initial.1, direction == "down");
+            assert_eq!(receipt["scrollDirection"], json!(direction));
+            assert_eq!(receipt["scrollChangeObserved"], json!(moved));
+            assert_eq!(receipt["expectedScrollDirectionObserved"], json!(moved));
+            assert_eq!(receipt["scrollDirectionVerified"], json!(moved));
+            assert_eq!(receipt["verified"], json!(false));
+            assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(units));
+            if moved || result["ok"] == json!(true) {
+                assert_eq!(receipt["dispatched"], json!(true));
+                assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(units));
+            } else {
+                assert_eq!(receipt["dispatched"], Value::Null);
+                assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], json!(0));
+            }
+            assert_eq!(receipt["foregroundPreserved"], json!(true));
+            assert_eq!(receipt["cursorPreserved"], json!(true));
+        }
         assert_eq!(endpoints, (Some(true), Some(true)));
     }
 
