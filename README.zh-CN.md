@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.120`。
+Cargo 工作区版本：`0.10.121`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -87,7 +87,7 @@ args = []
 | `dispatched=true` | 提供方已派发操作。应用处理结果仍需检查。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
-| `selectionChangeObserved`、`selectionVerified` | UIA 点击或选择使用 `SelectionItemPattern` 时，比较同一项前后的选中状态。只有调用得到确认且读回已选中，才确认选中结果。原本已选中的项可以没有变化。 |
+| `selectionChangeObserved`、`selectionVerified` | UIA 列表项的 `InvokePattern` 可在调用前后读取选中状态。即使观察到变化，也只记录变化。只有 `SelectionItemPattern.Select` 得到确认且读回已选中，才验证选中结果。重复选中同一项可以没有变化。 |
 | `windowState` | Win32 截图在采集前读到的状态，取值为 `minimized`、`visible` 或 `hidden`。摘要和后续失败结果均保留该值。未采样时省略。最终最小化状态见 `windowMinimizedAfter`。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 分别记录尝试唤醒、实际唤醒及前后最小化状态差异。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` 仅作用于 WGC。OCR、模板匹配和画面等待会请求排除光标。设置调用成功为 `true`，失败为 `false` 并保留 `wgcCursorSettingError`，未调用为 `null`。另查最终截图路径和图中光标。 |
