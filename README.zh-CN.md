@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.95`。
+Cargo 工作区版本：`0.10.96`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -63,6 +63,7 @@ Cargo 工作区版本：`0.10.95`。
 - API 确认与桌面验证必须分开：已确认迁移在读回缺失或不匹配时仍保留 `dispatched=true`，同时返回失败。API 失败保留原错误／HRESULT 与 `dispatched=null`；最终 ID 匹配可设置 `verified=true`，但不得清除该失败。初始位置已匹配时跳过迁移（`noOp=true`、`dispatched=false`、原语调用数为 0），仍须最终读回。该路由不重试迁移、不激活目标、不切换桌面、不注入系统输入。查询／迁移从实际前台和光标端点比较得出 `backgroundSafe`，失败路径同样保留最小化状态观测。
 - WGC 与 OCR 使用调用级、线程绑定的 WinRT 初始化；不兼容的 apartment 返回 Provider 错误。已获取的帧池、会话、帧、OCR 位图和写入器必须在 apartment 释放前尝试 `Close`，后续失败路径同样执行清理。仅缓存原生 D3D11 设备和上下文，WinRT 设备包装器限定在单次调用内，立即上下文访问使用串行化和多线程保护。
 - `wgcCleanup` 和 `ocrCleanup` 必须在局部资源守卫结束后读取，保留关闭／事件注销尝试数、API 回执、观测完整性及按资源标记的 HRESULT 错误。`apiAcknowledged=null` 表示未尝试或确认不可用；`resourceReleaseVerified=false` 固定不变。清理调用成功不得证明原生回调已全部排空或资源释放已独立验证。
+- `registeredPrimitives` 统计取得资源或注册事件时登记的关闭和注销操作。`pendingPrimitives` 列出尚无结果记录的登记项。结果缺失或无法匹配时，`observationComplete=false` 并阻止交付。原生调用被拒绝时写入 `errors` 且 `apiAcknowledged=false`。首次登记前的零次尝试保留 `apiAcknowledged=null`，不单独判定为清理失败。
 - WGC 清理失败或清理观测不可用必须阻止内存帧和 PNG 交付，不尝试 `PrintWindow`。回读已完成时返回 `captureFrameReadbackCompleted=true`、`captureProduced=true`、`captureOutputDelivered=false`；原始捕获／预算错误保持不变，清理诊断独立保留。普通 WGC 不可用或黑帧在没有清理失败时仍可使用显式兼容回退。OCR 识别后清理失败返回 `ocrRecognitionCompleted=true`、`ocrResultDelivered=false` 和未完成的目标观测，不得返回成功目标或确认文本不存在。视觉解析和等待必须保留两个清理域及原始窗口／会话证据。
 - WGC 仅从 System32 加载 `GraphicsCapture.dll`，并将该模块一次性固定到 Server 进程生命周期，以防止已观测到的 COM 释放后回调执行已卸载代码。`wgcRuntimeLifetime="process_pinned_system_module"` 记录该策略。帧、帧池、会话、位图和事件订阅仍按调用关闭；不得用固定等待或额外常驻进程掩盖竞态。该系统模块保持加载，直到进程退出。
 - WGC 必须解析系统模块的绝对路径，并在 PIN 前验证已加载模块路径。`GetDeviceRemovedReason` 的任何失败均使 D3D11 设备缓存失效。帧回读仅复制 `ContentSize`；内容超出表面时返回 `frame_content_size_exceeds_surface`，不得返回裁剪或未定义像素。现有截图路由必须记录兼容回退。

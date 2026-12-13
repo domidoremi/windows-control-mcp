@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.95"
+version = "0.10.96"
 edition = "2024"
 license = "MIT"
 

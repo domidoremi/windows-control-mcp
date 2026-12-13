@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.95`。
+Cargo ワークスペースのバージョン: `0.10.96`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -63,6 +63,7 @@ Cargo ワークスペースのバージョン: `0.10.95`。
 - API 応答とデスクトップ検証は別です。移動が確認されても読み出し不能/不一致なら失敗を返し、`dispatched=true` を保持します。API 失敗は元のエラー/HRESULT と `dispatched=null` を保持し、最終 ID が一致して `verified=true` になっても失敗を消しません。初期配置が一致する場合は移動を省略（`noOp=true`、`dispatched=false`、原語呼び出し数 0）し、最終読み出しは実施します。この経路は移動の再試行、対象のアクティブ化、デスクトップ切替、システム入力を行いません。照会/移動は実際のフォアグラウンド/カーソル端点比較から `backgroundSafe` を算出し、失敗時も最小化状態観測を保持します。
 - WGC と OCR は呼び出し単位・スレッド固定の WinRT 初期化を使用し、非互換 apartment は Provider エラーを返します。取得済みフレームプール、セッション、フレーム、OCR ビットマップとライターは、後続の失敗時も apartment 解放前に `Close` を試行します。キャッシュはネイティブ D3D11 デバイス/コンテキストのみで、WinRT デバイスラッパーは呼び出し内に限定し、即時コンテキストには直列化とマルチスレッド保護を適用します。
 - `wgcCleanup` と `ocrCleanup` は局所リソース guard の終了後に読み取り、close/イベント解除の試行数、API 応答、観測完全性とリソース名付き HRESULT エラーを保持します。`apiAcknowledged=null` は未試行または確認不能を示し、`resourceReleaseVerified=false` は固定です。成功応答は、原生コールバックの完全排出や独立した解放検証を証明してはなりません。
+- `registeredPrimitives` はリソース取得時またはイベント登録時に記録した終了処理とイベント解除の件数です。`pendingPrimitives` は結果が未記録の項目を示します。結果の欠落や登録との不一致がある場合は `observationComplete=false` とし、出力を停止します。API が拒否した場合は `errors` に記録し、`apiAcknowledged=false` とします。初回登録前の試行回数ゼロでは `apiAcknowledged=null` を維持し、それだけで終了処理の失敗とは判定しません。
 - WGC のクリーンアップ失敗または観測不能は、メモリフレーム/PNG の受渡しを禁止し、`PrintWindow` を試行しません。回読完了時は `captureFrameReadbackCompleted=true`、`captureProduced=true`、`captureOutputDelivered=false` を返し、元の取得/予算エラーと独立したクリーンアップ診断を保持します。通常の WGC 不可用/黒フレームは、クリーンアップ失敗がなければ明示的な互換 fallback を使用できます。OCR 認識後のクリーンアップ失敗は `ocrRecognitionCompleted=true`、`ocrResultDelivered=false` と未完了の対象観測を返し、成功 target やテキスト不在を確定してはなりません。視覚解決と待機は両クリーンアップ領域および元のウィンドウ/セッション証拠を保持します。
 - WGC は System32 からのみ `GraphicsCapture.dll` を読み込み、そのモジュールを Server プロセスの寿命に一度だけ固定します。COM 解放後の遅延コールバックがアンロード済みコードを実行する、観測済みの競合を防ぎます。`wgcRuntimeLifetime="process_pinned_system_module"` で方針を記録します。フレーム、プール、セッション、ビットマップ、イベント購読は引き続き呼び出し単位で解放し、固定待機や追加の常駐プロセスは使用しません。このシステムモジュールはプロセス終了まで読み込まれます。
 - WGC はシステムモジュールの絶対パスを取得し、PIN 前に読み込まれたモジュールのパスを検証します。`GetDeviceRemovedReason` の失敗はすべて D3D11 デバイスキャッシュを無効化します。フレーム読み出しは `ContentSize` のみをコピーし、内容がサーフェスを超える場合は切り取った画素や未定義画素ではなく `frame_content_size_exceeds_surface` を返します。既存の取得ルーターは互換フォールバックを記録します。
