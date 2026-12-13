@@ -71,6 +71,10 @@ impl DispatchProgress {
         payload.insert("partialDispatchPossible".to_string(), json!(dispatched.is_none()));
         payload.insert("verified".to_string(), json!(false));
         payload.insert("visualChangeObserved".to_string(), Value::Null);
+        let method = match self.last_primitive {
+            Some("TogglePattern.Toggle") => "uia_toggle_readback",
+            _ => method,
+        };
         payload.insert("verificationMethod".to_string(), json!(method));
         payload.insert("fallbackAttempted".to_string(), json!(false));
         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
@@ -187,6 +191,7 @@ pub(crate) fn copy_semantic_readback(source: &JsonObject, destination: &mut Json
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
         "scrollDirection", "scrollPercentBefore", "scrollPercentAfter", "scrollChangeObserved",
         "expectedScrollDirectionObserved", "scrollDirectionVerified",
+        "toggleStateBefore", "toggleStateAfter", "toggleChangeObserved", "toggleChangeVerified",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());

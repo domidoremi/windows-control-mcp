@@ -958,7 +958,7 @@ fn complete_native_operation(
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
             payload.insert("backgroundSafe".to_string(), json!(false));
-            for key in ["valueVerified", "selectionVerified", "scrollDirectionVerified"] {
+            for key in ["valueVerified", "selectionVerified", "scrollDirectionVerified", "toggleChangeVerified"] {
                 if let Some(verified) = payload.get_mut(key) {
                     *verified = json!(false);
                 }
@@ -1448,6 +1448,32 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_toggle_preserves_state_change_but_requires_post_identity() {
+        for stable in [true, false] {
+            let native = json!({
+                "dispatched":true, "verificationMethod":"uia_toggle_readback",
+                "toggleStateBefore":"off", "toggleStateAfter":"on",
+                "toggleChangeObserved":true, "toggleChangeVerified":true
+            });
+            let identity = if stable { Ok(HWND::default()) } else { Err(invalid("changed")) };
+            let result = complete_native_operation(
+                None, false, &mut VecDeque::new(), Ok(native.as_object().unwrap().clone()), Some(identity),
+            );
+            assert_eq!(result.is_ok(), stable);
+            let reply = WireReply::from_result("invoke".to_string(), result);
+            let data = finish_worker_reply(JsonObject::new(), reply, false).unwrap_or_else(|err| err.payload);
+            let last = super::super::last_operation(&data, None);
+            for receipt in [&data, &last] {
+                assert_eq!(receipt["verified"], json!(false));
+                assert_eq!(receipt["toggleChangeVerified"], json!(stable));
+                for key in ["toggleStateBefore", "toggleStateAfter", "toggleChangeObserved", "verificationMethod", "dispatched"] {
+                    assert_eq!(receipt[key], native[key]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn worker_selection_observation_survives_identity_failure_without_verification() {

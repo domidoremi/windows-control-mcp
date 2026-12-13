@@ -20,7 +20,8 @@ mod imp {
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
         IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_NoAmount,
-        ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ButtonControlTypeId,
+        ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState,
+        ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
         UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
@@ -867,6 +868,27 @@ mod imp {
         })
     }
 
+    fn toggle_state_name(state: ToggleState) -> Option<&'static str> {
+        match state {
+            s if s == ToggleState_Off => Some("off"),
+            s if s == ToggleState_On => Some("on"),
+            s if s == ToggleState_Indeterminate => Some("indeterminate"),
+            _ => None,
+        }
+    }
+
+    fn attach_toggle_readback(
+        out: &mut JsonObject, before: Option<ToggleState>, after: Option<ToggleState>, acknowledged: bool,
+    ) {
+        let before = before.and_then(toggle_state_name);
+        let after = after.and_then(toggle_state_name);
+        let changed = before.zip(after).map(|(a, b)| a != b);
+        out.insert("toggleStateBefore".to_string(), json!(before));
+        out.insert("toggleStateAfter".to_string(), json!(after));
+        out.insert("toggleChangeObserved".to_string(), json!(changed));
+        out.insert("toggleChangeVerified".to_string(), json!(acknowledged && changed == Some(true)));
+    }
+
     fn uia_invoke_dispatch(
         target: &JsonObject,
         timeout_ms: u64,
@@ -876,7 +898,15 @@ mod imp {
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "invoke", timeout_ms)?;
 
-        let pattern = if let Ok(invoke) =
+        let mut out = JsonObject::new();
+        // Native checkboxes can expose both Invoke and Toggle. Prefer a readable
+        // transition there, while keeping Invoke first for other control types.
+        let checkbox = fresh_target.get("controlType").and_then(Value::as_str) == Some("CheckBox");
+        let get_toggle = || unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok()
+        };
+        let preferred = if checkbox { get_toggle() } else { None };
+        let pattern = if preferred.is_none() && let Ok(invoke) =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
         {
             dispatch.call("InvokePattern.Invoke", true, || unsafe { invoke.Invoke() }.map_err(|e| {
@@ -887,16 +917,22 @@ mod imp {
                 )
             }))?;
             "InvokePattern"
-        } else if let Ok(toggle) =
-            unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+        } else if let Some(toggle) = if checkbox { preferred } else { get_toggle() }
         {
-            dispatch.call("TogglePattern.Toggle", true, || unsafe { toggle.Toggle() }.map_err(|e| {
+            let before = unsafe { toggle.CurrentToggleState() }.ok();
+            let write = dispatch.call("TogglePattern.Toggle", true, || unsafe { toggle.Toggle() }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("TogglePattern.Toggle failed: {e}"),
                     "invoke",
                 )
-            }))?;
+            }));
+            let after = unsafe { toggle.CurrentToggleState() }.ok();
+            if let Err(mut error) = write {
+                attach_toggle_readback(&mut error.payload, before, after, false);
+                return Err(error);
+            }
+            attach_toggle_readback(&mut out, before, after, true);
             "TogglePattern"
         } else if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -950,7 +986,6 @@ mod imp {
             ));
         };
 
-        let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-uia"));
@@ -1464,6 +1499,25 @@ mod imp {
                 assert_eq!(out["expectedScrollDirectionObserved"], Value::Null);
                 assert_eq!(out["scrollDirectionVerified"], json!(false));
             }
+        }
+
+        #[test]
+        fn toggle_readback_distinguishes_three_states_missing_samples_and_rejection() {
+            let off = Some(ToggleState_Off);
+            let on = Some(ToggleState_On);
+            let mixed = Some(ToggleState_Indeterminate);
+            for (before, after, ack, changed, verified) in [
+                (off, on, true, Some(true), true), (on, mixed, true, Some(true), true),
+                (mixed, off, true, Some(true), true), (off, off, true, Some(false), false),
+                (on, off, false, Some(true), false), (None, on, true, None, false),
+                (off, None, true, None, false), (on, Some(ToggleState(99)), true, None, false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_toggle_readback(&mut out, before, after, ack);
+                assert_eq!(out["toggleChangeObserved"], json!(changed));
+                assert_eq!(out["toggleChangeVerified"], json!(verified));
+            }
+            assert_eq!(toggle_state_name(ToggleState_Indeterminate), Some("indeterminate"));
         }
 
         #[test]
