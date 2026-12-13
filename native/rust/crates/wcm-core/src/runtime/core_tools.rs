@@ -1210,6 +1210,7 @@ impl Runtime {
                     payload.insert("verified".to_string(), json!(false));
                     payload.entry("observationCompleted".to_string()).or_insert(json!(false));
                     payload.entry("visualChangeObserved".to_string()).or_insert(Value::Null);
+                    payload.entry("visualChangeObservedDuringWait".to_string()).or_insert(Value::Null);
                     payload.entry("matched".to_string()).or_insert(json!(false));
                     payload.entry("conditionVerified".to_string()).or_insert(json!(false));
                 }
@@ -1586,15 +1587,12 @@ impl Runtime {
                     let (matched, payload) = frame_condition_observation(
                         &baseline, &current, min_change_ratio, channel_threshold, last_observation.as_ref(),
                     );
-                    last_observation = Some(payload.clone());
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    if matched {
+                    if matched && Instant::now() < deadline {
                         return self.wait_for_matched(
                             tool, started_at, condition, attempts, start_inst, payload,
                         );
                     }
+                    last_observation = Some(payload);
                 }
             }
             #[cfg(not(windows))]
@@ -2008,6 +2006,9 @@ fn retain_frame_wait_capture_evidence(
     prior: Option<&JsonObject>, current: &JsonObject, payload: &mut JsonObject,
 ) {
     retain_wait_sequence_evidence(prior, current, payload);
+    // Baselines, skipped routes and failed captures add no comparison to the sequence.
+    let observed = prior.and_then(|p| p.get("visualChangeObservedDuringWait")).and_then(Value::as_bool);
+    payload.insert("visualChangeObservedDuringWait".to_string(), json!(observed));
     if let Some(skipped) = prior.and_then(|p| p.get("routeMismatchCount")) {
         payload.insert("routeMismatchCount".to_string(), skipped.clone());
     }
@@ -2183,6 +2184,9 @@ fn frame_condition_observation(
         if changed { "change_observed" } else { "no_change_observed" }
     ));
     payload.insert("visualChangeObserved".to_string(), json!(changed));
+    if changed || payload.get("visualChangeObservedDuringWait").is_none_or(Value::is_null) {
+        payload.insert("visualChangeObservedDuringWait".to_string(), json!(changed));
+    }
     payload.insert("resized".to_string(), json!(resized));
     let diff = diff.map(|diff| {
         let mut object = JsonObject::new();
@@ -2356,7 +2360,8 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     for key in [
         "route", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
         "truncationReason", "providerReadError", "enumerationScope",
-        "beforeCapture", "afterCapture", "visualChangeObserved", "resized", "diff", "imageMatch",
+        "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
+        "resized", "diff", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute",
         "comparisonSkippedReason", "routeMismatchCount",
         "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
@@ -4391,6 +4396,7 @@ mod tests {
                 assert_eq!(evidence[key], json!(false), "{arguments}: {key}");
             }
             assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+            assert_eq!(evidence.get("visualChangeObservedDuringWait"), Some(&Value::Null));
             for key in ["beforeCapture", "afterCapture", "lastObservation"] {
                 assert!(evidence.get(key).is_none(), "{arguments}: {key}");
             }
@@ -4482,6 +4488,7 @@ mod tests {
                     assert_eq!(view[key], json!(false), "{key}");
                 }
                 assert_eq!(view["visualChangeObserved"], Value::Null);
+                assert_eq!(view["visualChangeObservedDuringWait"], Value::Null);
                 assert_eq!(view["resized"], Value::Null);
             }
             assert_eq!(report["diff"], Value::Null);
@@ -4736,6 +4743,48 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn frame_wait_retains_transient_change_after_reversion_route_switch_and_failure() {
+        let mut baseline = wake_frame();
+        baseline.width = 2;
+        baseline.rgba = vec![255; 8];
+        let mut sample = baseline.clone();
+        sample.window_wake = None;
+        sample.window_minimized_before = Some(false);
+        let (matched, unchanged) = frame_condition_observation(&baseline, &sample, 0.75, 16, None);
+        assert!(!matched);
+        assert_eq!(unchanged["visualChangeObservedDuringWait"], json!(false));
+        sample.rgba[0] -= 16;
+        let (matched, transient) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(&unchanged));
+        assert!(!matched);
+        assert_eq!(transient["diff"]["changedRatio"], json!(0.5));
+        sample.rgba[0] += 16;
+        let (matched, restored) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(&transient));
+        assert!(!matched);
+        let mut evidence = JsonObject::new();
+        copy_observation_evidence(&restored, &mut evidence);
+        assert_eq!(evidence["visualChangeObserved"], json!(false));
+        assert_eq!(evidence["visualChangeObservedDuringWait"], json!(true));
+        assert_eq!(evidence["diff"]["changedPixels"], json!(0));
+        sample.route = "print-window";
+        for (prior, expected) in [(&restored, true), (&unchanged, false)] {
+            let (matched, skipped) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(prior));
+            assert!(!matched);
+            let err = frame_wait_capture_failure(
+                crate::providers::ProviderError::new("provider_unavailable", "sample", JsonObject::new()),
+                Some(&baseline.capture_evidence()), Some(&skipped),
+            );
+            for view in [&skipped, &err.payload] {
+                assert_eq!(view["visualChangeObserved"], Value::Null);
+                assert_eq!(view["visualChangeObservedDuringWait"], json!(expected));
+                assert_eq!(view["minimizedWakeApplied"], json!(true));
+                assert_eq!(view["dispatched"], json!(false));
+                assert_eq!(view["verified"], json!(false));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn frame_wait_distinguishes_observed_pixels_from_the_required_ratio() {
         let mut baseline = wake_frame();
         baseline.width = 2;
@@ -4767,6 +4816,8 @@ mod tests {
         assert_eq!(summary["evidence"]["diff"], summary["summary"]["diff"]);
         assert_eq!(summary["evidence"]["diff"]["changedRatio"], json!(0.5));
         assert_eq!(summary["evidence"]["diff"]["minChangeRatio"], json!(0.5));
+        assert_eq!(summary["evidence"]["visualChangeObservedDuringWait"], json!(true));
+        assert_eq!(summary["summary"]["visualChangeObservedDuringWait"], json!(true));
         assert_eq!(summary["evidence"]["conditionVerified"], json!(true));
         assert_eq!(summary["evidence"]["verified"], json!(false));
 
@@ -4798,6 +4849,7 @@ mod tests {
         let (changed, report) = frame_condition_observation(&baseline, &current, 0.01, 16, None);
         assert!(changed);
         assert_eq!(report["resized"], json!(true));
+        assert_eq!(report["visualChangeObservedDuringWait"], json!(true));
         assert_eq!(report["diff"], Value::Null);
         assert_eq!(report["verified"], json!(false));
         assert_eq!(report["backgroundSafe"], json!(false));
