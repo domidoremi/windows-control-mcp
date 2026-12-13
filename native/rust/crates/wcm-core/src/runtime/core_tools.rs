@@ -2046,6 +2046,19 @@ fn retain_visual_wait_observation(
 fn retain_wait_sequence_evidence(
     prior: Option<&JsonObject>, current: &JsonObject, payload: &mut JsonObject,
 ) {
+    // Keep per-capture acknowledgement separate from failures earlier in the wait.
+    let failed = current.get("wgcCursorSettingAcknowledged").and_then(Value::as_bool) == Some(false);
+    let failures = prior.and_then(|p| p.get("wgcCursorSettingFailureCount"))
+        .and_then(Value::as_u64).unwrap_or(0) + u64::from(failed);
+    payload.insert("wgcCursorSettingFailureCount".to_string(), json!(failures));
+    let last_error = if failed {
+        current.get("wgcCursorSettingError")
+    } else {
+        prior.and_then(|p| p.get("lastWgcCursorSettingError"))
+    };
+    if let Some(error) = last_error {
+        payload.insert("lastWgcCursorSettingError".to_string(), error.clone());
+    }
     let observed_any = |samples: &[Option<bool>]| {
         if samples.contains(&Some(true)) {
             Some(true)
@@ -2340,6 +2353,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "beforeCapture", "afterCapture", "visualChangeObserved", "resized", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute",
         "comparisonSkippedReason", "routeMismatchCount",
+        "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
         "wakeObservationScope", "visualWaitObservationScope",
         "firstVisualObservation", "latestVisualObservation",
@@ -3995,6 +4009,7 @@ mod tests {
         for (condition, route) in [("text_present", "winrt-ocr"), ("image_present", "image-template")] {
             let first = json!({
                 "route": route, "captureRoute": "wgc-d3d11", "captureProduced": true,
+                "wgcCursorSettingAcknowledged": false, "wgcCursorSettingError": "initial",
                 "observationCompleted": true, "observationStatus": "not_found",
                 "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
                 "minimizedWakeAttempted": true, "minimizedWakeApplied": true, "wokeFromMinimized": true,
@@ -4030,6 +4045,9 @@ mod tests {
                 assert_eq!(destination["firstVisualObservation"], prior["firstVisualObservation"]);
                 assert_eq!(destination["firstVisualObservation"]["error"]["code"], json!("target_not_found"));
                 assert_eq!(destination["latestVisualObservation"], json!(latest));
+                assert_eq!(destination["wgcCursorSettingFailureCount"], json!(1));
+                assert_eq!(destination["lastWgcCursorSettingError"], json!("initial"));
+                assert!(destination.get("wgcCursorSettingError").is_none());
                 assert_eq!(destination["captureRoute"], json!("print-window"));
                 assert_eq!(destination["dispatched"], json!(false));
                 assert_eq!(destination["verified"], json!(false));
@@ -4349,6 +4367,40 @@ mod tests {
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
             capture_cursor: false, cursor_setting: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_keeps_intermediate_cursor_failures_after_recovery_and_capture_failure() {
+        let mut baseline = wake_frame();
+        baseline.route = "wgc-d3d11";
+        baseline.cursor_setting = Some(Ok(()));
+        let mut sample = baseline.clone();
+        sample.window_wake = None;
+        sample.window_minimized_before = Some(false);
+        sample.cursor_setting = Some(Err("intermediate".into()));
+        let (changed, prior) = frame_condition_observation(&baseline, &sample, 0.01, 16, None);
+        assert!(!changed);
+        sample.cursor_setting = Some(Ok(()));
+        sample.rgba[0] = 0;
+        let (changed, recovered) = frame_condition_observation(&baseline, &sample, 0.01, 16, Some(&prior));
+        assert!(changed);
+        let mut evidence = JsonObject::new();
+        copy_observation_evidence(&recovered, &mut evidence);
+        assert_eq!(evidence["wgcCursorSettingAcknowledged"], json!(true));
+        assert!(!evidence.contains_key("wgcCursorSettingError"));
+        assert_eq!(evidence["wgcCursorSettingFailureCount"], json!(1));
+        assert_eq!(evidence["lastWgcCursorSettingError"], json!("intermediate"));
+        assert_eq!(evidence["visualChangeObserved"], json!(true));
+        assert_eq!(evidence["verified"], json!(false));
+        let failure = json!({"wgcCursorSettingAcknowledged":false, "wgcCursorSettingError":"final"});
+        let err = frame_wait_capture_failure(
+            crate::providers::ProviderError::new("provider_unavailable", "sample", failure.as_object().unwrap().clone()),
+            Some(&baseline.capture_evidence()), Some(&prior),
+        );
+        assert_eq!(err.payload["wgcCursorSettingFailureCount"], json!(2));
+        assert_eq!(err.payload["lastWgcCursorSettingError"], json!("final"));
+        assert_eq!(err.payload["visualChangeObserved"], Value::Null);
     }
 
     #[cfg(windows)]
