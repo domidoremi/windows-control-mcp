@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.73`。
+Cargo 工作区版本：`0.10.74`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -28,6 +28,7 @@ Cargo 工作区版本：`0.10.73`。
 - PNG 模板匹配忽略 `alpha < 128` 的像素，仅使用粗候选加速精确评分。精确满分匹配立即完成；同分位置不保证特定位置顺序。返回非满分匹配或 `target_not_found` 前，必须在比较预算内处理所选区域的每个合法整像素起点；粗网格对齐、稀疏分数及前八候选不得建立内容不存在或全局最高分。图像模板观察在成功和失败时均返回 `dispatched=false`、`verified=false`、`visualChangeObserved=null`；定位不派发输入、不建立帧变化，也不验证动作结果。
 - 图像搜索的 direct、coarse、refinement、exact 阶段共享固定 50,000,000 次样本像素比较预算，提前误差剪枝前已比较的像素也计数。一个单位比较一个已纳入掩码的模板像素（`alpha >= 128`）与帧像素的三个 RGB 通道。解析／等待结果的 `imageMatch` 保留 `attempted`、`completed`、`sampleComparisons`、`sampleComparisonBudget`、`budgetExceeded`、`phase`、`bestCandidateScore`、`budgetScope`。耗尽返回 `budget_exceeded`、`degradedReason="image_match_budget_exceeded"` 和未完成观测，不得缓存目标、验证 `image_absent`、派发输入或执行侵入式回退。保留的候选分数仅为已观察到的、达到阈值的精确分数，不是完成的全局结果。捕获、唤醒、状态及 false／unknown 会话证据保持不变；原有捕获降级原因单独保留为 `captureDegradedReason`。恢复路径为缩小 `query.region`、使用更有区分度的模板，或按实际需求提高 `minScore`。预算不包含捕获、PNG 解码、掩码准备，也不是整次调用耗时或进程内存上限。
 - 图像 `target.resolve` 返回 `degradedReason="minimized_no_frame"` 时，必须保留捕获失败、无派发及不可用观测证据。`nextAction` 指明 `report_only` 和显式 `query.minimizedStrategy=background_wake`，说明恢复改变窗口状态且不保证新帧，并给出兼容语义 API 或另行授权的隔离路径。不得建议以降低 `minScore` 产生缺失帧；提示本身不得触发唤醒、输入或侵入式回退。
+- Runtime `observe.waitFor.minChangeRatio` 必须为闭区间 `0.0001..=1.0` 内的数值，仅省略字段时使用 `0.01`。显式错误类型或越界数值在捕获、唤醒或 native session 准入前返回 `validation_failed`、`inputPath="$.minChangeRatio"` 和 `degradedReason="wait_min_change_ratio_invalid"`，包括串行工作流内部调用；保留 `route/captureRoute="none"`、不可用／未完成观察、无派发或条件验证及 `visualChangeObserved=null`。不得静默设默认值或夹紧参数，即使其他条件不使用帧比较。直接 MCP 请求保留原先更早的 Schema 拒绝及 `validationReason`，不进入该 Runtime 分支。
 - 默认 `tools/list` 暴露 19 个受限工具：健康/能力/Provider 检查、增量观测与 `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation` 与 `clipboard.get`。
 - `window.isolation` 保持现有工具数量，能力标识为 `window.isolation`、风险为 `low-impact`；显式 `move_to_desktop` 会改变窗口位置。混合查询／迁移工具的 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。
 - `target.resolve`、`observe.waitFor` 和 `screenshot.capture` 允许可选唤醒改变窗口状态，因此 MCP `readOnlyHint` 与 `idempotentHint` 均为 `false`。`ToolRisk` 与 `_meta` 保持不变；`destructiveHint` 继续使用既有风险映射。
@@ -240,6 +241,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.74 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- Runtime `observe.waitFor` 在使用查询、捕获、唤醒或 native session 准入前拒绝显式非法 `minChangeRatio`。省略时仍使用 `0.01`，合法小数／整数保留闭区间 `0.0001..=1.0`。数值 Schema、捕获／输入路由、工具数量和依赖未变，仅参数说明指明既有约束。直接 MCP 请求原先已存在更早的 Schema 校验；本修复覆盖 Runtime 与嵌套串行工作流调用。
+- 较早的就绪检查记录可用 8.77 GiB、一个构建进程／零项目 target 进程；未启动重任务或终止进程。随后旧实现的首次基线在 5.76 秒后退出 101（9.43 GiB、两类进程零），因为新夹具对 JSON 值调用 `contains_key`，没有执行测试。修正该夹具调用后，实际 0.10.73 基线在 27.66 秒后退出 101（8.60 GiB、两类进程零），0/2 通过。夹具编译失败与产品回归分开保留。
+- 修复前的真实自有窗口回执中，`null`、`0.0`、`1.0001` 均进入 WGC 捕获及显式唤醒，产生帧、将最小化从 `true→false` 改变后返回 `timeout`，`conditionVerified=false`、`verified=false`。非法阈值被设为默认值或夹紧，而非拒绝。失败不撤销已记录的恢复，也不建立新帧或验证动作。
+- 最终 workspace／all-targets Clippy（`-j 1 -- -D warnings`）37.97 秒后退出 0（9.06 GiB、两类启动进程零）。完整串行 workspace 测试（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）207.03 秒后退出 0（9.25 GiB、两类进程零）：core 449/449、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20，共 517 项。Owned-worker 完成，实际 MCP stdio 生命周期报告六项通过。
+- 最终自有窗口非法阈值回执对三种值均返回 `validation_failed`、准确输入路径和 Runtime 降级原因，保留 `route/captureRoute="none"`、无捕获／唤醒／派发、不可用／未完成观察、无上一观察或返回目标、`conditionVerified=false`、`verified=false`、`visualChangeObserved=null`。独立最小化观测保持 `true→true`。基线及最终回执的操作前、操作后、清理后均保持前台 `104402658`、物理光标 `(1168,733)` 和 input tick `349116343`；独立查询确认夹具 HWND 不存在。这些端点不验证持续会话保持或真实应用兼容性。
+- 串行 debug 构建 7.13 秒后退出 0（8.63 GiB、两类进程零），四个实际可执行文件存在、五个 Cargo package ID 为 `0.10.74`。锁文件仅改变五个工作区包版本。实际 `workspace-check`／`publication-check` 在 1.27／0.67 秒后退出 0（8.73／9.24 GiB、两类进程零），均 `ok=true`／`issueCount=0`、catalog 35/35、跟踪内部路径为空。
+- 额外的实际 debug 服务器 stdio 验收在版本 `0.10.74` 收到五项有序回执。直接非法输入保留 Schema `validationReason="type"`，不带 Runtime 降级标记；非法嵌套工作流保留 `wait_min_change_ratio_invalid` 及原始无捕获／唤醒／派发、Provider 未验证证据。合法阈值两端 `0.0001` 与整数 `1` 通过参数验证，并对合成缺失窗口返回 `target_not_found`。验收验证预期拒绝／信封结果，不验证应用输入或像素。PID `34384` 在 2.44 秒后自然退出 0（9.95 GiB、两类进程零），I/O 读取完成、进程句柄释放；独立查询确认不存在、项目 target 进程零，无终止调用。
+- 实际 core smoke 2.72 秒内通过 14/14 steps（8.66 GiB、两类进程零），服务器版本 `0.10.74`。PID `2004` 自然退出 0、无终止调用，I/O 释放；独立查询确认不存在、项目 target 进程零，任务 shell 的 runtime 环境已恢复。
+- 未改动的 owned-worker 稳定、恢复、缺失选择及只读 PNG 帧对保持相同 hash，RGB／alpha 变化为零。Worker 退出及 I/O 释放已观测；捕获仍走 PrintWindow 回退、Provider `verified=false`。本次通过不归因历史帧失败，也不验证持续会话安全、帧新鲜度或真实应用验收。未推送、打包、发布或替换已安装服务。
+- 回执记录及独立核对完成后，仅删除 `.codex/tmp/validation-0.10.74.log`、在 `.codex/tmp/smoke-core-0.10.74-runtime` 内由本轮单个工作流生成的 217-byte `audit.jsonl`，以及经隐藏项检查为空、非链接的该目录。独立路径检查确认全部不存在；原有 CDP 验收脚本、describe 回执、Rust debug 缓存和四个可执行文件均保留。
 
 0.10.73 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

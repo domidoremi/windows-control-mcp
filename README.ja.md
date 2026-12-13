@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.73`。
+Cargo ワークスペースのバージョン: `0.10.74`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -28,6 +28,7 @@ Cargo ワークスペースのバージョン: `0.10.73`。
 - PNG テンプレート照合は `alpha < 128` の pixel を除外し、粗候補を正確な score の高速化にのみ使用します。Exact な満点一致は直ちに完了し、同 score の位置順序は保証しません。非満点一致または `target_not_found` を返すには、比較予算内で選択領域の全合法整数 pixel 起点を処理しなければなりません。粗格子、疎な score、上位八候補で不存在や全体の最高 score を確定してはなりません。画像観測は成功・失敗とも `dispatched=false`、`verified=false`、`visualChangeObserved=null` を返し、入力送出、frame change の確定、操作結果の検証を行いません。
 - Direct、coarse、refinement、exact の全段階は固定 50,000,000 回の sample-pixel 比較予算を共有し、誤差枝刈り前の比較も計数します。一単位は mask に含む template pixel（`alpha >= 128`）と frame pixel の RGB 三 channel の比較です。解析／待機結果の `imageMatch` は `attempted`、`completed`、`sampleComparisons`、`sampleComparisonBudget`、`budgetExceeded`、`phase`、`bestCandidateScore`、`budgetScope` を保持します。枯渇は `budget_exceeded`、`degradedReason="image_match_budget_exceeded"`、未完了観測を返し、target cache、`image_absent` 検証、入力送出、侵入型 fallback を行ってはなりません。保持した候補 score は閾値を満たす観測済み exact score であり、完了した全体結果ではありません。Capture、wake、状態、false／unknown session evidence を維持し、既存 capture 劣化理由は別の `captureDegradedReason` に保持します。復旧は `query.region` の縮小、識別性の高い template、必要に応じた `minScore` の引き上げです。この予算は capture、PNG decode、mask preparation を含まず、呼出し全体の時間・process memory 上限でもありません。
 - Image `target.resolve` の `degradedReason="minimized_no_frame"` は capture failure、dispatch なし、unavailable 観測を保持しなければなりません。`nextAction` は `report_only` と明示 `query.minimizedStrategy=background_wake` を示し、復元は window state を変更し新 frame を保証しないと記述し、互換 semantic API または別途承認した isolation を提示します。`minScore` を下げて欠落 frame を生成できるとしてはなりません。助言自体は wake、input、intrusive fallback を起動してはなりません。
+- Runtime `observe.waitFor.minChangeRatio` は閉区間 `0.0001..=1.0` 内の number でなければならず、省略時だけ `0.01` を使います。明示的な不正 type／範囲外値は、直列 workflow 内部呼出しも含め、capture、wake、native-session admission 前に `validation_failed`、`inputPath="$.minChangeRatio"`、`degradedReason="wait_min_change_ratio_invalid"` を返します。`route/captureRoute="none"`、unavailable／未完了観測、dispatch／condition verification なし、`visualChangeObserved=null` を保持します。他の condition が frame 比較を使わない場合も、値を黙って既定化／clamp してはなりません。直接 MCP 呼出しは既存の先行 schema 拒否と `validationReason` を保持し、この Runtime 分岐に入りません。
 - 既定の `tools/list` は 19 個のツール（ヘルス/能力/プロバイダー照会、増分観測と `observe.waitFor`、`automation.step`、`target.resolve` / `target.preview`、`action.click` / `action.scroll` / `action.interact`、`screenshot.capture`、`window.list` / `window.active` / `window.isolation`、`clipboard.get`）を公開します。
 - `window.isolation` はツール数を維持し、能力識別子 `window.isolation` とリスク `low-impact` を使用します。明示的な `move_to_desktop` は配置を変更するため、照会/移動混合ツールの MCP `readOnlyHint` と `idempotentHint` はともに `false` です。
 - `target.resolve`、`observe.waitFor`、`screenshot.capture` は任意の復帰処理でウィンドウ状態を変更できるため、MCP `readOnlyHint` と `idempotentHint` はともに `false` です。`ToolRisk` と `_meta` は変更せず、`destructiveHint` は既存のリスクマッピングを維持します。
@@ -240,6 +241,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.74 作業記録：
+
+- Runtime `observe.waitFor` は query 使用、capture、wake、native-session admission 前に明示的な不正 `minChangeRatio` を拒否します。省略時は引き続き `0.01`、有効な小数／整数は閉区間 `0.0001..=1.0` を保持します。数値 schema、capture／input route、tool count、依存は不変で、parameter 説明のみ既存制約を示します。直接 MCP 呼出しには元々先行 schema 検証があり、この修正は Runtime／入れ子の直列 workflow 呼出しを対象とします。
+- 先行 readiness 確認は空き 8.77 GiB、build process 一つ／project-target 零を記録し、重い処理や process 終了を行いませんでした。その後の旧実装の初回 baseline は 5.76 秒後に終了 101（9.43 GiB、両 count 零）：新 fixture が JSON value に `contains_key` を呼び、test は未実行でした。Fixture 呼出し修正後、実 0.10.73 baseline は 27.66 秒後に終了 101（8.60 GiB、両 count 零）、0/2 合格。Fixture compile failure と製品 regression を分けて保持します。
+- 修正前の実自有 window receipt では `null`、`0.0`、`1.0001` がいずれも WGC capture／明示 wake に到達し、frame を生成し、最小化を `true→false` に変更後 `timeout` を返しました。`conditionVerified=false`／`verified=false` を保持。不正閾値は拒否されず既定化／clamp されていました。失敗は記録済み restore を取り消さず、新 frame や action 検証を確定しません。
+- 最終 workspace／all-targets Clippy（`-j 1 -- -D warnings`）は 37.97 秒後に終了 0（9.06 GiB、両開始 count 零）。完全直列 workspace tests（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）は 207.03 秒後に終了 0（9.25 GiB、両 count 零）：core 449/449、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20、計 517。Owned-worker は完了し、実 MCP stdio lifecycle は六 case 合格を報告しました。
+- 最終自有 window の不正閾値 receipt は三値とも `validation_failed`、正確な input path、Runtime 劣化理由を返し、`route/captureRoute="none"`、capture／wake／dispatch なし、unavailable／未完了観測、前観測／返却 target なし、`conditionVerified=false`、`verified=false`、`visualChangeObserved=null` を保持しました。独立最小化観測は `true→true`。Baseline／最終 receipt の前・後・cleanup 後で foreground `104402658`、物理 cursor `(1168,733)`、input tick `349116343` は同値で、独立 lookup は fixture HWND 不在を確認しました。端点は継続 session 保持や実アプリ互換性を検証しません。
+- 直列 debug build は 7.13 秒後に終了 0（8.63 GiB、両 count 零）。四実 executable が存在し、五 Cargo package ID は `0.10.74`。Lockfile は五 workspace package version だけ変更しました。実 `workspace-check`／`publication-check` は 1.27／0.67 秒後に終了 0（8.73／9.24 GiB、両 count 零）、各 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal paths 空。
+- 追加の実 debug server stdio 受け入れは version `0.10.74` で五つの順序付き receipt を受信しました。直接不正入力は schema `validationReason="type"` を保持し Runtime 劣化 marker なし；不正入れ子 workflow は `wait_min_change_ratio_invalid` と元の capture／wake／dispatch なし、Provider 未検証 evidence を保持しました。有効閾値両端 `0.0001`／整数 `1` は parameter 検証を通過し、合成欠落 window に `target_not_found` を返しました。受け入れは期待した拒否／envelope 結果を検証し、アプリ入力や pixel を検証しません。PID `34384` は 2.44 秒後に自然終了 0（9.95 GiB、両 count 零）、I/O read 完了、process handle 解放、独立 lookup 不在／project-target 零、termination なし。
+- 実 core smoke は 2.72 秒で 14/14 steps 合格（8.66 GiB、両 count 零）、server version `0.10.74`。PID `2004` は termination なしで自然終了 0、I/O release、独立 lookup 不在／project-target 零、task shell の runtime 環境は復元済みです。
+- 不変の owned-worker stable、recovery、欠落選択、read-only PNG pair は同一 hash、RGB／alpha 変更零を保持しました。Worker exit／I/O release を観測し、capture は引き続き PrintWindow fallback、Provider `verified=false`。今回の合格は過去 frame 失敗を帰因せず、継続 session 安全、frame freshness、実アプリ受け入れを検証しません。Push、packaging、publication、installed service replacement は行っていません。
+- Receipt 記録と独立確認後、`.codex/tmp/validation-0.10.74.log`、`.codex/tmp/smoke-core-0.10.74-runtime` 内で本輪の単一 workflow が生成した 217-byte `audit.jsonl`、hidden 項目を含め空・非 link と確認した同 directory のみを削除しました。独立 path 確認で全ての不在を確認し、既存 CDP 受け入れ script、describe receipt、Rust debug cache と四 executable は保持しました。
 
 2026-12-13（Asia/Tokyo）の 0.10.73 作業記録：
 
