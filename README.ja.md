@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.107`。
+Cargo ワークスペースのバージョン `0.10.108`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -90,6 +90,8 @@ args = []
 `observe.waitFor` で文字、テンプレート、UIA 要素、ウィンドウに関する条件を待ちます。継続的な観測では `observe.start` でセッションを開始し、`observe.snapshot` で更新、`observe.events` で差分を取得し、最後に `observe.stop` を呼びます。`includeUiaEvents=true` で対象を購読した場合も通知後に状態を読み取ります。
 
 `observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。初回と経路変更時には基準を設定します。復元は必要な回ごとに明示します。`observation_session_unavailable` の場合は `evidence.frameObservation` で実行済みの取得や復元を確認してからセッションを作り直します。
+
+UIA の待機に有効なセッションまたは購読がない場合、`attempts=0` と `conditionVerified=false` を返します。`degradedReason` はそれぞれ `observation_session_unavailable` または `native_uia_subscription_unavailable` です。自動でポーリングに切り替えません。
 
 ## 権限と隔離
 
