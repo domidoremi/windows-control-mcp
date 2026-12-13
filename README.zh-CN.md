@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.123`。
+Cargo 工作区版本：`0.10.124`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -94,11 +94,13 @@ args = []
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 分别记录尝试唤醒、实际唤醒及前后最小化状态差异。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` 仅作用于 WGC。OCR、模板匹配和画面等待会请求排除光标。设置调用成功为 `true`，失败为 `false` 并保留 `wgcCursorSettingError`，未调用为 `null`。另查最终截图路径和图中光标。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | `observe.waitFor` 在画面变化等待和指定窗口的 OCR、模板等待中累计设置失败次数，保留最近一次错误。未调用不计入失败，后续成功不清零。 |
-| `foregroundPreserved`、`cursorPreserved` | 前台和光标的采样结果。端点相同无法排除中途变化。 |
+| `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` 顶层字段比较调用前后的前台和光标。端点相同无法排除中途变化。 |
 
 单次截图返回 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。是否尝试截图、是否唤醒窗口分别查 `captureAttempted` 和 `minimizedWakeApplied`。
 
 ### 等待预期状态
+
+画面变化等待和指定窗口的 OCR、模板等待还会分别汇总每次采样的前台和光标状态。汇总与顶层端点不一致时，查看 `providerObservation`（已有提供方记录时查看 `waitObservation`）。任一次观察到变化返回 `false`，否则缺少采样返回 `null`，全部保持才返回 `true`。
 
 用 `observe.waitFor` 等待文本、模板、UIA 控件或窗口满足条件。需要持续观察时，调用 `observe.start` 创建会话，用 `observe.snapshot` 更新快照、`observe.events` 读取增量，结束时调用 `observe.stop`。可用 `includeUiaEvents=true` 订阅指定窗口，收到信号后仍需读取状态。
 
