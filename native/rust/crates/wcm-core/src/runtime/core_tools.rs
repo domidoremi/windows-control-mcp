@@ -4347,6 +4347,7 @@ mod tests {
                 z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
             }),
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
+            capture_cursor: false, cursor_setting: None,
         }
     }
 
@@ -4448,6 +4449,7 @@ mod tests {
             window_minimized_before: Some(false), window_minimized_after: Some(false),
             minimized_strategy: screenshot::MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
+            capture_cursor: false, cursor_setting: None,
         };
         for (foreground, cursor) in [
             (None, Some(true)), (Some(false), Some(true)),
@@ -4645,6 +4647,7 @@ mod tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
+            capture_cursor: false, cursor_setting: None,
         };
         let mut current = baseline.clone();
         current.width = 2;

@@ -2010,6 +2010,46 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
 }
 
 #[test]
+fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
+    for (setting, expected) in [
+        (None, json!(null)), (Some(Ok(())), json!(true)),
+        (Some(Err("controlled rejection".to_string())), json!(false)),
+    ] {
+        let options = CaptureOptions { capture_cursor: true, ..CaptureOptions::default() };
+        let session = SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(false) };
+        let captured = capture_window_rgba_from_wgc_result(
+            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), Ok(controlled_wgc_frame()),
+            controlled_wgc_cleanup(false), FrameByteBudget::default(),
+        );
+        let frame = finish_memory_capture(
+            with_memory_cursor_setting(captured, setting.clone()), options,
+            Some(false), Some(false), session, None,
+        ).unwrap();
+        let mut visual = JsonObject::new();
+        frame.attach_capture_evidence(&mut visual);
+        let mut failure = ProviderError::unavailable("controlled fallback error");
+        failure.payload.insert("route".to_string(), json!("print-window"));
+        let failure = finish_memory_capture(
+            with_memory_cursor_setting(Err(failure), setting), options,
+            Some(false), Some(false), session, None,
+        ).unwrap_err();
+        assert_eq!(visual["captureRoute"], json!("wgc-d3d11"));
+        assert_eq!(failure.payload["captureRoute"], json!("print-window"));
+        assert_eq!(failure.message, "controlled fallback error");
+        for source in [&visual, &failure.payload] {
+            let mut evidence = JsonObject::new();
+            super::super::copy_capture_evidence(source, &mut evidence);
+            assert_eq!(evidence["captureCursorRequested"], json!(true));
+            assert_eq!(evidence["wgcCursorSettingAcknowledged"], expected);
+            assert_eq!(evidence["cursorPreserved"], json!(false));
+            assert_eq!(evidence["backgroundSafe"], json!(false));
+            assert_eq!(evidence.get("wgcCursorSettingError").and_then(serde_json::Value::as_str),
+                (expected == json!(false)).then_some("controlled rejection"));
+        }
+    }
+}
+
+#[test]
 fn file_cursor_setting_keeps_acknowledgement_separate_from_capture_and_session_failures() {
     for (setting, expected) in [
         (None, json!(null)), (Some(Ok(())), json!(true)),

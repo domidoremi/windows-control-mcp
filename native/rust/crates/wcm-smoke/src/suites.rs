@@ -882,6 +882,9 @@ fn retained_desktop_content(content: &Value) -> Value {
         "minimizedWakeAttempted",
         "minimizedWakeApplied",
         "wakeError",
+        "captureCursorRequested",
+        "wgcCursorSettingAcknowledged",
+        "wgcCursorSettingError",
         "wgcError",
         "wgcRuntimeLifetime",
         "wgcCleanup",
@@ -1325,6 +1328,8 @@ mod tests {
     fn desktop_details_retain_black_frame_source() {
         let evidence = json!({
             "captureRoute":"print-window", "captureProduced":true, "allBlackFrame":true,
+            "captureCursorRequested":false, "wgcCursorSettingAcknowledged":false,
+            "wgcCursorSettingError":"controlled setter error",
             "captureReliable":false, "pngPlaceholder":false,
         });
         let retained = retained_desktop_content(&json!({"ok":true, "evidence":evidence}));
