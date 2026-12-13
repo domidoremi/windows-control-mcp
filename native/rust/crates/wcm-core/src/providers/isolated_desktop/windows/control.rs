@@ -617,6 +617,7 @@ fn finish_worker_reply(
         "dispatched", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
         "partialDispatchPossible", "backgroundSafe", "visualChangeObserved",
         "observationCompleted", "observationStatus", "baselineReset",
+        "baselineResetReason", "previousCaptureRoute",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
@@ -850,7 +851,7 @@ fn run_native_worker(
     let job = admitted?;
     let owned_desktop = OwnedDesktopContext { desktop, expected_name: expected_desktop };
     let mut lease = Instant::now() + Duration::from_millis(initial.remaining_ttl_ms);
-    let mut previous_frames = VecDeque::<(String, String)>::new();
+    let mut previous_frames = VecDeque::new();
     let mut stdin = std::io::stdin().lock();
     while let Some(request) = read_packet::<WireRequest>(&mut stdin, MAX_REQUEST_BYTES)
         .map_err(|err| ProviderError::unavailable(format!("Worker request read failed: {err}")))?
@@ -935,10 +936,16 @@ fn run_native_worker(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct OwnedFrameBaseline {
+    route: String,
+    hash: String,
+}
+
 fn complete_native_operation(
     target: Option<&OwnedWindow>,
     capturing: bool,
-    previous: &mut VecDeque<(String, String)>,
+    previous: &mut VecDeque<(String, OwnedFrameBaseline)>,
     mut result: Result<JsonObject, ProviderError>,
     post_identity: Option<Result<HWND, ProviderError>>,
 ) -> Result<JsonObject, ProviderError> {
@@ -997,7 +1004,7 @@ fn apply_owned_frame_observation(
     target: &OwnedWindow,
     capturing: bool,
     result: &mut Result<JsonObject, ProviderError>,
-    previous: &mut VecDeque<(String, String)>,
+    previous: &mut VecDeque<(String, OwnedFrameBaseline)>,
 ) {
     let completed = result.is_ok();
     let data = match result {
@@ -1014,15 +1021,16 @@ fn apply_owned_frame_observation(
         return;
     }
     let key = owned_frame_key(target);
-    let hash = (capturing
+    let baseline = (capturing
         && completed
         && !identity_invalid
         && data.get("captureReliable") == Some(&json!(true))
         && data.get("postDispatchWindowIdentityVerified") == Some(&json!(true)))
-    .then(|| data.get("frameHash").and_then(serde_json::Value::as_str))
-    .flatten()
-    .map(str::to_string);
-    let Some(hash) = hash else {
+    .then(|| Some(OwnedFrameBaseline {
+        route: data.get("route")?.as_str()?.to_owned(),
+        hash: data.get("frameHash")?.as_str()?.to_owned(),
+    })).flatten();
+    let Some(baseline) = baseline else {
         let count = previous.len();
         previous.retain(|(previous, _)| previous != &key);
         data.insert("baselineReset".to_string(), json!(previous.len() != count));
@@ -1036,9 +1044,17 @@ fn apply_owned_frame_observation(
     let changed = previous
         .iter()
         .find(|(previous, _)| previous == &key)
-        .map(|(_, previous)| previous != &hash);
+        .and_then(|(_, previous)| {
+            if previous.route == baseline.route {
+                return Some(previous.hash != baseline.hash);
+            }
+            data.insert("baselineReset".to_string(), json!(true));
+            data.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
+            data.insert("previousCaptureRoute".to_string(), json!(previous.route));
+            None
+        });
     previous.retain(|(previous, _)| previous != &key);
-    previous.push_back((key, hash));
+    previous.push_back((key, baseline));
     while previous.len() > 16 {
         previous.pop_front();
     }
@@ -1757,7 +1773,7 @@ mod tests {
 
     fn completed_frame(
         target: &OwnedWindow,
-        previous: &mut VecDeque<(String, String)>,
+        previous: &mut VecDeque<(String, OwnedFrameBaseline)>,
         frame: crate::providers::screenshot::InMemoryFrame,
         include_pixels: bool,
         identity: Result<HWND, ProviderError>,
@@ -2482,10 +2498,10 @@ mod tests {
 
     #[test]
     fn owned_capture_missing_target_reports_zero_attempts_without_resetting_history() {
-        let history = VecDeque::from([
-            (owned_frame_key(&frame_target(1)), "first-frame".to_string()),
-            (owned_frame_key(&frame_target(2)), "second-frame".to_string()),
-        ]);
+        let history = VecDeque::from([1, 2].map(|id| (
+            owned_frame_key(&frame_target(id)),
+            OwnedFrameBaseline { route: "controlled-frame".to_string(), hash: format!("frame-{id}") },
+        )));
         for capturing in [true, false] {
             let mut previous = history.clone();
             let failed = complete_native_operation(
@@ -2960,6 +2976,42 @@ mod tests {
         let recovered =
             completed_frame(&target, &mut previous, frame, false, Ok(HWND::default())).unwrap();
         assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn owned_frame_route_switch_resets_only_one_target_and_reaches_last_operation() {
+        let mut previous = VecDeque::new();
+        let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        frame.route = "wgc-d3d11";
+        for id in [1, 2] {
+            completed_frame(&frame_target(id), &mut previous, frame.clone(), false, Ok(HWND::default())).unwrap();
+        }
+        let original = frame.clone();
+        for route in ["print-window", "wgc-d3d11"] {
+            let previous_route = frame.route;
+            frame.route = route;
+            let result = completed_frame(&frame_target(1), &mut previous, frame.clone(), false, Ok(HWND::default()));
+            let reply = WireReply::from_result("capture".to_string(), result);
+            let data = finish_worker_reply(JsonObject::new(), reply, true).unwrap();
+            let last = super::super::last_operation(&data, None);
+            for receipt in [&data, &last] {
+                assert_eq!(receipt["captureRoute"], json!(route));
+                assert_eq!(receipt["previousCaptureRoute"], json!(previous_route));
+                assert_eq!(receipt["baselineReset"], json!(true));
+                assert_eq!(receipt["baselineResetReason"], json!("capture_route_changed"));
+                assert_eq!(receipt["visualChangeObserved"], Value::Null);
+                assert_eq!(receipt["observationStatus"], json!("baseline_established"));
+                assert_eq!(receipt["dispatched"], json!(false));
+                assert_eq!(receipt["verified"], json!(false));
+            }
+            frame.rgba[1] += 1;
+            let changed = completed_frame(&frame_target(1), &mut previous, frame.clone(), false, Ok(HWND::default())).unwrap();
+            assert_eq!(changed["visualChangeObserved"], json!(true));
+            assert_eq!(previous.len(), 2);
+            frame.rgba[2] += 1;
+        }
+        let other = completed_frame(&frame_target(2), &mut previous, original, false, Ok(HWND::default())).unwrap();
+        assert_eq!(other["visualChangeObserved"], json!(false));
     }
 
     #[test]
