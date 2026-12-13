@@ -901,6 +901,9 @@ fn retained_desktop_content(content: &Value) -> Value {
         "pngReadError",
         "pngReadFailureReason",
         "pngInlinePrepared",
+        "pngPlaceholder",
+        "pngPlaceholderReason",
+        "pngDimensions",
         "pngBytesRead",
         "pngByteBudget",
         "width",
@@ -1316,6 +1319,16 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_details_retain_placeholder_dimensions_without_pixels() {
+        let evidence = json!({
+            "pngPlaceholder":true, "pngDimensions":{"width":1,"height":1},
+            "captureProduced":false, "pngInlinePrepared":true,
+        });
+        let retained = retained_desktop_content(&json!({"ok":true, "evidence":evidence}));
+        assert_eq!(retained["evidence"], evidence);
+    }
 
     #[test]
     fn desktop_details_retain_cleanup_and_withheld_delivery_without_including_pixel_data() {

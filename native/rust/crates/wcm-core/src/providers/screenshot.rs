@@ -1117,15 +1117,10 @@ mod imp {
                 progress.insert(key.to_string(), json!(true));
             }
             progress.insert("captureFrameByteBudget".to_string(), json!(frame_budget.max_bytes()));
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])
+            write_placeholder_png(output_path, &progress, "background_capture_unavailable_or_black")
                 .map_err(|mut error| {
-                    error.payload.extend(progress.clone());
-                    error.payload.insert("route".to_string(), json!("none"));
-                    error.payload.insert("captureStage".to_string(), json!("output_write"));
                     error.payload.insert("wgcError".to_string(), json!(wgc_error));
                     error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                    error.payload.insert("captureOutputDelivered".to_string(), json!(false));
-                    error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
                     error
                 })?;
             (false, true, bounds, None, progress)
@@ -1290,6 +1285,28 @@ mod imp {
         Ok(unsafe { IsIconic(hwnd) }.as_bool())
     }
 
+    fn write_placeholder_png(
+        path: &Path, progress: &JsonObject, reason: &'static str,
+    ) -> Result<(), ProviderError> {
+        write_rgba_png(path, 1, 1, &[0; 4]).map_err(|mut error| {
+            error.payload.extend(progress.clone());
+            error.payload.insert("route".to_string(), json!("none"));
+            error.payload.insert("captureStage".to_string(), json!("output_write"));
+            error.payload.insert("captureOutputCompleted".to_string(), json!(false));
+            error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
+            error.payload.insert("pngPlaceholderReason".to_string(), json!(reason));
+            error
+        })
+    }
+
+    fn record_png_output(progress: &mut JsonObject, width: u32, height: u32) {
+        // A real frame can also be 1x1 or completely black.
+        let placeholder = progress.get("captureProduced") == Some(&json!(false));
+        let (width, height) = if placeholder { (1, 1) } else { (width, height) };
+        progress.insert("pngPlaceholder".to_string(), json!(placeholder));
+        progress.insert("pngDimensions".to_string(), json!({ "width": width, "height": height }));
+    }
+
     fn screenshot_capture_impl(
         window_handle_hash: &str,
         output_path: &Path,
@@ -1372,11 +1389,7 @@ mod imp {
             intrusive_fallback_required,
             all_black,
         ) = if minimized {
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])
-                .map_err(|mut error| {
-                    mark_capture_not_attempted(&mut error.payload);
-                    error
-                })?;
+            write_placeholder_png(output_path, &capture_progress, "minimized_no_frame")?;
             (
                 "none",
                 "minimized-window-metadata-only",
@@ -1391,11 +1404,7 @@ mod imp {
                 true,
             )
         } else if bounds.empty {
-            write_rgba_png(output_path, 1, 1, &[0, 0, 0, 0])
-                .map_err(|mut error| {
-                    mark_capture_not_attempted(&mut error.payload);
-                    error
-                })?;
+            write_placeholder_png(output_path, &capture_progress, "empty_window_bounds")?;
             (
                 "none",
                 "empty-window-bounds",
@@ -1443,6 +1452,7 @@ mod imp {
             )
         };
 
+        record_png_output(&mut capture_progress, cap_w, cap_h);
         let bytes = fs::metadata(output_path)
             .map_err(|err| {
                 let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
@@ -1450,6 +1460,10 @@ mod imp {
                 error.payload.insert("route".to_string(), json!(route));
                 error.payload.insert("captureRoute".to_string(), json!(route));
                 error.payload.insert("captureStage".to_string(), json!("output_metadata"));
+                error.payload.insert("captureMethod".to_string(), json!(capture_method));
+                if let Some(reason) = degraded_reason {
+                    error.payload.insert("degradedReason".to_string(), json!(reason));
+                }
                 error.payload.insert("captureOutputCompleted".to_string(), json!(true));
                 error.payload.insert("captureOutputDelivered".to_string(), json!(false));
                 if let Some(cleanup) = &wgc_cleanup {
@@ -1628,6 +1642,56 @@ mod imp {
             let bgra = [10u8, 20, 30, 0, 1, 2, 3, 4];
             let rgba = bgra_to_rgba(&bgra, 2);
             assert_eq!(rgba, vec![30, 20, 10, 255, 3, 2, 1, 255]);
+        }
+
+        #[test]
+        fn placeholder_png_preserves_missing_frame_reason_on_write_failure() {
+            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+                "wcm-placeholder-{}.png", crate::result::trace_id(),
+            )));
+            let mut progress = JsonObject::new();
+            mark_capture_not_attempted(&mut progress);
+            write_placeholder_png(&output.0, &progress, "minimized_no_frame").unwrap();
+            let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+            assert_eq!((image.width, image.height), (1, 1));
+            assert_eq!(image.rgba, [0; 4]);
+
+            let blocked = output.0.join("shot.png");
+            for reason in ["minimized_no_frame", "empty_window_bounds", "background_capture_unavailable_or_black"] {
+                let attempted = reason == "background_capture_unavailable_or_black";
+                progress.insert("captureAttempted".into(), json!(attempted));
+                progress.insert("printWindowFallbackAttempted".into(), json!(attempted));
+                let error = write_placeholder_png(&blocked, &progress, reason).unwrap_err();
+                assert_eq!(error.payload["captureStage"], json!("output_write"));
+                assert_eq!(error.payload["degradedReason"], json!("capture_output_write_failed"));
+                assert_eq!(error.payload["pngPlaceholderReason"], json!(reason));
+                assert_eq!(error.payload["captureAttempted"], json!(attempted));
+                assert_eq!(error.payload["captureProduced"], json!(false));
+                assert_eq!(error.payload["captureOutputCompleted"], json!(false));
+                assert!(!error.payload.contains_key("pngPlaceholder"));
+                assert!(!error.payload.contains_key("pngDimensions"));
+            }
+        }
+
+        #[test]
+        fn png_output_separates_placeholder_geometry_from_real_frames() {
+            let mut progress = JsonObject::new();
+            mark_capture_not_attempted(&mut progress);
+            for (width, height) in [(1920, 1080), (0, 0)] {
+                record_png_output(&mut progress, width, height);
+                assert_eq!(progress["pngPlaceholder"], json!(true));
+                assert_eq!(progress["pngDimensions"], json!({"width":1,"height":1}));
+                assert_eq!(progress["captureProduced"], json!(false));
+                assert!(!progress.contains_key("captureFrameDimensions"));
+            }
+            for (width, height) in [(1, 1), (720, 480)] {
+                let mut progress = completed_frame_evidence(
+                    width, height, (width * height * 4) as usize, true, true, None,
+                );
+                record_png_output(&mut progress, width, height);
+                assert_eq!(progress["pngPlaceholder"], json!(false));
+                assert_eq!(progress["pngDimensions"], progress["captureFrameDimensions"]);
+            }
         }
 
         #[test]

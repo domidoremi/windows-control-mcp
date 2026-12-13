@@ -1807,6 +1807,8 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     assert_eq!(metadata["windowMinimizedAfter"], json!(true));
     assert_eq!(metadata["windowStateChanged"], json!(false));
     assert_eq!((placeholder_png.width, placeholder_png.height), (1, 1));
+    assert_eq!(metadata["pngPlaceholder"], json!(true));
+    assert_eq!(metadata["pngDimensions"], json!({ "width":1, "height":1 }));
     assert_eq!(placeholder_png.rgba, vec![0; 4]);
     assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
     assert!(unsafe { IsIconic(window.0) }.as_bool());

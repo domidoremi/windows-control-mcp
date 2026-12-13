@@ -83,6 +83,8 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     for key in [
         "route",
         "captureMethod",
+        "pngPlaceholder",
+        "pngDimensions",
         "dispatched",
         "verified",
         "visualChangeObserved",
@@ -1060,6 +1062,32 @@ mod tests {
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_preserves_placeholder_status_in_summary() {
+        let payload = json!({
+            "route":"none", "captureProduced":false, "captureReliable":false,
+            "width":640, "height":480, "degradedReason":"minimized_no_frame",
+            "pngPlaceholder":true, "pngDimensions":{"width":1,"height":1},
+        }).as_object().unwrap().clone();
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0; 4]).unwrap();
+            writer.finish().unwrap();
+        }
+        let payload = prepare_screenshot_pixels(payload, true, png.len(), || Ok(png.as_slice())).unwrap();
+        let evidence = window_capture_evidence(&payload);
+        assert_eq!(evidence["pngPlaceholder"], json!(true));
+        assert_eq!(evidence["pngDimensions"], json!({"width":1,"height":1}));
+        assert_eq!(evidence["pngInlinePrepared"], json!(true));
+        assert_eq!(evidence["captureProduced"], json!(false));
+        assert_eq!(evidence["captureReliable"], json!(false));
+        assert!(!evidence.contains_key("pngBase64"));
     }
 
     #[test]
