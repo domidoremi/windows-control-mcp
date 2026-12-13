@@ -958,7 +958,7 @@ fn complete_native_operation(
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
             payload.insert("backgroundSafe".to_string(), json!(false));
-            for key in ["valueVerified", "selectionVerified"] {
+            for key in ["valueVerified", "selectionVerified", "scrollDirectionVerified"] {
                 if let Some(verified) = payload.get_mut(key) {
                     *verified = json!(false);
                 }

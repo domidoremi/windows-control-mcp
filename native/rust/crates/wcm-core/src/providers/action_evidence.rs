@@ -185,6 +185,8 @@ pub(crate) fn copy_semantic_readback(source: &JsonObject, destination: &mut Json
         "verificationMethod", "valueReadBefore", "valueReadAfter", "valueChangeObserved",
         "expectedValueObserved", "valueVerified", "selectionMatchMode", "selectionSearchScope",
         "itemSelectedBefore", "itemSelectedAfter", "selectionChangeObserved", "selectionVerified",
+        "scrollDirection", "scrollPercentBefore", "scrollPercentAfter", "scrollChangeObserved",
+        "expectedScrollDirectionObserved", "scrollDirectionVerified",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());

@@ -967,9 +967,29 @@ mod imp {
         amount: usize,
         timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+        observe_action(target, "uia-semantic", "uia_scroll_percent_readback", |dispatch| {
             uia_scroll_dispatch(target, direction, amount, timeout_ms, dispatch)
         })
+    }
+
+    fn attach_scroll_readback(
+        out: &mut JsonObject, direction: &str, before: Option<f64>, after: Option<f64>, completed: bool,
+    ) {
+        // NoScroll (-1), invalid percentages and failed reads cannot establish movement.
+        let valid = |p: &f64| (0.0..=100.0).contains(p);
+        let before = before.filter(valid);
+        let after = after.filter(valid);
+        let pair = before.zip(after);
+        let expected = pair.map(|(a, b)| match direction {
+            "up" | "left" => b < a,
+            _ => b > a,
+        });
+        out.insert("scrollDirection".to_string(), json!(direction));
+        out.insert("scrollPercentBefore".to_string(), json!(before));
+        out.insert("scrollPercentAfter".to_string(), json!(after));
+        out.insert("scrollChangeObserved".to_string(), json!(pair.map(|(a, b)| a != b)));
+        out.insert("expectedScrollDirectionObserved".to_string(), json!(expected));
+        out.insert("scrollDirectionVerified".to_string(), json!(completed && expected == Some(true)));
     }
 
     fn uia_scroll_dispatch(
@@ -1004,16 +1024,30 @@ mod imp {
                 )
             })?;
         let steps = amount.clamp(1, 20);
-        for _ in 0..steps {
+        let sample = || unsafe {
+            if matches!(direction, "left" | "right") {
+                scroll.CurrentHorizontalScrollPercent()
+            } else {
+                scroll.CurrentVerticalScrollPercent()
+            }
+        }.ok();
+        let before = sample();
+        let result = (0..steps).try_for_each(|_| {
             dispatch.call("ScrollPattern.Scroll", true, || unsafe { scroll.Scroll(h_amt, v_amt) }.map_err(|e| {
                 uia_error(
                     "intrusive_fallback_required",
                     format!("ScrollPattern.Scroll failed: {e}"),
                     "scroll",
                 )
-            }))?;
+            }))
+        });
+        let after = sample();
+        if let Err(mut error) = result {
+            attach_scroll_readback(&mut error.payload, direction, before, after, false);
+            return Err(error);
         }
         let mut out = JsonObject::new();
+        attach_scroll_readback(&mut out, direction, before, after, true);
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-uia"));
@@ -1404,6 +1438,31 @@ mod imp {
                 assert_eq!(error.payload.get("visualChangeObserved"), Some(&Value::Null));
                 assert!(error.payload.contains_key("foregroundPreserved"));
                 assert!(error.payload.contains_key("cursorPreserved"));
+            }
+        }
+
+        #[test]
+        fn scroll_readback_distinguishes_direction_boundaries_partial_dispatch_and_missing_data() {
+            for (dir, a, b, completed, changed, expected, verified) in [
+                ("up", 50., 0., true, true, true, true),
+                ("down", 0., 100., true, true, true, true),
+                ("right", 0., 50., false, true, true, false),
+                ("left", 0., 20., true, true, false, false),
+                ("down", 100., 100., true, false, false, false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_scroll_readback(&mut out, dir, Some(a), Some(b), completed);
+                assert_eq!(out["scrollChangeObserved"], json!(changed));
+                assert_eq!(out["expectedScrollDirectionObserved"], json!(expected));
+                assert_eq!(out["scrollDirectionVerified"], json!(verified));
+            }
+            for invalid in [None, Some(-1.), Some(100.01), Some(f64::NAN), Some(f64::INFINITY)] {
+                let mut out = JsonObject::new();
+                attach_scroll_readback(&mut out, "up", Some(30.), invalid, true);
+                assert_eq!(out["scrollPercentAfter"], Value::Null);
+                assert_eq!(out["scrollChangeObserved"], Value::Null);
+                assert_eq!(out["expectedScrollDirectionObserved"], Value::Null);
+                assert_eq!(out["scrollDirectionVerified"], json!(false));
             }
         }
 
