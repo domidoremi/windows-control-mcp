@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.78`。
+Cargo 工作区版本：`0.10.79`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -243,6 +243,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.79 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 修正 0.10.78 只读预检引入的测试回执缺陷：预检遮蔽了原始滚动后帧，虽然较早的语义帧断言通过，最终 IPC 回执却记录 `semanticFrameChangeObserved=false`。只读基线、几何及像素现使用独立变量，最终语义 metadata 必须保留原始 `true` 观察。完整帧预检／拒绝相等断言不变；这不是生产输入修复。
+- 添加仅测试使用的父窗口 `WM_PAINT`／`WM_PRINT`／`WM_PRINTCLIENT` 进入／返回计数和显式所属线程 GDI-flush 计数。仅在两张原始 IPC 帧均已捕获后，通过九次有界标量所属线程请求读取，并校验 PID／线程身份。六次 `GetUpdateRect(..., bErase=false)` 快照记录失效区是否非空。这些顺序、非原子观察不等于 `PrintWindow` API 调用数，也不验证帧稳定性／新鲜度。
+- 协作夹具的基线准备必须在所属线程确认子窗口重绘和 `GdiFlush`。重绘或 flush 失败返回零并使准备断言失败；稳定帧或拒绝操作捕获后必须不重绘，不改变生产截图路由或替换原始帧。确认只覆盖显式调用线程批次，不刷新任意目标线程，也不证明历史像素变化原因。
+- 初始 observer Clippy 因 `GetUpdateRect` 要求 `HWND` 及 match-arm unsafe 转型缺少括号而退出 101。修正后 workspace／all-targets Clippy 在 1.32 秒后退出 0。尚未添加显式 flush 和回执修正的仅观察 IPC 基线在 7.90 秒后退出 0，五组原始帧相等、显式 flush 尝试零，并到达最终清理；其最终语义字段复现了回执缺陷。父窗口 print／print-client 计数零，该基线不能把 0.10.78 失败归因于这些回调。
+- 回执修正及显式所属线程 flush 后，locked workspace／all-targets Clippy 在 1.53 秒后退出 0，聚焦 IPC 在 15.85 秒后退出 0，启动空闲 10.67／10.70 GiB、全局 Rust 构建／项目 target 进程均零。stable、recovery、missing-selection、只读预检及只读拒绝五组帧均为 RGB／alpha 变化零、`rawPixelsChanged=false`。父窗口 paint 进入／返回为 `7/7,11/11,19/19,22/22,23/23`，显式 flush 尝试／确认为 `2/2,3/3,4/4,5/5,5/5`；print／print-client 计数及六个失效区快照均为零／false。
+- 聚焦最终回执保留 `semanticFrameChangeObserved=true`、独立验证的预期标记／标题、选择／滚动／值状态及只读值不变。前台端点为 `104402658`、物理光标端点 `(1168,733)`，Worker-ready／退出／I/O 释放断言通过。路由仍为 `print-window`，保留原始 WGC 非正尺寸原因；派发与 Provider `verified=false` 分离，系统输入／桌面切换／严格会话／真实应用验收均为 false。
+- 0.10.78 的恢复帧 346 RGB 像素差异及只读拒绝后 7,723 RGB 像素差异（集中于 ListBox 窗口）仍未归因。仅观察及后续显式 flush 的通过不能证明其原因或修复，未放宽原始断言。通用同步 `PrintWindow` 截止时间覆盖、真实应用兼容、帧新鲜度及连续会话安全仍未验证。
+- 完整串行 workspace 测试在 169.99 秒后退出 0，启动空闲 10.70 GiB、两类进程零。537 个单元测试全部通过：agent 8、core 469、dev 4、MCP 36、smoke 20；owned-worker IPC 和六项实际 stdio 生命周期验收通过。最终 IPC 语义帧字段为 `true`，只读预检／拒绝 RGB 差异零，Worker 退出／I/O 释放断言实际执行。本次通过不修复两项历史帧差异。
+- 最终 locked workspace／all-targets Clippy 在 21.65 秒后退出 0（10.71 GiB），串行 debug build 在 4.11 秒后退出 0（10.52 GiB），两阶段启动进程均零。四个实际可执行产物存在，五个工作区 artifact package ID 均为 `0.10.79`，生成锁文件仅改变五个包版本。Artifact 核查 wrapper 最初按带名称 ID 过滤，实际 Cargo path-package ID 使用 `#version`；修正过滤后原始构建记录通过核查，未重跑构建。
+- 实际 debug `workspace-check`／`publication-check` 在 1.19／0.36 秒后退出 0（10.72／10.70 GiB、两类进程零），均 `ok=true`／`issueCount=0`，catalog 35/35、跟踪内部路径为空。实际 debug core smoke 16/16 通过，3.37 秒后退出 0（10.69 GiB、两类进程零），实际服务器版本 `0.10.79`；PID `65024` 自然退出 0、I/O 释放、无终止调用，独立查询确认不存在。
+- Runtime 环境前后未设置，`RuntimeEnvironmentRestored=true`；仅删除已检查含隐藏项为空、非链接的 `.codex/tmp/smoke-core-0.10.79-runtime` 目录，未使用递归或 `Force`。保留单一的 494,808-byte `.codex/tmp/validation-0.10.79.log`、历史 `.codex/tmp/validation-0.10.78.log`、两份预存验收文件及构建缓存。最终 `2026-12-13T15:12:37.6999836+09:00` 样本为空闲 10.70 GiB、Rust 构建／项目 target 进程零、smoke PID 不存在。未打包、发布、替换已安装服务或远端同步；2026-12-11 自动审批推送拒绝仍有效，未重试。
 
 0.10.78 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
@@ -993,7 +1007,7 @@ ListBox 夹具将 `Item 02 suffix` 排在精确项 `Item 02` 之前。相邻标�
 | 应用类型 | 被遮挡采集 | 最小化目标 | 操作与验证边界 |
 | --- | --- | --- | --- |
 | 合成 Win32 夹具 | WGC 目标像素回归 | `report_only`、显式 `background_wake` 与零增量无操作夹具 | 消息原语、跨子控件拖拽坐标、点击计数及重绘检查；实机会话验收要求受控输入 |
-| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 实际 IPC／UIA 受控状态观察；本次只读帧断言在显式 close／最终 IPC 验收前失败，变化集中于观测到的 ListBox 窗口。触发原因、Worker 安全、新鲜度、真实应用及连续安全未验证 |
+| 自有非输入桌面夹具 | 受控目标与唤醒后的 PNG 通过 `PrintWindow` 捕获并解码；WGC 尺寸被拒绝 | 默认 `report_only` 保持最小化；显式检查唤醒后恢复并产出目标 PNG | 0.10.79 受控 IPC／UIA 状态及最终 close／Worker 退出／I/O 检查通过；0.10.78 两项帧差异仍未归因。Worker 原生安全、新鲜度、真实应用及连续安全未验证 |
 | UIA 应用，包括 WPF/WinUI | 目标 WGC 采集须按应用验证 | 唤醒后的新帧须按应用验证 | 仅使用暴露的 UIA 模式；具体应用验收仍未验证 |
 | 浏览器/Electron/WebView2 | 已选择页面的 CDP 或目标窗口 WGC | 页面／窗口渲染策略须验证 | 要求显式本机回环 CDP；受控 headless Chrome 的目标定位／PNG 检查通过；其他应用／窗口状态兼容性未验证 |
 | 自绘/DirectX 应用 | 目标采集须按应用验证 | 不保证保持最小化时的新帧 | 应用 API；显式门控的自有 Worker 仅提供有界目标采集／UIA。通用私有输入尚未实现，应用兼容性尚未验证 |

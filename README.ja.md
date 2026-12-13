@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.78`。
+Cargo ワークスペースのバージョン: `0.10.79`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -243,6 +243,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.79 作業記録：
+
+- 0.10.78 の読取り専用 preflight が導入した test receipt defect を修正しました。元の scroll 後 frame を shadow し、先行する semantic-frame assertion は成功していても最終 IPC receipt が `semanticFrameChangeObserved=false` を記録していました。読取り専用 baseline、geometry、pixels は独立変数とし、最終 semantic metadata は元の `true` 観察を保持しなければなりません。全 frame の preflight／rejection 等価 assertion は不変で、production input の修正ではありません。
+- Test-only の親 window `WM_PAINT`／`WM_PRINT`／`WM_PRINTCLIENT` entry／return counter と、明示 owner-thread GDI-flush counter を追加しました。元 IPC frame 二枚の capture 後だけに、九回の有界 scalar owner-thread request で読み、PID／thread identity を検査します。六回の `GetUpdateRect(..., bErase=false)` snapshot は update-region の有無を保持します。これらは順次・非 atomic の観察であり、`PrintWindow` API 回数や frame stability／freshness を検証しません。
+- 協調 fixture の baseline 準備は、owner thread で child redraw と `GdiFlush` の確認を必須とします。redraw／flush 失敗はゼロを返して準備 assertion を失敗させます。stable-frame／rejected-operation capture 後には再描画せず、production capture route や元 frame を変更しません。確認は明示 calling-thread batch のみを対象とし、任意 target thread を flush したり過去の pixel change の原因を確定したりしません。
+- 初期 observer Clippy は `GetUpdateRect` に必要な `HWND` と match-arm unsafe cast の括弧不足で exit 101。修正後の workspace／all-targets Clippy は 1.32 秒後に exit 0。明示 flush と receipt 修正前の observer-only IPC baseline は 7.90 秒後に exit 0、元 frame pair 五組は不変、明示 flush 試行ゼロで最終 cleanup に到達し、最終 semantic flag は receipt defect を再現しました。親 print／print-client counter はゼロで、0.10.78 failure をこれら callback に帰属できません。
+- Receipt 修正と明示 owner-thread flush 後、locked workspace／all-targets Clippy は 1.53 秒後に exit 0、focused IPC は 15.85 秒後に exit 0。開始時の空き 10.67／10.70 GiB、global Rust-build／project-target process はゼロ。stable、recovery、missing-selection、read-only preflight／rejection の五 pair は RGB／alpha change ゼロ、`rawPixelsChanged=false`。親 paint entry／return は `7/7,11/11,19/19,22/22,23/23`、明示 flush 試行／確認は `2/2,3/3,4/4,5/5,5/5`。print／print-client counter と六 update-region snapshot はゼロ／false でした。
+- Focused 最終 receipt は `semanticFrameChangeObserved=true`、独立検証した expected marker／title、selection／scroll／value state と読取り専用値の不変を保持しました。foreground endpoint は `104402658`、物理 cursor endpoint は `(1168,733)`、worker-ready／exit／I/O-release assertion は成功。route は元 WGC non-positive-dimension reason を伴う `print-window` のまま、dispatch と Provider `verified=false` は分離され、system input／desktop switch／strict-session／real-application acceptance は false です。
+- 0.10.78 の recovery frame 差異 346 RGB pixel と、読取り専用 rejection 後の 7,723 RGB pixel 差異（ListBox window 内）は未帰属のままです。observer-only と後続の明示 flush 成功は原因／修復を確定せず、元 assertion は緩和していません。一般的な同期 `PrintWindow` deadline coverage、実 app 互換性、frame freshness と連続 session safety は未検証です。
+- 完全な直列 workspace test は 169.99 秒後に exit 0、開始時の空き 10.70 GiB、両 process ゼロ。Unit test 537 件がすべて成功：agent 8、core 469、dev 4、MCP 36、smoke 20。Owned-worker IPC と実 stdio lifecycle 六件も成功し、最終 IPC semantic-frame flag は `true`、read-only preflight／rejection の RGB 差異はゼロ、worker exit／I/O-release assertion は実行済み。本 run は過去の二 frame mismatch を修復しません。
+- 最終 locked workspace／all-targets Clippy は 21.65 秒後に exit 0（10.71 GiB）、直列 debug build は 4.11 秒後に exit 0（10.52 GiB）、各開始時の両 process はゼロ。実 executable 四件と `0.10.79` の workspace artifact package ID 五件を確認し、生成 lockfile は五 package version のみ変更。Artifact-check wrapper は当初 named ID を想定しましたが、実 Cargo path-package ID は `#version` 形式です。filter 修正後に元 build record の検査は成功し、build は再実行していません。
+- 実 debug `workspace-check`／`publication-check` は 1.19／0.36 秒後に exit 0（10.72／10.70 GiB、両 process ゼロ）、各 `ok=true`／`issueCount=0`、catalog 35/35、tracked internal path は空。実 debug core smoke は 16/16 成功、3.37 秒後に exit 0（10.69 GiB、両 process ゼロ）、実 server version `0.10.79`。PID `65024` は自然に exit 0、I/O 解放、termination なし、独立照会で不存在でした。
+- Runtime environment は前後とも未設定で `RuntimeEnvironmentRestored=true`。Hidden entry を含めて空、非 link と検査した `.codex/tmp/smoke-core-0.10.79-runtime` のみ、再帰／`Force` なしで削除。単一の 494,808-byte `.codex/tmp/validation-0.10.79.log`、過去の `.codex/tmp/validation-0.10.78.log`、既存 acceptance file 二件と build cache は保持。最後の `2026-12-13T15:12:37.6999836+09:00` sample は空き 10.70 GiB、Rust-build／project-target process ゼロ、smoke PID 不存在でした。Packaging、publication、installed service 置換、remote sync は未実行で、2026-12-11 の automatic push denial は有効なまま再試行していません。
 
 2026-12-13（Asia/Tokyo）の 0.10.78 作業記録：
 
@@ -993,7 +1007,7 @@ ListBox フィクスチャは完全一致の `Item 02` より前に `Item 02 suf
 | アプリ分類 | 遮蔽キャプチャ | 最小化対象 | 操作と検証の境界 |
 | --- | --- | --- | --- |
 | 合成 Win32 フィクスチャ | WGC 対象ピクセル回帰 | `report_only`、明示的 `background_wake`、ゼロ増分無操作 | メッセージ、子ウィンドウ間座標、クリック回数、再描画を確認。実機セッション検証には制御された入力環境が必要 |
-| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 実 IPC/UIA の制御状態観察。今回は読取り専用 frame assertion が明示 close/最終 IPC 受入れ前に失敗し、変化は観測 ListBox window 内に限定。発生原因、Worker 安全、鮮度、実アプリ、連続安全は未検証 |
+| 専用非入力デスクトップのフィクスチャ | 制御対象と復帰後 PNG を `PrintWindow` で取得/復号。WGC 寸法は拒否 | 既定 `report_only` は最小化を維持。明示検査した復帰で対象 PNG を生成 | 0.10.79 の制御 IPC/UIA state と最終 close/worker exit/I/O 検査は成功。0.10.78 の二 frame mismatch は未帰属。Worker-native 安全、鮮度、実 app、連続安全は未検証 |
 | WPF/WinUI を含む UIA アプリ | 対象 WGC 取得はアプリ単位で検証 | 復帰後の新フレームはアプリ単位で検証 | 公開 UIA パターンのみ。個別アプリの受入れは未検証 |
 | ブラウザー/Electron/WebView2 | 選択ページの CDP または対象 WGC | ページ/ウィンドウの描画方針を検証 | 明示ループバック CDP が必要。制御 headless Chrome の対象/PNG 検査は成功。他アプリ/ウィンドウ状態の互換性は未検証 |
 | 自己描画/DirectX アプリ | 対象取得はアプリ単位で検証 | 最小化維持中の新フレームは保証しない | アプリ API。明示 gate の専用 Worker は有界対象キャプチャ/UIA のみ。汎用私有入力は未実装、アプリ互換性は未検証 |
