@@ -243,6 +243,20 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 
 ## 验收标准
 
+0.10.75 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 帧变化等待累计已采样的唤醒、窗口状态和保守会话证据，不保留无限增长的帧历史。首／末最小化端点、两端净变化与任何已观测采样变化分开；原始基线／末次捕获与最新失败独立保留。只有基线的超时不表示完成比较。捕获／输入路由、数值 Schema、工具数和依赖未变；工具说明与三语言契约补齐新的证据范围。
+- 新夹具首次基线在 8.27 秒后退出 101（可用 10.41 GiB、两类启动进程零）：三项断言错误使用 JSON Map 的显示格式，没有执行测试。修正夹具后，实际 0.10.74 基线在 18.48 秒后退出 101（10.54 GiB、两类进程零），0/3 通过。自有最小化窗口取得 WGC 帧并完成 26 次比较，无已观测像素变化，最终超时。原始 `beforeCapture` 记录已应用唤醒，独立最小化为 `true→false`，顶层却被末帧覆盖为无唤醒及 `false→false`。
+- 修复后的聚焦回归 49.20 秒内 6/6 通过（10.32 GiB、两类进程零）。较早 Clippy／完整工作区检查在 32.16／216.84 秒后通过（10.28／8.99 GiB、两类进程零），含 523 项单元测试；随后差异复核发现帧等待入口默认字段误放在相似的 `observe.snapshot` 包装器。新增实际入口回归在 12.41 秒后退出 101（10.40 GiB、两类进程零），0/1 通过：缺少窗口选择器时未返回 `dispatched=false`。代码已归位到 `observe.waitFor`，较早通过记录不作为最终版本检查。
+- 两次聚焦检查就绪门控在 10.55／9.97 GiB 时观察到一个相关原生进程，未启动测试。后续最终 Clippy 门控在 30 秒有界就绪等待后停止，期间可用 5.71–6.35 GiB、两个相关原生进程，未启动 Clippy。未终止无关进程，未放宽 6 GiB／零原生进程启动门槛。
+- 最终工作区／全部目标 Clippy（`-j 1 -- -D warnings`）在 15.62 秒后退出 0（9.78 GiB、两类启动进程零）。完整串行工作区测试（`--no-fail-fast -j 1 -- --test-threads=1 --nocapture`）在 125.57 秒后退出 0（10.09 GiB、两类进程零）：core 456/456、agent 8/8、dev 4/4、MCP 36/36、smoke 20/20，共 524 项。Owned-worker 验收完成，实际 MCP stdio 生命周期六项通过。
+- 最终自有窗口帧等待完成 34 次比较，返回 `timeout`、`visualChangeObserved=false`、`conditionVerified=false`、`verified=false`、`dispatched=false`。`wgc-d3d11` 捕获路由保留原始基线唤醒=true／末次唤醒=false，累计唤醒及两种状态变化字段保持 true，首／末最小化为 `true→false`。另一个 50 ms 基线等待记录零次比较、`lastObservation.observationStatus="baseline_captured"`、`observationCompleted=false`、`visualChangeObserved=null`，没有 `afterCapture`；独立最小化同样为 `true→false`。
+- 基线与最终自有窗口回执在操作前、后及清理后保持前台 `104402658`、物理光标 `(1168,733)`、input tick `349116343`；独立查询确认夹具 HWND 不存在。最终 WGC 元数据保留 384×292／448,512 RGBA bytes、五次清理 API 确认及 `resourceReleaseVerified=false`。唤醒读回为 `immediate_shell_predecessor`，不是绝对 Z 序底部。持续会话安全、新帧和真实应用验收仍未验证。
+- 串行 debug 构建 7.54 秒后退出 0（7.95 GiB、两类进程零），四个实际可执行文件存在、五个 Cargo package ID 为 `0.10.75`。锁文件仅改变五个工作区包版本。实际 `workspace-check`／`publication-check` 在 3.33／0.74 秒后退出 0（8.02／7.99 GiB、两类进程零），均 `ok=true`／`issueCount=0`、catalog 35/35、跟踪内部路径为空。
+- 实际 core smoke 在 3.95 秒内 15/15 步骤通过、原生命令退出 0（8.50 GiB、两类进程零），服务器版本 `0.10.75`。新增步骤验证 Runtime 选择器早期拒绝与缺失目标捕获失败；两者保持未派发／未完成／未验证证据，后者在原始 `afterCapture` 保留一致的失败代码／消息，不伪造基线。外层脚本误读取规范化 `ServerInfo.version` 而非 `serverVersion`，因此退出 1；首次后续复核脚本也因 PowerShell 布尔字面量缺少 `$` 而失败。修正后复用原始成功回执核对，没有重放请求。PID `18188` 自然退出 0、I/O 释放、无终止调用；独立查询确认不存在、项目 target 进程零。原脚本 `RuntimeEnvironmentRestored=true`、前后均缺省的恢复回执保持。
+- 未改动的 owned-worker 稳定、恢复、缺失选择及只读 PNG 帧对保持同一 hash，RGB／alpha 变化零。PrintWindow 回退、未知 Worker 前台样本、`backgroundSafe=false`、Provider `verified=false` 仍明确保留。本轮通过不归因历史帧失败，不建立任意应用兼容性、持续最小化渲染或完整隔离输入。未推送、打包、发布或替换已安装服务。
+- 回执事实完成记录及独立核对后，仅删除已检查为非链接的 829,895-byte `.codex/tmp/validation-0.10.75.log` 和包含隐藏项检查为空的 `.codex/tmp/smoke-core-0.10.75-runtime` 目录，未使用递归／`Force`。独立查询确认两条原始路径均不存在、项目 target 进程零；两份原有验收文件、可复用 Rust debug 缓存和四个实际可执行文件均保留。
+
 0.10.74 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
 - Runtime `observe.waitFor` 在使用查询、捕获、唤醒或 native session 准入前拒绝显式非法 `minChangeRatio`。省略时仍使用 `0.01`，合法小数／整数保留闭区间 `0.0001..=1.0`。数值 Schema、捕获／输入路由、工具数量和依赖未变，仅参数说明指明既有约束。直接 MCP 请求原先已存在更早的 Schema 校验；本修复覆盖 Runtime 与嵌套串行工作流调用。
