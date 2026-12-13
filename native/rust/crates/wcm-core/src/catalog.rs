@@ -442,7 +442,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.click",
             title: "Click Target",
-            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. No automatic intrusive fallback.",
+            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. SelectionItemPattern reports selectionChangeObserved and selectionVerified for the same item. No automatic intrusive fallback.",
             capability: "action.click",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -484,7 +484,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.interact",
             title: "Background-First Human Interaction",
-            description: "Dispatch mouse and keyboard actions through UIA/CDP. Compatible Win32 messages require explicit background mode. Reports route, session observations and dispatch status. UIA typeText reports valueChangeObserved and expectedValueObserved separately. valueVerified covers only the immediate control value. TogglePattern clicks report toggleChangeObserved and toggleChangeVerified. Visual changes do not prove the intended outcome. System input requires intrusive authorization.",
+            description: "Dispatch mouse and keyboard actions through UIA/CDP. Compatible Win32 messages require explicit background mode. Reports route, session observations and dispatch status. UIA typeText reports valueChangeObserved and expectedValueObserved separately. valueVerified covers only the immediate control value. TogglePattern clicks report toggleChangeObserved and toggleChangeVerified. SelectionItemPattern clicks report selectionChangeObserved and selectionVerified. Visual changes do not prove the intended outcome. System input requires intrusive authorization.",
             capability: "action.interact",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -659,7 +659,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "cwd": { "type": "string" },
                 "includePixels": { "type": "boolean", "default": false },
                 "minimizedStrategy": { "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only", "description": "Capture only. Explicit background_wake may restore the target without activation; failed safety checks retain the resulting state and do not continue capture." },
-                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "UIA readback is separate from dispatch. valueVerified, selectionVerified, scrollDirectionVerified and invoke via TogglePattern (toggleChangeVerified) require acknowledgement, matching state or movement and a successful post-dispatch window identity check." },
+                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "UIA readback is separate from dispatch. valueVerified, selectionVerified, scrollDirectionVerified and invoke via TogglePattern (toggleChangeVerified) or SelectionItemPattern (selectionVerified) require acknowledgement, matching state or movement and a successful post-dispatch window identity check." },
                 "executionMode": { "type": "string", "enum": ["semantic"], "default": "semantic" },
                 "selectors": { "type": "object", "properties": {
                     "name": { "type": "string" }, "automationId": { "type": "string" },

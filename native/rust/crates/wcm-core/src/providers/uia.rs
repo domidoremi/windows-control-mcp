@@ -937,13 +937,7 @@ mod imp {
         } else if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
-            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
-                uia_error(
-                    "intrusive_fallback_required",
-                    format!("SelectionItemPattern.Select failed: {e}"),
-                    "invoke",
-                )
-            }))?;
+            out = select_item(&sel, dispatch, "invoke", "direct-target", "element")?;
             "SelectionItemPattern"
         } else if let Ok(ec) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
@@ -1255,6 +1249,43 @@ mod imp {
         out.insert("selectionVerified".to_string(), json!(acknowledged && after == Some(true)));
     }
 
+    fn select_item(
+        sel: &IUIAutomationSelectionItemPattern,
+        dispatch: &mut DispatchProgress,
+        action: &str,
+        match_mode: &str,
+        search_scope: &str,
+    ) -> Result<JsonObject, ProviderError> {
+        select_with_readback(dispatch, match_mode, search_scope,
+            || unsafe { sel.CurrentIsSelected() }.ok().map(|state| state.as_bool()),
+            || unsafe { sel.Select() }.map_err(|e| uia_error(
+                "intrusive_fallback_required", format!("SelectionItemPattern.Select failed: {e}"), action,
+            )),
+        )
+    }
+
+    fn select_with_readback(
+        dispatch: &mut DispatchProgress,
+        match_mode: &str,
+        search_scope: &str,
+        mut sample: impl FnMut() -> Option<bool>,
+        select: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let before = sample();
+        let mut result = dispatch.call("SelectionItemPattern.Select", true, select)
+            .map(|()| JsonObject::new());
+        let after = sample();
+        let acknowledged = result.is_ok();
+        let payload = match &mut result {
+            Ok(out) => out,
+            Err(error) => &mut error.payload,
+        };
+        payload.insert("selectionMatchMode".to_string(), json!(match_mode));
+        payload.insert("selectionSearchScope".to_string(), json!(search_scope));
+        attach_selection_readback(payload, before, after, acknowledged);
+        result
+    }
+
     fn uia_select_dispatch(
         target: &JsonObject,
         value: &str,
@@ -1331,31 +1362,13 @@ mod imp {
             (sel, "container-exact-name", search_scope.as_str())
         };
 
-        let sample = || unsafe { sel.CurrentIsSelected() }.ok().map(|state| state.as_bool());
-        let before = sample();
-        let write = dispatch.call("SelectionItemPattern.Select", true, || {
-            unsafe { sel.Select() }.map_err(|e| selection_error(
-                "intrusive_fallback_required",
-                format!("SelectionItemPattern.Select failed: {e}"),
-                selection_match_mode,
-                selection_search_scope,
-            ))
-        });
-        let after = sample();
-        if let Err(mut error) = write {
-            attach_selection_readback(&mut error.payload, before, after, false);
-            return Err(error);
-        }
-        let mut out = JsonObject::new();
-        attach_selection_readback(&mut out, before, after, true);
+        let mut out = select_item(&sel, dispatch, "select", selection_match_mode, selection_search_scope)?;
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-uia"));
         out.insert("route".to_string(), json!("uia"));
         out.insert("action".to_string(), json!("select"));
         out.insert("pattern".to_string(), json!("SelectionItemPattern"));
-        out.insert("selectionMatchMode".to_string(), json!(selection_match_mode));
-        out.insert("selectionSearchScope".to_string(), json!(selection_search_scope));
         out.insert("valueLength".to_string(), json!(value.len()));
         out.insert("target".to_string(), Value::Object(fresh_target));
         Ok(out)
@@ -1518,6 +1531,35 @@ mod imp {
                 assert_eq!(out["toggleChangeVerified"], json!(verified));
             }
             assert_eq!(toggle_state_name(ToggleState_Indeterminate), Some("indeterminate"));
+        }
+
+        #[test]
+        fn invoke_selection_keeps_readback_on_unconfirmed_dispatch_and_missing_samples() {
+            for (ack, after) in [(true, Some(true)), (true, None), (false, Some(true))] {
+                let selected = std::cell::Cell::new(Some(false));
+                let result = observe_action(&JsonObject::new(), "uia-semantic", "uia_api_ack_only", |dispatch| {
+                    select_with_readback(dispatch, "direct-target", "element", || selected.get(), || {
+                        selected.set(after);
+                        if ack { Ok(()) } else { Err(uia_error("intrusive_fallback_required", "unconfirmed", "invoke")) }
+                    })
+                });
+                assert_eq!(result.is_ok(), ack);
+                let out = result.unwrap_or_else(|error| {
+                    assert_eq!(error.payload["action"], json!("invoke"));
+                    error.payload
+                });
+                assert_eq!(out["verificationMethod"], json!("uia_selection_readback"));
+                assert_eq!(out["dispatched"], json!(ack.then_some(true)));
+                assert_eq!(out["dispatchPrimitiveAttempts"], json!(1));
+                assert_eq!(out["selectionMatchMode"], json!("direct-target"));
+                assert_eq!(out["selectionSearchScope"], json!("element"));
+                assert_eq!(out["itemSelectedBefore"], json!(false));
+                assert_eq!(out["itemSelectedAfter"], json!(after));
+                assert_eq!(out["selectionChangeObserved"], json!(after));
+                assert_eq!(out["selectionVerified"], json!(ack && after == Some(true)));
+                assert_eq!(out["verified"], json!(false));
+                assert_eq!(out.get("visualChangeObserved"), Some(&Value::Null));
+            }
         }
 
         #[test]

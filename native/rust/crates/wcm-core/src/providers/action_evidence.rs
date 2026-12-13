@@ -73,6 +73,7 @@ impl DispatchProgress {
         payload.insert("visualChangeObserved".to_string(), Value::Null);
         let method = match self.last_primitive {
             Some("TogglePattern.Toggle") => "uia_toggle_readback",
+            Some("SelectionItemPattern.Select") => "uia_selection_readback",
             _ => method,
         };
         payload.insert("verificationMethod".to_string(), json!(method));
