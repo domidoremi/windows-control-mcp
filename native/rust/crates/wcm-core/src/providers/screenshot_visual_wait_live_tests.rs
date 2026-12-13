@@ -1,0 +1,698 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, SetBkColor, SetTextColor,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+    SetWindowLongPtrW, TranslateMessage,
+};
+
+type CaptureCallback = Box<dyn FnMut(&Result<InMemoryFrame, ProviderError>)>;
+
+struct CaptureObserver {
+    window_hash: String,
+    callback: CaptureCallback,
+}
+
+thread_local! {
+    static CAPTURE_OBSERVER: RefCell<Option<CaptureObserver>> = const { RefCell::new(None) };
+}
+
+/// This guard cannot move to another thread; unwinding clears its thread-local callback.
+struct CaptureObserverScope(std::marker::PhantomData<Rc<()>>);
+
+impl CaptureObserverScope {
+    fn enter(window_hash: String, callback: CaptureCallback) -> Self {
+        CAPTURE_OBSERVER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none(), "capture observer already installed");
+            *slot = Some(CaptureObserver {
+                window_hash,
+                callback,
+            });
+        });
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for CaptureObserverScope {
+    fn drop(&mut self) {
+        CAPTURE_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(super) fn notify_capture_completed(
+    window_hash: &str,
+    result: &Result<InMemoryFrame, ProviderError>,
+) {
+    CAPTURE_OBSERVER.with(|slot| {
+        // A callback's recursive capture is not another wait-provider sample.
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return;
+        };
+        if let Some(observer) = slot
+            .as_mut()
+            .filter(|observer| observer.window_hash == window_hash)
+        {
+            (observer.callback)(result);
+        }
+    });
+}
+
+unsafe extern "system" fn transition_fixture_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message != WM_PAINT {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let mut paint = PAINTSTRUCT::default();
+    let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+        let white = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) };
+        let _ = unsafe { FillRect(dc, &client, white) };
+        let _ = unsafe { DeleteObject(white.into()) };
+        if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == 1 {
+            for x in 0..24 {
+                let rect = RECT {
+                    left: 13 + x,
+                    top: 17,
+                    right: 14 + x,
+                    bottom: 41,
+                };
+                let brush =
+                    unsafe { CreateSolidBrush(COLORREF(if x % 2 == 0 { 0 } else { 0x00FF_FFFF })) };
+                let _ = unsafe { FillRect(dc, &rect, brush) };
+                let _ = unsafe { DeleteObject(brush.into()) };
+            }
+            let name: Vec<_> = "Segoe UI\0".encode_utf16().collect();
+            let font = unsafe {
+                CreateFontW(
+                    48,
+                    0,
+                    0,
+                    0,
+                    700,
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(0),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    FONT_QUALITY(0),
+                    0,
+                    PCWSTR(name.as_ptr()),
+                )
+            };
+            if !font.is_invalid() {
+                let previous = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
+                let _ = unsafe { SetTextColor(dc, COLORREF(0)) };
+                let _ = unsafe { SetBkColor(dc, COLORREF(0x00FF_FFFF)) };
+                let mut text: Vec<_> = "HELLO".encode_utf16().collect();
+                let mut text_rect = RECT {
+                    left: 60,
+                    top: 70,
+                    right: client.right - 20,
+                    bottom: 160,
+                };
+                let _ = unsafe {
+                    DrawTextW(
+                        dc,
+                        &mut text,
+                        &mut text_rect,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    )
+                };
+                let _ = unsafe { SelectObject(dc, previous) };
+                let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+            }
+        }
+    }
+    let _ = unsafe { EndPaint(hwnd, &paint) };
+    LRESULT(0)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureMutation {
+    Reveal,
+    Destroy,
+}
+
+struct FixtureCommand {
+    mutation: FixtureMutation,
+    reply: mpsc::Sender<Result<JsonObject, String>>,
+}
+
+struct FixtureResources {
+    hwnd: HWND,
+    class: Vec<u16>,
+    destroy_acknowledged: bool,
+}
+
+impl FixtureResources {
+    fn destroy(&mut self) -> Result<(), String> {
+        if !self.hwnd.is_invalid() {
+            unsafe { DestroyWindow(self.hwnd) }.map_err(|error| error.to_string())?;
+            self.hwnd = HWND::default();
+            self.destroy_acknowledged = true;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<JsonObject, String> {
+        self.destroy()?;
+        if !self.class.is_empty() {
+            unsafe { UnregisterClassW(PCWSTR(self.class.as_ptr()), None) }
+                .map_err(|error| error.to_string())?;
+            self.class.clear();
+        }
+        Ok(json!({
+            "destroyWindowAcknowledged": self.destroy_acknowledged,
+            "unregisterClassAcknowledged": true, "resourceReleaseVerified": false,
+        })
+        .as_object()
+        .cloned()
+        .unwrap())
+    }
+}
+
+impl Drop for FixtureResources {
+    fn drop(&mut self) {
+        if (!self.hwnd.is_invalid() || !self.class.is_empty())
+            && let Err(error) = self.close()
+        {
+            eprintln!("visual wait fixture cleanup failed: {error}");
+        }
+    }
+}
+
+fn run_transition_fixture(
+    revealed: bool,
+    stop: Arc<AtomicBool>,
+    ready: &mpsc::Sender<Result<isize, String>>,
+    commands: mpsc::Receiver<FixtureCommand>,
+) -> Result<JsonObject, String> {
+    let _dpi = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let class: Vec<_> = format!("WcmVisualWaitTransition_{}\0", crate::result::trace_id())
+        .encode_utf16()
+        .collect();
+    let definition = WNDCLASSW {
+        lpfnWndProc: Some(transition_fixture_proc),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&definition) } == 0 {
+        return Err("register visual wait fixture class failed".to_string());
+    }
+    let mut resources = FixtureResources {
+        hwnd: HWND::default(),
+        class,
+        destroy_acknowledged: false,
+    };
+    resources.hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            PCWSTR(resources.class.as_ptr()),
+            PCWSTR::null(),
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            400,
+            300,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    let hwnd = resources.hwnd;
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, if revealed { 1 } else { 0 }) };
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
+        || !unsafe { UpdateWindow(hwnd) }.as_bool()
+    {
+        return Err("initial visual wait fixture paint failed".to_string());
+    }
+    ready
+        .send(Ok(hwnd.0 as isize))
+        .map_err(|error| error.to_string())?;
+    let mut message = MSG::default();
+    while !stop.load(Ordering::Acquire) {
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            let _ = unsafe { TranslateMessage(&message) };
+            unsafe { DispatchMessageW(&message) };
+        }
+        if let Ok(command) = commands.try_recv() {
+            let outcome = match command.mutation {
+                FixtureMutation::Reveal => {
+                    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1) };
+                    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 1
+                        || !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool()
+                        || !unsafe { UpdateWindow(hwnd) }.as_bool()
+                    {
+                        Err("visual wait reveal or paint acknowledgement failed".to_string())
+                    } else {
+                        Ok(json!({
+                            "mutation": "reveal", "revealStateReadback": true,
+                            "paintAcknowledged": true, "expectedResultVerified": false,
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap())
+                    }
+                }
+                FixtureMutation::Destroy => resources.destroy().map(|()| {
+                    json!({
+                        "mutation": "destroy", "destroyWindowAcknowledged": true,
+                        "expectedResultVerified": false,
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap()
+                }),
+            };
+            let _ = command.reply.send(outcome);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    resources.close()
+}
+
+struct TransitionFixture {
+    hwnd: HWND,
+    commands: mpsc::Sender<FixtureCommand>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<JsonObject, String>>>,
+}
+
+impl TransitionFixture {
+    fn start(revealed: bool) -> Self {
+        let (ready, receive_ready) = mpsc::channel();
+        let (commands, receive_commands) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            let result = run_transition_fixture(revealed, worker_stop, &ready, receive_commands);
+            if let Err(error) = &result {
+                let _ = ready.send(Err(error.clone()));
+            }
+            result
+        });
+        let mut fixture = Self {
+            hwnd: HWND::default(),
+            commands,
+            stop,
+            worker: Some(worker),
+        };
+        let raw = receive_ready
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        fixture.hwnd = HWND(raw as *mut std::ffi::c_void);
+        fixture
+    }
+
+    fn finish(&mut self) -> JsonObject {
+        self.stop.store(true, Ordering::Release);
+        let worker = self.worker.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            worker.is_finished(),
+            "visual wait fixture cleanup exceeded three seconds"
+        );
+        worker.join().unwrap().unwrap()
+    }
+}
+
+impl Drop for TransitionFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                if let outcome @ (Err(_) | Ok(Err(_))) = worker.join() {
+                    eprintln!("visual wait fixture teardown failed: {outcome:?}");
+                }
+            } else {
+                eprintln!("visual wait fixture teardown remains pending after three seconds");
+            }
+        }
+    }
+}
+
+fn transition_input_tick() -> Option<u32> {
+    let mut input = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut input) }
+        .as_bool()
+        .then_some(input.dwTime)
+}
+
+fn checked_marker_pixels(frame: &InMemoryFrame, client: RECT) -> usize {
+    let left = u32::try_from(client.left + 13 - frame.left).unwrap();
+    let top = u32::try_from(client.top + 17 - frame.top).unwrap();
+    assert!(left + 24 <= frame.width && top + 24 <= frame.height);
+    (0..24)
+        .flat_map(|y| (0..24).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let channel = if x % 2 == 0 { 0 } else { 255 };
+            let offset = (((top + y) * frame.width + left + x) * 4) as usize;
+            frame.rgba[offset..offset + 4] == [channel, channel, channel, 255]
+        })
+        .count()
+}
+
+#[derive(Default)]
+struct TransitionSamples {
+    successful_captures: usize,
+    captures: Vec<serde_json::Value>,
+    mutation: Option<Result<JsonObject, String>>,
+}
+
+fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
+    use base64::Engine as _;
+
+    let disappearance = matches!(mutation, FixtureMutation::Destroy);
+    let _dpi = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let mut fixture = TransitionFixture::start(disappearance);
+    let hash = crate::providers::window::hash_handle_from_hwnd(fixture.hwnd);
+    let mut info = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowInfo(fixture.hwnd, &mut info) }.unwrap();
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let baseline_marker_pixels = checked_marker_pixels(&baseline, info.rcClient);
+    let query = if condition.starts_with("image_") {
+        let rgba: Vec<_> = (0..24)
+            .flat_map(|_| {
+                (0..24).flat_map(|x| {
+                    let channel = if x % 2 == 0 { 0 } else { 255 };
+                    [channel, channel, channel, 255]
+                })
+            })
+            .collect();
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 24, 24);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+            writer.finish().unwrap();
+        }
+        json!({
+            "windowHandleHash": hash, "minimizedStrategy": "background_wake",
+            "templateBase64": base64::engine::general_purpose::STANDARD.encode(png),
+            "minScore": 1.0, "region": {
+                "left": info.rcClient.left + 13 - baseline.left,
+                "top": info.rcClient.top + 17 - baseline.top, "width": 24, "height": 24,
+            },
+        })
+    } else {
+        json!({
+            "windowHandleHash": hash, "minimizedStrategy": "background_wake", "text": "HELLO",
+        })
+    };
+    let _ = unsafe { ShowWindow(fixture.hwnd, SW_SHOWMINNOACTIVE) };
+    let minimized_before = unsafe { IsIconic(fixture.hwnd) }.as_bool();
+    let before = SessionSnapshot::capture();
+    let input_before = transition_input_tick();
+    let samples = Rc::new(RefCell::new(TransitionSamples::default()));
+    let observed = Rc::clone(&samples);
+    let commands = fixture.commands.clone();
+    let scope = CaptureObserverScope::enter(
+        hash,
+        Box::new(move |result| {
+            let mut samples = observed.borrow_mut();
+            match result {
+                Ok(frame) => {
+                    samples.successful_captures += 1;
+                    samples.captures.push(json!({
+                    "capture": frame.capture_evidence(),
+                    "independentlyCheckedMatchingMarkerPixels": checked_marker_pixels(frame, info.rcClient),
+                }));
+                    if samples.successful_captures == 2 {
+                        let (reply, receive) = mpsc::channel();
+                        samples.mutation = Some(
+                            commands
+                                .send(FixtureCommand { mutation, reply })
+                                .map_err(|error| error.to_string())
+                                .and_then(|()| {
+                                    receive
+                                        .recv_timeout(Duration::from_secs(2))
+                                        .map_err(|error| error.to_string())
+                                })
+                                .and_then(|outcome| outcome),
+                        );
+                    }
+                }
+                Err(error) => samples.captures.push(json!({
+                    "capture": error.payload,
+                    "error": { "code": error.code, "message": error.message },
+                })),
+            }
+        }),
+    );
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let result = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "condition": condition, "query": query, "timeoutMs": 6000,
+            "intervalMs": 50, "evidenceLevel": "debug",
+        }),
+    );
+    drop(scope);
+    let after = SessionSnapshot::capture();
+    let input_after = transition_input_tick();
+    let window_present_after = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+    let minimized_after = window_present_after.then(|| unsafe { IsIconic(fixture.hwnd) }.as_bool());
+    let cleanup = fixture.finish();
+    let window_present_after_cleanup = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+    let after_cleanup = SessionSnapshot::capture();
+    let input_after_cleanup = transition_input_tick();
+    let samples = samples.borrow();
+    println!(
+        "live_visual_wait_transition={}",
+        json!({
+            "condition": condition, "result": result, "captures": samples.captures,
+            "successfulCaptures": samples.successful_captures, "mutation": samples.mutation,
+            "baselineCapture": baseline.capture_evidence(),
+            "baselineMatchingMarkerPixels": baseline_marker_pixels,
+            "independentMinimizedBefore": minimized_before, "independentMinimizedAfter": minimized_after,
+            "windowPresentAfter": window_present_after, "windowPresentAfterCleanup": window_present_after_cleanup,
+            "fixtureCleanup": cleanup, "fixtureWorkerJoined": true,
+            "fixtureSetupForegroundBefore": setup_before.foreground,
+            "fixtureSetupCursorBefore": setup_before.cursor,
+            "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+            "foregroundAfterCleanup": after_cleanup.foreground,
+            "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+            "cursorAfterCleanup": after_cleanup.cursor,
+            "inputTickBefore": input_before, "inputTickAfter": input_after,
+            "inputTickAfterCleanup": input_after_cleanup,
+            "independentForegroundPreserved": after.observation_since(before).foreground_preserved,
+            "independentCursorPreserved": after.observation_since(before).cursor_preserved,
+            "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
+            "frameFreshnessVerified": false, "inputDispatchPerformed": false,
+        })
+    );
+    assert!(!window_present_after_cleanup);
+    assert_eq!(cleanup["destroyWindowAcknowledged"], json!(true));
+    assert_eq!(cleanup["unregisterClassAcknowledged"], json!(true));
+    assert!(samples.mutation.as_ref().is_some_and(Result::is_ok));
+    assert_eq!(
+        baseline_marker_pixels,
+        if disappearance { 576 } else { 288 }
+    );
+    assert!(minimized_before);
+    let evidence = &result["evidence"];
+    let first = &evidence["firstVisualObservation"];
+    let latest = &evidence["latestVisualObservation"];
+    assert!(
+        evidence["attempts"]
+            .as_u64()
+            .is_some_and(|attempts| attempts >= 3),
+        "{result:?}"
+    );
+    assert_eq!(
+        evidence["visualWaitObservationScope"],
+        json!("fixed_window_provider_samples")
+    );
+    assert_eq!(evidence["windowMinimizedBefore"], json!(true));
+    assert_eq!(evidence["windowStateChangeObserved"], json!(true));
+    for key in [
+        "minimizedWakeAttempted",
+        "minimizedWakeApplied",
+        "wokeFromMinimized",
+    ] {
+        assert_eq!(evidence[key], json!(true), "{key}");
+        assert_eq!(first[key], json!(true), "{key}");
+        assert_eq!(latest[key], json!(false), "{key}");
+    }
+    assert_eq!(first["windowMinimizedBefore"], json!(true));
+    assert_eq!(first["windowMinimizedAfter"], json!(false));
+    assert_eq!(first["captureRoute"], json!("wgc-d3d11"));
+    assert_eq!(first["captureProduced"], json!(true));
+    assert_eq!(first["observationCompleted"], json!(true));
+    for key in ["dispatched", "verified"] {
+        assert_eq!(evidence[key], json!(false), "{key}");
+    }
+    assert_eq!(
+        evidence.get("visualChangeObserved"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(evidence.get("frameWaitObservationScope").is_none());
+    for sample in samples.captures.iter().take(2) {
+        assert_eq!(sample["capture"]["route"], json!("wgc-d3d11"));
+        assert_eq!(
+            sample["independentlyCheckedMatchingMarkerPixels"],
+            json!(if disappearance { 576 } else { 288 })
+        );
+    }
+    if disappearance {
+        assert!(!window_present_after);
+        assert_eq!(samples.successful_captures, 2);
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("target_not_found"));
+        for key in ["code", "message"] {
+            assert_eq!(latest["error"][key], result["error"][key], "{key}");
+        }
+        assert_eq!(latest["error"], samples.captures.last().unwrap()["error"]);
+        assert_eq!(latest["captureRoute"], json!("none"));
+        for key in [
+            "captureAttempted",
+            "captureProduced",
+            "captureOutputDelivered",
+            "observationCompleted",
+        ] {
+            assert_eq!(latest[key], json!(false), "{key}");
+        }
+        assert_eq!(first["observationStatus"], json!("found"));
+        assert_eq!(
+            evidence["lastObservation"]["observationStatus"],
+            json!("found")
+        );
+        assert_eq!(
+            evidence["lastObservation"]["latestVisualObservation"]["captureProduced"],
+            json!(true)
+        );
+        assert_eq!(evidence["windowMinimizedAfter"], serde_json::Value::Null);
+        assert_eq!(evidence["windowStateChanged"], serde_json::Value::Null);
+        assert_eq!(evidence["matched"], json!(false));
+        assert_eq!(evidence["conditionVerified"], json!(false));
+        assert_eq!(evidence["observationStatus"], json!("unavailable"));
+    } else {
+        assert!(window_present_after);
+        assert_eq!(minimized_after, Some(false));
+        assert_eq!(result["ok"], json!(true), "{result:?}");
+        assert_eq!(first["observationStatus"], json!("not_found"));
+        assert_eq!(first["error"]["code"], json!("target_not_found"));
+        assert_eq!(latest["observationStatus"], json!("found"));
+        assert_eq!(latest["captureRoute"], json!("wgc-d3d11"));
+        assert_eq!(
+            samples.captures.last().unwrap()["independentlyCheckedMatchingMarkerPixels"],
+            json!(576)
+        );
+        for destination in [&result["data"], evidence] {
+            assert_eq!(destination["windowMinimizedBefore"], json!(true));
+            assert_eq!(destination["windowMinimizedAfter"], json!(false));
+            assert_eq!(destination["windowStateChanged"], json!(true));
+            assert_eq!(destination["conditionVerified"], json!(true));
+            assert_eq!(destination["matched"], json!(true));
+            assert_eq!(destination["verified"], json!(false));
+            assert_eq!(destination["dispatched"], json!(false));
+        }
+        if condition == "image_present" {
+            assert_eq!(result["data"]["score"], json!(1.0));
+        } else {
+            assert!(
+                result["data"]["target"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("HELLO")
+            );
+        }
+    }
+}
+
+#[test]
+fn live_visual_wait_transition_image_present_retains_initial_wake() {
+    run_visual_wait_transition("image_present", FixtureMutation::Reveal);
+}
+
+#[test]
+fn live_visual_wait_transition_text_present_retains_initial_wake() {
+    run_visual_wait_transition("text_present", FixtureMutation::Reveal);
+}
+
+#[test]
+fn live_visual_wait_transition_image_absent_rejects_disappeared_window() {
+    run_visual_wait_transition("image_absent", FixtureMutation::Destroy);
+}
+
+#[test]
+fn live_visual_wait_transition_text_absent_rejects_disappeared_window() {
+    run_visual_wait_transition("text_absent", FixtureMutation::Destroy);
+}
+
+#[test]
+fn visual_capture_completion_observer_scopes_target_recursion_and_unwinding() {
+    let result = Err(ProviderError::unavailable(
+        "controlled observer-only sample",
+    ));
+    let calls = Rc::new(RefCell::new(0));
+    let observed = Rc::clone(&calls);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _scope = CaptureObserverScope::enter(
+            "owned-target".to_string(),
+            Box::new(move |result| {
+                *observed.borrow_mut() += 1;
+                notify_capture_completed("owned-target", result);
+            }),
+        );
+        notify_capture_completed("another-target", &result);
+        notify_capture_completed("owned-target", &result);
+        assert_eq!(*calls.borrow(), 1);
+        panic!("controlled capture observer unwind");
+    }));
+    assert!(unwind.is_err());
+    notify_capture_completed("owned-target", &result);
+    assert_eq!(*calls.borrow(), 1);
+    let _scope = CaptureObserverScope::enter("next-target".to_string(), Box::new(|_| {}));
+}

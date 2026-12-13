@@ -702,7 +702,12 @@ mod imp {
         let result = capture_window_rgba_dispatch(window_handle_hash, options, frame_budget, &mut wake);
         let minimized_after = is_window_minimized(window_handle_hash);
         let observation = SessionSnapshot::capture().observation_since(before);
-        finish_memory_capture(result, options, minimized_before, minimized_after, observation, wake)
+        let result = finish_memory_capture(
+            result, options, minimized_before, minimized_after, observation, wake,
+        );
+        #[cfg(test)]
+        tests::notify_capture_completed(window_handle_hash, &result);
+        result
     }
 
     fn finish_memory_capture(
@@ -1481,6 +1486,19 @@ mod imp {
         use super::*;
 
         include!("screenshot_win32_tests.rs");
+
+        // The observer runs only after real capture and its metadata have completed.
+        pub(super) fn notify_capture_completed(
+            window_hash: &str, result: &Result<InMemoryFrame, ProviderError>,
+        ) {
+            visual_wait_live_tests::notify_capture_completed(window_hash, result);
+        }
+
+        mod visual_wait_live_tests {
+            use super::*;
+
+            include!("screenshot_visual_wait_live_tests.rs");
+        }
 
         #[test]
         fn completed_frame_metadata_separates_native_delivery_from_verification() {
