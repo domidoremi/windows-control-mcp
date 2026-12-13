@@ -1169,9 +1169,21 @@ mod imp {
         value: &str,
         timeout_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_action(target, "uia-semantic", "uia_api_ack_only", |dispatch| {
+        observe_action(target, "uia-semantic", "uia_selection_readback", |dispatch| {
             uia_select_dispatch(target, value, timeout_ms, dispatch)
         })
+    }
+
+    fn attach_selection_readback(
+        out: &mut JsonObject,
+        before: Option<bool>,
+        after: Option<bool>,
+        acknowledged: bool,
+    ) {
+        out.insert("itemSelectedBefore".to_string(), json!(before));
+        out.insert("itemSelectedAfter".to_string(), json!(after));
+        out.insert("selectionChangeObserved".to_string(), json!(before.zip(after).map(|(a,b)| a != b)));
+        out.insert("selectionVerified".to_string(), json!(acknowledged && after == Some(true)));
     }
 
     fn uia_select_dispatch(
@@ -1184,18 +1196,10 @@ mod imp {
         let automation = create_automation()?;
         let (el, fresh_target) = refind_or_stale(&automation, target, "select", timeout_ms)?;
 
-        let (selection_match_mode, selection_search_scope) = if let Ok(sel) = unsafe {
+        let (sel, selection_match_mode, selection_search_scope) = if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
-            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
-                selection_error(
-                    "intrusive_fallback_required",
-                    format!("SelectionItemPattern.Select failed: {e}"),
-                    "direct-target",
-                    "element",
-                )
-            }))?;
-            ("direct-target", "element")
+            (sel, "direct-target", "element")
         } else {
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
@@ -1255,18 +1259,26 @@ mod imp {
                     search_scope.as_str(),
                 )
             })?;
-            dispatch.call("SelectionItemPattern.Select", true, || unsafe { sel.Select() }.map_err(|e| {
-                selection_error(
-                    "intrusive_fallback_required",
-                    format!("SelectionItemPattern.Select failed: {e}"),
-                    "container-exact-name",
-                    search_scope.as_str(),
-                )
-            }))?;
-            ("container-exact-name", search_scope.as_str())
+            (sel, "container-exact-name", search_scope.as_str())
         };
 
+        let sample = || unsafe { sel.CurrentIsSelected() }.ok().map(|state| state.as_bool());
+        let before = sample();
+        let write = dispatch.call("SelectionItemPattern.Select", true, || {
+            unsafe { sel.Select() }.map_err(|e| selection_error(
+                "intrusive_fallback_required",
+                format!("SelectionItemPattern.Select failed: {e}"),
+                selection_match_mode,
+                selection_search_scope,
+            ))
+        });
+        let after = sample();
+        if let Err(mut error) = write {
+            attach_selection_readback(&mut error.payload, before, after, false);
+            return Err(error);
+        }
         let mut out = JsonObject::new();
+        attach_selection_readback(&mut out, before, after, true);
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-uia"));
@@ -1392,6 +1404,25 @@ mod imp {
                 assert_eq!(error.payload.get("visualChangeObserved"), Some(&Value::Null));
                 assert!(error.payload.contains_key("foregroundPreserved"));
                 assert!(error.payload.contains_key("cursorPreserved"));
+            }
+        }
+
+        #[test]
+        fn selection_readback_requires_final_selected_state_and_acknowledgement() {
+            for (before, after, ack, changed, verified) in [
+                (Some(false), Some(true), true, Some(true), true),
+                (Some(true), Some(true), true, Some(false), true),
+                (Some(true), Some(false), true, Some(true), false),
+                (Some(false), None, true, None, false),
+                (None, Some(true), true, None, true),
+                (Some(false), Some(true), false, Some(true), false),
+            ] {
+                let mut out = JsonObject::new();
+                attach_selection_readback(&mut out, before, after, ack);
+                assert_eq!(out["itemSelectedBefore"], json!(before));
+                assert_eq!(out["itemSelectedAfter"], json!(after));
+                assert_eq!(out["selectionChangeObserved"], json!(changed));
+                assert_eq!(out["selectionVerified"], json!(verified));
             }
         }
 
