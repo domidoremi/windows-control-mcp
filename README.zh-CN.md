@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.97`。
+Cargo 工作区版本：`0.10.98`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -132,6 +132,7 @@ Cargo 工作区版本：`0.10.97`。
 - 分页拒绝保留 `inputPath`、`windowRefreshApplied=false`、`nativeEventBufferDrained=false`、采集 attempt／production false 和 `verified=false`。无符号整数 cursor 不经过浮点转换；整值浮点必须可由原生序列索引表示。有效 cursor 仍按保留缓冲区裁剪，未来位置返回位于当前末尾的空页。缓存事件分页不消费事件，也不验证应用结果。
 - OCR、图像匹配、UIA 搜索和 `observe.waitFor` 保留捕获路由、可靠性、回退错误、窗口状态及会话观测。OCR/image 外围保守合并内外 foreground/cursor 样本：已知 `false` 优先，其余 `null` 保持未知；外层 `true` 不得提升内层未知／变化样本或 Provider 不安全状态。内容不存在必须依据 `observationCompleted=true` 且 `observationStatus="not_found"`；窗口缺失、采集／唤醒／识别失败、属性读取失败或搜索截断不得证明内容不存在。等待条件满足时返回 `conditionVerified=true` 和 `verified=false`，仅证明观察到该条件，不验证原因或此前动作。超时保留 `lastObservation`。同步原生 Provider 调用在返回后检查截止时间，`timeoutMs` 不能强制取消该调用。
 - `observe.snapshot(includeFrameDiff=true)` 必须提供窗口哈希或会话提示。捕获和哈希计算在 Runtime 状态写锁之外执行。首帧或切换目标必须重新建立基线；捕获失败必须清除基线并记录 `frame_capture_failed`。请求的帧采集失败返回错误，并保留已刷新的窗口元数据、`frameObservation` 和 `deltaEvents`；缓存读取不重试截图。所有帧尝试（含失败）计入 `screenshotsStarted`。基线和帧变化始终保持 `verified=false`；尺寸变化返回 `diff=null`，不得伪造像素差分统计。
+- `observe.snapshot` 在同一目标的 `captureRoute` 改变时重建基线，即使哈希相同也返回 `baselineReset=true`、`baselineResetReason=capture_route_changed`、`previousCaptureRoute` 和 `visualChangeObserved=null`。下一帧沿用新路由时恢复比较。路由切换测试使用合成样本，真实应用截图尚未验证。
 - 窗口摘要返回 `windowSummaryComplete`，范围仅限可见且有标题的顶层窗口。枚举失败保留此前摘要和事件；截断摘要不得证明 `window_closed`，此前摘要不完整时的新条目标记为 `window_observed`，不得标记为 `window_opened`。这些事件表示枚举范围内成员变化，不证明窗口实际创建或销毁。未知前台窗口采样标记为不可用/新观察，不得标记为已确认的 `active_window_changed`；后续帧捕获不得刷新此前窗口采样的时间戳。
 - 窗口摘要保留每个窗口的几何可用性和错误。`window_bounds_changed` 要求两个已知矩形；缺失和恢复使用 `window_bounds_unavailable` / `window_bounds_observed`，保持 `verified=false`。成员枚举完整不代表几何完整，几何缺失／恢复不得报告为窗口移动。
 - `observe.start(includeUiaEvents=true)` 必须通过 `windowHandleHash` 或 `hints.windowHandleHash` 指定目标；直接参数优先。订阅仅覆盖该目标的 UIA 子树，不回退到桌面根、不唤醒窗口、不使用系统输入。默认 `includeUiaEvents=false` 不创建事件线程。注册失败返回原始错误、实际 `route="uia-native-events"` 和会话／最小化状态观测，不静默回退。
