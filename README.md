@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.124`.
+Cargo workspace version: `0.10.125`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -87,6 +87,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `dispatched=true` | The provider dispatched the action. Check how the application handled it separately. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
+| `evidence.diff` | For same-route, same-size frames, `frame_changed` counts a pixel when any RGB channel differs by at least `channelThreshold`. A positive `changedRatio` records a change. The ratio must reach `minChangeRatio` to qualify. A resize also qualifies and reports `resized=true` and `diff=null`. |
 | `verified`, `valueVerified`, `conditionVerified` | Each tool checks a specific outcome. A matching control value confirms its current contents. Saving a file needs a separate check. |
 | `selectionChangeObserved`, `selectionVerified` | UIA `InvokePattern` on a list item records selection changes when readable. Only an acknowledged `SelectionItemPattern.Select` with a selected item on readback verifies selection. An already selected item can remain unchanged. |
 | `expansionChangeObserved`, `expansionVerified` | UIA invoke via `ExpandCollapsePattern` skips leaf nodes and unknown states. Verification requires acknowledgement and the requested final state. A partial change alone leaves verification false. |
