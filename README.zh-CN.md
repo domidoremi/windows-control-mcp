@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.100`。
+Cargo 工作区版本：`0.10.101`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -116,6 +116,7 @@ Cargo 工作区版本：`0.10.100`。
 - 操作前后必须取得同一路由的两帧可靠画面才可比较。切换路由时，即使 `captureReliable=true` 也返回 `verification.status=unavailable`、`verification.reason=capture_route_changed` 和 `verification.observationCompleted=false`。同路由存在不可靠帧时原因是 `capture_unreliable`。两种情况都保留 `beforeCapture`、`afterCapture` 和派发结果，`visualChangeObserved`、`resized`、`changedPixels`、`changedRatio` 均为 `null`，`verified=false`。
 - `foregroundPreserved` 和 `cursorPreserved` 为端点比较（`true` / `false` / 无法采样时的 `null`）。截图和交互仅在允许的后台路由且两项比较均为 `true` 时返回 `backgroundSafe=true`。观测变化记录为 `sessionObservationReason`；端点变化本身不证明由用户还是 Provider 导致。
 - `action.interact` 的 Provider 采样区间与外层路由端点比较不同时，`providerObservation` 必须保留原始会话与窗口状态采样。外层端点保持不得抹去内部已观测到的变化。
+- `action.interact(verifyVisualChange=true)` 的 `verification.beforeCapture`、`verification.afterCapture` 和 `verification.error.evidence` 中，每个已记录样本都必须确认 `backgroundSafe=true`。任一样本缺少该标志或未确认安全，动作顶层均返回 `backgroundSafe=false`。未执行的截图不增加限制。外层前台和光标端点、原始样本、派发及预期结果验证分别保留。
 - 旧工具 `action.click`、`action.scroll`、`action.setValue` 和 `action.select` 在成功及失败时均报告包装器完整调用区间的会话／最小化端点；不同的 Provider 区间保留在 `providerObservation`。已知 `backgroundSafe=false` 不得被外围保持端点提升，原始派发、清理及错误证据保持不变。状态变化不建立变化原因或验证请求动作。
 - Win32 后台指针命中最多下降 16 级子窗口。深度 16 的叶窗口仍可使用；若还有更深子窗口，必须在任何消息原语前返回 `provider_unavailable` 和 `degradedReason="child_hit_test_depth_exceeded"`。失败经 action-evidence 复制及全部证据级别保留 `childHitTestDepth`、`childHitTestDepthLimit`、`childHitTestTruncated=true`、零原语尝试／确认、`dispatched=false`、`verified=false` 和未回退状态。坐标转换失败不得重试为祖先命中。UIA／CDP 路由及应用兼容性边界保持不变。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query` 以及 `observe.waitFor` 的原生 text/image 条件或 `frame_changed` 查询接受可选 `query.minimizedStrategy`，仅允许 `report_only` 或 `background_wake`，缺省为 `report_only`。先校验必需目标字段，再在采集前解析策略；image 路径须在模板读取／解码前解析。非法值返回 `validation_failed`，零采集尝试且不读取／解码模板。UIA/DOM 路径不得因该查询选项唤醒窗口。`observe.snapshot` 与默认预算采集保持 `report_only`。

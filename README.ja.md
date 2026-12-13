@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.100`。
+Cargo ワークスペースのバージョン: `0.10.101`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -116,6 +116,7 @@ Cargo ワークスペースのバージョン: `0.10.100`。
 - 操作前後の比較には同じ経路の信頼できる 2 フレームを要求します。経路変更時は `captureReliable=true` でも `verification.status=unavailable`、`verification.reason=capture_route_changed`、`verification.observationCompleted=false` を返します。同じ経路で信頼できないフレームがある場合は `capture_unreliable` を記録します。どちらも `beforeCapture`、`afterCapture` と送信結果を保持し、`visualChangeObserved`、`resized`、`changedPixels`、`changedRatio` は `null`、`verified=false` です。
 - `foregroundPreserved` と `cursorPreserved` は端点比較です（`true` / `false` / 取得不能時 `null`）。キャプチャ/操作の `backgroundSafe=true` には許可されたバックグラウンド経路と両比較の `true` が必要です。変化は `sessionObservationReason` に記録し、端点変化のみからユーザー/Provider のどちらが原因かを断定しません。
 - `action.interact` の Provider 観測区間と外側ルーターの端点比較が異なる場合、`providerObservation` は元のセッション/ウィンドウ状態を保持します。外側の端点維持によって内部で観測した変化を消去してはなりません。
+- `action.interact(verifyVisualChange=true)` では、`verification.beforeCapture`、`verification.afterCapture`、`verification.error.evidence` に記録された各サンプルで `backgroundSafe=true` の確認が必要です。記録済みサンプルのいずれかでフラグが欠落するか安全性を確認できない場合、アクションの最上位で `backgroundSafe=false` を返します。未実施の取得は制約を追加しません。外側の前景とカーソルの端点、元のサンプル、送信と期待結果の検証は個別に保持します。
 - 旧 tool `action.click`、`action.scroll`、`action.setValue`、`action.select` は成功／失敗の両方で router 呼出し全体の session／minimized-state 端点を報告します。異なる Provider 区間は `providerObservation` に保持し、既知の `backgroundSafe=false` を外側の保持端点で引き上げてはなりません。元の dispatch、cleanup、error 証拠は変更せず、状態変化は原因や要求 action の検証を確立しません。
 - Win32 バックグラウンド pointer の命中探索は子 window を最大 16 階層下降します。深さ 16 の leaf は使用できますが、さらに深い子があれば message 原語の前に `provider_unavailable` と `degradedReason="child_hit_test_depth_exceeded"` を返さなければなりません。失敗は action-evidence のコピーと全 evidence level で `childHitTestDepth`、`childHitTestDepthLimit`、`childHitTestTruncated=true`、原語試行／確認 0、`dispatched=false`、`verified=false`、fallback 未実行を保持します。座標変換失敗を ancestor 命中として再試行してはなりません。UIA／CDP route と app 互換性境界は維持します。
 - `target.resolve(kind="text"|"ocr"|"image")`、`automation.step.resolve.query`、および `observe.waitFor` のネイティブ text/image 条件または `frame_changed` の query は、任意の `query.minimizedStrategy` を受け付けます。値は `report_only` または `background_wake` のみ、既定は `report_only` です。必須の対象フィールドを検証した後、取得前に解析し、image 経路ではテンプレート読取り／復号より先に解析します。不正値は `validation_failed` を返し、取得試行もテンプレート読取り／復号も行いません。UIA/DOM 経路はこの query オプションでウィンドウを復帰してはなりません。`observe.snapshot` と既定予算の取得は `report_only` を維持します。
