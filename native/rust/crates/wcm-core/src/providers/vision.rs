@@ -350,10 +350,21 @@ fn decode_template_from_query_with_png_budget(
     query: &JsonObject,
     byte_budget: usize,
 ) -> Result<DecodedRgba, ProviderError> {
-    if let Some(b64_raw) = query.get("templateBase64").and_then(Value::as_str) {
+    if let Some(b64_value) = query.get("templateBase64") {
+        let Some(b64_raw) = b64_value.as_str() else {
+            return Err(image_input_validation_error(
+                "$.query.templateBase64",
+                "template_png_input_failed",
+                "query.templateBase64 must be a non-empty string.",
+            ));
+        };
         let trimmed = b64_raw.trim();
         if trimmed.is_empty() {
-            return Err(validation_error("query.templateBase64 must not be empty."));
+            return Err(image_input_validation_error(
+                "$.query.templateBase64",
+                "template_png_input_failed",
+                "query.templateBase64 must not be empty.",
+            ));
         }
         let payload = trimmed
             .strip_prefix("data:image/png;base64,")
@@ -362,10 +373,21 @@ fn decode_template_from_query_with_png_budget(
         return validate_template_png(&bytes, "base64", byte_budget);
     }
 
-    if let Some(path_str) = query.get("templatePath").and_then(Value::as_str) {
+    if let Some(path_value) = query.get("templatePath") {
+        let Some(path_str) = path_value.as_str() else {
+            return Err(image_input_validation_error(
+                "$.query.templatePath",
+                "template_png_input_failed",
+                "query.templatePath must be a non-empty string.",
+            ));
+        };
         let trimmed = path_str.trim();
         if trimmed.is_empty() {
-            return Err(validation_error("query.templatePath must not be empty."));
+            return Err(image_input_validation_error(
+                "$.query.templatePath",
+                "template_png_input_failed",
+                "query.templatePath must not be empty.",
+            ));
         }
         let path = Path::new(trimmed);
         let file = File::open(path).map_err(|err| {
@@ -415,7 +437,9 @@ fn decode_template_from_query_with_png_budget(
         return validate_template_png(&bytes, "file", byte_budget);
     }
 
-    Err(validation_error(
+    Err(image_input_validation_error(
+        "$.query",
+        "template_png_input_missing",
         "Image query requires either query.templateBase64 or query.templatePath.",
     ))
 }
@@ -941,6 +965,16 @@ fn image_query_validation_error(
     error
 }
 
+fn image_input_validation_error(
+    input_path: &str,
+    reason: &str,
+    message: impl Into<String>,
+) -> ProviderError {
+    let mut error = image_query_validation_error(input_path, reason, message);
+    error.payload.insert("route".to_string(), json!("image-template"));
+    error
+}
+
 fn validation_error(message: impl Into<String>) -> ProviderError {
     let msg = message.into();
     let mut payload = JsonObject::new();
@@ -997,12 +1031,11 @@ fn image_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, Provi
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        let mut error = validation_error(
+        return Err(image_input_validation_error(
+            "$.query.windowHandleHash",
+            "image_window_handle_hash_invalid",
             "Image target.resolve requires query.windowHandleHash.",
-        );
-        mark_capture_not_attempted(&mut error.payload);
-        error.payload.insert("verified".to_string(), json!(false));
-        return Err(error);
+        ));
     };
 
     let capture_options = CaptureOptions::for_visual_query(query)?;
@@ -1581,6 +1614,35 @@ mod tests {
         assert_eq!(missing.payload["templatePngReadAttempted"], json!(false));
         assert_eq!(missing.payload["templatePngValidationAttempted"], json!(false));
         assert!(!path.exists());
+
+        // Non-string templateBase64 must fail immediately at $.query.templateBase64 and must NOT fall through to templatePath.
+        let guard_path = std::env::temp_dir()
+            .join(format!("wcm-template-nofallthrough-{}.png", crate::result::trace_id()));
+        std::fs::write(&guard_path, &png).unwrap();
+        for bad_base64 in [json!(123), Value::Null, json!(true), json!([])] {
+            let non_string_conflict = json!({
+                "templateBase64": bad_base64,
+                "templatePath": guard_path.display().to_string(),
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            let err = decode_template_from_query_with_png_budget(&non_string_conflict, png.len()).unwrap_err();
+            assert_eq!(err.code, "validation_failed");
+            assert_eq!(err.payload["inputPath"], json!("$.query.templateBase64"));
+            assert_eq!(err.payload["templatePngReadAttempted"], json!(false));
+            assert_eq!(err.payload["captureAttempted"], json!(false));
+        }
+        std::fs::remove_file(&guard_path).unwrap();
+
+        for bad_path in [json!(123), Value::Null, json!("   ")] {
+            let bad_path_query = json!({ "templatePath": bad_path }).as_object().cloned().unwrap();
+            let err = decode_template_from_query_with_png_budget(&bad_path_query, png.len()).unwrap_err();
+            assert_eq!(err.code, "validation_failed");
+            assert_eq!(err.payload["inputPath"], json!("$.query.templatePath"));
+            assert_eq!(err.payload["templatePngReadAttempted"], json!(false));
+            assert_eq!(err.payload["captureAttempted"], json!(false));
+        }
     }
 
     fn assert_empty_template_mask(payload: &JsonObject) {

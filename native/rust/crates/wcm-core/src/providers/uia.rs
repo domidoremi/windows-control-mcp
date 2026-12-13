@@ -284,13 +284,61 @@ mod imp {
 
     impl<'a> UiaQuery<'a> {
         fn from_object(query: &'a JsonObject) -> Result<Self, ProviderError> {
-            let non_empty = |key: &str| {
-                query
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            let value_type_name = |value: &Value| match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
             };
+            let selector_str = |key: &str, reject_blank: bool| -> Result<Option<&'a str>, ProviderError> {
+                let Some(value) = query.get(key) else {
+                    return Ok(None);
+                };
+                let Some(raw) = value.as_str() else {
+                    let mut error = uia_error(
+                        "validation_failed",
+                        format!("UIA query.{key} must be a string when provided."),
+                        "find",
+                    );
+                    error
+                        .payload
+                        .insert("inputPath".to_string(), json!(format!("$.query.{key}")));
+                    error
+                        .payload
+                        .insert("requestedSelectorType".to_string(), json!(value_type_name(value)));
+                    error
+                        .payload
+                        .insert("degradedReason".to_string(), json!("uia_query_selector_invalid"));
+                    return Err(error);
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    if reject_blank {
+                        let mut error = uia_error(
+                            "validation_failed",
+                            format!("UIA query.{key} must be a non-empty string when provided."),
+                            "find",
+                        );
+                        error
+                            .payload
+                            .insert("inputPath".to_string(), json!(format!("$.query.{key}")));
+                        error
+                            .payload
+                            .insert("degradedReason".to_string(), json!("uia_query_selector_invalid"));
+                        return Err(error);
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(trimmed))
+            };
+            let window_handle_hash = selector_str("windowHandleHash", true)?;
+            let name = selector_str("name", false)?;
+            let automation_id = selector_str("automationId", false)?;
+            let control_type = selector_str("controlType", false)?;
+            let class_name = selector_str("className", false)?;
+            let runtime_id_hash = selector_str("runtimeIdHash", false)?;
             let index = match query.get("index") {
                 None => 0,
                 Some(value) => {
@@ -311,11 +359,9 @@ mod imp {
                         );
                         error.payload.insert("inputPath".to_string(), json!("$.query.index"));
                         error.payload.insert("requestedIndex".to_string(), value.clone());
-                        error.payload.insert("requestedIndexType".to_string(), json!(match value {
-                            Value::Null => "null", Value::Bool(_) => "boolean",
-                            Value::Number(_) => "number", Value::String(_) => "string",
-                            Value::Array(_) => "array", Value::Object(_) => "object",
-                        }));
+                        error
+                            .payload
+                            .insert("requestedIndexType".to_string(), json!(value_type_name(value)));
                         error.payload.insert("degradedReason".to_string(), json!("uia_query_index_invalid"));
                         return Err(error);
                     };
@@ -323,13 +369,13 @@ mod imp {
                 }
             };
             Ok(Self {
-                name: non_empty("name"),
+                name,
                 exact_name: false,
-                automation_id: non_empty("automationId"),
-                control_type: non_empty("controlType"),
-                class_name: non_empty("className"),
-                runtime_id_hash: non_empty("runtimeIdHash"),
-                window_handle_hash: non_empty("windowHandleHash"),
+                automation_id,
+                control_type,
+                class_name,
+                runtime_id_hash,
+                window_handle_hash,
                 index,
             })
         }
@@ -1286,6 +1332,69 @@ mod imp {
             let q = JsonObject::new();
             let err = uia_find(&q, 100).unwrap_err();
             assert_eq!(err.code, "validation_failed");
+        }
+
+        #[test]
+        fn uia_query_rejects_non_string_selectors_and_blank_window_hash_before_com_or_foreground_scan() {
+            for (key, bad_value) in [
+                ("windowHandleHash", json!(123)),
+                ("windowHandleHash", json!("")),
+                ("windowHandleHash", json!("   ")),
+                ("windowHandleHash", Value::Null),
+                ("name", json!(123)),
+                ("automationId", json!(456)),
+                ("controlType", json!(true)),
+                ("className", json!(["Edit"])),
+                ("runtimeIdHash", json!({"id": "r1"})),
+            ] {
+                let mut q = JsonObject::new();
+                q.insert("name".to_string(), json!("OK"));
+                q.insert(key.to_string(), bad_value.clone());
+                let err = uia_find(&q, 50).unwrap_err();
+                assert_eq!(err.code, "validation_failed", "{key}: {bad_value}");
+                assert_eq!(err.payload["inputPath"], json!(format!("$.query.{key}")));
+                assert_eq!(err.payload["degradedReason"], json!("uia_query_selector_invalid"));
+                for flag in [
+                    "uiaInitializationAttempted",
+                    "uiaSearchAttempted",
+                    "targetResolved",
+                    "searchComplete",
+                    "observationCompleted",
+                    "captureAttempted",
+                    "captureProduced",
+                    "dispatched",
+                    "verified",
+                    "minimizedWakeAttempted",
+                    "minimizedWakeApplied",
+                ] {
+                    assert_eq!(err.payload[flag], json!(false), "{key}/{flag}");
+                }
+                assert_eq!(err.payload["visitedNodes"], json!(0));
+                assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+                assert_eq!(err.payload.get("visualChangeObserved"), Some(&Value::Null));
+            }
+
+            // Stored targets created by element_to_target may contain empty strings for
+            // omitted optional properties and null windowHandleHash; refind_or_stale remains compatible.
+            let stored_target = json!({
+                "windowHandleHash": Value::Null,
+                "runtimeIdHash": "rid-1",
+                "automationId": "",
+                "controlType": "Button",
+                "className": "",
+                "name": "Save",
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            let action_query = target_to_action_query(&stored_target);
+            let parsed = UiaQuery::from_object(&action_query).unwrap();
+            assert_eq!(parsed.window_handle_hash, None);
+            assert_eq!(parsed.runtime_id_hash, Some("rid-1"));
+            assert_eq!(parsed.automation_id, None);
+            assert_eq!(parsed.control_type, Some("Button"));
+            assert_eq!(parsed.class_name, None);
+            assert_eq!(parsed.name, Some("Save"));
         }
 
         #[test]

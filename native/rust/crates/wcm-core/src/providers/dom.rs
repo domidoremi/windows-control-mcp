@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::providers::{ProviderError, hash_text_16};
 use crate::providers::action_evidence::{DispatchProgress, observe_action};
+use crate::providers::window::{SessionObservation, SessionSnapshot};
 use crate::result::now_ms;
 use crate::types::{JsonObject, RuntimeEnv};
 
@@ -916,41 +917,125 @@ fn select_page(env: &RuntimeEnv, query: &JsonObject) -> Result<Value, ProviderEr
             return Ok(page.clone());
         }
     }
+    let mut payload = json_err("target_not_found", "No matching CDP page target was found.");
+    payload.insert("domPageMatched".to_string(), json!(false));
+    payload.insert("degradedReason".to_string(), json!("dom_page_not_found"));
+    payload.insert("observationCompleted".to_string(), json!(false));
+    payload.insert("observationStatus".to_string(), json!("unavailable"));
     Err(ProviderError::new(
         "target_not_found",
         "No matching CDP page target was found.",
-        json_err("target_not_found", "No matching CDP page target was found."),
+        payload,
     ))
 }
 
+fn dom_match_js_preamble(selector: &str, text: &str, role: &str, binding: &str) -> String {
+    format!(
+        r#"  const sel = {sel};
+  const txt = {txt};
+  const role = {role};
+  const list = sel ? Array.from(document.querySelectorAll(sel)) : Array.from(document.querySelectorAll('*'));
+  const {binding} = list.find(el => {{
+    if (role && (el.getAttribute('role') || '').toLowerCase() !== role.toLowerCase()) return false;
+    if (txt && !(el.innerText || el.textContent || '').toLowerCase().includes(txt.toLowerCase())) return false;
+    return true;
+  }});"#,
+        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
+        txt = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
+        role = serde_json::to_string(role).unwrap_or_else(|_| "\"\"".to_string()),
+    )
+}
+
+fn mark_dom_observation(payload: &mut JsonObject) {
+    payload.insert("route".to_string(), json!("dom"));
+    payload.insert("dispatched".to_string(), json!(false));
+    payload.insert("verified".to_string(), json!(false));
+    payload.insert("visualChangeObserved".to_string(), Value::Null);
+    payload.insert("minimizedWakeAttempted".to_string(), json!(false));
+    payload.insert("minimizedWakeApplied".to_string(), json!(false));
+}
+
+fn complete_dom_find(
+    mut result: Result<JsonObject, ProviderError>,
+    observation: SessionObservation,
+) -> Result<JsonObject, ProviderError> {
+    match &mut result {
+        Ok(payload) => {
+            mark_dom_observation(payload);
+            observation.attach(payload, true);
+        }
+        Err(err) => {
+            err.payload.entry("domPageMatched".to_string()).or_insert(json!(false));
+            err.payload.entry("domEvaluateAttempted".to_string()).or_insert(json!(false));
+            err.payload.entry("domEvaluateResultReceived".to_string()).or_insert(json!(false));
+            err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
+            err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
+            mark_dom_observation(&mut err.payload);
+            observation.attach(&mut err.payload, true);
+        }
+    }
+    result
+}
+
 pub fn dom_find(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject, ProviderError> {
+    let before = SessionSnapshot::capture();
+    let result = dom_find_dispatch(env, query);
+    let observation = SessionSnapshot::capture().observation_since(before);
+    complete_dom_find(result, observation)
+}
+
+fn dom_find_validation_error(
+    input_path: &str,
+    degraded_reason: &str,
+    message: impl Into<String>,
+) -> ProviderError {
+    let message = message.into();
+    let mut payload = json_err("validation_failed", &message);
+    payload.insert("inputPath".to_string(), json!(input_path));
+    payload.insert("degradedReason".to_string(), json!(degraded_reason));
+    ProviderError::new("validation_failed", message, payload)
+}
+
+fn dom_query_optional_string<'a>(
+    query: &'a JsonObject,
+    key: &str,
+) -> Result<&'a str, ProviderError> {
+    let Some(value) = query.get(key) else {
+        return Ok("");
+    };
+    value.as_str().ok_or_else(|| {
+        dom_find_validation_error(
+            &format!("$.{key}"),
+            "dom_query_selector_invalid",
+            format!("DOM query {key} must be a string when provided."),
+        )
+    })
+}
+
+fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject, ProviderError> {
+    let selector = dom_query_optional_string(query, "selector")?;
+    let text = dom_query_optional_string(query, "text")?;
+    let role = dom_query_optional_string(query, "role")?;
+    let _page_id = dom_query_optional_string(query, "pageId")?;
+    let _page_url = dom_query_optional_string(query, "pageUrl")?;
+    let _page_title = dom_query_optional_string(query, "pageTitle")?;
+    if selector.trim().is_empty() && text.trim().is_empty() && role.trim().is_empty() {
+        return Err(dom_find_validation_error(
+            "$",
+            "dom_query_selector_missing",
+            "dom.find requires selector, text, or role.",
+        ));
+    }
     let page = select_page(env, query)?;
     let ws_url = page
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
         .ok_or_else(|| ProviderError::unavailable("CDP page missing webSocketDebuggerUrl"))?;
-    let selector = query.get("selector").and_then(Value::as_str).unwrap_or("");
-    let text = query.get("text").and_then(Value::as_str).unwrap_or("");
-    let role = query.get("role").and_then(Value::as_str).unwrap_or("");
-    if selector.is_empty() && text.is_empty() && role.is_empty() {
-        return Err(ProviderError::new(
-            "validation_failed",
-            "dom.find requires selector, text, or role.",
-            json_err("validation_failed", "dom.find requires selector, text, or role."),
-        ));
-    }
 
+    let preamble = dom_match_js_preamble(selector, text, role, "match");
     let expr = format!(
         r#"(() => {{
-  const sel = {sel};
-  const txt = {txt};
-  const role = {role};
-  const list = sel ? Array.from(document.querySelectorAll(sel)) : Array.from(document.querySelectorAll('*'));
-  const match = list.find(el => {{
-    if (role && (el.getAttribute('role') || '').toLowerCase() !== role.toLowerCase()) return false;
-    if (txt && !(el.innerText || el.textContent || '').toLowerCase().includes(txt.toLowerCase())) return false;
-    return true;
-  }});
+{preamble}
   if (!match) return null;
   const r = match.getBoundingClientRect();
   return {{
@@ -960,25 +1045,81 @@ pub fn dom_find(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject, Prov
     bounds: {{ left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }}
   }};
 }})()"#,
-        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
-        txt = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
-        role = serde_json::to_string(role).unwrap_or_else(|_| "\"\"".to_string()),
     );
     let res = ws_cdp_call(
         ws_url,
         "Runtime.evaluate",
         json!({ "expression": expr, "returnByValue": true }),
-    )?;
-    let val = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    )
+    .map_err(|mut err| {
+        err.payload.insert("domPageMatched".to_string(), json!(true));
+        err.payload.insert("domEvaluateAttempted".to_string(), json!(true));
+        err.payload.insert("domEvaluateResultReceived".to_string(), json!(false));
+        err
+    })?;
+    if let Some(exception) = res.get("exceptionDetails") {
+        let mut payload = json_err(
+            "provider_unavailable",
+            "DOM query evaluation raised a JavaScript exception.",
+        );
+        payload.insert("domPageMatched".to_string(), json!(true));
+        payload.insert("domEvaluateAttempted".to_string(), json!(true));
+        payload.insert("domEvaluateResultReceived".to_string(), json!(true));
+        payload.insert("degradedReason".to_string(), json!("dom_query_script_exception"));
+        payload.insert("providerScriptError".to_string(), exception.clone());
+        return Err(ProviderError::new(
+            "provider_unavailable",
+            "DOM query evaluation raised a JavaScript exception.",
+            payload,
+        ));
+    }
+    let Some(val) = res.get("result").and_then(|r| r.get("value")) else {
+        let mut payload = json_err(
+            "provider_unavailable",
+            "CDP Runtime.evaluate returned no value for dom.find.",
+        );
+        payload.insert("domPageMatched".to_string(), json!(true));
+        payload.insert("domEvaluateAttempted".to_string(), json!(true));
+        payload.insert("domEvaluateResultReceived".to_string(), json!(true));
+        payload.insert(
+            "degradedReason".to_string(),
+            json!("dom_query_response_invalid"),
+        );
+        return Err(ProviderError::new(
+            "provider_unavailable",
+            "CDP Runtime.evaluate returned no value for dom.find.",
+            payload,
+        ));
+    };
     if val.is_null() {
+        let mut payload = json_err("target_not_found", "No DOM element matched the query.");
+        payload.insert("domPageMatched".to_string(), json!(true));
+        payload.insert("domEvaluateAttempted".to_string(), json!(true));
+        payload.insert("domEvaluateResultReceived".to_string(), json!(true));
+        payload.insert("observationCompleted".to_string(), json!(true));
+        payload.insert("observationStatus".to_string(), json!("not_found"));
         return Err(ProviderError::new(
             "target_not_found",
             "No DOM element matched the query.",
-            json_err("target_not_found", "No DOM element matched the query."),
+            payload,
+        ));
+    }
+    if !val.is_object() {
+        let mut payload = json_err(
+            "provider_unavailable",
+            "CDP Runtime.evaluate returned a non-object value for dom.find.",
+        );
+        payload.insert("domPageMatched".to_string(), json!(true));
+        payload.insert("domEvaluateAttempted".to_string(), json!(true));
+        payload.insert("domEvaluateResultReceived".to_string(), json!(true));
+        payload.insert(
+            "degradedReason".to_string(),
+            json!("dom_query_response_invalid"),
+        );
+        return Err(ProviderError::new(
+            "provider_unavailable",
+            "CDP Runtime.evaluate returned a non-object value for dom.find.",
+            payload,
         ));
     }
 
@@ -1015,6 +1156,11 @@ pub fn dom_find(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject, Prov
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("dom"));
     out.insert("route".to_string(), json!("dom"));
+    out.insert("domPageMatched".to_string(), json!(true));
+    out.insert("domEvaluateAttempted".to_string(), json!(true));
+    out.insert("domEvaluateResultReceived".to_string(), json!(true));
+    out.insert("observationCompleted".to_string(), json!(true));
+    out.insert("observationStatus".to_string(), json!("found"));
     out.insert("target".to_string(), Value::Object(target));
     Ok(out)
 }
@@ -1053,9 +1199,19 @@ fn dom_action_dispatch(
         .and_then(Value::as_str)
         .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
     let selector = target.get("selector").and_then(Value::as_str).unwrap_or("");
+    let text = target.get("text").and_then(Value::as_str).unwrap_or("");
+    let role = target.get("role").and_then(Value::as_str).unwrap_or("");
+    if selector.is_empty() && text.is_empty() && role.is_empty() {
+        return Err(ProviderError::new(
+            "validation_failed",
+            "DOM semantic action requires a target selector, text, or role.",
+            json_err("validation_failed", "DOM semantic target query is missing."),
+        ));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
     let expr = format!(
         r#"(() => {{
-  const el = {sel} ? document.querySelector({sel}) : null;
+{preamble}
   if (!el) return {{ ok: false, reason: 'stale_target', dispatched: false }};
   const act = {act};
   if (act === 'click') {{
@@ -1080,7 +1236,6 @@ fn dom_action_dispatch(
   }}
   return {{ ok: false, reason: 'validation_failed', dispatched: false }};
 }})()"#,
-        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
         act = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string()),
         val = serde_json::to_string(value.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string()),
         dir = serde_json::to_string(direction.unwrap_or("down"))
@@ -1345,17 +1500,10 @@ fn focus_dom_keyboard_target(
             json_err("validation_failed", "DOM keyboard target query is missing."),
         ));
     }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
     let expression = format!(
         r#"(() => {{
-  const sel = {sel};
-  const txt = {txt};
-  const role = {role};
-  const list = sel ? Array.from(document.querySelectorAll(sel)) : Array.from(document.querySelectorAll('*'));
-  const el = list.find(el => {{
-    if (role && (el.getAttribute('role') || '').toLowerCase() !== role.toLowerCase()) return false;
-    if (txt && !(el.innerText || el.textContent || '').toLowerCase().includes(txt.toLowerCase())) return false;
-    return true;
-  }});
+{preamble}
   if (!el) return {{ ok: false, reason: 'stale_target', focusAttempted: false, focused: false, focusChanged: false, dispatched: false }};
   if (typeof el.focus !== 'function') return {{ ok: false, reason: 'unsupported_target', focusAttempted: false, focused: false, focusChanged: false, dispatched: false }};
   const before = document.activeElement;
@@ -1363,9 +1511,6 @@ fn focus_dom_keyboard_target(
   const focused = document.activeElement === el;
   return {{ ok: focused, reason: focused ? null : 'target_focus_failed', focusAttempted: true, focused, focusChanged: before !== document.activeElement }};
 }})()"#,
-        sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string()),
-        txt = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
-        role = serde_json::to_string(role).unwrap_or_else(|_| "\"\"".to_string()),
     );
     focus.insert("domFocusRequestAttempted".to_string(), json!(true));
     focus.insert("domFocusCallAttempted".to_string(), Value::Null);
@@ -1436,113 +1581,318 @@ fn dom_input_dispatch_inner(
     focus: &mut JsonObject,
     cleanup: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
+    let plan = DomInputPlan::parse(target, action, args)?;
     let ws_url = target
         .get("wsUrl")
         .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
         .ok_or_else(|| ProviderError::unavailable("DOM target missing wsUrl"))?;
     let mut send = |method: &'static str, params: Value| {
         dispatch.call(method, true, || ws_cdp_call(ws_url, method, params))
     };
 
-    let (cx, cy) = extract_dom_point(target, args);
-    let button = args
-        .get("button")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            if action == "rightClick" {
-                "right".to_string()
-            } else {
-                "left".to_string()
-            }
-        });
-    let cdp_button = match button.as_str() {
-        "right" => "right",
-        "middle" => "middle",
-        _ => "left",
-    };
-
-    match action {
-        "click" | "rightClick" | "doubleClick" | "longPress" | "drag" => {
-            dispatch_cdp_mouse_action(ws_url, action, args, (cx, cy), cdp_button, dispatch, cleanup)?;
+    let mut out = JsonObject::new();
+    match plan {
+        DomInputPlan::Mouse {
+            point,
+            button,
+            op,
+        } => {
+            dispatch_cdp_mouse_action(ws_url, point, button, op, dispatch, cleanup)?;
         }
-        "hover" => {
+        DomInputPlan::Hover { point: (cx, cy) } => {
             send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
         }
-        "scroll" => {
-            let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
-            let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(-120.0);
-            send(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseWheel",
-                    "x": cx,
-                    "y": cy,
-                    "deltaX": dx,
-                    "deltaY": -dy
-                }),
-            )?;
-        }
-        "typeText" => {
-            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-            if text.is_empty() {
-                return Err(ProviderError::new(
-                    "validation_failed",
-                    "typeText requires non-empty text.",
-                    json_err("validation_failed", "typeText requires non-empty text."),
-                ));
+        DomInputPlan::Scroll {
+            point: (cx, cy),
+            dx,
+            dy,
+        } => {
+            if dx == 0 && dy == 0 {
+                out.insert("noOp".to_string(), json!(true));
+                out.insert("noOpReason".to_string(), json!("zero_scroll_delta"));
+            } else {
+                let cdp_dy = (-i64::from(dy)) as f64;
+                send(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": cx,
+                        "y": cy,
+                        "deltaX": f64::from(dx),
+                        "deltaY": cdp_dy
+                    }),
+                )?;
             }
+            out.insert("deltaX".to_string(), json!(dx));
+            out.insert("deltaY".to_string(), json!(dy));
+        }
+        DomInputPlan::TypeText { text } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             dispatch.call("Input.insertText", true, || {
                 ws_cdp_call(ws_url, "Input.insertText", json!({ "text": text }))
             })?;
         }
-        "pressKey" => {
-            let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
-            if key.is_empty() {
-                return Err(ProviderError::new(
-                    "validation_failed",
-                    "pressKey requires non-empty key.",
-                    json_err("validation_failed", "pressKey requires non-empty key."),
-                ));
-            }
-            let key = cdp_key_spec(key)?;
-            let hold_ms = args.get("durationMs").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+        DomInputPlan::PressKey { key, hold_ms } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             dispatch_cdp_keyboard_keys(ws_url, std::slice::from_ref(&key), hold_ms, dispatch, cleanup)?;
         }
-        "hotkey" => {
-            let keys = extract_hotkey_list(args)?;
-            if keys.is_empty() {
-                return Err(ProviderError::new(
-                    "validation_failed",
-                    "hotkey requires keys array or combo string.",
-                    json_err("validation_failed", "hotkey requires keys."),
-                ));
-            }
-            let keys = keys.iter().map(|key| cdp_key_spec(key)).collect::<Result<Vec<_>, _>>()?;
+        DomInputPlan::Hotkey { keys } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
             dispatch_cdp_keyboard_keys(ws_url, &keys, 0, dispatch, cleanup)?;
         }
-        other => {
-            return Err(ProviderError::new(
-                "validation_failed",
-                format!("Unsupported DOM input action: {other}"),
-                json_err("validation_failed", "Unsupported DOM input action"),
-            ));
-        }
     }
 
-    let mut out = JsonObject::new();
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("dom"));
     out.insert("route".to_string(), json!("cdp-input"));
     out.insert("action".to_string(), json!(action));
     out.insert("intrusiveFallbackRequired".to_string(), json!(false));
     Ok(out)
+}
+
+#[derive(Clone, Copy)]
+enum DomMouseOperation {
+    Click { double: bool },
+    LongPress { duration_ms: u64 },
+    Drag {
+        to: (f64, f64),
+        steps: u64,
+        duration_ms: u64,
+    },
+}
+
+enum DomInputPlan {
+    Mouse {
+        point: (f64, f64),
+        button: &'static str,
+        op: DomMouseOperation,
+    },
+    Hover {
+        point: (f64, f64),
+    },
+    Scroll {
+        point: (f64, f64),
+        dx: i32,
+        dy: i32,
+    },
+    TypeText {
+        text: String,
+    },
+    PressKey {
+        key: CdpKeySpec,
+        hold_ms: u64,
+    },
+    Hotkey {
+        keys: Vec<CdpKeySpec>,
+    },
+}
+
+impl DomInputPlan {
+    fn parse(target: &JsonObject, action: &str, args: &JsonObject) -> Result<Self, ProviderError> {
+        let button = parse_dom_button(action, args)?;
+        match action {
+            "click" | "rightClick" | "doubleClick" => Ok(Self::Mouse {
+                point: extract_dom_point(target, args)?,
+                button,
+                op: DomMouseOperation::Click {
+                    double: action == "doubleClick",
+                },
+            }),
+            "longPress" => Ok(Self::Mouse {
+                point: extract_dom_point(target, args)?,
+                button,
+                op: DomMouseOperation::LongPress {
+                    duration_ms: dom_integer_arg(args, "durationMs", 500, 0..=10_000)? as u64,
+                },
+            }),
+            "drag" => {
+                let point = extract_dom_point(target, args)?;
+                let to_x = dom_required_i32_coord(
+                    args,
+                    "toX",
+                    "DOM drag requires integer toX and toY within i32 bounds.",
+                )?;
+                let to_y = dom_required_i32_coord(
+                    args,
+                    "toY",
+                    "DOM drag requires integer toX and toY within i32 bounds.",
+                )?;
+                let steps = dom_integer_arg(args, "steps", 10, 1..=200)? as u64;
+                let duration_ms = dom_integer_arg(args, "durationMs", 150, 0..=10_000)? as u64;
+                Ok(Self::Mouse {
+                    point,
+                    button,
+                    op: DomMouseOperation::Drag {
+                        to: (f64::from(to_x), f64::from(to_y)),
+                        steps,
+                        duration_ms,
+                    },
+                })
+            }
+            "hover" => Ok(Self::Hover {
+                point: extract_dom_point(target, args)?,
+            }),
+            "scroll" => Ok(Self::Scroll {
+                point: extract_dom_point(target, args)?,
+                dx: dom_integer_arg(
+                    args,
+                    "deltaX",
+                    0,
+                    i64::from(i32::MIN)..=i64::from(i32::MAX),
+                )? as i32,
+                dy: dom_integer_arg(
+                    args,
+                    "deltaY",
+                    -120,
+                    i64::from(i32::MIN)..=i64::from(i32::MAX),
+                )? as i32,
+            }),
+            "typeText" => {
+                let Some(text) = args.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                else {
+                    return Err(dom_input_validation_err(
+                        "$.text",
+                        "typeText requires non-empty text.",
+                    ));
+                };
+                Ok(Self::TypeText {
+                    text: text.to_string(),
+                })
+            }
+            "pressKey" => {
+                let Some(raw_key) = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(dom_input_validation_err(
+                        "$.key",
+                        "pressKey requires non-empty key.",
+                    ));
+                };
+                let key = cdp_key_spec(raw_key).map_err(|mut err| {
+                    err.payload
+                        .entry("inputPath".to_string())
+                        .or_insert(json!("$.key"));
+                    err
+                })?;
+                let hold_ms = dom_integer_arg(args, "durationMs", 0, 0..=10_000)? as u64;
+                Ok(Self::PressKey { key, hold_ms })
+            }
+            "hotkey" => {
+                let hotkey_path = if args.contains_key("keys") {
+                    "$.keys"
+                } else {
+                    "$.combo"
+                };
+                let keys = extract_hotkey_list(args).map_err(|mut err| {
+                    err.payload
+                        .entry("inputPath".to_string())
+                        .or_insert(json!(hotkey_path));
+                    err
+                })?;
+                if keys.is_empty() {
+                    return Err(dom_input_validation_err(
+                        hotkey_path,
+                        "hotkey requires keys array or combo string.",
+                    ));
+                }
+                let keys = keys
+                    .iter()
+                    .map(|key| {
+                        cdp_key_spec(key).map_err(|mut err| {
+                            err.payload
+                                .entry("inputPath".to_string())
+                                .or_insert(json!(hotkey_path));
+                            err
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::Hotkey { keys })
+            }
+            other => Err(dom_input_validation_err(
+                "$.action",
+                format!("Unsupported DOM input action: {other}"),
+            )),
+        }
+    }
+}
+
+fn dom_input_validation_err(input_path: &str, message: impl Into<String>) -> ProviderError {
+    let message = message.into();
+    let mut payload = json_err("validation_failed", &message);
+    payload.insert("inputPath".to_string(), json!(input_path));
+    ProviderError::new("validation_failed", message, payload)
+}
+
+fn dom_integer_value(value: &Value, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
+    let number = value.as_f64()?;
+    (number.is_finite()
+        && number.fract() == 0.0
+        && (*range.start() as f64..=*range.end() as f64).contains(&number))
+    .then_some(number as i64)
+}
+
+fn dom_integer_arg(
+    args: &JsonObject,
+    name: &str,
+    default: i64,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<i64, ProviderError> {
+    let Some(value) = args.get(name) else {
+        return Ok(default);
+    };
+    let path = format!("$.{name}");
+    dom_integer_value(value, range.clone()).ok_or_else(|| {
+        dom_input_validation_err(
+            &path,
+            format!(
+                "DOM input {name} must be an integer between {} and {}.",
+                range.start(),
+                range.end()
+            ),
+        )
+    })
+}
+
+fn dom_required_i32_coord(
+    args: &JsonObject,
+    name: &str,
+    message: &str,
+) -> Result<i32, ProviderError> {
+    let path = format!("$.{name}");
+    args.get(name)
+        .and_then(|value| dom_integer_value(value, i64::from(i32::MIN)..=i64::from(i32::MAX)))
+        .map(|value| value as i32)
+        .ok_or_else(|| dom_input_validation_err(&path, message))
+}
+
+fn parse_dom_button(action: &str, args: &JsonObject) -> Result<&'static str, ProviderError> {
+    match args.get("button") {
+        None => Ok(if action == "rightClick" {
+            "right"
+        } else {
+            "left"
+        }),
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok("left"),
+            "right" => Ok("right"),
+            "middle" => Ok("middle"),
+            _ => Err(dom_input_validation_err(
+                "$.button",
+                "DOM input button must be left, right, or middle.",
+            )),
+        },
+        Some(_) => Err(dom_input_validation_err(
+            "$.button",
+            "DOM input button must be left, right, or middle.",
+        )),
+    }
 }
 
 struct CdpMouseRelease {
@@ -1554,10 +1904,9 @@ struct CdpMouseRelease {
 /// Cleanup releases this action's button only, without repairing the original error.
 fn dispatch_cdp_mouse_action(
     ws_url: &str,
-    action: &str,
-    args: &JsonObject,
     (cx, cy): (f64, f64),
     button: &str,
+    op: DomMouseOperation,
     dispatch: &mut DispatchProgress,
     cleanup: &mut JsonObject,
 ) -> Result<(), ProviderError> {
@@ -1607,32 +1956,35 @@ fn dispatch_cdp_mouse_action(
         };
         (|| {
             send("mouseMoved", cx, cy, 0)?;
-            let click_count = if action == "doubleClick" { 2 } else { 1 };
+            let click_count = match op {
+                DomMouseOperation::Click { double: true } => 2,
+                _ => 1,
+            };
             for count in 1..=click_count {
                 send("mousePressed", cx, cy, count)?;
-                let (to_x, to_y) = if action == "drag" {
-                    let to_x = args.get("toX").and_then(Value::as_f64).unwrap_or(cx);
-                    let to_y = args.get("toY").and_then(Value::as_f64).unwrap_or(cy);
-                    let steps = args.get("steps").and_then(Value::as_u64)
-                        .unwrap_or(10).clamp(1, 100);
-                    let duration_ms = args.get("durationMs").and_then(Value::as_u64)
-                        .unwrap_or(150).min(10_000);
-                    let step_delay = duration_ms / steps;
-                    for step in 1..=steps {
-                        let t = step as f64 / steps as f64;
-                        if step_delay > 0 {
-                            std::thread::sleep(Duration::from_millis(step_delay));
+                let (to_x, to_y) = match op {
+                    DomMouseOperation::Drag {
+                        to: (to_x, to_y),
+                        steps,
+                        duration_ms,
+                    } => {
+                        let step_delay = duration_ms / steps;
+                        for step in 1..=steps {
+                            let t = step as f64 / steps as f64;
+                            if step_delay > 0 {
+                                std::thread::sleep(Duration::from_millis(step_delay));
+                            }
+                            send("mouseMoved", cx + (to_x - cx) * t, cy + (to_y - cy) * t, 0)?;
                         }
-                        send("mouseMoved", cx + (to_x - cx) * t, cy + (to_y - cy) * t, 0)?;
+                        (to_x, to_y)
                     }
-                    (to_x, to_y)
-                } else {
-                    if action == "longPress" {
-                        let duration_ms = args.get("durationMs").and_then(Value::as_u64)
-                            .unwrap_or(500).clamp(10, 10_000);
-                        std::thread::sleep(Duration::from_millis(duration_ms));
+                    DomMouseOperation::LongPress { duration_ms } => {
+                        if duration_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(duration_ms));
+                        }
+                        (cx, cy)
                     }
-                    (cx, cy)
+                    DomMouseOperation::Click { .. } => (cx, cy),
                 };
                 send("mouseReleased", to_x, to_y, count)?;
             }
@@ -1773,21 +2125,22 @@ fn dispatch_cdp_keyboard_keys(
     result
 }
 
-fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> (f64, f64) {
-    if let (Some(x), Some(y)) = (
-        args.get("x").and_then(Value::as_f64),
-        args.get("y").and_then(Value::as_f64),
-    ) {
-        return (x, y);
+fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> Result<(f64, f64), ProviderError> {
+    if args.contains_key("x") || args.contains_key("y") {
+        let message =
+            "DOM input pointer action requires integer x and y within i32 bounds when coordinates are provided.";
+        let x = dom_required_i32_coord(args, "x", message)?;
+        let y = dom_required_i32_coord(args, "y", message)?;
+        return Ok((f64::from(x), f64::from(y)));
     }
     if let Some(bounds) = target.get("bounds").and_then(Value::as_object) {
         let left = bounds.get("left").and_then(Value::as_f64).unwrap_or(0.0);
         let top = bounds.get("top").and_then(Value::as_f64).unwrap_or(0.0);
         let w = bounds.get("width").and_then(Value::as_f64).unwrap_or(0.0);
         let h = bounds.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-        return (left + w / 2.0, top + h / 2.0);
+        return Ok((left + w / 2.0, top + h / 2.0));
     }
-    (0.0, 0.0)
+    Ok((0.0, 0.0))
 }
 
 struct CdpKeySpec {
@@ -3356,9 +3709,12 @@ mod tests {
             }))]);
             let runtime = crate::runtime::Runtime::new(env.clone());
             runtime.set_target("fixture", mock.target.clone());
-            let result = runtime.run_tool(tool, &json!({
-                "targetId": "fixture", "direction": "left", "value": "fixture"
-            }));
+            let args = match tool {
+                "action.click" => json!({ "targetId": "fixture" }),
+                "action.scroll" => json!({ "targetId": "fixture", "direction": "left" }),
+                _ => json!({ "targetId": "fixture", "value": "fixture" }),
+            };
+            let result = runtime.run_tool(tool, &args);
             let requests = mock.finish();
             assert_eq!(requests.len(), 1, "{tool}: {result:?}");
             assert_eq!(result["ok"], json!(true), "{tool}: {result:?}");
@@ -3724,10 +4080,11 @@ mod tests {
             let mock = MockCdp::start(vec![None]);
             let runtime = crate::runtime::Runtime::new(env.clone());
             runtime.set_target("fixture", mock.target.clone());
-            let args = if tool == "screenshot.capture" {
-                json!({ "targetId": "fixture", "includePixels": false })
-            } else {
-                json!({ "targetId": "fixture", "direction": "left", "value": "fixture" })
+            let args = match tool {
+                "screenshot.capture" => json!({ "targetId": "fixture", "includePixels": false }),
+                "action.click" => json!({ "targetId": "fixture" }),
+                "action.scroll" => json!({ "targetId": "fixture", "direction": "left" }),
+                _ => json!({ "targetId": "fixture", "value": "fixture" }),
             };
             let result = runtime.run_tool(tool, &args);
             results.push((tool, result, mock.finish()));
@@ -4316,5 +4673,464 @@ mod tests {
         assert_eq!(discovered[0].get("browser"), Some(&json!("Chrome/132.0")));
         assert_eq!(discovered[0].get("targetCount"), Some(&json!(1)));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dom_action_preserves_selector_text_and_role_filters_and_rejects_empty_target_query() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let empty_target = json!({
+            "route": "dom",
+            "selector": "",
+            "text": "",
+            "role": "",
+            "wsUrl": format!("ws://{addr}/page/fixture")
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let err = dom_action(&empty_target, "click", None, None, 1).unwrap_err();
+        assert_eq!(err.code, "validation_failed");
+        assert_eq!(err.payload["dispatched"], json!(false));
+        assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"));
+        assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(0));
+        assert_eq!(err.payload["partialDispatchPossible"], json!(false));
+        assert_eq!(err.payload["verified"], json!(false));
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        for (selector, text, role, action, value) in [
+            ("", "保存更改", "", "click", None),
+            ("", "", "BuTtOn", "scroll", None),
+            ("button.item", "确认 \"OK\"", "menuitem", "setValue", Some("updated")),
+        ] {
+            let mut mock = MockCdp::start(vec![Some(json!({
+                "result": { "value": { "ok": true, "dispatched": true } }
+            }))]);
+            mock.target.insert("selector".to_string(), json!(selector));
+            mock.target.insert("text".to_string(), json!(text));
+            mock.target.insert("role".to_string(), json!(role));
+            let payload = dom_action(&mock.target, action, value, Some("down"), 2).unwrap();
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], json!("Runtime.evaluate"));
+            let expression = requests[0]["params"]["expression"].as_str().unwrap();
+            assert!(!expression.contains("document.querySelector("));
+            assert!(expression.contains(&format!(
+                "const sel = {}",
+                serde_json::to_string(selector).unwrap()
+            )));
+            assert!(expression.contains(&format!(
+                "const txt = {}",
+                serde_json::to_string(text).unwrap()
+            )));
+            assert!(expression.contains(&format!(
+                "const role = {}",
+                serde_json::to_string(role).unwrap()
+            )));
+            assert!(expression.contains("document.querySelectorAll('*')"));
+            assert!(expression.contains("role.toLowerCase()"));
+            assert!(expression.contains("includes(txt.toLowerCase())"));
+            assert_eq!(payload["route"], json!("dom-script"));
+            assert_eq!(payload["dispatched"], json!(true));
+            assert_eq!(payload["dispatchStage"], json!("acknowledged"));
+            assert_eq!(payload["verified"], json!(false));
+            assert_eq!(payload["minimizedWakeAttempted"], json!(false));
+        }
+    }
+
+    #[test]
+    fn dom_find_validates_before_network_and_separates_script_exception_from_not_found() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut unhit_env = RuntimeEnv::new();
+        unhit_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            format!("http://{addr}"),
+        );
+        let invalid_empty = dom_find(&unhit_env, &JsonObject::new()).unwrap_err();
+        assert_eq!(invalid_empty.code, "validation_failed");
+        assert_eq!(invalid_empty.payload["route"], json!("dom"));
+        assert_eq!(invalid_empty.payload["domPageMatched"], json!(false));
+        assert_eq!(invalid_empty.payload["domEvaluateAttempted"], json!(false));
+        assert_eq!(invalid_empty.payload["domEvaluateResultReceived"], json!(false));
+        assert_eq!(invalid_empty.payload["observationCompleted"], json!(false));
+        assert_eq!(invalid_empty.payload["observationStatus"], json!("unavailable"));
+        assert_eq!(invalid_empty.payload["dispatched"], json!(false));
+        assert_eq!(invalid_empty.payload["verified"], json!(false));
+        assert_eq!(invalid_empty.payload["visualChangeObserved"], Value::Null);
+        assert_eq!(invalid_empty.payload["minimizedWakeAttempted"], json!(false));
+        assert_eq!(invalid_empty.payload["minimizedWakeApplied"], json!(false));
+        assert!(invalid_empty.payload.contains_key("foregroundPreserved"));
+        assert!(invalid_empty.payload.contains_key("cursorPreserved"));
+        assert!(invalid_empty.payload.contains_key("backgroundSafe"));
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        for (bad_key, bad_val) in [
+            ("selector", json!(99)),
+            ("text", json!(false)),
+            ("role", json!(["button"])),
+            ("pageId", json!(123)),
+            ("pageUrl", Value::Null),
+            ("pageTitle", json!({})),
+        ] {
+            let mut bad_query = json!({ "text": "Delete" }).as_object().cloned().unwrap();
+            bad_query.insert(bad_key.to_string(), bad_val.clone());
+            let rejected = dom_find(&unhit_env, &bad_query).unwrap_err();
+            assert_eq!(rejected.code, "validation_failed", "{bad_key}: {bad_val}");
+            assert_eq!(rejected.payload["inputPath"], json!(format!("$.{bad_key}")));
+            assert_eq!(rejected.payload["degradedReason"], json!("dom_query_selector_invalid"));
+            assert_eq!(rejected.payload["domPageMatched"], json!(false));
+            assert_eq!(rejected.payload["domEvaluateAttempted"], json!(false));
+            assert_eq!(rejected.payload["domEvaluateResultReceived"], json!(false));
+            assert_eq!(rejected.payload["dispatched"], json!(false));
+            assert_eq!(rejected.payload["verified"], json!(false));
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        drop(listener);
+
+        // Missing page in /json/list must not report completed content absence.
+        let page_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let page_port = page_listener.local_addr().unwrap().port();
+        let page_server = thread::spawn(move || {
+            let (mut stream, _) = page_listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]")
+                .unwrap();
+        });
+        let mut no_page_env = RuntimeEnv::new();
+        no_page_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            format!("http://127.0.0.1:{page_port}"),
+        );
+        let no_page_err = dom_find(&no_page_env, json!({ "selector": "#btn" }).as_object().unwrap()).unwrap_err();
+        page_server.join().unwrap();
+        assert_eq!(no_page_err.code, "target_not_found");
+        assert_eq!(no_page_err.payload["domPageMatched"], json!(false));
+        assert_eq!(no_page_err.payload["domEvaluateAttempted"], json!(false));
+        assert_eq!(no_page_err.payload["domEvaluateResultReceived"], json!(false));
+        assert_eq!(no_page_err.payload["degradedReason"], json!("dom_page_not_found"));
+        assert_eq!(no_page_err.payload["observationCompleted"], json!(false));
+        assert_eq!(no_page_err.payload["observationStatus"], json!("unavailable"));
+
+        //Runtime.evaluate exceptionDetails (e.g. invalid CSS selector) must not masquerade as target_not_found.
+        let mock_exc = MockCdp::start(vec![Some(json!({
+            "exceptionDetails": {
+                "text": "Uncaught DOMException: Failed to execute 'querySelectorAll' on 'Document': '[invalid' is not a valid selector."
+            }
+        }))]);
+        let mut ws_env = RuntimeEnv::new();
+        ws_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            mock_exc.target["wsUrl"].as_str().unwrap().to_string(),
+        );
+        let exc_err = dom_find(&ws_env, json!({ "selector": "[invalid" }).as_object().unwrap()).unwrap_err();
+        let exc_requests = mock_exc.finish();
+        assert_eq!(exc_requests.len(), 1);
+        assert_eq!(exc_err.code, "provider_unavailable");
+        assert_eq!(exc_err.payload["degradedReason"], json!("dom_query_script_exception"));
+        assert_eq!(exc_err.payload["domPageMatched"], json!(true));
+        assert_eq!(exc_err.payload["domEvaluateAttempted"], json!(true));
+        assert_eq!(exc_err.payload["domEvaluateResultReceived"], json!(true));
+        assert_eq!(exc_err.payload["observationCompleted"], json!(false));
+        assert_eq!(exc_err.payload["observationStatus"], json!("unavailable"));
+        assert_eq!(exc_err.payload["dispatched"], json!(false));
+        assert_eq!(exc_err.payload["verified"], json!(false));
+        assert!(exc_err.payload["providerScriptError"]["text"].as_str().unwrap().contains("querySelectorAll"));
+
+        // Malformed CDP responses missing result.value must not masquerade as target_not_found.
+        let mock_malformed = MockCdp::start(vec![Some(json!({ "result": { "type": "undefined" } }))]);
+        let mut malformed_env = RuntimeEnv::new();
+        malformed_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            mock_malformed.target["wsUrl"].as_str().unwrap().to_string(),
+        );
+        let malformed_err = dom_find(&malformed_env, json!({ "selector": "#btn" }).as_object().unwrap()).unwrap_err();
+        let malformed_requests = mock_malformed.finish();
+        assert_eq!(malformed_requests.len(), 1);
+        assert_eq!(malformed_err.code, "provider_unavailable");
+        assert_eq!(malformed_err.payload["degradedReason"], json!("dom_query_response_invalid"));
+        assert_eq!(malformed_err.payload["domPageMatched"], json!(true));
+        assert_eq!(malformed_err.payload["domEvaluateAttempted"], json!(true));
+        assert_eq!(malformed_err.payload["domEvaluateResultReceived"], json!(true));
+        assert_eq!(malformed_err.payload["observationCompleted"], json!(false));
+        assert_eq!(malformed_err.payload["observationStatus"], json!("unavailable"));
+
+        // Completed null evaluation reports target_not_found with completed not_found observation.
+        let mock_miss = MockCdp::start(vec![Some(json!({
+            "result": { "type": "object", "subtype": "null", "value": null }
+        }))]);
+        let mut miss_env = RuntimeEnv::new();
+        miss_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            mock_miss.target["wsUrl"].as_str().unwrap().to_string(),
+        );
+        let miss_err = dom_find(&miss_env, json!({ "text": "missing", "role": "button" }).as_object().unwrap()).unwrap_err();
+        let miss_requests = mock_miss.finish();
+        assert_eq!(miss_requests.len(), 1);
+        assert_eq!(miss_err.code, "target_not_found");
+        assert_eq!(miss_err.payload["domPageMatched"], json!(true));
+        assert_eq!(miss_err.payload["domEvaluateAttempted"], json!(true));
+        assert_eq!(miss_err.payload["domEvaluateResultReceived"], json!(true));
+        assert_eq!(miss_err.payload["observationCompleted"], json!(true));
+        assert_eq!(miss_err.payload["observationStatus"], json!("not_found"));
+        assert_eq!(miss_err.payload["dispatched"], json!(false));
+        assert_eq!(miss_err.payload["verified"], json!(false));
+
+        // Found match propagates session and observation evidence through Runtime::run_tool.
+        let root = std::env::temp_dir().join(format!("wcm-dom-find-{}", crate::result::trace_id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("screenshots")).unwrap();
+        let mock_hit = MockCdp::start(vec![Some(json!({
+            "result": {
+                "value": {
+                    "tagName": "BUTTON",
+                    "text": "提交",
+                    "role": "button",
+                    "bounds": { "left": 12, "top": 24, "width": 80, "height": 32 }
+                }
+            }
+        }))]);
+        let mut runtime_env = RuntimeEnv::new();
+        runtime_env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(), root.display().to_string());
+        runtime_env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".to_string(), "1".to_string());
+        runtime_env.insert(
+            "WINDOWS_CONTROL_MCP_DOM_CDP_URL".to_string(),
+            mock_hit.target["wsUrl"].as_str().unwrap().to_string(),
+        );
+        let runtime = crate::runtime::Runtime::new(runtime_env);
+        let resolved = runtime.run_tool(
+            "target.resolve",
+            &json!({ "kind": "dom", "query": { "text": "提交", "role": "button" }, "timeoutMs": 600 }),
+        );
+        let hit_requests = mock_hit.finish();
+        std::fs::remove_dir(root.join("screenshots")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(hit_requests.len(), 1);
+        assert_eq!(resolved["ok"], json!(true));
+        for section in ["data", "evidence"] {
+            assert_eq!(resolved[section]["domPageMatched"], json!(true));
+            assert_eq!(resolved[section]["domEvaluateAttempted"], json!(true));
+            assert_eq!(resolved[section]["domEvaluateResultReceived"], json!(true));
+            assert_eq!(resolved[section]["observationCompleted"], json!(true));
+            assert_eq!(resolved[section]["observationStatus"], json!("found"));
+            assert_eq!(resolved[section]["dispatched"], json!(false));
+            assert_eq!(resolved[section]["verified"], json!(false));
+            assert_eq!(resolved[section]["visualChangeObserved"], Value::Null);
+            assert_eq!(resolved[section]["minimizedWakeAttempted"], json!(false));
+            assert_eq!(resolved[section]["minimizedWakeApplied"], json!(false));
+            assert!(resolved[section].get("foregroundPreserved").is_some());
+            assert!(resolved[section].get("cursorPreserved").is_some());
+            assert!(resolved[section].get("backgroundSafe").is_some());
+            assert_eq!(resolved[section]["timeoutMs"], json!(600));
+            assert_eq!(resolved[section]["timeoutScope"], json!("not_applied"));
+        }
+        assert_eq!(resolved["data"]["target"]["selector"], json!(""));
+        assert_eq!(resolved["data"]["target"]["text"], json!("提交"));
+        assert_eq!(resolved["data"]["target"]["role"], json!("button"));
+
+        let mut direct_env = RuntimeEnv::new();
+        direct_env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".to_string(), "1".to_string());
+        let direct_rt = crate::runtime::Runtime::new(direct_env);
+        let unknown_direct = direct_rt.run_tool(
+            "dom.find",
+            &json!({ "selector": "#submit", "unexpected": 1 }),
+        );
+        assert_eq!(unknown_direct["ok"], json!(false));
+        assert_eq!(unknown_direct["error"]["code"], json!("validation_failed"));
+        assert_eq!(unknown_direct["evidence"]["inputPath"], json!("$.unexpected"));
+        assert_eq!(unknown_direct["evidence"]["domPageMatched"], json!(false));
+        assert_eq!(unknown_direct["evidence"]["domEvaluateAttempted"], json!(false));
+        assert_eq!(unknown_direct["evidence"]["domEvaluateResultReceived"], json!(false));
+        assert_eq!(unknown_direct["evidence"]["dispatched"], json!(false));
+        assert_eq!(unknown_direct["evidence"]["verified"], json!(false));
+
+        let bad_direct_page = direct_rt.run_tool(
+            "dom.find",
+            &json!({ "selector": "#submit", "pageId": 123 }),
+        );
+        assert_eq!(bad_direct_page["error"]["code"], json!("validation_failed"));
+        assert_eq!(bad_direct_page["evidence"]["inputPath"], json!("$.pageId"));
+
+        let bad_resolve_page = direct_rt.run_tool(
+            "target.resolve",
+            &json!({ "kind": "dom", "query": { "selector": "#submit", "pageId": 123 } }),
+        );
+        assert_eq!(bad_resolve_page["error"]["code"], json!("validation_failed"));
+        assert_eq!(bad_resolve_page["evidence"]["inputPath"], json!("$.query.pageId"));
+        assert_eq!(bad_resolve_page["evidence"]["domPageMatched"], json!(false));
+        assert_eq!(bad_resolve_page["evidence"]["dispatched"], json!(false));
+        assert_eq!(bad_resolve_page["evidence"]["verified"], json!(false));
+
+        let changed_session = complete_dom_find(
+            Ok(json!({ "ok": true, "provider": "dom" }).as_object().unwrap().clone()),
+            SessionObservation {
+                foreground_preserved: Some(true),
+                cursor_preserved: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(changed_session["backgroundSafe"], json!(false));
+        assert_eq!(
+            changed_session["sessionObservationReason"],
+            json!("user_session_changed_during_operation")
+        );
+        assert_eq!(
+            changed_session["degradedReason"],
+            json!("user_session_changed_during_operation")
+        );
+    }
+
+    #[test]
+    fn cdp_input_validates_explicit_coordinates_buttons_drag_scroll_and_timing_before_socket() {
+        let mut bounded_target = MockCdp::start(Vec::new());
+        bounded_target
+            .target
+            .insert("bounds".to_string(), json!({ "left": 100, "top": 200, "width": 40, "height": 20 }));
+        let target_template = bounded_target.target.clone();
+        assert!(bounded_target.finish().is_empty());
+
+        for (action, args, expected_path) in [
+            ("click", json!({ "x": 10 }), "$.y"),
+            ("click", json!({ "y": 20 }), "$.x"),
+            ("hover", json!({ "x": 1.5, "y": 2 }), "$.x"),
+            ("scroll", json!({ "x": 10, "y": "20" }), "$.y"),
+            ("click", json!({ "x": i64::from(i32::MAX) + 1, "y": 0 }), "$.x"),
+            ("click", json!({ "button": "primary" }), "$.button"),
+            ("rightClick", json!({ "button": null }), "$.button"),
+            ("hover", json!({ "button": 1 }), "$.button"),
+            ("drag", json!({ "x": 10, "y": 20 }), "$.toX"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30 }), "$.toY"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30.5, "toY": 40 }), "$.toX"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30, "toY": 40, "steps": 0 }), "$.steps"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30, "toY": 40, "steps": 201 }), "$.steps"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30, "toY": 40, "steps": 2.5 }), "$.steps"),
+            ("drag", json!({ "x": 10, "y": 20, "toX": 30, "toY": 40, "durationMs": -1 }), "$.durationMs"),
+            ("longPress", json!({ "x": 10, "y": 20, "durationMs": 10001 }), "$.durationMs"),
+            ("longPress", json!({ "x": 10, "y": 20, "durationMs": 10.5 }), "$.durationMs"),
+            ("pressKey", json!({ "key": "Enter", "durationMs": "10" }), "$.durationMs"),
+            ("pressKey", json!({ "key": "Enter", "durationMs": -5 }), "$.durationMs"),
+            ("scroll", json!({ "deltaX": 0.5 }), "$.deltaX"),
+            ("scroll", json!({ "deltaY": "-120" }), "$.deltaY"),
+            ("typeText", json!({ "text": 123 }), "$.text"),
+            ("unsupportedAction", json!({}), "$.action"),
+        ] {
+            let mut mock = MockCdp::start(Vec::new());
+            mock.target.insert("bounds".to_string(), target_template["bounds"].clone());
+            let err = dom_input_dispatch(&mock.target, action, args.as_object().unwrap()).unwrap_err();
+            let requests = mock.finish();
+            assert!(requests.is_empty(), "{action}/{args}: {requests:?}");
+            assert_eq!(err.code, "validation_failed", "{action}/{args}");
+            assert_eq!(err.payload["inputPath"], json!(expected_path), "{action}/{args}");
+            assert_eq!(err.payload["dispatched"], json!(false), "{action}/{args}");
+            assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"), "{action}/{args}");
+            assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(0), "{action}/{args}");
+            assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(0), "{action}/{args}");
+            assert_eq!(err.payload["partialDispatchPossible"], json!(false), "{action}/{args}");
+            assert_eq!(err.payload["verified"], json!(false), "{action}/{args}");
+            if action == "pressKey" {
+                assert_eq!(err.payload["domFocusRequestAttempted"], json!(false));
+                assert_eq!(err.payload["domFocusCallAttempted"], json!(false));
+            }
+            if matches!(action, "click" | "rightClick" | "longPress" | "drag" | "pressKey") {
+                assert_eq!(err.payload["cleanupAttempted"], json!(false));
+                assert_eq!(err.payload["pendingReleaseCount"], json!(0));
+            }
+        }
+
+        // Valid steps in 101..=200 and integral JSON floats must not be truncated at 100.
+        let mock = MockCdp::start(vec![Some(json!({})); 153]);
+        let drag = dom_input_dispatch(
+            &mock.target,
+            "drag",
+            json!({
+                "x": 10.0, "y": 20.0, "toX": 160.0, "toY": 170.0,
+                "button": "  MiDdLe ", "steps": 150.0, "durationMs": 0.0,
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let drag_requests = mock.finish();
+        assert_eq!(drag_requests.len(), 153);
+        assert_eq!(drag_requests[1]["params"]["button"], json!("middle"));
+        assert_eq!(drag_requests[1]["params"]["buttons"], json!(4));
+        assert_eq!(drag_requests[151]["params"]["x"], json!(160.0));
+        assert_eq!(drag_requests[151]["params"]["y"], json!(170.0));
+        assert_eq!(drag["dispatchPrimitiveAcknowledgements"], json!(153));
+        assert_eq!(drag["dispatched"], json!(true));
+        assert_eq!(drag["verified"], json!(false));
+
+        // Non-zero scroll preserves integral floats; zero scroll is a non-dispatched no-op.
+        let mock = MockCdp::start(vec![Some(json!({}))]);
+        let wheel = dom_input_dispatch(
+            &mock.target,
+            "scroll",
+            json!({ "x": 12.0, "y": 34.0, "deltaX": -15.0, "deltaY": 120.0 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let wheel_requests = mock.finish();
+        assert_eq!(wheel_requests.len(), 1);
+        assert_eq!(
+            wheel_requests[0]["params"],
+            json!({ "type": "mouseWheel", "x": 12.0, "y": 34.0, "deltaX": -15.0, "deltaY": -120.0 })
+        );
+        assert_eq!(wheel["dispatched"], json!(true));
+        assert_eq!(wheel["deltaX"], json!(-15));
+        assert_eq!(wheel["deltaY"], json!(120));
+        assert_eq!(wheel["verified"], json!(false));
+
+        for zero_args in [
+            json!({ "deltaY": 0 }),
+            json!({ "deltaX": 0, "deltaY": 0 }),
+            json!({ "deltaX": 0.0, "deltaY": 0.0 }),
+        ] {
+            let mock = MockCdp::start(Vec::new());
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("dom-scroll", mock.target.clone());
+            let mut call_args = zero_args.as_object().cloned().unwrap();
+            call_args.insert("targetId".to_string(), json!("dom-scroll"));
+            call_args.insert("action".to_string(), json!("scroll"));
+            let result = runtime.run_tool("action.interact", &Value::Object(call_args));
+            let requests = mock.finish();
+            assert!(requests.is_empty(), "{zero_args}");
+            assert_eq!(result["ok"], json!(true), "{result:?}");
+            for section in ["data", "evidence"] {
+                assert_eq!(result[section]["route"], json!("cdp-input"));
+                assert_eq!(result[section]["dispatched"], json!(false));
+                assert_eq!(result[section]["dispatchStage"], json!("before_dispatch"));
+                assert_eq!(result[section]["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(result[section]["dispatchPrimitiveAcknowledgements"], json!(0));
+                assert_eq!(result[section]["noOp"], json!(true));
+                assert_eq!(result[section]["noOpReason"], json!("zero_scroll_delta"));
+                assert_eq!(result[section]["deltaX"], json!(0));
+                assert_eq!(result[section]["deltaY"], json!(0));
+                assert_eq!(result[section]["verificationMethod"], json!("none"));
+                assert_eq!(result[section]["verified"], json!(false));
+            }
+        }
+
+        // Runtime pre-dispatch DOM validation failure reports an accurate non-dispatched repair hint.
+        let mock = MockCdp::start(Vec::new());
+        let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+        runtime.set_target("dom-invalid", mock.target.clone());
+        let rejected = runtime.run_tool(
+            "action.interact",
+            &json!({ "targetId": "dom-invalid", "action": "drag", "x": 10, "y": 20, "toX": 30, "toY": 40, "steps": 0 }),
+        );
+        assert!(mock.finish().is_empty());
+        assert_eq!(rejected["ok"], json!(false));
+        assert_eq!(rejected["error"]["code"], json!("validation_failed"));
+        let hint = rejected["error"]["nextAction"].as_str().unwrap();
+        assert!(hint.contains("no CDP command was dispatched"), "{hint}");
+        assert_eq!(rejected["evidence"]["inputPath"], json!("$.steps"));
+        assert_eq!(rejected["evidence"]["dispatched"], json!(false));
+        assert_eq!(rejected["evidence"]["partialDispatchPossible"], json!(false));
+        assert_eq!(rejected["evidence"]["verified"], json!(false));
     }
 }
