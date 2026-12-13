@@ -779,6 +779,30 @@ mod imp {
         );
     }
 
+    fn capture_preflight_error(reason: &str, message: &str) -> ProviderError {
+        let mut error = ProviderError::unavailable(message);
+        mark_capture_not_attempted(&mut error.payload);
+        error.payload.insert("degradedReason".to_string(), json!(reason));
+        error
+    }
+
+    fn capture_bounds(hwnd: HWND) -> Result<NormalizedBounds, ProviderError> {
+        let rect = dpi::dwm_extended_frame_bounds(hwnd).or_else(|| {
+            window_rect(hwnd).map(|r| dpi::ScreenRect::new(r.left, r.top, r.right, r.bottom))
+        }).ok_or_else(|| capture_preflight_error("window_geometry_unavailable", "GetWindowRect failed"))?;
+        Ok(normalize_capture_bounds(rect.left, rect.top, rect.right, rect.bottom))
+    }
+
+    fn require_visible_window(visible: bool) -> Result<(), ProviderError> {
+        // IsWindowVisible checks the visibility style, including when another window covers the target.
+        if !visible {
+            return Err(capture_preflight_error(
+                "window_not_visible", "The target no longer reports a visible window before capture.",
+            ));
+        }
+        Ok(())
+    }
+
     fn capture_window_rgba_dispatch(
         window_handle_hash: &str, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
@@ -787,6 +811,7 @@ mod imp {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
+            payload.insert("degradedReason".to_string(), json!("target_not_found"));
             payload.insert(
                 "message".to_string(),
                 json!("windowHandleHash did not match a current top-level window."),
@@ -810,28 +835,11 @@ mod imp {
                 payload,
             ));
         }
-        let screen_rect = dpi::dwm_extended_frame_bounds(hwnd)
-            .or_else(|| {
-                window_rect(hwnd)
-                    .map(|r| dpi::ScreenRect::new(r.left, r.top, r.right, r.bottom))
-            })
-            .ok_or_else(|| {
-                let mut error = ProviderError::unavailable("GetWindowRect failed");
-                mark_capture_not_attempted(&mut error.payload);
-                error
-            })?;
-        let bounds = normalize_capture_bounds(
-            screen_rect.left,
-            screen_rect.top,
-            screen_rect.right,
-            screen_rect.bottom,
-        );
+        let bounds = capture_bounds(hwnd)?;
         if bounds.empty {
-            let mut error = ProviderError::unavailable("Window has empty bounds");
-            mark_capture_not_attempted(&mut error.payload);
-            return Err(error);
+            return Err(capture_preflight_error("empty_window_bounds", "Window has empty bounds"));
         }
-
+        require_visible_window(unsafe { IsWindowVisible(hwnd) }.as_bool())?;
         let attempt = wgc::capture_window_frame_with_budget(hwnd, options.capture_cursor, frame_budget);
         let result = capture_window_rgba_from_wgc_result(
             hwnd, bounds, attempt.result, attempt.cleanup, frame_budget,
@@ -1331,22 +1339,9 @@ mod imp {
         let wake_foreground_preserved = wake_outcome.as_ref()
             .is_none_or(|wake| wake.foreground_preserved == Some(true));
 
-        let screen_rect = dpi::dwm_extended_frame_bounds(hwnd).or_else(|| {
-            window_rect(hwnd)
-                .map(|r| dpi::ScreenRect::new(r.left, r.top, r.right, r.bottom))
-        }).ok_or_else(|| {
-            let mut error = ProviderError::unavailable("GetWindowRect failed");
-            mark_capture_not_attempted(&mut error.payload);
-            error
-        })?;
+        let bounds = capture_bounds(hwnd)?;
         let window_dpi = dpi::window_dpi(hwnd);
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-        let bounds = normalize_capture_bounds(
-            screen_rect.left,
-            screen_rect.top,
-            screen_rect.right,
-            screen_rect.bottom,
-        );
         let mut capture_left = bounds.left;
         let mut capture_top = bounds.top;
 
@@ -1400,14 +1395,13 @@ mod imp {
                 false,
             )
         } else {
+            require_visible_window(visible)?;
             let outcome = capture_window_background(
                 hwnd,
                 bounds,
                 options.capture_cursor,
                 output_path,
             )?;
-            let state = if visible { "visible" } else { "hidden" };
-            let reliable = outcome.reliable && visible;
             border_disabled = outcome.border_disabled;
             cursor_disabled = outcome.cursor_disabled;
             d3d_driver = outcome.d3d_driver;
@@ -1421,9 +1415,9 @@ mod imp {
             (
                 outcome.route,
                 outcome.method,
-                reliable,
+                outcome.reliable,
                 outcome.background_safe && wake_foreground_preserved,
-                state,
+                "visible",
                 outcome.width,
                 outcome.height,
                 outcome.warning,
@@ -1597,6 +1591,37 @@ mod imp {
                 assert_eq!(error.payload["cursorPreserved"], serde_json::Value::Null);
                 assert_eq!(error.payload["backgroundSafe"], json!(false));
                 assert_eq!(error.payload["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+            }
+        }
+
+        #[test]
+        fn capture_preflight_visibility_loss_retains_wake_without_attempting_pixels() {
+            assert!(require_visible_window(true).is_ok());
+            let options = CaptureOptions {
+                minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false,
+            };
+            let observation = SessionObservation {
+                foreground_preserved: Some(true), cursor_preserved: Some(false),
+            };
+            let file = finish_file_capture(
+                Err(require_visible_window(false).unwrap_err()), options, Some(true), None,
+                observation, Some(controlled_applied_wake()),
+            ).unwrap_err();
+            let memory = finish_memory_capture(
+                Err(require_visible_window(false).unwrap_err()), options, Some(true), None,
+                observation, Some(controlled_applied_wake()),
+            ).unwrap_err();
+            for error in [file, memory] {
+                let payload = error.payload;
+                assert_eq!(payload["degradedReason"], json!("window_not_visible"));
+                assert_eq!(payload["captureRoute"], json!("none"));
+                assert_eq!(payload["minimizedWakeApplied"], json!(true));
+                assert_eq!(payload["windowStateChanged"], json!(null));
+                assert_eq!(payload["foregroundPreserved"], json!(true));
+                for key in ["captureAttempted", "captureReliable", "captureProduced", "cursorPreserved",
+                    "backgroundSafe", "observationCompleted", "printWindowFallbackAttempted"] {
+                    assert_eq!(payload[key], json!(false), "{key}");
+                }
             }
         }
 
