@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.77`。
+Cargo 工作区版本：`0.10.78`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -243,6 +243,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.78 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 在既有捕获完成夹具中新增两项真实窗口 `frame_changed` 转换验收。观察器仅为帧等待保留一份额外 RGBA 比较基线，独立统计真实捕获中的精确 RGB／alpha 变化，不调用生产差分实现。第二次捕获完成后触发所有者线程绘制或销毁，不替换帧。既有图像／文本断言与原始帧元数据分别处理；生产路由、Schema、工具目录及依赖保持不变。
+- 聚焦模块 7/7 通过，23.16 秒后退出 0，启动时空闲 10.85 GiB、全局 Rust 构建／项目 target 进程均零。帧成功回执包含三次捕获／两次比较：第二帧 RGB／alpha 变化均零，第三帧在 112,128 个像素中有 1,889 个 RGB 变化、alpha 变化零。独立统计与 `data.diff.changedPixels`、`sampledPixels` 及比率 `0.01684681792237443` 一致。
+- 帧成功返回 `visualChangeObserved=true`／`conditionVerified=true`，保持 `dispatched=false`／`verified=false`。原始 `beforeCapture`、`afterCapture` 分别与观察器首末样本一致；累计字段保留首次非激活唤醒及最小化 `true→false` 端点。`frameWaitObservationScope=capture_samples` 不扩展为图像／文本 Provider 范围。
+- 帧窗口丢失回执保留原始首帧及首次唤醒。两次无变化捕获后由所有者线程销毁窗口，第三次捕获返回原始 `target_not_found` 代码／消息。此前 `lastObservation` 保持 `no_change_observed`／`visualChangeObserved=false`，终端视觉变化、缺失的末次最小化端点及净变化均为 null；`windowStateChangeObserved=true` 保持，条件与动作均未验证。
+- 六份聚焦转换回执的前台 `104402658`、物理光标 `(1168,733)` 和 input tick `349116343` 在操作前、后及清理后均相同。所有者线程均已 join，清理后原 HWND 不存在；窗口／类清理与五个 WGC 清理原语获得 API 确认，`resourceReleaseVerified=false`。唤醒位置为 `immediate_shell_predecessor`，不是绝对底部。严格持续会话安全、任意应用兼容性、持续最小化渲染与输入派发仍未验证；新增测试没有建立此前生产失败或生产修复。
+- 首次 workspace／all-targets Clippy 在 20.01 秒后退出 101（空闲 10.81 GiB、两类进程零），新增比较器触发两项 `chunks_exact_to_as_chunks`，因此未启动完整测试阶段。定长遍历已改为 `as_chunks::<4>()`，未禁用告警。该修正后的 locked workspace／all-targets Clippy（`-j 1 -- -D warnings`）在 11.58 秒后退出 0（10.91 GiB、两类进程零）。
+- 完整串行工作区测试在 169.22 秒后退出 101（10.82 GiB、两类进程零）。537 项单元测试全部通过：agent 8、core 469、dev 4、MCP 36、smoke 20，包含全部七项视觉等待测试；实际 stdio 生命周期入口通过六项用例。Owned-worker 集成在只读拒绝后的不变帧断言失败：7,723 个 RGB 变化、alpha 变化零，全部位于另一列表窗口；只读值和选择／滚动端点 `[2,2]` 不变。原始拒绝保留零派发原语和验证 false，本次没有建立列表像素变化的原因。
+- 新增只读拒绝前的仅捕获预检，保留所有既有严格断言并检查两组相邻帧的全像素相等。修改后的 workspace／all-targets Clippy 在 1.25 秒后退出 0（10.80 GiB、两类进程零）。修改后的 owned-worker target 在 6.16 秒后退出 101（10.75 GiB、两类进程零），尚未到达新预检：更早的恢复夹具断言在两次 PrintWindow 捕获间记录 346 个 RGB 变化、alpha 变化零、450×275 尺寸不变；两次均保留 `GraphicsCaptureItem reported non-positive dimensions` 和派发 false。新预检已编译但尚未执行；失败均未归因，生产输入／捕获逻辑及严格断言未改变，自有桌面整体验收未完成。
+- 独立串行 debug 构建在 4.29 秒后退出 0（10.96 GiB、两类进程零），四个实际可执行产物存在，五个工作区 artifact package ID 均为 `0.10.78`；生成锁文件仅改变五个包版本。实际 debug `workspace-check`／`publication-check` 在 1.54／0.34 秒后退出 0（10.92／10.90 GiB、两类进程零），均 `ok=true`／`issueCount=0`，catalog 35/35、跟踪内部路径为空。
+- 实际 debug core smoke 16/16 步骤通过，4.75 秒后退出 0（10.88 GiB、两类进程零），服务器版本 `0.10.78`。PID `25432` 自然退出 0、I/O 释放、无终止调用；独立查询确认不存在、项目 target 进程零。Runtime 环境前后均未设置，`RuntimeEnvironmentRestored=true`。仅删除已检查含隐藏项为空的 `.codex/tmp/smoke-core-0.10.78-runtime` 目录，未使用递归或 `Force`；保留单一的 825,774-byte `.codex/tmp/validation-0.10.78.log` 以跟踪两项未归因失败，原有两份验收文件、四个可执行文件及缓存保留。最终 `2026-12-13T14:28:11.4224781+09:00` 样本为空闲 10.90 GiB、Rust 构建／项目 target 进程均零、smoke PID 不存在。仓库和 smoke 检查不替代失败的 owned-worker 验收。未打包、发布、替换已安装服务或远端同步；2026-12-11 自动审批推送拒绝仍有效，未重试。
 
 0.10.77 在 2026-12-13（Asia/Tokyo）的本轮记录：
 

@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.77`。
+Cargo ワークスペースのバージョン: `0.10.78`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -243,6 +243,19 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`: Maa Mock プロバイダー検証を有効化。
 
 ## 受け入れ基準
+
+2026-12-13（Asia/Tokyo）の 0.10.78 作業記録：
+
+- 既存の capture-completion fixture に、実 window の `frame_changed` 遷移テスト二件を追加しました。Observer は frame wait のみ追加の RGBA 比較 baseline 一件を保持し、production diff 実装を呼ばず実 capture の RGB/alpha 変化を独立集計します。二回目の capture 完了後に owner thread の描画／破棄を起動し、frame は置換しません。既存 image/text assertion と元 frame metadata は別に扱い、production route、schema、catalog、依存は不変です。
+- Focused module は 7/7 成功、23.16 秒後に exit 0（開始時空き 10.85 GiB、global Rust-build/project-target process ともゼロ）。Frame-success receipt は三 capture／二比較を保持し、第二 frame の RGB/alpha 変化はゼロ、第三 frame は 112,128 pixel 中 RGB 変化 1,889、alpha 変化ゼロでした。独立集計は `data.diff.changedPixels`、`sampledPixels`、比率 `0.01684681792237443` と一致しました。
+- Frame success は `visualChangeObserved=true`/`conditionVerified=true`、`dispatched=false`/`verified=false`。元 `beforeCapture`/`afterCapture` は observer の最初／最後 sample と一致し、累積 field は初回の非アクティブ wake と minimized `true→false` endpoint を保持。`frameWaitObservationScope=capture_samples` は image/text Provider scope へ拡張しません。
+- Frame-loss receipt は元の最初 capture と初回 wake を保持しました。変化なしの二 capture 後、owner thread が window を破棄し、第三 capture は元 `target_not_found` code/message を返しました。以前の `lastObservation` は `no_change_observed`/`visualChangeObserved=false`、終端 visual change、欠落した最後の minimized endpoint、net state change は null のまま。`windowStateChangeObserved=true` は保持し、condition/action verification は成立しません。
+- Focused 遷移六 receipt は、前／後／cleanup 後に foreground `104402658`、物理 cursor `(1168,733)`、input tick `349116343` が同一でした。Owner thread は join 済み、cleanup 後に元 HWND は不存在。Window/class cleanup と WGC cleanup primitive 五件は API 確認成功、`resourceReleaseVerified=false`。Wake placement は absolute bottom ではなく `immediate_shell_predecessor`。厳密な連続 session safety、任意 app 互換性、最小化を維持した rendering、input dispatch は未検証です。新 test は以前の production failure や production fix を成立させません。
+- 初回 workspace/all-targets Clippy は 20.01 秒後に exit 101（空き 10.81 GiB、両 process ゼロ）。新 comparator の `chunks_exact_to_as_chunks` 二件により、完全 test phase は開始しませんでした。固定長 iteration を `as_chunks::<4>()` へ変更し、lint は抑制していません。その修正後の locked workspace/all-targets Clippy（`-j 1 -- -D warnings`）は 11.58 秒後に exit 0（10.91 GiB、両 process ゼロ）。
+- 完全な直列 workspace test は 169.22 秒後に exit 101（10.82 GiB、両 process ゼロ）。Unit test 全 537 件は成功：agent 8、core 469、dev 4、MCP 36、smoke 20、visual-wait 七件もすべて成功。実 stdio lifecycle entry は六件成功しました。Owned-worker integration は read-only rejection 後の不変 frame assertion で失敗：RGB 変化 7,723、alpha 変化ゼロ、すべて別の list window 内でした。Read-only value と selection/scroll endpoint `[2,2]` は不変、元 rejection は dispatch primitive ゼロ／verification false を保持。この run は list pixel 変化の原因を成立させません。
+- Read-only rejection 前に capture-only preflight を追加し、既存の厳密な assertion をすべて保持して、隣接二 pair の全 pixel 一致を検査します。変更後 workspace/all-targets Clippy は 1.25 秒後に exit 0（10.80 GiB、両 process ゼロ）。変更した owned-worker target は 6.16 秒後に exit 101（10.75 GiB、両 process ゼロ）となり、新 preflight に到達しませんでした。より早い recovered-fixture assertion が、二 PrintWindow capture 間の RGB 変化 346／alpha 変化ゼロ／不変 450×275 dimensions を記録し、両方 `GraphicsCaptureItem reported non-positive dimensions` と dispatch false を保持。新 preflight は compile 済み・未実行、failure は未帰属で、production input/capture logic と厳密な assertion は不変、owned-worker 全体受け入れは未完了です。
+- 独立した直列 debug build は 4.29 秒後に exit 0（10.96 GiB、両 process ゼロ）。実 executable 四件と、すべて `0.10.78` の workspace artifact package ID 五件を確認し、生成 lockfile は五 package version のみ変更。実 debug `workspace-check`/`publication-check` は 1.54/0.34 秒後に exit 0（10.92/10.90 GiB、両 process ゼロ）、各 `ok=true`/`issueCount=0`、catalog 35/35、tracked internal path は空でした。
+- 実 debug core smoke は 16/16 step 成功、4.75 秒後に exit 0（10.88 GiB、両 process ゼロ）、server version `0.10.78`。PID `25432` は自然に exit 0、I/O 解放、termination なし、独立照会で不存在／project-target process ゼロでした。Runtime environment は前後とも未設定、`RuntimeEnvironmentRestored=true`。Hidden entry を含めて空と検査した `.codex/tmp/smoke-core-0.10.78-runtime` directory のみ、再帰／`Force` なしで削除しました。未帰属 failure 二件の追跡用に単一の 825,774-byte `.codex/tmp/validation-0.10.78.log`、既存 acceptance file 二件、executable 四件と cache は保持。最後の `2026-12-13T14:28:11.4224781+09:00` sample は空き 10.90 GiB、Rust-build/project-target process ゼロ、smoke PID 不存在でした。Repository/smoke check は失敗した owned-worker acceptance を代替しません。Packaging、publication、installed service 置換、remote sync は未実行で、2026-12-11 の automatic push denial は有効なまま再試行していません。
 
 2026-12-13（Asia/Tokyo）の 0.10.77 作業記録：
 
