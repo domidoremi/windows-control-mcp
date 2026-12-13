@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.126`。
+Cargo ワークスペースのバージョン `0.10.127`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -87,6 +87,7 @@ args = []
 | `dispatched=true` | プロバイダーが操作を送信しました。アプリ側の処理結果は別途確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
+| `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
 | `verification.changeRatioMet` | `action.interact` のバックグラウンドメッセージで `verifyVisualChange` を有効にすると、いずれかの RGB チャンネルの差が 16 以上の画素を数えます。比率が `verifyMinChangeRatio` 以上なら `true`、未満なら `false` です。サイズ変更時や比較不能時は比率を算出しません。しきい値に達しても操作結果は未検証です。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |

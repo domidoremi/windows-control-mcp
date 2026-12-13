@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.126`。
+Cargo 工作区版本：`0.10.127`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -87,6 +87,7 @@ args = []
 | `dispatched=true` | 提供方已派发操作。应用处理结果仍需检查。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
+| `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
 | `evidence.diff` | `frame_changed` 比较同路径、同尺寸的帧。任一 RGB 通道差值达到 `channelThreshold` 就计为一个变化像素。`changedRatio` 大于零即记录变化，达到 `minChangeRatio` 才满足比例条件。尺寸变化也满足条件，此时 `resized=true`、`diff=null`。 |
 | `verification.changeRatioMet` | `action.interact` 的后台消息路径启用 `verifyVisualChange` 后，任一 RGB 通道差值达到 16 就计入变化。变化比例达到 `verifyMinChangeRatio` 返回 `true`，低于门槛返回 `false`。尺寸变化或帧不可比时无比例可用。达标不能验证操作结果。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
