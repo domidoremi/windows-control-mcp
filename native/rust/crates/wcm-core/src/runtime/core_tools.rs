@@ -2097,11 +2097,14 @@ fn retain_wait_sequence_evidence(
 
     let route_safe = current.get("backgroundSafe") == Some(&json!(true))
         && prior.is_none_or(|prior| prior.get("backgroundSafe") == Some(&json!(true)));
-    let observation = window::SessionObservation {
+    // Each attempt requires its own samples. Missing fields must not inherit prior success.
+    for key in ["foregroundPreserved", "cursorPreserved"] {
+        payload.insert(key.to_string(), current.get(key).cloned().unwrap_or(Value::Null));
+    }
+    window::SessionObservation {
         foreground_preserved: first.get("foregroundPreserved").and_then(Value::as_bool),
         cursor_preserved: first.get("cursorPreserved").and_then(Value::as_bool),
-    };
-    observation.attach_with_prior(payload, route_safe);
+    }.attach_with_prior(payload, route_safe);
 
     // Keep the latest recorded wake, rather than a later capture with no wake.
     // A new failed wake must replace older success diagnostics, including missing fields.
@@ -4183,6 +4186,49 @@ mod tests {
         assert_eq!(latest["firstVisualObservation"], json!(first));
         assert_eq!(latest["latestVisualObservation"], json!(current));
         assert_eq!(latest["firstVisualObservation"]["captureProduced"], json!(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_sequence_missing_failure_sample_cannot_inherit_prior_success() {
+        let baseline = json!({
+            "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
+            "minimizedWakeAttempted": true, "minimizedWakeApplied": true,
+        }).as_object().cloned().unwrap();
+        let prior = retain_visual_wait_observation(None, Ok(baseline)).unwrap();
+        let current = json!({
+            "foregroundPreserved": true, "degradedReason": "window_not_visible",
+        }).as_object().cloned().unwrap();
+        let error = crate::providers::ProviderError::new("provider_unavailable", "hidden", current);
+        let failure = retain_visual_wait_observation(Some(&prior), Err(error)).unwrap_err().payload;
+        assert_eq!(failure["foregroundPreserved"], json!(true));
+        assert_eq!(failure.get("cursorPreserved"), Some(&Value::Null));
+        assert!(failure["latestVisualObservation"].get("cursorPreserved").is_none());
+        assert_eq!(failure["sessionObservationReason"], json!("user_session_observation_unavailable"));
+        assert_eq!(failure["degradedReason"], json!("window_not_visible"));
+        assert_eq!(failure["minimizedWakeApplied"], json!(true));
+        for key in ["backgroundSafe", "dispatched", "verified"] {
+            assert_eq!(failure[key], json!(false), "{key}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_sequence_missing_failure_samples_preserve_observed_changes_only() {
+        let baseline = json!({
+            "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
+        }).as_object().cloned().unwrap();
+        let error = crate::providers::ProviderError::new("provider_unavailable", "lost", JsonObject::new());
+        let failure = frame_wait_capture_failure(error, Some(&baseline), Some(&baseline)).payload;
+        assert_eq!(failure.get("foregroundPreserved"), Some(&Value::Null));
+        assert_eq!(failure["cursorPreserved"], json!(false));
+        assert_eq!(failure["sessionObservationReason"], json!("user_session_changed_during_operation"));
+        assert!(failure["afterCapture"].get("foregroundPreserved").is_none());
+        assert!(failure["afterCapture"].get("cursorPreserved").is_none());
+        assert_eq!(failure["visualChangeObserved"], Value::Null);
+        for key in ["backgroundSafe", "dispatched", "verified"] {
+            assert_eq!(failure[key], json!(false), "{key}");
+        }
     }
 
     #[cfg(windows)]
