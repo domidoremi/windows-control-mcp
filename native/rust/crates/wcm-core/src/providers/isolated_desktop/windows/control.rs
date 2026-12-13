@@ -965,7 +965,7 @@ fn complete_native_operation(
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
             payload.insert("backgroundSafe".to_string(), json!(false));
-            for key in ["valueVerified", "selectionVerified", "scrollDirectionVerified", "toggleChangeVerified"] {
+            for key in ["valueVerified", "selectionVerified", "scrollDirectionVerified", "toggleChangeVerified", "expansionVerified"] {
                 if let Some(verified) = payload.get_mut(key) {
                     *verified = json!(false);
                 }
@@ -1464,6 +1464,26 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_expansion_preserves_observation_when_window_identity_changes() {
+        let native = json!({
+            "dispatched":true, "verificationMethod":"uia_expansion_readback",
+            "expansionStateBefore":"collapsed", "expansionStateAfter":"expanded",
+            "expectedExpansionState":"expanded", "expansionChangeObserved":true, "expansionVerified":true
+        });
+        let result = complete_native_operation(None, false, &mut VecDeque::new(),
+            Ok(native.as_object().unwrap().clone()), Some(Err(invalid("changed"))));
+        let reply = WireReply::from_result("invoke".to_string(), result);
+        let data = finish_worker_reply(JsonObject::new(), reply, false).unwrap_err().payload;
+        let last = super::super::last_operation(&data, None);
+        for receipt in [&data, &last] {
+            assert_eq!(receipt["expansionVerified"], json!(false));
+            for key in ["expansionStateBefore", "expansionStateAfter", "expectedExpansionState", "expansionChangeObserved", "verificationMethod", "dispatched"] {
+                assert_eq!(receipt[key], native[key]);
+            }
+        }
+    }
 
     #[test]
     fn worker_toggle_preserves_state_change_but_requires_post_identity() {

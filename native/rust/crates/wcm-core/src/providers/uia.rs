@@ -15,7 +15,8 @@ mod imp {
     };
     use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        CUIAutomation, ExpandCollapseState, ExpandCollapseState_LeafNode,
+        ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
         ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationElement,
         IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
@@ -889,6 +890,55 @@ mod imp {
         out.insert("toggleChangeVerified".to_string(), json!(acknowledged && changed == Some(true)));
     }
 
+    fn expansion_name(state: ExpandCollapseState) -> Option<&'static str> {
+        match state {
+            s if s == ExpandCollapseState_Collapsed => Some("collapsed"),
+            s if s == ExpandCollapseState_Expanded => Some("expanded"),
+            s if s == ExpandCollapseState_PartiallyExpanded => Some("partiallyExpanded"),
+            s if s == ExpandCollapseState_LeafNode => Some("leafNode"),
+            _ => None,
+        }
+    }
+
+    fn invoke_expansion(
+        dispatch: &mut DispatchProgress,
+        before: ExpandCollapseState,
+        operation: impl FnOnce(bool) -> Result<(), ProviderError>,
+        read_after: impl FnOnce() -> Option<ExpandCollapseState>,
+    ) -> Result<JsonObject, ProviderError> {
+        let (primitive, expected) = match before {
+            s if s == ExpandCollapseState_Expanded => ("ExpandCollapsePattern.Collapse", ExpandCollapseState_Collapsed),
+            s if s == ExpandCollapseState_Collapsed || s == ExpandCollapseState_PartiallyExpanded => {
+                ("ExpandCollapsePattern.Expand", ExpandCollapseState_Expanded)
+            }
+            _ => {
+                let mut error = if before == ExpandCollapseState_LeafNode {
+                    uia_error("unsupported_target", "A leaf node cannot expand or collapse.", "invoke")
+                } else {
+                    uia_error("provider_unavailable", format!("Unknown ExpandCollapse state: {}", before.0), "invoke")
+                };
+                error.payload.insert("expansionStateBefore".into(), json!(expansion_name(before)));
+                return Err(error);
+            }
+        };
+        let mut result = dispatch.call(primitive, true, || operation(expected == ExpandCollapseState_Expanded))
+            .map(|()| JsonObject::new());
+        let after = read_after().and_then(expansion_name);
+        let acknowledged = result.is_ok();
+        let out = match &mut result {
+            Ok(out) => out,
+            Err(error) => &mut error.payload,
+        };
+        let before = expansion_name(before);
+        let expected = expansion_name(expected);
+        out.insert("expansionStateBefore".into(), json!(before));
+        out.insert("expansionStateAfter".into(), json!(after));
+        out.insert("expectedExpansionState".into(), json!(expected));
+        out.insert("expansionChangeObserved".into(), json!(before.zip(after).map(|(a, b)| a != b)));
+        out.insert("expansionVerified".into(), json!(acknowledged && after.is_some() && after == expected));
+        result
+    }
+
     fn uia_invoke_dispatch(
         target: &JsonObject,
         timeout_ms: u64,
@@ -962,26 +1012,13 @@ mod imp {
                     "invoke",
                 )
             })?;
-            match state {
-                s if s == ExpandCollapseState_Expanded => {
-                    dispatch.call("ExpandCollapsePattern.Collapse", true, || unsafe { ec.Collapse() }.map_err(|e| {
-                        uia_error(
-                            "intrusive_fallback_required",
-                            format!("ExpandCollapsePattern.Collapse failed: {e}"),
-                            "invoke",
-                        )
-                    }))?;
-                }
-                _ => {
-                    dispatch.call("ExpandCollapsePattern.Expand", true, || unsafe { ec.Expand() }.map_err(|e| {
-                        uia_error(
-                            "intrusive_fallback_required",
-                            format!("ExpandCollapsePattern.Expand failed: {e}"),
-                            "invoke",
-                        )
-                    }))?;
-                }
-            }
+            out = invoke_expansion(dispatch, state, |expand| {
+                let call = if expand { unsafe { ec.Expand() } } else { unsafe { ec.Collapse() } };
+                call.map_err(|e| {
+                    let method = if expand { "Expand" } else { "Collapse" };
+                    uia_error("intrusive_fallback_required", format!("ExpandCollapsePattern.{method} failed: {e}"), "invoke")
+                })
+            }, || unsafe { ec.CurrentExpandCollapseState() }.ok())?;
             "ExpandCollapsePattern"
         } else {
             return Err(uia_error(
@@ -1523,6 +1560,57 @@ mod imp {
                 assert_eq!(out["scrollChangeObserved"], Value::Null);
                 assert_eq!(out["expectedScrollDirectionObserved"], Value::Null);
                 assert_eq!(out["scrollDirectionVerified"], json!(false));
+            }
+        }
+
+        #[test]
+        fn invoke_expansion_blocks_leaf_and_unknown_states_before_dispatch() {
+            for (state, code, name) in [
+                (ExpandCollapseState_LeafNode, "unsupported_target", Some("leafNode")),
+                (ExpandCollapseState(99), "provider_unavailable", None),
+            ] {
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_api_ack_only", |dispatch| {
+                    invoke_expansion(dispatch, state, |_| panic!("unexpected call"), || panic!("unexpected readback"))
+                }).unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["expansionStateBefore"], json!(name));
+                assert_eq!(error.payload["dispatched"], json!(false));
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], json!(0));
+                assert_eq!(error.payload["verified"], json!(false));
+            }
+        }
+
+        #[test]
+        fn invoke_expansion_verifies_only_acknowledged_expected_state() {
+            let collapsed = ExpandCollapseState_Collapsed;
+            let expanded = ExpandCollapseState_Expanded;
+            let partial = ExpandCollapseState_PartiallyExpanded;
+            for (before, after, ack, changed, verified) in [
+                (collapsed, Some(expanded), true, Some(true), true),
+                (partial, Some(expanded), true, Some(true), true),
+                (expanded, Some(collapsed), true, Some(true), true),
+                (collapsed, Some(partial), true, Some(true), false),
+                (expanded, Some(expanded), true, Some(false), false),
+                (expanded, Some(collapsed), false, Some(true), false),
+                (collapsed, None, true, None, false),
+                (expanded, Some(ExpandCollapseState(99)), true, None, false),
+            ] {
+                let expand = before != expanded;
+                let result = observe_action(&JsonObject::new(), "uia-semantic", "uia_api_ack_only", |dispatch| {
+                    invoke_expansion(dispatch, before, |requested| {
+                        assert_eq!(requested, expand);
+                        if ack { Ok(()) } else { Err(uia_error("provider_unavailable", "unconfirmed", "invoke")) }
+                    }, || after)
+                });
+                assert_eq!(result.is_ok(), ack);
+                let out = result.unwrap_or_else(|error| error.payload);
+                assert_eq!(out["lastDispatchPrimitive"], json!(if expand { "ExpandCollapsePattern.Expand" } else { "ExpandCollapsePattern.Collapse" }));
+                assert_eq!(out["dispatched"], json!(ack.then_some(true)));
+                assert_eq!(out["expectedExpansionState"], json!(if expand { "expanded" } else { "collapsed" }));
+                assert_eq!(out["expansionChangeObserved"], json!(changed));
+                assert_eq!(out["expansionVerified"], json!(verified));
+                assert_eq!(out["verified"], json!(false));
+                assert_eq!(out["verificationMethod"], json!("uia_expansion_readback"));
             }
         }
 
