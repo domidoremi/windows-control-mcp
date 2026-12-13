@@ -21,7 +21,7 @@ mod tests {
 
     use super::*;
 
-    const INTERACT_INTEGER_BOUNDS: [(&str, i64, i64); 9] = [
+    const INTERACT_INTEGER_BOUNDS: [(&str, i64, i64); 10] = [
         ("x", -2147483648, 2147483647),
         ("y", -2147483648, 2147483647),
         ("toX", -2147483648, 2147483647),
@@ -30,6 +30,7 @@ mod tests {
         ("deltaY", -2147483648, 2147483647),
         ("durationMs", 0, 10000),
         ("steps", 1, 200),
+        ("timeoutMs", 50, 5000),
         ("verifyDelayMs", 20, 1000),
     ];
 
@@ -841,7 +842,7 @@ mod tests {
         let integral_arguments = json!({
             "action": "drag", "x": 0.0, "y": -1.0, "toX": -10.0, "toY": 20.0,
             "deltaX": 0.0, "deltaY": 0.0, "durationMs": 0.0, "steps": 10.0,
-            "verifyDelayMs": 80.0,
+            "timeoutMs": 50.0, "verifyDelayMs": 80.0,
         });
         assert!(
             schema_validation::validate_mcp_tool_arguments(&interact, &integral_arguments).is_none(),
@@ -1499,5 +1500,484 @@ mod tests {
             replay["data"]["steps"],
             json!([{ "index": 0, "tool": "health", "ok": true }]),
         );
+    }
+
+    #[test]
+    fn semantic_actions_and_automation_step_integer_schemas_preserve_bounds_and_reject_before_runtime() {
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(),
+            "1".to_string(),
+        );
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+
+        for (tool_name, prop_ptr, error_path, min, max, default, base_args) in [
+            (
+                "action.click",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                50_i64,
+                5000_i64,
+                800_i64,
+                json!({ "targetId": "missing" }),
+            ),
+            (
+                "action.scroll",
+                "/properties/amount",
+                "$.amount",
+                1,
+                20,
+                3,
+                json!({ "targetId": "missing", "direction": "down" }),
+            ),
+            (
+                "action.scroll",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                50,
+                5000,
+                800,
+                json!({ "targetId": "missing", "direction": "down" }),
+            ),
+            (
+                "action.setValue",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                50,
+                5000,
+                800,
+                json!({ "targetId": "missing", "value": "x" }),
+            ),
+            (
+                "action.select",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                50,
+                5000,
+                800,
+                json!({ "targetId": "missing", "value": "x" }),
+            ),
+            (
+                "automation.step",
+                "/properties/action/properties/amount",
+                "$.action.amount",
+                1,
+                20,
+                3,
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "scroll", "direction": "down" } }),
+            ),
+            (
+                "automation.step",
+                "/properties/action/properties/timeoutMs",
+                "$.action.timeoutMs",
+                50,
+                5000,
+                800,
+                json!({ "resolve": { "kind": "point" }, "action": { "type": "click" } }),
+            ),
+            (
+                "automation.step",
+                "/properties/budget/properties/maxSteps",
+                "$.budget.maxSteps",
+                1,
+                4,
+                4,
+                json!({ "resolve": { "kind": "point" }, "budget": {} }),
+            ),
+            (
+                "automation.step",
+                "/properties/budget/properties/maxScreenshots",
+                "$.budget.maxScreenshots",
+                0,
+                1,
+                1,
+                json!({ "resolve": { "kind": "point" }, "budget": {} }),
+            ),
+        ] {
+            let tool = wcm_core::tool_by_name(tool_name).unwrap();
+            let schema = Value::Object(tool.input_schema.clone());
+            let prop = schema.pointer(prop_ptr).unwrap();
+            assert_eq!(prop["type"], json!("integer"), "{tool_name} {prop_ptr}");
+            assert_eq!(prop["minimum"], json!(min), "{tool_name} {prop_ptr}");
+            assert_eq!(prop["maximum"], json!(max), "{tool_name} {prop_ptr}");
+            assert_eq!(prop["default"], json!(default), "{tool_name} {prop_ptr}");
+
+            let arg_ptr = error_path.strip_prefix('$').unwrap().replace('.', "/");
+            for valid in [json!(min), json!(max), json!(min as f64), json!(max as f64)] {
+                let mut args = base_args.clone();
+                let leaf_pos = arg_ptr.rfind('/').unwrap();
+                let parent_ptr = &arg_ptr[..leaf_pos];
+                let field_name = &arg_ptr[leaf_pos + 1..];
+                let parent = if parent_ptr.is_empty() {
+                    &mut args
+                } else {
+                    args.pointer_mut(parent_ptr).unwrap()
+                };
+                parent.as_object_mut().unwrap().insert(field_name.to_string(), valid);
+                assert!(
+                    schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(),
+                    "{tool_name} {error_path}: {args}",
+                );
+            }
+
+            for (invalid, reason) in [
+                (json!(min as f64 + 0.5), "type"),
+                (Value::Null, "type"),
+                (json!(true), "type"),
+                (json!("1"), "type"),
+                (json!(min - 1), "minimum"),
+                (json!(max + 1), "maximum"),
+            ] {
+                let mut args = base_args.clone();
+                let leaf_pos = arg_ptr.rfind('/').unwrap();
+                let parent_ptr = &arg_ptr[..leaf_pos];
+                let field_name = &arg_ptr[leaf_pos + 1..];
+                let parent = if parent_ptr.is_empty() {
+                    &mut args
+                } else {
+                    args.pointer_mut(parent_ptr).unwrap()
+                };
+                parent.as_object_mut().unwrap().insert(field_name.to_string(), invalid);
+                args["evidenceLevel"] = json!("standard");
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args },
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let reply: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(reply["result"]["isError"], json!(true), "{tool_name} {error_path}");
+                let failure = &reply["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], json!("validation_failed"));
+                let evidence = &failure["evidence"];
+                assert_eq!(evidence["inputPath"], json!(error_path));
+                assert_eq!(evidence["validationReason"], json!(reason));
+                assert_eq!(evidence["route"], json!("none"));
+                assert_eq!(evidence["dispatched"], json!(false));
+                assert_eq!(evidence["verified"], json!(false));
+                assert_eq!(evidence["visualChangeObserved"], Value::Null);
+                if tool_name != "automation.step" {
+                    assert_eq!(evidence["dispatchStage"], json!("before_dispatch"));
+                    assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+                    assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], json!(0));
+                    assert_eq!(evidence["partialDispatchPossible"], json!(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remaining_integer_tool_schemas_and_workflow_recovery_patches_validate_over_stdio() {
+        let audit_dir = WorkflowAuditDir::new();
+        let mut env = audit_dir.runtime_env();
+        for flag in [
+            "WINDOWS_CONTROL_MCP_ENABLE_INTRUSIVE_POINTER",
+            "WINDOWS_CONTROL_MCP_ENABLE_EXEC",
+            "WINDOWS_CONTROL_MCP_ENABLE_WORKFLOW",
+            "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY",
+        ] {
+            env.insert(flag.to_string(), "1".to_string());
+        }
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+
+        for (tool_name, prop_ptr, error_path, min, max, default, base_args, non_dispatch_flag) in [
+            (
+                "window.isolation",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                50_i64,
+                2000_i64,
+                Some(150_i64),
+                json!({ "action": "discover_cdp", "cdpPorts": [9222] }),
+                "cdpDiscoveryAttempted",
+            ),
+            (
+                "clipboard.get",
+                "/properties/maxChars",
+                "$.maxChars",
+                0,
+                200000,
+                Some(200000),
+                json!({ "includeText": false }),
+                "clipboardReadAttempted",
+            ),
+            (
+                "pointer.move",
+                "/properties/x",
+                "$.x",
+                -2147483648_i64,
+                2147483647_i64,
+                None,
+                json!({ "x": 0, "y": 0 }),
+                "pointerMoved",
+            ),
+            (
+                "pointer.move",
+                "/properties/y",
+                "$.y",
+                -2147483648_i64,
+                2147483647_i64,
+                None,
+                json!({ "x": 0, "y": 0 }),
+                "pointerMoved",
+            ),
+            (
+                "pointer.click",
+                "/properties/x",
+                "$.x",
+                -2147483648_i64,
+                2147483647_i64,
+                None,
+                json!({ "x": 0, "y": 0 }),
+                "pointerClicked",
+            ),
+            (
+                "pointer.click",
+                "/properties/y",
+                "$.y",
+                -2147483648_i64,
+                2147483647_i64,
+                None,
+                json!({ "x": 0, "y": 0 }),
+                "pointerClicked",
+            ),
+            (
+                "exec.run",
+                "/properties/timeoutMs",
+                "$.timeoutMs",
+                100,
+                60000,
+                Some(5000),
+                json!({ "argv": ["cmd.exe", "/c", "echo", "ok"] }),
+                "processSpawnAttempted",
+            ),
+            (
+                "audit.query",
+                "/properties/limit",
+                "$.limit",
+                1,
+                50,
+                Some(10),
+                json!({}),
+                "auditScanAttempted",
+            ),
+            (
+                "audit.query",
+                "/properties/maxScan",
+                "$.maxScan",
+                1,
+                1000,
+                Some(200),
+                json!({}),
+                "auditScanAttempted",
+            ),
+        ] {
+            let tool = wcm_core::tool_by_name(tool_name).unwrap();
+            let schema = Value::Object(tool.input_schema.clone());
+            let prop = schema.pointer(prop_ptr).unwrap();
+            assert_eq!(prop["type"], json!("integer"), "{tool_name} {prop_ptr}");
+            assert_eq!(prop["minimum"], json!(min), "{tool_name} {prop_ptr}");
+            assert_eq!(prop["maximum"], json!(max), "{tool_name} {prop_ptr}");
+            if let Some(def) = default {
+                assert_eq!(prop["default"], json!(def), "{tool_name} {prop_ptr}");
+            } else {
+                assert!(prop.get("default").is_none(), "{tool_name} {prop_ptr}");
+            }
+
+            let field_name = error_path.strip_prefix("$.").unwrap();
+            for valid in [json!(min), json!(max), json!(min as f64), json!(max as f64)] {
+                let mut args = base_args.clone();
+                args[field_name] = valid;
+                assert!(
+                    schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(),
+                    "{tool_name} {error_path}: {args}",
+                );
+            }
+
+            for (invalid, reason) in [
+                (json!(0.5), "type"),
+                (Value::Null, "type"),
+                (json!(true), "type"),
+                (json!("1"), "type"),
+                (json!(min - 1), "minimum"),
+                (json!(max + 1), "maximum"),
+            ] {
+                let mut args = base_args.clone();
+                args[field_name] = invalid;
+                args["evidenceLevel"] = json!("standard");
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args },
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let reply: Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(reply["result"]["isError"], json!(true), "{tool_name} {error_path}");
+                let failure = &reply["result"]["structuredContent"];
+                assert_eq!(failure["error"]["code"], json!("validation_failed"));
+                let evidence = &failure["evidence"];
+                assert_eq!(evidence["inputPath"], json!(error_path));
+                assert_eq!(evidence["validationReason"], json!(reason));
+                assert_eq!(evidence[non_dispatch_flag], json!(false), "{tool_name} {non_dispatch_flag}");
+                assert_eq!(evidence["dispatched"], json!(false));
+                assert_eq!(evidence["verified"], json!(false));
+            }
+        }
+
+        let isolation_tool = wcm_core::tool_by_name("window.isolation").unwrap();
+        let port_schema = Value::Object(isolation_tool.input_schema.clone());
+        assert_eq!(port_schema["properties"]["cdpPorts"]["items"]["type"], json!("integer"));
+        assert_eq!(port_schema["properties"]["cdpPorts"]["items"]["minimum"], json!(1));
+        assert_eq!(port_schema["properties"]["cdpPorts"]["items"]["maximum"], json!(65535));
+        assert!(
+            schema_validation::validate_mcp_tool_arguments(
+                &isolation_tool,
+                &json!({ "action": "discover_cdp", "cdpPorts": [1, 9222.0, 65535] }),
+            )
+            .is_none()
+        );
+        let bad_port_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "window.isolation",
+                "arguments": {
+                    "action": "discover_cdp",
+                    "cdpPorts": [9222, 65536],
+                    "evidenceLevel": "standard"
+                }
+            }
+        });
+        let mut port_out = Vec::new();
+        server.serve(Cursor::new(format!("{bad_port_req}\n")), &mut port_out).unwrap();
+        let port_reply: Value = serde_json::from_slice(&port_out).unwrap();
+        assert_eq!(port_reply["result"]["isError"], json!(true));
+        let port_ev = &port_reply["result"]["structuredContent"]["evidence"];
+        assert_eq!(port_ev["inputPath"], json!("$.cdpPorts[1]"));
+        assert_eq!(port_ev["validationReason"], json!("maximum"));
+        assert_eq!(port_ev["cdpDiscoveryAttempted"], json!(false));
+        assert_eq!(port_ev["dispatched"], json!(false));
+
+        let workflow_ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "workflow.run",
+                "arguments": {
+                    "steps": [{
+                        "tool": "target.resolve",
+                        "arguments": { "kind": "point" }
+                    }],
+                    "recoveryPatches": [{
+                        "stepIndex": 0.0,
+                        "arguments": {
+                            "bounds": { "left": 10, "top": 20, "width": 30, "height": 40 }
+                        }
+                    }],
+                    "evidenceLevel": "standard"
+                }
+            }
+        });
+        let mut wf_out = Vec::new();
+        server.serve(Cursor::new(format!("{workflow_ok_req}\n")), &mut wf_out).unwrap();
+        let wf_reply: Value = serde_json::from_slice(&wf_out).unwrap();
+        assert_eq!(wf_reply["result"]["isError"], json!(false), "{wf_reply}");
+        let wf_sc = &wf_reply["result"]["structuredContent"];
+        assert_eq!(wf_sc["ok"], json!(true));
+        assert_eq!(wf_sc["data"]["stepsRun"], json!(1));
+        assert_eq!(
+            wf_sc["evidence"]["stepReceipts"]["0"]["result"]["evidence"]["route"],
+            json!("point"),
+        );
+
+        for (bad_patches, expected_path, expected_reason) in [
+            (json!([{}]), "$.recoveryPatches[0].stepIndex", "required"),
+            (json!([{ "stepIndex": 0.5 }]), "$.recoveryPatches[0].stepIndex", "type"),
+            (json!([{ "stepIndex": 20 }]), "$.recoveryPatches[0].stepIndex", "maximum"),
+            (json!([{ "stepIndex": 0, "extra": true }]), "$.recoveryPatches[0].extra", "additionalProperties"),
+        ] {
+            let bad_wf_req = json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "workflow.run",
+                    "arguments": {
+                        "steps": [{ "tool": "health", "arguments": {} }],
+                        "recoveryPatches": bad_patches,
+                        "evidenceLevel": "standard"
+                    }
+                }
+            });
+            let mut bad_wf_out = Vec::new();
+            server.serve(Cursor::new(format!("{bad_wf_req}\n")), &mut bad_wf_out).unwrap();
+            let bad_wf_reply: Value = serde_json::from_slice(&bad_wf_out).unwrap();
+            assert_eq!(bad_wf_reply["result"]["isError"], json!(true));
+            let wf_ev = &bad_wf_reply["result"]["structuredContent"]["evidence"];
+            assert_eq!(wf_ev["inputPath"], json!(expected_path));
+            assert_eq!(wf_ev["validationReason"], json!(expected_reason));
+            assert_eq!(wf_ev["stepsRun"], json!(0));
+            assert_eq!(wf_ev["dispatched"], json!(false));
+            assert_eq!(wf_ev["verified"], json!(false));
+        }
+    }
+
+    #[test]
+    fn stdio_schema_and_runtime_rejections_attach_non_execution_evidence_across_v87_surfaces() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "dev-auto".to_string());
+        let runtime = Runtime::new(env);
+        let server = Server::new(&runtime);
+
+        for (tool_name, args, expected_path, expected_flag) in [
+            ("target.preview", json!({ "targetId": "x", "includeScreenshot": "false" }), "$.includeScreenshot", "captureAttempted"),
+            ("target.preview", json!({ "targetId": "x", "includeScreenshot": true }), "$.includeScreenshot", "captureAttempted"),
+            ("automation.step", json!({ "resolve": { "kind": "point" }, "verify": { "unknown": 1 } }), "$.verify.unknown", "dispatched"),
+            ("automation.step", json!({ "resolve": { "kind": "point" }, "verify": { "expected": { "a": 1 } } }), "$.verify.expected", "dispatched"),
+            ("clipboard.set", json!({ "text": 1 }), "$.text", "wroteText"),
+            ("window.focus", json!({ "windowHandleHash": 1 }), "$.windowHandleHash", "foregroundChanged"),
+            ("window.restore", json!({ "windowHandleHash": false }), "$.windowHandleHash", "restoreApplied"),
+            ("input.type", json!({ "text": 123 }), "$.text", "keyboardInput"),
+            ("input.key", json!({ "key": [] }), "$.key", "keyboardInput"),
+            ("admin.request", json!({ "action": 1 }), "$.action", "requestCreated"),
+            ("maa.run", json!({ "pipeline": "bad" }), "$.pipeline", "pipelineExecuted"),
+            ("dom.find", json!({ "selector": 123 }), "$.selector", "domEvaluateAttempted"),
+            ("observe.snapshot", json!({ "sessionId": 1 }), "$.sessionId", "windowRefreshApplied"),
+            ("observe.stop", json!({ "sessionId": true }), "$.sessionId", "releasedBuffers"),
+            ("provider.health", json!({ "providers": [1] }), "$.providers[0]", "dispatched"),
+            ("capabilities.list", json!({ "includeHidden": "true" }), "$.includeHidden", "dispatched"),
+            ("target.resolve", json!({ "kind": "window-region", "bounds": { "left": 0, "top": 0, "width": 0, "height": 5 } }), "$.bounds.width", "targetStored"),
+            ("target.resolve", json!({ "kind": "point", "bounds": { "left": 80, "top": 80, "width": 10, "height": 10 }, "guardBounds": { "left": 0, "top": 0, "width": 50, "height": 50 } }), "$.bounds", "targetStored"),
+            ("automation.step", json!({ "resolve": { "kind": "ocr", "query": "bad" } }), "$.resolve.query", "targetStored"),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            });
+            let mut out = Vec::new();
+            server.serve(Cursor::new(format!("{req}\n")), &mut out).unwrap();
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(reply["result"]["isError"], json!(true), "{tool_name}: {reply}");
+            let sc = &reply["result"]["structuredContent"];
+            assert_eq!(sc["error"]["code"], json!("validation_failed"), "{tool_name}: {sc}");
+            let ev = &sc["evidence"];
+            assert_eq!(ev["inputPath"], json!(expected_path), "{tool_name}: {ev}");
+            assert_eq!(ev[expected_flag], json!(false), "{tool_name}/{expected_flag}: {ev}");
+            assert_eq!(ev["dispatched"], json!(false), "{tool_name}: {ev}");
+            assert_eq!(ev["verified"], json!(false), "{tool_name}: {ev}");
+        }
     }
 }

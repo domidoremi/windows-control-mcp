@@ -65,6 +65,21 @@ pub fn validation_failure_evidence(
         evidence.insert("verified".to_string(), json!(false));
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
+    if matches!(
+        tool.name,
+        "action.click" | "action.scroll" | "action.setValue" | "action.select"
+    ) {
+        // Schema rejection precedes Runtime::run_tool and target routing.
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("partialDispatchPossible".to_string(), json!(false));
+        evidence.insert("fallbackAttempted".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
     if tool.name == "observe.start" {
         evidence.insert("sessionStored".to_string(), json!(false));
         evidence.insert("windowEnumerationAttempted".to_string(), json!(false));
@@ -74,9 +89,25 @@ pub fn validation_failure_evidence(
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("verified".to_string(), json!(false));
     }
-    if tool.name == "observe.events" {
+    if matches!(tool.name, "observe.snapshot" | "observe.events") {
         evidence.insert("windowRefreshApplied".to_string(), json!(false));
         evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        evidence.insert("captureAttempted".to_string(), json!(false));
+        evidence.insert("captureProduced".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "observe.stop" {
+        evidence.insert("releasedBuffers".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if matches!(tool.name, "capabilities.list" | "provider.health") {
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "target.preview" {
+        evidence.insert("previewOnly".to_string(), json!(true));
         evidence.insert("captureAttempted".to_string(), json!(false));
         evidence.insert("captureProduced".to_string(), json!(false));
         evidence.insert("dispatched".to_string(), json!(false));
@@ -91,6 +122,83 @@ pub fn validation_failure_evidence(
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("verified".to_string(), json!(false));
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
+    }
+    if tool.name == "window.isolation" {
+        evidence.insert("route".to_string(), json!("none"));
+        evidence.insert("cdpDiscoveryAttempted".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        evidence.insert("minimizedWakeAttempted".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "clipboard.get" {
+        evidence.insert("clipboardReadAttempted".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "clipboard.set" {
+        evidence.insert("wroteText".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "window.focus" {
+        evidence.insert("foregroundChanged".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "window.restore" {
+        evidence.insert("restoreApplied".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if matches!(tool.name, "input.type" | "input.key") {
+        evidence.insert("keyboardInput".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if matches!(tool.name, "pointer.move" | "pointer.click") {
+        let pointer_flag = if tool.name == "pointer.move" {
+            "pointerMoved"
+        } else {
+            "pointerClicked"
+        };
+        evidence.insert(pointer_flag.to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "exec.run" {
+        evidence.insert("processSpawnAttempted".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "admin.request" {
+        evidence.insert("requestCreated".to_string(), json!(false));
+        evidence.insert("elevated".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "maa.run" {
+        evidence.insert("pipelineExecuted".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "dom.find" {
+        evidence.insert("domPageMatched".to_string(), json!(false));
+        evidence.insert("domEvaluateAttempted".to_string(), json!(false));
+        evidence.insert("domEvaluateResultReceived".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "audit.query" {
+        evidence.insert("auditScanAttempted".to_string(), json!(false));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
+    }
+    if tool.name == "workflow.run" {
+        evidence.insert("stepsRun".to_string(), json!(0));
+        evidence.insert("dispatched".to_string(), json!(false));
+        evidence.insert("verified".to_string(), json!(false));
     }
     if tool.name == "isolation.session" {
         // Schema rejection precedes Runtime::run_tool and the manager/worker queues.
@@ -110,11 +218,16 @@ pub fn validation_failure_evidence(
         evidence.insert("visualChangeObserved".to_string(), Value::Null);
     }
     if tool.name == "target.resolve"
-        || (tool.name == "automation.step" && issue.path == "$.resolve.timeoutMs")
+        || (tool.name == "automation.step"
+            && (issue.path == "$.resolve" || issue.path.starts_with("$.resolve.")))
     {
-        let resolve_args = if tool.name == "target.resolve" { args } else { &args["resolve"] };
+        let resolve_args = if tool.name == "target.resolve" {
+            Some(args)
+        } else {
+            args.get("resolve")
+        };
         let kind = resolve_args
-            .as_object()
+            .and_then(Value::as_object)
             .and_then(|o| o.get("kind"))
             .and_then(Value::as_str)
             .unwrap_or("");
