@@ -477,7 +477,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.interact",
             title: "Background-First Human Interaction",
-            description: "Dispatch mouse and keyboard actions through UIA/CDP; compatible Win32 messages require explicit background mode. Reports route, session observations and dispatch status. Visual changes are observations, not proof of the intended outcome. System input requires intrusive authorization.",
+            description: "Dispatch mouse and keyboard actions through UIA/CDP. Compatible Win32 messages require explicit background mode. Reports route, session observations and dispatch status. UIA typeText reports valueChangeObserved and expectedValueObserved separately. valueVerified covers only the immediate control value. Visual changes do not prove the intended outcome. System input requires intrusive authorization.",
             capability: "action.interact",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -651,7 +651,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 "cwd": { "type": "string" },
                 "includePixels": { "type": "boolean", "default": false },
                 "minimizedStrategy": { "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only", "description": "Capture only. Explicit background_wake may restore the target without activation; failed safety checks retain the resulting state and do not continue capture." },
-                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke" },
+                "operation": { "type": "string", "enum": ["invoke", "setValue", "scroll", "select"], "default": "invoke", "description": "setValue reports immediate UIA value readback separately from dispatch. valueVerified requires acknowledgement, an exact match and the post-dispatch window identity check." },
                 "executionMode": { "type": "string", "enum": ["semantic"], "default": "semantic" },
                 "selectors": { "type": "object", "properties": {
                     "name": { "type": "string" }, "automationId": { "type": "string" },
@@ -960,7 +960,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
-            description: "Optional UIA/DOM set-value action, hidden by default. Reports dispatch progress and session observations; API acknowledgement does not verify the intended value.",
+            description: "Optional UIA/DOM set-value action, hidden by default. Reports dispatch progress and session observations. UIA samples only explicitly unprotected values. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
