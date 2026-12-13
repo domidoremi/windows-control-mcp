@@ -4,7 +4,7 @@
 
 Windows Control MCP 是面向 Windows 11 优先、后台优先控制的原生 Rust 本地 stdio MCP Server。它与 MCP 客户端运行在同一 Windows 用户会话下，提供 35 个受边界约束的工具（19 个默认可见、14 个可由 Profile 门控的隐藏工具、2 个仅环境变量显式启用的 `audit.query` 与 `isolation.session`），覆盖目标窗口采集、依赖应用兼容性的后台键鼠与语义交互、WinRT OCR 与图像模板定位、增量观测与条件等待、虚拟桌面成员管理、自有桌面进程生命周期及有界原生采集／语义交互、本地回环 DOM/CDP、可选 Maa 集成、受控本地命令执行与串行工作流编排。
 
-Cargo 工作区版本：`0.10.75`。
+Cargo 工作区版本：`0.10.76`。
 
 本项目仅面向受信任的本地 Windows 桌面自动化，不得作为远程管理服务使用，也不得绕过 Windows 权限边界。
 
@@ -108,7 +108,8 @@ Cargo 工作区版本：`0.10.75`。
 - `target.resolve.timeoutMs` 与 `automation.step.resolve.timeoutMs` 使用整数 Schema，范围为 50–5000 ms，仅缺省时使用默认值 800 ms。`50.0` 等整值 JSON 必须保留请求预算。显式非法值在解析器查找、模板读取／解码、采集、唤醒或目标存储前返回 `validation_failed`，保留 `inputPath`、`route="none"`、`resolverAttempted=false`、`targetResolved=false`、`targetStored=false` 及未采集／投递／验证阶段。直接 `target.resolve` 的成功／失败 evidence 和成功 data 保留规范化 `timeoutMs` 与 `timeoutScope`：`uia_search` 表示 UIA 遍历预算，其他路由显式标记 `not_applied`，其既有 Provider 预算保持不变。不得将该设置表述为端到端截止时间或同步 COM／原生调用的取消能力。
 - 原生 UIA 搜索在 root 解析及 walker 初始化完成后保留可选 `uiaSearchTiming`：`budgetMs`、`rootResolutionMs`、`walkerInitializationMs`、`traversalMs`、`elapsedMs`、`budgetExpiredBeforeTraversal`。其 `scope` 不含 COM 初始化与目标读回；早期初始化／root 失败不得伪造已完成阶段耗时。耗时为完整毫秒数，阶段求和不得作为精确截止时间判断；`budgetExpiredBeforeTraversal` 比较实际遍历入口时刻。Runtime data／evidence、summary／standard 格式及 smoke 详情保留已知零耗时和预算耗尽状态。计时不证明此前失败原因、应用结果或硬取消。窗口哈希查找必须匹配哈希及可见性，不读取未使用的标题、几何、进程或虚拟桌面元数据；显式 window-info／list 消费者保持这些读取。
 - `observe.waitFor.timeoutMs`、`intervalMs`、`eventFallbackMs` 与 `channelThreshold` 使用整数 Schema，范围与默认值保持不变。`100.0` 等数值为整数的 JSON 必须保留原值，仅缺省字段使用默认值。非整数值、null、错误类型或越界设置在等待／采集前返回 `validation_failed`，不得截断、夹取或改用默认值。原生 `eventFallbackMs` 仍要求不小于 `intervalMs`；`minChangeRatio` 保持小数比例。
-- `observe.waitFor(condition="frame_changed")` 使用 `frameWaitObservationScope="capture_samples"` 保留捕获序列证据。`windowMinimizedBefore` 是首个捕获的初始采样，`windowMinimizedAfter` 是末次捕获的最终采样；`windowStateChanged` 表示两端净变化，端点缺失时为 `null`。`windowStateChangeObserved` 记录捕获内部或相邻捕获端点间的任何已采样变化，首尾状态相同时仍可为 `true`；缺失采样不得伪造 `false`。唤醒尝试／已应用标志与 `wokeFromMinimized` 保留已记录历史。唤醒诊断使用 `wakeObservationScope="latest_recorded_wake_attempt"`；后续失败唤醒必须替换较早成功诊断。前台／光标采样保守合并：已知 `false` 优先，其余未知样本保持 `null`；后续保持样本或外层端点不得提升 `backgroundSafe=false`，不一致的累计采样保留在 `providerObservation`。`beforeCapture` 保留原始基线，`afterCapture` 保留原始末次捕获及失败代码／消息；末次捕获阶段／原生诊断与此前的 `lastObservation` 独立保留。只有基线的超时返回 `observationCompleted=false`、`visualChangeObserved=null`；已完成比较分别报告像素／几何变化与 `conditionVerified`。所有帧等待返回 `dispatched=false`、`verified=false`。这些是采样观测，不验证持续会话安全、新帧或应用预期结果。其他等待 Provider 及捕获／输入路由保持不变。
+- `observe.waitFor(condition="frame_changed")` 使用 `frameWaitObservationScope="capture_samples"` 保留捕获序列证据。`windowMinimizedBefore` 是首个捕获的初始采样，`windowMinimizedAfter` 是末次捕获的最终采样；`windowStateChanged` 表示两端净变化，端点缺失时为 `null`。`windowStateChangeObserved` 记录捕获内部或相邻捕获端点间的任何已采样变化，首尾状态相同时仍可为 `true`；缺失采样不得伪造 `false`。唤醒尝试／已应用标志与 `wokeFromMinimized` 保留已记录历史。唤醒诊断使用 `wakeObservationScope="latest_recorded_wake_attempt"`；后续失败唤醒必须替换较早成功诊断。前台／光标采样保守合并：已知 `false` 优先，其余未知样本保持 `null`；后续保持样本或外层端点不得提升 `backgroundSafe=false`，不一致的累计采样保留在 `providerObservation`。`beforeCapture` 保留原始基线，`afterCapture` 保留原始末次捕获及失败代码／消息；末次捕获阶段／原生诊断与此前的 `lastObservation` 独立保留。只有基线的超时返回 `observationCompleted=false`、`visualChangeObserved=null`；已完成比较分别报告像素／几何变化与 `conditionVerified`。所有帧等待返回 `dispatched=false`、`verified=false`。这些是采样观测，不验证持续会话安全、新帧或应用预期结果。UIA／窗口等待及捕获／输入路由保持不变。
+- 原生 text/image `observe.waitFor` 查询使用固定的非空窗口哈希时，返回 `visualWaitObservationScope="fixed_window_provider_samples"`。窗口状态端点、已观察变化、唤醒历史和前台／光标样本复用帧等待的保守累计规则，但范围是完整 Provider 读取。`firstVisualObservation`／`latestVisualObservation` 保留原始首末 Provider payload，失败时包含原始错误代码／消息；原始字段缺失保持缺失，Provider 读取不得暗示已发生捕获。顶层捕获诊断描述末次读取；终端 Provider 失败保留原始阶段／错误及此前已处理的 `lastObservation`。最新真实唤醒诊断替换旧诊断。后续安全样本或外层端点不得提升累计的 `backgroundSafe=false`；已知 `false` 优先，其余未知会话样本保持未知。这些等待返回 `dispatched=false`、`verified=false`、`visualChangeObserved=null`；只有已完成的匹配观察才能设置 `conditionVerified=true`。UIA／窗口等待及捕获／输入路由保持不变。采样累计不证明持续会话安全、新帧或任意应用兼容性。
 - `observe.start.ttlMs` 使用整数 Schema，范围为 1000–1800000 ms，仅缺省时使用默认值 300000 ms。`1000.0` 等整值 JSON 必须保留请求寿命。小数、错误类型及越界值在窗口枚举、原生订阅和会话存储前返回 `validation_failed`；拒绝保留 `inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` 及未采集／投递／验证阶段。
 - `window.list.limit` 使用整数 Schema，范围为 1–200，仅缺省时使用默认值 50。`1.0` 等整值 JSON 保留请求枚举预算；显式非法值在枚举前返回 `validation_failed`，保留 `inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未采集／投递／验证阶段及 `visualChangeObserved=null`。成功结果将原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` 同步到 data 与 evidence，summary 响应保留这些标量。枚举完成不验证应用结果，必须保留 `dispatched=false`、`verified=false`；失败或截断不得证明窗口不存在。
 - `observe.events.cursor` 和 `limit` 使用整数 Schema：cursor 下限／默认值为 0，limit 范围 1–100、默认值 25。`1.0` 等整值 JSON 必须保留请求位置与页大小，仅缺省字段使用默认值。负数／无法表示的 cursor、小数、错误类型及越界 limit 在会话查找、窗口刷新或原生事件消费前返回 `validation_failed`。
@@ -242,6 +243,21 @@ WINDOWS_CONTROL_MCP_PROFILE = "desktop-auto"
 - `WINDOWS_CONTROL_MCP_MAA_MOCK=1`：启用 Maa Mock Provider 验证。
 
 ## 验收标准
+
+0.10.76 在 2026-12-13（Asia/Tokyo）的本轮记录：
+
+- 原生 text/image 等待在存在性判断前累计固定窗口的 Provider 样本，保留首次唤醒／状态样本及保守的前台／光标历史。首末原始 Provider payload 和失败代码／消息与累计字段独立。UIA／窗口等待、原生捕获／输入路由、Schema、工具数量及依赖保持不变；帧等待复用共同累计逻辑，其范围保持不变。
+- 首次有界资源门控结束时空闲 5.83 GiB、全局 Rust 构建进程两个、项目 target 进程零，未启动验收。后续只读检查为空闲 7.07 GiB、同样两个构建进程。没有终止无关进程。旧基线仅在恢复到 7.46 GiB、两类进程零后启动。
+- 实际 0.10.75 旧基线在 33.26 秒后退出 101，0/1 通过。自有非激活夹具完成 12 次图像读取及七次 OCR 读取。独立最小化状态为 `true→false`，两份结果却报告 `false→false`、唤醒 attempted/applied 均为 false；OCR 超时还缺少 `dispatched`。断言前已销毁夹具。
+- 修复后的聚焦检查在 63.06 秒后退出 101（9.73 GiB、两类进程零），5/6 通过。原生夹具通过，图像／OCR 各读取 15 次，保留首次唤醒／已应用标志、`true→false` 净变化及已观察变化；四项受控累计回归通过。新增范围回归因直接索引错误结果中不存在的 `data` 而失败；现要求 evidence 存在，仅在 data 存在时检查。没有因这项测试代码修正重放原生请求。
+- 聚焦原生采集使用 WGC/D3D11、384×292、448,512 RGBA bytes；独立检查全部 576 个预期标记像素。图像读取以 score 1.0 找到标记；OCR 完成并交付识别，未找到未绘制的 sentinel。两项等待均返回 `timeout`、`matched=false`、`conditionVerified=false`、`verified=false`、`dispatched=false`、`visualChangeObserved=null`。首末原始结果保留各自唤醒采样，唤醒边界保持 `immediate_shell_predecessor`。WGC／OCR 清理报告五／两次 API 确认，`resourceReleaseVerified=false`。
+- 前、后及清理后的独立前台 `104402658`、物理光标 `(1168,733)`、input tick `349116343` 均相等；`IsWindow` 确认夹具不存在。这些端点观测不证明持续安全、新帧、操作已派发或真实应用兼容性。严格会话及真实应用验收未执行。
+- 首次 all-targets Clippy 在 10.65 秒后退出 101（8.21 GiB、两类进程零）：新增 smoke 向量保存借用的结构化回复，超出回复所有者寿命（`E0597`）。现向量持有克隆的回复值；保留原始编译失败记录。
+- 最终 workspace/all-targets Clippy 在 29.62 秒后退出 0（8.65 GiB、两类进程零），零告警。完整串行工作区测试在 204.97 秒后退出 0（8.62 GiB、两类进程零）：agent 8、core 462、dev 4、MCP 36、smoke 20，530 项单元测试全通过。修正后的范围回归通过，owned-worker IPC 完成，实际 stdio lifecycle 入口明确通过六个用例；零测试摘要不作为这些用例的证据。
+- 完整运行的视觉夹具完成 14 次图像读取及 13 次 OCR 读取，均保留首次唤醒／已应用标志和独立观察到的 `true→false` 状态变化，均返回 `timeout`、`conditionVerified=false`、`verified=false`、`dispatched=false`。前台、光标、input tick 与清理后窗口不存在的结果与聚焦回执一致。未改动的 owned-worker stable／recovery／missing-selection／read-only 帧比较报告 hash 相同、RGB／alpha 变化零；PrintWindow 回退、不可用的 Worker 前台采样、`backgroundSafe=false`、Provider verification false 保持可见。本次通过不归因或修复此前原生失败。
+- 串行 debug 构建在 8.92 秒后退出 0（7.68 GiB、两类进程零），四个实际可执行文件存在、五个 Cargo package ID 均为 `0.10.76`；锁文件仅改变这五个工作区包版本。当前 debug `workspace-check`／`publication-check` 在 1.19／0.51 秒后退出 0（7.63／7.38 GiB、两类进程零），均 `ok=true`／`issueCount=0`、catalog 35/35、跟踪内部路径为空。
+- 实际 core smoke 在 4.48 秒后退出 0（8.04 GiB、两类进程零），16/16 步骤通过，服务器版本 `0.10.76`。新增视觉步骤验证缺失窗口 OCR 和非法模板图像失败：各保留一次 Provider 尝试、零捕获／派发、条件／动作验证 false、首末原始失败相同且包含原始代码／消息；未出现帧等待范围或伪造的此前观察。PID `48940` 自然退出 0、I/O 释放、未执行终止；独立查询确认不存在、项目 target 进程零。原 Runtime 环境未设置，恢复后仍未设置，`RuntimeEnvironmentRestored=true`。
+- 完成原始回执记录及独立核对后，仅删除已检查为非链接的 619,165-byte `.codex/tmp/validation-0.10.76.log` 和包含隐藏项检查为空的 `.codex/tmp/smoke-core-0.10.76-runtime` 目录，未使用递归／`Force`。独立查询确认两条原始路径不存在、PID `48940` 不存在、项目 target 进程零；两份原有验收文件及四个 debug 可执行文件保持。没有打包、发布、替换已安装服务或远端同步；既有自动审批推送拒绝继续有效，未重试。
 
 0.10.75 在 2026-12-13（Asia/Tokyo）的本轮记录：
 
