@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.113`。
+Cargo 工作区版本：`0.10.114`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -80,7 +80,8 @@ args = []
 
 | 证据 | 可以得出的结论 |
 | --- | --- |
-| `route`、`captureRoute`、`captureReliable`、`degradedReason` | 实际执行和截图路径、帧可靠性及降级原因。检查失败响应中的证据。 全黑检测只检查 RGB。非黑帧仍需核对窗口身份和内容是否刷新。 |
+| `route`、`captureRoute`、`captureReliable`、`degradedReason` | 实际执行和截图路径、帧可靠性及降级原因。失败时也应检查这些字段。 |
+| `allBlackFrame` | 全黑检测只检查 RGB。`print-window` 返回全黑帧时保留来源，并标记 `captureReliable=false`。非黑帧仍需核对窗口身份和内容是否刷新。 |
 | `dispatched=true` | 提供方已派发操作。应用处理结果仍需检查。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |

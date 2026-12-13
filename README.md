@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.113`.
+Cargo workspace version: `0.10.114`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -80,7 +80,8 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 
 | Evidence | What it establishes |
 | --- | --- |
-| `route`, `captureRoute`, `captureReliable`, `degradedReason` | Actual action and capture paths, frame reliability and reason for degradation. Inspect these on failure too. Black-frame detection checks RGB only. For non-black frames, verify the window identity and freshness separately. |
+| `route`, `captureRoute`, `captureReliable`, `degradedReason` | Actual action and capture paths, frame reliability and reason for degradation. Inspect these on failure too. |
+| `allBlackFrame` | Detection checks RGB only. A black frame from `print-window` retains its source and has `captureReliable=false`. For non-black frames, verify the window identity and freshness separately. |
 | `dispatched=true` | The provider dispatched the action. Check how the application handled it separately. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
 | `verified`, `valueVerified`, `conditionVerified` | Each tool checks a specific outcome. A matching control value confirms its current contents. Saving a file needs a separate check. |
