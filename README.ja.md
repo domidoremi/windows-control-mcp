@@ -4,7 +4,7 @@
 
 Windows Control MCP は、Windows 11 優先のローカル stdio MCP サーバーで、ネイティブ Rust による Windows デスクトップ自動化を提供します。MCP クライアントと同一の Windows ユーザーアカウント上で動作し、35 個の制約付きツール（既定公開 19、Profile ゲート対象の非公開 14、環境変数明示有効化 2 の `audit.query` と `isolation.session`）により、対象ウィンドウのキャプチャ、アプリ互換性に依存するバックグラウンド入力/セマンティック制御、WinRT OCR・画像照合、増分観測・条件待機、仮想デスクトップ所属管理、専用デスクトップのプロセス管理と有界の原生キャプチャ/セマンティック操作、ループバック DOM/CDP、Maa 連携、制御されたローカル実行、直列ワークフローを扱います。
 
-Cargo ワークスペースのバージョン: `0.10.103`。
+Cargo ワークスペースのバージョン: `0.10.104`。
 
 本プロジェクトは信頼されたローカル Windows デスクトップ上の自動化のみを対象としており、リモート管理サービスとしての利用や Windows 権限境界のバイパスは許可されません。
 
@@ -133,6 +133,7 @@ Cargo ワークスペースのバージョン: `0.10.103`。
 - `observe.start.ttlMs` は整数 schema、範囲 1000–1800000 ms、省略時だけ既定値 300000 ms を使用します。`1000.0` のような整数値 JSON は要求寿命を保持しなければなりません。小数、型違い、範囲外は window 列挙、native 購読、session 保存前に `validation_failed` を返し、`inputPath`、`sessionStored=false`、`windowEnumerationAttempted=false`、`nativeUiaSubscriptionAttempted=false` と未取得/送信/検証段階を保持します。
 - `window.list.limit` は整数 schema、範囲 1–200、省略時だけ既定値 50 を使用します。`1.0` のような整数値 JSON は要求列挙予算を保持します。不正な明示値は列挙前に `validation_failed` を返し、`inputPath="$.limit"`、`route="none"`、`windowEnumerationAttempted=false`、`observationCompleted=false`、未取得/送信/検証段階と `visualChangeObserved=null` を保持します。成功結果は原生 `route`、`truncated`、`observationCompleted`、`enumerationScope` を data/evidence にコピーし、summary もこれらの scalar を保持します。列挙完了は app 結果の検証ではなく、`dispatched=false` と `verified=false` を維持します。列挙失敗/打ち切りは window 不在の根拠にしてはなりません。
 - `observe.events.cursor` と `limit` は整数 schema を使用します。cursor の下限/既定は 0、limit は 1–100/既定 25 です。`1.0` のような整数値 JSON は要求した位置/ページ数を保持し、省略時だけ既定値を使います。負数/表現不能 cursor、小数、型違い、範囲外 limit は session 検索、window 更新、native event drain 前に `validation_failed` を返します。
+- `observe.events` はページにフレームイベントがある場合だけ、元の `seq` をキーとする `evidence.frameReceipts` を返します。要約でも各フレームの取得経路、エラー、基準または変化の状態、復元とセッションの観測記録を保持します。外側の前面とカーソルの観測は今回の読み取りに限られます。読み取りで操作の送信や期待結果の検証は行いません。
 - ページ拒否は `inputPath`、`windowRefreshApplied=false`、`nativeEventBufferDrained=false`、取得 attempt/production false、`verified=false` を保持します。符号なし整数 cursor は浮動小数へ変換せず検証し、整数値 float は native sequence index に収まる必要があります。有効 cursor は保持 buffer に合わせて補正し、未来の位置は現在末尾の空ページを返します。cached event のページ読み取りはイベントを消費せず、アプリ結果も検証しません。
 - OCR、画像照合、UIA 検索、`observe.waitFor` はキャプチャ経路、信頼性、フォールバックエラー、ウィンドウ状態、セッション観測を保持します。OCR/image の外側処理は内外の foreground/cursor サンプルを保守的に統合し、既知の `false` を優先し、それ以外の `null` は不明のまま保持します。外側の `true` で内側の不明／変化サンプルや Provider の安全でない状態を昇格してはなりません。内容の不在には `observationCompleted=true` と `observationStatus="not_found"` が必要です。対象ウィンドウの欠落、取得／復帰／認識エラー、プロパティ読み取り失敗、検索の打ち切りは不在の根拠になりません。条件一致は `conditionVerified=true`、`verified=false` を返し、原因や先行操作を検証しません。タイムアウトは `lastObservation` を保持します。同期ネイティブ Provider 呼び出しは復帰後に期限を確認し、`timeoutMs` で強制中断できません。
 - `observe.snapshot(includeFrameDiff=true)` は明示的なウィンドウハッシュまたはセッションヒントを要求します。取得とハッシュ計算は Runtime 状態の書き込みロック外で実行します。初回フレームや対象変更は基準を再設定し、取得失敗は基準を消去して `frame_capture_failed` を記録します。要求したフレーム取得の失敗はエラーを返し、更新済みのウィンドウ情報、`frameObservation`、`deltaEvents` を保持します。キャッシュ読み取りは再取得しません。失敗を含む全取得試行を `screenshotsStarted` に加算します。基準とフレーム変化は `verified=false` のままです。サイズ変更は `diff=null` を返し、画素差分を捏造しません。
