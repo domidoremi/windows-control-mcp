@@ -364,6 +364,95 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
 }
 
 #[test]
+fn live_wait_change_ratio_rejection_preserves_minimized_window() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let input_tick = || {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    };
+    let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let setup_before = SessionSnapshot::capture();
+    let (_class, window, _, _, _) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let before = SessionSnapshot::capture();
+    let input_before = input_tick();
+    let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let mut receipts = Vec::new();
+    for ratio in [serde_json::Value::Null, json!(0.0), json!(1.0001)] {
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        let minimized_before = unsafe { IsIconic(window.0) }.as_bool();
+        let print_before = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
+        let result = runtime.run_tool("observe.waitFor", &json!({
+            "condition": "frame_changed", "minChangeRatio": ratio,
+            "query": { "windowHandleHash": hash, "minimizedStrategy": "background_wake" },
+            "timeoutMs": 50, "intervalMs": 50, "evidenceLevel": "debug",
+        }));
+        receipts.push(json!({
+            "requestedMinChangeRatio": ratio, "result": result,
+            "fixtureMinimizeCallIssued": true, "minimizedBefore": minimized_before,
+            "minimizedAfter": unsafe { IsIconic(window.0) }.as_bool(),
+            "fixtureWmPrintCallsBefore": print_before,
+            "fixtureWmPrintCallsAfter": PRINT_WINDOW_CALLS.load(Ordering::SeqCst),
+        }));
+    }
+    let after = SessionSnapshot::capture();
+    let input_after = input_tick();
+    let raw_hwnd = window.0;
+    drop(window);
+    let present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
+    let after_cleanup = SessionSnapshot::capture();
+    let input_after_cleanup = input_tick();
+    println!("live_wait_change_ratio_rejection={}", json!({
+        "receipts": receipts,
+        "fixtureSetupForegroundBefore": setup_before.foreground,
+        "fixtureSetupCursorBefore": setup_before.cursor,
+        "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+        "foregroundAfterCleanup": after_cleanup.foreground,
+        "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+        "cursorAfterCleanup": after_cleanup.cursor,
+        "inputTickBefore": input_before, "inputTickAfter": input_after,
+        "inputTickAfterCleanup": input_after_cleanup,
+        "independentForegroundPreserved": after.observation_since(before).foreground_preserved,
+        "independentCursorPreserved": after.observation_since(before).cursor_preserved,
+        "windowPresentAfterCleanup": present_after_cleanup,
+        "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
+        "frameFreshnessVerified": false, "inputDispatchPerformed": false,
+    }));
+    for receipt in &receipts {
+        let result = &receipt["result"];
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"]["code"], json!("validation_failed"), "{receipt:?}");
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["inputPath"], json!("$.minChangeRatio"));
+        assert_eq!(evidence["degradedReason"], json!("wait_min_change_ratio_invalid"));
+        assert_eq!(evidence["route"], json!("none"));
+        assert_eq!(evidence["observationStatus"], json!("unavailable"));
+        for key in [
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted",
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+            "observationCompleted", "matched", "conditionVerified", "verified",
+            "intrusiveFallbackRequired",
+        ] {
+            assert_eq!(evidence[key], json!(false), "{key}");
+        }
+        assert_eq!(evidence["visualChangeObserved"], serde_json::Value::Null);
+        assert!(evidence.get("visualChangeObserved").is_some());
+        assert!(result.get("data").is_none());
+        assert!(evidence.get("lastObservation").is_none());
+        assert_eq!(receipt["fixtureWmPrintCallsBefore"], receipt["fixtureWmPrintCallsAfter"]);
+        assert_eq!(receipt["minimizedBefore"], json!(true));
+        assert_eq!(receipt["minimizedAfter"], json!(true));
+    }
+    assert!(!present_after_cleanup);
+}
+
+#[test]
 fn live_image_match_budget_preserves_incomplete_observation_and_background_wake() {
     use base64::Engine as _;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};

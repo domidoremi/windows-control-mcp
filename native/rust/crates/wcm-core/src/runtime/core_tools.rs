@@ -1062,11 +1062,10 @@ impl Runtime {
             Ok(value) => value,
             Err(failure) => return failure,
         };
-        let min_change_ratio = args
-            .get("minChangeRatio")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.01)
-            .clamp(0.0001, 1.0);
+        let min_change_ratio = match self.wait_min_change_ratio(tool, started_at, args) {
+            Ok(value) => value,
+            Err(failure) => return failure,
+        };
         let channel_threshold = match self.wait_integer_argument(tool, started_at, args, "channelThreshold", 16, 1..=255) {
             Ok(value) => value as u8,
             Err(failure) => return failure,
@@ -1123,6 +1122,39 @@ impl Runtime {
             evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
             evidence.insert("conditionVerified".to_string(), json!(false));
             evidence.insert("verified".to_string(), json!(false));
+        }
+        Err(failure)
+    }
+
+    fn wait_min_change_ratio(
+        &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
+    ) -> Result<f64, JsonObject> {
+        let Some(value) = args.get("minChangeRatio") else {
+            return Ok(0.01);
+        };
+        if let Some(ratio) = value.as_f64().filter(|ratio| (0.0001..=1.0).contains(ratio)) {
+            return Ok(ratio);
+        }
+        let mut failure = self.validation_failure(
+            tool, started_at,
+            "observe.waitFor.minChangeRatio must be a number between 0.0001 and 1.0.",
+        );
+        if let Some(evidence) = failure.get_mut("evidence").and_then(Value::as_object_mut) {
+            evidence.insert("inputPath".to_string(), json!("$.minChangeRatio"));
+            evidence.insert("route".to_string(), json!("none"));
+            evidence.insert("degradedReason".to_string(), json!("wait_min_change_ratio_invalid"));
+            screenshot::mark_capture_not_attempted(evidence);
+            for key in [
+                "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+                "observationCompleted", "matched", "conditionVerified", "verified",
+                "intrusiveFallbackRequired",
+            ] {
+                evidence.insert(key.to_string(), json!(false));
+            }
+            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+            evidence.insert("observationStatus".to_string(), json!("unavailable"));
         }
         Err(failure)
     }
@@ -2147,6 +2179,67 @@ mod tests {
                 assert_eq!(failure["evidence"]["verified"], json!(false));
             }
         }
+    }
+
+    #[test]
+    fn wait_min_change_ratio_preserves_valid_values_and_omission_default() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        assert_eq!(runtime.wait_min_change_ratio(&tool, now_ms(), &JsonObject::new()).unwrap(), 0.01);
+        for value in [json!(0.0001), json!(0.01), json!(0.5), json!(1), json!(1.0)] {
+            let args = json!({"minChangeRatio": value});
+            assert_eq!(
+                runtime.wait_min_change_ratio(&tool, now_ms(), args.as_object().unwrap()).unwrap(),
+                value.as_f64().unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn wait_rejects_invalid_change_ratios_before_capture_or_session_admission() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let before = uia_events::registry_status();
+        for condition in ["frame_changed", "text_absent", "image_absent", "uia_present"] {
+            for value in [
+                Value::Null, json!(true), json!("0.01"), json!([]), json!({}),
+                json!(-1.0), json!(0.0), json!(0.00001), json!(1.0001), json!(2),
+            ] {
+                let mut args = json!({
+                    "condition": condition, "minChangeRatio": value,
+                    "timeoutMs": 50, "intervalMs": 50,
+                    "query": {
+                        "windowHandleHash": "must-not-be-read", "minimizedStrategy": "background_wake",
+                        "text": "expected", "templateBase64": "invalid",
+                    },
+                });
+                if condition == "uia_present" {
+                    args["sessionId"] = json!("must-not-be-admitted");
+                }
+                let result = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(result["error"]["code"], json!("validation_failed"), "{condition}: {value}: {result:?}");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], json!("$.minChangeRatio"), "{condition}: {value}: {result:?}");
+                assert_eq!(evidence["route"], json!("none"));
+                assert_eq!(evidence["degradedReason"], json!("wait_min_change_ratio_invalid"));
+                assert_eq!(evidence["observationStatus"], json!("unavailable"));
+                assert_eq!(evidence["dispatchPrimitiveAttempts"], json!(0));
+                for key in [
+                    "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+                    "captureOutputDelivered", "printWindowFallbackAttempted",
+                    "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+                    "observationCompleted", "matched", "conditionVerified", "verified",
+                    "intrusiveFallbackRequired",
+                ] {
+                    assert_eq!(evidence[key], json!(false), "{condition}: {value}: {key}");
+                }
+                assert_eq!(evidence["visualChangeObserved"], Value::Null);
+                assert!(evidence.get("visualChangeObserved").is_some());
+                assert!(evidence.get("lastObservation").is_none());
+                assert!(!result.contains_key("data"));
+            }
+        }
+        assert_eq!(uia_events::registry_status()["workerState"], before["workerState"]);
+        assert!(runtime.state.read().unwrap().targets.is_empty());
     }
 
     #[test]
