@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.108`。
+Cargo 工作区版本：`0.10.109`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -92,6 +92,8 @@ args = []
 `observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。首次采样和路径切换会建立新基线。唤醒须在该次采样显式请求。会话不可用时检查 `observation_session_unavailable` 和 `evidence.frameObservation`，保留已发生的采样与唤醒记录，再创建会话。
 
 UIA 等待缺少有效会话或订阅时返回 `attempts=0` 和 `conditionVerified=false`。`degradedReason` 分别为 `observation_session_unavailable` 或 `native_uia_subscription_unavailable`。不会自动转为轮询。
+
+`observe.stop` 仅在本次移除会话时返回 `releasedBuffers=true`，包括移除时已过期的会话（`sessionExpired=true`）。重复停止不会再次释放。UIA 处理器清理须另查 `nativeHandlerRemovalAcknowledged`。
 
 ## 权限与隔离
 
