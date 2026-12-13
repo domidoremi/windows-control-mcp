@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.119`.
+Cargo workspace version: `0.10.120`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -87,6 +87,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `dispatched=true` | The provider dispatched the action. Check how the application handled it separately. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
 | `verified`, `valueVerified`, `conditionVerified` | Each tool checks a specific outcome. A matching control value confirms its current contents. Saving a file needs a separate check. |
+| `selectionChangeObserved`, `selectionVerified` | UIA clicks and selections via `SelectionItemPattern` compare the same item before and after the call. Verification requires acknowledgement and a selected item on readback. An already selected item can remain unchanged. |
 | `windowState` | Win32 pre-capture state (`minimized`, `visible` or `hidden`). Summaries and subsequent errors retain the sample. Omitted if unavailable. Check `windowMinimizedAfter` for the final sample. |
 | `minimizedWakeAttempted`, `minimizedWakeApplied`, `windowStateChanged` | Wake attempt, observed restore and difference in minimized state between samples. |
 | `captureCursorRequested`, `wgcCursorSettingAcknowledged` | `captureCursor` applies only to WGC. OCR, template matching and frame waits request cursor exclusion. The setter reports `true` on success, `false` with `wgcCursorSettingError` on failure, and `null` if skipped. Check the final route and cursor pixels separately. |
