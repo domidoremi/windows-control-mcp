@@ -236,7 +236,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "sessionId": { "type": "string" },
                     "refresh": { "type": "boolean", "default": false },
-                    "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. A route switch establishes a new baseline with visualChangeObserved=null." },
+                    "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. A route switch establishes a new baseline with visualChangeObserved=null. Recorded samples remain in evidence.frameObservation even if native event collection subsequently fails." },
                     "windowHandleHash": { "type": "string" }
                 }),
                 &["sessionId"],
