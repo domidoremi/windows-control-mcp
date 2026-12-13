@@ -1299,6 +1299,14 @@ mod imp {
         progress.insert("pngDimensions".to_string(), json!({ "width": width, "height": height }));
     }
 
+    fn file_window_state(minimized: bool, visible: bool) -> &'static str {
+        match (minimized, visible) {
+            (true, _) => "minimized",
+            (false, true) => "visible",
+            (false, false) => "hidden",
+        }
+    }
+
     fn screenshot_capture_impl(
         window_handle_hash: &str,
         output_path: &Path,
@@ -1342,6 +1350,11 @@ mod imp {
         let bounds = capture_bounds(hwnd)?;
         let window_dpi = dpi::window_dpi(hwnd);
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let window_state = file_window_state(minimized, visible);
+        let retain_state = |mut error: ProviderError| {
+            error.payload.insert("windowState".to_string(), json!(window_state));
+            error
+        };
         let mut capture_left = bounds.left;
         let mut capture_top = bounds.top;
 
@@ -1360,20 +1373,18 @@ mod imp {
             capture_method,
             capture_reliable,
             background_safe,
-            window_state,
             cap_w,
             cap_h,
             warning,
             degraded_reason,
             intrusive_fallback_required,
         ) = if minimized {
-            write_placeholder_png(output_path, &mut capture_progress, "minimized_no_frame")?;
+            write_placeholder_png(output_path, &mut capture_progress, "minimized_no_frame").map_err(retain_state)?;
             (
                 "none",
                 "minimized-window-metadata-only",
                 false,
                 wake_foreground_preserved,
-                "minimized",
                 bounds.width,
                 bounds.height,
                 Some("window_is_minimized"),
@@ -1381,13 +1392,12 @@ mod imp {
                 false,
             )
         } else if bounds.empty {
-            write_placeholder_png(output_path, &mut capture_progress, "empty_window_bounds")?;
+            write_placeholder_png(output_path, &mut capture_progress, "empty_window_bounds").map_err(retain_state)?;
             (
                 "none",
                 "empty-window-bounds",
                 false,
                 wake_foreground_preserved,
-                if visible { "visible" } else { "hidden" },
                 0,
                 0,
                 Some("window_has_empty_bounds"),
@@ -1395,13 +1405,13 @@ mod imp {
                 false,
             )
         } else {
-            require_visible_window(visible)?;
+            require_visible_window(visible).map_err(retain_state)?;
             let outcome = capture_window_background(
                 hwnd,
                 bounds,
                 options.capture_cursor,
                 output_path,
-            )?;
+            ).map_err(retain_state)?;
             border_disabled = outcome.border_disabled;
             cursor_disabled = outcome.cursor_disabled;
             d3d_driver = outcome.d3d_driver;
@@ -1417,7 +1427,6 @@ mod imp {
                 outcome.method,
                 outcome.reliable,
                 outcome.background_safe && wake_foreground_preserved,
-                "visible",
                 outcome.width,
                 outcome.height,
                 outcome.warning,
@@ -1427,6 +1436,7 @@ mod imp {
         };
 
         record_png_output(&mut capture_progress, cap_w, cap_h);
+        capture_progress.insert("windowState".to_string(), json!(window_state));
         let bytes = fs::metadata(output_path)
             .map_err(|err| {
                 let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
@@ -1510,7 +1520,6 @@ mod imp {
         if minimized_wake_applied {
             out.insert("minimizedWakeApplied".to_string(), json!(true));
         }
-        out.insert("windowState".to_string(), json!(window_state));
         out.insert("windowHandleHash".to_string(), json!(window_handle_hash));
         out.insert("windowsStatus".to_string(), json!("available"));
         Ok(out)
@@ -1799,10 +1808,19 @@ mod imp {
         }
 
         #[test]
+        fn file_capture_minimized_state_takes_precedence_over_visibility_style() {
+            assert_eq!(file_window_state(true, true), "minimized");
+            assert_eq!(file_window_state(true, false), "minimized");
+            assert_eq!(file_window_state(false, true), "visible");
+            assert_eq!(file_window_state(false, false), "hidden");
+        }
+
+        #[test]
         fn screenshot_capture_returns_target_not_found_for_unknown_hash() {
             let tmp = std::env::temp_dir().join("wcm-shot-missing.png");
             let err = screenshot_capture("nonexistent-window-hash", &tmp).unwrap_err();
             assert_eq!(err.code, "target_not_found");
+            assert!(!err.payload.contains_key("windowState"));
             for key in ["dispatched", "verified", "observationCompleted", "captureAttempted"] {
                 assert_eq!(err.payload.get(key), Some(&json!(false)), "{key}");
             }

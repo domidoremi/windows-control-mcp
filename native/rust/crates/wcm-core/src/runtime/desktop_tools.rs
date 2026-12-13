@@ -83,21 +83,12 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     for key in [
         "route",
         "captureMethod",
+        "windowState",
         "pngPlaceholder",
         "pngDimensions",
         "dispatched",
         "verified",
         "visualChangeObserved",
-        "wokeFromMinimized",
-        "minimizedWakeAttempted",
-        "minimizedWakeApplied",
-        "zOrderLowered",
-        "wakeZOrderAtBottom",
-        "wakeZOrderAboveShell",
-        "wakeZOrderBoundary",
-        "wakeZOrderObservationScope",
-        "wakeForegroundPreserved",
-        "wakeError",
     ]
     .into_iter()
     .chain(PNG_EVIDENCE_FIELDS)
@@ -1037,6 +1028,7 @@ mod tests {
         json!({
             "route": route,
             "captureMethod": "controlled-png-output",
+            "windowState": "visible",
             "captureReliable": false,
             "backgroundSafe": false,
             "degradedReason": "wgc_unavailable_print_window_fallback",
@@ -1069,6 +1061,7 @@ mod tests {
         let payload = json!({
             "route":"none", "captureProduced":false, "captureReliable":false,
             "width":640, "height":480, "degradedReason":"minimized_no_frame",
+            "windowState":"minimized",
             "pngPlaceholder":true, "pngDimensions":{"width":1,"height":1}, "allBlackFrame":null,
         }).as_object().unwrap().clone();
         let mut png = Vec::new();
@@ -1082,6 +1075,7 @@ mod tests {
         }
         let payload = prepare_screenshot_pixels(payload, true, png.len(), || Ok(png.as_slice())).unwrap();
         let evidence = window_capture_evidence(&payload);
+        assert_eq!(evidence["windowState"], json!("minimized"));
         assert_eq!(evidence["pngPlaceholder"], json!(true));
         assert_eq!(evidence.get("allBlackFrame"), Some(&Value::Null));
         assert_eq!(evidence["pngDimensions"], json!({"width":1,"height":1}));
@@ -1206,6 +1200,7 @@ mod tests {
             assert_eq!(result["error"]["code"], json!("provider_unavailable"));
             assert_eq!(result["evidence"]["route"], json!(route));
             assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
+            assert_eq!(result["evidence"]["windowState"], json!("visible"));
             assert_eq!(result["evidence"]["minimizedWakeApplied"], json!(true));
             assert_eq!(result["evidence"]["wakeZOrderAtBottom"], json!(at_bottom));
             assert_eq!(
@@ -1276,6 +1271,7 @@ mod tests {
     #[test]
     fn screenshot_evidence_keeps_final_state_and_wake_diagnostics_without_pixels() {
         let source = json!({
+            "windowState":"hidden",
             "route":"none",
             "captureReliable":false,
             "backgroundSafe":false,
@@ -1299,6 +1295,7 @@ mod tests {
             "path":"controlled.png",
         });
         let expected = json!({
+            "windowState":"hidden",
             "provider":"windows-rust",
             "mode":"rust-win32",
             "hostTransport":"in-process",

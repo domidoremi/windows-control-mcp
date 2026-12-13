@@ -574,6 +574,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",
+                        "description": "For Win32 captures, background_wake requests restoration without activation. When sampled, evidence.windowState records the pre-capture state (minimized, visible or hidden). A covered window can be visible. Check windowMinimizedAfter for the final sample.",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only"
                     },
