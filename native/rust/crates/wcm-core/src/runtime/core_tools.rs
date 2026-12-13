@@ -438,25 +438,25 @@ impl Runtime {
         };
         let direct_hash = match args.get("windowHandleHash") {
             None => None,
-            Some(Value::String(raw)) => Some(raw.trim()).filter(|h| !h.is_empty()).map(str::to_string),
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
             Some(_) => {
                 return self.observe_start_validation_failure(
                     tool,
                     started_at,
                     "$.windowHandleHash",
-                    "observe.start.windowHandleHash must be a string.",
+                    "observe.start.windowHandleHash must be a non-empty string when provided.",
                 );
             }
         };
         let hint_hash = match hints.get("windowHandleHash") {
             None => None,
-            Some(Value::String(raw)) => Some(raw.trim()).filter(|h| !h.is_empty()).map(str::to_string),
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
             Some(_) => {
                 return self.observe_start_validation_failure(
                     tool,
                     started_at,
                     "$.hints.windowHandleHash",
-                    "observe.start.hints.windowHandleHash must be a string.",
+                    "observe.start.hints.windowHandleHash must be a non-empty string when provided.",
                 );
             }
         };
@@ -733,13 +733,13 @@ impl Runtime {
         };
         let explicit_watch_hash = match args.get("windowHandleHash") {
             None => None,
-            Some(Value::String(raw)) => Some(raw.trim()).filter(|s| !s.is_empty()).map(ToString::to_string),
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
             Some(_) => {
                 return self.observe_read_validation_failure(
                     tool,
                     started_at,
                     "$.windowHandleHash",
-                    "observe.snapshot.windowHandleHash must be a string.",
+                    "observe.snapshot.windowHandleHash must be a non-empty string when provided.",
                 );
             }
         };
@@ -3024,6 +3024,62 @@ mod tests {
         assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], json!(false));
         assert!(runtime.state.read().unwrap().sessions.is_empty());
         assert_eq!(uia_events::registry_status()["workerState"], native_before["workerState"]);
+    }
+
+    #[test]
+    fn observation_start_rejects_blank_targets_before_using_hints_or_creating_resources() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (direct, hint, path) in [
+            (" \t", "hint-target", "$.windowHandleHash"),
+            ("direct-target", "", "$.hints.windowHandleHash"),
+        ] {
+            for native in [false, true] {
+                let result = runtime.run_tool("observe.start", &json!({
+                    "windowHandleHash": direct, "hints": {"windowHandleHash": hint},
+                    "includeUiaEvents": native,
+                }));
+                assert_eq!(result["error"]["code"], "validation_failed");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], path);
+                for key in ["sessionStored", "windowEnumerationAttempted", "nativeUiaSubscriptionAttempted"] {
+                    assert_eq!(evidence[key], false, "{key}");
+                }
+            }
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn requested_frame_blank_target_does_not_use_session_hint_or_change_baseline() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let start = runtime.run_tool("observe.start", &json!({
+            "includeWindowSummary": false, "windowHandleHash": " direct-target ",
+            "hints": {"windowHandleHash": "hint-target"},
+        }));
+        let id = start["data"]["sessionId"].as_str().unwrap();
+        let before = runtime.update_session(id, |s| {
+            s.last_frame_hash = Some("baseline".to_string());
+            s.last_frame_route = Some("wgc");
+            s.last_frame_window_hash = Some("direct-target".to_string());
+        }).unwrap();
+        assert_eq!(before.hints["windowHandleHash"], "direct-target");
+        for hash in [json!(""), json!(" \t"), Value::Null] {
+            let result = runtime.run_tool("observe.snapshot", &json!({
+                "sessionId": id, "windowHandleHash": hash, "includeFrameDiff": true, "refresh": true,
+            }));
+            assert_eq!(result["error"]["code"], "validation_failed");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["inputPath"], "$.windowHandleHash");
+            for key in ["windowRefreshApplied", "nativeEventBufferDrained", "captureAttempted", "dispatched", "verified"] {
+                assert_eq!(evidence[key], false, "{key}");
+            }
+        }
+        let after = runtime.live_session(id).unwrap();
+        assert_eq!(after.screenshots_started, 0);
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!(after.last_frame_hash, before.last_frame_hash);
+        assert_eq!(after.last_frame_route, before.last_frame_route);
+        assert_eq!(after.last_frame_window_hash, before.last_frame_window_hash);
     }
 
     #[test]

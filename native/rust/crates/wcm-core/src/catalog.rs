@@ -216,8 +216,11 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 1800000, "default": 300000 },
                     "includeUiaEvents": { "type": "boolean", "default": false, "description": "Opt in to native target-subtree signals; no event is not proof of unchanged state." },
-                    "windowHandleHash": { "type": "string", "description": "Explicit native UIA target; overrides hints.windowHandleHash. Required directly or in hints when includeUiaEvents=true." },
-                    "hints": { "type": "object", "additionalProperties": true },
+                    "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank target for frames and native UIA. Overrides hints.windowHandleHash. Required directly or in hints when includeUiaEvents=true." },
+                    "hints": {
+                        "type": "object", "additionalProperties": true,
+                        "properties": { "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+                    },
                     "includeWindowSummary": { "type": "boolean", "default": true }
                 }),
                 &[],
@@ -237,7 +240,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "sessionId": { "type": "string" },
                     "refresh": { "type": "boolean", "default": false },
                     "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. A route switch establishes a new baseline with visualChangeObserved=null. Recorded samples remain in evidence.frameObservation even if native event collection subsequently fails." },
-                    "windowHandleHash": { "type": "string" }
+                    "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank explicit frame target. Omit to use the session window hint." }
                 }),
                 &["sessionId"],
             ),
