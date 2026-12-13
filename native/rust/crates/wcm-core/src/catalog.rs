@@ -455,7 +455,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.scroll",
             title: "Scroll Target",
-            description: "Scroll a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports actual route, primitive acknowledgements and session observations; dispatched is not verified. No automatic intrusive fallback.",
+            description: "Scroll a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports route, primitive acknowledgements and session observations. UIA scrollDirectionVerified requires all acknowledgements and a matching change in scroll percentage. Exact distance remains unverified. No automatic intrusive fallback.",
             capability: "action.scroll",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -660,7 +660,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 }, "additionalProperties": false },
                 "text": { "type": "string" },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
-                "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3 },
+                "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "UIA small scroll steps. scrollDirectionVerified covers only the observed direction after all steps and the window identity check." },
                 "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 1000 },
                 "acknowledgeIntrusive": { "type": "boolean" },
                 "reason": { "type": "string" }
