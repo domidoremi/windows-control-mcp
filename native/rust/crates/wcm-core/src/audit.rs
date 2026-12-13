@@ -93,30 +93,137 @@ pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<Js
     Ok(sanitized)
 }
 
+fn parse_optional_audit_string<'a>(
+    args: &'a JsonObject,
+    key: &str,
+    input_path: &'static str,
+) -> Result<Option<&'a str>, (&'static str, String)> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err((input_path, format!("audit.query.{key} must be a string."))),
+    }
+}
+
+pub(crate) fn query_audit_records_checked(
+    env: &RuntimeEnv,
+    args: &JsonObject,
+) -> Result<JsonObject, (&'static str, String)> {
+    let limit = match args.get("limit") {
+        None => 10usize,
+        Some(val) => {
+            let Some(parsed) = crate::plan::integral_json_i64(val, 1..=50) else {
+                return Err((
+                    "$.limit",
+                    "audit.query.limit must be an integer between 1 and 50.".to_string(),
+                ));
+            };
+            parsed as usize
+        }
+    };
+    let max_scan = match args.get("maxScan") {
+        None => 200usize,
+        Some(val) => {
+            let Some(parsed) = crate::plan::integral_json_i64(val, 1..=1000) else {
+                return Err((
+                    "$.maxScan",
+                    "audit.query.maxScan must be an integer between 1 and 1000.".to_string(),
+                ));
+            };
+            parsed as usize
+        }
+    };
+    let include_summary = match args.get("includeSummary") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err((
+                "$.includeSummary",
+                "audit.query.includeSummary must be a boolean.".to_string(),
+            ));
+        }
+    };
+    let filter_audit_id = parse_optional_audit_string(args, "auditId", "$.auditId")?;
+    let filter_plan_id = parse_optional_audit_string(args, "planId", "$.planId")?;
+    let filter_idemp = parse_optional_audit_string(args, "idempotencyKey", "$.idempotencyKey")?;
+    let filter_source = parse_optional_audit_string(args, "sourceAuditId", "$.sourceAuditId")?;
+    let filter_patch_source = parse_optional_audit_string(
+        args,
+        "recoveryPatchSourceAuditId",
+        "$.recoveryPatchSourceAuditId",
+    )?;
+    let filter_action = parse_optional_audit_string(args, "action", "$.action")?;
+    let _filter_since = parse_optional_audit_string(args, "since", "$.since")?;
+    let filter_outcome = match args.get("outcome") {
+        None => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "success" | "failure") => Some(s.as_str()),
+        Some(_) => {
+            return Err((
+                "$.outcome",
+                "audit.query.outcome must be success or failure.".to_string(),
+            ));
+        }
+    };
+    Ok(query_audit_records_filtered(
+        env,
+        limit,
+        max_scan,
+        include_summary,
+        filter_audit_id,
+        filter_plan_id,
+        filter_idemp,
+        filter_source,
+        filter_patch_source,
+        filter_action,
+        filter_outcome,
+    ))
+}
+
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
-    let path = audit_log_path(env);
     let limit = args
         .get("limit")
-        .and_then(Value::as_u64)
+        .and_then(|v| crate::plan::integral_json_i64(v, 1..=50))
         .unwrap_or(10)
         .clamp(1, 50) as usize;
     let max_scan = args
         .get("maxScan")
-        .and_then(Value::as_u64)
+        .and_then(|v| crate::plan::integral_json_i64(v, 1..=1000))
         .unwrap_or(200)
         .clamp(1, 1000) as usize;
     let include_summary = args
         .get("includeSummary")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    query_audit_records_filtered(
+        env,
+        limit,
+        max_scan,
+        include_summary,
+        args.get("auditId").and_then(Value::as_str),
+        args.get("planId").and_then(Value::as_str),
+        args.get("idempotencyKey").and_then(Value::as_str),
+        args.get("sourceAuditId").and_then(Value::as_str),
+        args.get("recoveryPatchSourceAuditId").and_then(Value::as_str),
+        args.get("action").and_then(Value::as_str),
+        args.get("outcome").and_then(Value::as_str),
+    )
+}
 
-    let filter_audit_id = args.get("auditId").and_then(Value::as_str);
-    let filter_plan_id = args.get("planId").and_then(Value::as_str);
-    let filter_idemp = args.get("idempotencyKey").and_then(Value::as_str);
-    let filter_source = args.get("sourceAuditId").and_then(Value::as_str);
-    let filter_patch_source = args.get("recoveryPatchSourceAuditId").and_then(Value::as_str);
-    let filter_action = args.get("action").and_then(Value::as_str);
-    let filter_outcome = args.get("outcome").and_then(Value::as_str);
+#[allow(clippy::too_many_arguments)]
+fn query_audit_records_filtered(
+    env: &RuntimeEnv,
+    limit: usize,
+    max_scan: usize,
+    include_summary: bool,
+    filter_audit_id: Option<&str>,
+    filter_plan_id: Option<&str>,
+    filter_idemp: Option<&str>,
+    filter_source: Option<&str>,
+    filter_patch_source: Option<&str>,
+    filter_action: Option<&str>,
+    filter_outcome: Option<&str>,
+) -> JsonObject {
+    let path = audit_log_path(env);
 
     let mut matched: Vec<Value> = Vec::new();
     let mut scanned = 0usize;

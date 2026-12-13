@@ -1,11 +1,11 @@
 use serde_json::{Value, json};
 
-use crate::admin::create_admin_request;
+use crate::admin::{create_admin_request, validate_admin_request_args};
 use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
-use crate::audit::{query_audit_records, write_audit_record};
-use crate::exec::run_argv_command;
-use crate::plan::{build_automation_plan, build_workflow_plan, plan_diff};
-use crate::providers::{dom, maa};
+use crate::audit::{query_audit_records_checked, write_audit_record};
+use crate::exec::{run_argv_command, validate_exec_run_args};
+use crate::plan::{build_automation_plan_checked, build_workflow_plan_checked, plan_diff};
+use crate::providers::{dom, maa, screenshot};
 use crate::result::{failure, success};
 use crate::types::{JsonObject, ToolDefinition};
 
@@ -14,6 +14,32 @@ use super::{
 };
 impl Runtime {
     pub(super) fn dom_find(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "selector" | "text" | "role" | "pageId" | "pageUrl" | "pageTitle"
+            ) {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    &format!("Unsupported dom.find field '{key}'."),
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(format!("$.{key}")));
+                    ev.insert("route".to_string(), json!("dom"));
+                    ev.insert("degradedReason".to_string(), json!("dom_find_argument_invalid"));
+                    ev.insert("domPageMatched".to_string(), json!(false));
+                    ev.insert("domEvaluateAttempted".to_string(), json!(false));
+                    ev.insert("domEvaluateResultReceived".to_string(), json!(false));
+                    ev.insert("observationCompleted".to_string(), json!(false));
+                    ev.insert("observationStatus".to_string(), json!("unavailable"));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                    ev.insert("visualChangeObserved".to_string(), Value::Null);
+                }
+                return res;
+            }
+        }
         self.resolve_dom_target(tool, started_at, args)
     }
 
@@ -42,22 +68,62 @@ impl Runtime {
                 data.insert("targetId".to_string(), json!(target_id));
                 data.insert("kind".to_string(), json!("dom"));
                 data.insert("target".to_string(), Value::Object(target));
+                screenshot::copy_capture_evidence(&payload, &mut data);
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("dom"));
                 ev.insert("route".to_string(), json!("dom"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                screenshot::copy_capture_evidence(&payload, &mut ev);
+                for key in [
+                    "domPageMatched",
+                    "domEvaluateAttempted",
+                    "domEvaluateResultReceived",
+                    "dispatched",
+                    "verified",
+                    "visualChangeObserved",
+                ] {
+                    if let Some(value) = payload.get(key) {
+                        data.insert(key.to_string(), value.clone());
+                        ev.insert(key.to_string(), value.clone());
+                    }
+                }
                 success(tool, started_at, data, ev)
             }
             Err(err) => {
                 let mut ev = err.payload.clone();
+                if tool.name == "target.resolve"
+                    && let Some(raw_path) = ev.get("inputPath").and_then(Value::as_str)
+                {
+                    let mapped = if raw_path == "$" {
+                        "$.query".to_string()
+                    } else if let Some(rest) = raw_path.strip_prefix("$.") {
+                        if rest.starts_with("query.") {
+                            raw_path.to_string()
+                        } else {
+                            format!("$.query.{rest}")
+                        }
+                    } else {
+                        raw_path.to_string()
+                    };
+                    ev.insert("inputPath".to_string(), json!(mapped));
+                }
                 ev.insert("provider".to_string(), json!("dom"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                let next_action = if err.code == "validation_failed" {
+                    "Provide a non-empty selector, text, or role on a loopback http:// or ws:// CDP endpoint."
+                } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_query_script_exception") {
+                    "Inspect providerScriptError and fix the CSS selector or page query expression."
+                } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_page_not_found") {
+                    "Verify pageId, pageUrl, or pageTitle against /json/list page targets."
+                } else {
+                    "Configure WINDOWS_CONTROL_MCP_DOM_CDP_URL on loopback and verify the target selector, text, or role."
+                };
                 failure(
                     tool,
                     started_at,
                     &err.code,
                     err.message,
-                    "Configure WINDOWS_CONTROL_MCP_DOM_CDP_URL on loopback and verify the target selector.",
+                    next_action,
                     ev,
                     true,
                 )
@@ -66,6 +132,16 @@ impl Runtime {
     }
 
     pub(super) fn maa_run(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        if let Err(err) = maa::validate_maa_run_args(args, &self.env) {
+            let mut res = self.validation_failure(tool, started_at, &err.message);
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!(err.input_path));
+                ev.insert("pipelineExecuted".to_string(), json!(false));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return res;
+        }
         if !is_trusted_full_auto(&self.env) {
             let has_impact = args
                 .get("expectedImpact")
@@ -83,6 +159,9 @@ impl Runtime {
                     "requiredImpact".to_string(),
                     json!(["maaPipelineTask", "appAutomation"]),
                 );
+                ev.insert("pipelineExecuted".to_string(), json!(false));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 return failure(
                     tool,
@@ -134,6 +213,16 @@ impl Runtime {
     }
 
     pub(super) fn exec_run(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
+        if let Err(err) = validate_exec_run_args(args) {
+            let mut res = self.validation_failure(tool, started_at, &err.message);
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!(err.input_path));
+                ev.insert("processSpawnAttempted".to_string(), json!(false));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return res;
+        }
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -152,6 +241,7 @@ impl Runtime {
                     .and_then(|r| r.get("auditId").and_then(Value::as_str).map(ToString::to_string));
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("exec"));
+                ev.insert("processSpawnAttempted".to_string(), json!(true));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 if let Some(id) = audit_id {
                     ev.insert("auditId".to_string(), json!(id));
@@ -161,6 +251,9 @@ impl Runtime {
             Err((code, msg)) => {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("exec"));
+                ev.insert("processSpawnAttempted".to_string(), json!(code != "validation_failed"));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 failure(tool, started_at, &code, msg, "Verify argv and cwd, then retry.", ev, true)
             }
@@ -173,6 +266,17 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        if let Err(err) = validate_admin_request_args(args) {
+            let mut res = self.validation_failure(tool, started_at, &err.message);
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!(err.input_path));
+                ev.insert("requestCreated".to_string(), json!(false));
+                ev.insert("elevated".to_string(), json!(false));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return res;
+        }
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
@@ -215,9 +319,22 @@ impl Runtime {
     }
 
     pub(super) fn audit_query(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let data = query_audit_records(&self.env, args);
+        let data = match query_audit_records_checked(&self.env, args) {
+            Ok(records) => records,
+            Err((input_path, msg)) => {
+                let mut res = self.validation_failure(tool, started_at, &msg);
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(input_path));
+                    ev.insert("auditScanAttempted".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         let mut ev = JsonObject::new();
         ev.insert("provider".to_string(), json!("audit"));
+        ev.insert("auditScanAttempted".to_string(), json!(true));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         success(tool, started_at, data, ev)
     }
@@ -228,9 +345,31 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let plan = match build_automation_plan(args) {
+        let plan = match build_automation_plan_checked(args) {
             Ok(p) => p,
-            Err(msg) => return self.validation_failure(tool, started_at, &msg),
+            Err(err) => {
+                let mut result = self.validation_failure(tool, started_at, &err.message);
+                if let Some(ev) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(err.input_path));
+                    ev.insert("route".to_string(), json!("none"));
+                    ev.insert("captureRoute".to_string(), json!("none"));
+                    ev.insert("observationStatus".to_string(), json!("unavailable"));
+                    ev.insert("visualChangeObserved".to_string(), Value::Null);
+                    screenshot::mark_capture_not_attempted(ev);
+                    ev.insert("minimizedWakeAttempted".to_string(), json!(false));
+                    ev.insert("minimizedWakeApplied".to_string(), json!(false));
+                    ev.insert("actionAttempted".to_string(), json!(false));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("dispatchStage".to_string(), json!("before_dispatch"));
+                    ev.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+                    ev.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+                    ev.insert("partialDispatchPossible".to_string(), json!(false));
+                    ev.insert("observationCompleted".to_string(), json!(false));
+                    ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return result;
+            }
         };
         if plan.planned_steps > plan.max_steps || plan.planned_screenshots > plan.max_screenshots {
             let mut ev = JsonObject::new();
@@ -385,12 +524,7 @@ impl Runtime {
             .unwrap_or("")
             .to_string();
 
-        let mut action_call = args
-            .get("action")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        action_call.remove("type");
+        let mut action_call = plan.action_call_args.clone();
         action_call.insert("targetId".to_string(), json!(target_id));
         let action_res = self.run_tool(&plan.action_tool_name, &Value::Object(action_call));
         if action_res.get("ok") != Some(&json!(true)) {
@@ -416,12 +550,81 @@ impl Runtime {
             );
         }
 
+        let mut steps_run: usize = 2;
+        let mut preview_res: Option<JsonObject> = None;
+        if plan.verify_preview {
+            steps_run = steps_run.saturating_add(1);
+            let res = self.run_tool("target.preview", &json!({ "targetId": target_id }));
+            if res.get("ok") != Some(&json!(true)) {
+                let code = res
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("internal_error");
+                let mut ev = automation_step_stage_evidence_with_verify(
+                    &plan.current_plan_id,
+                    &resolve_res,
+                    Some(&action_res),
+                    Some(&res),
+                    None,
+                );
+                ev.insert("failedStep".to_string(), json!("target.preview"));
+                return failure(
+                    tool,
+                    started_at,
+                    code,
+                    "automation.step verify target.preview failed.",
+                    "Inspect previewResult.error and prior stage receipts; action dispatch already completed.",
+                    ev,
+                    true,
+                );
+            }
+            preview_res = Some(res);
+        }
+
+        let mut screenshot_res: Option<JsonObject> = None;
+        if plan.verify_screenshot {
+            steps_run = steps_run.saturating_add(1);
+            let res = self.run_tool(
+                "screenshot.capture",
+                &json!({
+                    "targetId": target_id,
+                    "minimizedStrategy": plan.verify_minimized_strategy,
+                }),
+            );
+            if res.get("ok") != Some(&json!(true)) {
+                let code = res
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("internal_error");
+                let mut ev = automation_step_stage_evidence_with_verify(
+                    &plan.current_plan_id,
+                    &resolve_res,
+                    Some(&action_res),
+                    preview_res.as_ref(),
+                    Some(&res),
+                );
+                ev.insert("failedStep".to_string(), json!("screenshot.capture"));
+                return failure(
+                    tool,
+                    started_at,
+                    code,
+                    "automation.step verify screenshot.capture failed.",
+                    "Inspect screenshotResult.error and prior stage receipts; action dispatch already completed.",
+                    ev,
+                    true,
+                );
+            }
+            screenshot_res = Some(res);
+        }
+
         let mut data = JsonObject::new();
         data.insert("planId".to_string(), json!(plan.current_plan_id));
         data.insert("actionType".to_string(), json!(plan.action_type));
         data.insert("targetId".to_string(), json!(target_id));
         data.insert("replayed".to_string(), json!(false));
-        data.insert("stepsRun".to_string(), json!(2));
+        data.insert("stepsRun".to_string(), json!(steps_run));
 
         if !idempotency_key.is_empty() {
             let replay_key = format!("{AUTOMATION_STEP_REPLAY_PREFIX}{idempotency_key}");
@@ -434,20 +637,83 @@ impl Runtime {
                 },
             );
         }
-        let ev = automation_step_stage_evidence(
+        let ev = automation_step_stage_evidence_with_verify(
             &plan.current_plan_id,
             &resolve_res,
             Some(&action_res),
+            preview_res.as_ref(),
+            screenshot_res.as_ref(),
         );
         success(tool, started_at, data, ev)
     }
 
     pub(super) fn workflow_run(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let plan = match build_workflow_plan(args) {
-            Ok(p) => p,
-            Err(msg) => return self.validation_failure(tool, started_at, &msg),
+        let dry_run = match args.get("dryRun") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                let mut res = self.validation_failure(tool, started_at, "workflow.run.dryRun must be a boolean.");
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!("$.dryRun"));
+                    ev.insert("stepsRun".to_string(), json!(0));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
         };
-        let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+        for (field, path) in [
+            ("expectedPlanId", "$.expectedPlanId"),
+            ("idempotencyKey", "$.idempotencyKey"),
+            ("recoveryPatchSourceAuditId", "$.recoveryPatchSourceAuditId"),
+            ("reason", "$.reason"),
+        ] {
+            if let Some(val) = args.get(field)
+                && !val.is_string()
+            {
+                let mut res = self.validation_failure(
+                    tool,
+                    started_at,
+                    &format!("workflow.run.{field} must be a string."),
+                );
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(path));
+                    ev.insert("stepsRun".to_string(), json!(0));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        }
+        if let Some(ack_val) = args.get("acknowledgeIntrusive")
+            && !ack_val.is_boolean()
+        {
+            let mut res = self.validation_failure(
+                tool,
+                started_at,
+                "workflow.run.acknowledgeIntrusive must be a boolean.",
+            );
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!("$.acknowledgeIntrusive"));
+                ev.insert("stepsRun".to_string(), json!(0));
+                ev.insert("dispatched".to_string(), json!(false));
+                ev.insert("verified".to_string(), json!(false));
+            }
+            return res;
+        }
+        let plan = match build_workflow_plan_checked(args) {
+            Ok(p) => p,
+            Err(err) => {
+                let mut res = self.validation_failure(tool, started_at, &err.message);
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(err.input_path));
+                    ev.insert("stepsRun".to_string(), json!(0));
+                    ev.insert("dispatched".to_string(), json!(false));
+                    ev.insert("verified".to_string(), json!(false));
+                }
+                return res;
+            }
+        };
         let expected_plan_id = args
             .get("expectedPlanId")
             .and_then(Value::as_str)
@@ -667,6 +933,16 @@ fn automation_step_stage_evidence(
     resolve_result: &JsonObject,
     action_result: Option<&JsonObject>,
 ) -> JsonObject {
+    automation_step_stage_evidence_with_verify(plan_id, resolve_result, action_result, None, None)
+}
+
+fn automation_step_stage_evidence_with_verify(
+    plan_id: &str,
+    resolve_result: &JsonObject,
+    action_result: Option<&JsonObject>,
+    preview_result: Option<&JsonObject>,
+    screenshot_result: Option<&JsonObject>,
+) -> JsonObject {
     let mut evidence = JsonObject::new();
     evidence.insert("planId".to_string(), json!(plan_id));
     evidence.insert("nativeRuntime".to_string(), json!("rust"));
@@ -678,6 +954,15 @@ fn automation_step_stage_evidence(
     } else {
         // The action was skipped; resolve may already have changed the window state.
         evidence.insert("dispatched".to_string(), json!(false));
+    }
+    if let Some(preview) = preview_result {
+        evidence.insert("previewResult".to_string(), Value::Object(preview.clone()));
+    }
+    if let Some(screenshot) = screenshot_result {
+        evidence.insert(
+            "screenshotResult".to_string(),
+            Value::Object(screenshot.clone()),
+        );
     }
     evidence
 }
@@ -994,5 +1279,334 @@ mod tests {
         assert_eq!(resolve["evidence"]["captureProduced"], json!(false));
         assert_eq!(resolve["evidence"]["minimizedWakeAttempted"], json!(false));
         assert_eq!(resolve["evidence"]["verified"], json!(false));
+    }
+
+    #[test]
+    fn automation_step_rejects_invalid_action_and_budget_before_resolve_or_idempotency() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (args, expected_path) in [
+            (
+                json!({
+                    "idempotencyKey": "invalid-step-1",
+                    "resolve": { "kind": "point", "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 } },
+                    "action": { "type": "scroll" }
+                }),
+                "$.action.direction",
+            ),
+            (
+                json!({
+                    "idempotencyKey": "invalid-step-2",
+                    "resolve": { "kind": "point", "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 } },
+                    "action": { "type": "scroll", "direction": "down", "amount": 2.5 }
+                }),
+                "$.action.amount",
+            ),
+            (
+                json!({
+                    "idempotencyKey": "invalid-step-3",
+                    "resolve": { "kind": "point", "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 } },
+                    "action": { "type": "click", "timeoutMs": 49 }
+                }),
+                "$.action.timeoutMs",
+            ),
+            (
+                json!({
+                    "idempotencyKey": "invalid-step-4",
+                    "resolve": { "kind": "point", "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 } },
+                    "action": { "type": "preview" },
+                    "budget": { "maxSteps": 0 }
+                }),
+                "$.budget.maxSteps",
+            ),
+            (
+                json!({
+                    "idempotencyKey": "invalid-step-5",
+                    "resolve": { "kind": "point", "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 } },
+                    "action": { "type": "preview" },
+                    "budget": { "maxScreenshots": 2 }
+                }),
+                "$.budget.maxScreenshots",
+            ),
+        ] {
+            let result = runtime.run_tool("automation.step", &args);
+            assert_eq!(result["ok"], json!(false), "{args}");
+            assert_eq!(result["error"]["code"], json!("validation_failed"), "{args}");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(evidence["route"], json!("none"));
+            assert_eq!(evidence["captureRoute"], json!("none"));
+            assert_eq!(evidence["actionAttempted"], json!(false));
+            assert_eq!(evidence["dispatched"], json!(false));
+            assert_eq!(evidence["dispatchStage"], json!("before_dispatch"));
+            assert_eq!(evidence["captureAttempted"], json!(false));
+            assert_eq!(evidence["minimizedWakeAttempted"], json!(false));
+            assert_eq!(evidence["verified"], json!(false));
+            assert!(evidence.get("resolveResult").is_none());
+            assert!(runtime.state.read().unwrap().targets.is_empty());
+            assert!(runtime.state.read().unwrap().completed_idempotency_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn exec_audit_and_workflow_validate_arguments_before_side_effects() {
+        let temp_dir = std::env::temp_dir().join(format!("wcm-orch-val-{}", crate::result::trace_id()));
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            temp_dir.display().to_string(),
+        );
+        let runtime = Runtime::new(env);
+
+        for (args, expected_path) in [
+            (json!({}), "$.argv"),
+            (json!({ "argv": [] }), "$.argv"),
+            (json!({ "argv": ["   "] }), "$.argv[0]"),
+            (json!({ "argv": ["cmd", 1] }), "$.argv[1]"),
+            (json!({ "argv": ["cmd"], "cwd": 123 }), "$.cwd"),
+            (json!({ "argv": ["cmd"], "timeoutMs": 99 }), "$.timeoutMs"),
+            (json!({ "argv": ["cmd"], "timeoutMs": 60_001 }), "$.timeoutMs"),
+            (json!({ "argv": ["cmd"], "timeoutMs": 100.5 }), "$.timeoutMs"),
+        ] {
+            let res = runtime.run_tool("exec.run", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["processSpawnAttempted"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+        }
+
+        for (args, expected_path) in [
+            (json!({ "limit": 0 }), "$.limit"),
+            (json!({ "limit": 51 }), "$.limit"),
+            (json!({ "limit": 1.5 }), "$.limit"),
+            (json!({ "maxScan": 0 }), "$.maxScan"),
+            (json!({ "maxScan": 1001 }), "$.maxScan"),
+            (json!({ "maxScan": 10.5 }), "$.maxScan"),
+            (json!({ "includeSummary": "true" }), "$.includeSummary"),
+            (json!({ "outcome": "pending" }), "$.outcome"),
+            (json!({ "planId": 42 }), "$.planId"),
+        ] {
+            let res = runtime.run_tool("audit.query", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["auditScanAttempted"], json!(false));
+        }
+        let audit_ok = runtime.run_tool("audit.query", &json!({ "limit": 5.0, "maxScan": 25.0 }));
+        assert_eq!(audit_ok["ok"], json!(true));
+        assert_eq!(audit_ok["evidence"]["auditScanAttempted"], json!(true));
+
+        for (args, expected_path) in [
+            (
+                json!({ "steps": [{ "tool": "health" }], "dryRun": "true" }),
+                "$.dryRun",
+            ),
+            (
+                json!({ "steps": [{ "tool": "health" }], "expectedPlanId": 123 }),
+                "$.expectedPlanId",
+            ),
+            (
+                json!({
+                    "steps": [{ "tool": "health" }],
+                    "recoveryPatches": [{ "stepIndex": 0.5 }]
+                }),
+                "$.recoveryPatches[0].stepIndex",
+            ),
+            (
+                json!({
+                    "steps": [{ "tool": "health", "unexpectedStepKey": 1 }]
+                }),
+                "$.steps[0].unexpectedStepKey",
+            ),
+            (
+                json!({
+                    "steps": [{ "tool": "health" }],
+                    "unexpectedWorkflowKey": true
+                }),
+                "$.unexpectedWorkflowKey",
+            ),
+        ] {
+            let res = runtime.run_tool("workflow.run", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["stepsRun"], json!(0));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn maa_admin_workflow_and_automation_verify_validate_before_side_effects_and_preserve_stage_scoping() {
+        let temp_dir = std::env::temp_dir().join(format!("wcm-orch-v87-{}", crate::result::trace_id()));
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            temp_dir.display().to_string(),
+        );
+        let runtime = Runtime::new(env);
+
+        for (args, expected_path) in [
+            (json!({}), "$.pipeline"),
+            (json!({ "pipeline": [] }), "$.pipeline"),
+            (json!({ "pipeline": { "step1": "Click" } }), "$.pipeline.step1"),
+            (
+                json!({ "pipeline": { "step1": { "action": 123 } } }),
+                "$.pipeline.step1.action",
+            ),
+            (
+                json!({ "pipeline": { "step1": {} }, "dryRun": "false" }),
+                "$.dryRun",
+            ),
+            (
+                json!({ "pipeline": { "step1": {} }, "execute": 1 }),
+                "$.execute",
+            ),
+            (
+                json!({ "pipeline": { "step1": {} }, "dryRun": false, "execute": true }),
+                "$.windowHandleHash",
+            ),
+            (
+                json!({ "pipeline": { "step1": {} }, "expectedImpact": ["appAutomation", 1] }),
+                "$.expectedImpact[1]",
+            ),
+        ] {
+            let res = runtime.run_tool("maa.run", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["pipelineExecuted"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+
+        for (args, expected_path) in [
+            (json!({}), "$.action"),
+            (json!({ "action": "   " }), "$.action"),
+            (json!({ "action": 123 }), "$.action"),
+            (json!({ "action": "restart", "reason": false }), "$.reason"),
+            (
+                json!({ "action": "restart", "acknowledgeIntrusive": "true" }),
+                "$.acknowledgeIntrusive",
+            ),
+            (
+                json!({ "action": "restart", "expectedImpact": "adminElevation" }),
+                "$.expectedImpact",
+            ),
+            (
+                json!({ "action": "restart", "expectedImpact": ["adminElevation", 9] }),
+                "$.expectedImpact[1]",
+            ),
+        ] {
+            let res = runtime.run_tool("admin.request", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["requestCreated"], json!(false));
+            assert_eq!(res["evidence"]["elevated"], json!(false));
+            assert_eq!(res["evidence"]["dispatched"], json!(false));
+            assert_eq!(res["evidence"]["verified"], json!(false));
+        }
+        assert!(!temp_dir.join("admin-requests").exists());
+
+        for (args, expected_path) in [
+            (
+                json!({ "steps": [{ "tool": "health" }], "dryRun": true, "reason": 42 }),
+                "$.reason",
+            ),
+            (
+                json!({ "steps": [{ "tool": "health" }], "dryRun": true, "acknowledgeIntrusive": "true" }),
+                "$.acknowledgeIntrusive",
+            ),
+        ] {
+            let res = runtime.run_tool("workflow.run", &args);
+            assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
+            assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["stepsRun"], json!(0));
+        }
+
+        // automation.step rejects unimplemented verify.expected before resolving.
+        let bad_verify = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 }
+                },
+                "verify": { "expected": { "title": "Ready" } }
+            }),
+        );
+        assert_eq!(bad_verify["error"]["code"], json!("validation_failed"));
+        assert_eq!(bad_verify["evidence"]["inputPath"], json!("$.verify.expected"));
+        assert_eq!(bad_verify["evidence"]["actionAttempted"], json!(false));
+        assert_eq!(bad_verify["evidence"]["dispatched"], json!(false));
+
+        // automation.step runs verify.screenshot and preserves prior stage receipts on verify failure.
+        let verify_cap_fail = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "bounds": { "left": 5, "top": 5, "width": 10, "height": 10 },
+                    "query": { "windowHandleHash": "0000000000000000" }
+                },
+                "action": { "type": "preview" },
+                "verify": { "screenshot": true, "minimizedStrategy": "report_only" }
+            }),
+        );
+        assert_eq!(verify_cap_fail["ok"], json!(false));
+        assert_eq!(verify_cap_fail["error"]["code"], json!("target_not_found"));
+        let ev = &verify_cap_fail["evidence"];
+        assert_eq!(ev["failedStep"], json!("screenshot.capture"));
+        assert_eq!(ev["resolveResult"]["ok"], json!(true));
+        assert_eq!(ev["actionResult"]["ok"], json!(true));
+        assert_eq!(ev["screenshotResult"]["ok"], json!(false));
+        assert_eq!(ev["screenshotResult"]["evidence"]["captureAttempted"], json!(false));
+        for field in [
+            "foregroundPreserved",
+            "cursorPreserved",
+            "backgroundSafe",
+            "verified",
+            "pngBase64",
+        ] {
+            assert!(ev.get(field).is_none(), "{field} must remain stage-scoped");
+        }
+
+        let preview_stage = json!({
+            "ok": true,
+            "data": { "previewOnly": true },
+            "evidence": { "previewOnly": true, "verified": false }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let screenshot_stage = json!({
+            "ok": true,
+            "data": { "pngBase64": "a".repeat(200) },
+            "evidence": { "captureRoute": "wgc", "verified": false, "foregroundPreserved": true }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let combined = automation_step_stage_evidence_with_verify(
+            "plan_verify",
+            ev["resolveResult"].as_object().unwrap(),
+            ev["actionResult"].as_object(),
+            Some(&preview_stage),
+            Some(&screenshot_stage),
+        );
+        for field in [
+            "foregroundPreserved",
+            "cursorPreserved",
+            "backgroundSafe",
+            "verified",
+            "pngBase64",
+        ] {
+            assert!(combined.get(field).is_none(), "{field} must remain stage-scoped");
+        }
+        let summary = summarize_evidence(Some(&Value::Object(combined)));
+        assert_eq!(summary["previewResult"]["ok"], json!(true));
+        assert_eq!(summary["screenshotResult"]["data"]["pngBase64Length"], json!(200));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

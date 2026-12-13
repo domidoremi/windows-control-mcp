@@ -326,20 +326,141 @@ pub fn native_maa_scroll(
     })
 }
 
-pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObject, ProviderError> {
+#[derive(Debug, Clone)]
+pub struct ValidatedMaaArgs {
+    pub pipeline: JsonObject,
+    pub dry_run: bool,
+    pub execute: bool,
+    pub window_handle_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaaValidationError {
+    pub input_path: String,
+    pub message: String,
+}
+
+pub fn validate_maa_run_args(
+    args: &JsonObject,
+    env: &RuntimeEnv,
+) -> Result<ValidatedMaaArgs, MaaValidationError> {
     let Some(pipeline) = args.get("pipeline").and_then(Value::as_object) else {
-        return Err(ProviderError::new(
-            "validation_failed",
-            "maa.run requires a pipeline object.",
-            JsonObject::new(),
-        ));
+        return Err(MaaValidationError {
+            input_path: "$.pipeline".to_string(),
+            message: "maa.run requires a pipeline object.".to_string(),
+        });
+    };
+    for (node_key, node_val) in pipeline {
+        let Some(node_obj) = node_val.as_object() else {
+            return Err(MaaValidationError {
+                input_path: format!("$.pipeline.{node_key}"),
+                message: format!("maa.run pipeline node '{node_key}' must be an object."),
+            });
+        };
+        if let Some(act_val) = node_obj.get("action")
+            && !act_val.is_string()
+        {
+            return Err(MaaValidationError {
+                input_path: format!("$.pipeline.{node_key}.action"),
+                message: format!("maa.run pipeline node '{node_key}' action must be a string."),
+            });
+        }
+    }
+    let dry_run = match args.get("dryRun") {
+        None => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(MaaValidationError {
+                input_path: "$.dryRun".to_string(),
+                message: "maa.run.dryRun must be a boolean.".to_string(),
+            });
+        }
+    };
+    let execute = match args.get("execute") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(MaaValidationError {
+                input_path: "$.execute".to_string(),
+                message: "maa.run.execute must be a boolean.".to_string(),
+            });
+        }
+    };
+    let window_handle_hash = match args.get("windowHandleHash") {
+        None => String::new(),
+        Some(Value::String(raw)) => raw.trim().to_string(),
+        Some(_) => {
+            return Err(MaaValidationError {
+                input_path: "$.windowHandleHash".to_string(),
+                message: "maa.run.windowHandleHash must be a string.".to_string(),
+            });
+        }
+    };
+    if let Some(reason_val) = args.get("reason")
+        && !reason_val.is_string()
+    {
+        return Err(MaaValidationError {
+            input_path: "$.reason".to_string(),
+            message: "maa.run.reason must be a string.".to_string(),
+        });
+    }
+    if let Some(ack_val) = args.get("acknowledgeIntrusive")
+        && !ack_val.is_boolean()
+    {
+        return Err(MaaValidationError {
+            input_path: "$.acknowledgeIntrusive".to_string(),
+            message: "maa.run.acknowledgeIntrusive must be a boolean.".to_string(),
+        });
+    }
+    if let Some(impacts_val) = args.get("expectedImpact") {
+        let Some(items) = impacts_val.as_array() else {
+            return Err(MaaValidationError {
+                input_path: "$.expectedImpact".to_string(),
+                message: "maa.run.expectedImpact must be an array of strings.".to_string(),
+            });
+        };
+        for (idx, item) in items.iter().enumerate() {
+            if !item.is_string() {
+                return Err(MaaValidationError {
+                    input_path: format!("$.expectedImpact[{idx}]"),
+                    message: "maa.run.expectedImpact items must be strings.".to_string(),
+                });
+            }
+        }
+    }
+    let mode = maa_mode(env);
+    if !dry_run && execute && mode != "mock" && window_handle_hash.is_empty() {
+        return Err(MaaValidationError {
+            input_path: "$.windowHandleHash".to_string(),
+            message: "maa.run execution in native mode requires windowHandleHash.".to_string(),
+        });
+    }
+    Ok(ValidatedMaaArgs {
+        pipeline: pipeline.clone(),
+        dry_run,
+        execute,
+        window_handle_hash,
+    })
+}
+
+pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObject, ProviderError> {
+    let ValidatedMaaArgs {
+        pipeline,
+        dry_run,
+        execute,
+        ..
+    } = match validate_maa_run_args(args, env) {
+        Ok(validated) => validated,
+        Err(err) => {
+            let mut ev = JsonObject::new();
+            ev.insert("inputPath".to_string(), json!(err.input_path));
+            ev.insert("pipelineExecuted".to_string(), json!(false));
+            ev.insert("dispatched".to_string(), json!(false));
+            ev.insert("verified".to_string(), json!(false));
+            return Err(ProviderError::new("validation_failed", err.message, ev));
+        }
     };
     let mode = maa_mode(env);
-    let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
-    let execute = args
-        .get("execute")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let blocked_actions: Vec<String> = pipeline
         .iter()
         .filter_map(|(k, v)| {
@@ -355,6 +476,9 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
         let mut ev = JsonObject::new();
         ev.insert("blockedActions".to_string(), json!(blocked_actions));
         ev.insert("mode".to_string(), json!(mode));
+        ev.insert("pipelineExecuted".to_string(), json!(false));
+        ev.insert("dispatched".to_string(), json!(false));
+        ev.insert("verified".to_string(), json!(false));
         return Err(ProviderError::new(
             "permission_boundary",
             "Maa pipeline contains blocked unsafe actions.",
@@ -362,20 +486,6 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
         ));
     }
     let executed = !dry_run && execute;
-    if executed && mode != "mock" {
-        let hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if hash.is_empty() {
-            return Err(ProviderError::new(
-                "validation_failed",
-                "maa.run execution in native mode requires windowHandleHash.",
-                JsonObject::new(),
-            ));
-        }
-    }
     let mut out = JsonObject::new();
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("maa"));

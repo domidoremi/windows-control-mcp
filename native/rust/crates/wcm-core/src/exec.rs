@@ -42,37 +42,97 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     })
 }
 
-pub fn run_argv_command(args: &JsonObject) -> Result<JsonObject, (String, String)> {
-    let argv: Vec<String> = args
-        .get("argv")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if argv.is_empty() || argv[0].trim().is_empty() {
-        return Err((
-            "validation_failed".to_string(),
-            "exec.run requires a non-empty argv array.".to_string(),
-        ));
+pub(crate) struct ValidatedExecArgs {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub timeout_ms: u64,
+}
+
+pub(crate) struct ExecValidationError {
+    pub input_path: String,
+    pub message: String,
+}
+
+pub(crate) fn validate_exec_run_args(
+    args: &JsonObject,
+) -> Result<ValidatedExecArgs, ExecValidationError> {
+    let Some(items) = args.get("argv").and_then(Value::as_array) else {
+        return Err(ExecValidationError {
+            input_path: "$.argv".to_string(),
+            message: "exec.run requires a non-empty argv array.".to_string(),
+        });
+    };
+    if items.is_empty() {
+        return Err(ExecValidationError {
+            input_path: "$.argv".to_string(),
+            message: "exec.run requires a non-empty argv array.".to_string(),
+        });
     }
-    let timeout_ms = args
-        .get("timeoutMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(5_000)
-        .clamp(100, 60_000);
+    let mut argv = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(arg) = item.as_str() else {
+            return Err(ExecValidationError {
+                input_path: format!("$.argv[{idx}]"),
+                message: format!("exec.run argv[{idx}] must be a string."),
+            });
+        };
+        argv.push(arg.to_string());
+    }
+    if argv[0].trim().is_empty() {
+        return Err(ExecValidationError {
+            input_path: "$.argv[0]".to_string(),
+            message: "exec.run requires a non-empty executable in argv[0].".to_string(),
+        });
+    }
+    let cwd = match args.get("cwd") {
+        None => None,
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw.clone())
+            }
+        }
+        Some(_) => {
+            return Err(ExecValidationError {
+                input_path: "$.cwd".to_string(),
+                message: "exec.run.cwd must be a string.".to_string(),
+            });
+        }
+    };
+    let timeout_ms = match args.get("timeoutMs") {
+        None => 5_000u64,
+        Some(val) => {
+            let Some(parsed) = crate::plan::integral_json_i64(val, 100..=60_000) else {
+                return Err(ExecValidationError {
+                    input_path: "$.timeoutMs".to_string(),
+                    message: "exec.run.timeoutMs must be an integer between 100 and 60000."
+                        .to_string(),
+                });
+            };
+            parsed as u64
+        }
+    };
+    Ok(ValidatedExecArgs {
+        argv,
+        cwd,
+        timeout_ms,
+    })
+}
+
+pub fn run_argv_command(args: &JsonObject) -> Result<JsonObject, (String, String)> {
+    let ValidatedExecArgs {
+        argv,
+        cwd,
+        timeout_ms,
+    } = validate_exec_run_args(args)
+        .map_err(|err| ("validation_failed".to_string(), err.message))?;
 
     let mut cmd = Command::new(&argv[0]);
     if argv.len() > 1 {
         cmd.args(&argv[1..]);
     }
-    if let Some(cwd) = args.get("cwd").and_then(Value::as_str)
-        && !cwd.trim().is_empty()
-    {
+    if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

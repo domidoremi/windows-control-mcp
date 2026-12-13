@@ -6,27 +6,73 @@ use crate::audit::runtime_dir;
 use crate::result::{now_ms, trace_id};
 use crate::types::{JsonObject, RuntimeEnv};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedAdminArgs {
+    pub action: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminValidationError {
+    pub input_path: String,
+    pub message: String,
+}
+
+pub fn validate_admin_request_args(
+    args: &JsonObject,
+) -> Result<ValidatedAdminArgs, AdminValidationError> {
+    let action = match args.get("action") {
+        Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => {
+            return Err(AdminValidationError {
+                input_path: "$.action".to_string(),
+                message: "admin.request requires a non-empty action.".to_string(),
+            });
+        }
+    };
+    let reason = match args.get("reason") {
+        None => String::new(),
+        Some(Value::String(raw)) => raw.trim().to_string(),
+        Some(_) => {
+            return Err(AdminValidationError {
+                input_path: "$.reason".to_string(),
+                message: "admin.request.reason must be a string.".to_string(),
+            });
+        }
+    };
+    if let Some(ack) = args.get("acknowledgeIntrusive")
+        && !ack.is_boolean()
+    {
+        return Err(AdminValidationError {
+            input_path: "$.acknowledgeIntrusive".to_string(),
+            message: "admin.request.acknowledgeIntrusive must be a boolean.".to_string(),
+        });
+    }
+    if let Some(impacts_val) = args.get("expectedImpact") {
+        let Some(items) = impacts_val.as_array() else {
+            return Err(AdminValidationError {
+                input_path: "$.expectedImpact".to_string(),
+                message: "admin.request.expectedImpact must be an array of strings.".to_string(),
+            });
+        };
+        for (idx, item) in items.iter().enumerate() {
+            if !item.is_string() {
+                return Err(AdminValidationError {
+                    input_path: format!("$.expectedImpact[{idx}]"),
+                    message: "admin.request.expectedImpact items must be strings.".to_string(),
+                });
+            }
+        }
+    }
+    Ok(ValidatedAdminArgs { action, reason })
+}
+
 pub fn create_admin_request(
     env: &RuntimeEnv,
     args: &JsonObject,
 ) -> Result<JsonObject, (String, String)> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if action.is_empty() {
-        return Err((
-            "validation_failed".to_string(),
-            "admin.request requires a non-empty action.".to_string(),
-        ));
-    }
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let ValidatedAdminArgs { action, reason } = validate_admin_request_args(args)
+        .map_err(|err| ("validation_failed".to_string(), err.message))?;
     let request_id = format!("adm_{}", trace_id());
     let dir = runtime_dir(env).join("admin-requests");
     fs::create_dir_all(&dir)
