@@ -195,7 +195,7 @@ pub fn validation_failure_evidence(
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("verified".to_string(), json!(false));
     }
-    if tool.name == "workflow.run" {
+    if matches!(tool.name, "automation.step" | "workflow.run") {
         evidence.insert("stepsRun".to_string(), json!(0));
         evidence.insert("dispatched".to_string(), json!(false));
         evidence.insert("verified".to_string(), json!(false));

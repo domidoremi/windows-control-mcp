@@ -1492,6 +1492,11 @@ mod tests {
         assert_eq!(replay["evidenceLevel"], json!("standard"));
         assert_eq!(replay["data"]["replayed"], json!(true));
         assert_eq!(replay["evidence"]["replayed"], json!(true));
+        assert_eq!(replay["evidence"]["sourceAuditId"], fresh["evidence"]["auditId"]);
+        assert_eq!(replay["evidence"]["stepsRun"], 0);
+        assert_eq!(replay["evidence"]["dispatched"], false);
+        assert_eq!(replay["evidence"]["verified"], false);
+        assert_eq!(replay["evidence"]["visualChangeObserved"], Value::Null);
         assert!(replay["evidence"].get("stepReceipts").is_none());
         assert!(replay["data"].get("stepReceipts").is_none());
         // Replay keeps historical data.steps; it does not collect fresh tool receipts.
@@ -1500,6 +1505,35 @@ mod tests {
             replay["data"]["steps"],
             json!([{ "index": 0, "tool": "health", "ok": true }]),
         );
+    }
+
+    #[test]
+    fn stdio_invalid_idempotency_keys_never_start_a_plan() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        for (name, mut args) in [
+            ("automation.step", json!({"resolve":{"kind":"point","bounds":{"left":1,"top":1,"width":1,"height":1}}})),
+            ("workflow.run", json!({"steps":[{"tool":"health"}]})),
+        ] {
+            for key in [json!(""), json!(" \t "), Value::Null, json!(false)] {
+                args["idempotencyKey"] = key;
+                let request = json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":name, "arguments":args},
+                });
+                let mut output = Vec::new();
+                server.serve(Cursor::new(format!("{request}\n")), &mut output).unwrap();
+                let reply: Value = serde_json::from_slice(&output).unwrap();
+                let result = &reply["result"]["structuredContent"];
+                assert_eq!(result["error"]["code"], "validation_failed", "{name}: {args}");
+                assert_eq!(result["evidence"]["inputPath"], "$.idempotencyKey");
+                assert_eq!(result["evidence"]["stepsRun"], 0);
+                assert_eq!(result["evidence"]["dispatched"], false);
+                assert_eq!(result["evidence"]["verified"], false);
+            }
+        }
+        assert!(!audit_dir.path.join("audit.jsonl").exists());
     }
 
     #[test]
