@@ -724,12 +724,12 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         });
 
         let t0 = Instant::now();
-        let (before, capture) = capture_fixture(&mut client, &hash)?;
+        let (before, before_capture) = capture_fixture(&mut client, &hash)?;
         let captured_at = Instant::now();
         steps.push(SmokeStep {
             name: "win32.screenshot.before".to_string(), ok: before.initial_marker_observed(),
             duration_ms: t0.elapsed().as_millis(),
-            detail: Some(json!({"capture":capture,"pixels":before,"targetPixelsVerified":before.initial_marker_observed()})),
+            detail: Some(json!({"capture":before_capture,"pixels":before,"targetPixelsVerified":before.initial_marker_observed()})),
         });
         if !before.initial_marker_observed() {
             return Err("initial captured image does not contain the target marker".to_string());
@@ -787,14 +787,20 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
         let (after, capture) = capture_fixture(&mut client, &hash)?;
-        let (changed, verified) = before.compare(&after);
+        let before_route = before_capture["data"]["captureRoute"].as_str().ok_or("missing baseline capture route")?;
+        let after_route = capture["data"]["captureRoute"].as_str().ok_or("missing follow-up capture route")?;
+        let (changed, verified, skipped) = before.compare(&after, before_route, after_route);
         steps.push(SmokeStep {
             name: "win32.screenshot.after".to_string(),
             ok: verified,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"capture":capture,"pixels":after,"visualChangeObserved":changed,
-                "markerTransitionVerified":verified})),
+                "markerTransitionVerified":verified, "comparisonSkippedReason":skipped,
+                "previousCaptureRoute":before_route, "captureRoute":after_route})),
         });
+        if let Some(reason) = skipped {
+            return Err(format!("fixture marker comparison skipped: {reason}"));
+        }
         if !verified {
             return Err(
                 "captured target marker did not make the expected color transition".to_string(),
