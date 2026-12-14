@@ -2089,8 +2089,10 @@ fn retain_frame_wait_capture_evidence(
     // Baselines, skipped routes and failed captures add no comparison to the sequence.
     let observed = prior.and_then(|p| p.get("visualChangeObservedDuringWait")).and_then(Value::as_bool);
     payload.insert("visualChangeObservedDuringWait".to_string(), json!(observed));
-    if let Some(skipped) = prior.and_then(|p| p.get("routeMismatchCount")) {
-        payload.insert("routeMismatchCount".to_string(), skipped.clone());
+    for key in ["routeMismatchCount", "olderCompositionCount"] {
+        if let Some(skipped) = prior.and_then(|p| p.get(key)) {
+            payload.insert(key.to_string(), skipped.clone());
+        }
     }
     payload.insert("frameWaitObservationScope".to_string(), json!("capture_samples"));
 }
@@ -2254,10 +2256,17 @@ fn frame_condition_observation(
     payload.insert("beforeCapture".to_string(), json!(before));
     payload.insert("afterCapture".to_string(), json!(after));
     payload.insert("verified".to_string(), json!(false));
-    if baseline.route != current.route {
-        let skipped = payload.get("routeMismatchCount").and_then(Value::as_u64).unwrap_or(0);
-        payload.insert("routeMismatchCount".to_string(), json!(skipped + 1));
-        payload.insert("comparisonSkippedReason".to_string(), json!("capture_route_changed"));
+    let skip = if baseline.route != current.route {
+        Some(("routeMismatchCount", "capture_route_changed"))
+    } else if current.predates(baseline) {
+        Some(("olderCompositionCount", "older_wgc_composition"))
+    } else {
+        None
+    };
+    if let Some((counter, reason)) = skip {
+        let skipped = payload.get(counter).and_then(Value::as_u64).unwrap_or(0);
+        payload.insert(counter.to_string(), json!(skipped + 1));
+        payload.insert("comparisonSkippedReason".to_string(), json!(reason));
         payload.insert("observationCompleted".to_string(), json!(false));
         payload.insert("observationStatus".to_string(), json!("comparison_skipped"));
         for key in ["visualChangeObserved", "resized", "diff"] {
@@ -2378,8 +2387,7 @@ fn prepare_frame_observation(
     );
     let observed_at = Instant::now();
     #[cfg(windows)]
-    let composed_100ns = captured.as_ref().ok().filter(|frame| frame.route == "wgc-d3d11")
-        .and_then(|frame| frame.wgc_observation.composed_100ns);
+    let composed_100ns = captured.as_ref().ok().and_then(screenshot::InMemoryFrame::composition_time_100ns);
     #[cfg(not(windows))]
     let composed_100ns = None;
     #[cfg(windows)]
@@ -2527,7 +2535,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "captureError", "captureDegradedReason",
-        "comparisonSkippedReason", "routeMismatchCount",
+        "comparisonSkippedReason", "routeMismatchCount", "olderCompositionCount",
         "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
         "wakeObservationScope", "visualWaitObservationScope",
@@ -5155,6 +5163,47 @@ mod tests {
         assert_eq!(err.payload["wgcCursorSettingFailureCount"], json!(2));
         assert_eq!(err.payload["lastWgcCursorSettingError"], json!("final"));
         assert_eq!(err.payload["visualChangeObserved"], Value::Null);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_skips_older_wgc_pixels_and_resizes_until_a_valid_sample() {
+        let mut baseline = wake_frame();
+        baseline.route = "wgc-d3d11";
+        baseline.wgc_observation.composed_100ns = Some(100);
+        let mut sample = baseline.clone();
+        sample.wgc_observation.composed_100ns = Some(99);
+        sample.session_observation.cursor_preserved = Some(false);
+        let mut prior = None;
+        for width in [1, 2] {
+            sample.width = width;
+            sample.rgba = vec![0; 4 * width as usize];
+            let (matched, report) = frame_condition_observation(&baseline, &sample, 0.01, 16, prior.as_ref());
+            assert!(!matched);
+            assert_eq!(report["comparisonSkippedReason"], "older_wgc_composition");
+            assert_eq!(report["olderCompositionCount"], width);
+            assert!(!report.contains_key("routeMismatchCount"));
+            for key in ["resized", "diff", "visualChangeObserved", "visualChangeObservedDuringWait"] {
+                assert_eq!(report[key], Value::Null);
+            }
+            prior = Some(report);
+        }
+        let err = frame_wait_capture_failure(
+            crate::providers::ProviderError::unavailable("Failed after skip"),
+            Some(&baseline.capture_evidence()), prior.as_ref(),
+        );
+        assert_eq!(err.payload["olderCompositionCount"], 2);
+        sample.wgc_observation.composed_100ns = Some(101);
+        sample.session_observation.cursor_preserved = Some(true);
+        let (matched, report) = frame_condition_observation(&baseline, &sample, 0.01, 16, prior.as_ref());
+        assert!(matched);
+        let mut evidence = JsonObject::new();
+        copy_observation_evidence(&report, &mut evidence);
+        assert_eq!(evidence["olderCompositionCount"], 2);
+        assert!(!evidence.contains_key("comparisonSkippedReason"));
+        assert_eq!(evidence["cursorPreserved"], false);
+        assert_eq!(evidence["visualChangeObserved"], true);
+        assert_eq!(evidence["verified"], false);
     }
 
     #[cfg(windows)]

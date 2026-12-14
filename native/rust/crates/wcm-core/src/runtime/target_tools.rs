@@ -2489,7 +2489,16 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
     let resized = before.width != after.width || before.height != after.height;
     let reliable = !before.all_black && !after.all_black;
     let same_route = before.route == after.route;
-    let comparable = reliable && same_route;
+    let unavailable = if !same_route {
+        Some("capture_route_changed")
+    } else if !reliable {
+        Some("capture_unreliable")
+    } else if after.predates(before) {
+        Some("older_wgc_composition")
+    } else {
+        None
+    };
+    let comparable = unavailable.is_none();
     let diff = (comparable && !resized).then(|| vision::compute_frame_diff(
         &before.rgba, &after.rgba, after.width, after.height, CHANNEL_THRESHOLD,
     ));
@@ -2498,7 +2507,7 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
         "method": "frame-diff-observation",
         "status": if !comparable { "unavailable" } else if changed { "change_observed" } else { "no_change_observed" },
         "verified": false,
-        "reason": if !same_route { "capture_route_changed" } else if !reliable { "capture_unreliable" } else { "frame_change_does_not_verify_intended_outcome" },
+        "reason": unavailable.unwrap_or("frame_change_does_not_verify_intended_outcome"),
         "captureReliable": reliable,
         "observationCompleted": comparable,
         "visualChangeObserved": comparable.then_some(changed),
@@ -3381,6 +3390,39 @@ mod tests {
             .as_object().unwrap().clone();
         attach_interaction_session(&mut no_capture, outer, false);
         assert_eq!(no_capture["backgroundSafe"], json!(true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_action_discards_an_older_wgc_followup_without_erasing_dispatch() {
+        let mut before = frame(1, 1, [20, 200, 20, 255]);
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        before.session_observation = outer;
+        before.wgc_observation.composed_100ns = Some(100);
+        for size in [1, 2] {
+            let mut after = frame(size, size, [20, 20, 240, 255]);
+            after.session_observation = outer;
+            after.wgc_observation.composed_100ns = Some(99);
+            after.session_observation.cursor_preserved = Some(false);
+            let report = frame_diff_observation(&before, &after, 0.01);
+            assert_eq!(report["reason"], "older_wgc_composition");
+            assert_eq!(report["status"], "unavailable");
+            assert_eq!(report["observationCompleted"], false);
+            assert_eq!(report["verified"], false);
+            assert_eq!(report["afterCapture"]["cursorPreserved"], false);
+            for key in ["visualChangeObserved", "resized", "changeRatioMet", "changedPixels"] {
+                assert_eq!(report[key], Value::Null);
+            }
+            let mut payload = json!({"verification":report, "dispatched":true}).as_object().unwrap().clone();
+            attach_interaction_window_state(&mut payload, Some(false), Some(false), None);
+            attach_interaction_session(&mut payload, outer, false);
+            assert_eq!(payload["dispatched"], true);
+            assert_eq!(payload["backgroundSafe"], false);
+            let mut fallback = before.clone();
+            fallback.route = "print-window";
+            after.route = "print-window";
+            assert_eq!(frame_diff_observation(&fallback, &after, 0.01)["visualChangeObserved"], true);
+        }
     }
 
     #[cfg(windows)]

@@ -350,6 +350,16 @@ mod imp {
     }
 
     impl InMemoryFrame {
+        pub(crate) fn composition_time_100ns(&self) -> Option<i64> {
+            // PrintWindow may carry timing diagnostics from a rejected WGC frame.
+            if self.route == "wgc-d3d11" { self.wgc_observation.composed_100ns } else { None }
+        }
+
+        pub(crate) fn predates(&self, baseline: &Self) -> bool {
+            self.composition_time_100ns().zip(baseline.composition_time_100ns())
+                .is_some_and(|(current, previous)| current < previous)
+        }
+
         fn native_evidence(&self, delivered: bool) -> JsonObject {
             let mut evidence = completed_frame_evidence(
                 self.width, self.height, self.rgba.len(), self.route == "print-window", delivered,
