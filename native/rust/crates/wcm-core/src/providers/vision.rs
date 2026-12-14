@@ -559,12 +559,9 @@ fn template_png_input_error(
         "templatePngStage": stage,
         "templatePngByteBudget": byte_budget,
         "templatePngValidationAttempted": false,
-        "captureAttempted": false,
-        "captureReliable": false,
-        "intrusiveFallbackRequired": false,
-        "verified": false,
     }).as_object().cloned().unwrap_or_default();
     payload.extend(progress);
+    mark_image_preflight_failure(&mut payload);
     ProviderError::new(code, message, payload)
 }
 
@@ -587,11 +584,6 @@ fn validate_template_png(
             "templateMaskIncludedPixelCount": 0,
             "templateMaskValidationAttempted": true,
             "templateMaskValidated": false,
-            "minimizedWakeAttempted": false,
-            "minimizedWakeApplied": false,
-            "dispatched": false,
-            "observationCompleted": false,
-            "observationStatus": "unavailable",
         }).as_object().cloned().unwrap_or_default());
         Err(error)
     }).map_err(|mut error| {
@@ -610,10 +602,7 @@ fn validate_template_png(
             error.payload.insert("templatePngBytesDecoded".to_string(), json!(bytes.len()));
             error.payload.insert("templatePngDecodeCompleted".to_string(), json!(true));
         }
-        error.payload.insert("captureAttempted".to_string(), json!(false));
-        error.payload.insert("captureReliable".to_string(), json!(false));
-        error.payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-        error.payload.insert("verified".to_string(), json!(false));
+        mark_image_preflight_failure(&mut error.payload);
         error
     })
 }
@@ -951,16 +940,22 @@ fn image_query_validation_error(
     error.payload.insert("inputPath".to_string(), json!(input_path));
     error.payload.insert("degradedReason".to_string(), json!(reason));
     error.payload.insert("route".to_string(), json!("none"));
-    error.payload.insert("observationStatus".to_string(), json!("unavailable"));
-    for key in [
-        "templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted",
-        "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified",
-        "observationCompleted", "intrusiveFallbackRequired",
-    ] {
+    for key in ["templatePngReadAttempted", "templatePngDecodeAttempted", "templatePngValidationAttempted"] {
         error.payload.insert(key.to_string(), json!(false));
     }
-    mark_capture_not_attempted(&mut error.payload);
+    mark_image_preflight_failure(&mut error.payload);
     error
+}
+
+fn mark_image_preflight_failure(payload: &mut JsonObject) {
+    mark_capture_not_attempted(payload);
+    payload.insert("observationStatus".to_string(), json!("unavailable"));
+    for key in [
+        "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized", "dispatched",
+        "verified", "observationCompleted", "intrusiveFallbackRequired",
+    ] {
+        payload.insert(key.to_string(), json!(false));
+    }
 }
 
 fn image_input_validation_error(
@@ -1011,11 +1006,7 @@ impl<'a> ImageQuery<'a> {
         if let Some(ref template) = self.template {
             return Ok(template);
         }
-        let decoded = decode_template_from_query(self.query).map_err(|mut error| {
-            mark_capture_not_attempted(&mut error.payload);
-            error.payload.insert("verified".to_string(), json!(false));
-            error
-        })?;
+        let decoded = decode_template_from_query(self.query)?;
         Ok(self.template.insert(decoded))
     }
 }
@@ -1192,6 +1183,9 @@ mod tests {
         assert_eq!(fresh.unwrap(), second);
         assert_eq!(image.template().unwrap().rgba, first);
         let error = ImageQuery::new(&query).template().unwrap_err();
+        assert_eq!(error.payload["templatePngStage"], "file_open");
+        assert_eq!(error.payload["minimizedWakeAttempted"], false);
+        assert_eq!(error.payload["minimizedWakeApplied"], false);
         assert_eq!(error.payload["captureAttempted"], false);
         assert_eq!(error.payload["verified"], false);
     }

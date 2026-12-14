@@ -295,7 +295,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "condition": {
                         "type": "string",
-                        "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again.",
+                        "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false.",
                         "enum": [
                             "text_present", "text_absent",
                             "image_present", "image_absent",

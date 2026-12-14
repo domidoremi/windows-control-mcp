@@ -4204,6 +4204,34 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn invalid_image_wait_template_reports_no_wake_at_every_level() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (encoded, stage) in [("!", "base64_decode"), ("YWJj", "png_validation")] {
+            for condition in ["image_present", "image_absent"] {
+                let result = runtime.run_tool("observe.waitFor", &json!({
+                    "condition": condition, "timeoutMs": 50, "intervalMs": 50,
+                    "query": { "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
+                        "templateBase64": encoded },
+                }));
+                let evidence = &result["evidence"];
+                assert_eq!(result["ok"], false);
+                assert_eq!(evidence["conditionVerified"], false);
+                assert_eq!(evidence["matched"], false);
+                for view in [evidence, &evidence["firstVisualObservation"], &evidence["latestVisualObservation"]] {
+                    assert_eq!(view["templatePngStage"], stage);
+                    assert_eq!(view["captureRoute"], "none");
+                    assert_eq!(view["visualChangeObserved"], Value::Null);
+                    for key in ["captureAttempted", "minimizedWakeAttempted", "minimizedWakeApplied",
+                        "wokeFromMinimized", "dispatched", "observationCompleted", "verified"] {
+                        assert_eq!(view[key], false, "{stage} {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn image_region_validation_wait_does_not_verify_presence_or_absence() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         for condition in ["image_present", "image_absent"] {
