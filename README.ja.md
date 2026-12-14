@@ -138,7 +138,7 @@ UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched
 
 `uia_present` の待機に成功すると、返された `targetId` を `action.interact` の `auto` または `semantic` モードで使用できます。UIA が無効な ID を返した場合、待機または `target.resolve` は `uia_target_id_missing` を報告し、対象を保存しません。
 
-文字・テンプレートの待機では各取得の前後に同じウィンドウかを確認します。対象を見失うと `target_not_found` と `conditionVerified=false` を返し、`text_absent` や `image_absent` も成立しません。
+単発の文字認識と画像検索では、撮影前後にウィンドウのハンドル、スレッド、プロセスを照合します。対象が変わった場合や確認できない場合は画像を破棄し、`target_not_found` を返します。`visualTargetIdentityPhase` は照合に失敗した段階を示します。待機中も撮影のたびに照合します。対象を見失うと `conditionVerified=false` を返し、`text_absent` や `image_absent` も成立しません。
 
 OCR の `ocrRecognitionAttempted` は `RecognizeAsync` の呼び出し、`ocrRecognitionCompleted` は認識結果の読み取り完了、`ocrResultDelivered` は照合処理への引き渡しを示します。画像取得に失敗すると 3 項目とも `false` です。ネイティブリソースの解放に失敗すると、読み取り済みの結果も引き渡しません。
 

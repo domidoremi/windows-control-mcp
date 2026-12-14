@@ -138,7 +138,7 @@ When a native UIA subscription expires or is cancelled, `observation_cancelled` 
 
 A successful `uia_present` wait returns a `targetId` usable by `action.interact` in `auto` or `semantic` mode. If UIA returns an unusable ID, the wait or `target.resolve` reports `uia_target_id_missing` and stores no target.
 
-Text and template waits check the same window identity before and after each capture. A lost target stops the wait with `target_not_found` and `conditionVerified=false`, even for `text_absent` and `image_absent`.
+Single OCR and template searches check the window handle, thread and process before and after capture. If the target changes or cannot be confirmed, the search discards the frame and returns `target_not_found`. `visualTargetIdentityPhase` identifies the failed check. Waits repeat these checks and return `conditionVerified=false` on identity loss, even for `text_absent` and `image_absent`.
 
 For OCR, `ocrRecognitionAttempted` records a call to `RecognizeAsync`, `ocrRecognitionCompleted` means the recognition result was fully read, and `ocrResultDelivered` means it was available for matching. Failed capture leaves all three false. Failed native cleanup can withhold a completed result.
 

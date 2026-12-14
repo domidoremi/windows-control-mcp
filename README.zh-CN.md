@@ -138,7 +138,7 @@ UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatc
 
 `uia_present` 等待成功后，可将 `targetId` 传给 `action.interact` 的 `auto` 或 `semantic` 模式。UIA 返回无效 ID 时，等待或 `target.resolve` 报告 `uia_target_id_missing`，不缓存该目标。
 
-文字和模板等待在每次截图前后核对同一窗口的身份。目标失效时返回 `target_not_found` 和 `conditionVerified=false`，即使等待的是 `text_absent` 或 `image_absent` 也不会判定内容消失。
+单次文字识别和找图会在截图前后核对窗口句柄、线程和进程。目标改变或无法确认时，丢弃画面并返回 `target_not_found`。`visualTargetIdentityPhase` 标明哪一步检查失败。等待时每次截图都会复查。目标失效时返回 `conditionVerified=false`，即使等待的是 `text_absent` 或 `image_absent` 也不会判定内容消失。
 
 OCR 通过 `ocrRecognitionAttempted` 标明是否调用 `RecognizeAsync`，通过 `ocrRecognitionCompleted` 标明是否完整读取识别结果，通过 `ocrResultDelivered` 标明结果是否交给匹配器。截图失败时三项均为 `false`。原生资源清理失败时，即使已读完结果也不交付。
 
