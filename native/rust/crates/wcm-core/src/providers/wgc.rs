@@ -35,6 +35,7 @@ pub(crate) struct CaptureAttempt {
 pub(crate) struct CaptureObservation {
     pub cursor_setting: Option<Result<(), String>>,
     pub frame_timing: Option<serde_json::Value>,
+    pub composed_100ns: Option<i64>,
 }
 
 #[cfg(windows)]
@@ -144,7 +145,7 @@ mod imp {
     // The application may have supplied the same pixels for many compositions.
     fn frame_timing(
         start: Option<i64>, received: Option<i64>, frequency: i64, composed: Option<i64>,
-    ) -> serde_json::Value {
+    ) -> (Option<i64>, serde_json::Value) {
         let to_100ns = |ticks: i64| {
             if ticks < 0 || frequency <= 0 {
                 return None;
@@ -163,11 +164,13 @@ mod imp {
             (Some(delta), Some(duration)) if delta > duration => (Some(false), "after_frame_received"),
             _ => (Some(true), "within_capture_interval"),
         };
-        serde_json::json!({
+        // A future or uncheckable timestamp must not block subsequent snapshots.
+        let order_stamp = composed.filter(|_| matches!((offset, span), (Some(delta), Some(duration)) if delta <= duration));
+        (order_stamp, serde_json::json!({
             "withinCaptureInterval":within, "reason":reason,
             "compositionOffset100ns":offset, "captureInterval100ns":span,
             "applicationRedrawVerified":false,
-        })
+        }))
     }
 
     struct SharedD3DContext {
@@ -523,7 +526,9 @@ mod imp {
             frequency = 0;
         }
         let timestamp = frame.SystemRelativeTime();
-        let mut timing = frame_timing(start, received, frequency, timestamp.as_ref().ok().map(|time| time.Duration));
+        let composed = timestamp.as_ref().ok().map(|time| time.Duration);
+        let (order_stamp, mut timing) = frame_timing(start, received, frequency, composed);
+        observation.composed_100ns = order_stamp;
         if let Err(error) = timestamp {
             timing["timestampError"] = serde_json::json!(error.to_string());
         }
@@ -578,14 +583,15 @@ mod imp {
                 (15_000_000, true, "within_capture_interval"),
                 (15_000_001, false, "after_frame_received"),
             ] {
-                let timing = frame_timing(Some(24_000_000), Some(36_000_000), 24_000_000, Some(stamp));
+                let (order_stamp, timing) = frame_timing(Some(24_000_000), Some(36_000_000), 24_000_000, Some(stamp));
+                assert_eq!(order_stamp, (stamp <= 15_000_000).then_some(stamp));
                 assert_eq!(timing["withinCaptureInterval"], expected);
                 assert_eq!(timing["reason"], reason);
                 assert_eq!(timing["compositionOffset100ns"], stamp - 10_000_000);
                 assert_eq!(timing["captureInterval100ns"], 5_000_000);
                 assert_eq!(timing["applicationRedrawVerified"], false);
             }
-            let late = frame_timing(Some(i64::MAX - 1), Some(i64::MAX), 10_000_000, Some(i64::MAX));
+            let (_, late) = frame_timing(Some(i64::MAX - 1), Some(i64::MAX), 10_000_000, Some(i64::MAX));
             assert_eq!(late["compositionOffset100ns"], 1);
         }
 
@@ -595,12 +601,14 @@ mod imp {
                 (None, Some(1), 1), (Some(1), None, 1), (Some(1), Some(2), 0),
                 (Some(3), Some(2), 20_000_000), (Some(1), Some(i64::MAX), 1),
             ] {
-                let timing = frame_timing(start, end, frequency, Some(1));
+                let (order_stamp, timing) = frame_timing(start, end, frequency, Some(1));
+                assert!(order_stamp.is_none());
                 assert!(timing["withinCaptureInterval"].is_null());
                 assert_eq!(timing["reason"], "counter_interval_unavailable");
             }
             for stamp in [None, Some(0), Some(-1)] {
-                let timing = frame_timing(Some(1), Some(2), 10_000_000, stamp);
+                let (order_stamp, timing) = frame_timing(Some(1), Some(2), 10_000_000, stamp);
+                assert!(order_stamp.is_none());
                 assert!(timing["withinCaptureInterval"].is_null());
                 assert_eq!(timing["reason"], "frame_timestamp_unavailable");
                 assert_eq!(timing["captureInterval100ns"], 1);
@@ -612,7 +620,7 @@ mod imp {
             let start = performance_counter();
             let mut frequency = 0;
             unsafe { QueryPerformanceFrequency(&mut frequency) }.unwrap();
-            let timing = frame_timing(start, performance_counter(), frequency, None);
+            let (_, timing) = frame_timing(start, performance_counter(), frequency, None);
             assert!(timing["captureInterval100ns"].is_u64());
             assert!(timing["withinCaptureInterval"].is_null());
         }

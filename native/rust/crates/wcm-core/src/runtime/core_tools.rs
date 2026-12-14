@@ -562,6 +562,7 @@ impl Runtime {
             last_frame_route: None,
             #[cfg(windows)]
             last_frame_identity: None,
+            last_frame_composed_100ns: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
             capture_attempts: 0,
@@ -2071,6 +2072,7 @@ fn native_uia_worker_started() -> Value {
 }
 
 struct FrameObservation {
+    composed_100ns: Option<i64>,
     window_hash: String,
     #[cfg(windows)]
     identity: Option<window::FrameIdentity>,
@@ -2376,6 +2378,11 @@ fn prepare_frame_observation(
     );
     let observed_at = Instant::now();
     #[cfg(windows)]
+    let composed_100ns = captured.as_ref().ok().filter(|frame| frame.route == "wgc-d3d11")
+        .and_then(|frame| frame.wgc_observation.composed_100ns);
+    #[cfg(not(windows))]
+    let composed_100ns = None;
+    #[cfg(windows)]
     let frame = captured.map(|frame| {
         let mut evidence = JsonObject::new();
         frame.attach_capture_evidence(&mut evidence);
@@ -2407,7 +2414,7 @@ fn prepare_frame_observation(
     evidence.insert("timestampMs".to_string(), json!(now_ms()));
     evidence.insert("verified".to_string(), json!(false));
     FrameObservation {
-        window_hash: window_hash.to_string(), observed_at, evidence, outcome,
+        window_hash: window_hash.to_string(), observed_at, composed_100ns, evidence, outcome,
         #[cfg(windows)]
         identity,
     }
@@ -2424,12 +2431,23 @@ fn apply_frame_observation(
         None => session.capture_attempts_unknown = session.capture_attempts_unknown.saturating_add(1),
     }
     let mut report = prepared.evidence.clone();
-    if session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
+    let same_window = session.last_frame_window_hash.as_deref()
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(&prepared.window_hash));
+    // A concurrent snapshot can establish a different baseline while capture runs outside the lock.
+    #[cfg(windows)]
+    let same_identity = prepared.identity.is_some() && session.last_frame_identity == prepared.identity;
+    #[cfg(not(windows))]
+    let same_identity = true;
+    let earlier_composition = same_window && same_identity && session.last_frame_route == Some("wgc-d3d11")
+        && matches!(&prepared.outcome, Ok(("wgc-d3d11", _)))
+        && prepared.composed_100ns.zip(session.last_frame_composed_100ns).is_some_and(|(new, prior)| new < prior);
+    if earlier_composition || session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
         report.insert("observationStatus".to_string(), json!("stale_observation"));
         report.insert("observationCompleted".to_string(), json!(false));
         report.insert("baselineUnchanged".to_string(), json!(true));
         report.insert("visualChangeObserved".to_string(), Value::Null);
-        report.insert("discardedReason".to_string(), json!("newer_frame_observation_already_applied"));
+        let reason = if earlier_composition { "older_wgc_composition" } else { "newer_frame_observation_already_applied" };
+        report.insert("discardedReason".to_string(), json!(reason));
         let mut event = report.clone();
         event.insert("type".to_string(), json!("frame_observation_discarded"));
         return (report, Some(event));
@@ -2440,19 +2458,13 @@ fn apply_frame_observation(
             let reset = session.last_frame_hash.take().is_some();
             session.last_frame_window_hash = None;
             session.last_frame_route = None;
+            session.last_frame_composed_100ns = None;
             #[cfg(windows)]
             { session.last_frame_identity = None; }
             report.insert("baselineReset".to_string(), json!(reset));
             ("unavailable", Some("frame_capture_failed"), None)
         }
         Ok((route, hash)) => {
-            let same_window = session.last_frame_window_hash.as_deref()
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(&prepared.window_hash));
-            // A concurrent snapshot can establish a different baseline while capture runs outside the lock.
-            #[cfg(windows)]
-            let same_identity = prepared.identity.is_some() && session.last_frame_identity == prepared.identity;
-            #[cfg(not(windows))]
-            let same_identity = true;
             let same_route = session.last_frame_route == Some(*route);
             if same_window && (!same_identity || !same_route) && session.last_frame_hash.is_some() {
                 report.insert("baselineReset".to_string(), json!(true));
@@ -2464,6 +2476,7 @@ fn apply_frame_observation(
             let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
             session.last_frame_window_hash = Some(prepared.window_hash.clone());
             session.last_frame_route = Some(*route);
+            session.last_frame_composed_100ns = prepared.composed_100ns;
             #[cfg(windows)]
             { session.last_frame_identity = prepared.identity; }
             session.last_frame_hash = Some(hash.clone());
@@ -3744,6 +3757,7 @@ mod tests {
             capture_attempts: 0, capture_attempts_unknown: 0,
             #[cfg(windows)]
             last_frame_identity: None,
+            last_frame_composed_100ns: None,
             last_frame_observed_at: None,
             native_uia: None,
         }
@@ -3937,6 +3951,7 @@ mod tests {
 
     fn frame_on_route(window: &str, hash: &str, route: &'static str) -> FrameObservation {
         FrameObservation {
+            composed_100ns: None,
             window_hash: window.to_string(),
             #[cfg(windows)]
             identity: Some((windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 7, process: 11 }).into()),
@@ -4143,6 +4158,67 @@ mod tests {
         assert_eq!(session.capture_attempts, 2);
         assert_eq!(session.capture_attempts_unknown, 2);
         assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn incremental_frame_rejects_older_wgc_composition_even_when_readback_finishes_later() {
+        let mut session = session();
+        let mut current = frame_on_route("a", "new", "wgc-d3d11");
+        current.composed_100ns = Some(200);
+        apply_frame_observation(&mut session, &current);
+        let mut older = frame_on_route("A", "old", "wgc-d3d11");
+        older.observed_at = current.observed_at + Duration::from_millis(2);
+        older.composed_100ns = Some(100);
+        older.evidence.extend(json!({
+            "captureAttempted": true, "foregroundPreserved": true, "cursorPreserved": false,
+            "wgcFrameTiming": {"withinCaptureInterval": true, "applicationRedrawVerified": false},
+        }).as_object().unwrap().clone());
+        let (report, event) = apply_frame_observation(&mut session, &older);
+        let mut event = event.unwrap();
+        assert_eq!(event["type"], "frame_observation_discarded");
+        event.insert("seq".into(), json!(1));
+        let (_, receipt) = frame_event_receipt(&event).unwrap();
+        for evidence in [json!(report), receipt] {
+            assert_eq!(evidence["discardedReason"], "older_wgc_composition");
+            assert_eq!(evidence["baselineUnchanged"], true);
+            assert_eq!(evidence["wgcFrameTiming"], older.evidence["wgcFrameTiming"]);
+            assert_eq!(evidence["foregroundPreserved"], true);
+            assert_eq!(evidence["cursorPreserved"], false);
+            assert_eq!(evidence["visualChangeObserved"], Value::Null);
+            assert_eq!(evidence["verified"], false);
+        }
+        assert_eq!(session.capture_attempts, 1);
+        assert_eq!(session.last_frame_observed_at, Some(current.observed_at));
+        assert_eq!(session.last_frame_composed_100ns, Some(200));
+        assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+        current.observed_at += Duration::from_millis(1);
+        current.composed_100ns = Some(300);
+        let (next, event) = apply_frame_observation(&mut session, &current);
+        assert_eq!(next["visualChangeObserved"], false);
+        assert!(event.is_none());
+    }
+
+    #[test]
+    fn incremental_frame_composition_order_is_local_to_a_timed_wgc_baseline() {
+        for (window, route, stamp, status) in [
+            ("b", "wgc-d3d11", Some(1), "baseline_established"),
+            ("a", "print-window", None, "baseline_established"),
+            ("a", "wgc-d3d11", None, "no_change_observed"),
+            ("a", "wgc-d3d11", Some(2), "no_change_observed"),
+        ] {
+            let mut session = session();
+            let mut first = frame_on_route("a", "hash", "wgc-d3d11");
+            first.composed_100ns = Some(2);
+            apply_frame_observation(&mut session, &first);
+            let mut next = frame_on_route(window, "hash", route);
+            next.composed_100ns = stamp;
+            let (report, _) = apply_frame_observation(&mut session, &next);
+            assert_eq!(report["observationStatus"], status);
+            assert_eq!(session.last_frame_composed_100ns, stamp);
+            next.outcome = Err(crate::providers::ProviderError::unavailable("Lost target"));
+            apply_frame_observation(&mut session, &next);
+            assert!(session.last_frame_composed_100ns.is_none());
+        }
     }
 
     #[test]

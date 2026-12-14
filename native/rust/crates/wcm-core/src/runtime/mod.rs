@@ -50,6 +50,7 @@ pub struct ObservationSession {
     pub(crate) last_frame_route: Option<&'static str>,
     #[cfg(windows)]
     pub(crate) last_frame_identity: Option<crate::providers::window::FrameIdentity>,
+    pub(crate) last_frame_composed_100ns: Option<i64>,
     pub last_frame_observed_at: Option<std::time::Instant>,
     pub screenshots_started: u64,
     pub(crate) capture_attempts: u64,
@@ -1078,6 +1079,7 @@ mod tests {
             last_frame_route: None,
             #[cfg(windows)]
             last_frame_identity: None,
+            last_frame_composed_100ns: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
             capture_attempts: 0,
@@ -1104,6 +1106,7 @@ mod tests {
                 last_frame_route: None,
                 #[cfg(windows)]
                 last_frame_identity: None,
+                last_frame_composed_100ns: None,
                 last_frame_observed_at: None,
                 screenshots_started: 0,
                 capture_attempts: 0,

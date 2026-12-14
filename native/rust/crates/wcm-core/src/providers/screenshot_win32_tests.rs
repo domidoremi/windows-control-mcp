@@ -2104,7 +2104,7 @@ fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
             controlled_wgc_cleanup(false), FrameByteBudget::default(),
         );
         let timing = json!({"withinCaptureInterval":false, "reason":"before_start_capture"});
-        let observation = wgc::CaptureObservation { cursor_setting: setting, frame_timing: Some(timing.clone()) };
+        let observation = wgc::CaptureObservation { cursor_setting: setting, frame_timing: Some(timing.clone()), ..Default::default() };
         let frame = finish_memory_capture(
             with_memory_wgc_observation(captured, observation.clone()), options,
             Some(false), Some(false), session, None,
@@ -2142,7 +2142,7 @@ fn file_cursor_setting_keeps_acknowledgement_separate_from_capture_and_session_f
     ] {
         let mut error = ProviderError::unavailable("controlled fallback failure");
         error.payload.insert("route".to_string(), json!("print-window"));
-        let observation = wgc::CaptureObservation { cursor_setting: setting, frame_timing: None };
+        let observation = wgc::CaptureObservation { cursor_setting: setting, ..Default::default() };
         let result = with_wgc_observation(Err(error), observation).map(|outcome| outcome.capture_progress);
         let error = finish_file_capture(
             result, CaptureOptions { capture_cursor: true, ..CaptureOptions::default() },
@@ -2191,7 +2191,7 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     );
     let timing = json!({"withinCaptureInterval":true, "applicationRedrawVerified":false});
     let outcome = with_wgc_observation(result, wgc::CaptureObservation {
-        cursor_setting: Some(Ok(())), frame_timing: Some(timing.clone()),
+        cursor_setting: Some(Ok(())), frame_timing: Some(timing.clone()), ..Default::default()
     }).unwrap();
     assert_eq!(outcome.capture_progress["wgcFrameTiming"], timing);
     assert_eq!(outcome.route, "wgc-d3d11");
