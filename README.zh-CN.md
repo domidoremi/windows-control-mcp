@@ -62,10 +62,12 @@ args = []
 }
 ```
 
-先检查 `structuredContent.ok`、`error` 和 `evidence`。`includePixels=false` 仍可生成本地 PNG。需要内联图像时设为 `true`，从 `data.pngBase64` 读取，编码后上限 16 MiB。仅在可信桌面使用，窗口标题、截图和识别文本可能含有隐私数据。
+先检查 `structuredContent.ok`、`error` 和 `evidence`。`includePixels=false` 仍可生成本地 PNG。设为 `true` 后，可从 `data.pngBase64` 读取图片。转换为 Base64 前，PNG 文件最大为 16 MiB。请在可信桌面使用。窗口标题、截图和识别文本可能含有隐私数据。
 
 <details>
 <summary>截图失败或只得到占位图</summary>
+
+`inline_png_size_mismatch` 表示文件为空，或读到的大小与保存记录不符。对照 `bytes` 和 `pngBytesRead`。`captureOutputCompleted=true` 表示文件曾写入成功。读取失败时 `captureOutputDelivered=false`，不会返回内联图片。大小相同也不能证明内容未变。
 
 被其他窗口遮挡的目标仍可通过 Win32 可见性检查。定位目标后，若采集像素前的复查失败，返回 `window_not_visible`，跳过 WGC 和 PrintWindow。
 

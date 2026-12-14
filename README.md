@@ -62,10 +62,12 @@ Try asking your assistant, “List my open windows. After I choose one, take a s
 }
 ```
 
-Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false` still allows a local PNG. Set it to `true` to read `data.pngBase64` with a 16 MiB encoded limit. Use only on trusted desktops. Window titles, images and recognized text can contain private data.
+Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false` still allows a local PNG. Set it to `true` to read `data.pngBase64`. The PNG file can be up to 16 MiB before Base64 encoding. Use only on trusted desktops. Window titles, images and recognized text can contain private data.
 
 <details>
 <summary>Troubleshoot a failed capture or a placeholder image</summary>
+
+`inline_png_size_mismatch` means the file was empty or its size could not be confirmed. Compare `bytes` with `pngBytesRead`. `captureOutputCompleted=true` records a successful write. A failed read returns `captureOutputDelivered=false` and no inline image. Matching sizes cannot prove the content stayed the same.
 
 A covered window can still pass the Win32 visibility check. If the check fails after target lookup and before pixel capture, the provider returns `window_not_visible` and skips WGC and PrintWindow.
 

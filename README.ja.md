@@ -62,10 +62,12 @@ args = []
 }
 ```
 
-まず `structuredContent.ok`、`error`、`evidence` を確認します。`includePixels=false` でもローカルに PNG が生成される場合があります。`true` にすると `data.pngBase64` で画像を取得できます。上限はエンコード後 16 MiB です。タイトル、画像、認識した文字には個人情報が含まれる場合があります。信頼できるデスクトップでのみ使用してください。
+まず `structuredContent.ok`、`error`、`evidence` を確認します。`includePixels=false` でもローカルに PNG が生成される場合があります。`true` にすると `data.pngBase64` で画像を取得できます。Base64 に変換する前の PNG ファイルの上限は 16 MiB です。タイトル、画像、認識した文字には個人情報が含まれる場合があります。信頼できるデスクトップでのみ使用してください。
 
 <details>
 <summary>撮影に失敗した場合や代替画像が返った場合</summary>
+
+`inline_png_size_mismatch` はファイルが空か、保存時のサイズと一致するか確認できなかったことを示します。`bytes` と `pngBytesRead` を比べてください。`captureOutputCompleted=true` は書き込みの成功を示します。読み取りに失敗すると `captureOutputDelivered=false` となり、画像は応答に含まれません。サイズが同じでも内容の一致は保証できません。
 
 別のウィンドウに覆われた対象も Win32 の可視性チェックを通過できます。対象の特定後、画像取得直前の確認に失敗すると、`window_not_visible` を返し、WGC と PrintWindow を呼び出しません。
 
