@@ -111,6 +111,7 @@ args = []
 | `windowState` | Win32 截图在采集前读到的状态，取值为 `minimized`、`visible` 或 `hidden`。摘要和后续失败结果均保留该值。未采样时省略。最终最小化状态见 `windowMinimizedAfter`。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 分别记录尝试唤醒、实际唤醒及前后最小化状态差异。 |
 | `wakeObservationScope` | 等待画面、文字或图片时，系统会记住之前的唤醒尝试。最近一次只做了检查，记为 `latest_wake_preflight`。尝试过恢复窗口，记为 `latest_recorded_wake_attempt`。后续普通截图保留这个标记。 |
+| 视觉等待中的 `background_wake` | 等待画面、文字或图片时，恢复窗口前会核对截图目标的线程和进程。任一项变化或无法读取，就跳过恢复和置底。 |
 | `windowStateChangeObserved` | 等待期间确认窗口恢复过，即使它又最小化，也会记为 `true`。首尾都最小化时，`windowStateChanged` 为 `false`。缺少末次采样时，后者为 `null`。 |
 | `postWakeWindowIdentityVerified` | 自有非输入桌面的截图回执和 `lastOperation` 记录唤醒后、截图前的目标复查。`null` 表示没有复查结果。唤醒期间的身份、前台和光标观测单独记录，缺少会话采样时无法确认后台安全。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者记录置底后的首次位置，后者记录共享桌面等待 50 毫秒后复查的 `atBottom`、`aboveShell` 和 `boundary`。两次都必须确认窗口位于绝对底部或紧邻底部 Shell 窗口上方。`unconfirmed` 会阻止截图和派发。 |
