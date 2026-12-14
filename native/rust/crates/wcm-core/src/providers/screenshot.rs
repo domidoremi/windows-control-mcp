@@ -77,7 +77,7 @@ pub(crate) fn copy_capture_evidence(
 ) {
     for key in [
         "backgroundSafe", "foregroundPreserved", "cursorPreserved", "sessionObservationReason",
-        "ocrCleanup", "ocrRecognitionCompleted", "ocrResultDelivered",
+        "ocrCleanup", "ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered",
         "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",

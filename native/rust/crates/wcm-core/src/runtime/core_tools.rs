@@ -4256,6 +4256,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn missing_ocr_target_skips_recognition_without_verifying_absence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["text_present", "text_absent"] {
+            let result = runtime.run_tool("observe.waitFor", &json!({
+                "condition": condition, "timeoutMs": 50, "intervalMs": 50,
+                "query": {"windowHandleHash": "not-a-window", "text": "Save", "minimizedStrategy": "background_wake"},
+            }));
+            let evidence = &result["evidence"];
+            assert_eq!(result["error"]["code"], "target_not_found");
+            assert_eq!(evidence["conditionVerified"], false);
+            assert_eq!(evidence["matched"], false);
+            for view in [evidence, &evidence["firstVisualObservation"], &evidence["latestVisualObservation"]] {
+                assert_eq!(view["captureRoute"], "none");
+                assert!(view.get("ocrCleanup").is_none());
+                for key in ["ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered",
+                    "minimizedWakeAttempted", "captureAttempted", "observationCompleted", "dispatched", "verified"] {
+                    assert_eq!(view[key], false, "{condition} {key}");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn invalid_image_wait_template_reports_no_wake_at_every_level() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         for (encoded, stage) in [("!", "base64_decode"), ("YWJj", "png_validation")] {
@@ -4340,7 +4364,7 @@ mod tests {
             "observationCompleted": true, "observationStatus": "not_found",
             "wgcCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
             "ocrCleanup": { "apiAcknowledged": true, "resourceReleaseVerified": false },
-            "ocrRecognitionCompleted": true, "ocrResultDelivered": true,
+            "ocrRecognitionAttempted": true, "ocrRecognitionCompleted": true, "ocrResultDelivered": true,
             "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
         });
         let result = runtime.wait_for_matched(
@@ -4349,6 +4373,7 @@ mod tests {
         for destination in ["data", "evidence"] {
             assert_eq!(result[destination]["wgcCleanup"], payload["wgcCleanup"]);
             assert_eq!(result[destination]["ocrCleanup"], payload["ocrCleanup"]);
+            assert_eq!(result[destination]["ocrRecognitionAttempted"], true);
             assert_eq!(result[destination]["ocrRecognitionCompleted"], json!(true));
             assert_eq!(result[destination]["ocrResultDelivered"], json!(true));
             assert_eq!(result[destination]["foregroundPreserved"], json!(null));

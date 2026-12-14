@@ -293,6 +293,7 @@ mod imp {
         match result {
             Err(mut err) => {
                 err.payload.insert("ocrCleanup".to_string(), Value::Object(cleanup_payload));
+                err.payload.entry("ocrRecognitionAttempted".to_string()).or_insert(json!(false));
                 err.payload.entry("ocrRecognitionCompleted".to_string()).or_insert(json!(false));
                 err.payload.entry("ocrResultDelivered".to_string()).or_insert(json!(false));
                 Err(err)
@@ -302,6 +303,7 @@ mod imp {
                     "OCR recognition completed, but native cleanup failed or could not be observed.",
                 );
                 err.payload.insert("ocrCleanup".to_string(), Value::Object(cleanup_payload));
+                err.payload.insert("ocrRecognitionAttempted".to_string(), json!(true));
                 err.payload.insert("ocrRecognitionCompleted".to_string(), json!(true));
                 err.payload.insert("ocrResultDelivered".to_string(), json!(false));
                 err.payload.insert("observationCompleted".to_string(), json!(false));
@@ -315,6 +317,7 @@ mod imp {
 
     fn attach_ocr_recognition_evidence(payload: &mut JsonObject, cleanup: &JsonObject) {
         payload.insert("ocrCleanup".to_string(), Value::Object(cleanup.clone()));
+        payload.insert("ocrRecognitionAttempted".to_string(), json!(true));
         payload.insert("ocrRecognitionCompleted".to_string(), json!(true));
         payload.insert("ocrResultDelivered".to_string(), json!(true));
     }
@@ -361,8 +364,17 @@ mod imp {
         .map_err(|e| ProviderError::unavailable(format!("SoftwareBitmap creation failed: {e}")))?;
         let bitmap = WinRtCloseGuard::new(bitmap, SoftwareBitmap::Close, "SoftwareBitmap.Close", cleanup);
 
+        recognize_bitmap(&engine, &bitmap, lang_name).map_err(|mut error| {
+            error.payload.insert("ocrRecognitionAttempted".to_string(), json!(true));
+            error
+        })
+    }
+
+    fn recognize_bitmap(
+        engine: &OcrEngine, bitmap: &SoftwareBitmap, lang_name: String,
+    ) -> Result<OcrFrameResult, ProviderError> {
         let op = engine
-            .RecognizeAsync(&*bitmap)
+            .RecognizeAsync(bitmap)
             .map_err(|e| ProviderError::unavailable(format!("OcrEngine::RecognizeAsync failed: {e}")))?;
         let res = op
             .get()
@@ -463,11 +475,17 @@ mod imp {
             Ok(payload) => payload,
             Err(err) => {
                 err.payload.entry("route".to_string()).or_insert(json!("winrt-ocr"));
+                for key in ["ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered"] {
+                    err.payload.entry(key.to_string()).or_insert(json!(false));
+                }
                 err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
                 err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
                 &mut err.payload
             }
         };
+        payload.insert("dispatched".to_string(), json!(false));
+        payload.insert("verified".to_string(), json!(false));
+        payload.insert("visualChangeObserved".to_string(), Value::Null);
         let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
         attach_ocr_session_observation(payload, observation, route_safe);
         if let Some(target) = payload.get_mut("target").and_then(Value::as_object_mut) {
@@ -491,13 +509,7 @@ mod imp {
             crate::providers::screenshot::mark_capture_not_attempted(&mut payload);
             payload.insert("minimizedWakeAttempted".to_string(), json!(false));
             payload.insert("minimizedWakeApplied".to_string(), json!(false));
-            payload.insert("ocrRecognitionCompleted".to_string(), json!(false));
-            payload.insert("ocrResultDelivered".to_string(), json!(false));
-            payload.insert("observationCompleted".to_string(), json!(false));
-            payload.insert("observationStatus".to_string(), json!("unavailable"));
-            payload.insert("dispatched".to_string(), json!(false));
-            payload.insert("verified".to_string(), json!(false));
-            payload.insert("visualChangeObserved".to_string(), Value::Null);
+            payload.insert("wokeFromMinimized".to_string(), json!(false));
             ProviderError::new("validation_failed", message, payload)
         };
 
@@ -748,8 +760,18 @@ mod imp {
         }
 
         #[test]
+        fn invalid_frame_never_calls_recognize_async() {
+            let err = recognize_rgba_buffer(&[], 1, 1, None).unwrap_err();
+            for key in ["ocrRecognitionAttempted", "ocrRecognitionCompleted", "ocrResultDelivered"] {
+                assert_eq!(err.payload[key], false);
+            }
+            assert_eq!(err.payload["ocrCleanup"]["registeredPrimitives"], 0);
+        }
+
+        #[test]
         fn original_ocr_error_retains_cleanup_failure_and_session_evidence() {
             let mut original = ProviderError::unavailable("original OCR read failure");
+            original.payload.insert("ocrRecognitionAttempted".into(), json!(true));
             original.payload.insert("captureRoute".to_string(), json!("printwindow"));
             original.payload.insert("wgcCleanup".to_string(), json!({
                 "apiAcknowledged": true,
@@ -794,6 +816,7 @@ mod imp {
         fn completed_recognition_with_rejected_close_is_not_delivered() {
             let err = complete_with_fake_closes(Ok(sample_recognition()), true).unwrap_err();
             assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["ocrRecognitionAttempted"], true);
             assert_eq!(err.payload["ocrRecognitionCompleted"], json!(true));
             assert_eq!(err.payload["ocrResultDelivered"], json!(false));
             assert_eq!(err.payload["observationCompleted"], json!(false));
@@ -838,6 +861,7 @@ mod imp {
             payload.insert("foregroundPreserved".to_string(), Value::Null);
             attach_ocr_recognition_evidence(&mut payload, &cleanup);
             assert_eq!(payload["ocrCleanup"], Value::Object(cleanup));
+            assert_eq!(payload["ocrRecognitionAttempted"], true);
             assert_eq!(payload["ocrRecognitionCompleted"], json!(true));
             assert_eq!(payload["ocrResultDelivered"], json!(true));
             assert_eq!(payload["wgcCleanup"], wgc_cleanup);
@@ -940,6 +964,7 @@ mod imp {
                     "captureProduced",
                     "minimizedWakeAttempted",
                     "minimizedWakeApplied",
+                    "ocrRecognitionAttempted",
                     "ocrRecognitionCompleted",
                     "ocrResultDelivered",
                     "observationCompleted",
@@ -965,6 +990,8 @@ mod imp {
             )
             .unwrap_err();
             assert_eq!(integral_float.code, "target_not_found");
+            assert_eq!(integral_float.payload["ocrRecognitionAttempted"], false);
+            assert!(!integral_float.payload.contains_key("ocrCleanup"));
         }
     }
 }
