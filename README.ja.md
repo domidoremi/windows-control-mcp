@@ -96,6 +96,7 @@ args = []
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
+| `older_wgc_composition` | 次の WGC フレームの合成時刻が基準画像より古い場合、画素とサイズの比較を省きます。`frame_changed` は基準画像を維持し、除外した回数を `olderCompositionCount` に記録します。操作後の画面確認では送信結果を保持し、`visualChangeObserved=null` と `verified=false` を返します。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
 | `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。 |
