@@ -1023,6 +1023,7 @@ impl Runtime {
                 payload.entry("route".to_string()).or_insert(json!("none"));
                 payload.entry("dispatched".to_string()).or_insert(json!(ok));
                 payload.entry("verified".to_string()).or_insert(json!(false));
+                payload.entry("visualChangeObserved".to_string()).or_insert(Value::Null);
                 payload.entry("verificationMethod".to_string()).or_insert(json!("none"));
                 payload.entry("captureReliable".to_string()).or_insert(Value::Null);
                 payload.entry("intrusiveFallbackRequired".to_string()).or_insert(json!(false));
@@ -1537,7 +1538,8 @@ impl Runtime {
                     );
                 }
             };
-            if let Err(err) = prepared.validate_before_wake(coord_space) {
+            if let Err(mut err) = prepared.validate_before_wake(coord_space) {
+                screenshot::mark_capture_not_attempted(&mut err.payload);
                 return self.interaction_provider_failure(
                     tool, started_at, &err, "win32-bg-message",
                     "Use screen coordinates within the Win32 message range or select a semantic route.",
@@ -3682,6 +3684,38 @@ mod tests {
             assert_eq!(evidence["visualChangeObserved"], Value::Null);
             assert_eq!(evidence["verified"], json!(false));
             assert!(evidence["verification"].get("beforeCapture").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn out_of_range_scroll_reports_no_wake_capture_or_dispatch_at_both_evidence_levels() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for level in ["standard", "summary"] {
+            for verify in [false, true] {
+                let result = runtime.run_tool("action.interact", &json!({
+                    "action":"scroll", "executionMode":"background", "windowHandleHash":"not-a-window",
+                    "coordSpace":"screen", "x":32768, "y":0, "deltaY":-120,
+                    "minimizedStrategy":"background_wake", "verifyVisualChange":verify, "evidenceLevel":level,
+                }));
+                assert_eq!(result["error"]["code"], "validation_failed");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["degradedReason"], "message_coordinate_out_of_range");
+                assert_eq!(evidence["route"], "win32-bg-message");
+                assert_eq!(evidence["captureRoute"], "none");
+                assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+                for key in ["minimizedWakeAttempted", "captureAttempted", "captureProduced",
+                    "captureOutputDelivered", "printWindowFallbackAttempted", "dispatched", "verified"] {
+                    assert_eq!(evidence[key], false, "{level}: {key}");
+                }
+                if verify {
+                    assert_eq!(evidence["verification"]["status"], "not_performed");
+                    assert_eq!(evidence["verification"].get("visualChangeObserved"), Some(&Value::Null));
+                } else {
+                    assert!(evidence.get("verification").is_none());
+                }
+            }
         }
     }
 
