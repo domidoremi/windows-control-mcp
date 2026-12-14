@@ -711,6 +711,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",
         "observationStatus", "baselineReset", "baselineResetReason", "previousCaptureRoute",
+        "baselineUnchanged", "discardedReason",
         "windowMinimizedBefore", "windowMinimizedAfter",
         "windowStateChanged", "minimizedStrategy", "minimizedWakeAttempted",
         "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",

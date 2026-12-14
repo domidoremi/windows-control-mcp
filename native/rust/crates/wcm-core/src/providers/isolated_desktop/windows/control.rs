@@ -651,7 +651,7 @@ fn finish_worker_reply(
     for key in [
         "backgroundSafe", "visualChangeObserved",
         "observationCompleted", "observationStatus", "baselineReset",
-        "baselineResetReason", "previousCaptureRoute",
+        "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
@@ -980,7 +980,11 @@ fn run_native_worker(
 struct OwnedFrameBaseline {
     route: String,
     hash: String,
+    composed_100ns: Option<i64>,
 }
+
+// Worker-local only. Consume the timestamp before serializing either a success or a failure.
+const FRAME_ORDER_STAMP: &str = "_ownedFrameComposed100ns";
 
 fn complete_native_operation(
     target: Option<&OwnedWindow>,
@@ -1059,6 +1063,7 @@ fn apply_owned_frame_observation(
         Ok(data) => data,
         Err(error) => &mut error.payload,
     };
+    let composed_100ns = data.remove(FRAME_ORDER_STAMP).and_then(|stamp| stamp.as_i64());
     let identity_invalid = [
         "preDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityVerified",
@@ -1077,6 +1082,7 @@ fn apply_owned_frame_observation(
     .then(|| Some(OwnedFrameBaseline {
         route: data.get("route")?.as_str()?.to_owned(),
         hash: data.get("frameHash")?.as_str()?.to_owned(),
+        composed_100ns,
     })).flatten();
     let Some(baseline) = baseline else {
         let count = previous.len();
@@ -1089,18 +1095,28 @@ fn apply_owned_frame_observation(
         }
         return;
     };
-    let changed = previous
-        .iter()
-        .find(|(previous, _)| previous == &key)
-        .and_then(|(_, previous)| {
-            if previous.route == baseline.route {
-                return Some(previous.hash != baseline.hash);
-            }
+    let changed = match previous.iter().find(|(previous, _)| previous == &key) {
+        None => None,
+        Some((_, previous)) if previous.route != baseline.route => {
             data.insert("baselineReset".to_string(), json!(true));
             data.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
             data.insert("previousCaptureRoute".to_string(), json!(previous.route));
             None
-        });
+        }
+        Some((_, previous)) => {
+            if baseline.composed_100ns.zip(previous.composed_100ns)
+                .is_some_and(|(current, prior)| current < prior)
+            {
+                data.insert("baselineUnchanged".to_string(), json!(true));
+                data.insert("discardedReason".to_string(), json!("older_wgc_composition"));
+                data.insert("visualChangeObserved".to_string(), Value::Null);
+                data.insert("observationCompleted".to_string(), json!(false));
+                data.insert("observationStatus".to_string(), json!("stale_observation"));
+                return;
+            }
+            Some(previous.hash != baseline.hash)
+        }
+    };
     previous.retain(|(previous, _)| previous != &key);
     previous.push_back((key, baseline));
     while previous.len() > 16 {
@@ -1474,6 +1490,9 @@ fn prepare_owned_capture(
         }
         data.insert("pngEncodingCompleted".to_string(), json!(true));
         data.insert("pngBase64".to_string(), json!(STANDARD.encode(&output.0)));
+    }
+    if let Some(stamp) = frame.composition_time_100ns() {
+        data.insert(FRAME_ORDER_STAMP.to_string(), json!(stamp));
     }
     Ok(data)
 }
@@ -2753,7 +2772,7 @@ mod tests {
     fn owned_capture_missing_target_reports_zero_attempts_without_resetting_history() {
         let history = VecDeque::from([1, 2].map(|id| (
             owned_frame_key(&frame_target(id)),
-            OwnedFrameBaseline { route: "controlled-frame".to_string(), hash: format!("frame-{id}") },
+            OwnedFrameBaseline { route: "controlled-frame".to_string(), hash: format!("frame-{id}"), composed_100ns: None },
         )));
         for capturing in [true, false] {
             let mut previous = history.clone();
@@ -3229,6 +3248,74 @@ mod tests {
         let recovered =
             completed_frame(&target, &mut previous, frame, false, Ok(HWND::default())).unwrap();
         assert_eq!(recovered["visualChangeObserved"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn owned_frame_older_composition_keeps_pixels_and_preserves_history_through_relay() {
+        let target = frame_target(1);
+        let mut history = VecDeque::new();
+        let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        frame.route = "wgc-d3d11";
+        frame.wgc_observation.composed_100ns = Some(100);
+        for id in [1, 2] {
+            completed_frame(&frame_target(id), &mut history, frame.clone(), false, Ok(HWND::default())).unwrap();
+        }
+        let initial = history.clone();
+        let mut older = frame.clone();
+        older.rgba[1] = 255;
+        older.wgc_observation.composed_100ns = Some(99);
+        older.session_observation.foreground_preserved = Some(true);
+        older.session_observation.cursor_preserved = Some(false);
+        let result = completed_frame(&target, &mut history, older.clone(), true, Ok(HWND::default()));
+        let reply = WireReply::from_result("capture".to_string(), result);
+        assert!(reply.data.contains_key("pngBase64"));
+        assert!(!reply.data.contains_key(FRAME_ORDER_STAMP));
+        let data = finish_worker_reply(JsonObject::new(), reply, true).unwrap();
+        let last = super::super::last_operation(&data, None);
+        for receipt in [&data, &last] {
+            assert_eq!(receipt["captureRoute"], "wgc-d3d11");
+            assert_eq!(receipt["observationStatus"], "stale_observation");
+            assert_eq!(receipt["baselineUnchanged"], true);
+            assert_eq!(receipt["discardedReason"], "older_wgc_composition");
+            assert_eq!(receipt["visualChangeObserved"], Value::Null);
+            assert_eq!(receipt["workerForegroundPreserved"], true);
+            assert_eq!(receipt["workerCursorPreserved"], false);
+            for key in ["observationCompleted", "dispatched", "verified"] {
+                assert_eq!(receipt[key], false);
+            }
+        }
+        assert_eq!(history, initial);
+        frame.wgc_observation.composed_100ns = Some(101);
+        let fresh = completed_frame(&target, &mut history, frame, false, Ok(HWND::default())).unwrap();
+        assert_eq!(fresh["visualChangeObserved"], false);
+        let failed = completed_frame(&target, &mut history, older, true,
+            Err(ProviderError::unavailable("Controlled identity failure"))).unwrap_err();
+        assert!(!failed.payload.contains_key(FRAME_ORDER_STAMP));
+        assert!(!failed.payload.contains_key("pngBase64"));
+        assert_eq!(failed.payload["baselineReset"], true);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, owned_frame_key(&frame_target(2)));
+    }
+
+    #[test]
+    fn owned_frame_skips_order_check_without_two_wgc_timestamps() {
+        for (route, first, next) in [
+            ("print-window", Some(100), Some(99)),
+            ("wgc-d3d11", Some(100), None),
+            ("wgc-d3d11", None, Some(99)),
+            ("wgc-d3d11", Some(100), Some(100)),
+        ] {
+            let mut history = VecDeque::new();
+            let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+            frame.route = route;
+            frame.wgc_observation.composed_100ns = first;
+            completed_frame(&frame_target(1), &mut history, frame.clone(), false, Ok(HWND::default())).unwrap();
+            frame.rgba[1] = 255;
+            frame.wgc_observation.composed_100ns = next;
+            let receipt = completed_frame(&frame_target(1), &mut history, frame, false, Ok(HWND::default())).unwrap();
+            assert_eq!(receipt["visualChangeObserved"], true);
+            assert!(!receipt.contains_key("discardedReason"));
+        }
     }
 
     #[test]
