@@ -745,6 +745,20 @@ mod imp {
         result
     }
 
+    pub(crate) enum VisualCapture<'a> {
+        Single,
+        Wait(&'a mut Option<FrameIdentity>),
+    }
+
+    impl VisualCapture<'_> {
+        pub(crate) fn capture(self, hash: &str, options: CaptureOptions) -> Result<InMemoryFrame, ProviderError> {
+            match self {
+                Self::Single => capture_window_rgba_with_options(hash, options),
+                Self::Wait(target) => capture_bound_frame(hash, options, target),
+            }
+        }
+    }
+
     pub(crate) fn capture_bound_frame(
         hash: &str, options: CaptureOptions, expected: &mut Option<FrameIdentity>,
     ) -> Result<InMemoryFrame, ProviderError> {
@@ -2073,7 +2087,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{capture_bound_frame, capture_window_rgba_with_budget};
+pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_window_rgba_with_budget};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 

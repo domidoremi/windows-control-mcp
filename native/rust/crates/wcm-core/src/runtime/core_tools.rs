@@ -1653,6 +1653,8 @@ impl Runtime {
                 );
             }
         } else {
+            #[cfg(windows)]
+            let mut visual_target = None;
             loop {
                 if let Err(err) = pacer.begin_observation() {
                     return self.wait_for_provider_failure(
@@ -1661,7 +1663,17 @@ impl Runtime {
                 }
                 attempts += 1;
                 let observation = match condition {
+                    #[cfg(windows)]
+                    "text_present" | "text_absent" => ocr::ocr_find_with_target(
+                        &query, screenshot::VisualCapture::Wait(&mut visual_target),
+                    ),
+                    #[cfg(windows)]
+                    "image_present" | "image_absent" => vision::image_find_with_target(
+                        &query, screenshot::VisualCapture::Wait(&mut visual_target),
+                    ),
+                    #[cfg(not(windows))]
                     "text_present" | "text_absent" => ocr::ocr_find_in_window(&query),
+                    #[cfg(not(windows))]
                     "image_present" | "image_absent" => vision::image_find_in_window(&query),
                     // The pacing interval must not truncate an otherwise complete UIA read.
                     // Keep the per-read budget fixed near the wait deadline; check the overall

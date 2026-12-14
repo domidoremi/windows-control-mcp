@@ -207,7 +207,7 @@ mod imp {
         rgba_to_bgra,
     };
     use crate::providers::ProviderError;
-    use crate::providers::screenshot::{CaptureOptions, capture_window_rgba_with_options};
+    use crate::providers::screenshot::{CaptureOptions, VisualCapture};
     use crate::providers::window::SessionObservation;
     use crate::providers::winrt::{
         NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard,
@@ -450,8 +450,14 @@ mod imp {
 
     /// Capture a background window in-memory and locate text via Windows 11 native WinRT OCR.
     pub fn ocr_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
+        ocr_find_with_target(query, VisualCapture::Single)
+    }
+
+    pub(crate) fn ocr_find_with_target(
+        query: &JsonObject, target: VisualCapture<'_>,
+    ) -> Result<JsonObject, ProviderError> {
         let before = crate::providers::window::SessionSnapshot::capture();
-        let mut result = ocr_find_in_window_dispatch(query);
+        let mut result = ocr_find_in_window_dispatch(query, target);
         let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
         let payload = match &mut result {
             Ok(payload) => payload,
@@ -470,7 +476,9 @@ mod imp {
         result
     }
 
-    fn ocr_find_in_window_dispatch(query: &JsonObject) -> Result<JsonObject, ProviderError> {
+    fn ocr_find_in_window_dispatch(
+        query: &JsonObject, target: VisualCapture<'_>,
+    ) -> Result<JsonObject, ProviderError> {
         let started = Instant::now();
         let ocr_validation_error = |input_path: &str, degraded_reason: &str, message: &str| {
             let mut payload = JsonObject::new();
@@ -623,7 +631,7 @@ mod imp {
             }
         };
 
-        let frame = capture_window_rgba_with_options(window_hash, capture_options)?;
+        let frame = target.capture(window_hash, capture_options)?;
         let (ocr, cleanup) = recognize_rgba_buffer_with_cleanup(&frame.rgba, frame.width, frame.height, language)
             .map_err(|mut err| {
                 let mut capture_evidence = JsonObject::new();
@@ -963,6 +971,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{ocr_find_in_window, recognize_rgba_buffer};
+#[cfg(windows)]
+pub(crate) use imp::ocr_find_with_target;
 
 #[cfg(not(windows))]
 pub fn ocr_find_in_window(
