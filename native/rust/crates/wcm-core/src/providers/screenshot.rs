@@ -717,25 +717,34 @@ mod imp {
     pub fn capture_window_rgba_with_options(
         window_handle_hash: &str, options: CaptureOptions,
     ) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_options_and_budget(window_handle_hash, options, FrameByteBudget::default())
+        capture_window_rgba_with_options_and_budget(window_handle_hash, None, options, FrameByteBudget::default())
+    }
+
+    pub(crate) fn capture_interaction_frame(hash: &str, hwnd: HWND) -> Result<InMemoryFrame, ProviderError> {
+        capture_window_rgba_with_options_and_budget(hash, Some(hwnd), CaptureOptions::default(), FrameByteBudget::default())
     }
 
     pub(crate) fn capture_window_rgba_with_budget(
         window_handle_hash: &str, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         capture_window_rgba_with_options_and_budget(
-            window_handle_hash, CaptureOptions::default(), frame_budget,
+            window_handle_hash, None, CaptureOptions::default(), frame_budget,
         )
     }
 
     fn capture_window_rgba_with_options_and_budget(
-        window_handle_hash: &str, options: CaptureOptions, frame_budget: FrameByteBudget,
+        window_handle_hash: &str, checked: Option<HWND>, options: CaptureOptions, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
-        let minimized_before = is_window_minimized(window_handle_hash);
+        let minimized = || match checked {
+            Some(hwnd) => Some(unsafe { IsIconic(hwnd) }.as_bool()),
+            None => is_window_minimized(window_handle_hash),
+        };
+        let minimized_before = minimized();
         let mut wake = None;
-        let result = capture_window_rgba_dispatch(find_window_by_hash(window_handle_hash), options, frame_budget, &mut wake);
-        let minimized_after = is_window_minimized(window_handle_hash);
+        let hwnd = checked.or_else(|| find_window_by_hash(window_handle_hash));
+        let result = capture_window_rgba_dispatch(hwnd, options, frame_budget, &mut wake);
+        let minimized_after = minimized();
         let observation = SessionSnapshot::capture().observation_since(before);
         let result = finish_memory_capture(
             result, options, minimized_before, minimized_after, observation, wake,
@@ -2087,7 +2096,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_window_rgba_with_budget};
+pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_interaction_frame, capture_window_rgba_with_budget};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 
