@@ -1560,8 +1560,9 @@ fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
     assert_eq!(missing.unwrap_err().payload["visualTargetIdentityPhase"], "before_baseline");
     assert_eq!(state, None);
     for _ in 0..2 {
-        let (sample, state) = checked_frame_sample(&mut expected, || Some(owner), |hwnd| {
+        let (sample, state) = checked_frame_sample(&mut expected, || Some(owner), |(hwnd, bound)| {
             assert_eq!(hwnd, owner.0);
+            assert!(bound == owner.1);
             (capture_window_rgba_from_wgc_result(
                 hwnd, normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
                 controlled_wgc_cleanup(false), FrameByteBudget::default(),
@@ -1591,7 +1592,8 @@ fn bound_frame_discards_untrusted_readback_and_retains_capture_errors() {
         for failed in [false, true] {
             let mut expected = initial;
             let mut samples = [Some(owner), None].into_iter();
-            let (sample, state) = checked_frame_sample(&mut expected, || samples.next().unwrap(), |hwnd| {
+            let (sample, state) = checked_frame_sample(&mut expected, || samples.next().unwrap(), |(hwnd, bound)| {
+                assert!(bound == owner.1);
                 let result = if failed {
                     Err(capture_preflight_error("empty_window_bounds", "Window has empty bounds"))
                 } else {

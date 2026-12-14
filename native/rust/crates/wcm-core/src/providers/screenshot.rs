@@ -144,7 +144,7 @@ mod imp {
     use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
         BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
-        FrameIdentity, VisualTarget, is_window_minimized, visual_target_by_hash,
+        FrameIdentity, TargetIdentity, VisualTarget, is_window_minimized, visual_target_by_hash,
         wake_shared_window_background, window_rect,
     };
     use crate::types::JsonObject;
@@ -754,7 +754,7 @@ mod imp {
         let minimized_before = minimized();
         let mut wake = None;
         let hwnd = checked.or_else(|| find_window_by_hash(window_handle_hash));
-        let result = capture_window_rgba_dispatch(hwnd, options, frame_budget, &mut wake);
+        let result = capture_window_rgba_dispatch(hwnd, None, options, frame_budget, &mut wake);
         let minimized_after = minimized();
         let observation = SessionSnapshot::capture().observation_since(before);
         let result = finish_memory_capture(
@@ -785,9 +785,9 @@ mod imp {
         let before = SessionSnapshot::capture();
         let mut wake = None;
         let mut minimized_before = None;
-        let (result, minimized_after) = checked_frame_sample(expected, || visual_target_by_hash(hash), |hwnd| {
+        let (result, minimized_after) = checked_frame_sample(expected, || visual_target_by_hash(hash), |(hwnd, owner)| {
             minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
-            let result = capture_window_rgba_dispatch(Some(hwnd), options, FrameByteBudget::default(), &mut wake);
+            let result = capture_window_rgba_dispatch(Some(hwnd), Some(owner), options, FrameByteBudget::default(), &mut wake);
             (result, unsafe { IsIconic(hwnd) }.as_bool())
         });
         let observation = SessionSnapshot::capture().observation_since(before);
@@ -799,12 +799,12 @@ mod imp {
 
     fn checked_frame_sample(
         expected: &mut Option<FrameIdentity>, mut target: impl FnMut() -> Option<VisualTarget>,
-        capture: impl FnOnce(HWND) -> (Result<InMemoryFrame, ProviderError>, bool),
+        capture: impl FnOnce(VisualTarget) -> (Result<InMemoryFrame, ProviderError>, bool),
     ) -> (Result<InMemoryFrame, ProviderError>, Option<bool>) {
         let baseline = expected.is_none();
         let current = target();
         let (phase, matched, sample) = if let Some(owner) = current.filter(|owner| expected.is_none_or(|e| e == (*owner).into())) {
-            let (sample, minimized_after) = capture(owner.0);
+            let (sample, minimized_after) = capture(owner);
             let matched = target().map(|after| after == owner);
             if matched == Some(true) {
                 if sample.is_ok() {
@@ -904,7 +904,7 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(
-        hwnd: Option<HWND>, options: CaptureOptions, frame_budget: FrameByteBudget,
+        hwnd: Option<HWND>, bound: Option<TargetIdentity>, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
         let Some(hwnd) = hwnd else {
@@ -923,7 +923,7 @@ mod imp {
                 payload,
             ));
         };
-        if prepare_minimized_capture(hwnd, options.minimized_strategy, wake)? {
+        if prepare_minimized_capture(hwnd, bound, options.minimized_strategy, wake)? {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("provider_unavailable"));
@@ -1352,13 +1352,13 @@ mod imp {
     }
 
     fn prepare_minimized_capture(
-        hwnd: HWND, strategy: MinimizedStrategy, wake_outcome: &mut Option<BackgroundWakeOutcome>,
+        hwnd: HWND, bound: Option<TargetIdentity>, strategy: MinimizedStrategy, wake_outcome: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<bool, ProviderError> {
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
         if !minimized || strategy == MinimizedStrategy::ReportOnly {
             return Ok(minimized);
         }
-        let wake = wake_outcome.insert(wake_shared_window_background(hwnd));
+        let wake = wake_outcome.insert(wake_shared_window_background(hwnd, bound));
         require_safe_wake(wake)?;
         Ok(false)
     }
@@ -1445,7 +1445,7 @@ mod imp {
             ));
         };
 
-        let minimized = prepare_minimized_capture(hwnd, minimized_strategy, wake_outcome)?;
+        let minimized = prepare_minimized_capture(hwnd, None, minimized_strategy, wake_outcome)?;
         let minimized_wake_applied = wake_outcome.as_ref().is_some_and(|wake| wake.applied);
         let wake_foreground_preserved = wake_outcome.as_ref()
             .is_none_or(|wake| wake.foreground_preserved == Some(true));

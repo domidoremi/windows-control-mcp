@@ -318,7 +318,7 @@ mod imp {
 
     pub fn wake_window_by_hash_background(window_handle_hash: &str) -> Option<BackgroundWakeOutcome> {
         let hwnd = find_window_by_hash(window_handle_hash)?;
-        Some(wake_shared_window_background(hwnd))
+        Some(wake_shared_window_background(hwnd, None))
     }
 
     pub fn process_name(process_id: u32) -> String {
@@ -461,22 +461,25 @@ mod imp {
     /// Readback accepts the absolute bottom or its immediate actual-Shell predecessor.
     /// The non-topmost top-level snapshots do not establish continuous safety.
     pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
-        wake_window(hwnd, false).1
+        wake_window(hwnd, false, None).1
     }
 
-    pub(crate) fn wake_shared_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
-        wake_window(hwnd, true).1
+    pub(crate) fn wake_shared_window_background(hwnd: HWND, bound: Option<TargetIdentity>) -> BackgroundWakeOutcome {
+        wake_window(hwnd, true, bound).1
     }
 
     pub(crate) fn wake_interaction_target(hash: &str) -> Option<(Option<VisualTarget>, BackgroundWakeOutcome)> {
-        Some(wake_window(find_window_by_hash(hash)?, true))
+        Some(wake_window(find_window_by_hash(hash)?, true, None))
     }
 
-    fn wake_window(hwnd: HWND, shared: bool) -> (Option<VisualTarget>, BackgroundWakeOutcome) {
+    fn wake_window(
+        hwnd: HWND, shared: bool, bound: Option<TargetIdentity>,
+    ) -> (Option<VisualTarget>, BackgroundWakeOutcome) {
         let before = SessionSnapshot::capture();
         let identity = || TargetIdentity::capture(hwnd);
         let minimized = || unsafe { IsIconic(hwnd) }.as_bool();
-        let expected = identity();
+        // A wait already identified this window. Never adopt a replacement owner before restore.
+        let expected = bound.or_else(identity);
         let mut result = restore_checked(
             expected, identity, minimized,
             || { let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) }; },
