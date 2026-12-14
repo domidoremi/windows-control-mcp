@@ -101,6 +101,7 @@ args = []
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
 | `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | `verifyVisualChange` では各画像の取得前後にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。どちらの画像も確認済みのハンドルから直接取得します。取得中に対象を見失った場合は読み取りの進捗を残し、破棄した画像に `captureOutputDelivered=false` と `captureReliable=false` を記録します。基準画像の取得時に不一致や取得不能があれば送信を中止し、画像取得の診断を `evidence` に残します。送信後に対象を見失った場合は送信結果を保持し、`verification` に理由を記録して `visualChangeObserved=null` とします。同一スレッドでのハンドル再利用や確認後の変化は検出できません。 |
+| `message_coordinate_out_of_range` | 画面座標を使ったバックグラウンドスクロールでは、移動量がゼロでない場合、x と y はともに −32768 から 32767 の範囲に収めます。事前確認で範囲外と判定すると、復元、画像取得、メッセージ送信を行わず、`visualChangeObserved=null` と `verified=false` を返します。 |
 | `verification.changeRatioMet` | `action.interact` のバックグラウンドメッセージで `verifyVisualChange` を有効にすると、いずれかの RGB チャンネルの差が 16 以上の画素を数えます。比率が `verifyMinChangeRatio` 以上なら `true`、未満なら `false` です。サイズ変更時や比較不能時は比率を算出しません。しきい値に達しても操作結果は未検証です。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |
 | `selectionChangeObserved`、`selectionVerified` | UIA のリスト項目で `InvokePattern` を使う場合、読み取れる選択状態の変化のみを記録します。`SelectionItemPattern.Select` の成功と選択済みの読み戻しがそろうと選択を確認します。選択済みの項目では状態が変わらない場合があります。 |
