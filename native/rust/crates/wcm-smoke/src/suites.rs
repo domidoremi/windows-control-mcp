@@ -788,12 +788,13 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
         let (after, capture) = capture_fixture(&mut client, &hash)?;
-        let verified = before.expected_transition_to(&after);
+        let (changed, verified) = before.compare(&after);
         steps.push(SmokeStep {
             name: "win32.screenshot.after".to_string(),
             ok: verified,
             duration_ms: t0.elapsed().as_millis(),
-            detail: Some(json!({"capture":capture,"pixels":after,"visualChangeObserved":verified})),
+            detail: Some(json!({"capture":capture,"pixels":after,"visualChangeObserved":changed,
+                "markerTransitionVerified":verified})),
         });
         if !verified {
             return Err(
@@ -1022,7 +1023,7 @@ fn capture_fixture(
         || data["height"].as_u64() != Some(u64::from(pixels.height))
     {
         return Err(format!(
-            "fixture PNG dimensions differ from capture metadata; pixels={pixels:?}; capture={metadata}"
+            "fixture PNG dimensions differ from capture metadata; pixels={}; capture={metadata}", json!(pixels)
         ));
     }
     for field in [
@@ -1040,7 +1041,7 @@ fn capture_fixture(
         || data["captureFrameByteBudget"].as_u64() != Some(64 * 1024 * 1024)
     {
         return Err(format!(
-            "fixture native-frame metadata differs from the delivered PNG/route; pixels={pixels:?}; capture={metadata}",
+            "fixture native-frame metadata differs from the delivered PNG/route; pixels={}; capture={metadata}", json!(pixels)
         ));
     }
     Ok((pixels, metadata))

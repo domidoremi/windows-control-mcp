@@ -8,13 +8,15 @@ use crate::fixture_window::{INITIAL_MARKER_RGBA, INVOKED_MARKER_RGBA};
 
 const MIN_MARKER_PIXELS: u64 = 64;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FixturePixels {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) initial_marker_pixels: u64,
     pub(crate) invoked_marker_pixels: u64,
+    #[serde(skip)]
+    rgba: Vec<u8>,
 }
 
 impl FixturePixels {
@@ -23,12 +25,24 @@ impl FixturePixels {
             && self.invoked_marker_pixels < MIN_MARKER_PIXELS
     }
 
-    pub(crate) fn expected_transition_to(&self, after: &Self) -> bool {
-        self.initial_marker_observed()
-            && after.width == self.width
-            && after.height == self.height
-            && after.invoked_marker_pixels >= MIN_MARKER_PIXELS
-            && after.initial_marker_pixels < self.initial_marker_pixels
+    pub(crate) fn compare(&self, after: &Self) -> (Option<bool>, bool) {
+        if (self.width, self.height) != (after.width, after.height) {
+            return (None, false);
+        }
+        let mut changed = false;
+        let mut transitioned = 0;
+        let before_pixels = self.rgba.as_chunks::<4>().0;
+        let after_pixels = after.rgba.as_chunks::<4>().0;
+        for (old, new) in before_pixels.iter().zip(after_pixels) {
+            changed |= old[..3] != new[..3];
+            if *old == INITIAL_MARKER_RGBA && *new == INVOKED_MARKER_RGBA {
+                transitioned += 1;
+            }
+        }
+        let expected = self.initial_marker_observed()
+            && transitioned >= MIN_MARKER_PIXELS
+            && after.initial_marker_pixels < MIN_MARKER_PIXELS;
+        (Some(changed), expected)
     }
 }
 
@@ -49,8 +63,9 @@ pub(crate) fn decode_fixture_pixels(encoded: &str) -> Result<FixturePixels, Stri
         height: frame.height,
         initial_marker_pixels: 0,
         invoked_marker_pixels: 0,
+        rgba: frame.rgba,
     };
-    for pixel in frame.rgba.as_chunks::<4>().0 {
+    for pixel in pixels.rgba.as_chunks::<4>().0 {
         if *pixel == INITIAL_MARKER_RGBA {
             pixels.initial_marker_pixels += 1;
         }
@@ -66,14 +81,16 @@ mod tests {
     use super::*;
 
     fn image(width: u32, height: u32, pixel: [u8; 4]) -> String {
+        encode_image(width, height, &pixel.repeat((width * height) as usize))
+    }
+
+    fn encode_image(width: u32, height: u32, rgba: &[u8]) -> String {
         let mut bytes = Vec::new();
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&pixel.repeat((width * height) as usize))
-            .unwrap();
+        writer.write_image_data(rgba).unwrap();
         writer.finish().unwrap();
         STANDARD.encode(bytes)
     }
@@ -83,27 +100,42 @@ mod tests {
         let initial = decode_fixture_pixels(&image(8, 8, INITIAL_MARKER_RGBA)).unwrap();
         let invoked = decode_fixture_pixels(&image(8, 8, INVOKED_MARKER_RGBA)).unwrap();
         let unrelated = decode_fixture_pixels(&image(8, 8, [255; 4])).unwrap();
+        let alpha_only = decode_fixture_pixels(&image(8, 8, [255, 255, 255, 128])).unwrap();
         let resized = decode_fixture_pixels(&image(8, 9, INVOKED_MARKER_RGBA)).unwrap();
         assert_eq!(initial.initial_marker_pixels, 64);
         assert_eq!(invoked.invoked_marker_pixels, 64);
-        assert!(initial.expected_transition_to(&invoked));
-        assert!(!initial.expected_transition_to(&initial));
-        assert!(!initial.expected_transition_to(&unrelated));
-        assert!(!initial.expected_transition_to(&resized));
+        assert_eq!(initial.compare(&invoked), (Some(true), true));
+        assert_eq!(initial.compare(&initial), (Some(false), false));
+        assert_eq!(initial.compare(&unrelated), (Some(true), false));
+        assert_eq!(unrelated.compare(&alpha_only), (Some(false), false));
+        assert_eq!(initial.compare(&resized), (None, false));
         assert!(!unrelated.initial_marker_observed());
+        assert!(serde_json::to_value(&initial).unwrap().get("rgba").is_none());
+    }
+
+    #[test]
+    fn marker_must_change_at_the_original_coordinates() {
+        let split = |first: [u8; 4], second: [u8; 4]| {
+            let bytes = [first.repeat(64), second.repeat(64)].concat();
+            decode_fixture_pixels(&encode_image(8, 16, &bytes)).unwrap()
+        };
+        let before = split(INITIAL_MARKER_RGBA, [255; 4]);
+        let moved = split([255; 4], INVOKED_MARKER_RGBA);
+        let partial = split(INVOKED_MARKER_RGBA, INITIAL_MARKER_RGBA);
+        assert_eq!(before.compare(&moved), (Some(true), false));
+        assert_eq!(before.compare(&partial), (Some(true), false));
+        assert_eq!(
+            before.compare(&split(INVOKED_MARKER_RGBA, [255; 4])),
+            (Some(true), true)
+        );
     }
 
     #[test]
     fn fixture_pixel_failures_retain_base64_and_png_stages() {
-        assert!(
-            decode_fixture_pixels("not base64")
-                .unwrap_err()
-                .contains("Base64")
-        );
+        assert!(decode_fixture_pixels("not base64").is_err_and(|error| error.contains("Base64")));
         assert!(
             decode_fixture_pixels(&STANDARD.encode(b"not PNG"))
-                .unwrap_err()
-                .contains("decode fixture PNG")
+                .is_err_and(|error| error.contains("decode fixture PNG"))
         );
     }
 }
