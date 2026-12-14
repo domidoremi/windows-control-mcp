@@ -143,7 +143,7 @@ mod imp {
     use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
         BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
-        VisualTarget, is_window_minimized, visual_target_by_hash,
+        FrameIdentity, VisualTarget, is_window_minimized, visual_target_by_hash,
         wake_shared_window_background, window_rect,
     };
     use crate::types::JsonObject;
@@ -746,7 +746,7 @@ mod imp {
     }
 
     pub(crate) fn capture_bound_frame(
-        hash: &str, options: CaptureOptions, expected: &mut Option<VisualTarget>,
+        hash: &str, options: CaptureOptions, expected: &mut Option<FrameIdentity>,
     ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
         let mut wake = None;
@@ -764,17 +764,17 @@ mod imp {
     }
 
     fn checked_frame_sample(
-        expected: &mut Option<VisualTarget>, mut target: impl FnMut() -> Option<VisualTarget>,
+        expected: &mut Option<FrameIdentity>, mut target: impl FnMut() -> Option<VisualTarget>,
         capture: impl FnOnce(HWND) -> (Result<InMemoryFrame, ProviderError>, bool),
     ) -> (Result<InMemoryFrame, ProviderError>, Option<bool>) {
         let baseline = expected.is_none();
         let current = target();
-        let (phase, matched, sample) = if let Some(owner) = current.filter(|owner| expected.is_none_or(|e| e == *owner)) {
+        let (phase, matched, sample) = if let Some(owner) = current.filter(|owner| expected.is_none_or(|e| e == (*owner).into())) {
             let (sample, minimized_after) = capture(owner.0);
             let matched = target().map(|after| after == owner);
             if matched == Some(true) {
                 if sample.is_ok() {
-                    *expected = Some(owner);
+                    *expected = Some(owner.into());
                 }
                 return (sample, Some(minimized_after));
             }

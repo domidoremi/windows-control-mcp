@@ -1567,7 +1567,7 @@ fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
                 controlled_wgc_cleanup(false), FrameByteBudget::default(),
             ), false)
         });
-        assert!(sample.is_ok() && expected == Some(owner));
+        assert!(sample.is_ok() && expected == Some(owner.into()));
         assert_eq!(state, Some(false));
     }
     for observed in [None, Some((owner.0, TargetIdentity { thread: 8, ..owner.1 })),
@@ -1578,7 +1578,7 @@ fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
         assert_eq!(error.payload["visualTargetIdentityPhase"], "before_followup");
         assert_eq!(error.payload["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
         assert_eq!(error.payload["captureAttempted"], false);
-        assert!(expected == Some(owner));
+        assert_eq!(expected, Some(owner.into()));
         assert_eq!(state, None);
     }
 }
@@ -1587,7 +1587,7 @@ fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
 fn bound_frame_discards_untrusted_readback_and_retains_capture_errors() {
     use crate::providers::window::TargetIdentity;
     let owner = (HWND::default(), TargetIdentity { thread: 7, process: 11 });
-    for initial in [None, Some(owner)] {
+    for initial in [None, Some(owner.into())] {
         for failed in [false, true] {
             let mut expected = initial;
             let mut samples = [Some(owner), None].into_iter();

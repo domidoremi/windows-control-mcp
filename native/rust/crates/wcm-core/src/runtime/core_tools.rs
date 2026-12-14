@@ -533,6 +533,8 @@ impl Runtime {
             last_frame_hash: None,
             last_frame_window_hash: None,
             last_frame_route: None,
+            #[cfg(windows)]
+            last_frame_identity: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
             native_uia,
@@ -826,7 +828,7 @@ impl Runtime {
             let sampled_at = now_ms();
             if let Some(watch_hash) = watch_hash {
                 // Capture and hash before acquiring the runtime state write lock.
-                prepared_frame = Some(prepare_frame_observation(&watch_hash, minimized_strategy));
+                prepared_frame = Some(prepare_frame_observation(&watch_hash, minimized_strategy, &previous));
             }
             let Some(updated) = self.update_session(session_id, |s| {
                 let (mut emitted, applied) = refresh_window_summary(
@@ -2031,6 +2033,8 @@ fn native_uia_worker_started() -> Value {
 
 struct FrameObservation {
     window_hash: String,
+    #[cfg(windows)]
+    identity: Option<window::FrameIdentity>,
     observed_at: Instant,
     evidence: JsonObject,
     outcome: Result<(&'static str, String), crate::providers::ProviderError>,
@@ -2280,10 +2284,22 @@ fn attach_snapshot_session(payload: &mut JsonObject, observation: window::Sessio
     observation.attach(payload, route_safe);
 }
 
-fn prepare_frame_observation(window_hash: &str, minimized_strategy: screenshot::MinimizedStrategy) -> FrameObservation {
+#[cfg(windows)]
+fn frame_identity_for(session: &ObservationSession, hash: &str) -> Option<window::FrameIdentity> {
+    session.last_frame_window_hash.as_deref().filter(|prior| prior.eq_ignore_ascii_case(hash))?;
+    session.last_frame_identity
+}
+
+fn prepare_frame_observation(
+    window_hash: &str, minimized_strategy: screenshot::MinimizedStrategy, previous: &ObservationSession,
+) -> FrameObservation {
+    #[cfg(not(windows))]
+    let _ = previous;
     #[cfg(windows)]
-    let captured = screenshot::capture_window_rgba_with_options(
-        window_hash, screenshot::CaptureOptions { minimized_strategy, capture_cursor: false },
+    let mut identity = frame_identity_for(previous, window_hash);
+    #[cfg(windows)]
+    let captured = screenshot::capture_bound_frame(
+        window_hash, screenshot::CaptureOptions { minimized_strategy, capture_cursor: false }, &mut identity,
     );
     let observed_at = Instant::now();
     #[cfg(windows)]
@@ -2317,7 +2333,11 @@ fn prepare_frame_observation(window_hash: &str, minimized_strategy: screenshot::
     evidence.insert("windowHandleHash".to_string(), json!(window_hash));
     evidence.insert("timestampMs".to_string(), json!(now_ms()));
     evidence.insert("verified".to_string(), json!(false));
-    FrameObservation { window_hash: window_hash.to_string(), observed_at, evidence, outcome }
+    FrameObservation {
+        window_hash: window_hash.to_string(), observed_at, evidence, outcome,
+        #[cfg(windows)]
+        identity,
+    }
 }
 
 fn apply_frame_observation(
@@ -2341,21 +2361,32 @@ fn apply_frame_observation(
             let reset = session.last_frame_hash.take().is_some();
             session.last_frame_window_hash = None;
             session.last_frame_route = None;
+            #[cfg(windows)]
+            { session.last_frame_identity = None; }
             report.insert("baselineReset".to_string(), json!(reset));
             ("unavailable", Some("frame_capture_failed"), None)
         }
         Ok((route, hash)) => {
-            let same_window = session.last_frame_window_hash.as_deref() == Some(prepared.window_hash.as_str());
+            let same_window = session.last_frame_window_hash.as_deref()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&prepared.window_hash));
+            // A concurrent snapshot can establish a different baseline while capture runs outside the lock.
+            #[cfg(windows)]
+            let same_identity = prepared.identity.is_some() && session.last_frame_identity == prepared.identity;
+            #[cfg(not(windows))]
+            let same_identity = true;
             let same_route = session.last_frame_route == Some(*route);
-            if same_window && !same_route && session.last_frame_hash.is_some() {
+            if same_window && (!same_identity || !same_route) && session.last_frame_hash.is_some() {
                 report.insert("baselineReset".to_string(), json!(true));
-                report.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
+                let reason = if same_identity { "capture_route_changed" } else { "visual_target_identity_changed" };
+                report.insert("baselineResetReason".to_string(), json!(reason));
                 report.insert("previousCaptureRoute".to_string(), json!(session.last_frame_route));
             }
-            let has_baseline = same_window && same_route && session.last_frame_hash.is_some();
+            let has_baseline = same_window && same_identity && same_route && session.last_frame_hash.is_some();
             let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
             session.last_frame_window_hash = Some(prepared.window_hash.clone());
             session.last_frame_route = Some(*route);
+            #[cfg(windows)]
+            { session.last_frame_identity = prepared.identity; }
             session.last_frame_hash = Some(hash.clone());
             if !has_baseline {
                 ("baseline_established", Some("frame_baseline_established"), None)
@@ -2402,6 +2433,8 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute",
+        "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
+        "captureError", "captureDegradedReason",
         "comparisonSkippedReason", "routeMismatchCount",
         "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
@@ -3557,6 +3590,8 @@ mod tests {
             window_summary: Vec::new(), window_summary_complete: false, active_window_hash: None,
             last_window_observed_at: None,
             last_frame_hash: None, last_frame_window_hash: None, last_frame_route: None, screenshots_started: 0,
+            #[cfg(windows)]
+            last_frame_identity: None,
             last_frame_observed_at: None,
             native_uia: None,
         }
@@ -3751,6 +3786,8 @@ mod tests {
     fn frame_on_route(window: &str, hash: &str, route: &'static str) -> FrameObservation {
         FrameObservation {
             window_hash: window.to_string(),
+            #[cfg(windows)]
+            identity: Some((windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 7, process: 11 }).into()),
             observed_at: Instant::now(),
             evidence: json!({
                 "verified": false, "windowHandleHash": window, "frameHash": hash,
@@ -3870,6 +3907,35 @@ mod tests {
         let (recovered, _) = apply_frame_observation(&mut session, &frame_observation("b", "four"));
         assert_eq!(recovered["observationStatus"], json!("baseline_established"));
         assert_eq!(session.screenshots_started, 6);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn incremental_frame_identity_is_checked_at_capture_and_commit() {
+        let mut session = session();
+        let first = frame_observation("a", "one");
+        apply_frame_observation(&mut session, &first);
+        assert_eq!(frame_identity_for(&session, "A"), first.identity);
+        assert!(frame_identity_for(&session, "b").is_none());
+        let (same, event) = apply_frame_observation(&mut session, &frame_observation("A", "one"));
+        assert_eq!(same["visualChangeObserved"], false);
+        assert!(event.is_none());
+
+        // Two independently validated captures were prepared against an empty session.
+        let mut concurrent = frame_observation("a", "two");
+        concurrent.identity = Some((windows::Win32::Foundation::HWND::default(),
+            window::TargetIdentity { thread: 7, process: 12 }).into());
+        let (report, event) = apply_frame_observation(&mut session, &concurrent);
+        assert_eq!(report["baselineResetReason"], "visual_target_identity_changed");
+        assert_eq!(report["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], "frame_baseline_established");
+        assert_eq!(frame_identity_for(&session, "a"), concurrent.identity);
+
+        let mut failed = concurrent;
+        failed.outcome = Err(crate::providers::ProviderError::unavailable("Lost target"));
+        let (report, _) = apply_frame_observation(&mut session, &failed);
+        assert_eq!(report["baselineReset"], true);
+        assert!(session.last_frame_identity.is_none());
     }
 
     #[test]
@@ -4452,6 +4518,13 @@ mod tests {
         assert_eq!(receipt["observationStatus"], "unavailable");
         assert_eq!(receipt["verified"], false);
         assert_eq!(receipt["windowHandleHash"], "nonexistent-frame-target");
+        #[cfg(windows)]
+        for view in [receipt, &snapshot["evidence"], &snapshot["data"], frame_event] {
+            assert_eq!(view["visualTargetIdentityPhase"], "before_baseline");
+            assert_eq!(view["visualTargetIdentityScope"], "top_level_hwnd_thread_process");
+            assert_eq!(view["visualTargetIdentityMatched"], Value::Null);
+            assert_eq!(view["captureAttempted"], false);
+        }
         let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
         assert_eq!(cached["ok"], json!(true));
         assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], json!(1));

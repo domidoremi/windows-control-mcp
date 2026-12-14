@@ -556,6 +556,22 @@ mod imp {
 
     pub(crate) type VisualTarget = (HWND, TargetIdentity);
 
+    // Store only a comparison key across calls. Always dispatch through the freshly resolved HWND.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct FrameIdentity(isize, TargetIdentity);
+
+    impl From<VisualTarget> for FrameIdentity {
+        fn from((hwnd, owner): VisualTarget) -> Self {
+            Self(hwnd_raw(hwnd), owner)
+        }
+    }
+
+    impl std::fmt::Debug for FrameIdentity {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FrameIdentity")
+        }
+    }
+
     pub(crate) fn visual_target_by_hash(hash: &str) -> Option<VisualTarget> {
         let hwnd = find_window_by_hash(hash)?;
         Some((hwnd, TargetIdentity::capture(hwnd)?))
@@ -1030,7 +1046,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{TargetIdentity, VisualTarget, visual_target_by_hash, wake_shared_window_background};
+pub(crate) use imp::{FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash, wake_shared_window_background};
 
 #[cfg(windows)]
 pub use imp::{
