@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.154`。
+Cargo ワークスペースのバージョン `0.10.156`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -109,7 +109,7 @@ args = []
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | 画面変化の待機と指定ウィンドウの OCR・テンプレート照合の待機では、`observe.waitFor` が設定の失敗回数と直近のエラーを保持します。未呼び出しは数えず、後で成功しても累計は変わりません。 |
 | `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` の最上位フィールドは呼び出し前後の前面ウィンドウとカーソルを比較します。前後が一致しても途中の変化は否定できません。 |
 
-画面変化の待機と指定ウィンドウの OCR・テンプレート待機では、各観測の結果も個別に集計します。集計結果が呼び出し前後の比較と異なる場合は `providerObservation`（プロバイダーの記録がすでにある場合は `waitObservation`）を確認します。一度でも変化を観測すると `false`、変化が観測されず欠測があれば `null`、すべての観測で維持された場合のみ `true` を返します。
+UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機では、各観測の結果も個別に集計します。UIA の `lastObservation` は該当する検索時の観測値を保持します。集計結果が呼び出し前後の比較と異なる場合は `providerObservation`（プロバイダーの記録がすでにある場合は `waitObservation`）を確認します。一度でも変化を観測すると `false`、変化が観測されず欠測があれば `null`、すべての観測で維持された場合のみ `true` を返します。
 
 単一のスクリーンショットでは `dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。取得の試行は `captureAttempted`、最小化からの復元は `minimizedWakeApplied` で確認します。
 
@@ -120,6 +120,8 @@ args = []
 UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。検索時に記録された `requestedIndex` と `uiaSearchTiming` は `observe.waitFor` の結果にも含まれます。
 
 `uiaFailureStage` はルート解決、ウォーカー初期化、走査、対象の読み取りのどの段階で失敗したかを示します。検索期限に達すると `timeout` を返し、要素の有無は確定しません。検索時間には COM 初期化と対象の読み取りを含めません。実行中の同期呼び出しは中断できません。
+
+ネイティブ UIA の購読が期限切れまたはキャンセルになると、待機は `observation_cancelled` と `conditionVerified=false` を返します。中断前の `lastObservation` から中断後の不在は確定できません。
 
 `uia_present` の待機に成功すると、返された `targetId` を `action.interact` の `auto` または `semantic` モードで使用できます。UIA が無効な ID を返した場合、待機または `target.resolve` は `uia_target_id_missing` を報告し、対象を保存しません。
 

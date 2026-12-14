@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.154`.
+Cargo workspace version: `0.10.156`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -109,7 +109,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `wgcCursorSettingFailureCount`, `lastWgcCursorSettingError` | For frame changes and fixed-window OCR or template searches, `observe.waitFor` counts failed setter calls and retains the latest error. Skipped calls do not count. Later success does not reset the count. |
 | `foregroundPreserved`, `cursorPreserved` | Top-level `observe.waitFor` fields compare the foreground window and cursor at the start and end of the call. Matching endpoints cannot rule out changes in between. |
 
-Frame waits and fixed-window OCR and template waits also track each field across samples. When the aggregate differs from the call endpoints, check `providerObservation` (or `waitObservation` if the provider already supplied its own record). Any observed change yields `false`. Otherwise a missing sample yields `null`, and only consistent samples yield `true`.
+UIA waits, frame waits and fixed-window OCR and template waits also track each field across samples. For UIA, `lastObservation` retains the individual read when available. When the aggregate differs from the call endpoints, check `providerObservation` (or `waitObservation` if the provider already supplied its own record). Any observed change yields `false`. Otherwise a missing sample yields `null`, and only consistent samples yield `true`.
 
 A single screenshot reports `dispatched=false`, `visualChangeObserved=null`, and `verified=false`. Check `captureAttempted` for the capture attempt and `minimizedWakeApplied` for a window restore.
 
@@ -120,6 +120,8 @@ Use `observe.waitFor` for text, template, UIA or window conditions. For repeated
 UIA searches return `captureRoute=none`, `minimizedWakeAttempted=false`, `dispatched=false`, `visualChangeObserved=null` and `verified=false`. When available, `observe.waitFor` includes `requestedIndex` and `uiaSearchTiming` for the sampled search.
 
 `uiaFailureStage` identifies failures during root resolution, walker initialization, traversal or target readback. A search that reaches its deadline returns `timeout` and cannot confirm presence or absence. The budget excludes COM initialization and target readback. It cannot interrupt synchronous calls.
+
+When a native UIA subscription expires or is cancelled, `observation_cancelled` leaves `conditionVerified=false`. A previous `lastObservation` cannot confirm absence after interruption.
 
 A successful `uia_present` wait returns a `targetId` usable by `action.interact` in `auto` or `semantic` mode. If UIA returns an unusable ID, the wait or `target.resolve` reports `uia_target_id_missing` and stores no target.
 

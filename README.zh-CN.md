@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.154`。
+Cargo 工作区版本：`0.10.156`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -113,13 +113,15 @@ args = []
 
 ### 等待预期状态
 
-画面变化等待和指定窗口的 OCR、模板等待还会分别汇总每次采样的前台和光标状态。汇总与顶层端点不一致时，查看 `providerObservation`（已有提供方记录时查看 `waitObservation`）。任一次观察到变化返回 `false`，否则缺少采样返回 `null`，全部保持才返回 `true`。
+UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别汇总每次采样的前台和光标状态。UIA 的 `lastObservation` 保留对应单次查询的观测值。汇总与顶层端点不一致时，查看 `providerObservation`（已有提供方记录时查看 `waitObservation`）。任一次观察到变化返回 `false`，否则缺少采样返回 `null`，全部保持才返回 `true`。
 
 用 `observe.waitFor` 等待文本、模板、UIA 控件或窗口满足条件。需要持续观察时，调用 `observe.start` 创建会话，用 `observe.snapshot` 更新快照、`observe.events` 读取增量，结束时调用 `observe.stop`。可用 `includeUiaEvents=true` 订阅指定窗口，收到信号后仍需读取状态。
 
 UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。提供方有记录时，`observe.waitFor` 会返回本次查询的索引 `requestedIndex` 和耗时 `uiaSearchTiming`。
 
 `uiaFailureStage` 标明根节点解析、遍历器初始化、遍历或目标读回的失败阶段。搜索达到截止时间时返回 `timeout`，不能据此确认控件存在或缺失。搜索预算不含 COM 初始化和目标读回，无法中断进行中的同步调用。
+
+原生 UIA 订阅过期或取消时，等待返回 `observation_cancelled` 和 `conditionVerified=false`。中断前的 `lastObservation` 不能确认中断后控件仍然缺失。
 
 `uia_present` 等待成功后，可将 `targetId` 传给 `action.interact` 的 `auto` 或 `semantic` 模式。UIA 返回无效 ID 时，等待或 `target.resolve` 报告 `uia_target_id_missing`，不缓存该目标。
 
