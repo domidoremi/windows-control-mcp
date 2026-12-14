@@ -1232,7 +1232,7 @@ fn print_window_worker_reports_full_content_capture_while_owner_messages_are_pau
     let print_calls_before = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
     let started = Instant::now();
     let result = capture_window_rgba_from_wgc_result(
-        window.0, visible, Err("controlled WGC unavailable".to_string().into()),
+        (window.0, TargetIdentity::capture(window.0).unwrap()), visible, Err("controlled WGC unavailable".to_string().into()),
         NativeCleanupReport::default(), FrameByteBudget::default(),
     );
     let elapsed_ms = started.elapsed().as_millis();
@@ -1345,7 +1345,7 @@ fn print_window_memory_fallback_preserves_outer_geometry_in_mixed_dpi_hosts() {
             let _host = PrintFixtureDpi::enter(context);
             let before = SessionSnapshot::capture();
             let result = capture_window_rgba_from_wgc_result(
-                window.0,
+                (window.0, TargetIdentity::capture(window.0).unwrap()),
                 visible,
                 Err("controlled WGC unavailable".to_string().into()),
                 NativeCleanupReport::default(),
@@ -1479,12 +1479,12 @@ fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
         )));
         assert!(!output.0.exists());
         let memory_error = capture_window_rgba_from_wgc_result(
-            HWND::default(), normalize_capture_bounds(0, 0, 2, 2),
+            synthetic_target(), normalize_capture_bounds(0, 0, 2, 2),
             Err(wgc::CaptureError::BudgetExceeded(exceeded.clone())),
             NativeCleanupReport::default(), budget,
         ).unwrap_err();
         let file_error = capture_window_background_from_wgc_result(
-            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), &stable_output(&output.0),
+            synthetic_target(), normalize_capture_bounds(0, 0, 2, 2), &stable_output(&output.0),
             Err(wgc::CaptureError::BudgetExceeded(exceeded)),
             NativeCleanupReport::default(), budget,
         ).err().unwrap();
@@ -1534,6 +1534,10 @@ fn controlled_wgc_cleanup(reject_event_removal: bool) -> NativeCleanupReport {
     cleanup.snapshot()
 }
 
+fn synthetic_target() -> VisualTarget {
+    (HWND::default(), TargetIdentity { thread: 7, process: 11 })
+}
+
 fn controlled_wgc_frame() -> wgc::CapturedFrame {
     wgc::CapturedFrame {
         width: 2, height: 2, rgba: vec![255; 16],
@@ -1552,6 +1556,34 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
 }
 
 #[test]
+fn bound_frame_lost_before_fallback_preserves_wgc_progress_without_creating_a_worker() {
+    let owner = synthetic_target();
+    for black in [false, true] {
+        let mut expected = None;
+        let source = if black {
+            Ok(wgc::CapturedFrame { rgba: [0, 0, 0, 255].repeat(4), ..controlled_wgc_frame() })
+        } else { Err("controlled failure".to_string().into()) };
+        let (result, state) = checked_frame_sample(&mut expected, || Some(owner), |target| {
+            (capture_window_rgba_from_wgc_result(
+                target, normalize_capture_bounds(0, 0, 2, 2), source, controlled_wgc_cleanup(false),
+                FrameByteBudget::default(),
+            ), false)
+        });
+        assert!(expected.is_none() && state.is_none());
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "target_not_found");
+        assert_eq!(error.payload["visualTargetIdentityPhase"], "before_fallback");
+        assert!(error.payload["visualTargetIdentityMatched"].is_null());
+        assert_eq!(error.payload["captureRoute"], "wgc-d3d11");
+        assert_eq!(error.payload["captureFrameReadbackCompleted"], json!(black.then_some(true)));
+        assert_eq!(error.payload["printWindowFallbackAttempted"], false);
+        assert_eq!(error.payload["printWindowWorker"]["workerProcessCreationAttempted"], false);
+        assert!(error.payload["wgcCleanup"].is_object());
+        assert!(error.payload["wgcError"].is_string());
+    }
+}
+
+#[test]
 fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting_files() {
     let file = PrintFixturePng(std::env::temp_dir().join(format!(
         "wcm-bound-file-{}.png", crate::result::trace_id(),
@@ -1561,11 +1593,11 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
     let budget = FrameByteBudget::default();
     for matched in [Some(false), None] {
         let output = FileCaptureOutput { path: &file.0, target_matches: &|| matched };
-        let early = capture_window_background(HWND::default(), bounds, false, &output).err().unwrap();
+        let early = capture_window_background(synthetic_target(), bounds, false, &output).err().unwrap();
         assert_eq!(early.payload["visualTargetIdentityPhase"], "before_capture");
         assert_eq!(early.payload["captureAttempted"], false);
         let fallback = capture_window_background_from_wgc_result(
-            HWND::default(), bounds, &output, Err("controlled failure".to_string().into()),
+            synthetic_target(), bounds, &output, Err("controlled failure".to_string().into()),
             controlled_wgc_cleanup(false), budget,
         ).err().unwrap();
         assert_eq!(fallback.payload["visualTargetIdentityPhase"], "before_fallback");
@@ -1574,7 +1606,7 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
         assert_eq!(fallback.payload["wgcError"], "controlled failure");
         assert!(fallback.payload["captureFrameReadbackCompleted"].is_null());
         let wgc = capture_window_background_from_wgc_result(
-            HWND::default(), bounds, &output, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), budget,
+            synthetic_target(), bounds, &output, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), budget,
         ).err().unwrap();
         let print = write_print_window_frame(
             &output, PrintWindowFrame {
@@ -1655,7 +1687,7 @@ fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
             assert_eq!(hwnd, owner.0);
             assert!(bound == owner.1);
             (capture_window_rgba_from_wgc_result(
-                hwnd, normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
+                (hwnd, bound), normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
                 controlled_wgc_cleanup(false), FrameByteBudget::default(),
             ), false)
         });
@@ -1689,7 +1721,7 @@ fn bound_frame_discards_untrusted_readback_and_retains_capture_errors() {
                     Err(capture_preflight_error("empty_window_bounds", "Window has empty bounds"))
                 } else {
                     capture_window_rgba_from_wgc_result(
-                        hwnd, normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
+                        (hwnd, bound), normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
                         controlled_wgc_cleanup(false), FrameByteBudget::default(),
                     )
                 };
@@ -1729,7 +1761,7 @@ fn bound_frame_discards_untrusted_readback_and_retains_capture_errors() {
 fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
     for minimized_after in [Some(false), Some(true), None] {
         let frame = capture_window_rgba_from_wgc_result(
-            HWND::default(), normalize_capture_bounds(20, 30, 22, 32),
+            synthetic_target(), normalize_capture_bounds(20, 30, 22, 32),
             Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), FrameByteBudget::default(),
         ).unwrap();
         let frame = finish_memory_capture(
@@ -1759,12 +1791,12 @@ fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
 fn memory_capture_failure_preserves_wake_native_budget_and_unsafe_evidence() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let native_error = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Err("controlled native failure after wake".to_string().into()),
+        synthetic_target(), bounds, Err("controlled native failure after wake".to_string().into()),
         controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     let budget = FrameByteBudget::default();
     let budget_error = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds,
+        synthetic_target(), bounds,
         Err(wgc::CaptureError::BudgetExceeded(
             budget.validate(4096, 4097, "wgc_frame_content_size").unwrap_err(),
         )),
@@ -2120,10 +2152,10 @@ fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
     )));
     assert!(!output.0.exists());
     let memory_error = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), FrameByteBudget::default(),
+        synthetic_target(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     let file_error = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
+        synthetic_target(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
         FrameByteBudget::default(),
     ).err().unwrap();
     assert!(!output.0.exists());
@@ -2153,7 +2185,7 @@ fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
 fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
     let bounds = normalize_capture_bounds(0, 0, 2, 2);
     let native = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Err("original controlled capture failure".to_string().into()),
+        synthetic_target(), bounds, Err("original controlled capture failure".to_string().into()),
         controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     assert_eq!(native.message, "original controlled capture failure");
@@ -2161,7 +2193,7 @@ fn wgc_cleanup_failure_preserves_original_native_budget_and_session_errors() {
     let budget = FrameByteBudget::new(16);
     let exceeded = budget.validate(3, 2, "wgc_frame_content_size").unwrap_err();
     let mut budget_error = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Err(wgc::CaptureError::BudgetExceeded(exceeded)),
+        synthetic_target(), bounds, Err(wgc::CaptureError::BudgetExceeded(exceeded)),
         controlled_wgc_cleanup(true), budget,
     ).unwrap_err();
     attach_memory_capture_failure(
@@ -2193,7 +2225,7 @@ fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
         let options = CaptureOptions { capture_cursor: true, ..CaptureOptions::default() };
         let session = SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(false) };
         let captured = capture_window_rgba_from_wgc_result(
-            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), Ok(controlled_wgc_frame()),
+            synthetic_target(), normalize_capture_bounds(0, 0, 2, 2), Ok(controlled_wgc_frame()),
             controlled_wgc_cleanup(false), FrameByteBudget::default(),
         );
         let timing = json!({"withinCaptureInterval":false, "reason":"before_start_capture"});
@@ -2270,7 +2302,7 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     }
     let budget = FrameByteBudget::default();
     let frame = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Ok(source.clone()), controlled_wgc_cleanup(false), budget,
+        synthetic_target(), bounds, Ok(source.clone()), controlled_wgc_cleanup(false), budget,
     ).unwrap();
     assert_eq!(frame.route, "wgc-d3d11");
     assert_eq!(frame.capture_evidence()["printWindowFallbackAttempted"], json!(false));
@@ -2280,7 +2312,7 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
         "wcm-sparse-wgc-{}.png", crate::result::trace_id(),
     )));
     let result = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &stable_output(&output.0), Ok(source), controlled_wgc_cleanup(false), budget,
+        synthetic_target(), bounds, &stable_output(&output.0), Ok(source), controlled_wgc_cleanup(false), budget,
     );
     let timing = json!({"withinCaptureInterval":true, "applicationRedrawVerified":false});
     let outcome = with_wgc_observation(result, wgc::CaptureObservation {
@@ -2298,7 +2330,7 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
 fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_release() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
     let frame = capture_window_rgba_from_wgc_result(
-        HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), FrameByteBudget::default(),
+        synthetic_target(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), FrameByteBudget::default(),
     ).unwrap();
     let evidence = frame.capture_evidence();
     for key in [
@@ -2320,7 +2352,7 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
         "wcm-wgc-cleanup-ack-{}.png", crate::result::trace_id(),
     )));
     let outcome = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
+        synthetic_target(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
         FrameByteBudget::default(),
     ).unwrap();
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
@@ -2360,7 +2392,7 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
         let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
         let before = SessionSnapshot::capture();
         let mut error = capture_window_background_from_wgc_result(
-            window.0, visible, &stable_output(&blocked_path), wgc_result, controlled_wgc_cleanup(false),
+            (window.0, TargetIdentity::capture(window.0).unwrap()), visible, &stable_output(&blocked_path), wgc_result, controlled_wgc_cleanup(false),
             FrameByteBudget::default(),
         ).err().unwrap();
         // WM_PRINT callbacks are diagnostics, not a count of native PrintWindow invocations.
@@ -2451,7 +2483,7 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
     let before = SessionSnapshot::capture();
     let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
     let mut error = capture_window_rgba_from_wgc_result(
-        window.0,
+        (window.0, TargetIdentity::capture(window.0).unwrap()),
         visible,
         Err("controlled WGC unavailable".to_string().into()),
         NativeCleanupReport::default(),
@@ -2490,7 +2522,7 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         )));
         let before = SessionSnapshot::capture();
         let outcome = capture_window_background_from_wgc_result(
-            window.0,
+            (window.0, TargetIdentity::capture(window.0).unwrap()),
             visible,
             &stable_output(&output.0),
             Err("controlled WGC unavailable".to_string().into()),

@@ -1308,7 +1308,7 @@ fn execute_owned_capture(
         capture_attempted = true;
         let frame = crate::providers::screenshot::capture_checked_frame(
             &target.hash,
-            hwnd,
+            owned_visual_target(target, hwnd),
             crate::providers::capture_budget::FrameByteBudget::new(MAX_FRAME_BYTES),
         )?;
         prepare_owned_capture(frame, include_pixels)
@@ -1449,6 +1449,7 @@ fn finish_owned_capture(
     );
     payload.insert("wakeForegroundPreserved".to_string(), Value::Null);
     payload.insert("wakeCursorPreserved".to_string(), Value::Null);
+    let minimized_after = minimized_after.filter(|_| !payload.contains_key("visualTargetIdentityPhase"));
     let minimized_after = if let Some(wake) = &wake {
         wake.attach(payload);
         wake.trusted_final_sample(minimized_after)

@@ -545,9 +545,9 @@ mod imp {
     }
 
     fn capture_via_print_window_rgba(
-        hwnd: HWND, frame_budget: FrameByteBudget,
+        target: VisualTarget, frame_budget: FrameByteBudget,
     ) -> Result<PrintWindowFrame, ProviderError> {
-        let captured = crate::providers::print_window_worker::capture(hwnd, frame_budget)?;
+        let captured = crate::providers::print_window_worker::capture(target, frame_budget)?;
         let frame = captured.frame;
         let all_black = is_black_frame(&frame.rgba, frame.width, frame.height);
         Ok(PrintWindowFrame {
@@ -731,20 +731,20 @@ mod imp {
         capture_bound_frame(window_handle_hash, options, &mut None)
     }
 
-    pub(crate) fn capture_interaction_frame(hash: &str, hwnd: HWND) -> Result<InMemoryFrame, ProviderError> {
-        capture_checked_frame(hash, hwnd, FrameByteBudget::default())
+    pub(crate) fn capture_interaction_frame(hash: &str, target: VisualTarget) -> Result<InMemoryFrame, ProviderError> {
+        capture_checked_frame(hash, target, FrameByteBudget::default())
     }
 
     pub(crate) fn capture_checked_frame(
-        _hash: &str, hwnd: HWND, frame_budget: FrameByteBudget,
+        _hash: &str, target: VisualTarget, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
         let options = CaptureOptions::default();
-        let minimized = || Some(unsafe { IsIconic(hwnd) }.as_bool());
+        let minimized = || Some(unsafe { IsIconic(target.0) }.as_bool());
         let minimized_before = minimized();
         let mut wake = None;
-        let result = capture_window_rgba_dispatch(hwnd, None, options, frame_budget, &mut wake);
-        let minimized_after = minimized();
+        let result = capture_window_rgba_dispatch(target, options, frame_budget, &mut wake);
+        let minimized_after = minimized().filter(|_| !lost_frame_target(&result));
         let observation = SessionSnapshot::capture().observation_since(before);
         let result = finish_memory_capture(
             result, options, minimized_before, minimized_after, observation, wake,
@@ -776,7 +776,7 @@ mod imp {
         let mut minimized_before = None;
         let (result, minimized_after) = checked_frame_sample(expected, || visual_target_by_hash(hash), |(hwnd, owner)| {
             minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
-            let result = capture_window_rgba_dispatch(hwnd, Some(owner), options, FrameByteBudget::default(), &mut wake);
+            let result = capture_window_rgba_dispatch((hwnd, owner), options, FrameByteBudget::default(), &mut wake);
             (result, unsafe { IsIconic(hwnd) }.as_bool())
         });
         let observation = SessionSnapshot::capture().observation_since(before);
@@ -794,6 +794,9 @@ mod imp {
         let current = target();
         let (phase, matched, sample) = if let Some(owner) = current.filter(|owner| expected.is_none_or(|e| e == (*owner).into())) {
             let (sample, minimized_after) = capture(owner);
+            if lost_frame_target(&sample) {
+                return (sample, None);
+            }
             let matched = target().map(|after| after == owner);
             if matched == Some(true) {
                 if sample.is_ok() {
@@ -815,6 +818,14 @@ mod imp {
             }
         }
         (Err(frame_identity_error(payload, phase, matched)), None)
+    }
+
+    fn lost_frame_target<T>(result: &Result<T, ProviderError>) -> bool {
+        result.as_ref().is_err_and(|e| e.payload.contains_key("visualTargetIdentityPhase"))
+    }
+
+    pub(crate) fn fallback_identity_error(matched: Option<bool>) -> ProviderError {
+        frame_identity_error(JsonObject::new(), "before_fallback", matched)
     }
 
     fn frame_identity_error(mut payload: JsonObject, phase: &str, matched: Option<bool>) -> ProviderError {
@@ -899,10 +910,11 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(
-        hwnd: HWND, bound: Option<TargetIdentity>, options: CaptureOptions, frame_budget: FrameByteBudget,
+        target: VisualTarget, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
-        if prepare_minimized_capture(hwnd, bound, options.minimized_strategy, wake)? {
+        let (hwnd, owner) = target;
+        if prepare_minimized_capture(hwnd, owner, options.minimized_strategy, wake)? {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("provider_unavailable"));
@@ -921,7 +933,7 @@ mod imp {
         require_visible_window(unsafe { IsWindowVisible(hwnd) }.as_bool())?;
         let attempt = wgc::capture_window_frame_with_budget(hwnd, options.capture_cursor, frame_budget);
         let result = capture_window_rgba_from_wgc_result(
-            hwnd, bounds, attempt.result, attempt.cleanup, frame_budget,
+            target, bounds, attempt.result, attempt.cleanup, frame_budget,
         );
         with_memory_wgc_observation(result, attempt.observation)
     }
@@ -986,7 +998,7 @@ mod imp {
     }
 
     fn capture_window_rgba_from_wgc_result(
-        hwnd: HWND, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
+        target: VisualTarget, bounds: NormalizedBounds, wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
         frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
@@ -1028,8 +1040,12 @@ mod imp {
             }
             Err(wgc::CaptureError::Native(err)) => (Some(err), false),
         };
-        let fallback = capture_via_print_window_rgba(hwnd, frame_budget);
-        finish_print_window_memory(fallback, wgc_black, wgc_error, wgc_cleanup, frame_budget)
+        match capture_via_print_window_rgba(target, frame_budget) {
+            Err(error) if error.payload.contains_key("visualTargetIdentityPhase") => {
+                Err(blocked_fallback(error, wgc_black, wgc_error, wgc_cleanup, frame_budget))
+            }
+            fallback => finish_print_window_memory(fallback, wgc_black, wgc_error, wgc_cleanup, frame_budget),
+        }
     }
 
     fn finish_print_window_memory(
@@ -1088,6 +1104,20 @@ mod imp {
         }
     }
 
+    fn blocked_fallback(
+        mut error: ProviderError, black: bool, wgc_error: Option<String>, cleanup: JsonObject, budget: FrameByteBudget,
+    ) -> ProviderError {
+        error.payload.insert("route".into(), json!("wgc-d3d11"));
+        error.payload.insert("captureRoute".into(), json!("wgc-d3d11"));
+        error.payload.insert("captureProduced".into(), json!(black.then_some(true)));
+        error.payload.insert("captureFrameReadbackCompleted".into(), json!(black.then_some(true)));
+        error.payload.insert("captureAttempted".into(), json!(true));
+        error.payload.insert("wgcError".into(), json!(wgc_error));
+        error.payload.insert("wgcCleanup".into(), json!(cleanup));
+        capture_failure_progress(&mut error, false, budget);
+        error
+    }
+
     struct FileCaptureOutput<'a> {
         path: &'a Path,
         target_matches: &'a dyn Fn() -> Option<bool>,
@@ -1117,16 +1147,16 @@ mod imp {
     }
 
     fn capture_window_background(
-        hwnd: HWND,
+        target: VisualTarget,
         bounds: NormalizedBounds,
         capture_cursor: bool,
         output: &FileCaptureOutput<'_>,
     ) -> Result<CaptureOutcome, ProviderError> {
         output.check("before_capture")?;
         let frame_budget = FrameByteBudget::default();
-        let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, frame_budget);
+        let attempt = wgc::capture_window_frame_with_budget(target.0, capture_cursor, frame_budget);
         let result = capture_window_background_from_wgc_result(
-            hwnd, bounds, output, attempt.result, attempt.cleanup, frame_budget,
+            target, bounds, output, attempt.result, attempt.cleanup, frame_budget,
         );
         with_wgc_observation(result, attempt.observation)
     }
@@ -1154,7 +1184,7 @@ mod imp {
     }
 
     fn capture_window_background_from_wgc_result(
-        hwnd: HWND, bounds: NormalizedBounds, output: &FileCaptureOutput<'_>,
+        target: VisualTarget, bounds: NormalizedBounds, output: &FileCaptureOutput<'_>,
         wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
         frame_budget: FrameByteBudget,
@@ -1217,18 +1247,13 @@ mod imp {
 
         // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
         // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
-        output.check("before_fallback").map_err(|mut error| {
-            error.payload.insert("route".into(), json!("wgc-d3d11"));
-            error.payload.insert("captureRoute".into(), json!("wgc-d3d11"));
-            error.payload.insert("captureAttempted".into(), json!(true));
-            error.payload.insert("captureProduced".into(), json!(wgc_returned_black.then_some(true)));
-            error.payload.insert("captureFrameReadbackCompleted".into(), json!(wgc_returned_black.then_some(true)));
-            error.payload.insert("wgcError".into(), json!(wgc_error));
-            error.payload.insert("wgcCleanup".into(), json!(wgc_cleanup));
-            error
-        })?;
-        let print_frame = capture_via_print_window_rgba(hwnd, frame_budget)
+        let print_frame = output.check("before_fallback")
+            .and_then(|()| capture_via_print_window_rgba(target, frame_budget))
             .map_err(|mut err| {
+                if err.payload.contains_key("visualTargetIdentityPhase") {
+                    err.payload.insert("captureOutputCompleted".into(), json!(false));
+                    return blocked_fallback(err, wgc_returned_black, wgc_error.clone(), wgc_cleanup.clone(), frame_budget);
+                }
                 capture_failure_progress(&mut err, true, frame_budget);
                 err.payload.insert("route".to_string(), json!("print-window"));
                 err.payload.insert("wgcError".to_string(), json!(wgc_error));
@@ -1320,7 +1345,7 @@ mod imp {
     fn check_file_sample(
         result: Result<JsonObject, ProviderError>, minimized: Option<bool>, matches: &dyn Fn() -> Option<bool>,
     ) -> (Result<JsonObject, ProviderError>, Option<bool>) {
-        if minimized.is_none() || result.as_ref().is_err_and(|e| e.payload.contains_key("visualTargetIdentityPhase")) {
+        if minimized.is_none() || lost_frame_target(&result) {
             return (result, None);
         }
         let matched = matches();
@@ -1394,13 +1419,13 @@ mod imp {
     }
 
     fn prepare_minimized_capture(
-        hwnd: HWND, bound: Option<TargetIdentity>, strategy: MinimizedStrategy, wake_outcome: &mut Option<BackgroundWakeOutcome>,
+        hwnd: HWND, bound: TargetIdentity, strategy: MinimizedStrategy, wake_outcome: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<bool, ProviderError> {
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
         if !minimized || strategy == MinimizedStrategy::ReportOnly {
             return Ok(minimized);
         }
-        let wake = wake_outcome.insert(wake_shared_window_background(hwnd, bound));
+        let wake = wake_outcome.insert(wake_shared_window_background(hwnd, Some(bound)));
         require_safe_wake(wake)?;
         Ok(false)
     }
@@ -1486,7 +1511,7 @@ mod imp {
             ));
         };
 
-        let minimized = prepare_minimized_capture(hwnd, Some(owner), minimized_strategy, wake_outcome)?;
+        let minimized = prepare_minimized_capture(hwnd, owner, minimized_strategy, wake_outcome)?;
         let minimized_wake_applied = wake_outcome.as_ref().is_some_and(|wake| wake.applied);
         let wake_foreground_preserved = wake_outcome.as_ref()
             .is_none_or(|wake| wake.foreground_preserved == Some(true));
@@ -1551,7 +1576,7 @@ mod imp {
         } else {
             require_visible_window(visible).map_err(retain_state)?;
             let outcome = capture_window_background(
-                hwnd,
+                (hwnd, owner),
                 bounds,
                 options.capture_cursor,
                 output,
@@ -1861,7 +1886,7 @@ mod imp {
                 width: 1, height: 1, rgba: vec![0, 0, 0, 255], ..controlled_wgc_frame()
             };
             let outcome = capture_window_background_from_wgc_result(
-                HWND::default(), normalize_capture_bounds(0, 0, 1, 1), &stable_output(&output.0), Ok(frame),
+                synthetic_target(), normalize_capture_bounds(0, 0, 1, 1), &stable_output(&output.0), Ok(frame),
                 controlled_wgc_cleanup(false), FrameByteBudget::default(),
             ).unwrap();
             assert_eq!(outcome.route, "wgc-d3d11");
@@ -2156,7 +2181,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame};
+pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 

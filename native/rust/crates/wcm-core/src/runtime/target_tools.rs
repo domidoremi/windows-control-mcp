@@ -1587,7 +1587,7 @@ impl Runtime {
 
             let minimized_after_wake = wake_target.and_then(|_| window::is_window_minimized(window_hash));
             let visual_target = || window::visual_target_by_hash(window_hash);
-            let capture = |hwnd| screenshot::capture_interaction_frame(window_hash, hwnd);
+            let capture = |target| screenshot::capture_interaction_frame(window_hash, target);
             let (top, baseline_frame) = match interaction_preflight(
                 wake_target, verify_visual && !no_op, visual_target, capture, minimized_after_wake,
             ) {
@@ -2391,9 +2391,17 @@ fn visual_target_loss(phase: &str, matched: Option<bool>, sample: Option<&Intera
 type InteractionPreflight = (Option<windows::Win32::Foundation::HWND>, Option<(VisualTarget, InteractionFrame)>);
 
 #[cfg(windows)]
+fn interaction_sample_match(sample: &InteractionFrame, current: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    if let Err(error) = sample && let Some(matched) = error.payload.get("visualTargetIdentityMatched") {
+        return matched.as_bool();
+    }
+    current()
+}
+
+#[cfg(windows)]
 fn interaction_preflight(
     wake_target: Option<VisualTarget>, verify_visual: bool, mut target: impl FnMut() -> Option<VisualTarget>,
-    capture: impl FnOnce(windows::Win32::Foundation::HWND) -> InteractionFrame, minimized_after_wake: Option<bool>,
+    capture: impl FnOnce(VisualTarget) -> InteractionFrame, minimized_after_wake: Option<bool>,
 ) -> Result<Option<InteractionPreflight>, ProviderError> {
     if !verify_visual && wake_target.is_none() {
         return Ok(Some((None, None)));
@@ -2408,8 +2416,8 @@ fn interaction_preflight(
         if !verify_visual {
             return Ok(Some((Some(owner.0), None)));
         }
-        let sample = capture(owner.0);
-        let matched = target().map(|current| current == owner);
+        let sample = capture(owner);
+        let matched = interaction_sample_match(&sample, || target().map(|current| current == owner));
         if matched == Some(true) {
             return Ok(Some((Some(owner.0), Some((owner, sample)))));
         }
@@ -2425,15 +2433,15 @@ fn interaction_preflight(
 #[cfg(windows)]
 fn observe_interaction_after(
     before: &screenshot::InMemoryFrame, owner: VisualTarget, mut target: impl FnMut() -> Option<VisualTarget>,
-    capture: impl FnOnce(windows::Win32::Foundation::HWND) -> InteractionFrame, min_ratio: f64,
+    capture: impl FnOnce(VisualTarget) -> InteractionFrame, min_ratio: f64,
 ) -> JsonObject {
     let mut matches = || target().map(|current| current == owner);
     let matched = matches();
     let mut report = if matched != Some(true) {
         visual_target_loss("before_followup", matched, None)
     } else {
-        let sample = capture(owner.0);
-        let matched = matches();
+        let sample = capture(owner);
+        let matched = interaction_sample_match(&sample, matches);
         if matched != Some(true) {
             visual_target_loss("after_followup", matched, Some(&sample))
         } else {
@@ -3252,8 +3260,8 @@ mod tests {
             for minimized in [None, Some(true)] {
                 assert!(interaction_preflight(Some(owner), verify, || Some(owner), |_| unreachable!(), minimized).unwrap().is_none());
             }
-            let (top, baseline) = interaction_preflight(Some(owner), verify, || Some(owner), |hwnd| {
-                assert_eq!(hwnd, owner.0);
+            let (top, baseline) = interaction_preflight(Some(owner), verify, || Some(owner), |target| {
+                assert!(target == owner);
                 assert!(verify);
                 Ok(frame(1, 1, [1, 2, 3, 255]))
             }, Some(false)).unwrap().unwrap();
@@ -3262,6 +3270,26 @@ mod tests {
         }
         let (top, baseline) = interaction_preflight(None, false, || unreachable!(), |_| unreachable!(), None).unwrap().unwrap();
         assert!(top.is_none() && baseline.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fallback_target_loss_blocks_dispatch_even_if_later_samples_match() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        for matched in [None, Some(false)] {
+            let capture = |target| {
+                assert!(target == owner);
+                Err(screenshot::fallback_identity_error(matched))
+            };
+            let error = interaction_preflight(None, true, || Some(owner), capture, None).err().unwrap();
+            assert_eq!(error.payload["dispatched"], false);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(error.payload["beforeCapture"]["visualTargetIdentityPhase"], "before_fallback");
+            let report = observe_interaction_after(&frame(1, 1, [1, 2, 3, 255]), owner, || Some(owner), capture, 0.01);
+            assert_eq!(report["visualTargetIdentityMatched"], json!(matched));
+            assert_eq!(report["afterCapture"]["visualTargetIdentityPhase"], "before_fallback");
+            assert_eq!(report["visualChangeObserved"], Value::Null);
+        }
     }
 
     #[cfg(windows)]
@@ -3323,7 +3351,7 @@ mod tests {
         let (_, baseline) = interaction_preflight(None, true, || Some(owner), |_| Ok(frame(1, 1, [1, 2, 3, 255])), None).unwrap().unwrap();
         let (_, before) = baseline.unwrap();
         let before = before.unwrap();
-        let capture = |hwnd| { assert_eq!(hwnd, owner.0); Ok(frame(1, 1, [200, 2, 3, 255])) };
+        let capture = |target| { assert!(target == owner); Ok(frame(1, 1, [200, 2, 3, 255])) };
         for observed in [None, Some(other)] {
             for early in [true, false] {
                 let mut targets = [if early { observed } else { Some(owner) }, observed].into_iter();

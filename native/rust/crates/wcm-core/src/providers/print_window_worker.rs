@@ -44,6 +44,7 @@ use windows::core::{HRESULT, PCWSTR};
 
 use super::ProviderError;
 use super::capture_budget::FrameByteBudget;
+use super::window::{TargetIdentity, VisualTarget};
 use crate::types::JsonObject;
 
 pub(crate) const WORKER_FLAG: &str = "--print-window-capture-worker";
@@ -87,15 +88,11 @@ struct Target {
 }
 
 impl Target {
-    fn read(hwnd: HWND) -> Result<Self, ProviderError> {
-        let mut process = 0;
-        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
-        if process == 0 || thread == 0 {
-            return Err(failure(
-                "target_not_found",
-                "PrintWindow target identity is unavailable.",
-            ));
+    fn checked((hwnd, owner): VisualTarget, current: Option<TargetIdentity>) -> Result<Self, ProviderError> {
+        if current != Some(owner) {
+            return Err(super::screenshot::fallback_identity_error(current.map(|_| false)));
         }
+        let TargetIdentity { process, thread } = owner;
         if thread == unsafe { GetCurrentThreadId() } {
             return Err(failure(
                 "print_window_same_thread_target",
@@ -1203,8 +1200,8 @@ fn capture_on_desktop(
     (result, data)
 }
 
-pub(crate) fn capture(hwnd: HWND, budget: FrameByteBudget) -> Result<WorkerFrame, ProviderError> {
-    let target = Target::read(hwnd).map_err(worker_not_created)?;
+pub(crate) fn capture(bound: VisualTarget, budget: FrameByteBudget) -> Result<WorkerFrame, ProviderError> {
+    let target = Target::checked(bound, TargetIdentity::capture(bound.0)).map_err(worker_not_created)?;
     let executable = resolve_executable().map_err(worker_not_created)?;
     capture_using(target, budget, |pipe, target, budget, desktop| {
         let mut command = Command::new(executable);
@@ -1650,6 +1647,17 @@ mod tests {
         ReplyReader::new(target(), 43, budget, "fixture-desktop")
     }
 
+    #[test]
+    fn worker_binding_rejects_replacement_thread_or_process() {
+        let owner = TargetIdentity { thread: 11, process: 22 };
+        for current in [TargetIdentity { thread: 12, ..owner }, TargetIdentity { process: 23, ..owner }] {
+            let error = Target::checked((HWND::default(), owner), Some(current)).err().unwrap();
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["visualTargetIdentityMatched"], false);
+            assert_eq!(error.payload["visualTargetIdentityPhase"], "before_fallback");
+        }
+    }
+
     fn target() -> Target {
         Target {
             hwnd: 42,
@@ -2079,7 +2087,7 @@ mod tests {
             )
         }
         .unwrap();
-        let result = capture(hwnd, FrameByteBudget::default());
+        let result = capture((hwnd, TargetIdentity::capture(hwnd).unwrap()), FrameByteBudget::default());
         let destroyed = unsafe { DestroyWindow(hwnd) };
         assert!(destroyed.is_ok());
         let error = result.unwrap_err();
