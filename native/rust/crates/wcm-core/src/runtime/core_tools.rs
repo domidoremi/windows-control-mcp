@@ -930,25 +930,8 @@ impl Runtime {
             data.insert("verified".to_string(), json!(false));
             evidence.insert("verified".to_string(), json!(false));
         }
-        if let Some(report) = frame_report {
-            copy_observation_evidence(&report, &mut data);
-            copy_observation_evidence(&report, &mut evidence);
-            retain_snapshot_frame(&mut data, report.clone());
-            retain_snapshot_frame(&mut evidence, report);
-        }
-        if let Some(prepared) = prepared_frame
-            && let Err(error) = prepared.outcome
-        {
-            evidence.extend(error.payload);
-            let mut result = failure(
-                tool, started_at, &error.code, error.message,
-                "Inspect the target and capture diagnostics; window metadata was refreshed but the requested frame observation failed.",
-                evidence, true,
-            );
-            result.insert("data".to_string(), json!(data));
-            return result;
-        }
-        success(tool, started_at, data, evidence)
+        let frame_error = prepared_frame.and_then(|frame| frame.outcome.err());
+        finish_snapshot(tool, started_at, data, evidence, frame_report, frame_error)
     }
 
     fn missing_observation_read(
@@ -2296,6 +2279,32 @@ fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
     payload.insert("verified".to_string(), json!(false));
 }
 
+fn finish_snapshot(
+    tool: &ToolDefinition, started_at: i64, mut data: JsonObject, mut evidence: JsonObject,
+    frame_report: Option<JsonObject>, frame_error: Option<crate::providers::ProviderError>,
+) -> JsonObject {
+    if let Some(report) = frame_report {
+        copy_observation_evidence(&report, &mut data);
+        copy_observation_evidence(&report, &mut evidence);
+        retain_snapshot_frame(&mut data, report.clone());
+        retain_snapshot_frame(&mut evidence, report);
+    }
+    let Some(error) = frame_error else {
+        return success(tool, started_at, data, evidence);
+    };
+    // A late capture failure can be discarded after the provider recorded it as unavailable.
+    for (key, value) in error.payload {
+        evidence.entry(key).or_insert(value);
+    }
+    let mut result = failure(
+        tool, started_at, &error.code, error.message,
+        "Inspect frameObservation for the capture failure and windowRefreshApplied for the window summary update.",
+        evidence, true,
+    );
+    result.insert("data".to_string(), Value::Object(data));
+    result
+}
+
 fn attach_snapshot_session(payload: &mut JsonObject, observation: window::SessionObservation) {
     let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true)
         && payload.get("frameObservation").is_none_or(|frame| frame.get("backgroundSafe") == Some(&Value::Bool(true)));
@@ -2441,7 +2450,7 @@ fn frame_event_receipt(event: &JsonObject) -> Option<(String, Value)> {
     let seq = event.get("seq")?.as_u64()?;
     let mut receipt = JsonObject::new();
     copy_observation_evidence(event, &mut receipt);
-    for key in ["type", "timestampMs", "windowHandleHash", "error", "baselineUnchanged", "discardedReason"] {
+    for key in ["type", "timestampMs", "windowHandleHash", "error"] {
         if let Some(value) = event.get(key) {
             receipt.insert(key.to_string(), value.clone());
         }
@@ -2456,7 +2465,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "truncationReason", "providerReadError", "enumerationScope",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
-        "baselineReset", "baselineResetReason", "previousCaptureRoute",
+        "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "captureError", "captureDegradedReason",
         "comparisonSkippedReason", "routeMismatchCount",
@@ -4037,6 +4046,49 @@ mod tests {
         failed.outcome = Err(crate::providers::ProviderError::unavailable("Old failure."));
         apply_frame_observation(&mut session, &failed);
         assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn late_capture_failure_keeps_discard_status_and_provider_diagnostics() {
+        let mut session = session();
+        let mut late = frame_observation("a", "unused");
+        let mut current = frame_observation("a", "new");
+        current.observed_at = late.observed_at + Duration::from_millis(1);
+        apply_frame_observation(&mut session, &current);
+        let mut error = crate::providers::ProviderError::unavailable("Capture failed.");
+        error.payload.extend(json!({
+            "observationStatus": "unavailable", "observationCompleted": false,
+            "captureAttempted": true, "captureReliable": false, "minimizedWakeApplied": true,
+            "foregroundPreserved": true, "cursorPreserved": false, "degradedReason": "readback_failed",
+        }).as_object().unwrap().clone());
+        late.evidence = error.payload.clone();
+        late.evidence.insert("verified".into(), json!(false));
+        late.evidence.insert("error".into(), json!({"code": error.code, "message": error.message}));
+        late.outcome = Err(error);
+        let (report, event) = apply_frame_observation(&mut session, &late);
+        let mut event = event.unwrap();
+        event.insert("seq".into(), json!(1));
+        let (_, receipt) = frame_event_receipt(&event).unwrap();
+        let mut evidence = JsonObject::new();
+        evidence.insert("windowRefreshApplied".into(), json!(false));
+        let tool = crate::catalog::tool_by_name("observe.snapshot").unwrap();
+        let result = finish_snapshot(&tool, now_ms(), JsonObject::new(), evidence, Some(report), late.outcome.err());
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "provider_unavailable");
+        assert_eq!(result["evidence"]["degradedReason"], "readback_failed");
+        assert_eq!(result["evidence"]["windowRefreshApplied"], false);
+        assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+        let summary = crate::result::summarize_evidence(result.get("evidence"));
+        for view in [&result["data"], &result["evidence"], &result["data"]["frameObservation"],
+            &summary["frameObservation"], &receipt] {
+            assert_eq!(view["observationStatus"], "stale_observation");
+            assert_eq!(view["discardedReason"], "newer_frame_observation_already_applied");
+            assert_eq!(view["baselineUnchanged"], true);
+            assert_eq!(view["minimizedWakeApplied"], true);
+            assert_eq!(view["cursorPreserved"], false);
+            assert_eq!(view["visualChangeObserved"], Value::Null);
+            assert_eq!(view["verified"], false);
+        }
     }
 
     #[test]
