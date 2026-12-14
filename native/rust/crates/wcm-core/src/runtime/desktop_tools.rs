@@ -46,6 +46,7 @@ fn prepare_screenshot_pixels<R: Read>(
     // One sentinel byte distinguishes an exact-size PNG from an over-budget prefix.
     let read = open().and_then(|reader| reader.take(byte_budget as u64 + 1).read_to_end(&mut bytes));
     payload.insert("pngBytesRead".to_string(), json!(bytes.len()));
+    let expected = payload.get("bytes").and_then(Value::as_u64);
     let (code, reason, message) = match read {
         Err(error) => (
             "provider_unavailable",
@@ -60,6 +61,11 @@ fn prepare_screenshot_pixels<R: Read>(
                 bytes.len(),
             ),
         ),
+        Ok(_) if bytes.is_empty() || expected != Some(bytes.len() as u64) => (
+            "provider_unavailable",
+            "inline_png_size_mismatch",
+            format!("Could not confirm the saved PNG size after reading {} bytes.", bytes.len()),
+        ),
         Ok(_) => {
             payload.insert("pngReadCompleted".to_string(), json!(true));
             payload.insert("pngInlinePrepared".to_string(), json!(true));
@@ -67,6 +73,8 @@ fn prepare_screenshot_pixels<R: Read>(
             return Ok(payload);
         }
     };
+    payload.insert("ok".to_string(), json!(false));
+    payload.insert("captureOutputDelivered".to_string(), json!(false));
     payload.insert("pngReadFailureReason".to_string(), json!(reason));
     payload.insert("pngReadError".to_string(), json!(message));
     Err(ProviderError::new(code, message, payload))
@@ -1059,7 +1067,7 @@ mod tests {
 
     #[test]
     fn screenshot_inline_pixels_preserves_placeholder_status_in_summary() {
-        let payload = json!({
+        let mut payload = json!({
             "route":"none", "captureProduced":false, "captureReliable":false,
             "width":640, "height":480, "degradedReason":"minimized_no_frame",
             "windowState":"minimized",
@@ -1074,6 +1082,7 @@ mod tests {
             writer.write_image_data(&[0; 4]).unwrap();
             writer.finish().unwrap();
         }
+        payload.insert("bytes".into(), json!(png.len()));
         let payload = prepare_screenshot_pixels(payload, true, png.len(), || Ok(png.as_slice())).unwrap();
         let evidence = window_capture_evidence(&payload);
         assert_eq!(evidence["windowState"], json!("minimized"));
@@ -1101,9 +1110,9 @@ mod tests {
             writer.finish().unwrap();
         }
         std::fs::write(&path, &png_bytes).unwrap();
-        let result = prepare_screenshot_pixels(
-            captured_png_payload("print-window"), true, png_bytes.len(), || File::open(&path),
-        );
+        let mut captured = captured_png_payload("print-window");
+        captured.insert("bytes".into(), json!(png_bytes.len()));
+        let result = prepare_screenshot_pixels(captured, true, png_bytes.len(), || File::open(&path));
         std::fs::remove_file(&path).unwrap();
         let payload = result.unwrap();
         assert_eq!(payload["captureOutputCompleted"], json!(true));
@@ -1166,6 +1175,32 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_inline_pixels_rejects_empty_truncated_or_extended_output() {
+        for route in ["wgc-d3d11", "print-window", "dom"] {
+            for (expected, actual) in [(Some(0), 0), (Some(4), 0), (Some(4), 3), (Some(4), 5), (None, 4)] {
+                let mut captured = captured_png_payload(route);
+                captured.insert("ok".into(), json!(true));
+                captured.insert("bytes".into(), json!(expected));
+                captured.insert("captureOutputDelivered".into(), json!(true));
+                let bytes = [1; 5];
+                let error = prepare_screenshot_pixels(captured, true, 5, || Ok(&bytes[..actual])).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                let evidence = error.payload;
+                assert_eq!(evidence["pngReadFailureReason"], "inline_png_size_mismatch");
+                assert_eq!(evidence["bytes"], json!(expected));
+                assert_eq!(evidence["pngBytesRead"], actual);
+                assert_eq!(evidence["route"], route);
+                assert_eq!(evidence["captureOutputCompleted"], true);
+                assert_eq!(evidence["minimizedWakeApplied"], true);
+                for key in ["ok", "captureOutputDelivered", "pngReadCompleted", "pngInlinePrepared"] {
+                    assert_eq!(evidence[key], false, "{key}");
+                }
+                assert!(!evidence.contains_key("pngBase64"));
+            }
+        }
+    }
+
+    #[test]
     fn screenshot_inline_pixels_open_failure_retains_capture_and_wake_evidence() {
         let missing = std::env::temp_dir().join(format!("wcm-inline-missing-{}.png", trace_id()));
         for (route, at_bottom, above_shell, boundary) in [
@@ -1201,6 +1236,8 @@ mod tests {
             assert_eq!(result["error"]["code"], json!("provider_unavailable"));
             assert_eq!(result["evidence"]["route"], json!(route));
             assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
+            assert_eq!(result["evidence"]["captureOutputDelivered"], false);
+            assert_eq!(result["evidence"]["ok"], false);
             assert_eq!(result["evidence"]["windowState"], json!("visible"));
             assert_eq!(result["evidence"]["minimizedWakeApplied"], json!(true));
             assert_eq!(result["evidence"]["wakeZOrderAtBottom"], json!(at_bottom));
