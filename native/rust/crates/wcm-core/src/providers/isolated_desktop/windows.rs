@@ -639,8 +639,20 @@ impl Registry {
     }
 }
 
+fn copy_worker_search(source: &JsonObject, destination: &mut JsonObject) {
+    for key in [
+        "requestedIndex", "uiaSearchTiming", "uiaFailureStage", "searchComplete",
+        "visitedNodes", "maxDepthReached", "truncated", "truncationReason",
+    ] {
+        if let Some(value) = source.get(key) {
+            destination.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject {
     let mut operation = JsonObject::new();
+    copy_worker_search(payload, &mut operation);
     crate::providers::action_evidence::copy_dispatch_and_readback(payload, &mut operation);
     for key in [
         "action", "sessionId", "requestId",
@@ -653,6 +665,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "workerStartupPrimitiveAttempts", "workerStartupPrimitiveAcknowledgements",
         "workerTerminationAcknowledged", "workerCleanup", "workerCleanupFailure",
         "workerCaptureObservationStage", "workerNativeRoute", "workerBackgroundSafe",
+        "workerForegroundPreserved", "workerCursorPreserved",
         "workerSessionObservationReason", "visualChangeObserved", "observationCompleted",
         "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
         "postDispatchWindowIdentityFailure",

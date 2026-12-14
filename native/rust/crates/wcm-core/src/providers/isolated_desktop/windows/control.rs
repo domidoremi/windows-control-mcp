@@ -613,6 +613,7 @@ fn finish_worker_reply(
         data.insert("workerCaptureObservationStage".to_string(), json!("reply_received"));
     }
     data.insert("workerResult".to_string(), json!(reply.data));
+    copy_worker_search(&reply.data, &mut data);
     crate::providers::screenshot::copy_native_capture_evidence(&reply.data, &mut data);
     crate::providers::action_evidence::copy_dispatch_and_readback(&reply.data, &mut data);
     for key in [
@@ -633,11 +634,15 @@ fn finish_worker_reply(
             data.insert(key.to_string(), value.clone());
         }
     }
-    if let Some(value) = reply.data.get("backgroundSafe") {
-        data.insert("workerBackgroundSafe".to_string(), value.clone());
-    }
-    if let Some(value) = reply.data.get("sessionObservationReason") {
-        data.insert("workerSessionObservationReason".to_string(), value.clone());
+    for (source, worker_key) in [
+        ("backgroundSafe", "workerBackgroundSafe"),
+        ("sessionObservationReason", "workerSessionObservationReason"),
+        ("foregroundPreserved", "workerForegroundPreserved"),
+        ("cursorPreserved", "workerCursorPreserved"),
+    ] {
+        if let Some(value) = reply.data.get(source) {
+            data.insert(worker_key.to_string(), value.clone());
+        }
     }
     if let Some(route) = reply.data.get("route") {
         data.insert("workerNativeRoute".to_string(), route.clone());
@@ -964,6 +969,14 @@ fn complete_native_operation(
         );
         if let Err(error) = identity {
             payload.remove("pngBase64");
+            if let Some("uia" | "uia-semantic") = payload.get("route").and_then(Value::as_str) {
+                payload.remove("target");
+                payload.insert("ok".to_string(), json!(false));
+                if payload.get("route") == Some(&json!("uia")) {
+                    payload.insert("observationCompleted".to_string(), json!(false));
+                    payload.insert("observationStatus".to_string(), json!("unavailable"));
+                }
+            }
             if capturing {
                 payload.insert("captureOutputDelivered".to_string(), json!(false));
             }
@@ -1470,6 +1483,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_search_retains_timing_and_endpoints_without_reusing_an_invalid_identity() {
+        for stable in [true, false] {
+            let native = json!({
+                "ok":true, "route":"uia", "target":{"name":"fixture"}, "requestedIndex":2,
+                "uiaSearchTiming":{"budgetMs":300,"elapsedMs":4}, "searchComplete":true,
+                "visitedNodes":5, "foregroundPreserved":null, "cursorPreserved":false,
+                "observationCompleted":true, "observationStatus":"found", "dispatched":false,
+            });
+            let identity = if stable { Ok(HWND::default()) } else { Err(invalid("changed")) };
+            let result = complete_native_operation(None, false, &mut VecDeque::new(),
+                Ok(native.as_object().unwrap().clone()), Some(identity));
+            let host = json!({"foregroundPreserved":true,"cursorPreserved":true});
+            let reply = WireReply::from_result("find".to_string(), result);
+            let result = finish_worker_reply(host.as_object().unwrap().clone(), reply, false);
+            assert_eq!(result.is_ok(), stable);
+            let data = result.unwrap_or_else(|error| error.payload);
+            assert_eq!(data["foregroundPreserved"], true);
+            assert_eq!(data["cursorPreserved"], true);
+            assert_eq!(data["workerResult"]["ok"], stable);
+            assert_eq!(data["workerResult"].get("target").is_some(), stable);
+            let last = super::super::last_operation(&data, None);
+            assert!(!last.contains_key("target") && !last.contains_key("workerResult"));
+            for receipt in [&data, &last] {
+                assert_eq!(receipt["workerNativeRoute"], "uia");
+                assert_eq!(receipt["workerForegroundPreserved"], serde_json::Value::Null);
+                assert_eq!(receipt["workerCursorPreserved"], false);
+                assert_eq!(receipt["observationCompleted"], stable);
+                assert_eq!(receipt["observationStatus"], if stable { "found" } else { "unavailable" });
+                assert_eq!(receipt["postDispatchWindowIdentityVerified"], stable);
+                assert_eq!(receipt["dispatched"], false);
+                assert_eq!(receipt["verified"], false);
+                for key in ["uiaSearchTiming", "requestedIndex", "searchComplete", "visitedNodes"] {
+                    assert_eq!(receipt[key], native[key]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_search_timeout_survives_inspection_without_target_or_error_text() {
+        let native = json!({
+            "route":"uia", "uiaFailureStage":"traversal", "truncated":true,
+            "truncationReason":"timeout", "searchComplete":false, "visitedNodes":3,
+            "providerReadError":{"message":"fixture"}, "observationCompleted":false,
+        });
+        let error = ProviderError::new("timeout", "Expired", native.as_object().unwrap().clone());
+        let reply = WireReply::from_result("find".to_string(), Err(error));
+        let err = finish_worker_reply(JsonObject::new(), reply, false).unwrap_err();
+        let last = super::super::last_operation(&err.payload, Some(&err.code));
+        assert_eq!(last["errorCode"], "timeout");
+        assert!(!last.contains_key("providerReadError"));
+        for key in ["uiaFailureStage", "truncated", "truncationReason", "searchComplete", "visitedNodes"] {
+            assert_eq!(last[key], native[key]);
+        }
+    }
+
+    #[test]
     fn worker_dispatch_summary_preserves_primitive_stage_and_unknowns() {
         for (stage, primitive, dispatched, attempts, acks) in [
             ("before_dispatch", None, Some(false), 0, 0),
@@ -1521,6 +1591,7 @@ mod tests {
     fn worker_toggle_preserves_state_change_but_requires_post_identity() {
         for stable in [true, false] {
             let native = json!({
+                "ok":true, "route":"uia-semantic", "target":{"name":"fixture"},
                 "dispatched":true, "verificationMethod":"uia_toggle_readback",
                 "toggleStateBefore":"off", "toggleStateAfter":"on",
                 "toggleChangeObserved":true, "toggleChangeVerified":true
@@ -1532,6 +1603,8 @@ mod tests {
             assert_eq!(result.is_ok(), stable);
             let reply = WireReply::from_result("invoke".to_string(), result);
             let data = finish_worker_reply(JsonObject::new(), reply, false).unwrap_or_else(|err| err.payload);
+            assert_eq!(data["workerResult"]["ok"], stable);
+            assert_eq!(data["workerResult"].get("target").is_some(), stable);
             let last = super::super::last_operation(&data, None);
             for receipt in [&data, &last] {
                 assert_eq!(receipt["verified"], json!(false));
