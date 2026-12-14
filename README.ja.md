@@ -110,6 +110,8 @@ args = []
 | `expansionChangeObserved`、`expansionVerified` | UIA の `ExpandCollapsePattern` による呼び出しでは、葉ノードと状態不明の項目には操作を送りません。応答があり、展開後または折りたたみ後の状態が期待値と一致した場合のみ検証に成功します。 |
 | `windowState` | Win32 の画像取得前の状態（`minimized`、`visible`、`hidden`）。要約と取得後のエラーにも記録し、未観測の場合は省略します。最終的な最小化状態は `windowMinimizedAfter` で確認します。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 復元の試行、実際の復元、前後の最小化状態の差をそれぞれ記録します。 |
+| `wakeObservationScope` | 画面の変化、文字、画像の待機中は、それまでの復元の試行を記録します。直近の確認で復元を要求しなかった場合は `latest_wake_preflight`、復元を試みた場合は `latest_recorded_wake_attempt` です。通常の画像取得ではこの値を維持します。 |
+| `windowStateChangeObserved` | 待機中に復元を確認すると、再び最小化されても `true` になります。最初と最後がともに最小化状態なら `windowStateChanged` は `false`、最後の状態が不明なら `null` です。 |
 | `postWakeWindowIdentityVerified` | 専用の非入力デスクトップでは、復元後かつ撮影前の対象確認の結果を撮影記録と `lastOperation` に残します。`null` は確認結果がないことを示します。復元中の対象、前面ウィンドウ、カーソルの観測は別に記録します。セッションの観測値が欠ける場合、安全性は確認できません。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者は最背面への移動直後の位置、後者は共有デスクトップで 50 ミリ秒後に再確認した `atBottom`、`aboveShell`、`boundary` を記録します。どちらも最背面または最背面の Shell ウィンドウの直前であることが必要です。`unconfirmed` の場合は画像取得と送信を中止します。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共有デスクトップでは復元後に前面ウィンドウと物理カーソルの位置を復元前の値と比較します。最初の確認に成功した場合は 50 ミリ秒後に同じ基準で再確認します。いずれかが `false` または `null` なら画像取得とメッセージ送信を中止します。変化の原因や観測間の一時的な変化は判定できません。 |
