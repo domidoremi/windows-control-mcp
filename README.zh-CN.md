@@ -132,6 +132,7 @@ args = []
 | `message_coordinate_out_of_range` | 后台滚动使用屏幕坐标时，非零滚动请求的 x 和 y 都须在 −32768 到 32767 之间。预检发现越界时，不唤醒、不截图、不发送消息。`visualChangeObserved=null`，`verified=false`。 |
 | `verification.changeRatioMet` | `action.interact` 的后台消息路径启用 `verifyVisualChange` 后，任一 RGB 通道差值达到 16 就计入变化。变化比例达到 `verifyMinChangeRatio` 返回 `true`，低于门槛返回 `false`。尺寸变化或帧不可比时无比例可用。达标不能验证操作结果。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
+| `valueChangeObserved`、`expectedValueObserved` | 可选的 `action.setValue` 在网页填写前和同步事件处理后检查同一个文本框。原值已正确时，两项分别为 `false` 和 `true`。只检查仍在当前页面、`autocomplete` 为空、`on` 或 `off` 的普通文本框和多行文本框。无法核对时两项为 `null`，`valueVerified=false`。回执不含读回的文本。 |
 | `selectionChangeObserved`、`selectionVerified` | UIA 列表项的 `InvokePattern` 可在调用前后读取选中状态。即使观察到变化，也只记录变化。只有 `SelectionItemPattern.Select` 得到确认且读回已选中，才验证选中结果。重复选中同一项可以没有变化。 |
 | `expansionChangeObserved`、`expansionVerified` | UIA 调用 `ExpandCollapsePattern` 时，叶节点或未知状态不派发。只有收到应答并读回预期的展开或折叠状态才通过验证。仅部分展开时记录变化。 |
 | `windowState` | Win32 截图在采集前读到的状态，取值为 `minimized`、`visible` 或 `hidden`。摘要和后续失败结果均保留该值。未采样时省略。最终最小化状态见 `windowMinimizedAfter`。 |
