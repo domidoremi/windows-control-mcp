@@ -6,9 +6,86 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::json;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, GetModuleFileNameW, GetModuleHandleExW, LoadLibraryExW,
+};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 use crate::types::JsonObject;
+
+pub(super) fn system_module_path(name: &str) -> Result<Vec<u16>, String> {
+    let mut directory = vec![0u16; 260];
+    let mut len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    if len >= directory.len() && len < 32_768 {
+        directory.resize(len + 1, 0);
+        len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    }
+    if len == 0 {
+        return Err(format!("GetSystemDirectoryW failed: {}", windows::core::Error::from_win32()));
+    }
+    if len >= directory.len() {
+        return Err("GetSystemDirectoryW returned an incomplete system directory".to_string());
+    }
+    directory.truncate(len);
+    directory.extend(format!("\\{name}\0").encode_utf16());
+    Ok(directory)
+}
+
+pub(super) fn loaded_module_path(module: HMODULE) -> Result<Vec<u16>, String> {
+    let mut path = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+        if len == 0 {
+            return Err(format!("GetModuleFileNameW failed: {}", windows::core::Error::from_win32()));
+        }
+        if len < path.len() {
+            path.truncate(len);
+            return Ok(path);
+        }
+        if path.len() >= 32_768 {
+            return Err("GetModuleFileNameW returned an incomplete module path".to_string());
+        }
+        path.resize((path.len() * 2).min(32_768), 0);
+    }
+}
+
+pub(super) fn validate_system_module_path(expected: &[u16], actual: &[u16]) -> Result<(), String> {
+    if unsafe { CompareStringOrdinal(expected, actual, true) } != CSTR_EQUAL {
+        return Err(format!(
+            "System module path mismatch: expected={} actual={}",
+            String::from_utf16_lossy(expected), String::from_utf16_lossy(actual),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn pin_system_module(name: &'static str) -> Result<(), String> {
+    let path = system_module_path(name)?;
+    let module = unsafe {
+        LoadLibraryExW(
+            windows::core::PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }.map_err(|error| format!("Load system {name} failed: {error}"))?;
+    let pin = (|| {
+        validate_system_module_path(&path[..path.len() - 1], &loaded_module_path(module)?)?;
+        let mut pinned = HMODULE::default();
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                windows::core::PCWSTR(module.0.cast()), &mut pinned,
+            )
+        }.map_err(|error| format!("Pin system {name} failed: {error}"))
+    })();
+    // Also release the load reference if path validation or PIN failed.
+    let release = unsafe { FreeLibrary(module) };
+    pin?;
+    release.map_err(|error| format!("Release initial {name} load reference failed: {error}"))?;
+    Ok(())
+}
 
 /// Declare this guard before WinRT objects so they are released before apartment teardown.
 /// An incompatible apartment remains the caller's responsibility and returns an error.

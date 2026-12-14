@@ -102,8 +102,7 @@ mod imp {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND};
-    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
     };
@@ -119,16 +118,11 @@ mod imp {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
-        LOAD_LIBRARY_SEARCH_SYSTEM32, GetModuleFileNameW, GetModuleHandleExW, LoadLibraryExW,
-    };
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::core::{IInspectable, Interface};
 
     use super::{CaptureAttempt, CaptureError, CapturedFrame, copy_bgra_pitched_to_rgba};
     use crate::providers::capture_budget::FrameByteBudget;
-    use crate::providers::winrt::{NativeCleanupLog, WinRtApartmentGuard, WinRtCloseGuard};
+    use crate::providers::winrt::{NativeCleanupLog, WinRtApartmentGuard, WinRtCloseGuard, pin_system_module};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -143,78 +137,9 @@ mod imp {
     static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
     static CAPTURE_RUNTIME_PIN: OnceLock<Result<(), String>> = OnceLock::new();
 
-    fn system_capture_module_path() -> Result<Vec<u16>, String> {
-        let mut directory = vec![0u16; 260];
-        let mut len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
-        if len >= directory.len() && len < 32_768 {
-            directory.resize(len + 1, 0);
-            len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
-        }
-        if len == 0 {
-            return Err(format!("GetSystemDirectoryW failed: {}", windows::core::Error::from_win32()));
-        }
-        if len >= directory.len() {
-            return Err("GetSystemDirectoryW returned an incomplete system directory".to_string());
-        }
-        directory.truncate(len);
-        directory.extend("\\GraphicsCapture.dll\0".encode_utf16());
-        Ok(directory)
-    }
-
-    fn loaded_module_path(module: HMODULE) -> Result<Vec<u16>, String> {
-        let mut path = vec![0u16; 260];
-        loop {
-            let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
-            if len == 0 {
-                return Err(format!("GetModuleFileNameW failed: {}", windows::core::Error::from_win32()));
-            }
-            if len < path.len() {
-                path.truncate(len);
-                return Ok(path);
-            }
-            if path.len() >= 32_768 {
-                return Err("GetModuleFileNameW returned an incomplete module path".to_string());
-            }
-            path.resize((path.len() * 2).min(32_768), 0);
-        }
-    }
-
-    fn validate_system_module_path(expected: &[u16], actual: &[u16]) -> Result<(), String> {
-        if unsafe { CompareStringOrdinal(expected, actual, true) } != CSTR_EQUAL {
-            return Err(format!(
-                "GraphicsCapture.dll system module path mismatch: expected={} actual={}",
-                String::from_utf16_lossy(expected), String::from_utf16_lossy(actual),
-            ));
-        }
-        Ok(())
-    }
-
     fn ensure_capture_runtime_pinned() -> Result<(), String> {
-        CAPTURE_RUNTIME_PIN.get_or_init(|| {
-            let path = system_capture_module_path()?;
-            let module = unsafe {
-                LoadLibraryExW(
-                    windows::core::PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            }.map_err(|error| format!("Load system GraphicsCapture.dll failed: {error}"))?;
-            // WGC Close can leave native callbacks pending after apartment teardown.
-            // Keep their implementation loaded until process exit; do not retain capture sessions.
-            let pin = (|| {
-                validate_system_module_path(&path[..path.len() - 1], &loaded_module_path(module)?)?;
-                let mut pinned = HMODULE::default();
-                unsafe {
-                    GetModuleHandleExW(
-                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                        windows::core::PCWSTR(module.0.cast()), &mut pinned,
-                    )
-                }.map_err(|error| format!("Pin system GraphicsCapture.dll failed: {error}"))
-            })();
-            // Also release the load reference if path validation or PIN failed.
-            let release = unsafe { FreeLibrary(module) };
-            pin?;
-            release.map_err(|error| format!("Release initial GraphicsCapture.dll load reference failed: {error}"))?;
-            Ok(())
-        }).clone()
+        // WGC Close can leave native callbacks pending after apartment teardown.
+        CAPTURE_RUNTIME_PIN.get_or_init(|| pin_system_module("GraphicsCapture.dll")).clone()
     }
 
     fn is_wgc_supported() -> Result<bool, String> {
@@ -587,6 +512,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::providers::winrt::{loaded_module_path, system_module_path, validate_system_module_path};
 
         #[test]
         fn system_module_path_validation_requires_the_expected_directory_and_filename() {
@@ -605,7 +531,7 @@ mod imp {
         #[test]
         fn pinned_capture_runtime_is_the_resolved_system_module() {
             ensure_capture_runtime_pinned().unwrap();
-            let path = system_capture_module_path().unwrap();
+            let path = system_module_path("GraphicsCapture.dll").unwrap();
             let module = unsafe {
                 windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::PCWSTR(path.as_ptr()))
             }.unwrap();

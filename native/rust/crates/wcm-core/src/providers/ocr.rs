@@ -193,6 +193,7 @@ pub fn find_ocr_matches(
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::OnceLock;
     use std::time::Instant;
 
     use serde_json::{Value, json};
@@ -210,7 +211,7 @@ mod imp {
     use crate::providers::screenshot::{CaptureOptions, VisualCapture};
     use crate::providers::window::SessionObservation;
     use crate::providers::winrt::{
-        NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard,
+        NativeCleanupLog, NativeCleanupReport, WinRtApartmentGuard, WinRtCloseGuard, pin_system_module,
     };
     use crate::result::trace_id;
     use crate::types::JsonObject;
@@ -330,6 +331,28 @@ mod imp {
         observation.attach_with_prior(payload, route_safe);
     }
 
+    fn ocr_dimension_limit() -> Result<u32, ProviderError> {
+        // windows-rs caches the agile OCR factory across apartment teardown.
+        static OCR_RUNTIME_PIN: OnceLock<Result<(), String>> = OnceLock::new();
+        OCR_RUNTIME_PIN.get_or_init(|| pin_system_module("Windows.Media.Ocr.dll"))
+            .clone().map_err(ProviderError::unavailable)?;
+        OcrEngine::MaxImageDimension()
+            .map_err(|e| ProviderError::unavailable(format!("OCR MaxImageDimension failed: {e}")))
+    }
+
+    fn validate_ocr_dimensions(width: u32, height: u32, limit: u32) -> Result<(), ProviderError> {
+        if width <= limit && height <= limit {
+            return Ok(());
+        }
+        let mut error = ProviderError::unavailable(format!(
+            "OCR frame {width}x{height} exceeds the WinRT limit of {limit} pixels per side.",
+        ));
+        error.payload.insert("degradedReason".into(), json!("ocr_image_dimension_exceeded"));
+        error.payload.insert("ocrMaxImageDimension".into(), json!(limit));
+        error.payload.insert("ocrImageDimensions".into(), json!({"width": width, "height": height}));
+        Err(error)
+    }
+
     fn recognize_rgba_buffer_dispatch(
         rgba: &[u8],
         width: u32,
@@ -337,19 +360,22 @@ mod imp {
         language_tag: Option<&str>,
         cleanup: &NativeCleanupLog,
     ) -> Result<OcrFrameResult, ProviderError> {
-        if width == 0 || height == 0 || rgba.len() < (width as usize).saturating_mul(height as usize).saturating_mul(4) {
-            return Err(ProviderError::unavailable("Invalid RGBA frame buffer for OCR."));
-        }
+        let rgba = (width as usize).checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|&bytes| bytes != 0)
+            .and_then(|bytes| rgba.get(..bytes))
+            .ok_or_else(|| ProviderError::unavailable("Invalid RGBA frame buffer for OCR."))?;
         let _apartment = WinRtApartmentGuard::initialize_mta()
             .map_err(|e| ProviderError::unavailable(format!("OCR RoInitialize(MTA) failed: {e}")))?;
+        let limit = ocr_dimension_limit()?;
+        validate_ocr_dimensions(width, height, limit)?;
         let (engine, lang_name) = create_ocr_engine(language_tag)?;
 
-        let bgra = rgba_to_bgra(rgba);
         let writer = DataWriter::new()
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::new failed: {e}")))?;
         let writer = WinRtCloseGuard::new(writer, DataWriter::Close, "DataWriter.Close", cleanup);
         writer
-            .WriteBytes(&bgra)
+            .WriteBytes(&rgba_to_bgra(rgba))
             .map_err(|e| ProviderError::unavailable(format!("DataWriter::WriteBytes failed: {e}")))?;
         let buffer = writer
             .DetachBuffer()
@@ -757,6 +783,52 @@ mod imp {
                 recognition
             };
             complete_ocr_recognition(result, cleanup.snapshot())
+        }
+
+        #[test]
+        fn ocr_dimension_limit_accepts_equal_sides_and_checks_each_axis() {
+            validate_ocr_dimensions(80, 80, 80).unwrap();
+            for (width, height) in [(81, 1), (1, 81)] {
+                let err = validate_ocr_dimensions(width, height, 80).unwrap_err();
+                assert_eq!(err.payload["degradedReason"], "ocr_image_dimension_exceeded");
+                assert_eq!(err.payload["ocrMaxImageDimension"], 80);
+                assert_eq!(err.payload["ocrImageDimensions"], json!({"width": width, "height": height}));
+            }
+        }
+
+        #[test]
+        fn native_oversized_ocr_frame_stops_before_bitmap_allocation() {
+            let limit = {
+                let _apartment = WinRtApartmentGuard::initialize_mta().unwrap();
+                ocr_dimension_limit().unwrap()
+            };
+            assert!(unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("Windows.Media.Ocr.dll"))
+            }.is_ok());
+            assert!((1..=1_000_000).contains(&limit));
+            let width = limit + 1;
+            let err = recognize_rgba_buffer(&vec![0; width as usize * 4], width, 1, None).unwrap_err();
+            assert_eq!(err.payload["ocrMaxImageDimension"], limit);
+            assert_eq!(err.payload["ocrRecognitionAttempted"], false);
+            assert_eq!(err.payload["ocrResultDelivered"], false);
+            assert_eq!(err.payload["ocrCleanup"]["registeredPrimitives"], 0);
+        }
+
+        #[test]
+        fn native_blank_ocr_survives_worker_teardown_and_closes_each_frame() {
+            for _ in 0..2 {
+                std::thread::spawn(|| {
+                    let white = vec![255; 160 * 60 * 4];
+                    let (result, cleanup) =
+                        recognize_rgba_buffer_with_cleanup(&white, 160, 60, None).unwrap();
+                    assert!(!result.language.is_empty());
+                    assert!(result.full_text.trim().is_empty());
+                    assert_eq!(cleanup["registeredPrimitives"], 2);
+                    assert_eq!(cleanup["primitiveAcknowledgements"], 2);
+                    assert_eq!(cleanup["apiAcknowledged"], true);
+                    assert_eq!(cleanup["resourceReleaseVerified"], false);
+                }).join().unwrap();
+            }
         }
 
         #[test]
