@@ -976,7 +976,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
-            description: "Optional UIA/DOM set-value action, hidden by default. Reports dispatch progress and session observations. UIA samples only explicitly unprotected values. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned.",
+            description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,

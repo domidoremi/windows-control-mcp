@@ -1172,7 +1172,8 @@ pub fn dom_action(
     direction: Option<&str>,
     amount: usize,
 ) -> Result<JsonObject, ProviderError> {
-    observe_action(target, "dom-script", "dom_script_ack_only", |dispatch| {
+    let method = if action == "setValue" { "dom_value_readback" } else { "dom_script_ack_only" };
+    observe_action(target, "dom-script", method, |dispatch| {
         dom_action_dispatch(target, action, value, direction, amount, dispatch)
     }).map_err(dom_action_error)
 }
@@ -1234,10 +1235,25 @@ fn dom_action_dispatch(
   }}
   if (act === 'setValue' || act === 'select') {{
     if (!('value' in el)) return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
-    el.value = {val};
+    const expected = {val};
+    const sample = () => {{
+      try {{
+        if (!el.isConnected || el.ownerDocument !== document) return null;
+        if (!(el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && el.type === 'text'))) return null;
+        if (!['', 'on', 'off'].includes(el.autocomplete)) return null;
+        const current = el.value;
+        return typeof current === 'string' ? current : null;
+      }} catch {{ return null; }}
+    }};
+    const before = act === 'setValue' ? sample() : null;
+    el.value = expected;
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    return {{ ok: true, dispatched: true }};
+    if (act !== 'setValue') return {{ ok: true, dispatched: true }};
+    const after = before === null ? null : sample();
+    return {{ ok: true, dispatched: true, beforeObserved: before !== null,
+      changed: after === null ? null : before !== after,
+      matched: after === null ? null : after === expected }};
   }}
   return {{ ok: false, reason: 'validation_failed', dispatched: false }};
 }})()"#,
@@ -1247,6 +1263,7 @@ fn dom_action_dispatch(
             .unwrap_or_else(|_| "\"down\"".to_string()),
         amt = amount.clamp(1, 20),
     );
+    let mut out = JsonObject::new();
     dispatch.call("Runtime.evaluate", true, || {
         let res = ws_cdp_call(
             ws_url,
@@ -1281,9 +1298,18 @@ fn dom_action_dispatch(
         if val.and_then(|v| v.get("dispatched")) != Some(&json!(true)) {
             return Err(ProviderError::unavailable("DOM response did not acknowledge action dispatch."));
         }
+        if action == "setValue" {
+            let flag = |key: &str| val.and_then(|v| v.get(key)).and_then(Value::as_bool);
+            let before = flag("beforeObserved") == Some(true);
+            let sample = flag("changed").zip(flag("matched")).filter(|_| before);
+            out.insert("valueReadBefore".into(), json!(if before { "observed" } else { "unavailable" }));
+            out.insert("valueReadAfter".into(), json!(if sample.is_some() { "observed" } else { "unavailable" }));
+            out.insert("valueChangeObserved".into(), json!(sample.map(|(changed, _)| changed)));
+            out.insert("expectedValueObserved".into(), json!(sample.map(|(_, matched)| matched)));
+            out.insert("valueVerified".into(), json!(sample.is_some_and(|(_, matched)| matched)));
+        }
         Ok(())
     })?;
-    let mut out = JsonObject::new();
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("dom"));
     out.insert("action".to_string(), json!(action));
@@ -3732,6 +3758,44 @@ mod tests {
                 }
                 assert!(result[section].get("foregroundPreserved").is_some());
                 assert!(result[section].get("cursorPreserved").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn dom_set_value_separates_ack_change_and_match_without_returning_text() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        for (before, changed, matched, observed) in [
+            (true, json!(true), json!(true), true),
+            (true, json!(false), json!(true), true),
+            (true, json!(true), json!(false), true),
+            (true, json!(false), json!(false), true),
+            (true, Value::Null, Value::Null, false),
+            (false, json!(true), json!(true), false),
+            (true, json!("invalid"), json!(true), false),
+        ] {
+            let mock = MockCdp::start(vec![Some(json!({"result":{"value":{
+                "ok":true, "dispatched":true, "beforeObserved":before,
+                "changed":changed, "matched":matched, "raw":"private-before",
+            }}}))]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.setValue", &json!({"targetId":"fixture", "value":"private-after"}));
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(result["ok"], true);
+            for section in ["data", "evidence"] {
+                let view = &result[section];
+                assert_eq!(view["dispatched"], true);
+                assert_eq!(view["verificationMethod"], "dom_value_readback");
+                assert_eq!(view["valueReadBefore"], if before { "observed" } else { "unavailable" });
+                assert_eq!(view["valueReadAfter"], if observed { "observed" } else { "unavailable" });
+                assert_eq!(view.get("valueChangeObserved"), Some(if observed { &changed } else { &Value::Null }));
+                assert_eq!(view.get("expectedValueObserved"), Some(if observed { &matched } else { &Value::Null }));
+                assert_eq!(view["valueVerified"], observed && matched.as_bool() == Some(true));
+                assert_eq!(view["verified"], false);
+                assert_eq!(view["visualChangeObserved"], Value::Null);
+                assert!(!view.to_string().contains("private-"));
             }
         }
     }
