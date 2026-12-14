@@ -1661,7 +1661,8 @@ impl Runtime {
                     // The pacing interval must not truncate an otherwise complete UIA read.
                     // Keep the per-read budget fixed near the wait deadline; check the overall
                     // deadline after the synchronous read, without claiming a late match.
-                    "uia_present" | "uia_absent" => uia::uia_find(&query, timeout_ms.min(800)),
+                    "uia_present" | "uia_absent" => uia::uia_find(&query, timeout_ms.min(800))
+                        .and_then(uia_wait_observation),
                     "window_present" | "window_absent" => find_matching_window(&query),
                     _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
                 };
@@ -2478,6 +2479,12 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
             destination.insert(key.to_string(), value.clone());
         }
     }
+}
+
+fn uia_wait_observation(payload: JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
+    let (mut payload, _, target) = super::target_tools::prepare_uia_target(payload)?;
+    payload.insert("target".to_string(), Value::Object(target));
+    Ok(payload)
 }
 
 fn evaluate_presence_observation(
@@ -4340,6 +4347,38 @@ mod tests {
             assert!(!result.contains_key("data"));
         }
         assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn uia_wait_target_supports_semantic_routing_without_dispatching_input() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let sample = json!({
+            "route":"uia", "target":{"targetId":"uia:wait", "runtimeIdHash":"wait"},
+            "observationCompleted":true, "observationStatus":"found", "dispatched":false, "verified":false,
+        });
+        let payload = uia_wait_observation(sample.as_object().unwrap().clone()).unwrap();
+        let result = runtime.wait_for_matched(&tool, now_ms(), "uia_present", 1, Instant::now(), payload);
+        assert_eq!(result["data"]["conditionVerified"], true);
+        assert_eq!(result["data"]["verified"], false);
+        assert_eq!(result["data"]["target"]["kind"], "uia");
+        assert_eq!(result["data"]["target"]["runtimeIdHash"], "wait");
+        assert_eq!(result["data"]["lastObservation"]["target"]["route"], "uia");
+        for mode in ["auto", "semantic"] {
+            let action = runtime.run_tool("action.interact", &json!({
+                "targetId":result["data"]["targetId"], "executionMode":mode, "action":"scroll", "deltaY":0,
+            }));
+            assert_eq!(action["ok"], true, "{action:?}");
+            assert_eq!(action["evidence"]["route"], "uia-semantic");
+            assert_eq!(action["evidence"]["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(action["evidence"]["verified"], false);
+        }
+        for condition in ["uia_present", "uia_absent"] {
+            let failure = uia_wait_observation(JsonObject::new());
+            let err = evaluate_presence_observation(condition, failure).unwrap_err();
+            assert_eq!(err.payload["targetStored"], false);
+            assert_eq!(err.payload["observationCompleted"], false);
+        }
     }
 
     #[test]

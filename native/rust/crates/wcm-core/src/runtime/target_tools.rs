@@ -7,6 +7,30 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::Runtime;
 
+pub(super) fn prepare_uia_target(mut payload: JsonObject) -> Result<(JsonObject, String, JsonObject), ProviderError> {
+    let target = payload.remove("target");
+    let Some(Value::Object(mut target)) = target else {
+        return Err(incomplete_uia_target(payload));
+    };
+    let Some(id) = target.get("targetId").and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && *id == id.trim()).map(str::to_owned)
+    else {
+        return Err(incomplete_uia_target(payload));
+    };
+    target.insert("kind".to_string(), json!("uia"));
+    target.insert("route".to_string(), json!("uia"));
+    Ok((payload, id, target))
+}
+
+fn incomplete_uia_target(mut payload: JsonObject) -> ProviderError {
+    for key in ["ok", "targetResolved", "targetStored", "observationCompleted"] {
+        payload.insert(key.to_string(), json!(false));
+    }
+    payload.insert("degradedReason".to_string(), json!("uia_target_id_missing"));
+    payload.insert("observationStatus".to_string(), json!("incomplete"));
+    ProviderError::new("provider_unavailable", "UIA returned no usable target ID.", payload)
+}
+
 impl Runtime {
     pub(super) fn target_resolve(
         &self,
@@ -214,21 +238,8 @@ impl Runtime {
 
         let mut result = match kind {
             "uia" => {
-                match find_uia(&query, timeout_ms) {
-                    Ok(payload) => {
-                        let mut target = payload
-                            .get("target")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        target.insert("kind".to_string(), json!("uia"));
-                        target.insert("route".to_string(), json!("uia"));
-                        let target_id = target
-                            .get("targetId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("uia:{}", trace_id()));
-                        target.insert("targetId".to_string(), json!(target_id));
+                match find_uia(&query, timeout_ms).and_then(prepare_uia_target) {
+                    Ok((payload, target_id, target)) => {
                         self.set_target(target_id.clone(), target.clone());
 
                         let mut data = JsonObject::new();
@@ -2554,6 +2565,27 @@ mod tests {
         assert_eq!(result["evidence"]["degradedReason"], "visual_target_id_missing");
         assert_eq!(result["evidence"]["dispatched"], false);
         assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn uia_resolution_rejects_invalid_target_ids_without_creating_a_substitute() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let args = json!({"kind":"uia", "query":{"name":"fixture"}});
+        for target in [Value::Null, json!({}), json!({"targetId":2}), json!({"targetId":""}),
+            json!({"targetId":"  "}), json!({"targetId":" padded"})] {
+            let result = runtime.target_resolve_with_uia_provider(
+                &tool, crate::result::now_ms(), args.as_object().unwrap(), |_, _| {
+                    Ok(json!({"route":"uia", "target":target, "dispatched":false, "verified":false})
+                        .as_object().unwrap().clone())
+                },
+            );
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            assert_eq!(result["evidence"]["degradedReason"], "uia_target_id_missing");
+            assert_eq!(result["evidence"]["targetStored"], false);
+            assert_eq!(result["evidence"]["timeoutScope"], "uia_search");
+            assert!(runtime.state.read().unwrap().targets.is_empty());
+        }
     }
 
     #[test]
