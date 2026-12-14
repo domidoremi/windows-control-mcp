@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.152`。
+Cargo ワークスペースのバージョン `0.10.154`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -89,6 +89,7 @@ args = []
 | `dispatchStage=before_dispatch` | 最小化ポリシーでバックグラウンド送信を止めた場合や復元後の確認に失敗した場合、送信試行は 0 回で `captureAttempted=false` です。すでに復元されている場合があるため `minimizedWakeApplied` を確認します。 |
 | `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
+| `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
@@ -119,6 +120,8 @@ args = []
 UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。検索時に記録された `requestedIndex` と `uiaSearchTiming` は `observe.waitFor` の結果にも含まれます。
 
 `uiaFailureStage` はルート解決、ウォーカー初期化、走査、対象の読み取りのどの段階で失敗したかを示します。検索期限に達すると `timeout` を返し、要素の有無は確定しません。検索時間には COM 初期化と対象の読み取りを含めません。実行中の同期呼び出しは中断できません。
+
+`uia_present` の待機に成功すると、返された `targetId` を `action.interact` の `auto` または `semantic` モードで使用できます。UIA が無効な ID を返した場合、待機または `target.resolve` は `uia_target_id_missing` を報告し、対象を保存しません。
 
 文字・テンプレートの待機では各取得の前後に同じウィンドウかを確認します。対象を見失うと `target_not_found` と `conditionVerified=false` を返し、`text_absent` や `image_absent` も成立しません。
 

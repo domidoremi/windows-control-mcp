@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.152`.
+Cargo workspace version: `0.10.154`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -89,6 +89,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `dispatchStage=before_dispatch` | If minimized-window policy blocks a background message or the wake check fails, the dispatch attempt count is zero and `captureAttempted=false`. Check `minimizedWakeApplied` because the window may already be restored. |
 | `verification.reason` | After a successful baseline capture, background messages with `dispatched=null` skip comparison and report `action_dispatch_partial_or_unconfirmed`. Some messages may already be queued. Check the target before retrying. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
+| `uiaFailureStage`, `uiaSearchTiming` | Isolated replies and `lastOperation` retain search failure stage and timing. `workerForegroundPreserved` and `workerCursorPreserved` record worker observations separately from the host. A failed post-search identity check removes the target from the reply. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
 | `frame_changed` | `frame_changed` checks the top-level handle, thread and process before and after each capture against the original target. A missing or different target stops the wait with `target_not_found`. `visualTargetIdentityPhase` identifies the failed check. Earlier comparisons remain in `visualChangeObservedDuringWait`. |
 | `visualChangeObservedDuringWait` | For `frame_changed`, any valid comparison that detects a change sets this to `true`, even if the frame returns to baseline or the wait times out. It is `false` if all valid comparisons found no change and `null` if none were possible. Check `conditionVerified` for a match before the deadline. |
@@ -119,6 +120,8 @@ Use `observe.waitFor` for text, template, UIA or window conditions. For repeated
 UIA searches return `captureRoute=none`, `minimizedWakeAttempted=false`, `dispatched=false`, `visualChangeObserved=null` and `verified=false`. When available, `observe.waitFor` includes `requestedIndex` and `uiaSearchTiming` for the sampled search.
 
 `uiaFailureStage` identifies failures during root resolution, walker initialization, traversal or target readback. A search that reaches its deadline returns `timeout` and cannot confirm presence or absence. The budget excludes COM initialization and target readback. It cannot interrupt synchronous calls.
+
+A successful `uia_present` wait returns a `targetId` usable by `action.interact` in `auto` or `semantic` mode. If UIA returns an unusable ID, the wait or `target.resolve` reports `uia_target_id_missing` and stores no target.
 
 Text and template waits check the same window identity before and after each capture. A lost target stops the wait with `target_not_found` and `conditionVerified=false`, even for `text_absent` and `image_absent`.
 

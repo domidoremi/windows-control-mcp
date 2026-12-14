@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.152`。
+Cargo 工作区版本：`0.10.154`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -89,6 +89,7 @@ args = []
 | `dispatchStage=before_dispatch` | 最小化策略阻止后台消息或唤醒检查失败时，派发尝试次数为零，`captureAttempted=false`。窗口可能已恢复，需查看 `minimizedWakeApplied`。 |
 | `verification.reason` | 后台消息已取得基线帧，派发结果为 `null` 时，跳过比较并返回 `action_dispatch_partial_or_unconfirmed`。部分消息可能已入队，重试前先检查目标。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
+| `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
 | `frame_changed` | `frame_changed` 在每次采集前后与基线目标核对顶层窗口句柄、线程和进程。无法读取或不匹配时，等待以 `target_not_found` 结束，`visualTargetIdentityPhase` 标明失效阶段，`visualChangeObservedDuringWait` 保留此前有效比较的结果。 |
 | `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
@@ -119,6 +120,8 @@ args = []
 UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。提供方有记录时，`observe.waitFor` 会返回本次查询的索引 `requestedIndex` 和耗时 `uiaSearchTiming`。
 
 `uiaFailureStage` 标明根节点解析、遍历器初始化、遍历或目标读回的失败阶段。搜索达到截止时间时返回 `timeout`，不能据此确认控件存在或缺失。搜索预算不含 COM 初始化和目标读回，无法中断进行中的同步调用。
+
+`uia_present` 等待成功后，可将 `targetId` 传给 `action.interact` 的 `auto` 或 `semantic` 模式。UIA 返回无效 ID 时，等待或 `target.resolve` 报告 `uia_target_id_missing`，不缓存该目标。
 
 文字和模板等待在每次截图前后核对同一窗口的身份。目标失效时返回 `target_not_found` 和 `conditionVerified=false`，即使等待的是 `text_absent` 或 `image_absent` 也不会判定内容消失。
 
