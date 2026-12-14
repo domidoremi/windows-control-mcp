@@ -97,6 +97,18 @@ fn owned_wake_boundary_confirmed(wake: &BackgroundWakeOutcome) -> bool {
         && wake.cursor_preserved != Some(false)
 }
 
+fn require_owned_wake_boundary(wake: &BackgroundWakeOutcome) -> Result<(), ProviderError> {
+    if owned_wake_boundary_confirmed(wake) {
+        return Ok(());
+    }
+    Err(ProviderError::new(
+        "provider_unavailable",
+        "Owned wake could not confirm target identity or restored placement, or observed a foreground or cursor change. Capture was not attempted.",
+        json!({"backgroundSafe":false, "degradedReason":"minimized_wake_failed"})
+            .as_object().cloned().unwrap_or_default(),
+    ))
+}
+
 struct IoCommand {
     request: WireRequest,
     reply: mpsc::SyncSender<Result<WireReply, String>>,
@@ -657,7 +669,7 @@ fn finish_worker_reply(
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
         "postWakeWindowIdentityVerified", "wakeCapturePolicy", "wakeCaptureAdmitted",
         "ownedWakeDesktopChecks",
@@ -1235,12 +1247,16 @@ fn execute_native(
     }
 }
 
+fn owned_visual_target(target: &OwnedWindow, hwnd: HWND) -> VisualTarget {
+    (hwnd, TargetIdentity { thread: target.thread_id, process: target.process_id })
+}
+
 fn request_owned_wake(
     target: &OwnedWindow, hwnd: HWND, lease: Instant,
     restore: impl FnOnce(VisualTarget) -> BackgroundWakeOutcome,
 ) -> Result<BackgroundWakeOutcome, ProviderError> {
     check_owned_capture_lease(lease)?;
-    Ok(restore((hwnd, TargetIdentity { thread: target.thread_id, process: target.process_id })))
+    Ok(restore(owned_visual_target(target, hwnd)))
 }
 
 fn execute_owned_capture(
@@ -1268,24 +1284,11 @@ fn execute_owned_capture(
         if owned_wake {
             admitted = Some(false);
             owned_desktop.check(&mut desktop_checks, "beforeWake")?;
-            let outcome = request_owned_wake(target, hwnd, lease, crate::providers::window::wake_owned_target)?;
-            let boundary_confirmed = owned_wake_boundary_confirmed(&outcome);
-            let applied = outcome.applied;
-            wake = Some(outcome);
-            if !boundary_confirmed {
-                return Err(ProviderError::new(
-                    "provider_unavailable",
-                    "Owned wake could not confirm target identity or restored placement, or observed a foreground or cursor change. Capture was not attempted.",
-                    json!({
-                        "backgroundSafe":false,
-                        "degradedReason":"minimized_wake_failed",
-                    })
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-                ));
-            }
-            if applied {
+            let outcome = wake.insert(request_owned_wake(
+                target, hwnd, lease, crate::providers::window::wake_owned_target,
+            )?);
+            require_owned_wake_boundary(outcome)?;
+            if outcome.applied {
                 thread::sleep(
                     Duration::from_millis(50).min(lease.saturating_duration_since(Instant::now())),
                 );
@@ -1293,13 +1296,15 @@ fn execute_owned_capture(
             let identity = verify_window(target, job).and_then(|current| same_window(hwnd, current));
             post_wake_identity = Some(identity.is_ok());
             identity?;
+            check_owned_capture_lease(lease)?;
+            owned_desktop.check(&mut desktop_checks, "beforeCapture")?;
+            if outcome.applied {
+                crate::providers::window::recheck_wake_target(outcome, owned_visual_target(target, hwnd), before);
+                require_owned_wake_boundary(outcome)?;
+            }
         }
         check_owned_capture_lease(lease)?;
-        if owned_wake {
-            owned_desktop.check(&mut desktop_checks, "beforeCapture")?;
-            check_owned_capture_lease(lease)?;
-            admitted = Some(true);
-        }
+        admitted = owned_wake.then_some(true);
         capture_attempted = true;
         let frame = crate::providers::screenshot::capture_checked_frame(
             &target.hash,
@@ -1864,6 +1869,7 @@ mod tests {
                 "sessionObservationReason": "worker_sample",
                 "windowMinimizedBefore": true, "windowMinimizedAfter": false,
                 "windowStateChanged": true, "minimizedWakeApplied": true,
+                "wakeSettledZOrder": {"atBottom":true,"aboveShell":null,"boundary":"absolute_bottom"},
                 "visualChangeObserved": null, "verified": true, "pngBase64": "worker-only",
             }).as_object().unwrap().clone();
             native.extend(json!({
@@ -1906,7 +1912,7 @@ mod tests {
                 "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed", "wgcFrameTiming",
                 "printWindowWorker",
                 "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
-                "minimizedWakeApplied", "visualChangeObserved",
+                "minimizedWakeApplied", "visualChangeObserved", "wakeSettledZOrder",
                 "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
             ] {
                 assert_eq!(data.get(key), native.get(key), "{key}: {code:?}");
@@ -2189,6 +2195,37 @@ mod tests {
             assert_eq!(error.payload["windowMinimizedAfter"], Value::Null);
             for key in ["minimizedWakeAttempted", "zOrderLowered", "captureAttempted", "dispatched", "backgroundSafe"] {
                 assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_wake_settling_rejects_placement_loss_and_reminimization_before_capture() {
+        for (minimized, bottom, admitted) in [
+            (true, Some(true), false), (false, Some(false), false),
+            (false, None, false), (false, Some(true), true),
+        ] {
+            let wake = BackgroundWakeOutcome {
+                identity_phase: crate::providers::window::WakeIdentityPhase::AfterSettle,
+                settled_z_order: (bottom, None), still_minimized: minimized,
+                foreground_preserved: None, ..successful_wake()
+            };
+            let admission = require_owned_wake_boundary(&wake);
+            assert_eq!(admission.is_ok(), admitted);
+            assert!(!wake.safe_to_continue());
+            if admitted { continue; }
+            let failed = finish_owned_capture(
+                Err(admission.unwrap_err()), MinimizedStrategy::BackgroundWake,
+                Some(true), Some(minimized), SessionObservation::default(), Some(wake), false,
+            ).unwrap_err();
+            let last = last_operation(&failed.payload, Some(&failed.code));
+            for data in [&failed.payload, &last] {
+                assert_eq!(data["wakeZOrderBoundary"], "absolute_bottom");
+                assert_eq!(data["wakeSettledZOrder"]["atBottom"], json!(bottom));
+                assert_eq!(data["minimizedWakeApplied"], true);
+                assert_eq!(data["windowStateChanged"], !minimized);
+                assert_eq!(data["captureAttempted"], false);
+                assert_eq!(data["dispatched"], false);
             }
         }
     }

@@ -42,14 +42,19 @@ pub(crate) struct SessionObservation {
 
 impl SessionObservation {
     #[cfg(windows)]
+    fn combined(first: Option<bool>, last: Option<bool>) -> Option<bool> {
+        match (first, last) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn attach_with_prior(self, payload: &mut JsonObject, route_safe: bool) {
         let preserved = |key: &str, outer: Option<bool>| match payload.get(key) {
             None => outer,
-            Some(inner) => match (inner.as_bool(), outer) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
+            Some(inner) => Self::combined(inner.as_bool(), outer),
         };
         Self {
             foreground_preserved: preserved("foregroundPreserved", self.foreground_preserved),
@@ -105,7 +110,7 @@ pub struct BackgroundWakeOutcome {
     pub z_order_at_bottom: Option<bool>,
     /// The target is directly above the actual Shell bottom in both neighbor readbacks.
     pub z_order_above_shell: Option<bool>,
-    /// Shared-desktop readback after settling, in the same order as the two initial samples.
+    /// Readback after settling, in the same order as the two initial samples.
     pub settled_z_order: (Option<bool>, Option<bool>),
     pub error: Option<String>,
 }
@@ -499,12 +504,7 @@ mod imp {
         // Owned desktops have a separate lease-bounded wait and job identity check.
         if shared && result.applied && result.safe_to_continue() && let Some(expected) = expected {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            let still_minimized = minimized();
-            let boundary = non_topmost_bottom_snapshot(hwnd);
-            check_settled_target(
-                &mut result, expected, identity(), still_minimized, boundary,
-                SessionSnapshot::capture().observation_since(before),
-            );
+            recheck_wake_target(&mut result, (hwnd, expected), before);
         }
         (expected.map(|owner| (hwnd, owner)), result)
     }
@@ -565,14 +565,25 @@ mod imp {
         result
     }
 
+    pub(crate) fn recheck_wake_target(
+        result: &mut BackgroundWakeOutcome, (hwnd, owner): VisualTarget, before: SessionSnapshot,
+    ) {
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let boundary = non_topmost_bottom_snapshot(hwnd);
+        check_settled_target(
+            result, owner, TargetIdentity::capture(hwnd), minimized, boundary,
+            SessionSnapshot::capture().observation_since(before),
+        );
+    }
+
     fn check_settled_target(
         result: &mut BackgroundWakeOutcome, expected: TargetIdentity,
         observed: Option<TargetIdentity>, minimized: bool, boundary: (Option<bool>, Option<bool>),
         session: SessionObservation,
     ) {
-        // Only a confirmed, session-preserving restore reaches this second sample.
-        result.foreground_preserved = session.foreground_preserved;
-        result.cursor_preserved = session.cursor_preserved;
+        // A later matching endpoint cannot fill a gap in the initial owned-desktop sample.
+        result.foreground_preserved = SessionObservation::combined(result.foreground_preserved, session.foreground_preserved);
+        result.cursor_preserved = SessionObservation::combined(result.cursor_preserved, session.cursor_preserved);
         result.identity_phase = WakeIdentityPhase::AfterSettle;
         result.identity_matched = observed.map(|current| current == expected);
         if result.identity_matched != Some(true) {
@@ -1082,6 +1093,8 @@ mod imp {
                 let mut first = JsonObject::new();
                 wake.attach(&mut first);
                 assert!(!first.contains_key("wakeSettledZOrder"));
+                wake.foreground_preserved = Some(true);
+                wake.cursor_preserved = Some(true);
                 check_settled_target(&mut wake, OWNER, Some(OWNER), false, boundary, SessionObservation {
                     foreground_preserved: Some(true), cursor_preserved: Some(true),
                 });
@@ -1094,6 +1107,21 @@ mod imp {
                 }));
                 assert_eq!(wake.safe_to_continue(), label != "unconfirmed");
                 assert_eq!(receipt.contains_key("wakeError"), label == "unconfirmed");
+            }
+        }
+
+        #[test]
+        fn settling_preserves_gaps_and_records_later_session_changes() {
+            for last in [None, Some(true), Some(false)] {
+                let mut minimized = [true, false].into_iter();
+                let mut wake = restore_checked(Some(OWNER), || Some(OWNER), || minimized.next().unwrap(),
+                    || (), || Ok(()), || (Some(true), None));
+                check_settled_target(&mut wake, OWNER, Some(OWNER), false, (Some(true), None), SessionObservation {
+                    foreground_preserved: last, cursor_preserved: last,
+                });
+                assert_eq!(wake.foreground_preserved, last.filter(|v| !v));
+                assert_eq!(wake.cursor_preserved, last.filter(|v| !v));
+                assert!(!wake.safe_to_continue());
             }
         }
 
@@ -1172,7 +1200,7 @@ mod imp {
 #[cfg(windows)]
 pub(crate) use imp::{
     FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash, wake_interaction_target,
-    wake_owned_target, wake_shared_window_background,
+    recheck_wake_target, wake_owned_target, wake_shared_window_background,
 };
 
 #[cfg(windows)]

@@ -225,7 +225,7 @@ mod windows_test {
             "dispatchPrimitiveAcknowledgements", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
             "workerBackgroundSafe", "minimizedStrategy", "minimizedWakeAttempted", "minimizedWakeApplied",
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-            "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+            "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
             "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
             "postWakeWindowIdentityVerified", "degradedReason",
             "sessionObservationReason", "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
@@ -2075,6 +2075,10 @@ mod windows_test {
         assert_eq!(wake_data["wakeZOrderAtBottom"], json!(true));
         assert_eq!(wake_data["wakeZOrderAboveShell"], Value::Null);
         assert_eq!(wake_data["wakeZOrderBoundary"], json!("absolute_bottom"));
+        assert_eq!(wake_data["wakeTargetIdentityPhase"], "after_settle");
+        assert_eq!(wake_data["wakeSettledZOrder"], json!({
+            "atBottom":true, "aboveShell":null, "boundary":"absolute_bottom",
+        }));
         assert_eq!(
             wake_data["wakeZOrderObservationScope"],
             json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot")
@@ -2141,6 +2145,7 @@ mod windows_test {
             "wakeZOrderAtBottom",
             "wakeZOrderAboveShell",
             "wakeZOrderBoundary",
+            "wakeSettledZOrder",
             "wakeZOrderObservationScope",
             "wakeForegroundPreserved",
             "wakeCursorPreserved",
@@ -2726,6 +2731,7 @@ mod windows_test {
             "wakeZOrderAtBottom":wake_data["wakeZOrderAtBottom"],
             "wakeZOrderAboveShell":wake_data["wakeZOrderAboveShell"],
             "wakeZOrderBoundary":wake_data["wakeZOrderBoundary"],
+            "wakeSettledZOrder":wake_data["wakeSettledZOrder"],
             "wakeZOrderObservationScope":wake_data["wakeZOrderObservationScope"],
             "zOrderBottomReadbackExpectedResultVerified":wake_bottom_readback == hwnd
                 && wake_info.dwExStyle.0 & WS_EX_TOPMOST.0 == 0,
