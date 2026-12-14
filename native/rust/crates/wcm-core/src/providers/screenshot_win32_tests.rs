@@ -1664,7 +1664,7 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
 fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
     let captured = json!({
         "route":"wgc-d3d11", "captureOutputCompleted":true, "captureOutputDelivered":true,
-        "path":"controlled.png", "captureReliable":true, "backgroundSafe":true,
+        "path":"controlled.png", "captureReliable":true, "backgroundSafe":true, "pngSha256":"internal",
     }).as_object().unwrap().clone();
     let (ok, state) = check_file_sample(Ok(captured.clone()), Some(false), &|| Some(true));
     assert_eq!(ok.unwrap(), captured);
@@ -1680,6 +1680,7 @@ fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
             Some(controlled_applied_wake()),
         ).unwrap_err().payload;
         assert_eq!(receipt["visualTargetIdentityPhase"], "after_capture");
+        assert!(!receipt.contains_key("pngSha256"));
         assert_eq!(receipt["degradedReason"], "visual_target_identity_changed");
         assert_eq!(receipt["minimizedWakeApplied"], true);
         assert_eq!(receipt["foregroundPreserved"], true);
@@ -2347,7 +2348,9 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     assert_eq!(outcome.route, "wgc-d3d11");
     assert_eq!(outcome.capture_progress["wgcCursorSettingAcknowledged"], json!(true));
     assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));
-    let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
+    let png = fs::read(&output.0).unwrap();
+    assert_eq!(outcome.png_sha256, format!("{:x}", Sha256::digest(&png)));
+    let image = crate::providers::vision::decode_png_bytes(&png).unwrap();
     assert_eq!(image.rgba, frame.rgba);
 }
 

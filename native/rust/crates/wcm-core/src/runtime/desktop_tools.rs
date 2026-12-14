@@ -4,6 +4,7 @@ use std::io::Read;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::providers::capture_budget::MAX_PNG_BYTES;
 use crate::providers::{ProviderError, clipboard, dom, input, screenshot, window};
@@ -30,6 +31,7 @@ fn prepare_screenshot_pixels<R: Read>(
     open: impl FnOnce() -> std::io::Result<R>,
 ) -> Result<JsonObject, ProviderError> {
     // Called only after the provider reported a completed PNG output.
+    let digest = payload.remove("pngSha256");
     payload.insert("captureOutputCompleted".to_string(), json!(true));
     payload.insert("pngReadAttempted".to_string(), json!(include_pixels));
     payload.insert("pngReadCompleted".to_string(), json!(false));
@@ -65,6 +67,11 @@ fn prepare_screenshot_pixels<R: Read>(
             "provider_unavailable",
             "inline_png_size_mismatch",
             format!("Could not confirm the saved PNG size after reading {} bytes.", bytes.len()),
+        ),
+        Ok(_) if digest.as_ref().and_then(Value::as_str) != Some(format!("{:x}", Sha256::digest(&bytes)).as_str()) => (
+            "provider_unavailable",
+            "inline_png_content_mismatch",
+            "Could not match the inline PNG to the bytes written by the capture provider.".into(),
         ),
         Ok(_) => {
             payload.insert("pngReadCompleted".to_string(), json!(true));
@@ -1083,6 +1090,7 @@ mod tests {
             writer.finish().unwrap();
         }
         payload.insert("bytes".into(), json!(png.len()));
+        payload.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(&png))));
         let payload = prepare_screenshot_pixels(payload, true, png.len(), || Ok(png.as_slice())).unwrap();
         let evidence = window_capture_evidence(&payload);
         assert_eq!(evidence["windowState"], json!("minimized"));
@@ -1112,6 +1120,7 @@ mod tests {
         std::fs::write(&path, &png_bytes).unwrap();
         let mut captured = captured_png_payload("print-window");
         captured.insert("bytes".into(), json!(png_bytes.len()));
+        captured.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(&png_bytes))));
         let result = prepare_screenshot_pixels(captured, true, png_bytes.len(), || File::open(&path));
         std::fs::remove_file(&path).unwrap();
         let payload = result.unwrap();
@@ -1128,6 +1137,7 @@ mod tests {
             png_bytes,
         );
         assert!(!payload.contains_key("pixelsDelivered"));
+        assert!(!payload.contains_key("pngSha256"));
 
         let evidence = window_capture_evidence(&payload);
         for key in PNG_EVIDENCE_FIELDS {
@@ -1158,13 +1168,16 @@ mod tests {
     fn screenshot_inline_pixels_disabled_does_not_open_the_file() {
         let opened = std::cell::Cell::new(false);
         let missing = std::env::temp_dir().join(format!("wcm-inline-missing-{}.png", trace_id()));
+        let mut captured = captured_png_payload("dom");
+        captured.insert("pngSha256".into(), json!("internal"));
         let payload = prepare_screenshot_pixels(
-            captured_png_payload("dom"), false, 4, || {
+            captured, false, 4, || {
                 opened.set(true);
                 File::open(&missing)
             },
         ).unwrap();
         assert!(!opened.get());
+        assert!(!payload.contains_key("pngSha256"));
         assert_eq!(payload["captureOutputCompleted"], json!(true));
         assert_eq!(payload["pngReadAttempted"], json!(false));
         assert_eq!(payload["pngReadCompleted"], json!(false));
@@ -1172,6 +1185,29 @@ mod tests {
         assert_eq!(payload["pngInlinePrepared"], json!(false));
         assert_eq!(payload["pngReadError"], Value::Null);
         assert!(!payload.contains_key("pngBase64"));
+    }
+
+    #[test]
+    fn screenshot_inline_pixels_rejects_same_size_replacement_or_missing_digest() {
+        for route in ["wgc-d3d11", "print-window", "dom"] {
+            for digest in [None, Some(Value::Null), Some(json!(format!("{:x}", Sha256::digest(b"abcd"))))] {
+                let mut captured = captured_png_payload(route);
+                captured.insert("bytes".into(), json!(4));
+                if let Some(digest) = digest {
+                    captured.insert("pngSha256".into(), digest);
+                }
+                let error = prepare_screenshot_pixels(captured, true, 4, || Ok(&b"abce"[..])).unwrap_err();
+                assert_eq!(error.code, "provider_unavailable");
+                assert_eq!(error.payload["ok"], false);
+                assert_eq!(error.payload["pngReadFailureReason"], "inline_png_content_mismatch");
+                assert_eq!(error.payload["pngBytesRead"], error.payload["bytes"]);
+                assert_eq!(error.payload["captureOutputCompleted"], true);
+                assert_eq!(error.payload["captureOutputDelivered"], false);
+                assert_eq!(error.payload["pngInlinePrepared"], false);
+                assert!(!error.payload.contains_key("pngBase64"));
+                assert!(!error.payload.contains_key("pngSha256"));
+            }
+        }
     }
 
     #[test]

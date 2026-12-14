@@ -122,10 +122,11 @@ pub(crate) fn copy_native_capture_evidence(
 #[cfg(windows)]
 mod imp {
     use std::fs::{self, File};
-    use std::io::BufWriter;
+    use std::io::{BufWriter, Write};
     use std::path::Path;
 
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
@@ -271,14 +272,32 @@ mod imp {
         payload.insert("printWindowResampled".to_string(), json!(source != output));
     }
 
-    fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), ProviderError> {
+    struct PngWriter {
+        file: File,
+        digest: Sha256,
+    }
+
+    impl Write for PngWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let written = self.file.write(bytes)?;
+            self.digest.update(&bytes[..written]);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| ProviderError::unavailable(format!("create_dir_all failed: {e}")))?;
         }
         let file = File::create(path)
             .map_err(|e| ProviderError::unavailable(format!("create PNG failed: {e}")))?;
-        let writer = BufWriter::new(file);
+        let mut output = PngWriter { file, digest: Sha256::new() };
+        let writer = BufWriter::new(&mut output);
         let mut encoder = png::Encoder::new(writer, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -290,10 +309,11 @@ mod imp {
             .map_err(|e| ProviderError::unavailable(format!("PNG write failed: {e}")))?;
         png_writer.finish()
             .map_err(|e| ProviderError::unavailable(format!("PNG finish failed: {e}")))?;
-        Ok(())
+        Ok(format!("{:x}", output.digest.finalize()))
     }
 
     struct CaptureOutcome {
+        png_sha256: String,
         route: &'static str,
         method: &'static str,
         reliable: bool,
@@ -1155,7 +1175,7 @@ mod imp {
             }
         }
 
-        fn write(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), ProviderError> {
+        fn write(&self, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
             self.check("before_output")?;
             write_rgba_png(self.path, width, height, rgba).map_err(|mut error| {
                 error.payload.insert("captureStage".into(), json!("output_write"));
@@ -1222,7 +1242,7 @@ mod imp {
                         progress.insert("allBlackFrame".to_string(), json!(all_black));
                         progress
                     };
-                    output.write(frame.width, frame.height, &frame.rgba)
+                    let png_sha256 = output.write(frame.width, frame.height, &frame.rgba)
                         .map_err(|mut err| {
                             err.payload.extend(frame_evidence(false));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
@@ -1232,6 +1252,7 @@ mod imp {
                             err
                         })?;
                     return Ok(CaptureOutcome {
+                        png_sha256,
                         route: "wgc-d3d11",
                         method: "wgc-d3d11-capture",
                         reliable: !all_black,
@@ -1287,7 +1308,7 @@ mod imp {
         output: &FileCaptureOutput<'_>, frame: PrintWindowFrame, wgc_returned_black: bool,
         wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
     ) -> Result<CaptureOutcome, ProviderError> {
-        output.write(frame.bounds.width, frame.bounds.height, &frame.rgba)
+        let png_sha256 = output.write(frame.bounds.width, frame.bounds.height, &frame.rgba)
             .map_err(|mut error| {
                 error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
                 error.payload.insert("route".to_string(), json!("print-window"));
@@ -1312,6 +1333,7 @@ mod imp {
             "wgc_unavailable_used_print_window"
         };
         Ok(CaptureOutcome {
+            png_sha256,
             route: "print-window",
             method: "print-window-render-full-content",
             reliable: !frame.all_black,
@@ -1372,7 +1394,10 @@ mod imp {
             return (result, minimized);
         }
         let payload = match result {
-            Ok(payload) => payload,
+            Ok(mut payload) => {
+                payload.remove("pngSha256");
+                payload
+            }
             Err(mut error) => {
                 error.payload.insert("captureError".into(), json!({"code": error.code, "message": error.message}));
                 error.payload
@@ -1467,7 +1492,7 @@ mod imp {
 
     fn write_placeholder_png(
         output: &FileCaptureOutput<'_>, progress: &mut JsonObject, reason: &'static str,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<String, ProviderError> {
         progress.insert("allBlackFrame".to_string(), serde_json::Value::Null);
         output.write(1, 1, &[0; 4]).map_err(|mut error| {
             error.payload.extend(progress.clone());
@@ -1557,6 +1582,7 @@ mod imp {
         mark_capture_not_attempted(&mut capture_progress);
 
         let (
+            png_sha256,
             route,
             capture_method,
             capture_reliable,
@@ -1567,8 +1593,8 @@ mod imp {
             degraded_reason,
             intrusive_fallback_required,
         ) = if minimized {
-            write_placeholder_png(output, &mut capture_progress, "minimized_no_frame").map_err(retain_state)?;
             (
+                write_placeholder_png(output, &mut capture_progress, "minimized_no_frame").map_err(retain_state)?,
                 "none",
                 "minimized-window-metadata-only",
                 false,
@@ -1580,8 +1606,8 @@ mod imp {
                 false,
             )
         } else if bounds.empty {
-            write_placeholder_png(output, &mut capture_progress, "empty_window_bounds").map_err(retain_state)?;
             (
+                write_placeholder_png(output, &mut capture_progress, "empty_window_bounds").map_err(retain_state)?,
                 "none",
                 "empty-window-bounds",
                 false,
@@ -1611,6 +1637,7 @@ mod imp {
             capture_left = outcome.left;
             capture_top = outcome.top;
             (
+                outcome.png_sha256,
                 outcome.route,
                 outcome.method,
                 outcome.reliable,
@@ -1656,6 +1683,7 @@ mod imp {
         out.insert("captureOutputCompleted".to_string(), json!(true));
         out.insert("path".to_string(), json!(output.path.display().to_string()));
         out.insert("bytes".to_string(), json!(bytes));
+        out.insert("pngSha256".into(), json!(png_sha256));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
         out.insert("left".to_string(), json!(capture_left));
@@ -1993,9 +2021,10 @@ mod imp {
                 std::process::id()
             ));
             let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
-            write_rgba_png(&tmp, 2, 2, &rgba).unwrap();
+            let digest = write_rgba_png(&tmp, 2, 2, &rgba).unwrap();
             let bytes = fs::read(&tmp).unwrap();
             let _ = fs::remove_file(&tmp);
+            assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
             assert!(bytes.len() > 24);
         }

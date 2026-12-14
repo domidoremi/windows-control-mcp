@@ -1414,6 +1414,7 @@ fn dom_screenshot_with_png_budget(
             .map_err(|error| ProviderError::unavailable(format!("Failed writing DOM screenshot: {error}")))?;
         out.insert("captureOutputCompleted".to_string(), json!(true));
         out.insert("bytes".to_string(), json!(bytes.len()));
+        out.insert("pngSha256".into(), json!(format!("{:x}", Sha256::digest(&bytes))));
         Ok::<(), ProviderError>(())
     })();
     match result {
@@ -2586,6 +2587,7 @@ mod tests {
         }
         assert_eq!(payload["capturePngByteCount"], json!(png.len()));
         assert_eq!(payload["bytes"], json!(png.len()));
+        assert_eq!(payload["pngSha256"], format!("{:x}", Sha256::digest(&png)));
         assert_eq!(payload["width"], json!(2));
         assert_eq!(payload["height"], json!(1));
         assert_eq!(payload["verified"], json!(false));
