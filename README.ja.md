@@ -92,6 +92,7 @@ args = []
 | `route`、`workerNativeRoute` | 隔離環境の応答と `lastOperation` は要求の経路とワーカーが報告した経路を分けて記録します。キューに入った撮影、検索、操作の要求に有効な応答がない場合、ワーカーの経路、送信、画面の変化は `null` となり、`backgroundSafe=false` を返します。再試行の前に対象を確認します。 |
 | `workerRequestSubmitted` | 隔離環境での撮影、検索、操作の要求は最初に管理側が受け取ります。ワーカーへの送信キューに入れた場合は `true`、入れなかった場合は `false` です。管理側から応答がない場合は `null` です。キューに入っても操作が成功するとは限りません。 |
 | `workerReady` | `startWorker` はプロセスの作成と Windows ジョブへの割り当てを記録します。両方に成功した後でも初期化に失敗することがあります。その場合は確認済みの回数を保持し、`workerReady=false` を返します。終了処理の結果は `workerCleanup` で確認できます。 |
+| `workerInitializationVerified` | 初回起動時の `workerRequestCompleted=true` は要求に対応する応答を受け取ったことを示します。初期化の確認に成功すると `true`、拒否または不一致なら `false`、有効な応答がなければ `null` です。`workerInitializationMismatch` に一致しなかった項目名が入ります。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
