@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.132`.
+Cargo workspace version: `0.10.133`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -99,6 +99,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `windowState` | Win32 pre-capture state (`minimized`, `visible` or `hidden`). Summaries and subsequent errors retain the sample. Omitted if unavailable. Check `windowMinimizedAfter` for the final sample. |
 | `minimizedWakeAttempted`, `minimizedWakeApplied`, `windowStateChanged` | Wake attempt, observed restore and difference in minimized state between samples. |
 | `wakeForegroundPreserved`, `wakeCursorPreserved` | Compare foreground and physical cursor samples across the wake itself. On the shared desktop, either `false` or `null` blocks subsequent capture or message dispatch. Samples cannot identify the cause of a change. |
+| `wakeTargetIdentityMatched`, `wakeTargetIdentityPhase` | Record the last check of the window's thread and process during wake. A mismatch (`false`) or missing sample (`null`) blocks capture and dispatch. Losing the target during restore readback leaves `minimizedWakeApplied` unknown. Loss at `after_settle` preserves the confirmed restore and leaves the final window state unknown. Checks cannot detect reuse on the same thread or changes after the check. |
 | `captureCursorRequested`, `wgcCursorSettingAcknowledged` | `captureCursor` applies only to WGC. OCR, template matching and frame waits request cursor exclusion. The setter reports `true` on success, `false` with `wgcCursorSettingError` on failure, and `null` if skipped. Check the final route and cursor pixels separately. |
 | `wgcCursorSettingFailureCount`, `lastWgcCursorSettingError` | For frame changes and fixed-window OCR or template searches, `observe.waitFor` counts failed setter calls and retains the latest error. Skipped calls do not count. Later success does not reset the count. |
 | `foregroundPreserved`, `cursorPreserved` | Top-level `observe.waitFor` fields compare the foreground window and cursor at the start and end of the call. Matching endpoints cannot rule out changes in between. |
