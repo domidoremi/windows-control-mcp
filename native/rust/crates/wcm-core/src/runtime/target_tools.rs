@@ -1587,17 +1587,9 @@ impl Runtime {
 
             if !no_op && window::is_window_minimized(window_hash) == Some(true) {
                 if minimized_strategy == "background_wake" {
-                    let safe = if let Some(wake) = window::wake_window_by_hash_background(window_hash) {
-                        let safe = wake.safe_to_continue();
-                        *wake_outcome = Some(wake);
-                        if safe {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                        safe
-                    } else {
-                        false
-                    };
-                    if !safe || window::is_window_minimized(window_hash) != Some(false) {
+                    *wake_outcome = window::wake_window_by_hash_background(window_hash);
+                    if !wake_outcome.as_ref().is_some_and(window::BackgroundWakeOutcome::safe_to_continue)
+                        || window::is_window_minimized(window_hash) != Some(false) {
                         return minimized_action_blocked(tool, started_at, minimized_strategy);
                     }
                 } else {
@@ -1928,7 +1920,7 @@ fn minimized_action_blocked(tool: &ToolDefinition, started_at: i64, strategy: &s
         evidence.insert("backgroundSafe".to_string(), json!(false));
         (
             "minimized_wake_failed",
-            "Background wake could not confirm restoration, bottom placement and unchanged foreground and cursor samples.",
+            "Background wake could not confirm target identity, restoration, bottom placement and unchanged foreground and cursor samples.",
             "Verify window state or use an application-specific API or isolated session.",
         )
     } else {
@@ -2312,13 +2304,15 @@ impl<'a> BackgroundAction<'a> {
 fn attach_interaction_window_state(
     payload: &mut JsonObject, before: Option<bool>, after: Option<bool>, wake: Option<&window::BackgroundWakeOutcome>,
 ) {
-    if let Some(wake) = wake {
+    let after = if let Some(wake) = wake {
         wake.attach(payload);
+        wake.trusted_final_sample(after)
     } else {
         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
         payload.insert("minimizedWakeApplied".to_string(), json!(false));
         payload.insert("wokeFromMinimized".to_string(), json!(before.zip(after).map(|(a, b)| a && !b)));
-    }
+        after
+    };
     // A recorded wake can be followed by another minimize or a lost final sample.
     payload.insert("windowMinimizedBefore".to_string(), json!(before));
     payload.insert("windowMinimizedAfter".to_string(), json!(after));
@@ -2928,6 +2922,7 @@ mod tests {
     #[test]
     fn interaction_window_state_keeps_wake_history_separate_from_net_change() {
         let wake = window::BackgroundWakeOutcome {
+            identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
             z_order_above_shell: None, error: Some("foreground changed".to_string()),
@@ -2959,6 +2954,7 @@ mod tests {
     fn minimized_action_blocks_preserve_wake_outcome_without_capture_or_dispatch() {
         let tool = crate::catalog::tool_by_name("action.interact").unwrap();
         let unsafe_wake = window::BackgroundWakeOutcome {
+            identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
             z_order_above_shell: None, error: Some("foreground changed".into()),
@@ -2967,10 +2963,15 @@ mod tests {
         let cursor_change = window::BackgroundWakeOutcome {
             cursor_preserved: Some(false), foreground_preserved: Some(true), error: None, ..unsafe_wake.clone()
         };
+        let owner_change = window::BackgroundWakeOutcome {
+            identity_phase: window::WakeIdentityPhase::AfterSettle, identity_matched: Some(false),
+            foreground_preserved: Some(true), error: Some("owner changed".into()), ..unsafe_wake.clone()
+        };
         for (strategy, reason, wake) in [
             ("report_only", "minimized_no_frame", None),
             ("background_wake", "minimized_wake_failed", Some(&unsafe_wake)),
             ("background_wake", "minimized_wake_failed", Some(&cursor_change)),
+            ("background_wake", "minimized_wake_failed", Some(&owner_change)),
         ] {
             let mut result = minimized_action_blocked(&tool, crate::result::now_ms(), strategy);
             assert_eq!(result["error"]["code"], "provider_unavailable");
@@ -2980,7 +2981,13 @@ mod tests {
             assert_eq!(evidence["minimizedStrategy"], strategy);
             assert_eq!(evidence["degradedReason"], reason);
             assert_eq!(evidence["minimizedWakeApplied"], wake.is_some());
-            assert_eq!(evidence["windowStateChanged"], wake.is_some());
+            if wake == Some(&owner_change) {
+                assert_eq!(evidence["windowStateChanged"], Value::Null);
+                assert_eq!(evidence["windowMinimizedAfter"], Value::Null);
+                assert_eq!(evidence["wakeTargetIdentityMatched"], false);
+            } else {
+                assert_eq!(evidence["windowStateChanged"], wake.is_some());
+            }
             assert_eq!(evidence["backgroundSafe"], wake.is_none());
             assert_eq!(evidence["foregroundPreserved"], true);
             assert_eq!(evidence["cursorPreserved"], true);

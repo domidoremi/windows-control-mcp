@@ -100,7 +100,7 @@ fn visual_query_schema() -> Value {
                 "type": "string",
                 "enum": ["report_only", "background_wake"],
                 "default": "report_only",
-                "description": "Default report_only does not wake minimized targets. Explicit background_wake permits non-activating restoration for text/OCR/image/frame-change capture only; UIA/DOM queries do not wake. Shared-desktop wake requires wakeForegroundPreserved=true and wakeCursorPreserved=true. Failures retain actual wake state, foreground/cursor observations and WGC/OCR cleanup. Wake acknowledgement does not verify minimized rendering or a new frame."
+                "description": "Default report_only does not wake minimized targets. Explicit background_wake permits non-activating restoration for text/OCR/image/frame-change capture only; UIA/DOM queries do not wake. Shared-desktop wake requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. Failures retain actual wake state, foreground/cursor observations and WGC/OCR cleanup. Wake acknowledgement does not verify minimized rendering or a new frame."
             }
         },
         "additionalProperties": true
@@ -242,7 +242,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "includeFrameDiff": { "type": "boolean", "default": false, "description": "Compare consecutive frame hashes for the same window and capture route. A route switch establishes a new baseline with visualChangeObserved=null. Recorded samples remain in evidence.frameObservation even if native event collection subsequently fails." },
                     "minimizedStrategy": {
                         "type": "string", "enum": ["report_only", "background_wake"], "default": "report_only",
-                        "description": "Only explicit background_wake with includeFrameDiff=true permits a non-activating restore for this frame. Restoration changes window state and does not guarantee a fresh frame. Inspect frameObservation for wake and session observations."
+                        "description": "Only explicit background_wake with includeFrameDiff=true permits a non-activating restore for this frame. Restoration changes window state and does not guarantee a fresh frame. Inspect frameObservation for wakeTargetIdentityMatched (thread/process) and wake and session observations."
                     },
                     "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank explicit frame target. Omit to use the session window hint." }
                 }),
@@ -546,7 +546,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only",
-                        "description": "Applies to explicit background messages. background_wake attempts to restore without activation. minimizedWakeApplied records the wake. Both wakeForegroundPreserved and wakeCursorPreserved must be true to continue. windowStateChanged compares initial and final minimized states, or is null if either sample is missing. A minimized policy block or failed wake check reports dispatchStage=before_dispatch and captureAttempted=false, even if the window was restored."
+                        "description": "Applies to explicit background messages. background_wake attempts to restore without activation. minimizedWakeApplied records the wake. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. windowStateChanged compares initial and final minimized states, or is null if either sample is missing. A minimized policy block or failed wake check reports dispatchStage=before_dispatch and captureAttempted=false, even if the window was restored."
                     },
                     "verifyVisualChange": { "type": "boolean", "default": false, "description": "Compare reliable before/after frames from the same capture route for explicit background messages. Route changes return visualChangeObserved=null. After a successful baseline, partial or unconfirmed dispatch skips comparison with verification.reason=action_dispatch_partial_or_unconfirmed. Inspect the target before retrying. Every recorded capture must report backgroundSafe=true for the action to report backgroundSafe=true. Frame differences never verify the intended action." },
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
@@ -575,7 +575,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",
-                        "description": "For Win32 captures, background_wake requests restoration without activation. Continuing requires wakeForegroundPreserved=true and wakeCursorPreserved=true. When sampled, evidence.windowState records the pre-capture state (minimized, visible or hidden). A covered window can be visible. Check windowMinimizedAfter for the final sample.",
+                        "description": "For Win32 captures, background_wake requests restoration without activation. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. When sampled, evidence.windowState records the pre-capture state (minimized, visible or hidden). A covered window can be visible. Check windowMinimizedAfter for the final sample.",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only"
                     },

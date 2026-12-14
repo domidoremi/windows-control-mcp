@@ -661,7 +661,8 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "windowStateChanged", "minimizedStrategy", "minimizedWakeAttempted",
         "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",
         "wakeZOrderAboveShell", "wakeZOrderBoundary", "wakeZOrderObservationScope",
-        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError", "postWakeWindowIdentityVerified",
+        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched", "postWakeWindowIdentityVerified",
         "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
     ] {
         if let Some(value) = payload.get(key) {

@@ -83,6 +83,7 @@ pub(crate) fn copy_capture_evidence(
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
         "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -121,7 +122,6 @@ mod imp {
     use std::fs::{self, File};
     use std::io::BufWriter;
     use std::path::Path;
-    use std::time::Duration;
 
     use serde_json::json;
     use windows::Win32::Foundation::{HWND, POINT};
@@ -144,7 +144,7 @@ mod imp {
     use crate::providers::window::{
         BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
         is_window_minimized,
-        wake_minimized_window_background, window_rect,
+        wake_shared_window_background, window_rect,
     };
     use crate::types::JsonObject;
 
@@ -1232,9 +1232,10 @@ mod imp {
         payload.entry("wokeFromMinimized".to_string()).or_insert(json!(false));
         payload.entry("minimizedWakeAttempted".to_string()).or_insert(json!(false));
         payload.entry("minimizedWakeApplied".to_string()).or_insert(json!(false));
-        if let Some(wake) = wake {
+        let minimized_after = if let Some(wake) = wake {
             wake.attach(payload);
-        }
+            wake.trusted_final_sample(minimized_after)
+        } else { minimized_after };
         // An applied wake is historical evidence; the target can change again
         // during capture. Missing final samples must not fabricate no change.
         attach_capture_window_state(
@@ -1253,13 +1254,15 @@ mod imp {
         if !minimized || strategy == MinimizedStrategy::ReportOnly {
             return Ok(minimized);
         }
-        let wake = wake_minimized_window_background(hwnd);
-        let applied = wake.applied;
-        let safe = wake.safe_to_continue();
-        *wake_outcome = Some(wake);
-        if !safe {
+        let wake = wake_outcome.insert(wake_shared_window_background(hwnd));
+        require_safe_wake(wake)?;
+        Ok(false)
+    }
+
+    fn require_safe_wake(wake: &BackgroundWakeOutcome) -> Result<(), ProviderError> {
+        if !wake.safe_to_continue() {
             let mut error = ProviderError::unavailable(
-                "Background wake could not confirm restoration, bottom placement and unchanged foreground and cursor samples.",
+                "Background wake could not confirm target identity, restoration, bottom placement and unchanged foreground and cursor samples.",
             );
             error.payload.insert("route".to_string(), json!("none"));
             error.payload.insert("captureReliable".to_string(), json!(false));
@@ -1269,11 +1272,7 @@ mod imp {
             mark_capture_not_attempted(&mut error.payload);
             return Err(error);
         }
-        if applied {
-            // Bounded settling only; the interval does not verify frame freshness.
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(unsafe { IsIconic(hwnd) }.as_bool())
+        Ok(())
     }
 
     fn write_placeholder_png(
@@ -1528,6 +1527,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Duration;
 
         include!("screenshot_win32_tests.rs");
 
@@ -1845,6 +1845,7 @@ mod imp {
 
         fn applied_file_wake() -> BackgroundWakeOutcome {
             BackgroundWakeOutcome {
+                identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
                 was_minimized: true,
                 still_minimized: false,
                 foreground_preserved: Some(true),
@@ -1854,6 +1855,37 @@ mod imp {
                 z_order_at_bottom: Some(true),
                 z_order_above_shell: None,
                 error: None,
+            }
+        }
+
+        #[test]
+        fn wake_identity_loss_blocks_file_and_memory_capture() {
+            let options = CaptureOptions {
+                minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false,
+            };
+            let observation = SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+            for matched in [None, Some(false)] {
+                let wake = BackgroundWakeOutcome {
+                    identity_phase: crate::providers::window::WakeIdentityPhase::AfterSettle,
+                    identity_matched: matched, ..applied_file_wake()
+                };
+                let error = || require_safe_wake(&wake).unwrap_err();
+                let file = finish_file_capture(Err(error()), options, Some(true), Some(false),
+                    observation, Some(wake.clone())).unwrap_err();
+                let memory = finish_memory_capture(Err(error()), options, Some(true), Some(false),
+                    observation, Some(wake)).unwrap_err();
+                for err in [file, memory] {
+                    let mut receipt = JsonObject::new();
+                    super::super::copy_capture_evidence(&err.payload, &mut receipt);
+                    assert_eq!(receipt["wakeTargetIdentityMatched"], json!(matched));
+                    assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
+                    assert_eq!(receipt["minimizedWakeApplied"], true);
+                    assert_eq!(receipt["windowMinimizedAfter"], serde_json::Value::Null);
+                    assert_eq!(receipt["windowStateChanged"], serde_json::Value::Null);
+                    for key in ["captureAttempted", "captureProduced", "captureReliable", "backgroundSafe"] {
+                        assert_eq!(err.payload[key], false, "{key}");
+                    }
+                }
             }
         }
 

@@ -625,6 +625,7 @@ fn finish_worker_reply(
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
         "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
         "postWakeWindowIdentityVerified", "wakeCapturePolicy", "wakeCaptureAdmitted",
         "ownedWakeDesktopChecks",
     ] {
@@ -676,6 +677,7 @@ pub(super) fn attach_failed_worker_capture(error: &mut ProviderError, strategy: 
             "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
             "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved", "wakeCursorPreserved",
+            "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
             "postWakeWindowIdentityVerified", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
         ] {
             error.payload.entry(key.to_string()).or_insert(Value::Null);
@@ -1193,7 +1195,7 @@ fn execute_owned_capture(
             if !boundary_confirmed {
                 return Err(ProviderError::new(
                     "provider_unavailable",
-                    "Owned background wake did not establish a restored window at the confirmed background Z-order boundary, or observed a foreground change; capture was not attempted.",
+                    "Owned wake could not confirm target identity or restored placement, or observed a foreground or cursor change. Capture was not attempted.",
                     json!({
                         "backgroundSafe":false,
                         "degradedReason":"minimized_wake_failed",
@@ -1226,7 +1228,9 @@ fn execute_owned_capture(
         )?;
         prepare_owned_capture(frame, include_pixels)
     })();
-    let minimized_after = crate::providers::window::is_window_minimized(&target.hash);
+    let minimized_after = if post_wake_identity == Some(false) { None } else {
+        crate::providers::window::is_window_minimized(&target.hash)
+    };
     let observation = SessionSnapshot::capture().observation_since(before);
     let mut result = finish_owned_capture(
         result,
@@ -1361,9 +1365,10 @@ fn finish_owned_capture(
     );
     payload.insert("wakeForegroundPreserved".to_string(), Value::Null);
     payload.insert("wakeCursorPreserved".to_string(), Value::Null);
-    if let Some(wake) = &wake {
+    let minimized_after = if let Some(wake) = &wake {
         wake.attach(payload);
-    }
+        wake.trusted_final_sample(minimized_after)
+    } else { minimized_after };
     payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
     payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
     payload.insert(
@@ -1832,6 +1837,7 @@ mod tests {
 
     fn successful_wake() -> BackgroundWakeOutcome {
         BackgroundWakeOutcome {
+            identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true,
             still_minimized: false,
             foreground_preserved: Some(true),

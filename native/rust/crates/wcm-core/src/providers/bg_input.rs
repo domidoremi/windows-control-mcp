@@ -296,7 +296,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-        GetWindowThreadProcessId, IsWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
+        IsWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR,
@@ -309,7 +309,7 @@ mod imp {
     use crate::providers::ProviderError;
     use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::dpi;
-    use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
+    use crate::providers::window::{TargetIdentity, find_window_by_hash, hash_handle_from_hwnd};
     use crate::types::JsonObject;
 
     const MK_LBUTTON: usize = 0x0001;
@@ -593,20 +593,6 @@ mod imp {
                 }
                 Err(error)
             }
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct TargetIdentity {
-        thread: u32,
-        process: u32,
-    }
-
-    impl TargetIdentity {
-        fn capture(target: HWND) -> Option<Self> {
-            let mut process = 0;
-            let thread = unsafe { GetWindowThreadProcessId(target, Some(&mut process)) };
-            (thread != 0 && process != 0).then_some(Self { thread, process })
         }
     }
 

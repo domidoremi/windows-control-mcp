@@ -2142,7 +2142,8 @@ fn retain_wait_sequence_evidence(
 
     // Keep the latest recorded wake, rather than a later capture with no wake.
     // A new failed wake must replace older success diagnostics, including missing fields.
-    let wake = if current.get("minimizedWakeAttempted") == Some(&json!(true)) {
+    let wake = if current.get("minimizedWakeAttempted") == Some(&json!(true))
+        || current.contains_key("wakeTargetIdentityPhase") {
         current
     } else {
         first
@@ -2150,6 +2151,7 @@ fn retain_wait_sequence_evidence(
     for key in [
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
         "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = wake.get(key) {
             payload.insert(key.to_string(), value.clone());
@@ -2157,7 +2159,9 @@ fn retain_wait_sequence_evidence(
             payload.remove(key);
         }
     }
-    if payload.get("minimizedWakeAttempted") == Some(&json!(true)) {
+    if wake.contains_key("wakeTargetIdentityPhase") && wake.get("minimizedWakeAttempted") != Some(&json!(true)) {
+        payload.insert("wakeObservationScope".to_string(), json!("latest_wake_preflight"));
+    } else if payload.get("minimizedWakeAttempted") == Some(&json!(true)) {
         payload.insert("wakeObservationScope".to_string(), json!("latest_recorded_wake_attempt"));
     }
 }
@@ -4560,6 +4564,7 @@ mod tests {
             window_minimized_before: Some(true), window_minimized_after: Some(false),
             minimized_strategy: screenshot::MinimizedStrategy::BackgroundWake,
             window_wake: Some(window::BackgroundWakeOutcome {
+                identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
                 was_minimized: true, still_minimized: false,
                 foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
                 z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
@@ -4815,6 +4820,27 @@ mod tests {
         retain_frame_wait_capture_evidence(Some(&baseline), &current, &mut report);
         assert_eq!(report["windowStateChanged"], json!(true));
         assert_eq!(report["windowStateChangeObserved"], json!(true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_preflight_loss_replaces_prior_identity_without_losing_history() {
+        let prior = json!({
+            "minimizedWakeAttempted":true, "minimizedWakeApplied":true,
+            "wakeTargetIdentityPhase":"after_settle", "wakeTargetIdentityMatched":true,
+        }).as_object().unwrap().clone();
+        let latest = json!({
+            "minimizedWakeAttempted":false, "minimizedWakeApplied":false,
+            "wakeTargetIdentityPhase":"before_wake", "wakeTargetIdentityMatched":null,
+            "wakeError":"missing owner",
+        }).as_object().unwrap().clone();
+        let mut result = JsonObject::new();
+        retain_frame_wait_capture_evidence(Some(&prior), &latest, &mut result);
+        assert_eq!(result["minimizedWakeApplied"], true);
+        assert_eq!(result["wakeTargetIdentityPhase"], "before_wake");
+        assert_eq!(result["wakeTargetIdentityMatched"], Value::Null);
+        assert_eq!(result["wakeObservationScope"], "latest_wake_preflight");
+        assert_eq!(result["wakeError"], "missing owner");
     }
 
     #[cfg(windows)]
