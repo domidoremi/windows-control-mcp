@@ -87,6 +87,7 @@ pub struct BackgroundWakeOutcome {
     pub was_minimized: bool,
     pub still_minimized: bool,
     pub foreground_preserved: Option<bool>,
+    pub cursor_preserved: Option<bool>,
     pub applied: bool,
     /// Acknowledgment of the lowering API, not a readback of the resulting Z-order.
     pub z_order_lowered: bool,
@@ -122,13 +123,16 @@ impl BackgroundWakeOutcome {
             json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
         );
         payload.insert("wakeForegroundPreserved".to_string(), json!(self.foreground_preserved));
+        payload.insert("wakeCursorPreserved".to_string(), json!(self.cursor_preserved));
         if let Some(error) = &self.error {
             payload.insert("wakeError".to_string(), json!(error));
         }
     }
 
     pub(crate) fn safe_to_continue(&self) -> bool {
-        self.restored_at_background_boundary() && self.foreground_preserved == Some(true)
+        self.restored_at_background_boundary()
+            && self.foreground_preserved == Some(true)
+            && self.cursor_preserved == Some(true)
     }
 
     pub(crate) fn restored_at_background_boundary(&self) -> bool {
@@ -166,7 +170,7 @@ mod imp {
     use crate::providers::{action_evidence, dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
-    use super::BackgroundWakeOutcome;
+    use super::{BackgroundWakeOutcome, SessionSnapshot};
 
     struct EnumContext<'a> {
         callback: &'a mut dyn FnMut(HWND) -> bool,
@@ -407,13 +411,15 @@ mod imp {
     /// Readback accepts the absolute bottom or its immediate actual-Shell predecessor.
     /// The non-topmost top-level snapshots do not establish continuous safety.
     pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
-        let before_fg = unsafe { GetForegroundWindow() };
+        let before = SessionSnapshot::capture();
         let was_minimized = unsafe { IsIconic(hwnd) }.as_bool();
         if !was_minimized {
+            let observation = SessionSnapshot::capture().observation_since(before);
             return BackgroundWakeOutcome {
                 was_minimized: false,
                 still_minimized: false,
-                foreground_preserved: (!before_fg.is_invalid()).then_some(true),
+                foreground_preserved: observation.foreground_preserved,
+                cursor_preserved: observation.cursor_preserved,
                 applied: false,
                 z_order_lowered: false,
                 z_order_at_bottom: None,
@@ -435,7 +441,7 @@ mod imp {
         };
         let still_minimized = unsafe { IsIconic(hwnd) }.as_bool();
         let (z_order_at_bottom, z_order_above_shell) = non_topmost_bottom_snapshot(hwnd);
-        let after_fg = unsafe { GetForegroundWindow() };
+        let observation = SessionSnapshot::capture().observation_since(before);
         let z_order_lowered = lowered.is_ok();
         let error = lowered.err().map(|err| format!("SetWindowPos(HWND_BOTTOM) failed: {err}"))
             .or_else(|| match (z_order_at_bottom, z_order_above_shell) {
@@ -449,9 +455,8 @@ mod imp {
         BackgroundWakeOutcome {
             was_minimized: true,
             still_minimized,
-            foreground_preserved: (!before_fg.is_invalid()).then_some(before_fg)
-                .zip((!after_fg.is_invalid()).then_some(after_fg))
-                .map(|(before, after)| before == after),
+            foreground_preserved: observation.foreground_preserved,
+            cursor_preserved: observation.cursor_preserved,
             applied: !still_minimized,
             z_order_lowered,
             z_order_at_bottom,
@@ -1073,7 +1078,7 @@ mod tests {
     #[test]
     fn wake_failure_retains_already_changed_window_state() {
         let wake = BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: false, z_order_at_bottom: Some(true),
             z_order_above_shell: None,
             error: Some("Z-order failure".to_string()),
@@ -1091,7 +1096,7 @@ mod tests {
     #[test]
     fn wake_requires_observed_foreground_preservation() {
         let mut wake = BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: None,
+            was_minimized: true, still_minimized: false, foreground_preserved: None, cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true), error: None,
             z_order_above_shell: None,
         };
@@ -1104,12 +1109,18 @@ mod tests {
         assert!(!wake.safe_to_continue());
         wake.foreground_preserved = Some(true);
         assert!(wake.safe_to_continue());
+        for cursor in [None, Some(false), Some(true)] {
+            wake.cursor_preserved = cursor;
+            wake.attach(&mut payload);
+            assert_eq!(payload["wakeCursorPreserved"], json!(cursor));
+            assert_eq!(wake.safe_to_continue(), cursor == Some(true));
+        }
     }
 
     #[test]
     fn wake_requires_z_order_readback_in_addition_to_api_acknowledgment() {
         let mut wake = BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: None, error: None,
             z_order_above_shell: None,
         };
@@ -1135,7 +1146,7 @@ mod tests {
     #[test]
     fn wake_keeps_absolute_miss_and_requires_confirmed_immediate_shell_boundary() {
         let mut wake = BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: Some(true),
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(false),
             z_order_above_shell: None, error: None,
         };

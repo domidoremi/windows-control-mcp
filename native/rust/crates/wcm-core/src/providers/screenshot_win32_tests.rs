@@ -1545,7 +1545,7 @@ fn controlled_wgc_frame() -> wgc::CapturedFrame {
 fn controlled_applied_wake() -> BackgroundWakeOutcome {
     BackgroundWakeOutcome {
         was_minimized: true, still_minimized: false,
-        foreground_preserved: Some(true), applied: true, z_order_lowered: true,
+        foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
         z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
     }
 }

@@ -90,9 +90,11 @@ fn verify_owned_capture_desktop(
 }
 
 /// This admits a capture route on a separately checked owned non-input desktop.
-/// It does not turn an unavailable foreground sample into proof of preservation.
+/// Unavailable worker samples do not establish user-session preservation.
 fn owned_wake_boundary_confirmed(wake: &BackgroundWakeOutcome) -> bool {
-    wake.restored_at_background_boundary() && wake.foreground_preserved != Some(false)
+    wake.restored_at_background_boundary()
+        && wake.foreground_preserved != Some(false)
+        && wake.cursor_preserved != Some(false)
 }
 
 struct IoCommand {
@@ -622,7 +624,7 @@ fn finish_worker_reply(
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "postWakeWindowIdentityVerified", "wakeCapturePolicy", "wakeCaptureAdmitted",
         "ownedWakeDesktopChecks",
     ] {
@@ -673,7 +675,7 @@ pub(super) fn attach_failed_worker_capture(error: &mut ProviderError, strategy: 
             "captureFrameDimensions", "captureFrameByteCount", "captureFrameByteBudget",
             "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
             "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
-            "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved",
+            "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved", "wakeCursorPreserved",
             "postWakeWindowIdentityVerified", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
         ] {
             error.payload.entry(key.to_string()).or_insert(Value::Null);
@@ -1357,10 +1359,8 @@ fn finish_owned_capture(
         "wakeZOrderObservationScope".to_string(),
         json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
     );
-    payload.insert(
-        "wakeForegroundPreserved".to_string(),
-        serde_json::Value::Null,
-    );
+    payload.insert("wakeForegroundPreserved".to_string(), Value::Null);
+    payload.insert("wakeCursorPreserved".to_string(), Value::Null);
     if let Some(wake) = &wake {
         wake.attach(payload);
     }
@@ -1746,7 +1746,7 @@ mod tests {
                 "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
                 "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
                 "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell",
-                "wakeForegroundPreserved", "postWakeWindowIdentityVerified", "workerBackgroundSafe",
+                "wakeForegroundPreserved", "wakeCursorPreserved", "postWakeWindowIdentityVerified", "workerBackgroundSafe",
             ] {
                 assert_eq!(error.payload.get(key), Some(&Value::Null), "{key}: {stage}");
             }
@@ -1835,6 +1835,7 @@ mod tests {
             was_minimized: true,
             still_minimized: false,
             foreground_preserved: Some(true),
+            cursor_preserved: Some(true),
             applied: true,
             z_order_lowered: true,
             z_order_at_bottom: Some(true),
@@ -1923,6 +1924,15 @@ mod tests {
         assert_eq!(failed.message, first.message);
         assert_eq!(failed.payload["queryErrors"]["ownedDesktopName"], json!(error_detail(&second)));
         assert_eq!(failed.payload["desktopIsInput"], json!(false));
+    }
+
+    #[test]
+    fn owned_wake_blocks_changed_cursor_without_treating_missing_samples_as_safe() {
+        for cursor_preserved in [Some(false), None, Some(true)] {
+            let wake = BackgroundWakeOutcome { cursor_preserved, ..successful_wake() };
+            assert_eq!(owned_wake_boundary_confirmed(&wake), cursor_preserved != Some(false));
+            assert_eq!(wake.safe_to_continue(), cursor_preserved == Some(true));
+        }
     }
 
     #[test]

@@ -2149,7 +2149,7 @@ fn retain_wait_sequence_evidence(
     };
     for key in [
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
     ] {
         if let Some(value) = wake.get(key) {
             payload.insert(key.to_string(), value.clone());
@@ -4561,7 +4561,7 @@ mod tests {
             minimized_strategy: screenshot::MinimizedStrategy::BackgroundWake,
             window_wake: Some(window::BackgroundWakeOutcome {
                 was_minimized: true, still_minimized: false,
-                foreground_preserved: Some(true), applied: true, z_order_lowered: true,
+                foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
                 z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
             }),
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
@@ -4826,7 +4826,7 @@ mod tests {
             "windowStateChanged": true, "minimizedWakeAttempted": true,
             "minimizedWakeApplied": true, "wokeFromMinimized": true,
             "zOrderLowered": true, "wakeZOrderAtBottom": true,
-            "wakeForegroundPreserved": true, "wakeError": "older diagnostic",
+            "wakeForegroundPreserved": true, "wakeCursorPreserved": true, "wakeError": "older diagnostic",
             "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
         }).as_object().cloned().unwrap();
         let current = json!({
@@ -4838,7 +4838,7 @@ mod tests {
             "windowStateChanged": null, "minimizedWakeAttempted": true,
             "minimizedWakeApplied": false, "wokeFromMinimized": false,
             "zOrderLowered": false, "wakeZOrderAtBottom": null,
-            "wakeForegroundPreserved": null, "wakeError": "latest failed wake",
+            "wakeForegroundPreserved": null, "wakeCursorPreserved": false, "wakeError": "latest failed wake",
             "foregroundPreserved": null, "cursorPreserved": false, "backgroundSafe": false,
         }).as_object().cloned().unwrap();
         let mut prior = baseline.clone();
@@ -4849,6 +4849,7 @@ mod tests {
         let error = frame_wait_capture_failure(error, Some(&baseline), Some(&prior));
         assert_eq!(error.code, "provider_unavailable");
         assert_eq!(error.message, "latest capture failed");
+        assert_eq!(error.payload["wakeCursorPreserved"], false);
         for (key, value) in &current {
             assert_eq!(error.payload["afterCapture"][key], *value, "{key}");
         }

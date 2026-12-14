@@ -1928,7 +1928,7 @@ fn minimized_action_blocked(tool: &ToolDefinition, started_at: i64, strategy: &s
         evidence.insert("backgroundSafe".to_string(), json!(false));
         (
             "minimized_wake_failed",
-            "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
+            "Background wake could not confirm restoration, bottom placement and unchanged foreground and cursor samples.",
             "Verify window state or use an application-specific API or isolated session.",
         )
     } else {
@@ -2928,7 +2928,7 @@ mod tests {
     #[test]
     fn interaction_window_state_keeps_wake_history_separate_from_net_change() {
         let wake = window::BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: Some(false),
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
             z_order_above_shell: None, error: Some("foreground changed".to_string()),
         };
@@ -2959,14 +2959,18 @@ mod tests {
     fn minimized_action_blocks_preserve_wake_outcome_without_capture_or_dispatch() {
         let tool = crate::catalog::tool_by_name("action.interact").unwrap();
         let unsafe_wake = window::BackgroundWakeOutcome {
-            was_minimized: true, still_minimized: false, foreground_preserved: Some(false),
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
             z_order_above_shell: None, error: Some("foreground changed".into()),
         };
         let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        let cursor_change = window::BackgroundWakeOutcome {
+            cursor_preserved: Some(false), foreground_preserved: Some(true), error: None, ..unsafe_wake.clone()
+        };
         for (strategy, reason, wake) in [
             ("report_only", "minimized_no_frame", None),
             ("background_wake", "minimized_wake_failed", Some(&unsafe_wake)),
+            ("background_wake", "minimized_wake_failed", Some(&cursor_change)),
         ] {
             let mut result = minimized_action_blocked(&tool, crate::result::now_ms(), strategy);
             assert_eq!(result["error"]["code"], "provider_unavailable");
@@ -2980,9 +2984,11 @@ mod tests {
             assert_eq!(evidence["backgroundSafe"], wake.is_none());
             assert_eq!(evidence["foregroundPreserved"], true);
             assert_eq!(evidence["cursorPreserved"], true);
-            if wake.is_some() {
-                assert_eq!(evidence["wakeForegroundPreserved"], false);
-                assert_eq!(evidence["wakeError"], "foreground changed");
+            if let Some(wake) = wake {
+                assert!(!wake.safe_to_continue());
+                assert_eq!(evidence["wakeForegroundPreserved"], json!(wake.foreground_preserved));
+                assert_eq!(evidence["wakeCursorPreserved"], json!(wake.cursor_preserved));
+                assert_eq!(evidence.get("wakeError").and_then(Value::as_str), wake.error.as_deref());
             }
             assert_eq!(evidence["route"], "none");
             assert_eq!(evidence["captureRoute"], "none");

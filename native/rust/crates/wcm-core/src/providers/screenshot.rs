@@ -82,7 +82,7 @@ pub(crate) fn copy_capture_evidence(
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -1259,7 +1259,7 @@ mod imp {
         *wake_outcome = Some(wake);
         if !safe {
             let mut error = ProviderError::unavailable(
-                "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
+                "Background wake could not confirm restoration, bottom placement and unchanged foreground and cursor samples.",
             );
             error.payload.insert("route".to_string(), json!("none"));
             error.payload.insert("captureReliable".to_string(), json!(false));
@@ -1848,6 +1848,7 @@ mod imp {
                 was_minimized: true,
                 still_minimized: false,
                 foreground_preserved: Some(true),
+                cursor_preserved: Some(true),
                 applied: true,
                 z_order_lowered: true,
                 z_order_at_bottom: Some(true),
