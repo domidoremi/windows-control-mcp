@@ -1597,41 +1597,10 @@ impl Runtime {
                         false
                     };
                     if !safe || window::is_window_minimized(window_hash) != Some(false) {
-                        let mut ev = JsonObject::new();
-                        ev.insert("route".to_string(), json!("none"));
-                        ev.insert("degradedReason".to_string(), json!("minimized_wake_failed"));
-                        ev.insert("backgroundSafe".to_string(), json!(false));
-                        ev.insert("dispatched".to_string(), json!(false));
-                        ev.insert("verified".to_string(), json!(false));
-                        ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                        ev.insert("nativeRuntime".to_string(), json!("rust"));
-                        return failure(
-                            tool,
-                            started_at,
-                            "provider_unavailable",
-                            "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
-                            "Verify window state or use an application-specific API or isolated session.",
-                            ev,
-                            true,
-                        );
+                        return minimized_action_blocked(tool, started_at, minimized_strategy);
                     }
                 } else {
-                    let mut ev = JsonObject::new();
-                    ev.insert("route".to_string(), json!("none"));
-                    ev.insert("degradedReason".to_string(), json!("minimized_no_frame"));
-                    ev.insert("dispatched".to_string(), json!(false));
-                    ev.insert("verified".to_string(), json!(false));
-                    ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                    ev.insert("nativeRuntime".to_string(), json!("rust"));
-                    return failure(
-                        tool,
-                        started_at,
-                        "provider_unavailable",
-                        "Target window is minimized; background action blocked under minimizedStrategy=report_only.",
-                        "Retry with minimizedStrategy='background_wake' to wake the window without activating it.",
-                        ev,
-                        true,
-                    );
+                    return minimized_action_blocked(tool, started_at, minimized_strategy);
                 }
             }
 
@@ -1764,15 +1733,7 @@ impl Runtime {
                 evidence.insert("inputPath".to_string(), json!(path));
             }
             screenshot::mark_capture_not_attempted(evidence);
-            evidence.insert("route".to_string(), json!("none"));
-            evidence.insert("dispatched".to_string(), json!(false));
-            evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
-            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-            evidence.insert("partialDispatchPossible".to_string(), json!(false));
-            evidence.insert("fallbackAttempted".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
-            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+            mark_action_blocked_before_dispatch(evidence);
         }
         result
     }
@@ -1787,15 +1748,7 @@ impl Runtime {
         let mut result = self.validation_failure(tool, started_at, message);
         if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
             evidence.insert("inputPath".to_string(), json!(input_path));
-            evidence.insert("route".to_string(), json!("none"));
-            evidence.insert("dispatched".to_string(), json!(false));
-            evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
-            evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-            evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-            evidence.insert("partialDispatchPossible".to_string(), json!(false));
-            evidence.insert("fallbackAttempted".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
-            evidence.insert("visualChangeObserved".to_string(), Value::Null);
+            mark_action_blocked_before_dispatch(evidence);
         }
         result
     }
@@ -1948,6 +1901,44 @@ impl Runtime {
             ),
         }
     }
+}
+
+fn mark_action_blocked_before_dispatch(evidence: &mut JsonObject) {
+    evidence.insert("route".to_string(), json!("none"));
+    evidence.insert("dispatched".to_string(), json!(false));
+    evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
+    evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+    evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+    evidence.insert("partialDispatchPossible".to_string(), json!(false));
+    evidence.insert("fallbackAttempted".to_string(), json!(false));
+    evidence.insert("verified".to_string(), json!(false));
+    evidence.insert("visualChangeObserved".to_string(), Value::Null);
+}
+
+#[cfg(windows)]
+fn minimized_action_blocked(tool: &ToolDefinition, started_at: i64, strategy: &str) -> JsonObject {
+    let mut evidence = JsonObject::new();
+    mark_action_blocked_before_dispatch(&mut evidence);
+    screenshot::mark_capture_not_attempted(&mut evidence);
+    let (reason, message, next_action) = if strategy == "background_wake" {
+        evidence.insert("backgroundSafe".to_string(), json!(false));
+        (
+            "minimized_wake_failed",
+            "Background wake did not establish a restored, non-activated window at the bottom of the Z-order.",
+            "Verify window state or use an application-specific API or isolated session.",
+        )
+    } else {
+        (
+            "minimized_no_frame",
+            "Target window is minimized; background action blocked under minimizedStrategy=report_only.",
+            "Use minimizedStrategy='background_wake' only if restoring the window is acceptable.",
+        )
+    };
+    evidence.insert("minimizedStrategy".to_string(), json!(strategy));
+    evidence.insert("degradedReason".to_string(), json!(reason));
+    evidence.insert("intrusiveFallbackRequired".to_string(), json!(false));
+    evidence.insert("nativeRuntime".to_string(), json!("rust"));
+    failure(tool, started_at, "provider_unavailable", message, next_action, evidence, true)
 }
 
 fn finish_legacy_action_observation(
@@ -2371,10 +2362,10 @@ fn skipped_visual_observation(
     json!({
         "method": "frame-diff-observation",
         "status": "not_performed",
-        "reason": if dispatched == Some(true) {
-            "provider_failed_after_dispatch"
-        } else {
-            "action_dispatch_failed"
+        "reason": match dispatched {
+            Some(true) => "provider_failed_after_dispatch",
+            Some(false) => "action_dispatch_failed",
+            None => "action_dispatch_partial_or_unconfirmed",
         },
         "verified": false,
         "visualChangeObserved": null,
@@ -2941,6 +2932,49 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn minimized_action_blocks_preserve_wake_outcome_without_capture_or_dispatch() {
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        let unsafe_wake = window::BackgroundWakeOutcome {
+            was_minimized: true, still_minimized: false, foreground_preserved: Some(false),
+            applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
+            z_order_above_shell: None, error: Some("foreground changed".into()),
+        };
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        for (strategy, reason, wake) in [
+            ("report_only", "minimized_no_frame", None),
+            ("background_wake", "minimized_wake_failed", Some(&unsafe_wake)),
+        ] {
+            let mut result = minimized_action_blocked(&tool, crate::result::now_ms(), strategy);
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            let evidence = result.get_mut("evidence").unwrap().as_object_mut().unwrap();
+            attach_interaction_window_state(evidence, Some(true), Some(wake.is_none()), wake);
+            attach_interaction_session(evidence, outer, false);
+            assert_eq!(evidence["minimizedStrategy"], strategy);
+            assert_eq!(evidence["degradedReason"], reason);
+            assert_eq!(evidence["minimizedWakeApplied"], wake.is_some());
+            assert_eq!(evidence["windowStateChanged"], wake.is_some());
+            assert_eq!(evidence["backgroundSafe"], wake.is_none());
+            assert_eq!(evidence["foregroundPreserved"], true);
+            assert_eq!(evidence["cursorPreserved"], true);
+            if wake.is_some() {
+                assert_eq!(evidence["wakeForegroundPreserved"], false);
+                assert_eq!(evidence["wakeError"], "foreground changed");
+            }
+            assert_eq!(evidence["route"], "none");
+            assert_eq!(evidence["captureRoute"], "none");
+            assert_eq!(evidence["dispatchStage"], "before_dispatch");
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(evidence["visualChangeObserved"], Value::Null);
+            for key in ["captureAttempted", "captureProduced", "dispatched", "partialDispatchPossible",
+                "fallbackAttempted", "intrusiveFallbackRequired", "verified"] {
+                assert_eq!(evidence[key], false, "{key}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn frame_capture_samples_constrain_background_safety_even_with_preserved_outer_endpoints() {
         let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
         let mut safe = frame(1, 1, [20, 200, 20, 255]);
@@ -3072,7 +3106,7 @@ mod tests {
         for (dispatched, reason) in [
             (Some(true), "provider_failed_after_dispatch"),
             (Some(false), "action_dispatch_failed"),
-            (None, "action_dispatch_failed"),
+            (None, "action_dispatch_partial_or_unconfirmed"),
         ] {
             let observation = skipped_visual_observation(&baseline, dispatched);
             assert_eq!(observation["status"], json!("not_performed"));
