@@ -731,18 +731,30 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"capture":before_capture,"pixels":before,"targetPixelsVerified":before.initial_marker_observed()})),
         });
+        let baseline_session = fixture_session_step("win32.screenshot.before", &before_capture);
+        let baseline_safe = baseline_session.ok;
+        steps.push(baseline_session);
         if !before.initial_marker_observed() {
             return Err("initial captured image does not contain the target marker".to_string());
+        }
+        if !baseline_safe {
+            return Err("Session preservation was not confirmed after the initial capture. Skipped the click.".to_string());
         }
 
         let t0 = Instant::now();
         let (target_id, target) = resolve_fixture_button(&mut client, &hash, INITIAL_BUTTON_NAME)?;
+        let resolve_session = fixture_session_step("uia.target.resolve", &target);
+        let resolve_safe = resolve_session.ok;
         steps.push(SmokeStep {
             name: "uia.target.resolve".to_string(),
             ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(target),
         });
+        steps.push(resolve_session);
+        if !resolve_safe {
+            return Err("Session preservation was not confirmed before Invoke. Skipped the click.".to_string());
+        }
         let t0 = Instant::now();
         let click = client.tools_call(
             "action.click",
@@ -757,6 +769,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(detail.clone()),
         });
+        steps.push(fixture_session_step("uia.action.click", &detail));
         if !acknowledged {
             return Err(format!(
                 "expected one acknowledged UIA Invoke on {target_id} in {hash}; {detail}"
@@ -783,6 +796,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"observation":observed,"expectedNameObserved":true,"conditionVerified":true})),
         });
+        steps.push(fixture_session_step("uia.expected-state", &observed));
         // Runtime throttles from the completed capture, not the request start.
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
@@ -798,6 +812,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
                 "markerTransitionVerified":verified, "comparisonSkippedReason":skipped,
                 "previousCaptureRoute":before_route, "captureRoute":after_route})),
         });
+        steps.push(fixture_session_step("win32.screenshot.after", &capture));
         if let Some(reason) = skipped {
             return Err(format!("fixture marker comparison skipped: {reason}"));
         }
@@ -880,6 +895,7 @@ fn retained_desktop_content(content: &Value) -> Value {
         "foregroundPreserved",
         "cursorPreserved",
         "sessionObservationReason",
+        "providerObservation",
         "windowMinimizedBefore",
         "windowMinimizedAfter",
         "windowStateChanged",
@@ -995,6 +1011,27 @@ fn retained_desktop_content(content: &Value) -> Value {
         retained[section] = Value::Object(selected);
     }
     retained
+}
+
+fn fixture_session_step(operation: &str, content: &Value) -> SmokeStep {
+    let preserved = |receipt: &Value| {
+        receipt["foregroundPreserved"] == true
+            && receipt["cursorPreserved"] == true
+            && receipt["backgroundSafe"] == true
+    };
+    let ok = ["data", "evidence"].iter().all(|&section| {
+        let receipt = &content[section];
+        preserved(receipt) && receipt.get("providerObservation").is_none_or(preserved)
+    });
+    SmokeStep {
+        name: format!("{operation}.session"),
+        ok,
+        duration_ms: 0,
+        detail: Some(json!({
+            "endpointChecksPassed": ok,
+            "strictSessionAcceptancePerformed": false,
+        })),
+    }
 }
 
 fn fixture_invoke_acknowledged(click: &Value, hash: &str, target_id: &str) -> bool {
@@ -1354,6 +1391,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixture_session_requires_consistent_positive_endpoint_evidence() {
+        let sample = json!({"foregroundPreserved":true,"cursorPreserved":true,"backgroundSafe":true});
+        let content = json!({"data":sample,"evidence":sample});
+        let check = |value: &Value| fixture_session_step("fixture", &retained_desktop_content(value));
+        let passed = check(&content);
+        assert!(passed.ok);
+        assert_eq!(passed.detail.unwrap()["strictSessionAcceptancePerformed"], false);
+        for section in ["data", "evidence"] {
+            let mut nested = content.clone();
+            nested[section]["providerObservation"] = sample.clone();
+            assert!(check(&nested).ok);
+            nested[section]["providerObservation"]["cursorPreserved"] = json!(false);
+            assert!(!check(&nested).ok);
+            for field in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                let mut incomplete = content.clone();
+                incomplete[section].as_object_mut().unwrap().remove(field);
+                assert!(!check(&incomplete).ok);
+                for value in [json!(false), Value::Null] {
+                    incomplete[section][field] = value;
+                    assert!(!check(&incomplete).ok, "{section}.{field}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixture_requires_one_acknowledged_invoke_on_the_resolved_button() {
         let receipt = json!({
             "route":"uia-semantic", "dispatched":true, "dispatchStage":"acknowledged",
@@ -1368,6 +1431,7 @@ mod tests {
         });
         let accepted = |value: &Value| fixture_invoke_acknowledged(value, "fixture", "uia:button");
         assert!(accepted(&click));
+        assert!(!fixture_session_step("uia.action.click", &click).ok);
         assert!(!fixture_invoke_acknowledged(&click, "other", "uia:button"));
         assert!(!fixture_invoke_acknowledged(&click, "fixture", "uia:other"));
         for (field, value) in [
