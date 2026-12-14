@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.146`。
+Cargo ワークスペースのバージョン `0.10.147`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -117,6 +117,8 @@ args = []
 `observe.waitFor` で文字、テンプレート、UIA 要素、ウィンドウに関する条件を待ちます。継続的な観測では `observe.start` でセッションを開始し、`observe.snapshot` で更新、`observe.events` で差分を取得し、最後に `observe.stop` を呼びます。`includeUiaEvents=true` で対象を購読した場合も通知後に状態を読み取ります。
 
 文字・テンプレートの待機では各取得の前後に同じウィンドウかを確認します。対象を見失うと `target_not_found` と `conditionVerified=false` を返し、`text_absent` や `image_absent` も成立しません。
+
+OCR の `ocrRecognitionAttempted` は `RecognizeAsync` の呼び出し、`ocrRecognitionCompleted` は認識結果の読み取り完了、`ocrResultDelivered` は照合処理への引き渡しを示します。画像取得に失敗すると 3 項目とも `false` です。ネイティブリソースの解放に失敗すると、読み取り済みの結果も引き渡しません。
 
 画像の待機では PNG を一度だけデコードします。待機中に `templatePath` のファイルを置き換えたり削除したりしても、同じ画像で比較を続けます。テンプレートを変更するには、新たに待機を開始します。テンプレートの読み込みやデコードに失敗すると `minimizedWakeAttempted=false`、`captureAttempted=false`、`conditionVerified=false` を返します。
 
