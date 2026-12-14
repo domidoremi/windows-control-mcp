@@ -732,14 +732,14 @@ mod imp {
     }
 
     pub(crate) fn capture_interaction_frame(hash: &str, hwnd: HWND) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_options_and_budget(hash, Some(hwnd), CaptureOptions::default(), FrameByteBudget::default())
+        capture_checked_frame(hash, hwnd, FrameByteBudget::default())
     }
 
-    pub(crate) fn capture_window_rgba_with_budget(
-        window_handle_hash: &str, frame_budget: FrameByteBudget,
+    pub(crate) fn capture_checked_frame(
+        hash: &str, hwnd: HWND, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         capture_window_rgba_with_options_and_budget(
-            window_handle_hash, None, CaptureOptions::default(), frame_budget,
+            hash, Some(hwnd), CaptureOptions::default(), frame_budget,
         )
     }
 
@@ -2111,7 +2111,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_interaction_frame, capture_window_rgba_with_budget};
+pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 

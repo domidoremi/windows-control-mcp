@@ -948,7 +948,7 @@ fn run_native_worker(
                     .ok_or_else(|| invalid("Worker command must be an object."))?,
             )?;
             let result = execute_native(command, target, hwnd, job.raw(), lease, owned_desktop);
-            post_identity = Some(verify_window(target, job.raw()));
+            post_identity = Some(verify_window(target, job.raw()).and_then(|current| same_window(hwnd, current)));
             result
         })();
         result = complete_native_operation(
@@ -1171,6 +1171,17 @@ fn verify_window(target: &OwnedWindow, job: HANDLE) -> Result<HWND, ProviderErro
     Ok(hwnd)
 }
 
+fn same_window(expected: HWND, current: HWND) -> Result<HWND, ProviderError> {
+    if current != expected {
+        return Err(ProviderError::new(
+            "stale_target",
+            "Owned window handle changed during the operation.",
+            JsonObject::new(),
+        ));
+    }
+    Ok(current)
+}
+
 fn execute_native(
     command: ControlCommand,
     target: &OwnedWindow,
@@ -1271,7 +1282,7 @@ fn execute_owned_capture(
                     Duration::from_millis(50).min(lease.saturating_duration_since(Instant::now())),
                 );
             }
-            let identity = verify_window(target, job);
+            let identity = verify_window(target, job).and_then(|current| same_window(hwnd, current));
             post_wake_identity = Some(identity.is_ok());
             identity?;
         }
@@ -1281,17 +1292,15 @@ fn execute_owned_capture(
             admitted = Some(true);
         }
         capture_attempted = true;
-        let frame = crate::providers::screenshot::capture_window_rgba_with_budget(
+        let frame = crate::providers::screenshot::capture_checked_frame(
             &target.hash,
-            crate::providers::capture_budget::FrameByteBudget::new(
-                MAX_FRAME_BYTES,
-            ),
+            hwnd,
+            crate::providers::capture_budget::FrameByteBudget::new(MAX_FRAME_BYTES),
         )?;
         prepare_owned_capture(frame, include_pixels)
     })();
-    let minimized_after = if post_wake_identity == Some(false) { None } else {
-        crate::providers::window::is_window_minimized(&target.hash)
-    };
+    let minimized_after = (post_wake_identity != Some(false))
+        .then(|| unsafe { IsIconic(hwnd) }.as_bool());
     let observation = SessionSnapshot::capture().observation_since(before);
     let mut result = finish_owned_capture(
         result,
@@ -2960,13 +2969,14 @@ mod tests {
     #[test]
     fn owned_capture_post_identity_failure_resets_baseline_and_discards_pixels() {
         let target = frame_target(1);
+        let hwnd = HWND(std::ptr::without_provenance_mut(1));
         let mut previous = VecDeque::new();
         completed_frame(
             &target,
             &mut previous,
             frame_fixture(1, 1, vec![255, 0, 0, 255]),
             false,
-            Ok(HWND::default()),
+            same_window(hwnd, hwnd),
         )
         .unwrap();
         let changed = frame_fixture(1, 1, vec![0, 255, 0, 255]);
@@ -2975,11 +2985,7 @@ mod tests {
             true,
             &mut previous,
             woken_capture(prepare_owned_capture(changed.clone(), true)),
-            Some(Err(ProviderError::new(
-                "stale_target",
-                "Controlled identity failure.",
-                JsonObject::new(),
-            ))),
+            Some(same_window(hwnd, HWND(std::ptr::without_provenance_mut(2)))),
         )
         .unwrap_err();
         assert_eq!(failed.code, "stale_target");
@@ -3017,7 +3023,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(relayed.code, "stale_target");
-        assert_eq!(relayed.message, "Controlled identity failure.");
+        assert_eq!(relayed.message, "Owned window handle changed during the operation.");
         let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
         for key in [
             "captureProduced",
