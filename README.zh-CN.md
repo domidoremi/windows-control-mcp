@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.137`。
+Cargo 工作区版本：`0.10.138`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -113,6 +113,8 @@ args = []
 画面变化等待和指定窗口的 OCR、模板等待还会分别汇总每次采样的前台和光标状态。汇总与顶层端点不一致时，查看 `providerObservation`（已有提供方记录时查看 `waitObservation`）。任一次观察到变化返回 `false`，否则缺少采样返回 `null`，全部保持才返回 `true`。
 
 用 `observe.waitFor` 等待文本、模板、UIA 控件或窗口满足条件。需要持续观察时，调用 `observe.start` 创建会话，用 `observe.snapshot` 更新快照、`observe.events` 读取增量，结束时调用 `observe.stop`。可用 `includeUiaEvents=true` 订阅指定窗口，收到信号后仍需读取状态。
+
+文字和模板等待在每次截图前后核对同一窗口的身份。目标失效时返回 `target_not_found` 和 `conditionVerified=false`，即使等待的是 `text_absent` 或 `image_absent` 也不会判定内容消失。
 
 `observe.start` 的 `ttlMs` 包含初始窗口枚举和订阅注册耗时。写入时已过期会返回 `timeout` 和 `sessionStored=false`。检查原生清理结果后，可延长有效期重试。
 
