@@ -138,12 +138,18 @@ impl IsolationSessions {
             err.payload = base;
             err
         })?;
-        let capture_strategy = match &request {
-            Request::Control {
-                command: ControlCommand::Capture { minimized_strategy, .. }, ..
-            } => Some(*minimized_strategy),
-            _ => None,
-        };
+        let control = ControlKind::from_request(&request);
+        self.submit(request, control).map_err(|mut error| {
+            if error.payload.get("requestSubmitted") == Some(&json!(false))
+                && let Some(kind) = control
+            {
+                kind.not_submitted(&mut error);
+            }
+            error
+        })
+    }
+
+    fn submit(&self, request: Request, control: Option<ControlKind>) -> Result<JsonObject, ProviderError> {
         let mut base = evidence(request.action(), request.id());
         let request_id = crate::trace_id();
         base.insert("requestId".to_string(), json!(request_id));
@@ -214,7 +220,35 @@ impl IsolationSessions {
                 payload.insert("requestCompleted".to_string(), json!(true));
                 result
             }
-            Err(error) => Err(manager_reply_failure(base, error, capture_strategy)),
+            Err(error) => Err(manager_reply_failure(base, error, control)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ControlKind {
+    Capture(MinimizedStrategy),
+    Semantic,
+}
+
+impl ControlKind {
+    fn from_request(request: &Request) -> Option<Self> {
+        match request {
+            Request::Control { command: ControlCommand::Capture { minimized_strategy, .. }, .. } => {
+                Some(Self::Capture(*minimized_strategy))
+            }
+            Request::Control { .. } => Some(Self::Semantic),
+            _ => None,
+        }
+    }
+
+    fn not_submitted(self, error: &mut ProviderError) {
+        error.payload.insert("workerRequestSubmitted".into(), json!(false));
+        error.payload.insert("workerRequestCompleted".into(), json!(false));
+        error.payload.insert("partialDispatchPossible".into(), json!(false));
+        if let Self::Capture(strategy) = self {
+            error.payload.insert("captureReliable".into(), json!(false));
+            control::attach_failed_worker_capture(error, strategy);
         }
     }
 }
@@ -222,7 +256,7 @@ impl IsolationSessions {
 fn manager_reply_failure(
     mut payload: JsonObject,
     error: mpsc::RecvTimeoutError,
-    capture_strategy: Option<MinimizedStrategy>,
+    control: Option<ControlKind>,
 ) -> ProviderError {
     payload.insert("requestCompleted".to_string(), json!(false));
     payload.insert("requestExecutionStarted".to_string(), Value::Null);
@@ -239,14 +273,20 @@ fn manager_reply_failure(
         } else {
             "provider_unavailable"
         },
-        "Isolation request completion is unknown. Inspect sessionId and lastOperation; do not replay launch.",
+        "Isolation request completion is unknown. Inspect sessionId and lastOperation. Do not replay the request automatically.",
         payload,
     );
-    if let Some(strategy) = capture_strategy {
+    if let Some(kind) = control {
         // The manager accepted this request, not necessarily the native worker.
-        failure.payload.insert("workerRequestSubmitted".to_string(), Value::Null);
-        failure.payload.insert("captureReliable".to_string(), json!(false));
-        control::attach_failed_worker_capture(&mut failure, strategy);
+        for key in ["workerRequestSubmitted", "workerReady", "workerNativeRoute",
+            "workerForegroundPreserved", "workerCursorPreserved", "workerBackgroundSafe"] {
+            failure.payload.insert(key.to_string(), Value::Null);
+        }
+        failure.payload.insert("workerRequestCompleted".into(), json!(false));
+        if let ControlKind::Capture(strategy) = kind {
+            failure.payload.insert("captureReliable".into(), json!(false));
+            control::attach_failed_worker_capture(&mut failure, strategy);
+        }
     }
     failure
 }
@@ -367,6 +407,7 @@ impl Registry {
     ) -> Result<JsonObject, ProviderError> {
         let id = request.id().map(ToString::to_string);
         let action = request.action();
+        let control = ControlKind::from_request(&request);
         // This is only an admission gate. A request admitted before its deadline
         // may still finish after the caller stops waiting; native calls are not cancelled.
         let expired = Instant::now() >= deadline;
@@ -380,17 +421,16 @@ impl Registry {
             error.payload.insert(
                 "degradedReason".to_string(), json!("isolation_request_expired_before_execution"),
             );
-            if let Request::Control {
-                command: ControlCommand::Capture { minimized_strategy, .. }, ..
-            } = &request
-            {
-                error.payload.insert("captureReliable".to_string(), json!(false));
-                control::attach_failed_worker_capture(&mut error, *minimized_strategy);
-            }
             Err(error)
         } else {
             self.handle_request(request, request_id)
         };
+        // Both matched replies and failures after worker admission carry the submission flag.
+        if let (Some(kind), Err(error)) = (control, &mut result)
+            && !error.payload.contains_key("workerRequestSubmitted")
+        {
+            kind.not_submitted(error);
+        }
         let error_code = result.as_ref().err().map(|error| error.code.clone());
         let payload = match &mut result {
             Ok(data) => data,

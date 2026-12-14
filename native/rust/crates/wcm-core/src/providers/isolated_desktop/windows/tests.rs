@@ -289,7 +289,7 @@ fn owned_manager_capture_no_reply_retains_worker_and_native_unknowns() {
         for receive_error in [mpsc::RecvTimeoutError::Timeout, mpsc::RecvTimeoutError::Disconnected] {
             let mut base = evidence("capture", Some("controlled"));
             base.insert("requestSubmitted".to_string(), json!(true));
-            let mut error = manager_reply_failure(base, receive_error, Some(strategy));
+            let mut error = manager_reply_failure(base, receive_error, Some(ControlKind::Capture(strategy)));
             assert_eq!(error.payload["requestSubmitted"], json!(true));
             assert_eq!(error.payload["requestCompleted"], json!(false));
             assert_eq!(error.payload["requestExecutionStarted"], Value::Null);
@@ -305,7 +305,8 @@ fn owned_manager_capture_no_reply_retains_worker_and_native_unknowns() {
                 "captureRoute", "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
                 "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
                 "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeForegroundPreserved",
-                "workerBackgroundSafe",
+                "workerBackgroundSafe", "workerForegroundPreserved", "workerCursorPreserved",
+                "workerReady", "workerNativeRoute",
             ] {
                 assert_eq!(error.payload.get(key), Some(&Value::Null), "{key}");
             }
@@ -326,6 +327,81 @@ fn owned_manager_capture_no_reply_retains_worker_and_native_unknowns() {
             assert!(!error.payload.contains_key("workerCleanup"));
             assert!(!error.payload.contains_key("wgcCleanup"));
         }
+    }
+}
+
+#[test]
+fn owned_manager_control_rejected_before_submission_has_no_worker_effects() {
+    let sessions = IsolationSessions::default();
+    let mut registry = Registry::default();
+    for action in ["find", "interact", "capture"] {
+        let mut args = json!({
+            "action":action, "sessionId":"missing", "windowHandleHash":"0123456789abcdef",
+        });
+        if action == "capture" {
+            args["minimizedStrategy"] = json!("background_wake");
+        }
+        let request = || Request::parse(args.as_object().unwrap()).unwrap();
+        let rejected = run(&sessions, args.clone()).unwrap_err();
+        let missing = run_queued(&mut registry, request(), action, Instant::now() + REQUEST_TIMEOUT).unwrap_err();
+        let expired = run_queued(&mut registry, request(), action, Instant::now()).unwrap_err();
+        assert_eq!(rejected.payload["requestSubmitted"], false);
+        assert_eq!(missing.payload["requestExecutionStarted"], true);
+        assert_eq!(missing.code, "target_not_found");
+        assert_eq!(expired.payload["requestExpiredBeforeExecution"], true);
+        for receipt in [&rejected.payload, &missing.payload, &expired.payload, &registry.expired_requests.back().unwrap().1] {
+            for key in ["workerRequestSubmitted", "workerRequestCompleted", "dispatched", "partialDispatchPossible", "verified"] {
+                assert_eq!(receipt[key], false, "{action}: {key}");
+            }
+            assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
+            if action == "capture" {
+                assert_eq!(receipt["captureReliable"], false);
+                assert_eq!(receipt["captureAttempted"], false);
+                assert_eq!(receipt["minimizedWakeAttempted"], false);
+                assert_eq!(receipt["minimizedStrategy"], "background_wake");
+            } else {
+                assert!(!receipt.contains_key("workerCaptureObservationStage"));
+                assert!(!receipt.contains_key("minimizedWakeAttempted"));
+            }
+        }
+    }
+}
+
+#[test]
+fn owned_manager_semantic_disconnect_keeps_worker_submission_unknown() {
+    let (sender, receive) = mpsc::sync_channel::<Envelope>(1);
+    let manager_thread = thread::spawn(move || {
+        for action in ["find", "interact"] {
+            let envelope = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(envelope.request.action(), action);
+            drop(envelope.reply);
+        }
+    });
+    let sessions = IsolationSessions {
+        manager: Mutex::new(Some(Manager {
+            sender, shutdown: Arc::new(AtomicBool::new(false)), thread: Some(manager_thread),
+        })),
+        worker_executable: None,
+    };
+    for action in ["find", "interact"] {
+        let error = run(&sessions, json!({
+            "action":action, "sessionId":"controlled", "windowHandleHash":"0123456789abcdef",
+        })).unwrap_err();
+        let data = error.payload;
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(data["requestSubmitted"], true);
+        assert_eq!(data["requestCompleted"], false);
+        assert_eq!(data["workerRequestCompleted"], false);
+        assert_eq!(data["partialDispatchPossible"], true);
+        assert_eq!(data["degradedReason"], "isolation_request_completion_unknown");
+        assert_eq!(data["backgroundSafe"], false);
+        assert_eq!(data["verified"], false);
+        for key in ["workerRequestSubmitted", "workerReady", "workerNativeRoute", "workerForegroundPreserved",
+            "workerCursorPreserved", "workerBackgroundSafe", "visualChangeObserved", "dispatched"] {
+            assert_eq!(data.get(key), Some(&Value::Null), "{action}: {key}");
+        }
+        assert!(!data.contains_key("workerCaptureObservationStage"));
+        assert!(!data.contains_key("captureAttempted"));
     }
 }
 
