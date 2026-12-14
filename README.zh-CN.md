@@ -123,6 +123,7 @@ args = []
 | `workerInitializationVerified` | 首次启动时，`workerRequestCompleted=true` 表示收到了匹配的回复。初始化检查通过时本字段为 `true`，被拒绝或检查失败时为 `false`，缺少有效回复时为 `null`。`workerInitializationMismatch` 标出不匹配的字段。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
+| `observe.waitFor` | 把窗口标识填在 `windowHandleHash` 或 `query.windowHandleHash`。工具会去掉首尾空白。标识为空或两处不一致时，请求会在查询会话、截图或唤醒窗口前停止。 |
 | `frame_changed` | `frame_changed` 在每次采集前后与基线目标核对顶层窗口句柄、线程和进程。无法读取或不匹配时，等待以 `target_not_found` 结束，`visualTargetIdentityPhase` 标明失效阶段，`visualChangeObservedDuringWait` 保留此前有效比较的结果。 |
 | `older_wgc_composition` | 如果后一次 WGC 画面比基线更早合成，跳过像素和尺寸比较。`frame_changed` 保留基线并用 `olderCompositionCount` 记录跳过次数。操作后的画面检查保留派发结果，返回 `visualChangeObserved=null` 和 `verified=false`。 |
 | `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
