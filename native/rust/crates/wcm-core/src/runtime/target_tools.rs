@@ -2375,7 +2375,7 @@ fn visual_target_loss(phase: &str, matched: Option<bool>, sample: Option<&Intera
         "degradedReason": if matched.is_some() { "visual_target_identity_changed" } else { "visual_target_identity_unavailable" },
     }).as_object().cloned().unwrap_or_default();
     if let Some(sample) = sample {
-        let receipt = match sample {
+        let mut receipt = match sample {
             Ok(frame) => frame_capture_evidence(frame),
             Err(err) => {
                 let mut receipt = err.payload.clone();
@@ -2383,6 +2383,13 @@ fn visual_target_loss(phase: &str, matched: Option<bool>, sample: Option<&Intera
                 receipt
             }
         };
+        // A readback can complete without yielding a frame for the original target.
+        for key in ["captureOutputDelivered", "captureReliable", "backgroundSafe"] {
+            receipt.insert(key.into(), json!(false));
+        }
+        for key in ["windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized"] {
+            receipt.insert(key.into(), Value::Null);
+        }
         for key in ["captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted"] {
             evidence.insert(key.into(), receipt.get(key).cloned().unwrap_or(Value::Null));
         }
@@ -3203,6 +3210,13 @@ mod tests {
                 assert_eq!(evidence["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
                 assert_eq!(evidence["visualTargetIdentityPhase"], "after_baseline");
                 assert_eq!(evidence["captureAttempted"], true);
+                assert_eq!(evidence["captureOutputDelivered"], false);
+                for key in ["captureReliable", "captureOutputDelivered", "backgroundSafe"] {
+                    assert_eq!(evidence["beforeCapture"][key], false, "{key}");
+                }
+                for key in ["windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized"] {
+                    assert_eq!(evidence["beforeCapture"][key], Value::Null, "{key}");
+                }
                 assert_eq!(evidence["dispatchStage"], "before_dispatch");
                 assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
                 for key in ["dispatched", "verified", "backgroundSafe", "captureReliable", "fallbackAttempted"] {
@@ -3216,6 +3230,7 @@ mod tests {
                     assert_eq!(evidence["beforeCapture"]["error"]["message"], "capture stopped");
                 } else {
                     assert_eq!(evidence["captureProduced"], true);
+                    assert_eq!(evidence["captureFrameReadbackCompleted"], true);
                     assert_eq!(evidence["captureRoute"], "wgc-d3d11");
                 }
             }
@@ -3242,7 +3257,18 @@ mod tests {
                 assert_eq!(report["visualChangeObserved"], Value::Null);
                 assert_eq!(report["verified"], false);
                 assert_eq!(report["beforeCapture"]["captureProduced"], true);
+                assert_eq!(report["beforeCapture"]["captureOutputDelivered"], true);
+                assert_eq!(report["beforeCapture"]["captureReliable"], true);
+                assert_eq!(report["captureOutputDelivered"], false);
                 assert_eq!(report.contains_key("afterCapture"), !early);
+                if !early {
+                    assert_eq!(report["afterCapture"]["captureProduced"], true);
+                    assert_eq!(report["afterCapture"]["captureFrameReadbackCompleted"], true);
+                    for key in ["captureReliable", "captureOutputDelivered", "backgroundSafe"] {
+                        assert_eq!(report["afterCapture"][key], false, "{key}");
+                    }
+                    assert_eq!(report["afterCapture"]["windowMinimizedAfter"], Value::Null);
+                }
                 let mut payload = json!({"verification":report, "dispatched":true}).as_object().unwrap().clone();
                 attach_interaction_window_state(&mut payload, Some(false), Some(true), None);
                 assert_eq!(payload["dispatched"], true);
