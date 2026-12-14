@@ -884,6 +884,7 @@ fn retained_desktop_content(content: &Value) -> Value {
         "wakeError",
         "captureCursorRequested",
         "wgcCursorSettingAcknowledged",
+        "wgcFrameTiming",
         "wgcCursorSettingError",
         "wgcError",
         "wgcRuntimeLifetime",
@@ -1393,6 +1394,7 @@ mod tests {
             "captureRoute":"print-window", "captureProduced":true, "allBlackFrame":true,
             "captureCursorRequested":false, "wgcCursorSettingAcknowledged":false,
             "wgcCursorSettingError":"controlled setter error",
+            "wgcFrameTiming":{"withinCaptureInterval":true, "applicationRedrawVerified":false},
             "captureReliable":false, "pngPlaceholder":false,
         });
         let retained = retained_desktop_content(&json!({"ok":true, "evidence":evidence}));

@@ -3102,7 +3102,7 @@ mod tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         }
     }
 

@@ -1009,6 +1009,7 @@ mod tests {
             "dispatched": false, "verified": false, "visualChangeObserved": null,
             "captureCursorRequested": true, "wgcCursorSettingAcknowledged": false,
             "wgcCursorSettingError": "controlled setter failure",
+            "wgcFrameTiming": {"withinCaptureInterval":null, "reason":"frame_timestamp_unavailable"},
             "wgcCleanup": {
                 "apiAcknowledged": false, "resourceReleaseVerified": false,
                 "errors": [{ "resource": "Direct3D11CaptureFramePool.RemoveFrameArrived" }],

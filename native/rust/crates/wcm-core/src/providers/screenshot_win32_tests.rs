@@ -2103,8 +2103,10 @@ fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
             HWND::default(), normalize_capture_bounds(0, 0, 2, 2), Ok(controlled_wgc_frame()),
             controlled_wgc_cleanup(false), FrameByteBudget::default(),
         );
+        let timing = json!({"withinCaptureInterval":false, "reason":"before_start_capture"});
+        let observation = wgc::CaptureObservation { cursor_setting: setting, frame_timing: Some(timing.clone()) };
         let frame = finish_memory_capture(
-            with_memory_cursor_setting(captured, setting.clone()), options,
+            with_memory_wgc_observation(captured, observation.clone()), options,
             Some(false), Some(false), session, None,
         ).unwrap();
         let mut visual = JsonObject::new();
@@ -2112,7 +2114,7 @@ fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
         let mut failure = ProviderError::unavailable("controlled fallback error");
         failure.payload.insert("route".to_string(), json!("print-window"));
         let failure = finish_memory_capture(
-            with_memory_cursor_setting(Err(failure), setting), options,
+            with_memory_wgc_observation(Err(failure), observation), options,
             Some(false), Some(false), session, None,
         ).unwrap_err();
         assert_eq!(visual["captureRoute"], json!("wgc-d3d11"));
@@ -2123,6 +2125,7 @@ fn memory_cursor_setting_survives_visual_evidence_and_capture_errors() {
             super::super::copy_capture_evidence(source, &mut evidence);
             assert_eq!(evidence["captureCursorRequested"], json!(true));
             assert_eq!(evidence["wgcCursorSettingAcknowledged"], expected);
+            assert_eq!(evidence["wgcFrameTiming"], timing);
             assert_eq!(evidence["cursorPreserved"], json!(false));
             assert_eq!(evidence["backgroundSafe"], json!(false));
             assert_eq!(evidence.get("wgcCursorSettingError").and_then(serde_json::Value::as_str),
@@ -2139,7 +2142,8 @@ fn file_cursor_setting_keeps_acknowledgement_separate_from_capture_and_session_f
     ] {
         let mut error = ProviderError::unavailable("controlled fallback failure");
         error.payload.insert("route".to_string(), json!("print-window"));
-        let result = with_cursor_setting(Err(error), setting).map(|outcome| outcome.capture_progress);
+        let observation = wgc::CaptureObservation { cursor_setting: setting, frame_timing: None };
+        let result = with_wgc_observation(Err(error), observation).map(|outcome| outcome.capture_progress);
         let error = finish_file_capture(
             result, CaptureOptions { capture_cursor: true, ..CaptureOptions::default() },
             Some(false), Some(false),
@@ -2149,6 +2153,7 @@ fn file_cursor_setting_keeps_acknowledgement_separate_from_capture_and_session_f
         assert_eq!(error.payload["route"], json!("print-window"));
         assert_eq!(error.payload["captureCursorRequested"], json!(true));
         assert_eq!(error.payload["wgcCursorSettingAcknowledged"], expected);
+        assert!(!error.payload.contains_key("wgcFrameTiming"));
         assert_eq!(error.payload["cursorPreserved"], json!(null));
         assert_eq!(error.payload["foregroundPreserved"], json!(true));
         assert_eq!(error.payload["minimizedWakeAttempted"], json!(false));
@@ -2184,7 +2189,11 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     let result = capture_window_background_from_wgc_result(
         HWND::default(), bounds, &output.0, Ok(source), controlled_wgc_cleanup(false), budget,
     );
-    let outcome = with_cursor_setting(result, Some(Ok(()))).unwrap();
+    let timing = json!({"withinCaptureInterval":true, "applicationRedrawVerified":false});
+    let outcome = with_wgc_observation(result, wgc::CaptureObservation {
+        cursor_setting: Some(Ok(())), frame_timing: Some(timing.clone()),
+    }).unwrap();
+    assert_eq!(outcome.capture_progress["wgcFrameTiming"], timing);
     assert_eq!(outcome.route, "wgc-d3d11");
     assert_eq!(outcome.capture_progress["wgcCursorSettingAcknowledged"], json!(true));
     assert_eq!(outcome.capture_progress["printWindowFallbackAttempted"], json!(false));

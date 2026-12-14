@@ -4631,6 +4631,7 @@ mod tests {
             let first = json!({
                 "route": route, "captureRoute": "wgc-d3d11", "captureProduced": true,
                 "wgcCursorSettingAcknowledged": false, "wgcCursorSettingError": "initial",
+                "wgcFrameTiming": {"withinCaptureInterval":true, "applicationRedrawVerified":false},
                 "observationCompleted": true, "observationStatus": "not_found",
                 "windowMinimizedBefore": true, "windowMinimizedAfter": false, "windowStateChanged": true,
                 "minimizedWakeAttempted": true, "minimizedWakeApplied": true, "wokeFromMinimized": true,
@@ -4664,6 +4665,8 @@ mod tests {
                 assert_eq!(destination["wokeFromMinimized"], json!(true));
                 assert_eq!(destination["wakeObservationScope"], json!("latest_recorded_wake_attempt"));
                 assert_eq!(destination["firstVisualObservation"], prior["firstVisualObservation"]);
+                assert_eq!(destination["firstVisualObservation"]["wgcFrameTiming"], first["wgcFrameTiming"]);
+                assert!(destination.get("wgcFrameTiming").is_none());
                 assert_eq!(destination["firstVisualObservation"]["error"]["code"], json!("target_not_found"));
                 assert_eq!(destination["latestVisualObservation"], json!(latest));
                 assert_eq!(destination["wgcCursorSettingFailureCount"], json!(1));
@@ -5040,7 +5043,7 @@ mod tests {
                 z_order_at_bottom: Some(true), z_order_above_shell: Some(false), settled_z_order: (None, None), error: None,
             }),
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         }
     }
 
@@ -5049,14 +5052,14 @@ mod tests {
     fn frame_wait_keeps_intermediate_cursor_failures_after_recovery_and_capture_failure() {
         let mut baseline = wake_frame();
         baseline.route = "wgc-d3d11";
-        baseline.cursor_setting = Some(Ok(()));
+        baseline.wgc_observation.cursor_setting = Some(Ok(()));
         let mut sample = baseline.clone();
         sample.window_wake = None;
         sample.window_minimized_before = Some(false);
-        sample.cursor_setting = Some(Err("intermediate".into()));
+        sample.wgc_observation.cursor_setting = Some(Err("intermediate".into()));
         let (changed, prior) = frame_condition_observation(&baseline, &sample, 0.01, 16, None);
         assert!(!changed);
-        sample.cursor_setting = Some(Ok(()));
+        sample.wgc_observation.cursor_setting = Some(Ok(()));
         sample.rgba[0] = 0;
         let (changed, recovered) = frame_condition_observation(&baseline, &sample, 0.01, 16, Some(&prior));
         assert!(changed);
@@ -5181,7 +5184,7 @@ mod tests {
             window_minimized_before: Some(false), window_minimized_after: Some(false),
             minimized_strategy: screenshot::MinimizedStrategy::ReportOnly, window_wake: None,
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         };
         for (foreground, cursor) in [
             (None, Some(true)), (Some(false), Some(true)),
@@ -5487,7 +5490,7 @@ mod tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         };
         let mut current = baseline.clone();
         current.width = 2;

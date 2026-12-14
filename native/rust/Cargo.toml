@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.164"
+version = "0.10.165"
 edition = "2024"
 license = "MIT"
 
@@ -48,6 +48,7 @@ windows = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Ole",
     "Win32_System_StationsAndDesktops",

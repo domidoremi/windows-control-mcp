@@ -100,7 +100,7 @@ pub(crate) fn copy_native_capture_evidence(
 ) {
     for key in [
         "captureRoute", "captureReliable", "degradedReason", "intrusiveFallbackRequired",
-        "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
+        "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed", "wgcFrameTiming",
         "captureCursorRequested", "wgcCursorSettingAcknowledged", "wgcCursorSettingError",
         "wgcCursorDisabled", "wgcBorderDisabled", "d3dDriver", "allBlackFrame",
         "captureStage", "captureBounds", "captureDimensionLimit", "dpiContextRestored",
@@ -346,7 +346,7 @@ mod imp {
         pub(crate) print_window_worker: Option<JsonObject>,
         pub(crate) frame_byte_budget: Option<FrameByteBudget>,
         pub(crate) capture_cursor: bool,
-        pub(crate) cursor_setting: Option<Result<(), String>>,
+        pub(crate) wgc_observation: wgc::CaptureObservation,
     }
 
     impl InMemoryFrame {
@@ -356,7 +356,7 @@ mod imp {
                 self.frame_byte_budget,
             );
             evidence.insert("route".to_string(), json!(self.route));
-            record_cursor_setting(&mut evidence, self.cursor_setting.as_ref());
+            record_wgc_observation(&mut evidence, &self.wgc_observation);
             evidence.insert("allBlackFrame".to_string(), json!(self.all_black));
             evidence.insert("captureReliable".to_string(), json!(!self.all_black));
             if let Some(reason) = self.degraded_reason {
@@ -934,15 +934,15 @@ mod imp {
         let result = capture_window_rgba_from_wgc_result(
             hwnd, bounds, attempt.result, attempt.cleanup, frame_budget,
         );
-        with_memory_cursor_setting(result, attempt.cursor_setting)
+        with_memory_wgc_observation(result, attempt.observation)
     }
 
-    fn with_memory_cursor_setting(
-        mut result: Result<InMemoryFrame, ProviderError>, setting: Option<Result<(), String>>,
+    fn with_memory_wgc_observation(
+        mut result: Result<InMemoryFrame, ProviderError>, observation: wgc::CaptureObservation,
     ) -> Result<InMemoryFrame, ProviderError> {
         match &mut result {
-            Ok(frame) => frame.cursor_setting = setting,
-            Err(error) => record_cursor_setting(&mut error.payload, setting.as_ref()),
+            Ok(frame) => frame.wgc_observation = observation,
+            Err(error) => record_wgc_observation(&mut error.payload, &observation),
         }
         result
     }
@@ -1026,7 +1026,7 @@ mod imp {
                         print_window_source_dimensions: None,
                         print_window_worker: None,
                         frame_byte_budget: Some(frame_budget),
-                        capture_cursor: false, cursor_setting: None,
+                        capture_cursor: false, wgc_observation: Default::default(),
                     });
                 }
                 (Some("WGC returned an all-black frame.".to_string()), true)
@@ -1072,7 +1072,7 @@ mod imp {
                 print_window_source_dimensions: Some(frame.source_dimensions),
                 print_window_worker: frame.worker,
                 frame_byte_budget: Some(frame_budget),
-                capture_cursor: false, cursor_setting: None,
+                capture_cursor: false, wgc_observation: Default::default(),
             }),
             other => {
                 let mut err = match other {
@@ -1110,21 +1110,25 @@ mod imp {
         let result = capture_window_background_from_wgc_result(
             hwnd, bounds, output_path, attempt.result, attempt.cleanup, frame_budget,
         );
-        with_cursor_setting(result, attempt.cursor_setting)
+        with_wgc_observation(result, attempt.observation)
     }
 
-    fn with_cursor_setting(
-        mut result: Result<CaptureOutcome, ProviderError>, setting: Option<Result<(), String>>,
+    fn with_wgc_observation(
+        mut result: Result<CaptureOutcome, ProviderError>, observation: wgc::CaptureObservation,
     ) -> Result<CaptureOutcome, ProviderError> {
         let progress = match &mut result {
             Ok(outcome) => &mut outcome.capture_progress,
             Err(error) => &mut error.payload,
         };
-        record_cursor_setting(progress, setting.as_ref());
+        record_wgc_observation(progress, &observation);
         result
     }
 
-    fn record_cursor_setting(progress: &mut JsonObject, setting: Option<&Result<(), String>>) {
+    fn record_wgc_observation(progress: &mut JsonObject, observation: &wgc::CaptureObservation) {
+        if let Some(timing) = &observation.frame_timing {
+            progress.insert("wgcFrameTiming".to_string(), timing.clone());
+        }
+        let setting = observation.cursor_setting.as_ref();
         progress.insert("wgcCursorSettingAcknowledged".to_string(), json!(setting.map(Result::is_ok)));
         if let Some(Err(message)) = setting {
             progress.insert("wgcCursorSettingError".to_string(), json!(message));
@@ -2255,7 +2259,7 @@ mod evidence_tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         };
         let evidence = frame.capture_evidence();
         assert_eq!(evidence["captureReliable"], json!(false));

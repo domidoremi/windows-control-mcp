@@ -27,7 +27,14 @@ pub(crate) enum CaptureError {
 pub(crate) struct CaptureAttempt {
     pub result: Result<CapturedFrame, CaptureError>,
     pub cleanup: super::winrt::NativeCleanupReport,
+    pub observation: CaptureObservation,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CaptureObservation {
     pub cursor_setting: Option<Result<(), String>>,
+    pub frame_timing: Option<serde_json::Value>,
 }
 
 #[cfg(windows)]
@@ -114,17 +121,54 @@ mod imp {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::core::{IInspectable, Interface};
 
-    use super::{CaptureAttempt, CaptureError, CapturedFrame, copy_bgra_pitched_to_rgba};
+    use super::{CaptureAttempt, CaptureError, CaptureObservation, CapturedFrame, copy_bgra_pitched_to_rgba};
     use crate::providers::capture_budget::FrameByteBudget;
     use crate::providers::winrt::{NativeCleanupLog, WinRtApartmentGuard, WinRtCloseGuard, pin_system_module};
 
     const FRAME_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    fn performance_counter() -> Option<i64> {
+        let mut ticks = 0;
+        unsafe { QueryPerformanceCounter(&mut ticks) }.ok()?;
+        Some(ticks)
+    }
+
+    // SystemRelativeTime is the compositor's QPC timestamp in 100 ns units.
+    // The application may have supplied the same pixels for many compositions.
+    fn frame_timing(
+        start: Option<i64>, received: Option<i64>, frequency: i64, composed: Option<i64>,
+    ) -> serde_json::Value {
+        let to_100ns = |ticks: i64| {
+            if ticks < 0 || frequency <= 0 {
+                return None;
+            }
+            i64::try_from(i128::from(ticks) * 10_000_000 / i128::from(frequency)).ok()
+        };
+        let interval = start.zip(received).filter(|(start, end)| start <= end)
+            .and_then(|(start, end)| to_100ns(start).zip(to_100ns(end)));
+        let offset = interval.zip(composed.filter(|time| *time > 0))
+            .map(|((start, _), frame)| frame - start);
+        let span = interval.map(|(start, end)| end - start);
+        let (within, reason) = match (offset, span) {
+            (_, None) => (None, "counter_interval_unavailable"),
+            (None, _) => (None, "frame_timestamp_unavailable"),
+            (Some(delta), _) if delta < 0 => (Some(false), "before_start_capture"),
+            (Some(delta), Some(duration)) if delta > duration => (Some(false), "after_frame_received"),
+            _ => (Some(true), "within_capture_interval"),
+        };
+        serde_json::json!({
+            "withinCaptureInterval":within, "reason":reason,
+            "compositionOffset100ns":offset, "captureInterval100ns":span,
+            "applicationRedrawVerified":false,
+        })
+    }
 
     struct SharedD3DContext {
         d3d_device: ID3D11Device,
@@ -355,12 +399,12 @@ mod imp {
         frame_budget: FrameByteBudget,
     ) -> CaptureAttempt {
         let cleanup = NativeCleanupLog::default();
-        let mut cursor_setting = None;
+        let mut observation = CaptureObservation::default();
         let result = capture_window_frame_dispatch(
-            hwnd, capture_cursor, frame_budget, &cleanup, &mut cursor_setting,
+            hwnd, capture_cursor, frame_budget, &cleanup, &mut observation,
         );
         // Dispatch has released all local guards, including the event registration and apartment.
-        CaptureAttempt { result, cleanup: cleanup.snapshot(), cursor_setting }
+        CaptureAttempt { result, cleanup: cleanup.snapshot(), observation }
     }
 
     fn capture_window_frame_dispatch(
@@ -368,7 +412,7 @@ mod imp {
         capture_cursor: bool,
         frame_budget: FrameByteBudget,
         cleanup: &NativeCleanupLog,
-        cursor_setting: &mut Option<Result<(), String>>,
+        observation: &mut CaptureObservation,
     ) -> Result<CapturedFrame, CaptureError> {
         let _apartment = WinRtApartmentGuard::initialize_mta()
             .map_err(|e| format!("WGC RoInitialize(MTA) failed: {e}"))?;
@@ -434,7 +478,7 @@ mod imp {
         let setting = session.SetIsCursorCaptureEnabled(capture_cursor)
             .map_err(|error| format!("SetIsCursorCaptureEnabled({capture_cursor}) failed: {error}"));
         let cursor_disabled = !capture_cursor && setting.is_ok();
-        *cursor_setting = Some(setting);
+        observation.cursor_setting = Some(setting);
 
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         let tx_cell = Arc::new(Mutex::new(Some(tx)));
@@ -459,6 +503,7 @@ mod imp {
             cleanup: cleanup.clone(),
         };
 
+        let start = performance_counter();
         session
             .StartCapture()
             .map_err(|e| format!("GraphicsCaptureSession::StartCapture failed: {e}"))?;
@@ -472,6 +517,17 @@ mod imp {
         let frame = WinRtCloseGuard::new(
             frame, Direct3D11CaptureFrame::Close, "Direct3D11CaptureFrame.Close", cleanup,
         );
+        let received = performance_counter();
+        let mut frequency = 0;
+        if unsafe { QueryPerformanceFrequency(&mut frequency) }.is_err() {
+            frequency = 0;
+        }
+        let timestamp = frame.SystemRelativeTime();
+        let mut timing = frame_timing(start, received, frequency, timestamp.as_ref().ok().map(|time| time.Duration));
+        if let Err(error) = timestamp {
+            timing["timestampError"] = serde_json::json!(error.to_string());
+        }
+        observation.frame_timing = Some(timing);
         let content_size = frame.ContentSize()
             .map_err(|e| format!("Direct3D11CaptureFrame::ContentSize failed: {e}"))?;
         let surface = frame
@@ -513,6 +569,53 @@ mod imp {
     mod tests {
         use super::*;
         use crate::providers::winrt::{loaded_module_path, system_module_path, validate_system_module_path};
+
+        #[test]
+        fn frame_timing_compares_composition_to_capture_without_claiming_redraw() {
+            for (stamp, expected, reason) in [
+                (9_999_999, false, "before_start_capture"),
+                (10_000_000, true, "within_capture_interval"),
+                (15_000_000, true, "within_capture_interval"),
+                (15_000_001, false, "after_frame_received"),
+            ] {
+                let timing = frame_timing(Some(24_000_000), Some(36_000_000), 24_000_000, Some(stamp));
+                assert_eq!(timing["withinCaptureInterval"], expected);
+                assert_eq!(timing["reason"], reason);
+                assert_eq!(timing["compositionOffset100ns"], stamp - 10_000_000);
+                assert_eq!(timing["captureInterval100ns"], 5_000_000);
+                assert_eq!(timing["applicationRedrawVerified"], false);
+            }
+            let late = frame_timing(Some(i64::MAX - 1), Some(i64::MAX), 10_000_000, Some(i64::MAX));
+            assert_eq!(late["compositionOffset100ns"], 1);
+        }
+
+        #[test]
+        fn frame_timing_never_infers_freshness_from_missing_or_invalid_timestamps() {
+            for (start, end, frequency) in [
+                (None, Some(1), 1), (Some(1), None, 1), (Some(1), Some(2), 0),
+                (Some(3), Some(2), 20_000_000), (Some(1), Some(i64::MAX), 1),
+            ] {
+                let timing = frame_timing(start, end, frequency, Some(1));
+                assert!(timing["withinCaptureInterval"].is_null());
+                assert_eq!(timing["reason"], "counter_interval_unavailable");
+            }
+            for stamp in [None, Some(0), Some(-1)] {
+                let timing = frame_timing(Some(1), Some(2), 10_000_000, stamp);
+                assert!(timing["withinCaptureInterval"].is_null());
+                assert_eq!(timing["reason"], "frame_timestamp_unavailable");
+                assert_eq!(timing["captureInterval100ns"], 1);
+            }
+        }
+
+        #[test]
+        fn windows_counter_bounds_are_usable_without_a_capture_session() {
+            let start = performance_counter();
+            let mut frequency = 0;
+            unsafe { QueryPerformanceFrequency(&mut frequency) }.unwrap();
+            let timing = frame_timing(start, performance_counter(), frequency, None);
+            assert!(timing["captureInterval100ns"].is_u64());
+            assert!(timing["withinCaptureInterval"].is_null());
+        }
 
         #[test]
         fn system_module_path_validation_requires_the_expected_directory_and_filename() {

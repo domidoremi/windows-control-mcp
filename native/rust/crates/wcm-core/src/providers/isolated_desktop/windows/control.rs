@@ -1815,6 +1815,7 @@ mod tests {
                 "printWindowResampled": false, "wgcError": "controlled_wgc_failure",
                 "wgcRuntimeLifetime": null,
                 "wgcCleanup": { "apiAcknowledged": false, "resourceReleaseVerified": false },
+                "wgcFrameTiming": {"withinCaptureInterval":false, "reason":"before_start_capture"},
                 "printWindowWorker": {
                     "workerRequestSubmitted": true, "frameProduced": null,
                     "workerExitObserved": false, "ioCompleted": null,
@@ -1865,7 +1866,7 @@ mod tests {
                 "overBudgetFrameAllocationAttempted", "captureStage", "captureBounds",
                 "captureDimensionLimit", "dpiContextRestored", "dpiContextError",
                 "printWindowFrameProduced", "printWindowSourceDimensions", "printWindowNativeBounds",
-                "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed",
+                "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed", "wgcFrameTiming",
                 "printWindowWorker",
                 "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
                 "minimizedWakeApplied", "visualChangeObserved",
@@ -2008,7 +2009,7 @@ mod tests {
             print_window_source_dimensions: None,
             print_window_worker: None,
             frame_byte_budget: None,
-            capture_cursor: false, cursor_setting: None,
+            capture_cursor: false, wgc_observation: Default::default(),
         }
     }
 

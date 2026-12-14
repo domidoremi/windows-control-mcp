@@ -237,7 +237,7 @@ mod windows_test {
         for key in [
             "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
             "captureOutputDelivered", "printWindowFallbackAttempted", "captureFrameDimensions",
-            "captureFrameByteCount", "captureFrameByteBudget", "captureStage", "wgcError", "wgcCleanup",
+            "captureFrameByteCount", "captureFrameByteBudget", "captureStage", "wgcError", "wgcCleanup", "wgcFrameTiming",
             "printWindowWorker",
             "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
         ] {
@@ -2161,6 +2161,7 @@ mod windows_test {
             "captureFrameByteCount",
             "captureFrameByteBudget",
             "captureStage",
+            "wgcFrameTiming",
             "wgcCleanup",
             "wgcCleanupFailed",
         ] {
