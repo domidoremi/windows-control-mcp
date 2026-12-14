@@ -4348,9 +4348,14 @@ mod tests {
         let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
         let result = runtime.wait_for_matched(
             &tool, now_ms(), "text_absent", 1, Instant::now(),
-            json!({"observationCompleted": true, "observationStatus": "not_found"})
+            json!({"observationCompleted": true, "observationStatus": "not_found",
+                "occurrence": 1, "matchCount": 1})
                 .as_object().unwrap().clone(),
         );
+        for view in [&result["data"], &result["evidence"]] {
+            assert_eq!(view["occurrence"], 1);
+            assert_eq!(view["matchCount"], 1);
+        }
         assert_eq!(result["data"]["conditionVerified"], json!(true));
         assert_eq!(result["data"]["verified"], json!(false));
         assert_eq!(result["data"]["lastObservation"]["observationStatus"], json!("not_found"));

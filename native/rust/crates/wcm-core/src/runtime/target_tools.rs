@@ -268,40 +268,7 @@ impl Runtime {
             }
             "text" | "ocr" => {
                 match ocr::ocr_find_in_window(&query) {
-                    Ok(payload) => {
-                        let target = payload
-                            .get("target")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        let target_id = target
-                            .get("targetId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("ocr:{}", trace_id()));
-                        self.set_target(target_id.clone(), target.clone());
-
-                        let mut data = JsonObject::new();
-                        data.insert("targetId".to_string(), json!(target_id));
-                        data.insert("kind".to_string(), json!("ocr"));
-                        data.insert("target".to_string(), Value::Object(target));
-                        for key in ["language", "captureRoute", "matchCount", "latencyMs"] {
-                            if let Some(v) = payload.get(key) {
-                                data.insert(key.to_string(), v.clone());
-                            }
-                        }
-                        screenshot::copy_capture_evidence(&payload, &mut data);
-                        let mut ev = JsonObject::new();
-                        ev.insert("provider".to_string(), json!("windows-rust"));
-                        ev.insert("mode".to_string(), json!("rust-winrt-ocr"));
-                        ev.insert("route".to_string(), json!("winrt-ocr"));
-                        screenshot::copy_capture_evidence(&payload, &mut ev);
-                        ev.insert("nativeRuntime".to_string(), json!("rust"));
-                        if let Some(cr) = payload.get("captureRoute") {
-                            ev.insert("captureRoute".to_string(), cr.clone());
-                        }
-                        success(tool, started_at, data, ev)
-                    }
+                    Ok(payload) => self.visual_resolve_success(tool, started_at, "ocr", payload),
                     Err(err) => self.windows_provider_failure(
                         tool,
                         started_at,
@@ -312,48 +279,7 @@ impl Runtime {
             }
             "image" => {
                 match vision::image_find_in_window(&query) {
-                    Ok(payload) => {
-                        let target = payload
-                            .get("target")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        let target_id = target
-                            .get("targetId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("image:{}", trace_id()));
-                        self.set_target(target_id.clone(), target.clone());
-
-                        let mut data = JsonObject::new();
-                        data.insert("targetId".to_string(), json!(target_id));
-                        data.insert("kind".to_string(), json!("image"));
-                        data.insert("target".to_string(), Value::Object(target));
-                        for key in [
-                            "score", "captureRoute", "latencyMs", "imageMatch",
-                            "dispatched", "verified", "visualChangeObserved",
-                        ] {
-                            if let Some(v) = payload.get(key) {
-                                data.insert(key.to_string(), v.clone());
-                            }
-                        }
-                        screenshot::copy_capture_evidence(&payload, &mut data);
-                        let mut ev = JsonObject::new();
-                        ev.insert("provider".to_string(), json!("windows-rust"));
-                        ev.insert("mode".to_string(), json!("rust-image-template"));
-                        ev.insert("route".to_string(), json!("image-template"));
-                        screenshot::copy_capture_evidence(&payload, &mut ev);
-                        ev.insert("nativeRuntime".to_string(), json!("rust"));
-                        if let Some(cr) = payload.get("captureRoute") {
-                            ev.insert("captureRoute".to_string(), cr.clone());
-                        }
-                        for key in ["imageMatch", "dispatched", "verified", "visualChangeObserved"] {
-                            if let Some(value) = payload.get(key) {
-                                ev.insert(key.to_string(), value.clone());
-                            }
-                        }
-                        success(tool, started_at, data, ev)
-                    }
+                    Ok(payload) => self.visual_resolve_success(tool, started_at, "image", payload),
                     Err(err) => {
                         let next_action = if err.payload.get("degradedReason").and_then(Value::as_str) == Some("image_match_budget_exceeded") {
                             vision::IMAGE_MATCH_BUDGET_NEXT_ACTION
@@ -458,6 +384,48 @@ impl Runtime {
             }
         }
         result
+    }
+
+    fn visual_resolve_success(
+        &self, tool: &ToolDefinition, started_at: i64, kind: &str, mut payload: JsonObject,
+    ) -> JsonObject {
+        let target = payload.remove("target").unwrap_or(Value::Null);
+        let Some((object, target_id)) = target.as_object().and_then(|object| {
+            let id = object.get("targetId")?.as_str()?;
+            (!id.trim().is_empty()).then_some((object, id))
+        }) else {
+            payload.insert("ok".to_string(), json!(false));
+            payload.insert("degradedReason".to_string(), json!("visual_target_id_missing"));
+            return self.windows_provider_failure(
+                tool, started_at,
+                &ProviderError::new("provider_unavailable", "Visual resolver returned no target ID.", payload),
+                "Resolve the visual target again before requesting an action.",
+            );
+        };
+        self.set_target(target_id, object.clone());
+
+        let mut data = JsonObject::new();
+        data.insert("targetId".to_string(), json!(target_id));
+        data.insert("kind".to_string(), json!(kind));
+        data.insert("target".to_string(), target);
+        for key in ["language", "score", "latencyMs"] {
+            if let Some(value) = payload.get(key) {
+                data.insert(key.to_string(), value.clone());
+            }
+        }
+        let mut evidence = JsonObject::new();
+        evidence.insert("provider".to_string(), json!("windows-rust"));
+        evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        evidence.insert("mode".to_string(), json!(if kind == "ocr" { "rust-winrt-ocr" } else { "rust-image-template" }));
+        for destination in [&mut data, &mut evidence] {
+            screenshot::copy_capture_evidence(&payload, destination);
+            for key in ["route", "imageMatch", "dispatched", "verified", "visualChangeObserved"] {
+                if let Some(value) = payload.get(key) {
+                    destination.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        success(tool, started_at, data, evidence)
     }
 
     fn target_resolve_validation_failure(
@@ -2535,6 +2503,54 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_resolution_keeps_provider_observations_without_verifying_actions() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        for (kind, route) in [("ocr", "winrt-ocr"), ("image", "image-template")] {
+            let mut payload = json!({
+                "target": {"targetId": kind, "kind": kind}, "route": route,
+                "captureRoute": "wgc", "minimizedWakeApplied": true,
+                "foregroundPreserved": true, "cursorPreserved": false,
+                "dispatched": false, "visualChangeObserved": null, "verified": false,
+            });
+            if kind == "ocr" {
+                payload["matchCount"] = json!(3);
+                payload["occurrence"] = json!(1);
+                payload["ocrResultDelivered"] = json!(true);
+            } else {
+                payload["imageMatch"] = json!({"completed": true});
+                payload["score"] = json!(0.97);
+            }
+            let result = runtime.visual_resolve_success(
+                &tool, crate::result::now_ms(), kind, payload.as_object().unwrap().clone(),
+            );
+            assert_eq!(result["data"]["target"], payload["target"]);
+            for view in [&result["data"], &result["evidence"]] {
+                for (key, expected) in payload.as_object().unwrap() {
+                    if key != "target" && key != "score" {
+                        assert_eq!(view.get(key), Some(expected), "{kind} {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visual_resolution_does_not_cache_an_incomplete_target() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("target.resolve").unwrap();
+        let result = runtime.visual_resolve_success(
+            &tool, crate::result::now_ms(), "ocr",
+            json!({"target": {"targetId": " "}, "route": "winrt-ocr", "dispatched": false})
+                .as_object().unwrap().clone(),
+        );
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["evidence"]["degradedReason"], "visual_target_id_missing");
+        assert_eq!(result["evidence"]["dispatched"], false);
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
 
     #[test]
     fn target_resolve_timeout_preserves_integral_values_and_omission_defaults() {

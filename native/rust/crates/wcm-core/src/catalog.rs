@@ -89,6 +89,12 @@ fn visual_query_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "occurrence": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "OCR only. Zero-based index into ranked candidates. A matching word and its identical single-word line at the same bounds count once. A larger matching line can count separately. A completed text_absent check applies to the selected occurrence. Check matchCount for other matches."
+            },
             "minScore": {
                 "type": "number",
                 "minimum": 0.1,
@@ -1230,6 +1236,17 @@ mod tests {
         ("observe.waitFor", "/properties/query"),
         ("automation.step", "/properties/resolve/properties/query"),
     ];
+
+    #[test]
+    fn visual_queries_advertise_zero_based_ocr_occurrence() {
+        for &(name, path) in VISUAL_QUERY_PATHS {
+            let schema = Value::Object(tool_by_name(name).unwrap().input_schema);
+            let occurrence = &schema.pointer(path).unwrap()["properties"]["occurrence"];
+            assert_eq!(occurrence["type"], "integer", "{name}");
+            assert_eq!(occurrence["minimum"], 0, "{name}");
+            assert_eq!(occurrence["default"], 0, "{name}");
+        }
+    }
 
     #[test]
     fn image_min_score_schema_advertises_optional_numeric_bounds() {

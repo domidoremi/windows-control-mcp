@@ -121,6 +121,37 @@ pub fn find_ocr_matches(
     let compact_query: String = norm_query.chars().filter(|c| !c.is_whitespace()).collect();
 
     for line in &result.lines {
+        let mut word_matched = false;
+        for word in &line.words {
+            let word_cmp = if case_sensitive {
+                word.text.trim().to_string()
+            } else {
+                word.text.trim().to_lowercase()
+            };
+            if word_cmp == norm_query {
+                word_matched = true;
+                exact_words.push(OcrMatch {
+                    text: word.text.clone(),
+                    rect: word.rect,
+                    granularity: "word",
+                    score: 1.0,
+                });
+            } else if mode == OcrMatchMode::Contains && word_cmp.contains(&norm_query) {
+                word_matched = true;
+                contains_words.push(OcrMatch {
+                    text: word.text.clone(),
+                    rect: word.rect,
+                    granularity: "word",
+                    score: 0.90,
+                });
+            }
+        }
+        // Keep the more precise word when its line would duplicate the same location.
+        if word_matched && matches!(line.words.as_slice(), [word]
+            if word.rect == line.rect && word.text.trim() == line.text.trim()) {
+            continue;
+        }
+
         let line_cmp = if case_sensitive {
             line.text.trim().to_string()
         } else {
@@ -154,29 +185,6 @@ pub fn find_ocr_matches(
                     rect: line.rect,
                     granularity: "line",
                     score: 0.80,
-                });
-            }
-        }
-
-        for word in &line.words {
-            let word_cmp = if case_sensitive {
-                word.text.trim().to_string()
-            } else {
-                word.text.trim().to_lowercase()
-            };
-            if word_cmp == norm_query {
-                exact_words.push(OcrMatch {
-                    text: word.text.clone(),
-                    rect: word.rect,
-                    granularity: "word",
-                    score: 1.0,
-                });
-            } else if mode == OcrMatchMode::Contains && word_cmp.contains(&norm_query) {
-                contains_words.push(OcrMatch {
-                    text: word.text.clone(),
-                    rect: word.rect,
-                    granularity: "word",
-                    score: 0.90,
                 });
             }
         }
@@ -682,6 +690,11 @@ mod imp {
         let matches = find_ocr_matches(&ocr, text, mode, case_sensitive);
         let Some(chosen) = matches.get(occurrence) else {
             let mut payload = JsonObject::new();
+            let message = if matches.is_empty() {
+                format!("OCR did not find text '{text}' in target window.")
+            } else {
+                format!("OCR found {} candidates for '{text}', but zero-based occurrence {occurrence} is out of range.", matches.len())
+            };
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
             payload.insert("route".to_string(), json!("winrt-ocr"));
@@ -691,19 +704,13 @@ mod imp {
             payload.insert("observationStatus".to_string(), json!("not_found"));
             payload.insert("language".to_string(), json!(ocr.language));
             payload.insert("matchCount".to_string(), json!(matches.len()));
+            payload.insert("occurrence".to_string(), json!(occurrence));
             payload.insert(
                 "recognizedLines".to_string(),
                 json!(ocr.lines.iter().take(20).map(|l| l.text.as_str()).collect::<Vec<_>>()),
             );
-            payload.insert(
-                "message".to_string(),
-                json!(format!("OCR did not find text '{text}' in target window.")),
-            );
-            return Err(ProviderError::new(
-                "target_not_found",
-                format!("OCR did not find text '{text}' in target window."),
-                payload,
-            ));
+            payload.insert("message".to_string(), json!(message));
+            return Err(ProviderError::new("target_not_found", message, payload));
         };
 
         let screen_rect = chosen.rect.offset(frame.left, frame.top);
@@ -715,6 +722,8 @@ mod imp {
         target.insert("windowHandleHash".to_string(), json!(window_hash));
         target.insert("text".to_string(), json!(chosen.text));
         target.insert("granularity".to_string(), json!(chosen.granularity));
+        target.insert("occurrence".to_string(), json!(occurrence));
+        target.insert("matchCount".to_string(), json!(matches.len()));
         target.insert("score".to_string(), json!(chosen.score));
         target.insert("language".to_string(), json!(ocr.language));
         frame.attach_capture_evidence(&mut target);
@@ -735,6 +744,7 @@ mod imp {
         out.insert("observationStatus".to_string(), json!("found"));
         out.insert("language".to_string(), json!(ocr.language));
         out.insert("matchCount".to_string(), json!(matches.len()));
+        out.insert("occurrence".to_string(), json!(occurrence));
         out.insert("latencyMs".to_string(), json!(started.elapsed().as_millis() as u64));
         out.insert("target".to_string(), Value::Object(target));
         Ok(out)
@@ -1090,6 +1100,31 @@ mod tests {
     fn rgba_to_bgra_swaps_red_and_blue_preserving_alpha() {
         let rgba = [10u8, 20, 30, 128, 255, 0, 64, 255];
         assert_eq!(rgba_to_bgra(&rgba), vec![30, 20, 10, 128, 64, 0, 255, 255]);
+    }
+
+    #[test]
+    fn ocr_occurrences_keep_distinct_positions_and_compact_line_fallback() {
+        let single = |text: &str, top| {
+            let rect = OcrRect { left: 5, top, width: 60, height: 24 };
+            OcrLineBox {
+                text: text.to_string(), rect,
+                words: vec![OcrWordBox { text: text.to_string(), rect }],
+            }
+        };
+        let sample = OcrFrameResult {
+            language: "zh-Hans-CN".to_string(),
+            full_text: "Save\nSave\n确 定".to_string(),
+            lines: vec![single("Save", 10), single("Save", 50), single("确 定", 90)],
+        };
+        for (text, mode) in [("save", OcrMatchMode::Exact), ("AV", OcrMatchMode::Contains)] {
+            let found = find_ocr_matches(&sample, text, mode, false);
+            assert_eq!(found.len(), 2);
+            assert_eq!((found[0].rect.top, found[1].rect.top), (10, 50));
+            assert!(found.iter().all(|item| item.granularity == "word"));
+        }
+        let compact = find_ocr_matches(&sample, "确定", OcrMatchMode::Exact, true);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].granularity, "line");
     }
 
     #[test]
