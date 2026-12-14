@@ -356,14 +356,13 @@ impl ControlWorker {
             let stopping = self.shutdown.load(Ordering::Acquire);
             let expired = Instant::now() >= expires;
             if stopping || expired {
-                return Err(ProviderError::new(
+                let mut error = unknown_worker_completion(
                     "observation_cancelled",
                     "Worker completion was cancelled by Runtime shutdown or TTL; native dispatch is unknown.",
-                    json!({"runtimeStopping":stopping,"sessionExpired":expired,"workerRequestSubmitted":true,
-                        "workerRequestCompleted":false,"dispatched":null,"partialDispatchPossible":true,
-                        "dispatchPrimitiveAttempts":null,"dispatchPrimitiveAcknowledgements":null})
-                        .as_object().cloned().unwrap_or_default(),
-                ));
+                );
+                error.payload.insert("runtimeStopping".into(), json!(stopping));
+                error.payload.insert("sessionExpired".into(), json!(expired));
+                return Err(error);
             }
             let wait = deadline
                 .saturating_duration_since(Instant::now())
@@ -374,21 +373,12 @@ impl ControlWorker {
                 Err(err) => break Err(err),
             }
         };
-        let response = received.map_err(|err| ProviderError::new(
+        let response = received.map_err(|err| unknown_worker_completion(
             if matches!(err, mpsc::RecvTimeoutError::Timeout) { "timeout" } else { "provider_unavailable" },
             format!("Worker completion is unknown: {err}"),
-            json!({"workerRequestSubmitted":true,"workerRequestCompleted":false,"dispatched":null,"partialDispatchPossible":true,
-                "dispatchPrimitiveAttempts":null,"dispatchPrimitiveAcknowledgements":null})
-                .as_object().cloned().unwrap_or_default(),
-        ))?.map_err(|err| ProviderError::new("provider_unavailable", format!("Worker transport failed: {err}"),
-            json!({"workerRequestSubmitted":true,"workerRequestCompleted":false,"dispatched":null,"partialDispatchPossible":true,
-                "dispatchPrimitiveAttempts":null,"dispatchPrimitiveAcknowledgements":null})
-                .as_object().cloned().unwrap_or_default()))?;
+        ))?.map_err(|err| unknown_worker_completion("provider_unavailable", format!("Worker transport failed: {err}")))?;
         if response.protocol_version != PROTOCOL_VERSION || response.request_id != id {
-            return Err(ProviderError::new("verification_failed", "Worker reply identity or protocol version did not match.",
-                json!({"workerRequestSubmitted":true,"workerRequestCompleted":false,"dispatched":null,"partialDispatchPossible":true,
-                    "dispatchPrimitiveAttempts":null,"dispatchPrimitiveAcknowledgements":null})
-                    .as_object().cloned().unwrap_or_default()));
+            return Err(unknown_worker_completion("verification_failed", "Worker reply identity or protocol version did not match."));
         }
         Ok(response)
     }
@@ -600,6 +590,17 @@ impl Drop for ControlWorker {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+// Queue admission alone cannot establish native progress or worker session safety.
+fn unknown_worker_completion(code: &str, message: impl Into<String>) -> ProviderError {
+    ProviderError::new(code, message, json!({
+        "workerRequestSubmitted":true, "workerRequestCompleted":false, "workerNativeRoute":null,
+        "dispatched":null, "partialDispatchPossible":true, "dispatchPrimitiveAttempts":null,
+        "dispatchPrimitiveAcknowledgements":null, "visualChangeObserved":null, "verified":false,
+        "workerForegroundPreserved":null, "workerCursorPreserved":null,
+        "workerBackgroundSafe":null, "backgroundSafe":false,
+    }).as_object().cloned().unwrap_or_default())
 }
 
 fn finish_worker_reply(
@@ -1483,6 +1484,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_worker_reply_cannot_be_made_safe_by_stable_host_endpoints() {
+        for action in ["find", "interact", "capture"] {
+            let mut failure = unknown_worker_completion("timeout", "missing reply");
+            if action == "capture" {
+                attach_failed_worker_capture(&mut failure, MinimizedStrategy::BackgroundWake);
+                assert_eq!(failure.payload["workerCaptureObservationStage"], "reply_unavailable");
+            }
+            let mut data = evidence(action, Some("fixture"));
+            data.extend(failure.payload);
+            let last = last_operation(&data, Some(&failure.code));
+            attach_host_session_observation(&mut data, SessionObservation {
+                foreground_preserved: Some(true), cursor_preserved: Some(true),
+            }, Some(true));
+            assert_eq!(data["foregroundPreserved"], true);
+            assert_eq!(data["cursorPreserved"], true);
+            assert_eq!(data["backgroundSafe"], false);
+            assert_eq!(last["errorCode"], "timeout");
+            for receipt in [&data, &last] {
+                assert_eq!(receipt["route"], "win32-owned-desktop");
+                assert_eq!(receipt["workerRequestSubmitted"], true);
+                assert_eq!(receipt["workerRequestCompleted"], false);
+                assert_eq!(receipt["partialDispatchPossible"], true);
+                assert_eq!(receipt["fallbackAttempted"], false);
+                assert_eq!(receipt["verified"], false);
+                for key in ["workerNativeRoute", "workerBackgroundSafe", "workerForegroundPreserved",
+                    "workerCursorPreserved", "dispatched", "dispatchPrimitiveAttempts",
+                    "dispatchPrimitiveAcknowledgements", "visualChangeObserved"] {
+                    assert_eq!(receipt.get(key), Some(&Value::Null), "{action}: {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn worker_search_retains_timing_and_endpoints_without_reusing_an_invalid_identity() {
         for stable in [true, false] {
             let native = json!({
@@ -1506,6 +1541,7 @@ mod tests {
             let last = super::super::last_operation(&data, None);
             assert!(!last.contains_key("target") && !last.contains_key("workerResult"));
             for receipt in [&data, &last] {
+                assert_eq!(receipt["route"], "win32-owned-desktop-worker");
                 assert_eq!(receipt["workerNativeRoute"], "uia");
                 assert_eq!(receipt["workerForegroundPreserved"], serde_json::Value::Null);
                 assert_eq!(receipt["workerCursorPreserved"], false);

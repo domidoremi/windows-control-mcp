@@ -655,7 +655,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
     copy_worker_search(payload, &mut operation);
     crate::providers::action_evidence::copy_dispatch_and_readback(payload, &mut operation);
     for key in [
-        "action", "sessionId", "requestId",
+        "action", "sessionId", "requestId", "route", "fallbackAttempted",
         "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
         "processId", "processCreationSucceeded", "processResumeAcknowledged",
         "processAdmissionVerified", "expectedDesktopObserved", "closed",
