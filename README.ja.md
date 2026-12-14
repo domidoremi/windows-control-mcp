@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.136`。
+Cargo ワークスペースのバージョン `0.10.137`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -119,6 +119,8 @@ args = []
 `refresh=false` でも両方の読み取りで購読中の UIA 通知を取得します。取得に失敗した場合は、`windowRefreshApplied` でウィンドウ概要の更新有無、`nativeEventBufferDrained` で今回のキューの読み取り有無を確認します。セッションが無効な場合は作り直します。
 
 `observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。取得前後にハンドル、スレッド、プロセスを照合し、対象を確認できない場合は取得に失敗した段階を `visualTargetIdentityPhase` に記録します。初回、経路変更時、並行処理による基準対象の変更時には基準を設定し、`visualChangeObserved=null` を返します。復元は必要な回ごとに明示します。`observation_session_unavailable` の場合は `evidence.frameObservation` で実行済みの取得や復元を確認してからセッションを作り直します。
+
+`budgetUsage.screenshotsStarted` は事前確認の失敗や遅れて届いた結果も含め、セッションに記録したフレーム要求を数えます。`captureAttempts` は失敗も含めて `captureAttempted=true` のサンプルを数えます。代替経路を使っても同じ要求は一度だけ数えます。`captureAttemptsUnknown` は試行の有無を確認できなかったサンプル数です。
 
 UIA の待機に有効なセッションまたは購読がない場合、`attempts=0` と `conditionVerified=false` を返します。`degradedReason` はそれぞれ `observation_session_unavailable` または `native_uia_subscription_unavailable` です。自動でポーリングに切り替えません。
 
