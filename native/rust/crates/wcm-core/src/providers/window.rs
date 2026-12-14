@@ -518,8 +518,14 @@ mod imp {
             result.error = Some("Window identity unavailable before background wake.".into());
             return result;
         };
-        result.was_minimized = minimized();
-        if result.was_minimized {
+        if minimized() {
+            // IsIconic may have sampled a replacement window. Check ownership before mutation.
+            result.identity_matched = identity().map(|current| current == expected);
+            if result.identity_matched != Some(true) {
+                result.error = Some("Window identity unconfirmed before restore. Wake skipped.".into());
+                return result;
+            }
+            result.was_minimized = true;
             restore();
             result.identity_phase = WakeIdentityPhase::BeforeLowering;
             result.identity_matched = identity().map(|current| current == expected);
@@ -982,10 +988,32 @@ mod imp {
         }
 
         #[test]
+        fn lost_owner_during_minimized_sample_blocks_restore_and_lowering() {
+            for observed in LOST {
+                let wake = restore_checked(
+                    Some(OWNER), || observed, || true, || unreachable!(),
+                    || unreachable!(), || unreachable!(),
+                );
+                let mut receipt = JsonObject::new();
+                wake.attach(&mut receipt);
+                assert_eq!(receipt["wakeTargetIdentityPhase"], "before_wake");
+                assert_eq!(receipt["wakeTargetIdentityMatched"], json!(observed.map(|_| false)));
+                assert_eq!(receipt["minimizedWakeAttempted"], false);
+                assert_eq!(receipt["minimizedWakeApplied"], false);
+                assert_eq!(receipt["zOrderLowered"], false);
+                assert!(receipt["wakeError"].is_string());
+                assert!(!wake.restored_at_background_boundary());
+                assert_eq!(wake.trusted_final_sample(Some(false)), None);
+            }
+        }
+
+        #[test]
         fn lost_owner_blocks_lowering_or_invalidates_readback() {
             for observed in LOST {
                 for before_lowering in [true, false] {
-                    let mut samples = [if before_lowering { observed } else { Some(OWNER) }, observed].into_iter();
+                    let mut samples = [
+                        Some(OWNER), if before_lowering { observed } else { Some(OWNER) }, observed,
+                    ].into_iter();
                     let mut minimized = [true, false].into_iter();
                     let mut restored = false;
                     let wake = restore_checked(Some(OWNER), || samples.next().unwrap(), || minimized.next().unwrap(),
