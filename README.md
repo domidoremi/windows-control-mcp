@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.159`.
+Cargo workspace version: `0.10.160`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -102,6 +102,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `expansionChangeObserved`, `expansionVerified` | UIA invoke via `ExpandCollapsePattern` skips leaf nodes and unknown states. Verification requires acknowledgement and the requested final state. A partial change alone leaves verification false. |
 | `windowState` | Win32 pre-capture state (`minimized`, `visible` or `hidden`). Summaries and subsequent errors retain the sample. Omitted if unavailable. Check `windowMinimizedAfter` for the final sample. |
 | `minimizedWakeAttempted`, `minimizedWakeApplied`, `windowStateChanged` | Wake attempt, observed restore and difference in minimized state between samples. |
+| `postWakeWindowIdentityVerified` | On an owned non-input desktop, the capture receipt and `lastOperation` record the target check after wake and before capture. `null` means no check result is available. Identity, foreground and cursor samples taken during wake are separate. Missing session samples leave background safety unconfirmed. |
 | `wakeZOrderBoundary`, `wakeSettledZOrder` | The first field records placement just after lowering. A shared-desktop recheck records `atBottom`, `aboveShell` and `boundary` after 50 ms. Both checks must find the window at the absolute bottom or immediately above the bottom Shell window. `unconfirmed` blocks capture and dispatch. |
 | `wakeForegroundPreserved`, `wakeCursorPreserved` | On the shared desktop, compare the foreground window and physical cursor position with their pre-wake values after restoration. If the first checks pass, repeat the comparison after 50 ms. Any `false` or `null` blocks capture and message dispatch. Samples cannot identify the cause or exclude transient changes between checks. |
 | `wakeTargetIdentityMatched`, `wakeTargetIdentityPhase` | Record the last check of the window's thread and process during wake. A mismatch (`false`) or missing sample (`null`) blocks capture and dispatch. Losing the target during restore readback leaves `minimizedWakeApplied` unknown. Loss at `after_settle` preserves the confirmed restore and leaves the final window state unknown. Checks cannot detect reuse on the same thread or changes after the check. |
