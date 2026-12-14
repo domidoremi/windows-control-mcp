@@ -109,6 +109,7 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 | フィールド | 確認できること |
 | --- | --- |
 | `route`、`captureRoute`、`captureReliable`、`degradedReason` | 実際の操作経路と取得経路、フレームの信頼性、機能が制限された理由。失敗時にも確認します。 |
+| `evidence.provider` | `dom` が担当したブラウザーの画面取得や操作では、失敗時にも `dom` が残ります。画面取得の応答の最上位にある `provider=capture-router` は取得経路を選ぶツールを示します。 |
 | `allBlackFrame` | 代替画像には判定対象のフレームがないため `allBlackFrame=null` です。黒画面の判定には RGB のみを使います。`print-window` が黒一色のフレームを返すと、取得経路を保持し `captureReliable=false` を記録します。黒一色でない場合も、対象ウィンドウと内容の更新を別途確認します。 |
 | `dispatched=true` | プロバイダーが操作を送信しました。アプリ側の処理結果は別途確認します。 |
 | `targetIdentityMatched=false` | メッセージの送信先が同じウィンドウまたはコントロールか確認できず、`backgroundSafe=false` を返します。メインウィンドウの最小化状態は別に記録します。 |

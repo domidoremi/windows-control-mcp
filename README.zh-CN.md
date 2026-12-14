@@ -109,6 +109,7 @@ args = []
 | 证据 | 可以得出的结论 |
 | --- | --- |
 | `route`、`captureRoute`、`captureReliable`、`degradedReason` | 实际执行和截图路径、帧可靠性及降级原因。失败时也应检查这些字段。 |
+| `evidence.provider` | 浏览器截图和操作由 `dom` 处理。即使请求失败，也会保留这个值。截图回执顶层的 `provider=capture-router` 表示负责选择路径的工具。 |
 | `allBlackFrame` | 占位图没有可检测的窗口帧，返回 `allBlackFrame=null`。全黑检测只检查 RGB。`print-window` 返回全黑帧时保留来源，并标记 `captureReliable=false`。非黑帧仍需核对窗口身份和内容是否刷新。 |
 | `dispatched=true` | 提供方已派发操作。应用处理结果仍需检查。 |
 | `targetIdentityMatched=false` | 无法确认接收消息的窗口或控件身份，返回 `backgroundSafe=false`。主窗口的最小化状态单独记录。 |

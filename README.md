@@ -109,6 +109,7 @@ Suppose you ask the assistant to click Save. `dispatched=true` means it sent the
 | Evidence | What it establishes |
 | --- | --- |
 | `route`, `captureRoute`, `captureReliable`, `degradedReason` | Actual action and capture paths, frame reliability and reason for degradation. Inspect these on failure too. |
+| `evidence.provider` | Browser captures and actions handled by `dom` keep that value even on failure. For screenshots, the top-level `provider=capture-router` identifies the tool that selects the capture path. |
 | `allBlackFrame` | A placeholder has `allBlackFrame=null` because there is no window frame to inspect. Detection checks RGB only. A black frame from `print-window` retains its source and has `captureReliable=false`. For non-black frames, verify the window identity and freshness separately. |
 | `dispatched=true` | The provider dispatched the action. Check how the application handled it separately. |
 | `targetIdentityMatched=false` | The tool could not confirm the identity of the window or control receiving messages. It returns `backgroundSafe=false` and records the main window’s minimized state separately. |
