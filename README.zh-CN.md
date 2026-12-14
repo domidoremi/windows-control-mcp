@@ -46,6 +46,8 @@ args = []
 
 ## 第一次调用
 
+可以直接告诉助手“列出打开的窗口。等我选好后，只给那个窗口截图。遇到最小化窗口就告诉我，保持原样。”
+
 1. 用 `health` 检查版本和配置，用 `capabilities.list` 查看可用工具。需要读取 `data` 时传 `evidenceLevel="standard"`。`summary` 省略 `data`。
 2. 调用 `window.list`，传入 `{"evidenceLevel":"standard"}`。确认目标后，复制该窗口的 `windowHandleHash`。窗口重建后须重新选择。
 3. 将下方 `WINDOW_HASH` 替换成该值，把参数传给 `screenshot.capture`。此调用不请求唤醒或键鼠输入。
@@ -62,15 +64,22 @@ args = []
 
 先检查 `structuredContent.ok`、`error` 和 `evidence`。`includePixels=false` 仍可生成本地 PNG。需要内联图像时设为 `true`，从 `data.pngBase64` 读取，编码后上限 16 MiB。仅在可信桌面使用，窗口标题、截图和识别文本可能含有隐私数据。
 
+<details>
+<summary>截图失败或只得到占位图</summary>
+
 被其他窗口遮挡的目标仍可通过 Win32 可见性检查。定位目标后，若采集像素前的复查失败，返回 `window_not_visible`，跳过 WGC 和 PrintWindow。
 
 切换到 PrintWindow 前，工具会复查原窗口的线程和进程。`visualTargetIdentityPhase=before_fallback` 表示这一步无法确认目标。工具会保留 WGC 的结果，跳过 PrintWindow。操作前遇到这种情况会停止派发。操作后遇到时，已记录的派发结果保留，画面变化未知。
 
 `worker_before_capture` 表示 PrintWindow 工作进程已启动，在绘制前失去了目标。此时 `printWindowFallbackAttempted=true`，没有取得新图像。隔离桌面的 `lastOperation` 也会记录失效阶段。
 
+`worker_after_readback` 表示工作进程已读完像素，复查时无法确认还是原窗口。它会丢弃图片，只返回错误。此时 `captureFrameReadbackCompleted=true`，`captureOutputDelivered=false`。
+
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
 
 保存窗口截图时，工具会核对窗口句柄、线程和进程。目标失效会返回 `target_not_found`。查看 `visualTargetIdentityPhase`。`before_output` 表示写入前已停止，原文件不变。`after_capture` 表示最后复查失败。若 `captureOutputCompleted=true`，本地已有文件。工具不会返回内联图片，请跳过这次截图。
+
+</details>
 
 ## 按应用和窗口状态选择路径
 
@@ -86,6 +95,11 @@ args = []
 `SendInput` 会影响当前会话。系统输入需要明确授权的 `intrusive` 路径。遇到 `intrusiveFallbackRequired` 时先检查失败原因，不自动升级权限或重放操作。
 
 ## 判断操作结果
+
+例如，请助手点击“保存”。`dispatched=true` 表示点击已发出。`visualChangeObserved=true` 表示画面变了。要确认保存成功，还要读回编辑器的保存状态。
+
+<details>
+<summary>查看操作、截图和会话的详细字段</summary>
 
 | 证据 | 可以得出的结论 |
 | --- | --- |
@@ -130,11 +144,16 @@ args = []
 
 单次截图返回 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。是否尝试截图、是否唤醒窗口分别查 `captureAttempted` 和 `minimizedWakeApplied`。
 
+</details>
+
 ### 等待预期状态
 
 UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别汇总每次采样的前台和光标状态。UIA 的 `lastObservation` 保留对应单次查询的观测值。汇总与顶层端点不一致时，查看 `providerObservation`（已有提供方记录时查看 `waitObservation`）。任一次观察到变化返回 `false`，否则缺少采样返回 `null`，全部保持才返回 `true`。
 
 用 `observe.waitFor` 等待文本、模板、UIA 控件或窗口满足条件。需要持续观察时，调用 `observe.start` 创建会话，用 `observe.snapshot` 更新快照、`observe.events` 读取增量，结束时调用 `observe.stop`。可用 `includeUiaEvents=true` 订阅指定窗口，收到信号后仍需读取状态。
+
+<details>
+<summary>查看等待条件、超时和资源释放规则</summary>
 
 UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。提供方有记录时，`observe.waitFor` 会返回本次查询的索引 `requestedIndex` 和耗时 `uiaSearchTiming`。
 
@@ -175,6 +194,8 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 UIA 等待缺少有效会话或订阅时返回 `attempts=0` 和 `conditionVerified=false`。`degradedReason` 分别为 `observation_session_unavailable` 或 `native_uia_subscription_unavailable`。不会自动转为轮询。
 
 `observe.stop` 仅在本次移除会话时返回 `releasedBuffers=true`，包括移除时已过期的会话（`sessionExpired=true`）。重复停止不会再次释放。UIA 处理器清理须另查 `nativeHandlerRemovalAcknowledged`。
+
+</details>
 
 ## 权限与隔离
 

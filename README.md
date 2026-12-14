@@ -46,6 +46,8 @@ args = []
 
 ## First capture
 
+Try asking your assistant, “List my open windows. After I choose one, take a screenshot of just that window. If it’s minimized, tell me and leave it that way.”
+
 1. Call `health` to check the version and profile. Use `capabilities.list` to see which tools are available. Request `evidenceLevel="standard"` for `data`. The `summary` level omits it.
 2. Call `window.list` with `{"evidenceLevel":"standard"}`. Identify the target and copy its `windowHandleHash`. Select it again if the app recreates the window.
 3. Replace `WINDOW_HASH` below and pass these arguments to `screenshot.capture`. This call requests neither a wake nor keyboard or pointer input.
@@ -62,15 +64,22 @@ args = []
 
 Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false` still allows a local PNG. Set it to `true` to read `data.pngBase64` with a 16 MiB encoded limit. Use only on trusted desktops. Window titles, images and recognized text can contain private data.
 
+<details>
+<summary>Troubleshoot a failed capture or a placeholder image</summary>
+
 A covered window can still pass the Win32 visibility check. If the check fails after target lookup and before pixel capture, the provider returns `window_not_visible` and skips WGC and PrintWindow.
 
 Before switching to PrintWindow, the tool checks the original window’s thread and process again. `visualTargetIdentityPhase=before_fallback` means it lost the target at this step. It keeps the WGC result and skips PrintWindow. If this happens before an action, nothing is sent. If it happens afterward, the dispatch record remains and visual change is unknown.
 
 `worker_before_capture` means the PrintWindow worker started and lost the target before drawing. The result shows `printWindowFallbackAttempted=true` and no new image. On an isolated desktop, `lastOperation` also records this phase.
 
+`worker_after_readback` means the worker read the pixels and could no longer confirm the original window. It discards the image and returns an error with `captureFrameReadbackCompleted=true` and `captureOutputDelivered=false`.
+
 For window captures, `pngPlaceholder=true` means the file contains a transparent 1×1 placeholder. Skip it for visual checks. `pngDimensions` gives the file dimensions, which can differ from the window bounds. If writing the placeholder fails, `pngPlaceholderReason` records why no frame was available.
 
 When saving a window screenshot, the tool checks the window handle, thread and process. If it loses the target, it returns `target_not_found`. Check `visualTargetIdentityPhase`. `before_output` means the tool stopped before writing and left any existing file untouched. `after_capture` means the final check failed. If `captureOutputCompleted=true`, a local file was written. The tool withholds the inline image. Skip this screenshot.
+
+</details>
 
 ## Choose a route
 
@@ -86,6 +95,11 @@ When saving a window screenshot, the tool checks the window handle, thread and p
 `SendInput` can affect your current session. System input requires explicit authorization for the `intrusive` route. On `intrusiveFallbackRequired`, inspect the failure before proceeding. Avoid automatic escalation or replay.
 
 ## Interpret results
+
+Suppose you ask the assistant to click Save. `dispatched=true` means it sent the click. `visualChangeObserved=true` means the screen changed. To confirm that the file was saved, check the save status in the editor.
+
+<details>
+<summary>Action, capture and session fields</summary>
 
 | Evidence | What it establishes |
 | --- | --- |
@@ -132,9 +146,14 @@ UIA waits, frame waits and fixed-window OCR and template waits also track each f
 
 A single screenshot reports `dispatched=false`, `visualChangeObserved=null`, and `verified=false`. Check `captureAttempted` for the capture attempt and `minimizedWakeApplied` for a window restore.
 
+</details>
+
 ### Wait for a condition
 
 Use `observe.waitFor` for text, template, UIA or window conditions. For repeated checks, create a session with `observe.start`, refresh with `observe.snapshot`, read changes with `observe.events` and call `observe.stop` when done. With `includeUiaEvents=true`, subscribe to a specific window and recheck the state after each signal.
+
+<details>
+<summary>Wait conditions, timeouts and cleanup</summary>
 
 UIA searches return `captureRoute=none`, `minimizedWakeAttempted=false`, `dispatched=false`, `visualChangeObserved=null` and `verified=false`. When available, `observe.waitFor` includes `requestedIndex` and `uiaSearchTiming` for the sampled search.
 
@@ -175,6 +194,8 @@ In `budgetUsage`, `screenshotsStarted` counts frame requests recorded by the ses
 A UIA wait with a missing session or subscription returns `attempts=0` and `conditionVerified=false`. Check `degradedReason` for `observation_session_unavailable` or `native_uia_subscription_unavailable`. No polling fallback runs.
 
 `observe.stop` reports `releasedBuffers=true` only when this call removes a session, including one that expired before removal (`sessionExpired=true`). A repeated stop releases nothing. Check `nativeHandlerRemovalAcknowledged` separately for UIA cleanup.
+
+</details>
 
 ## Permissions and isolation
 

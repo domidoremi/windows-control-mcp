@@ -46,6 +46,8 @@ args = []
 
 ## 最初のキャプチャ
 
+まずは「開いているウィンドウを一覧にして。私が選んだウィンドウだけを撮影して。最小化されていたら、そのままにして教えて」と頼んでみてください。
+
 1. `health` でバージョンとプロファイルを、`capabilities.list` で利用可能なツールを確認します。`data` を取得するには `evidenceLevel="standard"` を指定します。`summary` では省略されます。
 2. `window.list` に `{"evidenceLevel":"standard"}` を渡します。対象を確認して `windowHandleHash` をコピーします。ウィンドウが作り直された場合は再選択します。
 3. 以下の `WINDOW_HASH` を置き換え、`screenshot.capture` に渡します。この呼び出しはウィンドウの復元やキーボード、マウス入力を要求しません。
@@ -62,15 +64,22 @@ args = []
 
 まず `structuredContent.ok`、`error`、`evidence` を確認します。`includePixels=false` でもローカルに PNG が生成される場合があります。`true` にすると `data.pngBase64` で画像を取得できます。上限はエンコード後 16 MiB です。タイトル、画像、認識した文字には個人情報が含まれる場合があります。信頼できるデスクトップでのみ使用してください。
 
+<details>
+<summary>撮影に失敗した場合や代替画像が返った場合</summary>
+
 別のウィンドウに覆われた対象も Win32 の可視性チェックを通過できます。対象の特定後、画像取得直前の確認に失敗すると、`window_not_visible` を返し、WGC と PrintWindow を呼び出しません。
 
 PrintWindow に切り替える前に、元のウィンドウのスレッドとプロセスを再確認します。`visualTargetIdentityPhase=before_fallback` は、この段階で対象を確認できなかったことを示します。WGC の結果を残し、PrintWindow を使わずに停止します。操作前なら送信を中止します。操作後なら送信記録を残し、画面の変化は不明とします。
 
 `worker_before_capture` は PrintWindow のワーカーが起動後、描画前に対象を見失ったことを示します。`printWindowFallbackAttempted=true` となり、新しい画像は取得できません。隔離デスクトップの `lastOperation` にもこの段階が記録されます。
 
+`worker_after_readback` は、画素を読み取った後に元のウィンドウか確認できなかったことを示します。ワーカーは画像を破棄し、`captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` とともにエラーを返します。
+
 ウィンドウのキャプチャで `pngPlaceholder=true` の場合、ファイルには 1×1 の透明な代替画像だけが入っています。画像による検証からは除外してください。`pngDimensions` は PNG の実寸を示し、ウィンドウのサイズと異なる場合があります。代替画像の書き込みに失敗した場合、`pngPlaceholderReason` にフレームを取得できなかった理由が残ります。
 
 画像の保存時にウィンドウのハンドル、スレッド、プロセスを照合します。対象を見失うと `target_not_found` を返します。`visualTargetIdentityPhase` を確認してください。`before_output` は書き込み前に停止したため、既存のファイルは変わりません。`after_capture` は最後の照合に失敗したことを示します。`captureOutputCompleted=true` ならファイルは保存済みです。画像は応答に含まれません。この画像は使わないでください。
+
+</details>
 
 ## アプリと状態に応じた経路
 
@@ -86,6 +95,11 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 `SendInput` は現在のセッションに影響します。システム入力には `intrusive` 経路の明示的な許可が必要です。`intrusiveFallbackRequired` が返った場合は失敗の原因を確認し、自動的な権限拡大や再実行を避けます。
 
 ## 結果の読み方
+
+たとえば「保存をクリックして」と頼みます。`dispatched=true` はクリックを送ったこと、`visualChangeObserved=true` は画面が変わったことを示します。保存できたかどうかは、エディターの保存状態を読み取って確認します。
+
+<details>
+<summary>操作、撮影、セッションの詳細項目</summary>
 
 | フィールド | 確認できること |
 | --- | --- |
@@ -132,9 +146,14 @@ UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機�
 
 単一のスクリーンショットでは `dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。取得の試行は `captureAttempted`、最小化からの復元は `minimizedWakeApplied` で確認します。
 
+</details>
+
 ### 条件の成立を待つ
 
 `observe.waitFor` で文字、テンプレート、UIA 要素、ウィンドウに関する条件を待ちます。継続的な観測では `observe.start` でセッションを開始し、`observe.snapshot` で更新、`observe.events` で差分を取得し、最後に `observe.stop` を呼びます。`includeUiaEvents=true` で対象を購読した場合も通知後に状態を読み取ります。
+
+<details>
+<summary>待機条件、タイムアウト、後処理</summary>
 
 UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。検索時に記録された `requestedIndex` と `uiaSearchTiming` は `observe.waitFor` の結果にも含まれます。
 
@@ -175,6 +194,8 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 UIA の待機に有効なセッションまたは購読がない場合、`attempts=0` と `conditionVerified=false` を返します。`degradedReason` はそれぞれ `observation_session_unavailable` または `native_uia_subscription_unavailable` です。自動でポーリングに切り替えません。
 
 `observe.stop` は今回セッションを削除した場合のみ `releasedBuffers=true` を返します。削除時に期限切れなら `sessionExpired=true` です。再度停止しても解放は行いません。UIA ハンドラーの削除確認は `nativeHandlerRemovalAcknowledged` で確認します。
+
+</details>
 
 ## 権限と隔離
 
