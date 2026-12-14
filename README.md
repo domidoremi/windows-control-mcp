@@ -67,7 +67,10 @@ Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false
 <details>
 <summary>Troubleshoot a failed capture or a placeholder image</summary>
 
-`inline_png_size_mismatch` means the file was empty or its size could not be confirmed. Compare `bytes` with `pngBytesRead`. `captureOutputCompleted=true` records a successful write. A failed read returns `captureOutputDelivered=false` and no inline image. Matching sizes cannot prove the content stayed the same.
+`captureOutputCompleted=true` means the PNG was saved. Before returning an inline image, the server checks the file size and compares the SHA-256 hashes at write time and read time. A failed check returns `captureOutputDelivered=false` and no inline image.
+
+- `inline_png_size_mismatch` means the file was empty or the size could not be confirmed. Compare `bytes` with `pngBytesRead`.
+- `inline_png_content_mismatch` means the sizes matched and the server could not confirm that the contents matched. This check covers the file only. It cannot confirm that the app redrew the window or completed an action.
 
 A covered window can still pass the Win32 visibility check. If the check fails after target lookup and before pixel capture, the provider returns `window_not_visible` and skips WGC and PrintWindow.
 

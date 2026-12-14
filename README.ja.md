@@ -67,7 +67,10 @@ args = []
 <details>
 <summary>撮影に失敗した場合や代替画像が返った場合</summary>
 
-`inline_png_size_mismatch` はファイルが空か、保存時のサイズと一致するか確認できなかったことを示します。`bytes` と `pngBytesRead` を比べてください。`captureOutputCompleted=true` は書き込みの成功を示します。読み取りに失敗すると `captureOutputDelivered=false` となり、画像は応答に含まれません。サイズが同じでも内容の一致は保証できません。
+`captureOutputCompleted=true` は PNG の保存が完了したことを示します。画像を応答に含める前に、サーバーはファイルサイズと、書き込み時と読み取り時の SHA-256 ハッシュを照合します。照合に失敗すると `captureOutputDelivered=false` を返し、画像を添付しません。
+
+- `inline_png_size_mismatch` はファイルが空か、サイズの一致を確認できなかったことを示します。`bytes` と `pngBytesRead` を比べてください。
+- `inline_png_content_mismatch` はサイズが同じでも内容の一致を確認できなかったことを示します。照合の対象はファイルだけです。アプリが画面を再描画したか、操作を完了したかは確認できません。
 
 別のウィンドウに覆われた対象も Win32 の可視性チェックを通過できます。対象の特定後、画像取得直前の確認に失敗すると、`window_not_visible` を返し、WGC と PrintWindow を呼び出しません。
 

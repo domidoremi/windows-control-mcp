@@ -67,7 +67,10 @@ args = []
 <details>
 <summary>截图失败或只得到占位图</summary>
 
-`inline_png_size_mismatch` 表示文件为空，或读到的大小与保存记录不符。对照 `bytes` 和 `pngBytesRead`。`captureOutputCompleted=true` 表示文件曾写入成功。读取失败时 `captureOutputDelivered=false`，不会返回内联图片。大小相同也不能证明内容未变。
+`captureOutputCompleted=true` 表示 PNG 已保存。返回内联图片前，服务会核对文件大小，并比较写入和读回时的 SHA-256 摘要。核对失败时返回 `captureOutputDelivered=false`，不附图片。
+
+- `inline_png_size_mismatch` 表示文件为空，或无法确认大小一致。请对照 `bytes` 和 `pngBytesRead`。
+- `inline_png_content_mismatch` 表示大小相同，内容无法确认一致。这项检查只核对文件，不能证明应用已刷新画面或完成操作。
 
 被其他窗口遮挡的目标仍可通过 Win32 可见性检查。定位目标后，若采集像素前的复查失败，返回 `window_not_visible`，跳过 WGC 和 PrintWindow。
 
