@@ -750,17 +750,16 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         )?;
         let click = structured_content(&click, "action.click(fixture)")?;
         let detail = retained_desktop_content(click);
-        let semantic = click["ok"].as_bool() == Some(true)
-            && click.pointer("/data/route").and_then(Value::as_str) == Some("uia-semantic");
+        let acknowledged = fixture_invoke_acknowledged(click, &hash, &target_id);
         steps.push(SmokeStep {
             name: "uia.action.click".to_string(),
-            ok: semantic,
+            ok: acknowledged,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(detail.clone()),
         });
-        if !semantic {
+        if !acknowledged {
             return Err(format!(
-                "fixture click did not complete through UIA; {detail}"
+                "expected one acknowledged UIA Invoke on {target_id} in {hash}; {detail}"
             ));
         }
 
@@ -989,6 +988,26 @@ fn retained_desktop_content(content: &Value) -> Value {
         retained[section] = Value::Object(selected);
     }
     retained
+}
+
+fn fixture_invoke_acknowledged(click: &Value, hash: &str, target_id: &str) -> bool {
+    let target = &click["data"]["target"];
+    click["ok"] == true
+        && target["windowHandleHash"] == hash
+        && target["targetId"] == target_id
+        && target["controlType"] == "Button"
+        && ["data", "evidence"].iter().all(|&section| {
+            let receipt = &click[section];
+            receipt["route"] == "uia-semantic"
+                && receipt["dispatched"] == true
+                && receipt["dispatchStage"] == "acknowledged"
+                && receipt["dispatchPrimitiveAttempts"] == 1
+                && receipt["dispatchPrimitiveAcknowledgements"] == 1
+                && receipt["lastDispatchPrimitive"] == "InvokePattern.Invoke"
+                && receipt["partialDispatchPossible"] == false
+                && receipt["fallbackAttempted"] == false
+                && receipt["verified"] == false
+        })
 }
 
 fn capture_fixture(
@@ -1326,6 +1345,47 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_requires_one_acknowledged_invoke_on_the_resolved_button() {
+        let receipt = json!({
+            "route":"uia-semantic", "dispatched":true, "dispatchStage":"acknowledged",
+            "dispatchPrimitiveAttempts":1, "dispatchPrimitiveAcknowledgements":1,
+            "lastDispatchPrimitive":"InvokePattern.Invoke", "partialDispatchPossible":false,
+            "fallbackAttempted":false, "verified":false, "foregroundPreserved":false,
+            "cursorPreserved":null
+        });
+        let mut click = json!({"ok":true, "data":receipt, "evidence":receipt});
+        click["data"]["target"] = json!({
+            "windowHandleHash":"fixture", "targetId":"uia:button", "controlType":"Button"
+        });
+        let accepted = |value: &Value| fixture_invoke_acknowledged(value, "fixture", "uia:button");
+        assert!(accepted(&click));
+        assert!(!fixture_invoke_acknowledged(&click, "other", "uia:button"));
+        assert!(!fixture_invoke_acknowledged(&click, "fixture", "uia:other"));
+        for (field, value) in [
+            ("route", json!("win32-bg-message")),
+            ("dispatchStage", json!("partial_or_unconfirmed")),
+            ("dispatched", Value::Null),
+            ("dispatched", json!(false)),
+            ("dispatchPrimitiveAttempts", json!(2)),
+            ("dispatchPrimitiveAcknowledgements", json!(0)),
+            ("lastDispatchPrimitive", json!("TogglePattern.Toggle")),
+            ("partialDispatchPossible", json!(true)),
+            ("fallbackAttempted", json!(true)),
+            ("verified", json!(true)),
+        ] {
+            for section in ["data", "evidence"] {
+                let mut invalid = click.clone();
+                invalid[section][field] = value.clone();
+                assert!(!accepted(&invalid), "{section}.{field}");
+                let detail = retained_desktop_content(&invalid);
+                assert_eq!(detail[section].get(field), Some(&value));
+                assert_eq!(detail[section]["foregroundPreserved"], false);
+                assert_eq!(detail[section].get("cursorPreserved"), Some(&Value::Null));
+            }
+        }
+    }
 
     #[test]
     fn desktop_details_retain_black_frame_source() {
