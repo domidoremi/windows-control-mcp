@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.158`。
+Cargo 工作区版本：`0.10.159`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -107,7 +107,7 @@ args = []
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 唤醒时复查窗口所属线程和进程，记录最后检查阶段。`false` 表示不匹配，`null` 表示无法读取，两者都阻止后续截图和消息派发。恢复回读时丢失目标会让 `minimizedWakeApplied` 为 `null`。若在 `after_settle` 阶段才丢失，保留已确认的恢复记录，最终窗口状态为未知。检查无法识别同一线程内的句柄复用或检查之后的变化。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` 仅作用于 WGC。OCR、模板匹配和画面等待会请求排除光标。设置调用成功为 `true`，失败为 `false` 并保留 `wgcCursorSettingError`，未调用为 `null`。另查最终截图路径和图中光标。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | `observe.waitFor` 在画面变化等待和指定窗口的 OCR、模板等待中累计设置失败次数，保留最近一次错误。未调用不计入失败，后续成功不清零。 |
-| `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` 顶层字段比较调用前后的前台和光标。端点相同无法排除中途变化。 |
+| `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` 顶层字段比较调用前后的前台和光标。若返回 `foregroundChanged` 和 `pointerMoved`，它们使用相同端点，缺少任一端的对应采样时返回 `null`。端点相同无法排除中途变化。 |
 
 单次截图返回 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。是否尝试截图、是否唤醒窗口分别查 `captureAttempted` 和 `minimizedWakeApplied`。
 

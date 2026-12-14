@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.158`.
+Cargo workspace version: `0.10.159`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -107,7 +107,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `wakeTargetIdentityMatched`, `wakeTargetIdentityPhase` | Record the last check of the window's thread and process during wake. A mismatch (`false`) or missing sample (`null`) blocks capture and dispatch. Losing the target during restore readback leaves `minimizedWakeApplied` unknown. Loss at `after_settle` preserves the confirmed restore and leaves the final window state unknown. Checks cannot detect reuse on the same thread or changes after the check. |
 | `captureCursorRequested`, `wgcCursorSettingAcknowledged` | `captureCursor` applies only to WGC. OCR, template matching and frame waits request cursor exclusion. The setter reports `true` on success, `false` with `wgcCursorSettingError` on failure, and `null` if skipped. Check the final route and cursor pixels separately. |
 | `wgcCursorSettingFailureCount`, `lastWgcCursorSettingError` | For frame changes and fixed-window OCR or template searches, `observe.waitFor` counts failed setter calls and retains the latest error. Skipped calls do not count. Later success does not reset the count. |
-| `foregroundPreserved`, `cursorPreserved` | Top-level `observe.waitFor` fields compare the foreground window and cursor at the start and end of the call. Matching endpoints cannot rule out changes in between. |
+| `foregroundPreserved`, `cursorPreserved` | Top-level `observe.waitFor` fields compare the foreground window and cursor at the start and end of the call. When present, `foregroundChanged` and `pointerMoved` use the same endpoints and return `null` if either sample is missing. Matching endpoints cannot rule out changes in between. |
 
 UIA waits, frame waits and fixed-window OCR and template waits also track each field across samples. For UIA, `lastObservation` retains the individual read when available. When the aggregate differs from the call endpoints, check `providerObservation` (or `waitObservation` if the provider already supplied its own record). Any observed change yields `false`. Otherwise a missing sample yields `null`, and only consistent samples yield `true`.
 

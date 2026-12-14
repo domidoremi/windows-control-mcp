@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.158`。
+Cargo ワークスペースのバージョン `0.10.159`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -107,7 +107,7 @@ args = []
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 復元時に対象ウィンドウのスレッドとプロセスを照合し、最後の確認段階を記録します。不一致 (`false`) と取得不能 (`null`) は画像取得と送信を中止します。復元確認時に対象を見失うと `minimizedWakeApplied` は `null` になります。`after_settle` で見失った場合は確認済みの復元を記録し、最終状態は不明とします。同一スレッド内のハンドル再利用や確認後の変化は検出できません。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` は WGC 専用です。OCR、テンプレート照合、画面変化の待機ではカーソルの除外を要求します。設定 API が成功した場合は `true`、失敗した場合は `false` と `wgcCursorSettingError`、未呼び出しの場合は `null` を返します。最終経路と画像内のカーソルは別途確認します。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | 画面変化の待機と指定ウィンドウの OCR・テンプレート照合の待機では、`observe.waitFor` が設定の失敗回数と直近のエラーを保持します。未呼び出しは数えず、後で成功しても累計は変わりません。 |
-| `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` の最上位フィールドは呼び出し前後の前面ウィンドウとカーソルを比較します。前後が一致しても途中の変化は否定できません。 |
+| `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` の最上位フィールドは呼び出し前後の前面ウィンドウとカーソルを比較します。`foregroundChanged` と `pointerMoved` がある場合は同じ時点を比較し、片方でも観測値が欠けていれば `null` を返します。前後が一致しても途中の変化は否定できません。 |
 
 UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機では、各観測の結果も個別に集計します。UIA の `lastObservation` は該当する検索時の観測値を保持します。集計結果が呼び出し前後の比較と異なる場合は `providerObservation`（プロバイダーの記録がすでにある場合は `waitObservation`）を確認します。一度でも変化を観測すると `false`、変化が観測されず欠測があれば `null`、すべての観測で維持された場合のみ `true` を返します。
 
