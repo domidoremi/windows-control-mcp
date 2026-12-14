@@ -143,8 +143,8 @@ mod imp {
     use crate::providers::wgc;
     use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
-        BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
-        FrameIdentity, TargetIdentity, VisualTarget, is_window_minimized, visual_target_by_hash,
+        BackgroundWakeOutcome, SessionObservation, SessionSnapshot,
+        FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash,
         wake_shared_window_background, window_rect,
     };
     use crate::types::JsonObject;
@@ -814,6 +814,10 @@ mod imp {
                 payload.insert("captureError".into(), json!({"code": error.code, "message": error.message}));
             }
         }
+        (Err(frame_identity_error(payload, phase, matched)), None)
+    }
+
+    fn frame_identity_error(mut payload: JsonObject, phase: &str, matched: Option<bool>) -> ProviderError {
         if let Some(reason) = payload.remove("degradedReason") {
             payload.insert("captureDegradedReason".into(), reason);
         }
@@ -826,7 +830,9 @@ mod imp {
         payload.insert("visualTargetIdentityScope".into(), json!("top_level_hwnd_thread_process"));
         payload.insert("degradedReason".into(), json!(if matched.is_some() { "visual_target_identity_changed" } else { "visual_target_identity_unavailable" }));
         payload.insert("backgroundSafe".into(), json!(false));
-        (Err(ProviderError::new("target_not_found", message, payload)), None)
+        payload.insert("captureReliable".into(), json!(false));
+        payload.insert("captureOutputDelivered".into(), json!(false));
+        ProviderError::new("target_not_found", message, payload)
     }
 
     fn finish_memory_capture(
@@ -1082,16 +1088,45 @@ mod imp {
         }
     }
 
+    struct FileCaptureOutput<'a> {
+        path: &'a Path,
+        target_matches: &'a dyn Fn() -> Option<bool>,
+    }
+
+    impl FileCaptureOutput<'_> {
+        fn check(&self, phase: &str) -> Result<(), ProviderError> {
+            match (self.target_matches)() {
+                Some(true) => Ok(()),
+                matched => {
+                    let mut payload = JsonObject::new();
+                    mark_capture_not_attempted(&mut payload);
+                    payload.insert("captureOutputCompleted".into(), json!(false));
+                    Err(frame_identity_error(payload, phase, matched))
+                }
+            }
+        }
+
+        fn write(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), ProviderError> {
+            self.check("before_output")?;
+            write_rgba_png(self.path, width, height, rgba).map_err(|mut error| {
+                error.payload.insert("captureStage".into(), json!("output_write"));
+                error.payload.insert("degradedReason".into(), json!("capture_output_write_failed"));
+                error
+            })
+        }
+    }
+
     fn capture_window_background(
         hwnd: HWND,
         bounds: NormalizedBounds,
         capture_cursor: bool,
-        output_path: &Path,
+        output: &FileCaptureOutput<'_>,
     ) -> Result<CaptureOutcome, ProviderError> {
+        output.check("before_capture")?;
         let frame_budget = FrameByteBudget::default();
         let attempt = wgc::capture_window_frame_with_budget(hwnd, capture_cursor, frame_budget);
         let result = capture_window_background_from_wgc_result(
-            hwnd, bounds, output_path, attempt.result, attempt.cleanup, frame_budget,
+            hwnd, bounds, output, attempt.result, attempt.cleanup, frame_budget,
         );
         with_wgc_observation(result, attempt.observation)
     }
@@ -1119,7 +1154,7 @@ mod imp {
     }
 
     fn capture_window_background_from_wgc_result(
-        hwnd: HWND, bounds: NormalizedBounds, output_path: &Path,
+        hwnd: HWND, bounds: NormalizedBounds, output: &FileCaptureOutput<'_>,
         wgc_result: Result<wgc::CapturedFrame, wgc::CaptureError>,
         wgc_cleanup: NativeCleanupReport,
         frame_budget: FrameByteBudget,
@@ -1138,14 +1173,13 @@ mod imp {
                         progress.insert("allBlackFrame".to_string(), json!(all_black));
                         progress
                     };
-                    write_rgba_png(output_path, frame.width, frame.height, &frame.rgba)
+                    output.write(frame.width, frame.height, &frame.rgba)
                         .map_err(|mut err| {
                             err.payload.extend(frame_evidence(false));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
-                            err.payload.insert("captureStage".to_string(), json!("output_write"));
+                            err.payload.insert("captureRoute".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("wgcRuntimeLifetime".to_string(), json!(frame.runtime_lifetime));
                             err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                            err.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
                             err
                         })?;
                     return Ok(CaptureOutcome {
@@ -1183,6 +1217,16 @@ mod imp {
 
         // 2. Lightweight background fallback: PrintWindow(PW_RENDERFULLCONTENT).
         // Never silently fall back to screen-copy BitBlt which could capture unrelated windows.
+        output.check("before_fallback").map_err(|mut error| {
+            error.payload.insert("route".into(), json!("wgc-d3d11"));
+            error.payload.insert("captureRoute".into(), json!("wgc-d3d11"));
+            error.payload.insert("captureAttempted".into(), json!(true));
+            error.payload.insert("captureProduced".into(), json!(wgc_returned_black.then_some(true)));
+            error.payload.insert("captureFrameReadbackCompleted".into(), json!(wgc_returned_black.then_some(true)));
+            error.payload.insert("wgcError".into(), json!(wgc_error));
+            error.payload.insert("wgcCleanup".into(), json!(wgc_cleanup));
+            error
+        })?;
         let print_frame = capture_via_print_window_rgba(hwnd, frame_budget)
             .map_err(|mut err| {
                 capture_failure_progress(&mut err, true, frame_budget);
@@ -1192,21 +1236,20 @@ mod imp {
                 err.payload.entry("degradedReason".to_string()).or_insert(json!("print_window_capture_failed"));
                 err
             })?;
-        write_print_window_frame(output_path, print_frame, wgc_returned_black, wgc_error, wgc_cleanup, frame_budget)
+        write_print_window_frame(output, print_frame, wgc_returned_black, wgc_error, wgc_cleanup, frame_budget)
     }
 
     fn write_print_window_frame(
-        output_path: &Path, frame: PrintWindowFrame, wgc_returned_black: bool,
+        output: &FileCaptureOutput<'_>, frame: PrintWindowFrame, wgc_returned_black: bool,
         wgc_error: Option<String>, wgc_cleanup: JsonObject, frame_budget: FrameByteBudget,
     ) -> Result<CaptureOutcome, ProviderError> {
-        write_rgba_png(output_path, frame.bounds.width, frame.bounds.height, &frame.rgba)
+        output.write(frame.bounds.width, frame.bounds.height, &frame.rgba)
             .map_err(|mut error| {
                 error.payload.extend(print_window_frame_evidence(&frame, false, frame_budget));
                 error.payload.insert("route".to_string(), json!("print-window"));
-                error.payload.insert("captureStage".to_string(), json!("output_write"));
+                error.payload.insert("captureRoute".to_string(), json!("print-window"));
                 error.payload.insert("wgcError".to_string(), json!(wgc_error));
                 error.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
-                error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
                 error.payload.insert("captureBounds".to_string(), json!({
                     "left": frame.bounds.left, "top": frame.bounds.top,
                     "width": frame.bounds.width, "height": frame.bounds.height,
@@ -1260,12 +1303,38 @@ mod imp {
         options: CaptureOptions,
     ) -> Result<JsonObject, ProviderError> {
         let before = SessionSnapshot::capture();
-        let minimized_before = is_window_minimized(window_handle_hash);
+        let target = visual_target_by_hash(window_handle_hash);
+        let minimized = || target.map(|(hwnd, _)| unsafe { IsIconic(hwnd) }.as_bool());
+        let minimized_before = minimized();
         let mut wake = None;
-        let result = screenshot_capture_impl(window_handle_hash, output_path, options, &mut wake);
-        let minimized_after = is_window_minimized(window_handle_hash);
+        let output = FileCaptureOutput {
+            path: output_path,
+            target_matches: &|| visual_target_by_hash(window_handle_hash).map(|current| Some(current) == target),
+        };
+        let result = screenshot_capture_impl(window_handle_hash, target, &output, options, &mut wake);
+        let (result, minimized_after) = check_file_sample(result, minimized(), output.target_matches);
         let observation = SessionSnapshot::capture().observation_since(before);
         finish_file_capture(result, options, minimized_before, minimized_after, observation, wake)
+    }
+
+    fn check_file_sample(
+        result: Result<JsonObject, ProviderError>, minimized: Option<bool>, matches: &dyn Fn() -> Option<bool>,
+    ) -> (Result<JsonObject, ProviderError>, Option<bool>) {
+        if minimized.is_none() || result.as_ref().is_err_and(|e| e.payload.contains_key("visualTargetIdentityPhase")) {
+            return (result, None);
+        }
+        let matched = matches();
+        if matched == Some(true) {
+            return (result, minimized);
+        }
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(mut error) => {
+                error.payload.insert("captureError".into(), json!({"code": error.code, "message": error.message}));
+                error.payload
+            }
+        };
+        (Err(frame_identity_error(payload, "after_capture", matched)), None)
     }
 
     fn finish_file_capture(
@@ -1353,15 +1422,13 @@ mod imp {
     }
 
     fn write_placeholder_png(
-        path: &Path, progress: &mut JsonObject, reason: &'static str,
+        output: &FileCaptureOutput<'_>, progress: &mut JsonObject, reason: &'static str,
     ) -> Result<(), ProviderError> {
         progress.insert("allBlackFrame".to_string(), serde_json::Value::Null);
-        write_rgba_png(path, 1, 1, &[0; 4]).map_err(|mut error| {
+        output.write(1, 1, &[0; 4]).map_err(|mut error| {
             error.payload.extend(progress.clone());
             error.payload.insert("route".to_string(), json!("none"));
-            error.payload.insert("captureStage".to_string(), json!("output_write"));
             error.payload.insert("captureOutputCompleted".to_string(), json!(false));
-            error.payload.insert("degradedReason".to_string(), json!("capture_output_write_failed"));
             error.payload.insert("pngPlaceholderReason".to_string(), json!(reason));
             error
         })
@@ -1385,13 +1452,14 @@ mod imp {
 
     fn screenshot_capture_impl(
         window_handle_hash: &str,
-        output_path: &Path,
+        target: Option<VisualTarget>,
+        output: &FileCaptureOutput<'_>,
         options: CaptureOptions,
         wake_outcome: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<JsonObject, ProviderError> {
         let minimized_strategy = options.minimized_strategy;
         let dpi_awareness = "per_monitor_v2_scoped";
-        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+        let Some((hwnd, owner)) = target else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("provider".to_string(), json!("windows-rust"));
@@ -1418,7 +1486,7 @@ mod imp {
             ));
         };
 
-        let minimized = prepare_minimized_capture(hwnd, None, minimized_strategy, wake_outcome)?;
+        let minimized = prepare_minimized_capture(hwnd, Some(owner), minimized_strategy, wake_outcome)?;
         let minimized_wake_applied = wake_outcome.as_ref().is_some_and(|wake| wake.applied);
         let wake_foreground_preserved = wake_outcome.as_ref()
             .is_none_or(|wake| wake.foreground_preserved == Some(true));
@@ -1455,7 +1523,7 @@ mod imp {
             degraded_reason,
             intrusive_fallback_required,
         ) = if minimized {
-            write_placeholder_png(output_path, &mut capture_progress, "minimized_no_frame").map_err(retain_state)?;
+            write_placeholder_png(output, &mut capture_progress, "minimized_no_frame").map_err(retain_state)?;
             (
                 "none",
                 "minimized-window-metadata-only",
@@ -1468,7 +1536,7 @@ mod imp {
                 false,
             )
         } else if bounds.empty {
-            write_placeholder_png(output_path, &mut capture_progress, "empty_window_bounds").map_err(retain_state)?;
+            write_placeholder_png(output, &mut capture_progress, "empty_window_bounds").map_err(retain_state)?;
             (
                 "none",
                 "empty-window-bounds",
@@ -1486,7 +1554,7 @@ mod imp {
                 hwnd,
                 bounds,
                 options.capture_cursor,
-                output_path,
+                output,
             ).map_err(retain_state)?;
             border_disabled = outcome.border_disabled;
             cursor_disabled = outcome.cursor_disabled;
@@ -1513,7 +1581,7 @@ mod imp {
 
         record_png_output(&mut capture_progress, cap_w, cap_h);
         capture_progress.insert("windowState".to_string(), json!(window_state));
-        let bytes = fs::metadata(output_path)
+        let bytes = fs::metadata(output.path)
             .map_err(|err| {
                 let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
                 error.payload.extend(capture_progress.clone());
@@ -1542,7 +1610,7 @@ mod imp {
         out.insert("route".to_string(), json!(route));
         out.insert("captureRoute".to_string(), json!(route));
         out.insert("captureOutputCompleted".to_string(), json!(true));
-        out.insert("path".to_string(), json!(output_path.display().to_string()));
+        out.insert("path".to_string(), json!(output.path.display().to_string()));
         out.insert("bytes".to_string(), json!(bytes));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
@@ -1607,6 +1675,10 @@ mod imp {
         use std::time::Duration;
 
         include!("screenshot_win32_tests.rs");
+
+        fn stable_output(path: &Path) -> FileCaptureOutput<'_> {
+            FileCaptureOutput { path, target_matches: &|| Some(true) }
+        }
 
         // The observer runs only after real capture and its metadata have completed.
         pub(super) fn notify_capture_completed(
@@ -1750,7 +1822,7 @@ mod imp {
                 let wgc_error = Some("controlled WGC fallback".to_string());
                 let cleanup = controlled_wgc_cleanup(false).payload();
                 let mut outcome = write_print_window_frame(
-                    &output.0, frame(), wgc_black, wgc_error.clone(), cleanup.clone(), budget,
+                    &stable_output(&output.0), frame(), wgc_black, wgc_error.clone(), cleanup.clone(), budget,
                 ).unwrap();
                 record_png_output(&mut outcome.capture_progress, outcome.width, outcome.height);
                 let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
@@ -1789,7 +1861,7 @@ mod imp {
                 width: 1, height: 1, rgba: vec![0, 0, 0, 255], ..controlled_wgc_frame()
             };
             let outcome = capture_window_background_from_wgc_result(
-                HWND::default(), normalize_capture_bounds(0, 0, 1, 1), &output.0, Ok(frame),
+                HWND::default(), normalize_capture_bounds(0, 0, 1, 1), &stable_output(&output.0), Ok(frame),
                 controlled_wgc_cleanup(false), FrameByteBudget::default(),
             ).unwrap();
             assert_eq!(outcome.route, "wgc-d3d11");
@@ -1806,7 +1878,7 @@ mod imp {
             )));
             let mut progress = JsonObject::new();
             mark_capture_not_attempted(&mut progress);
-            write_placeholder_png(&output.0, &mut progress, "minimized_no_frame").unwrap();
+            write_placeholder_png(&stable_output(&output.0), &mut progress, "minimized_no_frame").unwrap();
             assert_eq!(progress.get("allBlackFrame"), Some(&serde_json::Value::Null));
             let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
             assert_eq!((image.width, image.height), (1, 1));
@@ -1814,7 +1886,7 @@ mod imp {
 
             let blocked = output.0.join("shot.png");
             for reason in ["minimized_no_frame", "empty_window_bounds"] {
-                let error = write_placeholder_png(&blocked, &mut progress, reason).unwrap_err();
+                let error = write_placeholder_png(&stable_output(&blocked), &mut progress, reason).unwrap_err();
                 assert_eq!(error.payload.get("allBlackFrame"), Some(&serde_json::Value::Null));
                 assert_eq!(error.payload["captureStage"], json!("output_write"));
                 assert_eq!(error.payload["degradedReason"], json!("capture_output_write_failed"));

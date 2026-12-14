@@ -1484,7 +1484,7 @@ fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
             NativeCleanupReport::default(), budget,
         ).unwrap_err();
         let file_error = capture_window_background_from_wgc_result(
-            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), &output.0,
+            HWND::default(), normalize_capture_bounds(0, 0, 2, 2), &stable_output(&output.0),
             Err(wgc::CaptureError::BudgetExceeded(exceeded)),
             NativeCleanupReport::default(), budget,
         ).err().unwrap();
@@ -1548,6 +1548,97 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
         was_minimized: true, still_minimized: false,
         foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
         z_order_at_bottom: Some(true), z_order_above_shell: Some(false), settled_z_order: (None, None), error: None,
+    }
+}
+
+#[test]
+fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting_files() {
+    let file = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-bound-file-{}.png", crate::result::trace_id(),
+    )));
+    fs::write(&file.0, b"original").unwrap();
+    let bounds = normalize_capture_bounds(0, 0, 2, 2);
+    let budget = FrameByteBudget::default();
+    for matched in [Some(false), None] {
+        let output = FileCaptureOutput { path: &file.0, target_matches: &|| matched };
+        let early = capture_window_background(HWND::default(), bounds, false, &output).err().unwrap();
+        assert_eq!(early.payload["visualTargetIdentityPhase"], "before_capture");
+        assert_eq!(early.payload["captureAttempted"], false);
+        let fallback = capture_window_background_from_wgc_result(
+            HWND::default(), bounds, &output, Err("controlled failure".to_string().into()),
+            controlled_wgc_cleanup(false), budget,
+        ).err().unwrap();
+        assert_eq!(fallback.payload["visualTargetIdentityPhase"], "before_fallback");
+        assert_eq!(fallback.payload["captureRoute"], "wgc-d3d11");
+        assert_eq!(fallback.payload["printWindowFallbackAttempted"], false);
+        assert_eq!(fallback.payload["wgcError"], "controlled failure");
+        assert!(fallback.payload["captureFrameReadbackCompleted"].is_null());
+        let wgc = capture_window_background_from_wgc_result(
+            HWND::default(), bounds, &output, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), budget,
+        ).err().unwrap();
+        let print = write_print_window_frame(
+            &output, PrintWindowFrame {
+                bounds, source_dimensions: (2, 2), rgba: vec![255; 16], all_black: false, worker: None,
+            }, false, Some("controlled failure".into()), controlled_wgc_cleanup(false).payload(), budget,
+        ).err().unwrap();
+        let mut progress = JsonObject::new();
+        mark_capture_not_attempted(&mut progress);
+        let placeholder = write_placeholder_png(&output, &mut progress, "minimized_no_frame").unwrap_err();
+        assert_eq!(placeholder.payload["pngPlaceholderReason"], "minimized_no_frame");
+        for (error, route) in [(wgc, "wgc-d3d11"), (print, "print-window"), (placeholder, "none")] {
+            let (result, state) = check_file_sample(Err(error), Some(false), &|| unreachable!());
+            let error = result.unwrap_err();
+            assert_eq!(state, None);
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["visualTargetIdentityMatched"], json!(matched));
+            assert_eq!(error.payload["visualTargetIdentityPhase"], "before_output");
+            assert_eq!(error.payload["captureRoute"], route);
+            assert_eq!(error.payload["captureFrameReadbackCompleted"], route != "none");
+            assert_eq!(error.payload["printWindowFallbackAttempted"], route == "print-window");
+            for key in ["backgroundSafe", "captureReliable", "captureOutputCompleted", "captureOutputDelivered"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
+        assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
+    let captured = json!({
+        "route":"wgc-d3d11", "captureOutputCompleted":true, "captureOutputDelivered":true,
+        "path":"controlled.png", "captureReliable":true, "backgroundSafe":true,
+    }).as_object().unwrap().clone();
+    let (ok, state) = check_file_sample(Ok(captured.clone()), Some(false), &|| Some(true));
+    assert_eq!(ok.unwrap(), captured);
+    assert_eq!(state, Some(false));
+    for failed in [false, true] {
+        let sample = if failed {
+            Err(capture_preflight_error("window_geometry_unavailable", "no bounds"))
+        } else { Ok(captured.clone()) };
+        let (result, state) = check_file_sample(sample, Some(false), &|| Some(false));
+        let receipt = finish_file_capture(
+            result, CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+            Some(true), state, SessionObservation { foreground_preserved: Some(true), cursor_preserved: None },
+            Some(controlled_applied_wake()),
+        ).unwrap_err().payload;
+        assert_eq!(receipt["visualTargetIdentityPhase"], "after_capture");
+        assert_eq!(receipt["degradedReason"], "visual_target_identity_changed");
+        assert_eq!(receipt["minimizedWakeApplied"], true);
+        assert_eq!(receipt["foregroundPreserved"], true);
+        for key in ["cursorPreserved", "windowMinimizedAfter", "windowStateChanged", "visualChangeObserved"] {
+            assert!(receipt[key].is_null(), "{key}");
+        }
+        for key in ["dispatched", "verified", "backgroundSafe", "captureReliable", "captureOutputDelivered"] {
+            assert_eq!(receipt[key], false, "{key}");
+        }
+        if failed {
+            assert_eq!(receipt["captureError"]["message"], "no bounds");
+            assert_eq!(receipt["captureDegradedReason"], "window_geometry_unavailable");
+        } else {
+            assert_eq!(receipt["path"], "controlled.png");
+            assert_eq!(receipt["captureOutputCompleted"], true);
+        }
     }
 }
 
@@ -2032,7 +2123,7 @@ fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
         HWND::default(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), FrameByteBudget::default(),
     ).unwrap_err();
     let file_error = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
+        HWND::default(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true),
         FrameByteBudget::default(),
     ).err().unwrap();
     assert!(!output.0.exists());
@@ -2189,7 +2280,7 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
         "wcm-sparse-wgc-{}.png", crate::result::trace_id(),
     )));
     let result = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &output.0, Ok(source), controlled_wgc_cleanup(false), budget,
+        HWND::default(), bounds, &stable_output(&output.0), Ok(source), controlled_wgc_cleanup(false), budget,
     );
     let timing = json!({"withinCaptureInterval":true, "applicationRedrawVerified":false});
     let outcome = with_wgc_observation(result, wgc::CaptureObservation {
@@ -2229,7 +2320,7 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
         "wcm-wgc-cleanup-ack-{}.png", crate::result::trace_id(),
     )));
     let outcome = capture_window_background_from_wgc_result(
-        HWND::default(), bounds, &output.0, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
+        HWND::default(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
         FrameByteBudget::default(),
     ).unwrap();
     let image = crate::providers::vision::decode_png_bytes(&fs::read(&output.0).unwrap()).unwrap();
@@ -2269,7 +2360,7 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
         let print_calls = PRINT_WINDOW_CALLS.load(Ordering::SeqCst);
         let before = SessionSnapshot::capture();
         let mut error = capture_window_background_from_wgc_result(
-            window.0, visible, &blocked_path, wgc_result, controlled_wgc_cleanup(false),
+            window.0, visible, &stable_output(&blocked_path), wgc_result, controlled_wgc_cleanup(false),
             FrameByteBudget::default(),
         ).err().unwrap();
         // WM_PRINT callbacks are diagnostics, not a count of native PrintWindow invocations.
@@ -2401,7 +2492,7 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         let outcome = capture_window_background_from_wgc_result(
             window.0,
             visible,
-            &output.0,
+            &stable_output(&output.0),
             Err("controlled WGC unavailable".to_string().into()),
             NativeCleanupReport::default(),
             FrameByteBudget::default(),
