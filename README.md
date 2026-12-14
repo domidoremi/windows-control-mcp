@@ -157,7 +157,9 @@ When a newer frame has already been applied, the older sample reports `stale_obs
 
 Two WGC captures of the same window can finish out of order. If the frame that arrives later was composed earlier, the snapshot keeps the baseline and reports `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. This check requires usable timestamps on both frames. With missing timestamps or a switch to PrintWindow, capture completion time still determines order.
 
-For the same out-of-order case, `isolation.session` keeps the baseline and returns the image if requested. The receipt and `lastOperation` report `observationStatus=stale_observation`, `baselineUnchanged=true`, `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. If the window identity check fails, the worker withholds the image and clears that window’s baseline.
+`isolation.session` captures the window using the handle the worker checked. The worker rechecks the handle and window ownership after a background wake and at the end of the operation. If a check fails, it withholds the image and clears that window’s baseline.
+
+For an older frame, the worker keeps the baseline and returns the image if requested. The receipt and `lastOperation` report `observationStatus=stale_observation`, `baselineUnchanged=true`, `discardedReason=older_wgc_composition` and `visualChangeObserved=null`.
 
 In `budgetUsage`, `screenshotsStarted` counts frame requests recorded by the session, including preflight failures and late samples. `captureAttempts` counts samples with `captureAttempted=true`, including failures. A fallback counts once with its original request. `captureAttemptsUnknown` counts samples with missing or unknown attempt status.
 

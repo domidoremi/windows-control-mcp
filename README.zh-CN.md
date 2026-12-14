@@ -157,7 +157,9 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 同一窗口连续两次用 WGC 截图时，如果后返回的画面合成得更早，快照会保留原基线，记录 `discardedReason=older_wgc_composition`，并将 `visualChangeObserved` 设为 `null`。两帧都要有可用的合成时间。缺少时间或切换到 PrintWindow 时，仍按采集完成时间判断先后。
 
-`isolation.session` 遇到同样的旧帧时，会保留原基线和按需返回的截图。回执和 `lastOperation` 都会记录 `observationStatus=stale_observation`、`baselineUnchanged=true`、`discardedReason=older_wgc_composition` 和 `visualChangeObserved=null`。窗口身份检查失败时，工作进程会撤回图像并清除该窗口的基线。
+`isolation.session` 使用已核对的窗口句柄截图。后台唤醒后和操作结束时，工作进程会重新核对句柄和窗口归属。检查失败时不返回图像，并清除该窗口的基线。
+
+隔离截图遇到旧帧时，会保留原基线并按需返回截图。回执和 `lastOperation` 都会记录 `observationStatus=stale_observation`、`baselineUnchanged=true`、`discardedReason=older_wgc_composition` 和 `visualChangeObserved=null`。
 
 `budgetUsage.screenshotsStarted` 统计会话记录的帧请求，包括预检失败和迟到的样本。`captureAttempts` 统计 `captureAttempted=true` 的样本，包括采集失败。一次请求中即使回退也只计一次。`captureAttemptsUnknown` 统计尝试状态缺失或未知的样本。
 
