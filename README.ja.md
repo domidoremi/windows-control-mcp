@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.134`。
+Cargo ワークスペースのバージョン `0.10.135`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -90,6 +90,7 @@ args = []
 | `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
+| `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | `verifyVisualChange` では各画像の取得前後にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。基準画像の取得時に不一致や取得不能があれば送信を中止し、画像取得の診断を `evidence` に残します。送信後に対象を見失った場合は送信結果を保持し、`verification` に理由を記録して `visualChangeObserved=null` とします。同一スレッドでのハンドル再利用や確認後の変化は検出できません。 |

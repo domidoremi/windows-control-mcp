@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.134`.
+Cargo workspace version: `0.10.135`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -90,6 +90,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `verification.reason` | After a successful baseline capture, background messages with `dispatched=null` skip comparison and report `action_dispatch_partial_or_unconfirmed`. Some messages may already be queued. Check the target before retrying. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
+| `frame_changed` | `frame_changed` checks the top-level handle, thread and process before and after each capture against the original target. A missing or different target stops the wait with `target_not_found`. `visualTargetIdentityPhase` identifies the failed check. Earlier comparisons remain in `visualChangeObservedDuringWait`. |
 | `visualChangeObservedDuringWait` | For `frame_changed`, any valid comparison that detects a change sets this to `true`, even if the frame returns to baseline or the wait times out. It is `false` if all valid comparisons found no change and `null` if none were possible. Check `conditionVerified` for a match before the deadline. |
 | `evidence.diff` | For same-route, same-size frames, `frame_changed` counts a pixel when any RGB channel differs by at least `channelThreshold`. A positive `changedRatio` records a change. The ratio must reach `minChangeRatio` to qualify. A resize also qualifies and reports `resized=true` and `diff=null`. |
 | `visualTargetIdentityMatched`, `visualTargetIdentityPhase` | With `verifyVisualChange`, the top-level handle, thread and process are checked before and after each capture. A mismatch or missing sample at baseline blocks dispatch and preserves any capture diagnostics in `evidence`. Later loss preserves the dispatch result, records the failure in `verification` and leaves `visualChangeObserved=null`. Samples cannot exclude reuse on the same thread or changes after a check. |
