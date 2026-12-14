@@ -464,6 +464,10 @@ mod imp {
         wake_window(hwnd, false, None).1
     }
 
+    pub(crate) fn wake_owned_target((hwnd, owner): VisualTarget) -> BackgroundWakeOutcome {
+        wake_window(hwnd, false, Some(owner)).1
+    }
+
     pub(crate) fn wake_shared_window_background(hwnd: HWND, bound: Option<TargetIdentity>) -> BackgroundWakeOutcome {
         wake_window(hwnd, true, bound).1
     }
@@ -478,7 +482,7 @@ mod imp {
         let before = SessionSnapshot::capture();
         let identity = || TargetIdentity::capture(hwnd);
         let minimized = || unsafe { IsIconic(hwnd) }.as_bool();
-        // A wait already identified this window. Never adopt a replacement owner before restore.
+        // Never adopt a replacement owner when the caller already identified this window.
         let expected = bound.or_else(identity);
         let mut result = restore_checked(
             expected, identity, minimized,
@@ -1168,7 +1172,7 @@ mod imp {
 #[cfg(windows)]
 pub(crate) use imp::{
     FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash, wake_interaction_target,
-    wake_shared_window_background,
+    wake_owned_target, wake_shared_window_background,
 };
 
 #[cfg(windows)]

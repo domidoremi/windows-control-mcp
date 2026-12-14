@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::providers::capture_budget::MAX_PNG_BYTES;
 use crate::providers::screenshot::MinimizedStrategy;
-use crate::providers::window::{BackgroundWakeOutcome, SessionObservation};
+use crate::providers::window::{BackgroundWakeOutcome, SessionObservation, TargetIdentity, VisualTarget};
 
 use super::super::control::{
     ControlCommand, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OwnedWindow, PROTOCOL_VERSION, WORKER_FLAG,
@@ -1235,6 +1235,14 @@ fn execute_native(
     }
 }
 
+fn request_owned_wake(
+    target: &OwnedWindow, hwnd: HWND, lease: Instant,
+    restore: impl FnOnce(VisualTarget) -> BackgroundWakeOutcome,
+) -> Result<BackgroundWakeOutcome, ProviderError> {
+    check_owned_capture_lease(lease)?;
+    Ok(restore((hwnd, TargetIdentity { thread: target.thread_id, process: target.process_id })))
+}
+
 fn execute_owned_capture(
     target: &OwnedWindow,
     hwnd: HWND,
@@ -1260,7 +1268,7 @@ fn execute_owned_capture(
         if owned_wake {
             admitted = Some(false);
             owned_desktop.check(&mut desktop_checks, "beforeWake")?;
-            let outcome = crate::providers::window::wake_minimized_window_background(hwnd);
+            let outcome = request_owned_wake(target, hwnd, lease, crate::providers::window::wake_owned_target)?;
             let boundary_confirmed = owned_wake_boundary_confirmed(&outcome);
             let applied = outcome.applied;
             wake = Some(outcome);
@@ -1289,6 +1297,7 @@ fn execute_owned_capture(
         check_owned_capture_lease(lease)?;
         if owned_wake {
             owned_desktop.check(&mut desktop_checks, "beforeCapture")?;
+            check_owned_capture_lease(lease)?;
             admitted = Some(true);
         }
         capture_attempted = true;
@@ -2147,6 +2156,41 @@ mod tests {
         assert_eq!(failed.message, first.message);
         assert_eq!(failed.payload["queryErrors"]["ownedDesktopName"], json!(error_detail(&second)));
         assert_eq!(failed.payload["desktopIsInput"], json!(false));
+    }
+
+    #[test]
+    fn owned_wake_uses_verified_owner_and_skips_restore_after_lease_expiry() {
+        let target = frame_target(42);
+        let hwnd = HWND(std::ptr::without_provenance_mut(7));
+        let expired = request_owned_wake(&target, hwnd, Instant::now(), |_| unreachable!()).unwrap_err();
+        assert_eq!(expired.code, "observation_cancelled");
+        assert_eq!(expired.payload["sessionExpired"], true);
+        for matched in [None, Some(false)] {
+            let wake = request_owned_wake(
+                &target, hwnd, Instant::now() + Duration::from_secs(1), |(handle, owner)| {
+                    assert_eq!(handle, hwnd);
+                    assert_eq!(owner.thread, target.thread_id);
+                    assert_eq!(owner.process, target.process_id);
+                    BackgroundWakeOutcome {
+                        identity_phase: crate::providers::window::WakeIdentityPhase::BeforeWake,
+                        identity_matched: matched, was_minimized: false, applied: false,
+                        z_order_lowered: false, z_order_at_bottom: None,
+                        ..successful_wake()
+                    }
+                },
+            ).unwrap();
+            assert!(!owned_wake_boundary_confirmed(&wake));
+            let error = finish_owned_capture(
+                Err(ProviderError::unavailable("Unconfirmed owner")), MinimizedStrategy::BackgroundWake,
+                Some(true), Some(false), SessionObservation::default(), Some(wake), false,
+            ).unwrap_err();
+            assert_eq!(error.payload["wakeTargetIdentityMatched"], json!(matched));
+            assert_eq!(error.payload["wakeTargetIdentityPhase"], "before_wake");
+            assert_eq!(error.payload["windowMinimizedAfter"], Value::Null);
+            for key in ["minimizedWakeAttempted", "zOrderLowered", "captureAttempted", "dispatched", "backgroundSafe"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
     }
 
     #[test]
