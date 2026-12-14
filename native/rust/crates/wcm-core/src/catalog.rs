@@ -994,7 +994,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.select",
             title: "Select",
-            description: "Optional UIA/DOM select action, hidden by default. Retains partial expansion and session observations. UIA selectionChangeObserved compares the same item's selected state before and after Select. selectionVerified requires acknowledgement and itemSelectedAfter=true for the resolved item. Direct mode selects the target itself.",
+            description: "Optional UIA/DOM select action, hidden by default. UIA direct mode selects the target itself. DOM requires an enabled native single-select and one enabled option with a unique exact value. selectionChangeObserved compares the same item's selected state before and after dispatch. selectionVerified requires acknowledgement and itemSelectedAfter=true. Retains partial expansion and session observations.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,

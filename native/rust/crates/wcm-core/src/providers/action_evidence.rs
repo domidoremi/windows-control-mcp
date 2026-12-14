@@ -85,6 +85,18 @@ impl DispatchProgress {
     }
 }
 
+pub(crate) fn attach_selection_readback(
+    out: &mut JsonObject,
+    before: Option<bool>,
+    after: Option<bool>,
+    acknowledged: bool,
+) {
+    out.insert("itemSelectedBefore".to_string(), json!(before));
+    out.insert("itemSelectedAfter".to_string(), json!(after));
+    out.insert("selectionChangeObserved".to_string(), json!(before.zip(after).map(|(a, b)| a != b)));
+    out.insert("selectionVerified".to_string(), json!(acknowledged && after == Some(true)));
+}
+
 pub(crate) fn minimized_state(hash: Option<&str>) -> Option<bool> {
     #[cfg(windows)]
     {

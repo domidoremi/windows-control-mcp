@@ -39,7 +39,7 @@ mod imp {
     use windows::core::{BSTR, Interface};
 
     use crate::providers::window::{find_window_by_hash, hash_handle_from_hwnd};
-    use crate::providers::action_evidence::{DispatchProgress, observe_action};
+    use crate::providers::action_evidence::{DispatchProgress, attach_selection_readback, observe_action};
     use crate::providers::{ProviderError, bounds_object, hash_text_16};
     use crate::types::JsonObject;
 
@@ -1344,18 +1344,6 @@ mod imp {
         observe_action(target, "uia-semantic", "uia_selection_readback", |dispatch| {
             uia_select_dispatch(target, value, timeout_ms, dispatch)
         })
-    }
-
-    fn attach_selection_readback(
-        out: &mut JsonObject,
-        before: Option<bool>,
-        after: Option<bool>,
-        acknowledged: bool,
-    ) {
-        out.insert("itemSelectedBefore".to_string(), json!(before));
-        out.insert("itemSelectedAfter".to_string(), json!(after));
-        out.insert("selectionChangeObserved".to_string(), json!(before.zip(after).map(|(a,b)| a != b)));
-        out.insert("selectionVerified".to_string(), json!(acknowledged && after == Some(true)));
     }
 
     fn select_item(

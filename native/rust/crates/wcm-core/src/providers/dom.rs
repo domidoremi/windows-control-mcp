@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::providers::{ProviderError, hash_text_16};
-use crate::providers::action_evidence::{DispatchProgress, observe_action};
+use crate::providers::action_evidence::{DispatchProgress, attach_selection_readback, observe_action};
 use crate::providers::window::{SessionObservation, SessionSnapshot};
 use crate::result::now_ms;
 use crate::types::{JsonObject, RuntimeEnv};
@@ -1172,7 +1172,11 @@ pub fn dom_action(
     direction: Option<&str>,
     amount: usize,
 ) -> Result<JsonObject, ProviderError> {
-    let method = if action == "setValue" { "dom_value_readback" } else { "dom_script_ack_only" };
+    let method = match action {
+        "setValue" => "dom_value_readback",
+        "select" => "dom_selection_readback",
+        _ => "dom_script_ack_only",
+    };
     observe_action(target, "dom-script", method, |dispatch| {
         dom_action_dispatch(target, action, value, direction, amount, dispatch)
     }).map_err(dom_action_error)
@@ -1233,9 +1237,28 @@ fn dom_action_dispatch(
     el.scrollBy(dx, dy);
     return {{ ok: true, dispatched: true }};
   }}
-  if (act === 'setValue' || act === 'select') {{
+  const expected = {val};
+  if (act === 'select') {{
+    if (!(el instanceof HTMLSelectElement) || el.multiple || el.matches(':disabled'))
+      return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
+    let item = null;
+    for (const option of el.options) {{
+      if (option.value !== expected) continue;
+      if (item) return {{ ok: false, reason: 'ambiguous_target', dispatched: false }};
+      item = option;
+    }}
+    if (!item) return {{ ok: false, reason: 'target_not_found', dispatched: false }};
+    if (item.matches(':disabled')) return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
+    const before = item.selected;
+    item.selected = true;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    const sameItem = el.isConnected && el.ownerDocument === document && !el.multiple
+      && el.options.item(item.index) === item && item.value === expected;
+    return {{ ok: true, dispatched: true, selectedBefore: before, selectedAfter: sameItem ? item.selected : null }};
+  }}
+  if (act === 'setValue') {{
     if (!('value' in el)) return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
-    const expected = {val};
     const sample = () => {{
       try {{
         if (!el.isConnected || el.ownerDocument !== document) return null;
@@ -1245,11 +1268,10 @@ fn dom_action_dispatch(
         return typeof current === 'string' ? current : null;
       }} catch {{ return null; }}
     }};
-    const before = act === 'setValue' ? sample() : null;
+    const before = sample();
     el.value = expected;
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    if (act !== 'setValue') return {{ ok: true, dispatched: true }};
     const after = before === null ? null : sample();
     return {{ ok: true, dispatched: true, beforeObserved: before !== null,
       changed: after === null ? null : before !== after,
@@ -1298,8 +1320,11 @@ fn dom_action_dispatch(
         if val.and_then(|v| v.get("dispatched")) != Some(&json!(true)) {
             return Err(ProviderError::unavailable("DOM response did not acknowledge action dispatch."));
         }
-        if action == "setValue" {
-            let flag = |key: &str| val.and_then(|v| v.get(key)).and_then(Value::as_bool);
+        let flag = |key: &str| val.and_then(|v| v.get(key)).and_then(Value::as_bool);
+        if action == "select" {
+            out.insert("selectionMatchMode".into(), json!("option-value"));
+            attach_selection_readback(&mut out, flag("selectedBefore"), flag("selectedAfter"), true);
+        } else if action == "setValue" {
             let before = flag("beforeObserved") == Some(true);
             let sample = flag("changed").zip(flag("matched")).filter(|_| before);
             out.insert("valueReadBefore".into(), json!(if before { "observed" } else { "unavailable" }));
@@ -3759,6 +3784,67 @@ mod tests {
                 assert!(result[section].get("foregroundPreserved").is_some());
                 assert!(result[section].get("cursorPreserved").is_some());
             }
+        }
+    }
+
+    #[test]
+    fn dom_select_reports_same_item_observations_separately_from_dispatch() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        for (before, after, change, verified) in [
+            (false, json!(true), json!(true), true),
+            (true, json!(true), json!(false), true),
+            (false, json!(false), json!(false), false),
+            (true, json!(false), json!(true), false),
+            (true, Value::Null, Value::Null, false),
+            (false, json!("true"), Value::Null, false),
+        ] {
+            let mock = MockCdp::start(vec![Some(json!({"result":{"value":{
+                "ok":true, "dispatched":true, "selectedBefore":before, "selectedAfter":after,
+            }}}))]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.select", &json!({"targetId":"fixture", "value":""}));
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(result["ok"], true);
+            for section in ["data", "evidence"] {
+                let view = &result[section];
+                assert_eq!(view["dispatched"], true);
+                assert_eq!(view["verificationMethod"], "dom_selection_readback");
+                assert_eq!(view["selectionMatchMode"], "option-value");
+                assert_eq!(view["itemSelectedBefore"], before);
+                assert_eq!(view.get("itemSelectedAfter"), Some(&json!(after.as_bool())));
+                assert_eq!(view.get("selectionChangeObserved"), Some(&change));
+                assert_eq!(view["selectionVerified"], verified);
+                assert_eq!(view["verified"], false);
+                assert_eq!(view["visualChangeObserved"], Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn dom_select_rejections_do_not_acknowledge_or_fall_back() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        for reason in ["unsupported_target", "target_not_found", "ambiguous_target"] {
+            let mock = MockCdp::start(vec![Some(json!({"result":{"value":{
+                "ok":false, "dispatched":false, "reason":reason,
+            }}}))]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.select", &json!({"targetId":"fixture", "value":"unknown"}));
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], reason);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["provider"], "dom");
+            assert_eq!(evidence["route"], "dom-script");
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["dispatchStage"], "not_dispatched");
+            assert_eq!(evidence["fallbackAttempted"], false);
+            assert_eq!(evidence["verified"], false);
+            assert!(evidence.get("foregroundPreserved").is_some());
+            assert!(evidence.get("cursorPreserved").is_some());
         }
     }
 
