@@ -196,7 +196,7 @@ mod imp {
     use crate::providers::{action_evidence, dpi, isolation};
     use crate::providers::{ProviderError, bounds_object, hash_handle};
     use crate::types::JsonObject;
-    use super::{BackgroundWakeOutcome, SessionSnapshot, WakeIdentityPhase};
+    use super::{BackgroundWakeOutcome, SessionObservation, SessionSnapshot, WakeIdentityPhase};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct TargetIdentity {
@@ -479,7 +479,10 @@ mod imp {
         if shared && result.applied && result.safe_to_continue() && let Some(expected) = expected {
             std::thread::sleep(std::time::Duration::from_millis(50));
             let still_minimized = minimized();
-            check_settled_target(&mut result, expected, identity(), still_minimized);
+            check_settled_target(
+                &mut result, expected, identity(), still_minimized,
+                SessionSnapshot::capture().observation_since(before),
+            );
         }
         result
     }
@@ -536,8 +539,11 @@ mod imp {
 
     fn check_settled_target(
         result: &mut BackgroundWakeOutcome, expected: TargetIdentity,
-        observed: Option<TargetIdentity>, minimized: bool,
+        observed: Option<TargetIdentity>, minimized: bool, session: SessionObservation,
     ) {
+        // Only a confirmed, session-preserving restore reaches this second sample.
+        result.foreground_preserved = session.foreground_preserved;
+        result.cursor_preserved = session.cursor_preserved;
         result.identity_phase = WakeIdentityPhase::AfterSettle;
         result.identity_matched = observed.map(|current| current == expected);
         if result.identity_matched != Some(true) {
@@ -545,6 +551,8 @@ mod imp {
         } else if minimized {
             result.still_minimized = true;
             result.error = Some("Window was minimized again after background wake.".into());
+        } else if !result.safe_to_continue() {
+            result.error = Some("Foreground or cursor preservation unconfirmed after background wake settling.".into());
         }
     }
 
@@ -986,7 +994,9 @@ mod imp {
                         || (), || Ok(()), || (Some(true), None));
                     wake.foreground_preserved = Some(true);
                     wake.cursor_preserved = Some(true);
-                    check_settled_target(&mut wake, OWNER, observed, minimized_again);
+                    check_settled_target(&mut wake, OWNER, observed, minimized_again, SessionObservation {
+                        foreground_preserved: Some(true), cursor_preserved: Some(true),
+                    });
                     let mut receipt = JsonObject::new();
                     wake.attach(&mut receipt);
                     assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
@@ -995,6 +1005,32 @@ mod imp {
                     assert_eq!(wake.safe_to_continue(), observed == Some(OWNER) && !minimized_again);
                     assert_eq!(wake.trusted_final_sample(Some(minimized_again)),
                         (observed == Some(OWNER)).then_some(minimized_again));
+                }
+            }
+        }
+
+        #[test]
+        fn settling_requires_preserved_foreground_and_cursor_before_continuing() {
+            let before = SessionSnapshot { foreground: Some(7), cursor: Some((3, 5)) };
+            for foreground in [None, Some(7), Some(8)] {
+                for cursor in [None, Some((3, 5)), Some((3, 6))] {
+                    let mut minimized = [true, false].into_iter();
+                    let mut wake = restore_checked(Some(OWNER), || Some(OWNER), || minimized.next().unwrap(),
+                        || (), || Ok(()), || (Some(true), None));
+                    wake.foreground_preserved = Some(true);
+                    wake.cursor_preserved = Some(true);
+                    assert!(wake.safe_to_continue());
+                    let settled = SessionSnapshot { foreground, cursor };
+                    check_settled_target(&mut wake, OWNER, Some(OWNER), false, settled.observation_since(before));
+                    let mut receipt = JsonObject::new();
+                    wake.attach(&mut receipt);
+                    assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
+                    assert_eq!(receipt["wakeTargetIdentityMatched"], true);
+                    assert_eq!(receipt["minimizedWakeApplied"], true);
+                    assert_eq!(receipt["wakeForegroundPreserved"], json!(foreground.map(|hwnd| hwnd == 7)));
+                    assert_eq!(receipt["wakeCursorPreserved"], json!(cursor.map(|pos| pos == (3, 5))));
+                    assert_eq!(wake.safe_to_continue(), settled == before);
+                    assert_eq!(receipt.contains_key("wakeError"), settled != before);
                 }
             }
         }

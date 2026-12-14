@@ -100,7 +100,7 @@ fn visual_query_schema() -> Value {
                 "type": "string",
                 "enum": ["report_only", "background_wake"],
                 "default": "report_only",
-                "description": "Default report_only does not wake minimized targets. Explicit background_wake permits non-activating restoration for text/OCR/image/frame-change capture only; UIA/DOM queries do not wake. Shared-desktop wake requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. Failures retain actual wake state, foreground/cursor observations and WGC/OCR cleanup. Wake acknowledgement does not verify minimized rendering or a new frame."
+                "description": "Default report_only does not wake minimized targets. Explicit background_wake permits non-activating restoration for text/OCR/image/frame-change capture only; UIA/DOM queries do not wake. Shared-desktop wake requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. After a successful shared-desktop restore, recheck foreground and cursor against pre-wake samples after 50 ms. Failures retain actual wake state, foreground/cursor observations and WGC/OCR cleanup. Wake acknowledgement does not verify minimized rendering or a new frame."
             }
         },
         "additionalProperties": true
@@ -546,7 +546,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only",
-                        "description": "Applies to explicit background messages. background_wake attempts to restore without activation. minimizedWakeApplied records the wake. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. windowStateChanged compares initial and final minimized states, or is null if either sample is missing. A minimized policy block or failed wake check reports dispatchStage=before_dispatch and captureAttempted=false, even if the window was restored."
+                        "description": "Applies to explicit background messages. background_wake attempts to restore without activation. minimizedWakeApplied records the wake. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. After a successful shared-desktop restore, recheck foreground and cursor against pre-wake samples after 50 ms. windowStateChanged compares initial and final minimized states, or is null if either sample is missing. A minimized policy block or failed wake check reports dispatchStage=before_dispatch and captureAttempted=false, even if the window was restored."
                     },
                     "verifyVisualChange": { "type": "boolean", "default": false, "description": "Compare reliable before/after frames from the same capture route for explicit background messages. Check the top-level HWND, thread and process across each capture. Loss before dispatch blocks messages. Later loss preserves dispatch and skips comparison. Inspect visualTargetIdentityMatched and visualTargetIdentityPhase in evidence or verification. Route changes return visualChangeObserved=null. After a successful baseline, partial or unconfirmed dispatch skips comparison with verification.reason=action_dispatch_partial_or_unconfirmed. Inspect the target before retrying. Every recorded capture must report backgroundSafe=true for the action to report backgroundSafe=true. Frame differences never verify the intended action." },
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
@@ -575,7 +575,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
                     "minimizedStrategy": {
                         "type": "string",
-                        "description": "For Win32 captures, background_wake requests restoration without activation. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. When sampled, evidence.windowState records the pre-capture state (minimized, visible or hidden). A covered window can be visible. Check windowMinimizedAfter for the final sample.",
+                        "description": "For Win32 captures, background_wake requests restoration without activation. Continuing requires wakeTargetIdentityMatched=true (thread/process), wakeForegroundPreserved=true and wakeCursorPreserved=true. After a successful shared-desktop restore, recheck foreground and cursor against pre-wake samples after 50 ms. When sampled, evidence.windowState records the pre-capture state (minimized, visible or hidden). A covered window can be visible. Check windowMinimizedAfter for the final sample.",
                         "enum": ["report_only", "background_wake"],
                         "default": "report_only"
                     },
