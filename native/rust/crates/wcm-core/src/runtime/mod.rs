@@ -248,21 +248,20 @@ impl Runtime {
     }
 
     fn live_session(&self, session_id: &str) -> Option<ObservationSession> {
-        let mut guard = self.state.write().ok()?;
-        let session = guard.sessions.get(session_id)?;
-        if now_ms() >= session.expires_at {
-            if let Some(expired) = guard.sessions.remove(session_id) {
-                expired.cancel_native_subscription();
-            }
-            return None;
-        }
-        Some(session.clone())
+        self.with_live_session(session_id, |session| session.clone())
     }
 
     pub(super) fn update_session<F>(&self, session_id: &str, f: F) -> Option<ObservationSession>
     where
         F: FnOnce(&mut ObservationSession),
     {
+        self.with_live_session(session_id, |session| {
+            f(session);
+            session.clone()
+        })
+    }
+
+    fn with_live_session<T>(&self, session_id: &str, f: impl FnOnce(&mut ObservationSession) -> T) -> Option<T> {
         let mut guard = self.state.write().ok()?;
         let expired = guard
             .sessions
@@ -274,9 +273,7 @@ impl Runtime {
             }
             return None;
         }
-        let session = guard.sessions.get_mut(session_id)?;
-        f(session);
-        Some(session.clone())
+        guard.sessions.get_mut(session_id).map(f)
     }
 
     pub fn run_tool(&self, name: &str, raw_args: &Value) -> JsonObject {

@@ -229,7 +229,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Drain opt-in native UIA signals even with refresh=false; no UIA tree scan is added. Frame and event observations do not verify an action. Requested failures retain diagnostics and buffered events.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -252,7 +252,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. evidence.frameReceipts keeps this page's historical frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.frameReceipts keeps this page's historical frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,

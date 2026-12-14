@@ -420,6 +420,11 @@ impl NativeSubscription {
         imp::test_only_lease()
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) fn test_only_record(&self, kind: &str) {
+        self.lease.buffer.record(kind, JsonObject::new());
+    }
+
     pub(crate) fn drain(&self) -> Result<NativeEventBatch, ProviderError> {
         #[cfg(windows)]
         {
