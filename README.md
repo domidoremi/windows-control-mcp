@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.147`.
+Cargo workspace version: `0.10.148`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -119,6 +119,8 @@ Use `observe.waitFor` for text, template, UIA or window conditions. For repeated
 Text and template waits check the same window identity before and after each capture. A lost target stops the wait with `target_not_found` and `conditionVerified=false`, even for `text_absent` and `image_absent`.
 
 For OCR, `ocrRecognitionAttempted` records a call to `RecognizeAsync`, `ocrRecognitionCompleted` means the recognition result was fully read, and `ocrResultDelivered` means it was available for matching. Failed capture leaves all three false. Failed native cleanup can withhold a completed result.
+
+Windows keeps the validated system OCR DLL loaded until process exit. Each call closes its own bitmap and data writer. If either side exceeds `ocrMaxImageDimension`, OCR reports `ocr_image_dimension_exceeded` and `ocrImageDimensions` before pixel conversion. No resizing or cropping is applied.
 
 Each image wait decodes its PNG once. Replacing or removing `templatePath` during the wait leaves the comparison unchanged. Start a new wait to load a different template. Template read or decode failures report `minimizedWakeAttempted=false`, `captureAttempted=false` and `conditionVerified=false`.
 
