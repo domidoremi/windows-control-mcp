@@ -90,6 +90,7 @@ args = []
 | `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `route`、`workerNativeRoute` | 隔離環境の応答と `lastOperation` は要求の経路とワーカーが報告した経路を分けて記録します。キューに入った撮影、検索、操作の要求に有効な応答がない場合、ワーカーの経路、送信、画面の変化は `null` となり、`backgroundSafe=false` を返します。再試行の前に対象を確認します。 |
+| `workerRequestSubmitted` | 隔離環境での撮影、検索、操作の要求は最初に管理側が受け取ります。ワーカーへの送信キューに入れた場合は `true`、入れなかった場合は `false` です。管理側から応答がない場合は `null` です。キューに入っても操作が成功するとは限りません。 |
 | `workerReady` | `startWorker` はプロセスの作成と Windows ジョブへの割り当てを記録します。両方に成功した後でも初期化に失敗することがあります。その場合は確認済みの回数を保持し、`workerReady=false` を返します。終了処理の結果は `workerCleanup` で確認できます。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |

@@ -90,6 +90,7 @@ args = []
 | `verification.reason` | 后台消息已取得基线帧，派发结果为 `null` 时，跳过比较并返回 `action_dispatch_partial_or_unconfirmed`。部分消息可能已入队，重试前先检查目标。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
 | `route`、`workerNativeRoute` | 隔离回执和 `lastOperation` 分别记录请求走的路径和工作进程实际报告的路径。截图、查找或操作请求入队后未收到有效回执时，工作进程路径、派发和画面变化均为 `null`，`backgroundSafe=false`。先检查目标状态，避免重复操作。 |
+| `workerRequestSubmitted` | 隔离截图、查找和操作分两步排队。管理器先接收请求，再转给工作进程。`false` 表示未转交，`true` 表示已进入工作进程的发送队列。管理器未回复时返回 `null`。入队不保证操作生效。 |
 | `workerReady` | `startWorker` 分别记录创建进程和加入作业对象的结果。即使两步都成功，初始化仍可能失败。此时保留已确认的次数，返回 `workerReady=false`。检查 `workerCleanup` 了解清理结果。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
