@@ -1265,9 +1265,7 @@ impl Runtime {
                     payload.entry("matched".to_string()).or_insert(json!(false));
                     payload.entry("conditionVerified".to_string()).or_insert(json!(false));
                 }
-                let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
-                retain_wait_observation(payload, observation);
-                observation.attach(payload, route_safe);
+                attach_wait_observation(payload, observation);
                 payload.entry("condition".to_string()).or_insert_with(|| {
                     args.get("condition").cloned().unwrap_or(Value::Null)
                 });
@@ -2041,7 +2039,8 @@ impl Runtime {
     }
 }
 
-fn retain_wait_observation(payload: &mut JsonObject, outer: window::SessionObservation) {
+fn attach_wait_observation(payload: &mut JsonObject, outer: window::SessionObservation) {
+    let route_safe = payload.get("backgroundSafe").and_then(Value::as_bool).unwrap_or(true);
     let provider = payload.get("providerObservation").cloned();
     let minimized_before = payload.get("windowMinimizedBefore").and_then(Value::as_bool);
     let minimized_after = payload.get("windowMinimizedAfter").and_then(Value::as_bool);
@@ -2053,6 +2052,13 @@ fn retain_wait_observation(payload: &mut JsonObject, outer: window::SessionObser
             payload.insert("waitObservation".to_string(), wait);
         }
         payload.insert("providerObservation".to_string(), provider);
+    }
+    outer.attach(payload, route_safe);
+    // Native waits also report change flags. Keep them on the same endpoints as preservation.
+    for (key, preserved) in [("foregroundChanged", outer.foreground_preserved), ("pointerMoved", outer.cursor_preserved)] {
+        if let Some(flag) = payload.get_mut(key) {
+            *flag = json!(preserved.map(|same| !same));
+        }
     }
 }
 
@@ -3195,18 +3201,42 @@ mod tests {
         let provider = json!({"foregroundPreserved": false, "cursorPreserved": true});
         let mut payload = json!({
             "foregroundPreserved": true, "cursorPreserved": true,
+            "foregroundChanged": false, "pointerMoved": false,
             "providerObservation": provider, "verified": false,
         }).as_object().cloned().unwrap();
         let outer = window::SessionObservation {
-            foreground_preserved: Some(false), cursor_preserved: Some(true),
+            foreground_preserved: Some(false), cursor_preserved: None,
         };
-        retain_wait_observation(&mut payload, outer);
-        outer.attach(&mut payload, true);
+        attach_wait_observation(&mut payload, outer);
         assert_eq!(payload["providerObservation"], provider);
         assert_eq!(payload["waitObservation"]["foregroundPreserved"], json!(true));
+        assert_eq!(payload["waitObservation"]["foregroundChanged"], false);
+        assert_eq!(payload["waitObservation"]["pointerMoved"], false);
         assert_eq!(payload["foregroundPreserved"], json!(false));
+        assert_eq!(payload["foregroundChanged"], true);
+        assert_eq!(payload.get("cursorPreserved"), Some(&Value::Null));
+        assert_eq!(payload.get("pointerMoved"), Some(&Value::Null));
         assert_eq!(payload["backgroundSafe"], json!(false));
         assert_eq!(payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn stable_wait_endpoints_keep_inner_cursor_movement_and_failure() {
+        let mut payload = json!({
+            "cursorPreserved": false, "pointerMoved": true, "backgroundSafe": false,
+            "degradedReason": "subscription_cancelled", "verified": false, "dispatched": false
+        }).as_object().unwrap().clone();
+        attach_wait_observation(&mut payload, window::SessionObservation {
+            foreground_preserved: Some(true), cursor_preserved: Some(true),
+        });
+        assert_eq!(payload["cursorPreserved"], true);
+        assert_eq!(payload["pointerMoved"], false);
+        assert!(!payload.contains_key("foregroundChanged"));
+        assert_eq!(payload["providerObservation"]["pointerMoved"], true);
+        assert_eq!(payload["backgroundSafe"], false);
+        assert_eq!(payload["degradedReason"], "subscription_cancelled");
+        assert_eq!(payload["verified"], false);
+        assert_eq!(payload["dispatched"], false);
     }
 
     #[test]
@@ -4494,7 +4524,7 @@ mod tests {
             assert_eq!(view["backgroundSafe"], false);
             assert_eq!(view["uiaSearchTiming"]["elapsedMs"], 5);
             let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
-            retain_wait_observation(view, outer);
+            attach_wait_observation(view, outer);
             assert_eq!(view["providerObservation"].get("foregroundPreserved"), Some(&Value::Null));
             assert_eq!(view["providerObservation"]["cursorPreserved"], false);
             assert!(!view.contains_key("wgcCursorSettingFailureCount"));
@@ -4683,9 +4713,7 @@ mod tests {
             let outer = window::SessionObservation {
                 foreground_preserved: Some(true), cursor_preserved: Some(true),
             };
-            retain_wait_observation(&mut latest, outer);
-            let route_safe = latest["backgroundSafe"] == json!(true);
-            outer.attach(&mut latest, route_safe);
+            attach_wait_observation(&mut latest, outer);
             assert_eq!(latest["backgroundSafe"], json!(false));
             if foreground != Some(true) || cursor != Some(true) {
                 assert_eq!(latest["providerObservation"]["foregroundPreserved"], json!(foreground));
@@ -5219,9 +5247,7 @@ mod tests {
             let outer = window::SessionObservation {
                 foreground_preserved: Some(true), cursor_preserved: Some(true),
             };
-            retain_wait_observation(&mut latest, outer);
-            let route_safe = latest["backgroundSafe"] == json!(true);
-            outer.attach(&mut latest, route_safe);
+            attach_wait_observation(&mut latest, outer);
             assert_eq!(latest["providerObservation"]["foregroundPreserved"], json!(foreground));
             assert_eq!(latest["providerObservation"]["cursorPreserved"], json!(cursor));
             assert_eq!(latest["backgroundSafe"], json!(false));
