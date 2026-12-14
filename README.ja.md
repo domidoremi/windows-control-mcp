@@ -111,6 +111,7 @@ args = []
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共有デスクトップでは復元後に前面ウィンドウと物理カーソルの位置を復元前の値と比較します。最初の確認に成功した場合は 50 ミリ秒後に同じ基準で再確認します。いずれかが `false` または `null` なら画像取得とメッセージ送信を中止します。変化の原因や観測間の一時的な変化は判定できません。 |
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 復元時に対象ウィンドウのスレッドとプロセスを照合し、最後の確認段階を記録します。不一致 (`false`) と取得不能 (`null`) は画像取得と送信を中止します。復元確認時に対象を見失うと `minimizedWakeApplied` は `null` になります。`after_settle` で見失った場合は確認済みの復元を記録し、最終状態は不明とします。同一スレッド内のハンドル再利用や確認後の変化は検出できません。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` は WGC 専用です。OCR、テンプレート照合、画面変化の待機ではカーソルの除外を要求します。設定 API が成功した場合は `true`、失敗した場合は `false` と `wgcCursorSettingError`、未呼び出しの場合は `null` を返します。最終経路と画像内のカーソルは別途確認します。 |
+| `wgcFrameTiming.withinCaptureInterval` | WGC がフレームを受け取ると、`true` は今回の取得中に Windows が画面を合成したことを示します。`false` は合成時刻が取得期間外、`null` は判定不能です。理由は `reason` に記録します。`captureReliable=true` でもアプリの再描画は未確認です（`applicationRedrawVerified=false`）。PrintWindow に切り替えた場合、この時刻は先に受け取った WGC フレームだけに適用されます。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | 画面変化の待機と指定ウィンドウの OCR・テンプレート照合の待機では、`observe.waitFor` が設定の失敗回数と直近のエラーを保持します。未呼び出しは数えず、後で成功しても累計は変わりません。 |
 | `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` の最上位フィールドは呼び出し前後の前面ウィンドウとカーソルを比較します。`foregroundChanged` と `pointerMoved` がある場合は同じ時点を比較し、片方でも観測値が欠けていれば `null` を返します。前後が一致しても途中の変化は否定できません。 |
 
