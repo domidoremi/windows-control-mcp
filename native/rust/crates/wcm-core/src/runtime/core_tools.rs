@@ -1655,6 +1655,8 @@ impl Runtime {
         } else {
             #[cfg(windows)]
             let mut visual_target = None;
+            #[cfg(windows)]
+            let mut image = vision::ImageQuery::new(&query);
             loop {
                 if let Err(err) = pacer.begin_observation() {
                     return self.wait_for_provider_failure(
@@ -1668,9 +1670,7 @@ impl Runtime {
                         &query, screenshot::VisualCapture::Wait(&mut visual_target),
                     ),
                     #[cfg(windows)]
-                    "image_present" | "image_absent" => vision::image_find_with_target(
-                        &query, screenshot::VisualCapture::Wait(&mut visual_target),
-                    ),
+                    "image_present" | "image_absent" => image.find(screenshot::VisualCapture::Wait(&mut visual_target)),
                     #[cfg(not(windows))]
                     "text_present" | "text_absent" => ocr::ocr_find_in_window(&query),
                     #[cfg(not(windows))]

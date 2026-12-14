@@ -984,17 +984,40 @@ fn validation_error(message: impl Into<String>) -> ProviderError {
 
 #[cfg(windows)]
 pub fn image_find_in_window(query: &JsonObject) -> Result<JsonObject, ProviderError> {
-    image_find_with_target(query, VisualCapture::Single)
+    ImageQuery::new(query).find(VisualCapture::Single)
 }
 
 #[cfg(windows)]
-pub(crate) fn image_find_with_target(
-    query: &JsonObject, target: VisualCapture<'_>,
-) -> Result<JsonObject, ProviderError> {
-    let before = crate::providers::window::SessionSnapshot::capture();
-    let result = image_find_in_window_dispatch(query, target);
-    let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
-    complete_image_find_in_window(result, observation)
+pub(crate) struct ImageQuery<'a> {
+    query: &'a JsonObject,
+    template: Option<DecodedRgba>,
+}
+
+#[cfg(windows)]
+impl<'a> ImageQuery<'a> {
+    pub(crate) fn new(query: &'a JsonObject) -> Self {
+        Self { query, template: None }
+    }
+
+    pub(crate) fn find(&mut self, target: VisualCapture<'_>) -> Result<JsonObject, ProviderError> {
+        let before = crate::providers::window::SessionSnapshot::capture();
+        let result = image_find_in_window_dispatch(self, target);
+        let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
+        complete_image_find_in_window(result, observation)
+    }
+
+    // Load only after query validation. Each wait owns one immutable template, even for a mutable file.
+    fn template(&mut self) -> Result<&DecodedRgba, ProviderError> {
+        if let Some(ref template) = self.template {
+            return Ok(template);
+        }
+        let decoded = decode_template_from_query(self.query).map_err(|mut error| {
+            mark_capture_not_attempted(&mut error.payload);
+            error.payload.insert("verified".to_string(), json!(false));
+            error
+        })?;
+        Ok(self.template.insert(decoded))
+    }
 }
 
 #[cfg(windows)]
@@ -1030,9 +1053,10 @@ fn mark_image_observation(payload: &mut JsonObject) {
 
 #[cfg(windows)]
 fn image_find_in_window_dispatch(
-    query: &JsonObject, target: VisualCapture<'_>,
+    image: &mut ImageQuery<'_>, target: VisualCapture<'_>,
 ) -> Result<JsonObject, ProviderError> {
     let started = Instant::now();
+    let query = image.query;
     let Some(window_handle_hash) = query
         .get("windowHandleHash")
         .and_then(Value::as_str)
@@ -1048,11 +1072,7 @@ fn image_find_in_window_dispatch(
     let capture_options = CaptureOptions::for_visual_query(query)?;
     let min_score = parse_min_score(query)?;
     let region = parse_region(query)?;
-    let template = decode_template_from_query(query).map_err(|mut error| {
-        mark_capture_not_attempted(&mut error.payload);
-        error.payload.insert("verified".to_string(), json!(false));
-        error
-    })?;
+    let template = image.template()?;
 
     let frame = target.capture(window_handle_hash, capture_options)?;
     let search = find_template_in_frame(
@@ -1155,6 +1175,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn image_wait_pins_template_pixels_until_the_next_query() {
+        let path = std::env::temp_dir().join(format!("wcm-wait-{}.png", trace_id()));
+        let query = json!({"templatePath": path}).as_object().cloned().unwrap();
+        let mut image = ImageQuery::new(&query);
+        let first = [10, 20, 30, 255];
+        let second = [80, 90, 100, 255];
+        std::fs::write(&path, encode_rgba_png(1, 1, &first)).unwrap();
+        let initial = image.template().map(|template| template.rgba.clone());
+        std::fs::write(&path, encode_rgba_png(1, 1, &second)).unwrap();
+        let repeated = image.template().map(|template| template.rgba.clone());
+        let fresh = ImageQuery::new(&query).template().map(|template| template.rgba.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(initial.unwrap(), first);
+        assert_eq!(repeated.unwrap(), first);
+        assert_eq!(fresh.unwrap(), second);
+        assert_eq!(image.template().unwrap().rgba, first);
+        let error = ImageQuery::new(&query).template().unwrap_err();
+        assert_eq!(error.payload["captureAttempted"], false);
+        assert_eq!(error.payload["verified"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn image_completion_keeps_inner_endpoints_and_capture_diagnostics() {
         for (foreground, cursor) in [
             (json!(false), Value::Null),
@@ -1253,7 +1296,7 @@ mod tests {
             "minimizedStrategy": "invalid_strategy",
             "templateBase64": "invalid",
         }).as_object().cloned().unwrap();
-        let strategy_error = image_find_in_window_dispatch(&invalid_query, VisualCapture::Single).unwrap_err();
+        let strategy_error = image_find_in_window_dispatch(&mut ImageQuery::new(&invalid_query), VisualCapture::Single).unwrap_err();
         assert_eq!(strategy_error.code, "validation_failed");
         assert!(strategy_error.message.contains("query.minimizedStrategy"));
         assert_eq!(strategy_error.payload["captureAttempted"], json!(false));
@@ -1823,7 +1866,7 @@ mod tests {
                 "windowHandleHash": "not-a-window", "minimizedStrategy": "background_wake",
                 "templateBase64": "!", "minScore": value,
             }).as_object().cloned().unwrap();
-            let error = image_find_in_window_dispatch(&query, VisualCapture::Single).unwrap_err();
+            let error = image_find_in_window_dispatch(&mut ImageQuery::new(&query), VisualCapture::Single).unwrap_err();
             println!("image-min-score-validation={}", json!({
                 "value": value, "code": error.code,
                 "inputPath": error.payload.get("inputPath"),
@@ -1916,7 +1959,7 @@ mod tests {
                 "templateBase64": "!",
                 "region": region,
             }).as_object().unwrap().clone();
-            let error = image_find_in_window_dispatch(&query, VisualCapture::Single).unwrap_err();
+            let error = image_find_in_window_dispatch(&mut ImageQuery::new(&query), VisualCapture::Single).unwrap_err();
             println!("image-region-validation-probe={}", json!({
                 "case": case,
                 "regionRejected": error.payload.get("degradedReason") == Some(&json!("image_region_invalid")),
@@ -2033,18 +2076,18 @@ mod tests {
             "windowHandleHash": "", "minimizedStrategy": "restore",
             "region": null, "templateBase64": "!",
         }).as_object().unwrap().clone();
-        let error = image_find_in_window_dispatch(&query, VisualCapture::Single).unwrap_err();
+        let error = image_find_in_window_dispatch(&mut ImageQuery::new(&query), VisualCapture::Single).unwrap_err();
         assert!(error.message.contains("query.windowHandleHash"));
         assert_eq!(error.payload["captureAttempted"], json!(false));
         assert!(!error.payload.contains_key("regionValidationAttempted"));
         query.insert("windowHandleHash".to_string(), json!("not-a-window"));
-        let error = image_find_in_window_dispatch(&query, VisualCapture::Single).unwrap_err();
+        let error = image_find_in_window_dispatch(&mut ImageQuery::new(&query), VisualCapture::Single).unwrap_err();
         assert_eq!(error.payload["degradedReason"], json!("minimized_strategy_invalid"));
         assert_eq!(error.payload["captureAttempted"], json!(false));
         assert!(!error.payload.contains_key("regionValidationAttempted"));
         query.insert("minimizedStrategy".to_string(), json!("report_only"));
         query.insert("region".to_string(), json!({"left": 0, "top": 0, "width": 2, "height": 2}));
-        let error = image_find_in_window_dispatch(&query, VisualCapture::Single).unwrap_err();
+        let error = image_find_in_window_dispatch(&mut ImageQuery::new(&query), VisualCapture::Single).unwrap_err();
         assert_eq!(error.payload["templatePngStage"], json!("base64_decode"));
         assert_eq!(error.payload["captureAttempted"], json!(false));
         assert!(!error.payload.contains_key("regionValidationAttempted"));
