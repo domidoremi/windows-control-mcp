@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.157`。
+Cargo 工作区版本：`0.10.158`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -169,6 +169,6 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 
 实测时用内容可识别的测试窗口，分别覆盖遮挡和最小化场景。核对截图身份、唤醒后新内容、预期控件状态、前台和物理光标。按应用与动作记录失败和未验证项。静态检查无法证明具体应用兼容。
 
-`win32-fixture` 用 `visualChangeObserved` 记录 RGB 是否变化，用 `markerTransitionVerified` 记录原标记位置是否按预期变色。两帧尺寸不同时，这两个字段分别返回 `null` 和 `false`。
+`win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两帧尺寸不同时，这两个字段分别返回 `null` 和 `false`。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
 [工具定义与参数](./native/rust/crates/wcm-core/src/catalog.rs) · [详细契约与历史验收记录（截至 0.10.107）](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.zh-CN.md)
