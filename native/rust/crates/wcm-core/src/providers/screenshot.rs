@@ -143,7 +143,7 @@ mod imp {
     use crate::providers::winrt::NativeCleanupReport;
     use crate::providers::window::{
         BackgroundWakeOutcome, SessionObservation, SessionSnapshot, find_window_by_hash,
-        is_window_minimized,
+        VisualTarget, is_window_minimized, visual_target_by_hash,
         wake_shared_window_background, window_rect,
     };
     use crate::types::JsonObject;
@@ -349,9 +349,9 @@ mod imp {
     }
 
     impl InMemoryFrame {
-        pub(crate) fn capture_evidence(&self) -> JsonObject {
+        fn native_evidence(&self, delivered: bool) -> JsonObject {
             let mut evidence = completed_frame_evidence(
-                self.width, self.height, self.rgba.len(), self.route == "print-window", true,
+                self.width, self.height, self.rgba.len(), self.route == "print-window", delivered,
                 self.frame_byte_budget,
             );
             evidence.insert("route".to_string(), json!(self.route));
@@ -373,6 +373,11 @@ mod imp {
             if let Some(worker) = &self.print_window_worker {
                 evidence.insert("printWindowWorker".to_string(), json!(worker));
             }
+            evidence
+        }
+
+        pub(crate) fn capture_evidence(&self) -> JsonObject {
+            let mut evidence = self.native_evidence(true);
             attach_capture_context(
                 &mut evidence,
                 CaptureOptions { minimized_strategy: self.minimized_strategy, capture_cursor: self.capture_cursor },
@@ -729,7 +734,7 @@ mod imp {
         let before = SessionSnapshot::capture();
         let minimized_before = is_window_minimized(window_handle_hash);
         let mut wake = None;
-        let result = capture_window_rgba_dispatch(window_handle_hash, options, frame_budget, &mut wake);
+        let result = capture_window_rgba_dispatch(find_window_by_hash(window_handle_hash), options, frame_budget, &mut wake);
         let minimized_after = is_window_minimized(window_handle_hash);
         let observation = SessionSnapshot::capture().observation_since(before);
         let result = finish_memory_capture(
@@ -738,6 +743,67 @@ mod imp {
         #[cfg(test)]
         tests::notify_capture_completed(window_handle_hash, &result);
         result
+    }
+
+    pub(crate) fn capture_bound_frame(
+        hash: &str, options: CaptureOptions, expected: &mut Option<VisualTarget>,
+    ) -> Result<InMemoryFrame, ProviderError> {
+        let before = SessionSnapshot::capture();
+        let mut wake = None;
+        let mut minimized_before = None;
+        let (result, minimized_after) = checked_frame_sample(expected, || visual_target_by_hash(hash), |hwnd| {
+            minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
+            let result = capture_window_rgba_dispatch(Some(hwnd), options, FrameByteBudget::default(), &mut wake);
+            (result, unsafe { IsIconic(hwnd) }.as_bool())
+        });
+        let observation = SessionSnapshot::capture().observation_since(before);
+        let result = finish_memory_capture(result, options, minimized_before, minimized_after, observation, wake);
+        #[cfg(test)]
+        tests::notify_capture_completed(hash, &result);
+        result
+    }
+
+    fn checked_frame_sample(
+        expected: &mut Option<VisualTarget>, mut target: impl FnMut() -> Option<VisualTarget>,
+        capture: impl FnOnce(HWND) -> (Result<InMemoryFrame, ProviderError>, bool),
+    ) -> (Result<InMemoryFrame, ProviderError>, Option<bool>) {
+        let baseline = expected.is_none();
+        let current = target();
+        let (phase, matched, sample) = if let Some(owner) = current.filter(|owner| expected.is_none_or(|e| e == *owner)) {
+            let (sample, minimized_after) = capture(owner.0);
+            let matched = target().map(|after| after == owner);
+            if matched == Some(true) {
+                if sample.is_ok() {
+                    *expected = Some(owner);
+                }
+                return (sample, Some(minimized_after));
+            }
+            (if baseline { "after_baseline" } else { "after_followup" }, matched, Some(sample))
+        } else {
+            (if baseline { "before_baseline" } else { "before_followup" }, current.map(|_| false), None)
+        };
+        let mut payload = JsonObject::new();
+        match sample {
+            None => mark_capture_not_attempted(&mut payload),
+            Some(Ok(frame)) => payload = frame.native_evidence(false),
+            Some(Err(error)) => {
+                payload = error.payload;
+                payload.insert("captureError".into(), json!({"code": error.code, "message": error.message}));
+            }
+        }
+        if let Some(reason) = payload.remove("degradedReason") {
+            payload.insert("captureDegradedReason".into(), reason);
+        }
+        let message = "Frame target identity could not be confirmed.";
+        payload.insert("ok".into(), json!(false));
+        payload.insert("code".into(), json!("target_not_found"));
+        payload.insert("message".into(), json!(message));
+        payload.insert("visualTargetIdentityMatched".into(), json!(matched));
+        payload.insert("visualTargetIdentityPhase".into(), json!(phase));
+        payload.insert("visualTargetIdentityScope".into(), json!("top_level_hwnd_thread_process"));
+        payload.insert("degradedReason".into(), json!(if matched.is_some() { "visual_target_identity_changed" } else { "visual_target_identity_unavailable" }));
+        payload.insert("backgroundSafe".into(), json!(false));
+        (Err(ProviderError::new("target_not_found", message, payload)), None)
     }
 
     fn finish_memory_capture(
@@ -804,10 +870,10 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(
-        window_handle_hash: &str, options: CaptureOptions, frame_budget: FrameByteBudget,
+        hwnd: Option<HWND>, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
-        let Some(hwnd) = find_window_by_hash(window_handle_hash) else {
+        let Some(hwnd) = hwnd else {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));
             payload.insert("code".to_string(), json!("target_not_found"));
@@ -2007,7 +2073,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::capture_window_rgba_with_budget;
+pub(crate) use imp::{capture_bound_frame, capture_window_rgba_with_budget};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 

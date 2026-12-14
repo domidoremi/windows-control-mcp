@@ -1597,9 +1597,7 @@ impl Runtime {
                 }
             }
 
-            let visual_target = || window::find_window_by_hash(window_hash).and_then(|hwnd| {
-                window::TargetIdentity::capture(hwnd).map(|owner| (hwnd, owner))
-            });
+            let visual_target = || window::visual_target_by_hash(window_hash);
             let capture = || screenshot::capture_window_rgba(window_hash);
             let baseline_frame = if verify_visual && !no_op {
                 match interaction_baseline(visual_target, capture) {
@@ -2359,7 +2357,7 @@ fn visual_capture_samples_safe(payload: &JsonObject) -> bool {
 }
 
 #[cfg(windows)]
-type VisualTarget = (windows::Win32::Foundation::HWND, window::TargetIdentity);
+use window::VisualTarget;
 
 #[cfg(windows)]
 type InteractionFrame = Result<screenshot::InMemoryFrame, ProviderError>;

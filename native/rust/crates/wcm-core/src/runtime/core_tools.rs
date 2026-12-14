@@ -1574,7 +1574,9 @@ impl Runtime {
                         tool, started_at, err, attempts, start_inst, last_observation,
                     ),
                 };
-                let baseline = match screenshot::capture_window_rgba_with_options(&window_hash, capture_options) {
+                let mut target = None;
+                let mut capture = || screenshot::capture_bound_frame(&window_hash, capture_options, &mut target);
+                let baseline = match capture() {
                     Ok(frame) => frame,
                     Err(err) => {
                         return self.wait_for_provider_failure(
@@ -1606,7 +1608,7 @@ impl Runtime {
                         ),
                     }
                     attempts += 1;
-                    let current = match screenshot::capture_window_rgba_with_options(&window_hash, capture_options) {
+                    let current = match capture() {
                         Ok(frame) => frame,
                         Err(err) => {
                             let err = frame_wait_capture_failure(

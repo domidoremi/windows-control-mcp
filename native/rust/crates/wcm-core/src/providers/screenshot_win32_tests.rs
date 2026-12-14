@@ -1552,6 +1552,87 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
 }
 
 #[test]
+fn bound_frame_rejects_replaced_targets_without_capture_or_rebinding() {
+    use crate::providers::window::TargetIdentity;
+    let owner = (HWND::default(), TargetIdentity { thread: 7, process: 11 });
+    let mut expected = None;
+    let (missing, state) = checked_frame_sample(&mut expected, || None, |_| unreachable!());
+    assert_eq!(missing.unwrap_err().payload["visualTargetIdentityPhase"], "before_baseline");
+    assert_eq!(state, None);
+    for _ in 0..2 {
+        let (sample, state) = checked_frame_sample(&mut expected, || Some(owner), |hwnd| {
+            assert_eq!(hwnd, owner.0);
+            (capture_window_rgba_from_wgc_result(
+                hwnd, normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
+                controlled_wgc_cleanup(false), FrameByteBudget::default(),
+            ), false)
+        });
+        assert!(sample.is_ok() && expected == Some(owner));
+        assert_eq!(state, Some(false));
+    }
+    for observed in [None, Some((owner.0, TargetIdentity { thread: 8, ..owner.1 })),
+        Some((owner.0, TargetIdentity { process: 12, ..owner.1 }))] {
+        let (sample, state) = checked_frame_sample(&mut expected, || observed, |_| unreachable!());
+        let error = sample.unwrap_err();
+        assert_eq!(error.code, "target_not_found");
+        assert_eq!(error.payload["visualTargetIdentityPhase"], "before_followup");
+        assert_eq!(error.payload["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
+        assert_eq!(error.payload["captureAttempted"], false);
+        assert!(expected == Some(owner));
+        assert_eq!(state, None);
+    }
+}
+
+#[test]
+fn bound_frame_discards_untrusted_readback_and_retains_capture_errors() {
+    use crate::providers::window::TargetIdentity;
+    let owner = (HWND::default(), TargetIdentity { thread: 7, process: 11 });
+    for initial in [None, Some(owner)] {
+        for failed in [false, true] {
+            let mut expected = initial;
+            let mut samples = [Some(owner), None].into_iter();
+            let (sample, state) = checked_frame_sample(&mut expected, || samples.next().unwrap(), |hwnd| {
+                let result = if failed {
+                    Err(capture_preflight_error("empty_window_bounds", "Window has empty bounds"))
+                } else {
+                    capture_window_rgba_from_wgc_result(
+                        hwnd, normalize_capture_bounds(20, 30, 22, 32), Ok(controlled_wgc_frame()),
+                        controlled_wgc_cleanup(false), FrameByteBudget::default(),
+                    )
+                };
+                (result, false)
+            });
+            assert!(expected == initial);
+            let error = finish_memory_capture(
+                sample, CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
+                Some(true), state, SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(false) },
+                Some(controlled_applied_wake()),
+            ).unwrap_err();
+            let receipt = error.payload;
+            assert_eq!(receipt["visualTargetIdentityPhase"], if initial.is_none() { "after_baseline" } else { "after_followup" });
+            assert_eq!(receipt["degradedReason"], "visual_target_identity_unavailable");
+            assert_eq!(receipt["foregroundPreserved"], true);
+            assert_eq!(receipt["cursorPreserved"], false);
+            assert_eq!(receipt["minimizedWakeApplied"], true);
+            for key in ["windowMinimizedAfter", "windowStateChanged", "visualTargetIdentityMatched"] {
+                assert!(receipt[key].is_null());
+            }
+            for key in ["captureReliable", "captureOutputDelivered", "backgroundSafe", "observationCompleted"] {
+                assert_eq!(receipt[key], false);
+            }
+            assert_eq!(receipt["captureProduced"], !failed);
+            if failed {
+                assert_eq!(receipt["captureError"]["code"], "provider_unavailable");
+                assert_eq!(receipt["captureDegradedReason"], "empty_window_bounds");
+            } else {
+                assert_eq!(receipt["captureRoute"], "wgc-d3d11");
+                assert_eq!(receipt["captureFrameReadbackCompleted"], true);
+            }
+        }
+    }
+}
+
+#[test]
 fn memory_capture_keeps_applied_wake_separate_from_final_minimized_samples() {
     for minimized_after in [Some(false), Some(true), None] {
         let frame = capture_window_rgba_from_wgc_result(

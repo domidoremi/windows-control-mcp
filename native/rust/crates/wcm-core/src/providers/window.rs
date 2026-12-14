@@ -554,6 +554,13 @@ mod imp {
         hash_handle(hwnd_raw(hwnd)) == requested && is_visible(hwnd)
     }
 
+    pub(crate) type VisualTarget = (HWND, TargetIdentity);
+
+    pub(crate) fn visual_target_by_hash(hash: &str) -> Option<VisualTarget> {
+        let hwnd = find_window_by_hash(hash)?;
+        Some((hwnd, TargetIdentity::capture(hwnd)?))
+    }
+
     pub fn find_window_by_hash(window_handle_hash: &str) -> Option<HWND> {
         let requested = window_handle_hash.trim().to_ascii_lowercase();
         if requested.is_empty() {
@@ -1023,7 +1030,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{TargetIdentity, wake_shared_window_background};
+pub(crate) use imp::{TargetIdentity, VisualTarget, visual_target_by_hash, wake_shared_window_background};
 
 #[cfg(windows)]
 pub use imp::{
