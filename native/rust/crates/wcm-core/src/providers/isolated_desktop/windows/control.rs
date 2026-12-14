@@ -134,6 +134,7 @@ impl ControlWorker {
         data.insert("workerProcessCreationAttempted".to_string(), json!(true));
         data.insert("dispatchPrimitiveAttempts".to_string(), json!(1));
         data.insert("workerStartupPrimitiveAttempts".to_string(), json!(1));
+        data.insert("workerStartupPrimitiveAcknowledgements".to_string(), json!(0));
         // This exact worker reads a parent packet before it initializes any
         // automation. Arbitrary application launches remain suspended.
         let child = Command::new(executable)
@@ -230,7 +231,12 @@ impl ControlWorker {
             Ok(data) => Ok(data),
             Err(err) => {
                 worker.failed = true;
-                data.extend(err.payload);
+                // The parent already observed process creation and any job assignment.
+                // An unavailable initialization reply only leaves the exchange unknown.
+                for (key, value) in err.payload {
+                    data.entry(key).or_insert(value);
+                }
+                data.insert("partialDispatchPossible".to_string(), json!(true));
                 let cleanup = worker.stop_inner(true);
                 data.insert("workerCleanup".to_string(), json!(cleanup.as_ref().ok()));
                 if let Err(cleanup) = cleanup {

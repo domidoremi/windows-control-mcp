@@ -513,6 +513,21 @@ fn owned_worker_start_failure_is_retained_without_automatic_replay() {
     let inspected = run(&sessions, json!({"sessionId":id})).unwrap();
     assert_eq!(inspected["lastOperation"]["action"], json!("startWorker"));
     assert_eq!(inspected["lastOperation"]["sessionId"], json!(id));
+    for receipt in [&failed.payload, inspected["lastOperation"].as_object().unwrap()] {
+        for key in ["workerProcessCreationAttempted", "workerProcessCreationSucceeded",
+            "workerJobAdmissionVerified", "workerRequestSubmitted", "dispatched", "partialDispatchPossible"] {
+            assert_eq!(receipt[key], true, "{key}");
+        }
+        for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
+            "workerStartupPrimitiveAttempts", "workerStartupPrimitiveAcknowledgements"] {
+            assert_eq!(receipt[key], 2, "{key}");
+        }
+        for key in ["workerRequestCompleted", "workerReady", "verified"] {
+            assert_eq!(receipt[key], false, "{key}");
+        }
+        assert_eq!(receipt["visualChangeObserved"], Value::Null);
+    }
+    assert_eq!(failed.payload["backgroundSafe"], false);
     assert_eq!(
         inspected["workerProcessId"],
         failed.payload["workerProcessId"]
