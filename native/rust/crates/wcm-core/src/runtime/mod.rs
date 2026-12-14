@@ -52,6 +52,8 @@ pub struct ObservationSession {
     pub(crate) last_frame_identity: Option<crate::providers::window::FrameIdentity>,
     pub last_frame_observed_at: Option<std::time::Instant>,
     pub screenshots_started: u64,
+    pub(crate) capture_attempts: u64,
+    pub(crate) capture_attempts_unknown: u64,
     pub(crate) native_uia: Option<crate::providers::uia_events::NativeSubscription>,
 }
 
@@ -1078,6 +1080,8 @@ mod tests {
             last_frame_identity: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
+            capture_attempts: 0,
+            capture_attempts_unknown: 0,
             native_uia: None,
         }).unwrap();
         rt.state.write().unwrap().sessions.get_mut("expired").unwrap().expires_at = now - 1_000;
@@ -1102,6 +1106,8 @@ mod tests {
                 last_frame_identity: None,
                 last_frame_observed_at: None,
                 screenshots_started: 0,
+                capture_attempts: 0,
+                capture_attempts_unknown: 0,
                 native_uia: None,
             }).unwrap();
         }

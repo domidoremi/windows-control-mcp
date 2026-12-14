@@ -537,6 +537,8 @@ impl Runtime {
             last_frame_identity: None,
             last_frame_observed_at: None,
             screenshots_started: 0,
+            capture_attempts: 0,
+            capture_attempts_unknown: 0,
             native_uia,
         };
         let mut start_ev = JsonObject::new();
@@ -573,6 +575,8 @@ impl Runtime {
             "budget".to_string(),
             json!({
                 "screenshotsStarted": 0,
+                "captureAttempts": 0,
+                "captureAttemptsUnknown": 0,
                 "fullUiaScansStarted": 0,
                 "ocrJobsStarted": 0,
             }),
@@ -901,6 +905,8 @@ impl Runtime {
                 "eventsBuffered": session.events.len(),
                 "droppedEvents": session.dropped_events,
                 "screenshotsStarted": session.screenshots_started,
+                "captureAttempts": session.capture_attempts,
+                "captureAttemptsUnknown": session.capture_attempts_unknown,
                 "fullUiaScansStarted": 0,
                 "ocrJobsStarted": 0,
             }),
@@ -2343,7 +2349,13 @@ fn prepare_frame_observation(
 fn apply_frame_observation(
     session: &mut ObservationSession, prepared: &FrameObservation,
 ) -> (JsonObject, Option<JsonObject>) {
+    // Count each sample once, including late results. A fallback belongs to the same attempt.
     session.screenshots_started = session.screenshots_started.saturating_add(1);
+    match prepared.evidence.get("captureAttempted").and_then(Value::as_bool) {
+        Some(true) => session.capture_attempts = session.capture_attempts.saturating_add(1),
+        Some(false) => {}
+        None => session.capture_attempts_unknown = session.capture_attempts_unknown.saturating_add(1),
+    }
     let mut report = prepared.evidence.clone();
     if session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
         report.insert("observationStatus".to_string(), json!("stale_observation"));
@@ -3590,6 +3602,7 @@ mod tests {
             window_summary: Vec::new(), window_summary_complete: false, active_window_hash: None,
             last_window_observed_at: None,
             last_frame_hash: None, last_frame_window_hash: None, last_frame_route: None, screenshots_started: 0,
+            capture_attempts: 0, capture_attempts_unknown: 0,
             #[cfg(windows)]
             last_frame_identity: None,
             last_frame_observed_at: None,
@@ -3966,6 +3979,31 @@ mod tests {
             let (next, _) = apply_frame_observation(&mut session, &frame_on_route("a", "same", current));
             assert_eq!(next["visualChangeObserved"], json!(hash != "same"));
         }
+    }
+
+    #[test]
+    fn frame_budget_separates_requests_attempts_and_unknowns_even_for_late_failures() {
+        let mut session = session();
+        let mut late = frame_observation("a", "old");
+        late.outcome = Err(crate::providers::ProviderError::unavailable("Readback failed"));
+        late.evidence.insert("captureAttempted".into(), json!(true));
+        late.evidence.insert("captureProduced".into(), json!(false));
+        let mut current = frame_on_route("a", "new", "print-window");
+        current.observed_at = late.observed_at + Duration::from_millis(1);
+        current.evidence.insert("captureAttempted".into(), json!(true));
+        current.evidence.insert("printWindowFallbackAttempted".into(), json!(true));
+        apply_frame_observation(&mut session, &current);
+        for attempted in [json!(true), json!(false), Value::Null] {
+            late.evidence.insert("captureAttempted".into(), attempted);
+            let (report, _) = apply_frame_observation(&mut session, &late);
+            assert_eq!(report["observationStatus"], "stale_observation");
+        }
+        late.evidence.remove("captureAttempted");
+        apply_frame_observation(&mut session, &late);
+        assert_eq!(session.screenshots_started, 5);
+        assert_eq!(session.capture_attempts, 2);
+        assert_eq!(session.capture_attempts_unknown, 2);
+        assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
     }
 
     #[test]
@@ -4528,6 +4566,10 @@ mod tests {
         let cached = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
         assert_eq!(cached["ok"], json!(true));
         assert_eq!(cached["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
+        for budget in [&start["data"]["budget"], &snapshot["data"]["budgetUsage"], &cached["data"]["budgetUsage"]] {
+            assert_eq!(budget["captureAttempts"], 0);
+            assert_eq!(budget["captureAttemptsUnknown"], 0);
+        }
     }
 
     #[test]

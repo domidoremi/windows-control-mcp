@@ -229,7 +229,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. Frames and signals do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
