@@ -14,7 +14,7 @@ use crate::providers::{bounds_object, dom, isolation, maa, ocr, screenshot, uia,
 use crate::result::{failure, now_ms, success, trace_id};
 use crate::types::{JsonObject, ToolDefinition};
 
-use super::{ObservationSession, Runtime};
+use super::{ObservationSession, Runtime, SessionStoreFailure};
 
 struct NativeObservation {
     session: ObservationSession,
@@ -546,29 +546,9 @@ impl Runtime {
             start_ev.insert("activeWindowHash".to_string(), json!(ah));
         }
         session.push_event(start_ev);
-        if let Err(session) = self.store_session(session) {
-            let mut error = crate::providers::ProviderError::unavailable(
-                "Observation session storage is unavailable.",
-            );
-            error.payload.insert("sessionId".to_string(), json!(session_id));
-            error.payload.insert("sessionStored".to_string(), json!(false));
-            error.payload.insert("verified".to_string(), json!(false));
-            if let Some(subscription) = session.native_uia {
-                if let Err(cleanup) = subscription.close() {
-                    error.payload.insert("nativeUiaCleanupError".to_string(), json!({
-                        "code": cleanup.code, "message": cleanup.message, "evidence": cleanup.payload,
-                    }));
-                }
-                error.payload.insert("nativeUiaEvents".to_string(), json!(subscription.status()));
-                error.payload.insert("route".to_string(), json!("uia-native-events"));
-            }
-            crate::providers::action_evidence::attach_session(
-                &mut error.payload, before_session, window::SessionSnapshot::capture(),
-                minimized_before, crate::providers::action_evidence::minimized_state(uia_hash.as_deref()),
-            );
-            return self.windows_provider_failure(
-                tool, started_at, &error,
-                "Restart the runtime after inspecting storage and native handler cleanup diagnostics; no session was stored.",
+        if let Err(failure) = self.store_session(session) {
+            return self.observation_store_failure(
+                tool, started_at, failure, before_session, minimized_before,
             );
         }
 
@@ -621,6 +601,53 @@ impl Runtime {
             }
         }
         success(tool, started_at, data, evidence)
+    }
+
+    fn observation_store_failure(
+        &self, tool: &ToolDefinition, started_at: i64, failure: SessionStoreFailure,
+        before: window::SessionSnapshot, minimized_before: Option<bool>,
+    ) -> JsonObject {
+        use crate::providers::ProviderError;
+        let (session, mut error, next_action) = match failure {
+            SessionStoreFailure::Unavailable(session) => (
+                session, ProviderError::unavailable("Observation session storage is unavailable."),
+                "Inspect storage and native handler cleanup diagnostics before restarting the runtime.",
+            ),
+            SessionStoreFailure::Expired(session) => {
+                let mut error = ProviderError::new(
+                    "timeout", "Observation TTL elapsed before session storage.", JsonObject::new(),
+                );
+                error.payload.insert("degradedReason".to_string(), json!("observation_expired_before_storage"));
+                (session, error, "Inspect any native cleanup diagnostics and retry observe.start with a longer ttlMs.")
+            }
+        };
+        error.payload.insert("sessionId".to_string(), json!(session.id));
+        error.payload.insert("expiresAt".to_string(), json!(session.expires_at));
+        error.payload.insert("sessionStored".to_string(), json!(false));
+        error.payload.insert("dispatched".to_string(), json!(false));
+        error.payload.insert("verified".to_string(), json!(false));
+        let mut minimized_after = None;
+        if let Some(subscription) = session.native_uia {
+            let cleanup = subscription.close();
+            error.payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(cleanup.is_ok()));
+            if let Err(cleanup) = cleanup {
+                error.payload.insert("nativeUiaCleanupError".to_string(), json!({
+                    "code": cleanup.code, "message": cleanup.message, "evidence": cleanup.payload,
+                }));
+            }
+            let status = subscription.status();
+            minimized_after = crate::providers::action_evidence::minimized_state(
+                status.get("windowHandleHash").and_then(Value::as_str),
+            );
+            error.payload.insert("nativeUiaEvents".to_string(), Value::Object(status));
+            error.payload.insert("route".to_string(), json!("uia-native-events"));
+        } else {
+            error.payload.insert("route".to_string(), json!("none"));
+        }
+        crate::providers::action_evidence::attach_session(
+            &mut error.payload, before, window::SessionSnapshot::capture(), minimized_before, minimized_after,
+        );
+        self.windows_provider_failure(tool, started_at, &error, next_action)
     }
 
     fn observe_start_validation_failure(
@@ -3173,11 +3200,62 @@ mod tests {
     }
 
     #[test]
-    fn observation_stop_accounts_for_expired_buffers_only_once() {
+    fn expired_start_does_not_displace_any_live_session() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..super::super::MAX_SESSIONS {
+            let mut live = session();
+            live.id = format!("live-{index}");
+            runtime.store_session(live).unwrap();
+        }
+        let mut expired = session();
+        expired.expires_at = now_ms();
+        let rejected = runtime.store_session(expired).unwrap_err();
+        let failed = runtime.observation_store_failure(
+            &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(), rejected,
+            window::SessionSnapshot::capture(), None,
+        );
+        assert_eq!(failed["error"]["code"], "timeout");
+        assert_eq!(failed["evidence"]["degradedReason"], "observation_expired_before_storage");
+        assert_eq!(failed["evidence"]["sessionStored"], false);
+        assert_eq!(failed["evidence"]["route"], "none");
+        let state = runtime.state.read().unwrap();
+        assert_eq!(state.sessions.len(), super::super::MAX_SESSIONS);
+        assert!(!state.sessions.contains_key("test"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_native_start_reports_unacknowledged_cleanup_after_store_rejection() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let mut expired = session();
         expired.expires_at = 0;
-        runtime.store_session(expired).unwrap();
+        expired.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+        let rejected = runtime.store_session(expired).unwrap_err();
+        let failed = runtime.observation_store_failure(
+            &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(), rejected,
+            window::SessionSnapshot::capture(), None,
+        );
+        let summary = crate::result::apply_evidence_level(failed, Some("summary"), None);
+        assert_eq!(summary["error"]["code"], "timeout");
+        let evidence = &summary["evidence"];
+        assert_eq!(evidence["route"], "uia-native-events");
+        assert_eq!(evidence["nativeUiaEvents"]["callbacksCancelled"], true);
+        assert_eq!(evidence["nativeUiaCleanupError"]["code"], "provider_unavailable");
+        for key in ["sessionStored", "nativeHandlerRemovalAcknowledged", "dispatched", "verified"] {
+            assert_eq!(evidence[key], false);
+        }
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    fn store_then_expire(runtime: &Runtime, observed: ObservationSession) {
+        runtime.store_session(observed).unwrap();
+        runtime.state.write().unwrap().sessions.get_mut("test").unwrap().expires_at = 0;
+    }
+
+    #[test]
+    fn observation_stop_accounts_for_expired_buffers_only_once() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        store_then_expire(&runtime, session());
         for first in [true, false] {
             let result = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
             assert_eq!(result["data"]["stopped"], first);
@@ -3197,9 +3275,8 @@ mod tests {
     fn observation_stop_expired_lease_requires_cleanup_acknowledgement() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let mut expired = session();
-        expired.expires_at = 0;
         expired.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
-        runtime.store_session(expired).unwrap();
+        store_then_expire(&runtime, expired);
         let failed = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
         assert_eq!(failed["ok"], false);
         let evidence = &failed["evidence"];
@@ -3680,9 +3757,7 @@ mod tests {
     #[test]
     fn incremental_frame_missing_session_rejects_reads_without_attempting_a_wake() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        let mut expired = session();
-        expired.expires_at = 0;
-        runtime.store_session(expired).unwrap();
+        store_then_expire(&runtime, session());
         for (tool, args) in [
             ("observe.snapshot", json!({
                 "sessionId": "test", "includeFrameDiff": true, "windowHandleHash": "nonexistent-frame-target",

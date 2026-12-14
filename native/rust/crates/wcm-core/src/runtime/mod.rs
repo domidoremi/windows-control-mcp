@@ -25,6 +25,12 @@ pub const MAX_SESSIONS: usize = 64;
 pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
 pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 
+#[derive(Debug)]
+enum SessionStoreFailure {
+    Unavailable(Box<ObservationSession>),
+    Expired(Box<ObservationSession>),
+}
+
 #[derive(Debug, Clone)]
 pub struct ObservationSession {
     pub id: String,
@@ -206,9 +212,9 @@ impl Runtime {
         }
     }
 
-    fn store_session(&self, session: ObservationSession) -> Result<(), Box<ObservationSession>> {
+    fn store_session(&self, session: ObservationSession) -> Result<(), SessionStoreFailure> {
         let Ok(mut guard) = self.state.write() else {
-            return Err(Box::new(session));
+            return Err(SessionStoreFailure::Unavailable(Box::new(session)));
         };
         let now = now_ms();
         guard.sessions.retain(|_, session| {
@@ -218,6 +224,10 @@ impl Runtime {
             }
             live
         });
+        // Enumeration, registration and waiting for the lock consume the new session's TTL.
+        if session.expires_at <= now_ms() {
+            return Err(SessionStoreFailure::Expired(Box::new(session)));
+        }
         let new_id = session.id.clone();
         guard.sessions.insert(new_id.clone(), session);
         while guard.sessions.len() > MAX_SESSIONS {
@@ -1050,7 +1060,7 @@ mod tests {
             id: "expired".to_string(),
             created_at: now - 20_000,
             last_refreshed_at: now - 20_000,
-            expires_at: now - 1_000,
+            expires_at: now + 60_000,
             cursor: 0,
             dropped_events: 0,
             events: Vec::new(),
@@ -1066,6 +1076,7 @@ mod tests {
             screenshots_started: 0,
             native_uia: None,
         }).unwrap();
+        rt.state.write().unwrap().sessions.get_mut("expired").unwrap().expires_at = now - 1_000;
         for i in 0..(MAX_SESSIONS + 5) {
             rt.store_session(ObservationSession {
                 id: format!("s:{i}"),
@@ -1088,7 +1099,7 @@ mod tests {
                 native_uia: None,
             }).unwrap();
         }
-        assert!(rt.live_session("expired").is_none());
+        assert!(!rt.state.read().unwrap().sessions.contains_key("expired"));
         assert!(rt.live_session("s:0").is_none());
         assert!(rt.live_session("s:4").is_none());
         assert!(rt.live_session("s:5").is_some());
