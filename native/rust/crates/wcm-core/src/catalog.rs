@@ -311,7 +311,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         ]
                     },
                     "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent are supported." },
-                    "windowHandleHash": { "type": "string" },
+                    "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
                     "query": visual_query_schema(),
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
                     "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },

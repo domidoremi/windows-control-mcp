@@ -1359,46 +1359,25 @@ impl Runtime {
                 );
             }
         };
-        if let Some(hash_val) = args.get("windowHandleHash") {
-            let Some(trimmed) = hash_val
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+        let mut selected: Option<&str> = None;
+        for (source, path) in [(args, "$.windowHandleHash"), (&query, "$.query.windowHandleHash")] {
+            let Some(value) = source.get("windowHandleHash") else { continue };
+            let Some(hash) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return self.wait_validation_failure(
-                    tool,
-                    started_at,
-                    "$.windowHandleHash",
-                    "wait_window_handle_hash_invalid",
-                    "observe.waitFor.windowHandleHash must be a non-empty string when provided.",
+                    tool, started_at, path, "wait_window_handle_hash_invalid",
+                    "observe.waitFor requires a non-empty string for each supplied windowHandleHash.",
                 );
             };
-            if let Some(existing) = query.get("windowHandleHash") {
-                let Some(existing_trimmed) = existing
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return self.wait_validation_failure(
-                        tool,
-                        started_at,
-                        "$.query.windowHandleHash",
-                        "wait_window_handle_hash_invalid",
-                        "observe.waitFor query.windowHandleHash must be a non-empty string when provided.",
-                    );
-                };
-                if !existing_trimmed.eq_ignore_ascii_case(trimmed) {
-                    return self.wait_validation_failure(
-                        tool,
-                        started_at,
-                        "$.windowHandleHash",
-                        "wait_window_handle_hash_conflict",
-                        "observe.waitFor.windowHandleHash conflicts with query.windowHandleHash.",
-                    );
-                }
-            } else {
-                query.insert("windowHandleHash".to_string(), json!(trimmed));
+            if selected.is_some_and(|existing| !existing.eq_ignore_ascii_case(hash)) {
+                return self.wait_validation_failure(
+                    tool, started_at, "$.windowHandleHash", "wait_window_handle_hash_conflict",
+                    "observe.waitFor.windowHandleHash conflicts with query.windowHandleHash.",
+                );
             }
+            selected = Some(hash);
+        }
+        if let Some(hash) = selected {
+            query.insert("windowHandleHash".to_string(), json!(hash));
         }
         let mut pacer = match self.wait_pacer(tool, started_at, args, condition, &mut query, interval_ms) {
             Ok(pacer) => pacer,
@@ -1527,17 +1506,6 @@ impl Runtime {
         };
         let status = subscription.status();
         let hash = status.get("windowHandleHash").and_then(Value::as_str).unwrap_or("");
-        if let Some(selected) = query.get("windowHandleHash")
-            && selected.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none()
-        {
-            return Err(self.wait_validation_failure(
-                tool,
-                started_at,
-                "$.query.windowHandleHash",
-                "wait_window_handle_hash_invalid",
-                "The native wait query's windowHandleHash must be a non-empty string.",
-            ));
-        }
         let selected_hash = query.get("windowHandleHash").and_then(Value::as_str)
             .map(str::trim).filter(|hash| !hash.is_empty());
         if selected_hash.is_some_and(|selected| !selected.eq_ignore_ascii_case(hash)) {
@@ -2929,6 +2897,35 @@ pub(crate) fn diff_window_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_rejects_invalid_nested_hash_before_session_lookup_or_observation() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for condition in ["frame_changed", "image_absent", "text_absent", "window_absent", "uia_absent"] {
+            for hash in [json!(" \t "), json!(42), Value::Null] {
+                let mut args = json!({
+                    "condition":condition, "query":{"windowHandleHash":hash, "minimizedStrategy":"background_wake"},
+                    "evidenceLevel":"debug",
+                });
+                if condition == "uia_absent" {
+                    args["sessionId"] = json!("missing");
+                }
+                let result = runtime.run_tool("observe.waitFor", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], "$.query.windowHandleHash");
+                assert_eq!(evidence["degradedReason"], "wait_window_handle_hash_invalid");
+                assert_eq!(evidence["route"], "none");
+                assert_eq!(evidence["attempts"], 0);
+                for key in ["captureAttempted", "minimizedWakeAttempted", "dispatched", "matched", "conditionVerified", "verified"] {
+                    assert_eq!(evidence[key], false, "{args}/{key}");
+                }
+                assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+                assert!(evidence.get("foregroundPreserved").is_some());
+                assert!(evidence.get("cursorPreserved").is_some());
+            }
+        }
+    }
 
     #[test]
     fn native_wait_selector_validates_session_and_condition_without_starting_a_worker() {
