@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.127`。
+Cargo ワークスペースのバージョン `0.10.128`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -85,6 +85,8 @@ args = []
 | `route`、`captureRoute`、`captureReliable`、`degradedReason` | 実際の操作経路と取得経路、フレームの信頼性、機能が制限された理由。失敗時にも確認します。 |
 | `allBlackFrame` | 代替画像には判定対象のフレームがないため `allBlackFrame=null` です。黒画面の判定には RGB のみを使います。`print-window` が黒一色のフレームを返すと、取得経路を保持し `captureReliable=false` を記録します。黒一色でない場合も、対象ウィンドウと内容の更新を別途確認します。 |
 | `dispatched=true` | プロバイダーが操作を送信しました。アプリ側の処理結果は別途確認します。 |
+| `dispatchStage=before_dispatch` | 最小化ポリシーでバックグラウンド送信を止めた場合や復元後の確認に失敗した場合、送信試行は 0 回で `captureAttempted=false` です。すでに復元されている場合があるため `minimizedWakeApplied` を確認します。 |
+| `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |

@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.127`.
+Cargo workspace version: `0.10.128`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -85,6 +85,8 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `route`, `captureRoute`, `captureReliable`, `degradedReason` | Actual action and capture paths, frame reliability and reason for degradation. Inspect these on failure too. |
 | `allBlackFrame` | A placeholder has `allBlackFrame=null` because there is no window frame to inspect. Detection checks RGB only. A black frame from `print-window` retains its source and has `captureReliable=false`. For non-black frames, verify the window identity and freshness separately. |
 | `dispatched=true` | The provider dispatched the action. Check how the application handled it separately. |
+| `dispatchStage=before_dispatch` | If minimized-window policy blocks a background message or the wake check fails, the dispatch attempt count is zero and `captureAttempted=false`. Check `minimizedWakeApplied` because the window may already be restored. |
+| `verification.reason` | After a successful baseline capture, background messages with `dispatched=null` skip comparison and report `action_dispatch_partial_or_unconfirmed`. Some messages may already be queued. Check the target before retrying. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
 | `visualChangeObservedDuringWait` | For `frame_changed`, any valid comparison that detects a change sets this to `true`, even if the frame returns to baseline or the wait times out. It is `false` if all valid comparisons found no change and `null` if none were possible. Check `conditionVerified` for a match before the deadline. |
