@@ -829,11 +829,15 @@ mod imp {
         frame_identity_error(JsonObject::new(), "before_fallback", matched)
     }
 
-    pub(crate) fn worker_identity_error(matched: Option<bool>) -> ProviderError {
-        let mut error = frame_identity_error(JsonObject::new(), "worker_before_capture", matched);
+    pub(crate) fn worker_identity_error(matched: Option<bool>, produced: bool) -> ProviderError {
+        let phase = if produced { "worker_after_readback" } else { "worker_before_capture" };
+        let mut error = frame_identity_error(JsonObject::new(), phase, matched);
         error.payload.insert("route".into(), json!("print-window"));
         error.payload.insert("captureStage".into(), json!("print_window_worker"));
-        for key in ["printWindowFrameProduced", "captureProduced", "captureFrameReadbackCompleted", "dispatched", "verified"] {
+        for key in ["printWindowFrameProduced", "captureProduced", "captureFrameReadbackCompleted"] {
+            error.payload.insert(key.into(), json!(produced));
+        }
+        for key in ["dispatched", "verified"] {
             error.payload.insert(key.into(), json!(false));
         }
         error

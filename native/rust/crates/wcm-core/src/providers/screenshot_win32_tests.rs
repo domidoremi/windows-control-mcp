@@ -1557,7 +1557,7 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
 
 #[test]
 fn worker_identity_loss_keeps_attempted_print_window_route_and_wgc_error() {
-    let error = worker_identity_error(None);
+    let error = worker_identity_error(None, false);
     assert!(!blocked_before_fallback(&error));
     let sample = finish_print_window_memory(
         Err(error), false, Some("controlled WGC failure".into()), controlled_wgc_cleanup(false).payload(),

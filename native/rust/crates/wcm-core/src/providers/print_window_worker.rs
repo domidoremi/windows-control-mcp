@@ -1387,11 +1387,24 @@ fn capture_using(
     }
 }
 
-fn check_worker_target(owner: TargetIdentity, current: Option<TargetIdentity>) -> Result<(), ProviderError> {
-    if current == Some(owner) {
-        return Ok(());
+fn capture_bound_target(
+    owner: TargetIdentity,
+    mut identity: impl FnMut() -> Option<TargetIdentity>,
+    capture: impl FnOnce() -> Result<Option<CapturedFrame>, ProviderError>,
+) -> Result<Option<CapturedFrame>, ProviderError> {
+    let mut check = |produced| {
+        let current = identity();
+        if current == Some(owner) {
+            return Ok(());
+        }
+        Err(super::screenshot::worker_identity_error(current.map(|_| false), produced))
+    };
+    check(false)?;
+    let frame = capture()?;
+    if frame.is_some() {
+        check(true)?;
     }
-    Err(super::screenshot::worker_identity_error(current.map(|_| false)))
+    Ok(frame)
 }
 
 pub(crate) fn serve(
@@ -1482,11 +1495,10 @@ pub(crate) fn serve(
             sequence: 0,
         };
         progress.report(CaptureStage::TargetIdentityQuery)?;
-        check_worker_target(TargetIdentity { process, thread }, TargetIdentity::capture(target))?;
-        capture(
-            target,
-            FrameByteBudget::new(max_bytes),
-            &mut |stage| progress.report(stage),
+        capture_bound_target(
+            TargetIdentity { process, thread },
+            || TargetIdentity::capture(target),
+            || capture(target, FrameByteBudget::new(max_bytes), &mut |stage| progress.report(stage)),
         )
     });
     let (reply, pixels) = match result {
@@ -2033,9 +2045,8 @@ mod tests {
     #[test]
     fn worker_target_loss_survives_error_reply_without_claiming_a_frame() {
         let owner = TargetIdentity { thread: 11, process: 22 };
-        check_worker_target(owner, Some(owner)).unwrap();
         for current in [None, Some(TargetIdentity { process: 23, ..owner }), Some(TargetIdentity { thread: 12, ..owner })] {
-            let error = check_worker_target(owner, current).unwrap_err();
+            let error = capture_bound_target(owner, || current, || panic!("unexpected capture")).unwrap_err();
             let mut reply = envelope(target(), 43);
             reply.reply = Reply::Error { code: error.code, message: error.message, payload: error.payload };
             let mut reader = test_reader(FrameByteBudget::default());
@@ -2047,6 +2058,34 @@ mod tests {
             assert_eq!(error.payload["visualTargetIdentityPhase"], "worker_before_capture");
             assert_eq!(error.payload["visualTargetIdentityMatched"], json!(current.map(|_| false)));
             assert_eq!(error.payload["backgroundSafe"], false);
+        }
+    }
+
+    #[test]
+    fn worker_target_loss_after_readback_withholds_pixels_and_reports_progress() {
+        let owner = TargetIdentity { thread: 11, process: 22 };
+        let capture = || Ok(Some(CapturedFrame {
+            width: 1, height: 1, left: 0, top: 0, source_width: 1, source_height: 1,
+            all_black: false, rgba: vec![1, 2, 3, 255],
+        }));
+        let frame = capture_bound_target(owner, || Some(owner), capture).unwrap().unwrap();
+        assert_eq!(frame.rgba, [1, 2, 3, 255]);
+        for current in [None, Some(TargetIdentity { thread: 12, ..owner }), Some(TargetIdentity { process: 23, ..owner })] {
+            let mut samples = [Some(owner), current].into_iter();
+            let error = capture_bound_target(owner, || samples.next().unwrap(), capture).unwrap_err();
+            let mut reply = envelope(target(), 43);
+            reply.reply = Reply::Error { code: error.code, message: error.message, payload: error.payload };
+            let mut reader = test_reader(FrameByteBudget::default());
+            reader.push(&packet(&reply, &[])).unwrap();
+            assert_eq!(reader.produced(), Some(true));
+            assert_eq!(reader.readback_completed(), Some(true));
+            let error = reader.finish().unwrap_err();
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["visualTargetIdentityPhase"], "worker_after_readback");
+            assert_eq!(error.payload["visualTargetIdentityMatched"], json!(current.map(|_| false)));
+            for key in ["captureOutputDelivered", "captureReliable", "backgroundSafe", "dispatched", "verified"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
         }
     }
 
