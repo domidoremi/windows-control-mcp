@@ -66,6 +66,8 @@ args = []
 
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
 
+保存窗口截图时，工具会核对窗口句柄、线程和进程。目标失效会返回 `target_not_found`。查看 `visualTargetIdentityPhase`。`before_output` 表示写入前已停止，原文件不变。`after_capture` 表示最后复查失败。若 `captureOutputCompleted=true`，本地已有文件。工具不会返回内联图片，请跳过这次截图。
+
 ## 按应用和窗口状态选择路径
 
 | 场景 | 操作与边界 |
