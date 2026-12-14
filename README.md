@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.148`.
+Cargo workspace version: `0.10.150`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -121,6 +121,10 @@ Text and template waits check the same window identity before and after each cap
 For OCR, `ocrRecognitionAttempted` records a call to `RecognizeAsync`, `ocrRecognitionCompleted` means the recognition result was fully read, and `ocrResultDelivered` means it was available for matching. Failed capture leaves all three false. Failed native cleanup can withhold a completed result.
 
 Windows keeps the validated system OCR DLL loaded until process exit. Each call closes its own bitmap and data writer. If either side exceeds `ocrMaxImageDimension`, OCR reports `ocr_image_dimension_exceeded` and `ocrImageDimensions` before pixel conversion. No resizing or cropping is applied.
+
+OCR ranks matching candidates and selects `query.occurrence` (default `0`, the first result). A word and an identical single-word line at the same position count once. A wider line can match separately. For `text_absent`, a missing second candidate (`occurrence=1`) can satisfy the condition even if `matchCount=1`. Use `0` to check for no matches.
+
+When `target.resolve` finds an OCR or image target, `data` and `evidence` report the resolver and capture routes, `dispatched=false`, `visualChangeObserved=null` and `verified=false`. A missing target ID prevents caching and returns `visual_target_id_missing`.
 
 Each image wait decodes its PNG once. Replacing or removing `templatePath` during the wait leaves the comparison unchanged. Start a new wait to load a different template. Template read or decode failures report `minimizedWakeAttempted=false`, `captureAttempted=false` and `conditionVerified=false`.
 

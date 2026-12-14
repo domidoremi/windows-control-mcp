@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.148`。
+Cargo 工作区版本：`0.10.150`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -121,6 +121,10 @@ args = []
 OCR 通过 `ocrRecognitionAttempted` 标明是否调用 `RecognizeAsync`，通过 `ocrRecognitionCompleted` 标明是否完整读取识别结果，通过 `ocrResultDelivered` 标明结果是否交给匹配器。截图失败时三项均为 `false`。原生资源清理失败时，即使已读完结果也不交付。
 
 进程会保留经过路径校验的系统 OCR 模块，直到进程退出。每次调用单独关闭位图和数据写入器。若宽或高超过 `ocrMaxImageDimension`，OCR 在像素转换前返回 `ocr_image_dimension_exceeded` 和实际尺寸 `ocrImageDimensions`，不自动缩放或裁剪。
+
+OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选择第一项。同一位置的词与内容、边界相同的单词行只计一次，范围更大的整行可独立匹配。`text_absent` 检查指定序号。即使 `matchCount=1`，第二项（`occurrence=1`）也已缺失。检查全部候选均未匹配时使用 `0`。
+
+`target.resolve` 找到文字或模板时，`data` 和 `evidence` 都返回解析与截图路由，以及 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。若缺少目标 ID，返回 `visual_target_id_missing`，不缓存目标。
 
 每次图片等待只解码一次 PNG。等待期间替换或删除 `templatePath` 指向的文件，后续比较仍使用原图。要换模板，请发起新的等待。模板读取或解码失败时返回 `minimizedWakeAttempted=false`、`captureAttempted=false` 和 `conditionVerified=false`。
 
