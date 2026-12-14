@@ -3115,6 +3115,13 @@ mod tests {
         }));
         assert_eq!(cancelled["error"]["code"], json!("observation_cancelled"), "{cancelled:?}");
         assert_eq!(cancelled["evidence"]["attempts"], json!(0));
+        assert_eq!(cancelled["evidence"]["route"], "uia-native-events");
+        assert_eq!(cancelled["evidence"]["observationStatus"], "unavailable");
+        assert_eq!(cancelled["evidence"]["captureRoute"], "none");
+        assert_eq!(cancelled["evidence"].get("visualChangeObserved"), Some(&Value::Null));
+        for key in ["captureAttempted", "minimizedWakeApplied", "dispatched", "observationCompleted"] {
+            assert_eq!(cancelled["evidence"][key], false, "{key}");
+        }
         assert_eq!(cancelled["evidence"]["conditionVerified"], json!(false));
         assert_eq!(cancelled["evidence"]["verified"], json!(false));
         assert_eq!(cancelled["evidence"]["nativeEventWakeups"], json!(0));
@@ -3122,6 +3129,41 @@ mod tests {
         assert_eq!(cancelled["evidence"]["nativeUiaEvents"]["callbacksCancelled"], json!(true));
         assert_eq!(cancelled["evidence"]["minimizedWakeAttempted"], json!(false));
         assert!(runtime.live_session("native-wait").is_some(), "waiting must not delete its owner session");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cancellation_after_read_keeps_last_sample_without_verifying_absence() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let subscription = uia_events::NativeSubscription::test_only_lease();
+        let mut pacer = WaitPacer::polling(50);
+        pacer.native = Some(NativeWait {
+            session_id: "cancel-after-read".to_string(), subscription: subscription.clone(),
+            window_hash: "controlled-window".to_string(), before: window::SessionSnapshot::capture(),
+            minimized_before: None, cursor: 0, fallback_ms: 2000,
+        });
+        pacer.begin_observation().unwrap();
+        let last = json!({"route":"uia", "observationCompleted":true, "observationStatus":"not_found",
+            "foregroundPreserved":true, "cursorPreserved":false, "backgroundSafe":false});
+        let sample = last.as_object().unwrap().clone();
+        pacer.record_uia_sample(&Ok(sample.clone()));
+        subscription.cancel();
+        let mut result = runtime.wait_for_provider_failure(
+            &tool, now_ms(), pacer.ensure_active().unwrap_err(), 1, Instant::now(), Some(sample),
+        );
+        pacer.attach(&mut result);
+        let evidence = &result["evidence"];
+        assert_eq!(result["error"]["code"], "observation_cancelled");
+        assert_eq!(evidence["attempts"], 1);
+        assert_eq!(evidence["route"], "uia-native-events");
+        assert_eq!(evidence["lastObservation"], last);
+        assert_eq!(evidence["observationStatus"], "unavailable");
+        assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+        for key in ["captureAttempted", "minimizedWakeApplied", "dispatched", "observationCompleted",
+            "conditionVerified", "verified", "backgroundSafe", "nativeEventsConsumed"] {
+            assert_eq!(evidence[key], false, "{key}");
+        }
     }
 
     #[cfg(windows)]

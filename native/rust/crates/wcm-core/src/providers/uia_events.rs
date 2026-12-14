@@ -310,10 +310,15 @@ impl EventBuffer {
         error
             .payload
             .insert("nativeUiaEvents".to_string(), json!(self.snapshot()));
-        error
-            .payload
-            .insert("observationCompleted".to_string(), json!(false));
-        error.payload.insert("verified".to_string(), json!(false));
+        crate::providers::screenshot::mark_capture_not_attempted(&mut error.payload);
+        for key in [
+            "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched",
+            "observationCompleted", "verified",
+        ] {
+            error.payload.insert(key.to_string(), json!(false));
+        }
+        error.payload.insert("observationStatus".to_string(), json!("unavailable"));
+        error.payload.insert("visualChangeObserved".to_string(), Value::Null);
         error
     }
 
@@ -1728,6 +1733,8 @@ mod tests {
         assert_eq!(error.code, "observation_cancelled");
         assert!(Instant::now() >= expires_at);
         assert_eq!(error.payload["nativeUiaEvents"]["eventsReceived"], json!(0));
+        assert_eq!(error.payload["observationStatus"], "unavailable");
+        assert_eq!(error.payload["dispatched"], false);
     }
 
     #[test]
@@ -1854,6 +1861,9 @@ mod tests {
                 json!(false)
             );
             assert_eq!(failure.payload["verified"], json!(false));
+            assert_eq!(failure.payload["observationStatus"], "unavailable");
+            assert_eq!(failure.payload["captureRoute"], "none");
+            assert_eq!(failure.payload["dispatched"], false);
         }
     }
 }
