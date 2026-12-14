@@ -113,7 +113,7 @@ args = []
 | `wakeObservationScope` | 画面の変化、文字、画像の待機中は、それまでの復元の試行を記録します。直近の確認で復元を要求しなかった場合は `latest_wake_preflight`、復元を試みた場合は `latest_recorded_wake_attempt` です。通常の画像取得ではこの値を維持します。 |
 | 画像取得を伴う待機中の `background_wake` | 画面の変化、文字、画像の待機中は、復元直前にウィンドウのスレッドとプロセスを画像取得の対象と照合します。どちらかが変わった場合や取得できない場合は、復元と最背面への移動を省略します。 |
 | `windowStateChangeObserved` | 待機中に復元を確認すると、再び最小化されても `true` になります。最初と最後がともに最小化状態なら `windowStateChanged` は `false`、最後の状態が不明なら `null` です。 |
-| `postWakeWindowIdentityVerified` | 専用の非入力デスクトップでは、復元後かつ撮影前の対象確認の結果を撮影記録と `lastOperation` に残します。`null` は確認結果がないことを示します。復元中の対象、前面ウィンドウ、カーソルの観測は別に記録します。セッションの観測値が欠ける場合、安全性は確認できません。 |
+| `postWakeWindowIdentityVerified` | 専用の非入力デスクトップでは、復元直前に元の対象のスレッドとプロセスを照合します。復元前と撮影前には、デスクトップの確認後にセッションの有効期限を再確認します。復元後かつ撮影前の対象確認の結果を撮影記録と `lastOperation` に残します。`null` は確認結果がないことを示します。前面ウィンドウやカーソルの観測値が欠ける場合、安全性は確認できません。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者は最背面への移動直後の位置、後者は共有デスクトップで 50 ミリ秒後に再確認した `atBottom`、`aboveShell`、`boundary` を記録します。どちらも最背面または最背面の Shell ウィンドウの直前であることが必要です。`unconfirmed` の場合は画像取得と送信を中止します。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共有デスクトップでは復元後に前面ウィンドウと物理カーソルの位置を復元前の値と比較します。最初の確認に成功した場合は 50 ミリ秒後に同じ基準で再確認します。いずれかが `false` または `null` なら画像取得とメッセージ送信を中止します。変化の原因や観測間の一時的な変化は判定できません。 |
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 最小化を検出すると、復元直前にウィンドウの所有元を再確認します。ここで確認に失敗すると `before_wake` と `minimizedWakeAttempted=false` を返し、復元と最背面への移動を省略します。復元時に対象ウィンドウのスレッドとプロセスを照合し、最後の確認段階を記録します。不一致 (`false`) と取得不能 (`null`) は画像取得と送信を中止します。復元確認時に対象を見失うと `minimizedWakeApplied` は `null` になります。`after_settle` で見失った場合は確認済みの復元を記録し、最終状態は不明とします。同一スレッド内のハンドル再利用や確認後の変化は検出できません。 |

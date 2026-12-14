@@ -113,7 +113,7 @@ args = []
 | `wakeObservationScope` | 等待画面、文字或图片时，系统会记住之前的唤醒尝试。最近一次只做了检查，记为 `latest_wake_preflight`。尝试过恢复窗口，记为 `latest_recorded_wake_attempt`。后续普通截图保留这个标记。 |
 | 视觉等待中的 `background_wake` | 等待画面、文字或图片时，恢复窗口前会核对截图目标的线程和进程。任一项变化或无法读取，就跳过恢复和置底。 |
 | `windowStateChangeObserved` | 等待期间确认窗口恢复过，即使它又最小化，也会记为 `true`。首尾都最小化时，`windowStateChanged` 为 `false`。缺少末次采样时，后者为 `null`。 |
-| `postWakeWindowIdentityVerified` | 自有非输入桌面的截图回执和 `lastOperation` 记录唤醒后、截图前的目标复查。`null` 表示没有复查结果。唤醒期间的身份、前台和光标观测单独记录，缺少会话采样时无法确认后台安全。 |
+| `postWakeWindowIdentityVerified` | 在自有非输入桌面上，工作进程会在恢复前核对原目标的线程和进程。恢复和截图前都会先检查桌面，再确认会话未过期。截图回执和 `lastOperation` 记录唤醒后、截图前的目标复查。`null` 表示没有复查结果。缺少前台或光标采样时无法确认后台安全。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者记录置底后的首次位置，后者记录共享桌面等待 50 毫秒后复查的 `atBottom`、`aboveShell` 和 `boundary`。两次都必须确认窗口位于绝对底部或紧邻底部 Shell 窗口上方。`unconfirmed` 会阻止截图和派发。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共享桌面上，恢复后将前台窗口和物理光标位置与唤醒前比较。首次检查通过后，等待 50 毫秒再与唤醒前比较。任一次出现 `false` 或 `null` 都会阻止后续截图或消息派发。采样无法判定变化原因，也无法排除采样间的短暂变化。 |
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 读到窗口最小化后，服务会在恢复前再次核对窗口归属。此时检查失败会返回 `before_wake` 和 `minimizedWakeAttempted=false`，跳过恢复和置底。唤醒时复查窗口所属线程和进程，记录最后检查阶段。`false` 表示不匹配，`null` 表示无法读取，两者都阻止后续截图和消息派发。恢复回读时丢失目标会让 `minimizedWakeApplied` 为 `null`。若在 `after_settle` 阶段才丢失，保留已确认的恢复记录，最终窗口状态为未知。检查无法识别同一线程内的句柄复用或检查之后的变化。 |
