@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.142`。
+Cargo 工作区版本：`0.10.143`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -101,6 +101,7 @@ args = []
 | `expansionChangeObserved`、`expansionVerified` | UIA 调用 `ExpandCollapsePattern` 时，叶节点或未知状态不派发。只有收到应答并读回预期的展开或折叠状态才通过验证。仅部分展开时记录变化。 |
 | `windowState` | Win32 截图在采集前读到的状态，取值为 `minimized`、`visible` 或 `hidden`。摘要和后续失败结果均保留该值。未采样时省略。最终最小化状态见 `windowMinimizedAfter`。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 分别记录尝试唤醒、实际唤醒及前后最小化状态差异。 |
+| `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者记录置底后的首次位置，后者记录共享桌面等待 50 毫秒后复查的 `atBottom`、`aboveShell` 和 `boundary`。两次都必须确认窗口位于绝对底部或紧邻底部 Shell 窗口上方。`unconfirmed` 会阻止截图和派发。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共享桌面上，恢复后将前台窗口和物理光标位置与唤醒前比较。首次检查通过后，等待 50 毫秒再与唤醒前比较。任一次出现 `false` 或 `null` 都会阻止后续截图或消息派发。采样无法判定变化原因，也无法排除采样间的短暂变化。 |
 | `wakeTargetIdentityMatched`、`wakeTargetIdentityPhase` | 唤醒时复查窗口所属线程和进程，记录最后检查阶段。`false` 表示不匹配，`null` 表示无法读取，两者都阻止后续截图和消息派发。恢复回读时丢失目标会让 `minimizedWakeApplied` 为 `null`。若在 `after_settle` 阶段才丢失，保留已确认的恢复记录，最终窗口状态为未知。检查无法识别同一线程内的句柄复用或检查之后的变化。 |
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` 仅作用于 WGC。OCR、模板匹配和画面等待会请求排除光标。设置调用成功为 `true`，失败为 `false` 并保留 `wgcCursorSettingError`，未调用为 `null`。另查最终截图路径和图中光标。 |
