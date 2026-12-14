@@ -12,6 +12,10 @@ fn main() {
             }
         }
         Some("--owned-control-fixture") => windows_test::fixture(),
+        Some("--worker-startup-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::worker_startup_fixture();
+        }
         Some("--toggle-readback-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::toggle_readback_fixture();
@@ -1286,7 +1290,7 @@ mod windows_test {
         start_owned_fixture_with_args(&["--owned-control-fixture"])
     }
 
-    fn start_owned_fixture_with_args(arguments: &[&str]) -> OwnedFixture {
+    fn start_owned_worker() -> (Runtime, Value, Value, String) {
         let executable = std::env::current_exe().unwrap();
         let mut env = RuntimeEnv::new();
         env.insert(
@@ -1323,12 +1327,64 @@ mod windows_test {
             }),
         );
         assert_eq!(started["data"]["workerReady"], json!(true));
+        assert_eq!(started["data"]["workerRequestSubmitted"], true);
+        assert_eq!(started["data"]["workerRequestCompleted"], true);
+        assert_eq!(started["data"]["workerInitializationVerified"], true);
         assert_eq!(started["data"]["workerDesktopVerified"], json!(true));
         assert_eq!(started["data"]["workerProcessJobVerified"], json!(true));
         assert_eq!(
             started["data"]["workerVersion"],
             json!(wcm_core::SERVER_VERSION)
         );
+        (runtime, created, started, id)
+    }
+
+    pub(super) fn worker_startup_fixture() {
+        let (runtime, created, started, id) = start_owned_worker();
+        let inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
+        let closed = good(&runtime, json!({"action":"close","sessionId":id}));
+        let data = &started["data"];
+        let last = &inspected["data"]["lastOperation"];
+        assert_eq!(last["action"], "startWorker");
+        for key in ["workerRequestSubmitted", "workerRequestCompleted", "workerInitializationVerified",
+            "workerReady", "workerJobAdmissionVerified", "workerProcessCreationSucceeded"] {
+            assert_eq!(last[key], true, "{key}");
+            assert_eq!(data[key], true, "{key}");
+        }
+        assert_eq!(last["workerProcessId"], data["workerProcessId"]);
+        assert_eq!(data["verified"], false);
+        assert_eq!(data["visualChangeObserved"], Value::Null);
+        assert_eq!(inspected["data"]["launchCount"], 0);
+        assert_eq!(closed["data"]["closed"], true);
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        let cleanup = &closed["data"]["workerCleanup"];
+        assert_eq!(cleanup["workerExitObserved"], true);
+        assert_eq!(cleanup["workerIoReleased"], true);
+        for result in [&created, &started, &inspected, &closed] {
+            let stage = &result["data"];
+            assert_eq!(stage["systemInputDispatched"], false);
+            assert_eq!(stage["desktopSwitchAttempted"], false);
+            if stage["foregroundPreserved"] != true || stage["cursorPreserved"] != true {
+                assert_eq!(stage["backgroundSafe"], false);
+                assert!(stage["sessionObservationReason"].is_string());
+            }
+            println!("{}", json!({
+                "stage":stage["action"], "foregroundPreserved":stage["foregroundPreserved"],
+                "cursorPreserved":stage["cursorPreserved"], "backgroundSafe":stage["backgroundSafe"],
+                "sessionObservationReason":stage["sessionObservationReason"], "causeEstablished":false,
+            }));
+        }
+        println!("{}", json!({
+            "workerInitializationVerified":data["workerInitializationVerified"],
+            "workerExitObserved":cleanup["workerExitObserved"], "workerIoReleased":cleanup["workerIoReleased"],
+            "launchCount":inspected["data"]["launchCount"], "verified":data["verified"],
+            "visualChangeObserved":data["visualChangeObserved"], "closed":closed["data"]["closed"],
+        }));
+    }
+
+    fn start_owned_fixture_with_args(arguments: &[&str]) -> OwnedFixture {
+        let (runtime, created, started, id) = start_owned_worker();
+        let executable = std::env::current_exe().unwrap();
         let launched = good(
             &runtime,
             json!({
