@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.156`.
+Cargo workspace version: `0.10.157`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -168,5 +168,7 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 ```
 
 For live acceptance, use a test window with recognizable content. Test occlusion and minimization separately. Check target identity, new content after waking, the expected control state, foreground and physical cursor. Record failures and unverified cases per app and action. Static checks cannot establish app compatibility.
+
+The `win32-fixture` check reports RGB changes in `visualChangeObserved` and the expected color transition at the original marker coordinates in `markerTransitionVerified`. If the frame dimensions differ, these fields are `null` and `false` respectively.
 
 [Tool definitions and parameters](./native/rust/crates/wcm-core/src/catalog.rs) · [Detailed contracts and acceptance history through 0.10.107](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.md)

@@ -4,7 +4,7 @@
 
 MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
 
-Cargo ワークスペースのバージョン `0.10.156`。
+Cargo ワークスペースのバージョン `0.10.157`。
 
 たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
 
@@ -168,5 +168,7 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 ```
 
 実機では内容を識別できるテストウィンドウを用意し、遮蔽と最小化を別々に検証します。取得対象、復元後の新しい描画、期待したコントロールの状態、前面ウィンドウ、物理カーソルを確認します。アプリと操作ごとに失敗や未検証の項目を記録します。静的検査だけでは互換性を判断できません。
+
+`win32-fixture` では RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。フレームの寸法が異なる場合はそれぞれ `null` と `false` を返します。
 
 [ツール定義と引数](./native/rust/crates/wcm-core/src/catalog.rs) · [詳細仕様と 0.10.107 までの検証記録](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.ja.md)
