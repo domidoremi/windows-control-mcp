@@ -35,6 +35,8 @@ struct NativeWait {
 struct WaitPacer {
     interval_ms: u64,
     native: Option<NativeWait>,
+    #[cfg(windows)]
+    uia_samples: Option<JsonObject>,
     native_wakeups: u64,
     periodic_rechecks: u64,
     last_wake_reason: &'static str,
@@ -45,6 +47,8 @@ impl WaitPacer {
         Self {
             interval_ms,
             native: None,
+            #[cfg(windows)]
+            uia_samples: None,
             native_wakeups: 0,
             periodic_rechecks: 0,
             last_wake_reason: "initial_read",
@@ -103,6 +107,18 @@ impl WaitPacer {
         Ok(true)
     }
 
+    #[cfg(windows)]
+    fn record_uia_sample(&mut self, observation: &Result<JsonObject, crate::providers::ProviderError>) {
+        let current = match observation {
+            Ok(payload) => payload,
+            Err(err) => &err.payload,
+        };
+        // Keep only the session summary, even if the next event wait fails before a read.
+        let mut summary = JsonObject::new();
+        retain_wait_session_samples(self.uia_samples.as_ref(), current, &mut summary);
+        self.uia_samples = Some(summary);
+    }
+
     fn attach(&self, result: &mut JsonObject) {
         let native_after = self.native.as_ref().map(|native| (
             window::SessionSnapshot::capture(),
@@ -118,6 +134,17 @@ impl WaitPacer {
                 payload.insert("periodicRechecks".to_string(), json!(self.periodic_rechecks));
                 payload.insert("lastWakeReason".to_string(), json!(self.last_wake_reason));
                 payload.insert("intervalMs".to_string(), json!(self.interval_ms));
+                #[cfg(windows)]
+                if let Some(samples) = &self.uia_samples {
+                    for (key, value) in samples {
+                        if (key == "degradedReason" && payload.contains_key(key))
+                            || (key == "backgroundSafe" && payload.get(key).is_some_and(|safe| safe != true))
+                        {
+                            continue;
+                        }
+                        payload.insert(key.clone(), value.clone());
+                    }
+                }
                 if let Some(native) = &self.native
                     && let Some((after, minimized_after, status)) = &native_after
                 {
@@ -1667,6 +1694,10 @@ impl Runtime {
                     _ => return self.validation_failure(tool, started_at, "Unsupported wait condition provider."),
                 };
                 #[cfg(windows)]
+                if matches!(condition, "uia_present" | "uia_absent") {
+                    pacer.record_uia_sample(&observation);
+                }
+                #[cfg(windows)]
                 let observation = if matches!(
                     condition, "text_present" | "text_absent" | "image_present" | "image_absent",
                 ) && !window_hash.trim().is_empty() {
@@ -2137,16 +2168,7 @@ fn retain_wait_sequence_evidence(
     payload.insert("dispatched".to_string(), json!(false));
     payload.insert("verified".to_string(), json!(false));
 
-    let route_safe = current.get("backgroundSafe") == Some(&json!(true))
-        && prior.is_none_or(|prior| prior.get("backgroundSafe") == Some(&json!(true)));
-    // Each attempt requires its own samples. Missing fields must not inherit prior success.
-    for key in ["foregroundPreserved", "cursorPreserved"] {
-        payload.insert(key.to_string(), current.get(key).cloned().unwrap_or(Value::Null));
-    }
-    window::SessionObservation {
-        foreground_preserved: first.get("foregroundPreserved").and_then(Value::as_bool),
-        cursor_preserved: first.get("cursorPreserved").and_then(Value::as_bool),
-    }.attach_with_prior(payload, route_safe);
+    retain_wait_session_samples(prior, current, payload);
 
     // Keep the latest recorded wake, rather than a later capture with no wake.
     // A new failed wake must replace older success diagnostics, including missing fields.
@@ -2172,6 +2194,23 @@ fn retain_wait_sequence_evidence(
     } else if payload.get("minimizedWakeAttempted") == Some(&json!(true)) {
         payload.insert("wakeObservationScope".to_string(), json!("latest_recorded_wake_attempt"));
     }
+}
+
+#[cfg(windows)]
+fn retain_wait_session_samples(
+    prior: Option<&JsonObject>, current: &JsonObject, payload: &mut JsonObject,
+) {
+    let first = prior.unwrap_or(current);
+    let route_safe = current.get("backgroundSafe") == Some(&json!(true))
+        && prior.is_none_or(|prior| prior.get("backgroundSafe") == Some(&json!(true)));
+    // Each attempt requires its own samples. Missing fields must not inherit prior success.
+    for key in ["foregroundPreserved", "cursorPreserved"] {
+        payload.insert(key.to_string(), current.get(key).cloned().unwrap_or(Value::Null));
+    }
+    window::SessionObservation {
+        foreground_preserved: first.get("foregroundPreserved").and_then(Value::as_bool),
+        cursor_preserved: first.get("cursorPreserved").and_then(Value::as_bool),
+    }.attach_with_prior(payload, route_safe);
 }
 
 #[cfg(windows)]
@@ -4378,6 +4417,67 @@ mod tests {
             let err = evaluate_presence_observation(condition, failure).unwrap_err();
             assert_eq!(err.payload["targetStored"], false);
             assert_eq!(err.payload["observationCompleted"], false);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uia_wait_keeps_intermediate_changes_and_missing_samples_after_recovery() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let mut pacer = WaitPacer::polling(50);
+        let stable = json!({
+            "route":"uia", "foregroundPreserved":true, "cursorPreserved":true,
+            "backgroundSafe":true, "dispatched":false, "observationStatus":"not_found",
+            "observationCompleted":true, "uiaSearchTiming":{"elapsedMs":5},
+        }).as_object().unwrap().clone();
+        pacer.record_uia_sample(&Ok(stable.clone()));
+        let mut changed = stable.clone();
+        changed.remove("foregroundPreserved");
+        changed.insert("cursorPreserved".to_string(), json!(false));
+        changed.insert("backgroundSafe".to_string(), json!(false));
+        pacer.record_uia_sample(&Ok(changed));
+        let absent = Err(crate::providers::ProviderError::new("target_not_found", "Missing", stable.clone()));
+        pacer.record_uia_sample(&absent);
+        let (matched, payload) = evaluate_presence_observation("uia_absent", absent).unwrap();
+        assert!(matched);
+        let mut result = runtime.wait_for_matched(&tool, now_ms(), "uia_absent", 3, Instant::now(), payload);
+        pacer.attach(&mut result);
+        assert_eq!(result["data"]["lastObservation"], json!(stable));
+        for key in ["data", "evidence"] {
+            let view = result.get_mut(key).unwrap().as_object_mut().unwrap();
+            assert_eq!(view["conditionVerified"], true);
+            assert_eq!(view["verified"], false);
+            assert_eq!(view["dispatched"], false);
+            assert_eq!(view["backgroundSafe"], false);
+            assert_eq!(view["uiaSearchTiming"]["elapsedMs"], 5);
+            let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+            retain_wait_observation(view, outer);
+            assert_eq!(view["providerObservation"].get("foregroundPreserved"), Some(&Value::Null));
+            assert_eq!(view["providerObservation"]["cursorPreserved"], false);
+            assert!(!view.contains_key("wgcCursorSettingFailureCount"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uia_wait_keeps_samples_on_provider_and_subscription_failures() {
+        let mut pacer = WaitPacer::polling(50);
+        let first = json!({"foregroundPreserved":false,"cursorPreserved":true,"backgroundSafe":false});
+        pacer.record_uia_sample(&Ok(first.as_object().unwrap().clone()));
+        for provider_failed in [false, true] {
+            let mut result = json!({"evidence":{"degradedReason":"original_failure","conditionVerified":false}})
+                .as_object().unwrap().clone();
+            if provider_failed {
+                pacer.record_uia_sample(&Err(crate::providers::ProviderError::new("timeout", "Expired", JsonObject::new())));
+            }
+            pacer.attach(&mut result);
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["foregroundPreserved"], false);
+            assert_eq!(evidence.get("cursorPreserved"), Some(&json!((!provider_failed).then_some(true))));
+            assert_eq!(evidence["backgroundSafe"], false);
+            assert_eq!(evidence["conditionVerified"], false);
+            assert_eq!(evidence["degradedReason"], "original_failure");
         }
     }
 
