@@ -133,7 +133,8 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 | `verification.changeRatioMet` | `action.interact` のバックグラウンドメッセージで `verifyVisualChange` を有効にすると、いずれかの RGB チャンネルの差が 16 以上の画素を数えます。比率が `verifyMinChangeRatio` 以上なら `true`、未満なら `false` です。サイズ変更時や比較不能時は比率を算出しません。しきい値に達しても操作結果は未検証です。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |
 | `valueChangeObserved`、`expectedValueObserved` | オプションの `action.setValue` は、ウェブページへの入力前と同期イベント処理後に同じ入力欄を確認します。元の値が正しければ順に `false` と `true` です。対象はページ内に残り、`autocomplete` が空、`on`、`off` のテキスト欄と複数行の入力欄です。比較できない場合は両方が `null` で、`valueVerified=false` です。読み取った文字列は返しません。 |
-| `selectionChangeObserved`、`selectionVerified` | UIA のリスト項目で `InvokePattern` を使う場合、読み取れる選択状態の変化のみを記録します。`SelectionItemPattern.Select` の成功と選択済みの読み戻しがそろうと選択を確認します。選択済みの項目では状態が変わらない場合があります。 |
+| `selectionChangeObserved`、`selectionVerified` | 1 つ目は対象項目の選択状態が変わったか、2 つ目は読み戻した時点で選択を確認できたかを示します。すでに選択済みなら順に `false` と `true` になります。UIA は `SelectionItemPattern.Select` で選択を確認します。`InvokePattern` は変化のみを記録します。 |
+| ウェブページの `action.select` | 有効な単一選択の HTML `select` を指定し、項目の `value` を正確に渡します。該当する項目がない場合、値が重複する場合、項目が無効な場合は元の選択を保ちます。ページが項目を置き換えると、`itemSelectedAfter` は `null`、`selectionVerified` は `false` になります。 |
 | `expansionChangeObserved`、`expansionVerified` | UIA の `ExpandCollapsePattern` による呼び出しでは、葉ノードと状態不明の項目には操作を送りません。応答があり、展開後または折りたたみ後の状態が期待値と一致した場合のみ検証に成功します。 |
 | `windowState` | Win32 の画像取得前の状態（`minimized`、`visible`、`hidden`）。要約と取得後のエラーにも記録し、未観測の場合は省略します。最終的な最小化状態は `windowMinimizedAfter` で確認します。 |
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 復元の試行、実際の復元、前後の最小化状態の差をそれぞれ記録します。 |
