@@ -451,14 +451,18 @@ mod imp {
     /// Readback accepts the absolute bottom or its immediate actual-Shell predecessor.
     /// The non-topmost top-level snapshots do not establish continuous safety.
     pub fn wake_minimized_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
-        wake_window(hwnd, false)
+        wake_window(hwnd, false).1
     }
 
     pub(crate) fn wake_shared_window_background(hwnd: HWND) -> BackgroundWakeOutcome {
-        wake_window(hwnd, true)
+        wake_window(hwnd, true).1
     }
 
-    fn wake_window(hwnd: HWND, shared: bool) -> BackgroundWakeOutcome {
+    pub(crate) fn wake_interaction_target(hash: &str) -> Option<(Option<VisualTarget>, BackgroundWakeOutcome)> {
+        Some(wake_window(find_window_by_hash(hash)?, true))
+    }
+
+    fn wake_window(hwnd: HWND, shared: bool) -> (Option<VisualTarget>, BackgroundWakeOutcome) {
         let before = SessionSnapshot::capture();
         let identity = || TargetIdentity::capture(hwnd);
         let minimized = || unsafe { IsIconic(hwnd) }.as_bool();
@@ -484,7 +488,7 @@ mod imp {
                 SessionSnapshot::capture().observation_since(before),
             );
         }
-        result
+        (expected.map(|owner| (hwnd, owner)), result)
     }
 
     fn restore_checked(
@@ -1082,7 +1086,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash, wake_shared_window_background};
+pub(crate) use imp::{
+    FrameIdentity, TargetIdentity, VisualTarget, visual_target_by_hash, wake_interaction_target,
+    wake_shared_window_background,
+};
 
 #[cfg(windows)]
 pub use imp::{
