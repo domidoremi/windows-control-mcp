@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.128`.
+Cargo workspace version: `0.10.129`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -73,6 +73,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | Covered window | `screenshot.capture` uses WGC and D3D11 first. The `PrintWindow` fallback runs in a separate process and relies on the app to draw. Capture never substitutes a screen region or the active window. |
 | Minimized window | `report_only` leaves it minimized. Explicit `background_wake` attempts to restore it without activation and put it at the bottom of the Z order. Check the wake result and the frame content. A restore can leave the window open without a fresh frame. |
 | Native control | Locate it with `target.resolve`. Use `auto` or `semantic` in `action.interact` for supported UIA patterns. Read the control value back after a write. |
+| Semantic route unavailable | `semantic_route_unavailable` means no semantic route was selected. `semantic_action_unsupported` means the UIA route does not support the action. Both return `fallbackAttempted=false` without sending window messages or system input. |
 | Browser | Configure a loopback CDP endpoint for DOM targets. Check the page identity and its state after the action. |
 | Custom UI or game | Locate text with WinRT OCR or match a PNG template. Use `executionMode="background"` for window messages only with tested app and action combinations. If unreliable, stop and evaluate an app API or an isolated desktop. |
 

@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.128`。
+Cargo 工作区版本：`0.10.129`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -73,6 +73,7 @@ args = []
 | 窗口被遮挡 | `screenshot.capture` 优先通过 WGC 与 D3D11 采集目标窗口。兼容回退 `PrintWindow` 在独立进程运行，依赖应用绘制。不会用屏幕区域或当前前台窗口代替目标。 |
 | 窗口已最小化 | `report_only` 保持原状态。显式 `background_wake` 尝试不激活地恢复窗口并置于 Z 序底部。检查唤醒结果和新帧内容，不能假定仍处于最小化或画面已刷新。 |
 | 原生控件 | `target.resolve` 定位控件，`action.interact` 用 `auto` 或 `semantic` 调用可用的 UIA 模式。写入后读回控件值。 |
+| 语义路径不可用 | `semantic_route_unavailable` 表示未选到语义路径，`semantic_action_unsupported` 表示 UIA 不支持所选操作。两者均返回 `fallbackAttempted=false`，不会自动发送窗口消息或系统输入。 |
 | 浏览器 | 配置本机回环 CDP 端点后使用 DOM 目标。确认页面身份和操作后的页面状态。 |
 | 自绘应用或游戏 | 用 WinRT OCR 或 PNG 模板定位。仅对已验证的应用和动作显式选 `executionMode="background"` 发送兼容窗口消息。无法可靠执行时停止，评估应用接口或隔离桌面。 |
 
