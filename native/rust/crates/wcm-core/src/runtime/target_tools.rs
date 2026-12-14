@@ -1597,28 +1597,33 @@ impl Runtime {
                 }
             }
 
-            let baseline_frame = (verify_visual && !no_op)
-                .then(|| screenshot::capture_window_rgba(window_hash));
+            let visual_target = || window::find_window_by_hash(window_hash).and_then(|hwnd| {
+                window::TargetIdentity::capture(hwnd).map(|owner| (hwnd, owner))
+            });
+            let capture = || screenshot::capture_window_rgba(window_hash);
+            let baseline_frame = if verify_visual && !no_op {
+                match interaction_baseline(visual_target, capture) {
+                    Ok(baseline) => Some(baseline),
+                    Err(err) => return self.interaction_provider_failure(
+                        tool, started_at, &err, "none",
+                        "Resolve the target again. No message was sent.",
+                    ),
+                }
+            } else { None };
 
-            let bg_result = prepared.dispatch(window_hash, coord_space);
+            let top = baseline_frame.as_ref().map(|((hwnd, _), _)| *hwnd);
+            let bg_result = prepared.dispatch(top, window_hash, coord_space);
 
             match bg_result {
                 Ok(mut payload) => {
                     let mut verification_method = "none";
                     let dispatched = payload.get("dispatched") == Some(&json!(true));
-                    if dispatched && let Some(baseline) = baseline_frame {
+                    if dispatched && let Some((owner, baseline)) = baseline_frame {
                         let visual_observation = match baseline {
                             Err(err) => failed_visual_observation("before", &err),
                             Ok(baseline) => {
                                 std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
-                                match screenshot::capture_window_rgba(window_hash) {
-                                    Ok(after) => frame_diff_observation(&baseline, &after, verify_min_ratio),
-                                    Err(err) => {
-                                        let mut failed = failed_visual_observation("after", &err);
-                                        failed.insert("beforeCapture".to_string(), json!(frame_capture_evidence(&baseline)));
-                                        failed
-                                    }
-                                }
+                                observe_interaction_after(&baseline, owner, visual_target, capture, verify_min_ratio)
                             }
                         };
                         verification_method = "frame-diff-observation";
@@ -1662,7 +1667,7 @@ impl Runtime {
                         tool, started_at, &err, "win32-bg-message",
                         "Inspect target state before retrying: some messages may already be queued. Use an application-specific API or an isolated session if this route is incompatible.",
                     );
-                    if let Some(baseline) = baseline_frame
+                    if let Some((_, baseline)) = baseline_frame
                         && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
                     {
                         let verification = match baseline {
@@ -2286,17 +2291,28 @@ impl<'a> BackgroundAction<'a> {
         }
     }
 
-    fn dispatch(self, hash: &str, space: bg_input::CoordSpace) -> Result<JsonObject, crate::providers::ProviderError> {
+    fn dispatch(
+        self, top: Option<windows::Win32::Foundation::HWND>, hash: &str, space: bg_input::CoordSpace,
+    ) -> Result<JsonObject, ProviderError> {
+        // Keep provider lookup and its diagnostics for requests without a visual baseline.
+        macro_rules! dispatch {
+            ($lookup:ident, $bound:ident, $($arg:expr),+) => {
+                match top {
+                    Some(hwnd) => bg_input::$bound(hwnd, hash, $($arg),+),
+                    None => bg_input::$lookup(hash, $($arg),+),
+                }
+            };
+        }
         match self {
-            Self::Click(x, y, button, false) => bg_input::bg_click(hash, x, y, space, button),
-            Self::Click(x, y, button, true) => bg_input::bg_double_click(hash, x, y, space, button),
-            Self::LongPress(x, y, button, ms) => bg_input::bg_long_press(hash, x, y, space, button, ms),
-            Self::Hover(x, y) => bg_input::bg_hover(hash, x, y, space),
-            Self::Drag((x, y), (tx, ty), button, ms, steps) => bg_input::bg_drag(hash, x, y, tx, ty, space, button, ms, steps),
-            Self::Scroll(x, y, dx, dy) => bg_input::bg_scroll(hash, x, y, space, dx, dy),
-            Self::TypeText(text) => bg_input::bg_type_text(hash, text),
-            Self::PressKey(key, ms) => bg_input::bg_press_key(hash, key, ms),
-            Self::Hotkey(keys) => bg_input::bg_hotkey(hash, &keys),
+            Self::Click(x, y, button, false) => dispatch!(bg_click, bg_click_hwnd, x, y, space, button),
+            Self::Click(x, y, button, true) => dispatch!(bg_double_click, bg_double_click_hwnd, x, y, space, button),
+            Self::LongPress(x, y, button, ms) => dispatch!(bg_long_press, bg_long_press_hwnd, x, y, space, button, ms),
+            Self::Hover(x, y) => dispatch!(bg_hover, bg_hover_hwnd, x, y, space),
+            Self::Drag((x, y), (tx, ty), button, ms, steps) => dispatch!(bg_drag, bg_drag_hwnd, x, y, tx, ty, space, button, ms, steps),
+            Self::Scroll(x, y, dx, dy) => dispatch!(bg_scroll, bg_scroll_hwnd, x, y, space, dx, dy),
+            Self::TypeText(text) => dispatch!(bg_type_text, bg_type_text_hwnd, text),
+            Self::PressKey(key, ms) => dispatch!(bg_press_key, bg_press_key_hwnd, key, ms),
+            Self::Hotkey(keys) => dispatch!(bg_hotkey, bg_hotkey_hwnd, &keys),
         }
     }
 }
@@ -2304,6 +2320,13 @@ impl<'a> BackgroundAction<'a> {
 fn attach_interaction_window_state(
     payload: &mut JsonObject, before: Option<bool>, after: Option<bool>, wake: Option<&window::BackgroundWakeOutcome>,
 ) {
+    let identity_lost = payload.get("visualTargetIdentityMatched")
+        .or_else(|| payload.get("verification")?.get("visualTargetIdentityMatched"))
+        .is_some_and(|value| value.as_bool() != Some(true));
+    let after = after.filter(|_| !identity_lost);
+    if identity_lost {
+        payload.insert("backgroundSafe".to_string(), json!(false));
+    }
     let after = if let Some(wake) = wake {
         wake.attach(payload);
         wake.trusted_final_sample(after)
@@ -2333,6 +2356,88 @@ fn visual_capture_samples_safe(payload: &JsonObject) -> bool {
     // A skipped check has no samples unless a baseline was already taken.
     [check.get("beforeCapture"), check.get("afterCapture"), check.pointer("/error/evidence")]
         .into_iter().flatten().all(|sample| sample.get("backgroundSafe").and_then(Value::as_bool) == Some(true))
+}
+
+#[cfg(windows)]
+type VisualTarget = (windows::Win32::Foundation::HWND, window::TargetIdentity);
+
+#[cfg(windows)]
+type InteractionFrame = Result<screenshot::InMemoryFrame, ProviderError>;
+
+#[cfg(windows)]
+fn visual_target_loss(phase: &str, matched: Option<bool>, sample: Option<&InteractionFrame>) -> JsonObject {
+    let mut evidence = json!({
+        "visualTargetIdentityMatched": matched, "visualTargetIdentityPhase": phase,
+        "visualTargetIdentityScope": "top_level_hwnd_thread_process",
+        "backgroundSafe": false, "captureReliable": false, "observationCompleted": false,
+        "visualChangeObserved": null, "verified": false,
+        "degradedReason": if matched.is_some() { "visual_target_identity_changed" } else { "visual_target_identity_unavailable" },
+    }).as_object().cloned().unwrap_or_default();
+    if let Some(sample) = sample {
+        let receipt = match sample {
+            Ok(frame) => frame_capture_evidence(frame),
+            Err(err) => {
+                let mut receipt = err.payload.clone();
+                receipt.insert("error".into(), json!({"code":err.code, "message":err.message}));
+                receipt
+            }
+        };
+        for key in ["captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted"] {
+            evidence.insert(key.into(), receipt.get(key).cloned().unwrap_or(Value::Null));
+        }
+        evidence.insert("captureRoute".into(), receipt.get("captureRoute").or_else(|| receipt.get("route")).cloned().unwrap_or(Value::Null));
+        let key = if phase == "after_baseline" { "beforeCapture" } else { "afterCapture" };
+        evidence.insert(key.into(), json!(receipt));
+    } else {
+        screenshot::mark_capture_not_attempted(&mut evidence);
+    }
+    evidence
+}
+
+#[cfg(windows)]
+fn interaction_baseline(
+    mut target: impl FnMut() -> Option<VisualTarget>, capture: impl FnOnce() -> InteractionFrame,
+) -> Result<(VisualTarget, InteractionFrame), ProviderError> {
+    let (phase, matched, sample) = if let Some(owner) = target() {
+        let sample = capture();
+        let matched = target().map(|current| current == owner);
+        if matched == Some(true) {
+            return Ok((owner, sample));
+        }
+        ("after_baseline", matched, Some(sample))
+    } else {
+        ("before_baseline", None, None)
+    };
+    let mut evidence = visual_target_loss(phase, matched, sample.as_ref());
+    mark_action_blocked_before_dispatch(&mut evidence);
+    Err(ProviderError::new("target_not_found", "Visual baseline target identity could not be confirmed.", evidence))
+}
+
+#[cfg(windows)]
+fn observe_interaction_after(
+    before: &screenshot::InMemoryFrame, owner: VisualTarget, mut target: impl FnMut() -> Option<VisualTarget>,
+    capture: impl FnOnce() -> InteractionFrame, min_ratio: f64,
+) -> JsonObject {
+    let mut matches = || target().map(|current| current == owner);
+    let matched = matches();
+    let mut report = if matched != Some(true) {
+        visual_target_loss("before_followup", matched, None)
+    } else {
+        let sample = capture();
+        let matched = matches();
+        if matched != Some(true) {
+            visual_target_loss("after_followup", matched, Some(&sample))
+        } else {
+            match sample {
+                Ok(after) => return frame_diff_observation(before, &after, min_ratio),
+                Err(err) => failed_visual_observation("after", &err),
+            }
+        }
+    };
+    report.insert("method".into(), json!("frame-diff-observation"));
+    report.insert("status".into(), json!("unavailable"));
+    report.insert("beforeCapture".into(), json!(frame_capture_evidence(before)));
+    report
 }
 
 #[cfg(windows)]
@@ -3008,6 +3113,81 @@ mod tests {
                 assert_eq!(evidence[key], false, "{key}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_baseline_loss_blocks_dispatch_and_preserves_capture_progress() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        let missing = interaction_baseline(|| None, || unreachable!()).err().unwrap();
+        assert_eq!(missing.payload["visualTargetIdentityPhase"], "before_baseline");
+        assert_eq!(missing.payload["captureAttempted"], false);
+        let other = (owner.0, window::TargetIdentity { thread: 11, process: 33 });
+        for observed in [None, Some(other)] {
+            for failed in [true, false] {
+                let mut targets = [Some(owner), observed].into_iter();
+                let err = interaction_baseline(|| targets.next().unwrap(), || {
+                    if failed {
+                        let mut err = ProviderError::unavailable("capture stopped");
+                        err.payload.insert("captureAttempted".into(), json!(true));
+                        err.payload.insert("wgcError".into(), json!("timeout"));
+                        Err(err)
+                    } else { Ok(frame(1, 1, [1, 2, 3, 255])) }
+                }).err().unwrap();
+                let mut evidence = err.payload;
+                attach_interaction_window_state(&mut evidence, Some(true), Some(false), None);
+                assert_eq!(evidence["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
+                assert_eq!(evidence["visualTargetIdentityPhase"], "after_baseline");
+                assert_eq!(evidence["captureAttempted"], true);
+                assert_eq!(evidence["dispatchStage"], "before_dispatch");
+                assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
+                for key in ["dispatched", "verified", "backgroundSafe", "captureReliable", "fallbackAttempted"] {
+                    assert_eq!(evidence[key], false, "{key}");
+                }
+                for key in ["windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized", "visualChangeObserved"] {
+                    assert_eq!(evidence[key], Value::Null, "{key}");
+                }
+                if failed {
+                    assert_eq!(evidence["beforeCapture"]["wgcError"], "timeout");
+                    assert_eq!(evidence["beforeCapture"]["error"]["message"], "capture stopped");
+                } else {
+                    assert_eq!(evidence["captureProduced"], true);
+                    assert_eq!(evidence["captureRoute"], "wgc-d3d11");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_followup_loss_prevents_difference_without_erasing_dispatch() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        let other = (owner.0, window::TargetIdentity { thread: 33, process: 22 });
+        let (_, before) = interaction_baseline(|| Some(owner), || Ok(frame(1, 1, [1, 2, 3, 255]))).unwrap();
+        let before = before.unwrap();
+        let capture = || Ok(frame(1, 1, [200, 2, 3, 255]));
+        for observed in [None, Some(other)] {
+            for early in [true, false] {
+                let mut targets = [if early { observed } else { Some(owner) }, observed].into_iter();
+                let report = observe_interaction_after(&before, owner, || targets.next().unwrap(),
+                    || { assert!(!early); capture() }, 0.01);
+                assert_eq!(report["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
+                assert_eq!(report["status"], "unavailable");
+                assert_eq!(report["captureAttempted"], !early);
+                assert_eq!(report["visualChangeObserved"], Value::Null);
+                assert_eq!(report["verified"], false);
+                assert_eq!(report["beforeCapture"]["captureProduced"], true);
+                assert_eq!(report.contains_key("afterCapture"), !early);
+                let mut payload = json!({"verification":report, "dispatched":true}).as_object().unwrap().clone();
+                attach_interaction_window_state(&mut payload, Some(false), Some(true), None);
+                assert_eq!(payload["dispatched"], true);
+                assert_eq!(payload["windowStateChanged"], Value::Null);
+                assert_eq!(payload["backgroundSafe"], false);
+            }
+        }
+        let report = observe_interaction_after(&before, owner, || Some(owner), capture, 0.01);
+        assert_eq!(report["visualChangeObserved"], true);
+        assert_eq!(report["verified"], false);
     }
 
     #[cfg(windows)]
