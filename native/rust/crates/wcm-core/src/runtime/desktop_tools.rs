@@ -1246,6 +1246,9 @@ mod tests {
             ("print-window", false, Some(true), "immediate_shell_predecessor"),
         ] {
             let mut original = captured_png_payload(route);
+            if route == "dom" {
+                original.insert("provider".into(), json!("dom"));
+            }
             original.insert("wakeZOrderAtBottom".to_string(), json!(at_bottom));
             original.insert("wakeZOrderAboveShell".to_string(), json!(above_shell));
             original.insert("wakeZOrderBoundary".to_string(), json!(boundary));
@@ -1271,6 +1274,7 @@ mod tests {
             assert_eq!(result["ok"], json!(false));
             assert_eq!(result["error"]["code"], json!("provider_unavailable"));
             assert_eq!(result["evidence"]["route"], json!(route));
+            assert_eq!(result["evidence"]["provider"], if route == "dom" { "dom" } else { "windows-rust" });
             assert_eq!(result["evidence"]["captureOutputCompleted"], json!(true));
             assert_eq!(result["evidence"]["captureOutputDelivered"], false);
             assert_eq!(result["evidence"]["ok"], false);

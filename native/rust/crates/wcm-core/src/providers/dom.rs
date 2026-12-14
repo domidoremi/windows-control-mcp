@@ -1174,7 +1174,12 @@ pub fn dom_action(
 ) -> Result<JsonObject, ProviderError> {
     observe_action(target, "dom-script", "dom_script_ack_only", |dispatch| {
         dom_action_dispatch(target, action, value, direction, amount, dispatch)
-    })
+    }).map_err(dom_action_error)
+}
+
+fn dom_action_error(mut error: ProviderError) -> ProviderError {
+    error.payload.insert("provider".into(), json!("dom"));
+    error
 }
 
 fn dom_action_dispatch(
@@ -1487,7 +1492,7 @@ pub fn dom_input_dispatch(
         payload.extend(focus);
         payload.extend(cleanup);
         result
-    })
+    }).map_err(dom_action_error)
 }
 
 fn focus_dom_keyboard_target(
@@ -2674,6 +2679,8 @@ mod tests {
         assert_eq!(result["evidence"]["dispatched"], json!(false));
         assert_eq!(result["evidence"]["captureRoute"], json!("dom"));
         for section in ["data", "evidence"] {
+            assert_eq!(result[section]["provider"], "dom");
+            assert!(result[section].get("pngSha256").is_none());
             assert_eq!(result[section]["captureCursorRequested"], json!(true));
             assert_eq!(result[section].get("wgcCursorSettingAcknowledged"), Some(&Value::Null));
         }
@@ -2704,6 +2711,10 @@ mod tests {
         assert_eq!(result["error"]["code"], json!("provider_unavailable"));
         let evidence = &result["evidence"];
         assert_eq!(evidence["route"], json!("dom"));
+        assert_eq!(result["provider"], "capture-router");
+        assert_eq!(result["error"]["provider"], "capture-router");
+        assert_eq!(evidence["provider"], "dom");
+        assert_eq!(evidence["captureRoute"], "dom");
         assert_eq!(evidence["captureCursorRequested"], json!(false));
         assert_eq!(evidence.get("wgcCursorSettingAcknowledged"), Some(&Value::Null));
         assert_eq!(evidence["captureStage"], json!("output_directory"));
@@ -2732,6 +2743,7 @@ mod tests {
             dom_input_dispatch(&target, "click", &JsonObject::new()),
         ] {
             let err = result.unwrap_err();
+            assert_eq!(err.payload["provider"], "dom");
             assert_eq!(err.payload["dispatched"], json!(false));
             assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"));
             assert_eq!(err.payload["partialDispatchPossible"], json!(false));
@@ -3381,6 +3393,7 @@ mod tests {
             assert_eq!(requests.len(), 3, "{requests:?}");
             assert_eq!(result["ok"], json!(complete), "{result:?}");
             for section in if complete { vec!["data", "evidence"] } else { vec!["evidence"] } {
+                assert_eq!(result[section]["provider"], "dom");
                 assert_eq!(result[section]["cleanupAttempted"], json!(!complete));
                 assert_eq!(result[section]["cleanupPrimitiveAttempts"], json!(usize::from(!complete)));
                 assert_eq!(result[section]["cleanupPrimitiveAcknowledgements"], json!(usize::from(!complete)));
@@ -4121,6 +4134,7 @@ mod tests {
             assert_eq!(result["error"]["code"], json!("provider_unavailable"));
             let evidence = &result["evidence"];
             assert_eq!(evidence["route"], json!(if tool == "screenshot.capture" { "dom" } else { "dom-script" }));
+            assert_eq!(evidence["provider"], "dom", "{tool}");
             assert_eq!(evidence["cdpRequestWriteAttempted"], json!(true));
             assert_eq!(evidence["cdpCallTimeoutMs"], json!(2500));
             assert!(evidence["cdpCallElapsedMs"].as_u64().is_some());

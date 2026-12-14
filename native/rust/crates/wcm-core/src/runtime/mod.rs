@@ -534,7 +534,7 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut ev = err.payload.clone();
-        ev.insert("provider".to_string(), json!("windows-rust"));
+        ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         ev.insert("nativeHostRoute".to_string(), json!(true));
