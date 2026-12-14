@@ -151,6 +151,8 @@ Both reads collect subscribed UIA signals even with `refresh=false`. If collecti
 
 When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. Check `windowRefreshApplied` separately for the window summary.
 
+Two WGC captures of the same window can finish out of order. If the frame that arrives later was composed earlier, the snapshot keeps the baseline and reports `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. This check requires usable timestamps on both frames. With missing timestamps or a switch to PrintWindow, capture completion time still determines order.
+
 In `budgetUsage`, `screenshotsStarted` counts frame requests recorded by the session, including preflight failures and late samples. `captureAttempts` counts samples with `captureAttempted=true`, including failures. A fallback counts once with its original request. `captureAttemptsUnknown` counts samples with missing or unknown attempt status.
 
 A UIA wait with a missing session or subscription returns `attempts=0` and `conditionVerified=false`. Check `degradedReason` for `observation_session_unavailable` or `native_uia_subscription_unavailable`. No polling fallback runs.

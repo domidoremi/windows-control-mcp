@@ -151,6 +151,8 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 新しいフレームが先に反映された場合、古いサンプルは `stale_observation` と `baselineUnchanged=true` を返します。取得に失敗した場合は元のエラーも返します。ウィンドウ一覧の更新は `windowRefreshApplied` で確認します。
 
+同じウィンドウを WGC で連続して取得すると、先に合成された画像が後から届くことがあります。その場合、スナップショットは基準画像を維持し、`discardedReason=older_wgc_composition` と `visualChangeObserved=null` を返します。この判定には両方の合成時刻が必要です。時刻が不明な場合や PrintWindow に切り替えた場合は、取得完了時刻で順序を判定します。
+
 `budgetUsage.screenshotsStarted` は事前確認の失敗や遅れて届いた結果も含め、セッションに記録したフレーム要求を数えます。`captureAttempts` は失敗も含めて `captureAttempted=true` のサンプルを数えます。代替経路を使っても同じ要求は一度だけ数えます。`captureAttemptsUnknown` は試行の有無を確認できなかったサンプル数です。
 
 UIA の待機に有効なセッションまたは購読がない場合、`attempts=0` と `conditionVerified=false` を返します。`degradedReason` はそれぞれ `observation_session_unavailable` または `native_uia_subscription_unavailable` です。自動でポーリングに切り替えません。

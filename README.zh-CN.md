@@ -151,6 +151,8 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 若更新的帧已写入，旧样本返回 `stale_observation` 和 `baselineUnchanged=true`。采集失败时仍返回原始错误。请单独查看 `windowRefreshApplied` 判断窗口摘要是否更新。
 
+同一窗口连续两次用 WGC 截图时，如果后返回的画面合成得更早，快照会保留原基线，记录 `discardedReason=older_wgc_composition`，并将 `visualChangeObserved` 设为 `null`。两帧都要有可用的合成时间。缺少时间或切换到 PrintWindow 时，仍按采集完成时间判断先后。
+
 `budgetUsage.screenshotsStarted` 统计会话记录的帧请求，包括预检失败和迟到的样本。`captureAttempts` 统计 `captureAttempted=true` 的样本，包括采集失败。一次请求中即使回退也只计一次。`captureAttemptsUnknown` 统计尝试状态缺失或未知的样本。
 
 UIA 等待缺少有效会话或订阅时返回 `attempts=0` 和 `conditionVerified=false`。`degradedReason` 分别为 `observation_session_unavailable` 或 `native_uia_subscription_unavailable`。不会自动转为轮询。
