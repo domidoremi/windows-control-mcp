@@ -1556,6 +1556,31 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
 }
 
 #[test]
+fn worker_identity_loss_keeps_attempted_print_window_route_and_wgc_error() {
+    let error = worker_identity_error(None);
+    assert!(!blocked_before_fallback(&error));
+    let sample = finish_print_window_memory(
+        Err(error), false, Some("controlled WGC failure".into()), controlled_wgc_cleanup(false).payload(),
+        FrameByteBudget::default(),
+    );
+    let mut expected = None;
+    let (sample, state) = checked_frame_sample(&mut expected, || Some(synthetic_target()), |_| (sample, false));
+    assert!(state.is_none() && expected.is_none());
+    let error = finish_memory_capture(
+        sample, CaptureOptions::default(), Some(false), state, SessionObservation::default(), None,
+    ).unwrap_err();
+    assert_eq!(error.code, "target_not_found");
+    assert_eq!(error.payload["visualTargetIdentityPhase"], "worker_before_capture");
+    assert_eq!(error.payload["captureRoute"], "print-window");
+    assert_eq!(error.payload["printWindowFallbackAttempted"], true);
+    assert_eq!(error.payload["wgcError"], "controlled WGC failure");
+    assert!(error.payload["wgcCleanup"].is_object());
+    for key in ["captureReliable", "captureFrameReadbackCompleted", "captureOutputDelivered", "backgroundSafe"] {
+        assert_eq!(error.payload[key], false, "{key}");
+    }
+}
+
+#[test]
 fn bound_frame_lost_before_fallback_preserves_wgc_progress_without_creating_a_worker() {
     let owner = synthetic_target();
     for black in [false, true] {

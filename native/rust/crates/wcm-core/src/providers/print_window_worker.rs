@@ -39,7 +39,6 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateEventW, GetCurrentThreadId, ResetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{HRESULT, PCWSTR};
 
 use super::ProviderError;
@@ -1388,6 +1387,13 @@ fn capture_using(
     }
 }
 
+fn check_worker_target(owner: TargetIdentity, current: Option<TargetIdentity>) -> Result<(), ProviderError> {
+    if current == Some(owner) {
+        return Ok(());
+    }
+    Err(super::screenshot::worker_identity_error(current.map(|_| false)))
+}
+
 pub(crate) fn serve(
     args: &[String],
     capture: impl FnOnce(
@@ -1476,18 +1482,7 @@ pub(crate) fn serve(
             sequence: 0,
         };
         progress.report(CaptureStage::TargetIdentityQuery)?;
-        let mut actual_process = 0;
-        let actual_thread = unsafe { GetWindowThreadProcessId(target, Some(&mut actual_process)) };
-        if actual_process != process || actual_thread != thread {
-            let mut error = failure(
-                "target_not_found",
-                "PrintWindow target identity changed before capture.",
-            );
-            error
-                .payload
-                .insert("printWindowFrameProduced".to_string(), json!(false));
-            return Err(error);
-        }
+        check_worker_target(TargetIdentity { process, thread }, TargetIdentity::capture(target))?;
         capture(
             target,
             FrameByteBudget::new(max_bytes),
@@ -2033,6 +2028,26 @@ mod tests {
         let mut long = test_reader(FrameByteBudget::default());
         assert!(long.push(&vec![b' '; MAX_HEADER_BYTES + 1]).is_err());
         assert!(long.header.is_empty());
+    }
+
+    #[test]
+    fn worker_target_loss_survives_error_reply_without_claiming_a_frame() {
+        let owner = TargetIdentity { thread: 11, process: 22 };
+        check_worker_target(owner, Some(owner)).unwrap();
+        for current in [None, Some(TargetIdentity { process: 23, ..owner }), Some(TargetIdentity { thread: 12, ..owner })] {
+            let error = check_worker_target(owner, current).unwrap_err();
+            let mut reply = envelope(target(), 43);
+            reply.reply = Reply::Error { code: error.code, message: error.message, payload: error.payload };
+            let mut reader = test_reader(FrameByteBudget::default());
+            reader.push(&packet(&reply, &[])).unwrap();
+            assert_eq!(reader.produced(), Some(false));
+            assert_eq!(reader.readback_completed(), Some(false));
+            let error = reader.finish().unwrap_err();
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["visualTargetIdentityPhase"], "worker_before_capture");
+            assert_eq!(error.payload["visualTargetIdentityMatched"], json!(current.map(|_| false)));
+            assert_eq!(error.payload["backgroundSafe"], false);
+        }
     }
 
     #[test]

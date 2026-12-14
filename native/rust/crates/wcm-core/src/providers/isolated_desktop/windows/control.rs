@@ -2612,6 +2612,32 @@ mod tests {
     }
 
     #[test]
+    fn owned_capture_worker_identity_loss_survives_relay_and_last_operation() {
+        let mut error = crate::providers::screenshot::worker_identity_error(Some(false));
+        error.payload.insert("printWindowFallbackAttempted".into(), json!(true));
+        let failed = finish_owned_capture(
+            Err(error), MinimizedStrategy::ReportOnly, Some(false), Some(false),
+            SessionObservation::default(), None, true,
+        );
+        let result = complete_native_operation(
+            Some(&frame_target(1)), true, &mut VecDeque::new(), failed, Some(Ok(HWND::default())),
+        );
+        let relayed = finish_worker_reply(
+            JsonObject::new(), WireReply::from_result("controlled-worker-loss".into(), result), true,
+        ).unwrap_err();
+        assert_eq!(relayed.code, "target_not_found");
+        let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+        for view in [&relayed.payload, &recorded] {
+            assert_eq!(view["visualTargetIdentityPhase"], "worker_before_capture");
+            assert_eq!(view["visualTargetIdentityMatched"], false);
+            assert_eq!(view["captureRoute"], "print-window");
+            assert_eq!(view["printWindowFallbackAttempted"], true);
+            assert_eq!(view["windowMinimizedAfter"], Value::Null);
+            assert_eq!(view["windowStateChanged"], Value::Null);
+        }
+    }
+
+    #[test]
     fn owned_capture_started_failure_preserves_unknown_substages_in_relay() {
         for marker in [None, Some(serde_json::Value::Null)] {
             let mut payload = JsonObject::new();

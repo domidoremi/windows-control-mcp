@@ -100,6 +100,7 @@ pub(crate) fn copy_native_capture_evidence(
 ) {
     for key in [
         "captureRoute", "captureReliable", "degradedReason", "intrusiveFallbackRequired",
+        "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed", "wgcFrameTiming",
         "captureCursorRequested", "wgcCursorSettingAcknowledged", "wgcCursorSettingError",
         "wgcCursorDisabled", "wgcBorderDisabled", "d3dDriver", "allBlackFrame",
@@ -828,6 +829,20 @@ mod imp {
         frame_identity_error(JsonObject::new(), "before_fallback", matched)
     }
 
+    pub(crate) fn worker_identity_error(matched: Option<bool>) -> ProviderError {
+        let mut error = frame_identity_error(JsonObject::new(), "worker_before_capture", matched);
+        error.payload.insert("route".into(), json!("print-window"));
+        error.payload.insert("captureStage".into(), json!("print_window_worker"));
+        for key in ["printWindowFrameProduced", "captureProduced", "captureFrameReadbackCompleted", "dispatched", "verified"] {
+            error.payload.insert(key.into(), json!(false));
+        }
+        error
+    }
+
+    fn blocked_before_fallback(error: &ProviderError) -> bool {
+        error.payload.get("visualTargetIdentityPhase").and_then(serde_json::Value::as_str) == Some("before_fallback")
+    }
+
     fn frame_identity_error(mut payload: JsonObject, phase: &str, matched: Option<bool>) -> ProviderError {
         if let Some(reason) = payload.remove("degradedReason") {
             payload.insert("captureDegradedReason".into(), reason);
@@ -1041,7 +1056,7 @@ mod imp {
             Err(wgc::CaptureError::Native(err)) => (Some(err), false),
         };
         match capture_via_print_window_rgba(target, frame_budget) {
-            Err(error) if error.payload.contains_key("visualTargetIdentityPhase") => {
+            Err(error) if blocked_before_fallback(&error) => {
                 Err(blocked_fallback(error, wgc_black, wgc_error, wgc_cleanup, frame_budget))
             }
             fallback => finish_print_window_memory(fallback, wgc_black, wgc_error, wgc_cleanup, frame_budget),
@@ -1250,7 +1265,7 @@ mod imp {
         let print_frame = output.check("before_fallback")
             .and_then(|()| capture_via_print_window_rgba(target, frame_budget))
             .map_err(|mut err| {
-                if err.payload.contains_key("visualTargetIdentityPhase") {
+                if blocked_before_fallback(&err) {
                     err.payload.insert("captureOutputCompleted".into(), json!(false));
                     return blocked_fallback(err, wgc_returned_black, wgc_error.clone(), wgc_cleanup.clone(), frame_budget);
                 }
@@ -2181,7 +2196,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error};
+pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 
