@@ -105,7 +105,10 @@ pub(crate) fn attach_session(
     minimized_after: Option<bool>,
 ) {
     let observation = after.observation_since(before);
+    // A message receiver can be a child. Its identity does not invalidate the top-level samples.
     let route_safe = payload.get("dpiContextRestored") != Some(&json!(false))
+        && payload.get("targetIdentityMatched") != Some(&json!(false))
+        && !payload.get("pendingReleaseCount").and_then(Value::as_u64).is_some_and(|count| count > 0)
         && payload.get("backgroundSafe") != Some(&json!(false));
     observation.attach(payload, route_safe);
     payload.insert(
@@ -385,6 +388,25 @@ mod tests {
         assert_eq!(payload["cursorPreserved"], json!(true));
         assert_eq!(payload["backgroundSafe"], json!(false));
         assert_eq!(payload["sessionObservationReason"], json!("user_session_observation_unavailable"));
+    }
+
+    #[test]
+    fn stable_endpoints_do_not_clear_receiver_or_release_failures() {
+        let sample = SessionSnapshot { foreground: Some(11), cursor: Some((10, 20)) };
+        for (fields, safe) in [
+            (json!({"targetIdentityMatched":false,"pendingReleaseCount":0}), false),
+            (json!({"targetIdentityMatched":true,"pendingReleaseCount":1}), false),
+            (json!({"pendingReleaseCount":2}), false),
+            (json!({"targetIdentityMatched":true,"pendingReleaseCount":0}), true),
+        ] {
+            let mut payload = fields.as_object().unwrap().clone();
+            attach_session(&mut payload, sample, sample, Some(true), Some(false));
+            assert_eq!(payload["backgroundSafe"], safe, "{fields}");
+            assert_eq!(payload["foregroundPreserved"], true);
+            assert_eq!(payload["cursorPreserved"], true);
+            assert_eq!(payload["windowMinimizedAfter"], false);
+            assert_eq!(payload["windowStateChanged"], true);
+        }
     }
 
     #[test]

@@ -1597,6 +1597,7 @@ mod imp {
                 assert_eq!(error.payload["dispatched"], json!(false));
                 assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
                 assert_eq!(error.payload["targetIdentityMatched"], json!(false));
+                assert_eq!(error.payload["backgroundSafe"], false);
                 assert_eq!(error.payload["targetIdentityCheckPhase"], json!("dispatch"));
                 assert_eq!(error.payload["targetIdentityScope"], json!("thread_process"));
                 assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
@@ -1629,6 +1630,7 @@ mod imp {
             assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityCheckPhase"], json!("cleanup"));
             assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityScope"], json!("thread_process"));
             assert_eq!(error.payload["cleanupErrors"][0]["failedPrimitivePostAttempted"], json!(false));
+            assert_eq!(error.payload["backgroundSafe"], false);
             assert_eq!(error.payload["inputStateVerified"], json!(false));
         }
 
@@ -1718,6 +1720,7 @@ mod imp {
             assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
             assert_eq!(error.payload["pendingReleaseCount"], json!(1));
             assert_eq!(error.payload["cleanupErrors"][0]["primitive"], json!("PostMessageW.WM_LBUTTONUP"));
+            assert_eq!(error.payload["backgroundSafe"], false);
             assert_eq!(error.payload["cleanupErrors"][0]["win32Error"], json!("test_queue_rejected"));
             assert_eq!(error.payload["inputStateVerified"], json!(false));
         }

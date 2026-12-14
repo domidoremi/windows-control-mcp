@@ -3319,6 +3319,7 @@ mod tests {
             assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(1));
             assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
             assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+            assert_eq!(error.payload["backgroundSafe"], false);
             let cleanup_errors = error.payload["cleanupErrors"].as_array().unwrap();
             assert_eq!(cleanup_errors.len(), 1);
             assert_eq!(cleanup_errors[0]["key"], json!(failed_key));
@@ -3353,6 +3354,7 @@ mod tests {
         assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], json!(0));
         assert_eq!(error.payload["cleanupDispatchAcknowledged"], json!(false));
         assert_eq!(error.payload["pendingReleaseCount"], json!(1));
+        assert_eq!(error.payload["backgroundSafe"], false);
         let cleanup_errors = error.payload["cleanupErrors"].as_array().unwrap();
         assert_eq!(cleanup_errors.len(), 1);
         assert_eq!(cleanup_errors[0]["key"], json!("Control"));
@@ -3478,8 +3480,10 @@ mod tests {
             assert_eq!(payload["route"], json!("cdp-input"));
             assert_eq!(payload["verified"], json!(false));
             assert_eq!(payload["visualChangeObserved"], Value::Null);
+            assert_eq!(payload["pendingReleaseCount"], usize::from(!complete));
+            assert_eq!(payload["cleanupDispatchAcknowledged"], if complete { Value::Null } else { json!(false) });
             assert_eq!(payload["backgroundSafe"], json!(
-                payload["foregroundPreserved"] == json!(true) && payload["cursorPreserved"] == json!(true)
+                complete && payload["foregroundPreserved"] == json!(true) && payload["cursorPreserved"] == json!(true)
             ));
         }
     }
