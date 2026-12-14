@@ -180,6 +180,6 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 
 実機では内容を識別できるテストウィンドウを用意し、遮蔽と最小化を別々に検証します。取得対象、復元後の新しい描画、期待したコントロールの状態、前面ウィンドウ、物理カーソルを確認します。アプリと操作ごとに失敗や未検証の項目を記録します。静的検査だけでは互換性を判断できません。
 
-`win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。フレームの寸法が異なる場合はそれぞれ `null` と `false` を返します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
+`win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
 
 [ツール定義と引数](./native/rust/crates/wcm-core/src/catalog.rs) · [詳細仕様と 0.10.107 までの検証記録](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.ja.md)

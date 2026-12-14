@@ -180,6 +180,6 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 
 实测时用内容可识别的测试窗口，分别覆盖遮挡和最小化场景。核对截图身份、唤醒后新内容、预期控件状态、前台和物理光标。按应用与动作记录失败和未验证项。静态检查无法证明具体应用兼容。
 
-`win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两帧尺寸不同时，这两个字段分别返回 `null` 和 `false`。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
+`win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
 [工具定义与参数](./native/rust/crates/wcm-core/src/catalog.rs) · [详细契约与历史验收记录（截至 0.10.107）](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.zh-CN.md)
