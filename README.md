@@ -2,11 +2,11 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
+Windows Control MCP runs on your PC. Connect it to an AI assistant that supports MCP. Ask it to take a screenshot of one window, read text, click a supported button, or check what changed.
 
-Cargo workspace version: `0.10.160`.
+Say your browser covers your editor. Ask your assistant, “Does my editor say ‘Saved’?” It can check the editor window while you keep reading in the browser.
 
-For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
+If the window is minimized, capture reports that state by default. You can explicitly request a restore. Some apps pause updates or ignore input in the background.
 
 ## Quick start
 
@@ -89,6 +89,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `dispatchStage=before_dispatch` | If minimized-window policy blocks a background message or the wake check fails, the dispatch attempt count is zero and `captureAttempted=false`. Check `minimizedWakeApplied` because the window may already be restored. |
 | `verification.reason` | After a successful baseline capture, background messages with `dispatched=null` skip comparison and report `action_dispatch_partial_or_unconfirmed`. Some messages may already be queued. Check the target before retrying. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
+| `route`, `workerNativeRoute` | Isolated replies and `lastOperation` show the request path and the path reported by the worker. If a queued worker request gets no valid reply, the worker path, dispatch and visual change are `null`, and `backgroundSafe=false`. Check the target before retrying. |
 | `uiaFailureStage`, `uiaSearchTiming` | Isolated replies and `lastOperation` retain search failure stage and timing. `workerForegroundPreserved` and `workerCursorPreserved` record worker observations separately from the host. A failed post-search identity check removes the target from the reply. |
 | `visualChangeObserved` | `true` means a visible difference, `false` means none detected and `null` means no valid comparison. Animation can also change a frame. |
 | `frame_changed` | `frame_changed` checks the top-level handle, thread and process before and after each capture against the original target. A missing or different target stops the wait with `target_not_found`. `visualTargetIdentityPhase` identifies the failed check. Earlier comparisons remain in `visualChangeObservedDuringWait`. |

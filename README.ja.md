@@ -2,11 +2,11 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-MCP クライアントから Windows 11 の特定のウィンドウを調べ、コントロールを操作して結果を確認できます。Rust 製のサーバーが現在の Windows ユーザーセッションで動作し、stdio で通信します。
+Windows Control MCP は、手元の PC で動くツールです。MCP 対応の AI アシスタントにつなぐと、指定したウィンドウの撮影、文字の読み取り、対応するボタンのクリック、結果の確認を頼めます。
 
-Cargo ワークスペースのバージョン `0.10.160`。
+たとえば、ブラウザーの後ろにエディターが隠れています。「エディターに『保存済み』と出ている？」と聞くと、ブラウザーを開いたままエディターの表示を確認できます。
 
-たとえばブラウザーの背後にあるエディターを撮影し、UI Automation で保存状態を読み取ったり、「保存済み」の表示を待ったりできます。最小化中は既定で状態だけを報告します。明示的に復元するとウィンドウの状態が変わります。復元後も描画を止めたり入力を受け付けなかったりするアプリがあります。
+最小化中に撮影を頼むと、既定では状態だけを報告します。復元を明示的に指定できます。バックグラウンドでは画面の更新を止めたり入力を受け付けなかったりするアプリがあります。
 
 ## セットアップ
 
@@ -89,6 +89,7 @@ args = []
 | `dispatchStage=before_dispatch` | 最小化ポリシーでバックグラウンド送信を止めた場合や復元後の確認に失敗した場合、送信試行は 0 回で `captureAttempted=false` です。すでに復元されている場合があるため `minimizedWakeApplied` を確認します。 |
 | `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
+| `route`、`workerNativeRoute` | 隔離環境の応答と `lastOperation` は要求の経路とワーカーが報告した経路を分けて記録します。キューに入った要求に有効な応答がない場合、ワーカーの経路、送信、画面の変化は `null` となり、`backgroundSafe=false` を返します。再試行の前に対象を確認します。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
 | `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
