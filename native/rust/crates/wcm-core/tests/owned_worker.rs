@@ -221,7 +221,9 @@ mod windows_test {
             "dispatchPrimitiveAcknowledgements", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
             "workerBackgroundSafe", "minimizedStrategy", "minimizedWakeAttempted", "minimizedWakeApplied",
             "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-            "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeError", "degradedReason",
+            "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+            "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
+            "postWakeWindowIdentityVerified", "degradedReason",
             "sessionObservationReason", "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
             "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified",
             "postDispatchWindowIdentityFailure",
@@ -705,6 +707,11 @@ mod windows_test {
         }, "evidence":{"captureRoute":"wrong-section"}});
         success["data"]["wakeCapturePolicy"] = json!("owned_non_input_desktop");
         success["data"]["wakeCaptureAdmitted"] = json!(true);
+        success["data"]["wakeCursorPreserved"] = json!(true);
+        success["data"]["wakeTargetIdentityScope"] = json!("thread_process");
+        success["data"]["wakeTargetIdentityPhase"] = json!("readback");
+        success["data"]["wakeTargetIdentityMatched"] = json!(true);
+        success["data"]["postWakeWindowIdentityVerified"] = json!(true);
         for key in ["preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified"] {
             success["data"][key] = json!(true);
             success["data"]["workerResult"][key] = json!(true);
@@ -728,7 +735,11 @@ mod windows_test {
         assert_eq!(record["capture"]["workerPostDispatchWindowIdentityVerified"], json!(true));
         assert_eq!(record["capture"]["postDispatchWindowIdentityFailure"], Value::Null);
         assert_eq!(record["capture"]["workerPostDispatchWindowIdentityFailure"], Value::Null);
-        for key in ["wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks"] {
+        for key in [
+            "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks", "wakeCursorPreserved",
+            "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
+            "postWakeWindowIdentityVerified",
+        ] {
             assert_eq!(record["capture"][key], success["data"][key], "{key}");
         }
         assert!(!record.to_string().contains("should-not-leak"));
@@ -741,7 +752,9 @@ mod windows_test {
             "evidence":{"captureRoute":"none", "workerRequestCompleted":true,
                 "workerCaptureObservationStage":"reply_received", "captureAttempted":false, "captureProduced":false,
                 "captureReliable":false, "windowStateChanged":true, "minimizedWakeApplied":true,
-                "cursorPreserved":false, "backgroundSafe":false, "verified":false,
+                "cursorPreserved":false, "wakeCursorPreserved":false, "backgroundSafe":false, "verified":false,
+                "wakeTargetIdentityPhase":"readback", "wakeTargetIdentityMatched":true,
+                "postWakeWindowIdentityVerified":null,
                 "wakeZOrderBoundary":"unconfirmed", "wakeError":"original placement failure",
                 "workerResult":{"captureAttempted":false,"captureProduced":false,"captureReliable":false,
                     "windowStateChanged":true,"cursorPreserved":null}}
@@ -755,6 +768,9 @@ mod windows_test {
         assert_eq!(record["capture"]["windowStateChanged"], json!(true));
         assert_eq!(record["capture"]["wakeError"], json!("original placement failure"));
         assert_eq!(record["capture"]["cursorPreserved"], json!(false));
+        assert_eq!(record["capture"]["wakeCursorPreserved"], json!(false));
+        assert_eq!(record["capture"]["wakeTargetIdentityMatched"], json!(true));
+        assert_eq!(record["capture"].get("postWakeWindowIdentityVerified"), Some(&Value::Null));
         assert_eq!(record["fixtureSessionObservation"]["cursorPreserved"], json!(true));
 
         let transport = json!({"ok":false, "error":{"code":"timeout","message":"original missing reply"},
@@ -780,6 +796,10 @@ mod windows_test {
         assert_eq!(record["fixtureSessionObservation"]["foregroundPreserved"], Value::Null);
         assert_eq!(record["fixtureSessionObservation"]["lastInputTickBefore"], Value::Null);
         assert_eq!(record["error"]["message"], json!("original missing reply"));
+        for key in ["wakeCursorPreserved", "wakeTargetIdentityScope", "wakeTargetIdentityPhase",
+            "wakeTargetIdentityMatched", "postWakeWindowIdentityVerified"] {
+            assert_eq!(record["capture"].get(key), Some(&Value::Null), "{key}");
+        }
 
         let mut pre_identity = json!({"ok":false,
             "error":{"code":"stale_target","message":"original pre-executor identity rejection"},
@@ -2026,10 +2046,13 @@ mod windows_test {
         );
         assert_eq!(wake_data["dispatched"], json!(false));
         assert_eq!(wake_data["dispatchPrimitiveAttempts"], json!(0));
-        assert_ne!(wake_data["wakeForegroundPreserved"], json!(false));
-        if wake_data["wakeForegroundPreserved"].is_null() {
-            assert_eq!(wake_data["backgroundSafe"], json!(false));
-            assert_eq!(wake_data["workerBackgroundSafe"], json!(false));
+        assert_eq!(wake_data["wakeTargetIdentityMatched"], json!(true));
+        for key in ["wakeForegroundPreserved", "wakeCursorPreserved"] {
+            assert_ne!(wake_data[key], json!(false));
+            if wake_data[key].is_null() {
+                assert_eq!(wake_data["backgroundSafe"], json!(false));
+                assert_eq!(wake_data["workerBackgroundSafe"], json!(false));
+            }
         }
         assert_eq!(wake_data["postWakeWindowIdentityVerified"], json!(true));
         assert_eq!(wake_data["captureAttempted"], json!(true));
@@ -2064,6 +2087,11 @@ mod windows_test {
             "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeForegroundPreserved",
+            "wakeCursorPreserved",
+            "wakeTargetIdentityScope",
+            "wakeTargetIdentityPhase",
+            "wakeTargetIdentityMatched",
+            "postWakeWindowIdentityVerified",
             "wakeCapturePolicy",
             "wakeCaptureAdmitted",
             "ownedWakeDesktopChecks",
@@ -2185,6 +2213,12 @@ mod windows_test {
             "wakeZOrderBoundary",
             "wakeZOrderObservationScope",
             "wakeError",
+            "wakeForegroundPreserved",
+            "wakeCursorPreserved",
+            "wakeTargetIdentityScope",
+            "wakeTargetIdentityPhase",
+            "wakeTargetIdentityMatched",
+            "postWakeWindowIdentityVerified",
             "wakeCapturePolicy",
             "wakeCaptureAdmitted",
             "ownedWakeDesktopChecks",
@@ -2681,7 +2715,11 @@ mod windows_test {
             "lastOperationStateRetained":true,
         });
         let mut rejected_wake_checks = rejected_wake_checks;
-        for key in ["wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks"] {
+        for key in [
+            "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks", "wakeCursorPreserved",
+            "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
+            "postWakeWindowIdentityVerified",
+        ] {
             wake_checks[key] = wake_data[key].clone();
             rejected_wake_checks[key] = rejected_data[key].clone();
         }
