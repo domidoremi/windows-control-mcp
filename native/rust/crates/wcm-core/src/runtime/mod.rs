@@ -431,6 +431,9 @@ impl Runtime {
         target_id: &str,
     ) -> JsonObject {
         let mut ev = JsonObject::new();
+        if tool.name == "action.interact" {
+            target_tools::mark_interaction_blocked(&mut ev);
+        }
         ev.insert("targetId".to_string(), json!(target_id));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         failure(
@@ -871,27 +874,12 @@ fn populate_pre_dispatch_validation_evidence(
         }
     }
     if tool.name == "action.interact" {
-        evidence.insert("route".to_string(), json!("none"));
-        evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
-        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-        evidence.insert("partialDispatchPossible".to_string(), json!(false));
-        evidence.insert("fallbackAttempted".to_string(), json!(false));
-        evidence.insert("captureAttempted".to_string(), json!(false));
-        evidence.insert("captureProduced".to_string(), json!(false));
-        evidence.insert("visualChangeObserved".to_string(), Value::Null);
-    }
-    if matches!(
+        target_tools::mark_interaction_blocked(evidence);
+    } else if matches!(
         tool.name,
         "action.click" | "action.scroll" | "action.setValue" | "action.select"
     ) {
-        evidence.insert("route".to_string(), json!("none"));
-        evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
-        evidence.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-        evidence.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-        evidence.insert("partialDispatchPossible".to_string(), json!(false));
-        evidence.insert("fallbackAttempted".to_string(), json!(false));
-        evidence.insert("visualChangeObserved".to_string(), Value::Null);
+        target_tools::mark_action_blocked_before_dispatch(evidence);
     }
     if tool.name == "observe.start" {
         evidence.insert("sessionStored".to_string(), json!(false));

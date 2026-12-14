@@ -510,6 +510,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "executionMode": {
                         "type": "string",
                         "enum": ["auto", "background", "semantic", "intrusive"],
+                        "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback.",
                         "default": "auto"
                     },
                     "windowHandleHash": { "type": "string" },

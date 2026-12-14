@@ -1457,6 +1457,7 @@ impl Runtime {
                 };
             } else {
                 let mut ev = JsonObject::new();
+                mark_interaction_blocked(&mut ev);
                 ev.insert("route".to_string(), json!("uia-semantic"));
                 ev.insert("executionMode".to_string(), json!(execution_mode));
                 ev.insert("degradedReason".to_string(), json!("semantic_action_unsupported"));
@@ -1477,7 +1478,7 @@ impl Runtime {
 
         if execution_mode == "semantic" || execution_mode == "auto" {
             let mut ev = JsonObject::new();
-            ev.insert("route".to_string(), json!("none"));
+            mark_interaction_blocked(&mut ev);
             ev.insert("executionMode".to_string(), json!(execution_mode));
             ev.insert("degradedReason".to_string(), json!("semantic_route_unavailable"));
             ev.insert("backgroundSafe".to_string(), json!(true));
@@ -1732,8 +1733,7 @@ impl Runtime {
             if let Some(path) = input_path {
                 evidence.insert("inputPath".to_string(), json!(path));
             }
-            screenshot::mark_capture_not_attempted(evidence);
-            mark_action_blocked_before_dispatch(evidence);
+            mark_interaction_blocked(evidence);
         }
         result
     }
@@ -1903,7 +1903,12 @@ impl Runtime {
     }
 }
 
-fn mark_action_blocked_before_dispatch(evidence: &mut JsonObject) {
+pub(super) fn mark_interaction_blocked(evidence: &mut JsonObject) {
+    mark_action_blocked_before_dispatch(evidence);
+    screenshot::mark_capture_not_attempted(evidence);
+}
+
+pub(super) fn mark_action_blocked_before_dispatch(evidence: &mut JsonObject) {
     evidence.insert("route".to_string(), json!("none"));
     evidence.insert("dispatched".to_string(), json!(false));
     evidence.insert("dispatchStage".to_string(), json!("before_dispatch"));
@@ -1918,8 +1923,7 @@ fn mark_action_blocked_before_dispatch(evidence: &mut JsonObject) {
 #[cfg(windows)]
 fn minimized_action_blocked(tool: &ToolDefinition, started_at: i64, strategy: &str) -> JsonObject {
     let mut evidence = JsonObject::new();
-    mark_action_blocked_before_dispatch(&mut evidence);
-    screenshot::mark_capture_not_attempted(&mut evidence);
+    mark_interaction_blocked(&mut evidence);
     let (reason, message, next_action) = if strategy == "background_wake" {
         evidence.insert("backgroundSafe".to_string(), json!(false));
         (
@@ -2629,13 +2633,33 @@ mod tests {
     #[test]
     fn auto_mode_does_not_fall_back_to_unselected_window_messages() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        let result = runtime.run_tool("action.interact", &json!({
-            "action": "click", "windowHandleHash": "not-a-window", "x": 1, "y": 1
-        }));
-        assert_eq!(result["ok"], json!(false));
-        assert_eq!(result["evidence"]["route"], json!("none"));
-        assert_eq!(result["evidence"]["dispatched"], json!(false));
-        assert_eq!(result["evidence"]["degradedReason"], json!("semantic_route_unavailable"));
+        runtime.set_target("uia-only", json!({"route":"uia"}).as_object().unwrap().clone());
+        for (args, route, reason) in [
+            (json!({"action":"click", "windowHandleHash":"not-a-window", "x":1, "y":1}),
+                "none", Some("semantic_route_unavailable")),
+            (json!({"action":"hover", "targetId":"uia-only", "executionMode":"semantic"}),
+                "uia-semantic", Some("semantic_action_unsupported")),
+            (json!({"action":"click", "targetId":"missing"}), "none", None),
+        ] {
+            let result = runtime.run_tool("action.interact", &args);
+            assert_eq!(result["ok"], false);
+            let evidence = &result["evidence"];
+            if let Some(reason) = reason {
+                assert_eq!(evidence["degradedReason"], reason);
+            } else {
+                assert_eq!(result["error"]["code"], "target_not_found");
+                assert_eq!(evidence["targetId"], "missing");
+            }
+            assert_eq!(evidence["route"], route);
+            assert_eq!(evidence["dispatchStage"], "before_dispatch");
+            assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["dispatched", "partialDispatchPossible", "fallbackAttempted", "captureAttempted",
+                "minimizedWakeAttempted", "intrusiveFallbackRequired", "verified"] {
+                assert_eq!(evidence[key], false, "{args} {key}");
+            }
+        }
     }
 
     #[cfg(windows)]
