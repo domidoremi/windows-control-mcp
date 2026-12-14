@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.129`.
+Cargo workspace version: `0.10.130`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -109,6 +109,8 @@ A single screenshot reports `dispatched=false`, `visualChangeObserved=null`, and
 ### Wait for a condition
 
 Use `observe.waitFor` for text, template, UIA or window conditions. For repeated checks, create a session with `observe.start`, refresh with `observe.snapshot`, read changes with `observe.events` and call `observe.stop` when done. With `includeUiaEvents=true`, subscribe to a specific window and recheck the state after each signal.
+
+Both reads collect subscribed UIA signals even with `refresh=false`. If collection fails, `windowRefreshApplied` reports whether the window summary was updated and `nativeEventBufferDrained` reports whether this call drained the native queue. Start a new session if the old one is unavailable.
 
 `observe.snapshot` with `includeFrameDiff=true` compares frames from the same window and route. The first sample and any route switch establish a baseline. Request a wake explicitly for each sample that needs it. On `observation_session_unavailable`, inspect `evidence.frameObservation` for any prior capture and wake before creating a new session.
 
