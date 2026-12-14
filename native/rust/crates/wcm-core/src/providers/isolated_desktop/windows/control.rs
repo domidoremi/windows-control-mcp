@@ -1845,7 +1845,7 @@ mod tests {
             applied: true,
             z_order_lowered: true,
             z_order_at_bottom: Some(true),
-            z_order_above_shell: None,
+            z_order_above_shell: None, settled_z_order: (None, None),
             error: None,
         }
     }

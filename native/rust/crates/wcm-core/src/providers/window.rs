@@ -105,7 +105,17 @@ pub struct BackgroundWakeOutcome {
     pub z_order_at_bottom: Option<bool>,
     /// The target is directly above the actual Shell bottom in both neighbor readbacks.
     pub z_order_above_shell: Option<bool>,
+    /// Shared-desktop readback after settling, in the same order as the two initial samples.
+    pub settled_z_order: (Option<bool>, Option<bool>),
     pub error: Option<String>,
+}
+
+fn confirmed_boundary(samples: (Option<bool>, Option<bool>)) -> Option<&'static str> {
+    match samples {
+        (Some(true), _) => Some("absolute_bottom"),
+        (Some(false), Some(true)) => Some("immediate_shell_predecessor"),
+        _ => None,
+    }
 }
 
 impl BackgroundWakeOutcome {
@@ -135,15 +145,15 @@ impl BackgroundWakeOutcome {
         payload.insert("wakeZOrderAboveShell".to_string(), json!(self.z_order_above_shell));
         payload.insert(
             "wakeZOrderBoundary".to_string(),
-            json!(if self.z_order_at_bottom == Some(true) {
-                "absolute_bottom"
-            } else if self.z_order_at_bottom == Some(false)
-                && self.z_order_above_shell == Some(true) {
-                "immediate_shell_predecessor"
-            } else {
-                "unconfirmed"
-            }),
+            json!(confirmed_boundary((self.z_order_at_bottom, self.z_order_above_shell)).unwrap_or("unconfirmed")),
         );
+        if self.identity_phase == WakeIdentityPhase::AfterSettle {
+            payload.insert("wakeSettledZOrder".into(), json!({
+                "atBottom": self.settled_z_order.0,
+                "aboveShell": self.settled_z_order.1,
+                "boundary": confirmed_boundary(self.settled_z_order).unwrap_or("unconfirmed"),
+            }));
+        }
         payload.insert(
             "wakeZOrderObservationScope".to_string(),
             json!("non_topmost_top_level_absolute_or_immediate_shell_neighbor_snapshot"),
@@ -165,9 +175,9 @@ impl BackgroundWakeOutcome {
         self.identity_matched == Some(true) && !self.still_minimized
             && (!self.was_minimized
                 || (self.z_order_lowered
-                    && (self.z_order_at_bottom == Some(true)
-                        || (self.z_order_at_bottom == Some(false)
-                            && self.z_order_above_shell == Some(true)))))
+                    && confirmed_boundary((self.z_order_at_bottom, self.z_order_above_shell)).is_some()
+                    && (self.identity_phase != WakeIdentityPhase::AfterSettle
+                        || confirmed_boundary(self.settled_z_order).is_some())))
     }
 }
 
@@ -483,8 +493,9 @@ mod imp {
         if shared && result.applied && result.safe_to_continue() && let Some(expected) = expected {
             std::thread::sleep(std::time::Duration::from_millis(50));
             let still_minimized = minimized();
+            let boundary = non_topmost_bottom_snapshot(hwnd);
             check_settled_target(
-                &mut result, expected, identity(), still_minimized,
+                &mut result, expected, identity(), still_minimized, boundary,
                 SessionSnapshot::capture().observation_since(before),
             );
         }
@@ -501,7 +512,7 @@ mod imp {
             was_minimized: false, still_minimized: false, applied: false,
             foreground_preserved: None, cursor_preserved: None,
             z_order_lowered: false, z_order_at_bottom: None, z_order_above_shell: None,
-            error: None,
+            settled_z_order: (None, None), error: None,
         };
         let Some(expected) = expected else {
             result.error = Some("Window identity unavailable before background wake.".into());
@@ -543,7 +554,8 @@ mod imp {
 
     fn check_settled_target(
         result: &mut BackgroundWakeOutcome, expected: TargetIdentity,
-        observed: Option<TargetIdentity>, minimized: bool, session: SessionObservation,
+        observed: Option<TargetIdentity>, minimized: bool, boundary: (Option<bool>, Option<bool>),
+        session: SessionObservation,
     ) {
         // Only a confirmed, session-preserving restore reaches this second sample.
         result.foreground_preserved = session.foreground_preserved;
@@ -552,9 +564,14 @@ mod imp {
         result.identity_matched = observed.map(|current| current == expected);
         if result.identity_matched != Some(true) {
             result.error = Some("Window identity unconfirmed after background wake settling.".into());
-        } else if minimized {
-            result.still_minimized = true;
+            return;
+        }
+        result.settled_z_order = boundary;
+        result.still_minimized = minimized;
+        if minimized {
             result.error = Some("Window was minimized again after background wake.".into());
+        } else if !result.restored_at_background_boundary() {
+            result.error = Some("Z-order bottom placement unconfirmed after background wake settling.".into());
         } else if !result.safe_to_continue() {
             result.error = Some("Foreground or cursor preservation unconfirmed after background wake settling.".into());
         }
@@ -998,7 +1015,7 @@ mod imp {
                         || (), || Ok(()), || (Some(true), None));
                     wake.foreground_preserved = Some(true);
                     wake.cursor_preserved = Some(true);
-                    check_settled_target(&mut wake, OWNER, observed, minimized_again, SessionObservation {
+                    check_settled_target(&mut wake, OWNER, observed, minimized_again, (Some(true), None), SessionObservation {
                         foreground_preserved: Some(true), cursor_preserved: Some(true),
                     });
                     let mut receipt = JsonObject::new();
@@ -1006,10 +1023,42 @@ mod imp {
                     assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
                     assert_eq!(receipt["minimizedWakeApplied"], true);
                     assert_eq!(receipt["wakeZOrderAtBottom"], true);
+                    assert_eq!(receipt["wakeSettledZOrder"]["atBottom"], json!((observed == Some(OWNER)).then_some(true)));
                     assert_eq!(wake.safe_to_continue(), observed == Some(OWNER) && !minimized_again);
                     assert_eq!(wake.trusted_final_sample(Some(minimized_again)),
                         (observed == Some(OWNER)).then_some(minimized_again));
                 }
+            }
+        }
+
+        #[test]
+        fn settling_requires_fresh_bottom_placement_and_keeps_initial_boundary() {
+            for (boundary, label) in [
+                ((Some(true), None), "absolute_bottom"),
+                ((Some(false), Some(true)), "immediate_shell_predecessor"),
+                ((Some(false), Some(false)), "unconfirmed"),
+                ((Some(false), None), "unconfirmed"),
+                ((None, Some(true)), "unconfirmed"),
+                ((None, None), "unconfirmed"),
+            ] {
+                let mut minimized = [true, false].into_iter();
+                let mut wake = restore_checked(Some(OWNER), || Some(OWNER), || minimized.next().unwrap(),
+                    || (), || Ok(()), || (Some(false), Some(true)));
+                let mut first = JsonObject::new();
+                wake.attach(&mut first);
+                assert!(!first.contains_key("wakeSettledZOrder"));
+                check_settled_target(&mut wake, OWNER, Some(OWNER), false, boundary, SessionObservation {
+                    foreground_preserved: Some(true), cursor_preserved: Some(true),
+                });
+                let mut receipt = JsonObject::new();
+                wake.attach(&mut receipt);
+                assert_eq!(receipt["minimizedWakeApplied"], true);
+                assert_eq!(receipt["wakeZOrderBoundary"], "immediate_shell_predecessor");
+                assert_eq!(receipt["wakeSettledZOrder"], json!({
+                    "atBottom": boundary.0, "aboveShell": boundary.1, "boundary": label,
+                }));
+                assert_eq!(wake.safe_to_continue(), label != "unconfirmed");
+                assert_eq!(receipt.contains_key("wakeError"), label == "unconfirmed");
             }
         }
 
@@ -1025,7 +1074,7 @@ mod imp {
                     wake.cursor_preserved = Some(true);
                     assert!(wake.safe_to_continue());
                     let settled = SessionSnapshot { foreground, cursor };
-                    check_settled_target(&mut wake, OWNER, Some(OWNER), false, settled.observation_since(before));
+                    check_settled_target(&mut wake, OWNER, Some(OWNER), false, (Some(true), None), settled.observation_since(before));
                     let mut receipt = JsonObject::new();
                     wake.attach(&mut receipt);
                     assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
@@ -1303,7 +1352,7 @@ mod tests {
             identity_phase: WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: false, z_order_at_bottom: Some(true),
-            z_order_above_shell: None,
+            z_order_above_shell: None, settled_z_order: (None, None),
             error: Some("Z-order failure".to_string()),
         };
         assert!(!wake.safe_to_continue());
@@ -1322,7 +1371,7 @@ mod tests {
             identity_phase: WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: None, cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true), error: None,
-            z_order_above_shell: None,
+            z_order_above_shell: None, settled_z_order: (None, None),
         };
         assert!(!wake.safe_to_continue());
         let mut payload = JsonObject::new();
@@ -1347,7 +1396,7 @@ mod tests {
             identity_phase: WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: None, error: None,
-            z_order_above_shell: None,
+            z_order_above_shell: None, settled_z_order: (None, None),
         };
         for observed in [None, Some(false)] {
             wake.z_order_at_bottom = observed;
@@ -1374,7 +1423,7 @@ mod tests {
             identity_phase: WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(false),
-            z_order_above_shell: None, error: None,
+            z_order_above_shell: None, settled_z_order: (None, None), error: None,
         };
         for absolute in [None, Some(false)] {
             for above_shell in [None, Some(false)] {

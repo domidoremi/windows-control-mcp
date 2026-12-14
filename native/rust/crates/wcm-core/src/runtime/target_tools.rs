@@ -3054,7 +3054,7 @@ mod tests {
             identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
-            z_order_above_shell: None, error: Some("foreground changed".to_string()),
+            z_order_above_shell: None, settled_z_order: (None, None), error: Some("foreground changed".to_string()),
         };
         for (after, changed) in [(Some(true), Some(false)), (Some(false), Some(true)), (None, None)] {
             let mut payload = json!({"dispatched":false,"verified":false}).as_object().unwrap().clone();
@@ -3086,7 +3086,7 @@ mod tests {
             identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(false), cursor_preserved: Some(true),
             applied: true, z_order_lowered: true, z_order_at_bottom: Some(true),
-            z_order_above_shell: None, error: Some("foreground changed".into()),
+            z_order_above_shell: None, settled_z_order: (None, None), error: Some("foreground changed".into()),
         };
         let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
         let cursor_change = window::BackgroundWakeOutcome {
@@ -3096,11 +3096,16 @@ mod tests {
             identity_phase: window::WakeIdentityPhase::AfterSettle, identity_matched: Some(false),
             foreground_preserved: Some(true), error: Some("owner changed".into()), ..unsafe_wake.clone()
         };
+        let raised = window::BackgroundWakeOutcome {
+            identity_phase: window::WakeIdentityPhase::AfterSettle, foreground_preserved: Some(true),
+            settled_z_order: (Some(false), Some(false)), error: Some("placement changed".into()), ..unsafe_wake.clone()
+        };
         for (strategy, reason, wake) in [
             ("report_only", "minimized_no_frame", None),
             ("background_wake", "minimized_wake_failed", Some(&unsafe_wake)),
             ("background_wake", "minimized_wake_failed", Some(&cursor_change)),
             ("background_wake", "minimized_wake_failed", Some(&owner_change)),
+            ("background_wake", "minimized_wake_failed", Some(&raised)),
         ] {
             let mut result = minimized_action_blocked(&tool, crate::result::now_ms(), strategy);
             assert_eq!(result["error"]["code"], "provider_unavailable");
@@ -3110,6 +3115,10 @@ mod tests {
             assert_eq!(evidence["minimizedStrategy"], strategy);
             assert_eq!(evidence["degradedReason"], reason);
             assert_eq!(evidence["minimizedWakeApplied"], wake.is_some());
+            if wake == Some(&raised) {
+                assert_eq!(evidence["wakeZOrderBoundary"], "absolute_bottom");
+                assert_eq!(evidence["wakeSettledZOrder"]["boundary"], "unconfirmed");
+            }
             if wake == Some(&owner_change) {
                 assert_eq!(evidence["windowStateChanged"], Value::Null);
                 assert_eq!(evidence["windowMinimizedAfter"], Value::Null);
@@ -3147,7 +3156,7 @@ mod tests {
         let wake = window::BackgroundWakeOutcome {
             identity_phase: window::WakeIdentityPhase::AfterSettle, identity_matched: Some(true),
             was_minimized: true, still_minimized: false, foreground_preserved: Some(true), cursor_preserved: Some(true),
-            applied: true, z_order_lowered: true, z_order_at_bottom: Some(true), z_order_above_shell: None, error: None,
+            applied: true, z_order_lowered: true, z_order_at_bottom: Some(true), z_order_above_shell: None, settled_z_order: (Some(true), None), error: None,
         };
         for verify in [false, true] {
             for observed in [

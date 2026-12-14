@@ -1547,7 +1547,7 @@ fn controlled_applied_wake() -> BackgroundWakeOutcome {
         identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
         was_minimized: true, still_minimized: false,
         foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
-        z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
+        z_order_at_bottom: Some(true), z_order_above_shell: Some(false), settled_z_order: (None, None), error: None,
     }
 }
 

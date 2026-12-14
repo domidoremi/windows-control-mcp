@@ -82,7 +82,7 @@ pub(crate) fn copy_capture_evidence(
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = source.get(key) {
@@ -1942,7 +1942,7 @@ mod imp {
                 applied: true,
                 z_order_lowered: true,
                 z_order_at_bottom: Some(true),
-                z_order_above_shell: None,
+                z_order_above_shell: None, settled_z_order: (None, None),
                 error: None,
             }
         }

@@ -2174,7 +2174,7 @@ fn retain_wait_sequence_evidence(
     };
     for key in [
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = wake.get(key) {
@@ -4696,7 +4696,7 @@ mod tests {
                 identity_phase: crate::providers::window::WakeIdentityPhase::Readback, identity_matched: Some(true),
                 was_minimized: true, still_minimized: false,
                 foreground_preserved: Some(true), cursor_preserved: Some(true), applied: true, z_order_lowered: true,
-                z_order_at_bottom: Some(true), z_order_above_shell: Some(false), error: None,
+                z_order_at_bottom: Some(true), z_order_above_shell: Some(false), settled_z_order: (None, None), error: None,
             }),
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
             capture_cursor: false, cursor_setting: None,
@@ -4797,7 +4797,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn frame_wait_retains_baseline_wake_and_sampled_endpoints() {
-        let baseline = wake_frame();
+        let mut baseline = wake_frame();
+        let wake = baseline.window_wake.as_mut().unwrap();
+        wake.identity_phase = window::WakeIdentityPhase::AfterSettle;
+        wake.settled_z_order = (Some(false), Some(true));
         let mut current = baseline.clone();
         current.window_minimized_before = Some(false);
         current.window_wake = None;
@@ -4818,6 +4821,7 @@ mod tests {
         assert_eq!(report["afterCapture"]["windowMinimizedBefore"], json!(false));
         assert_eq!(report["afterCapture"]["windowStateChanged"], json!(false));
         assert_eq!(report["wakeZOrderAtBottom"], json!(true));
+        assert_eq!(report["wakeSettledZOrder"]["boundary"], "immediate_shell_predecessor");
         assert_eq!(report["backgroundSafe"], json!(true));
         assert_eq!(report["dispatched"], json!(false));
         assert_eq!(report["verified"], json!(false));
@@ -4982,6 +4986,7 @@ mod tests {
             "minimizedWakeApplied": true, "wokeFromMinimized": true,
             "zOrderLowered": true, "wakeZOrderAtBottom": true,
             "wakeForegroundPreserved": true, "wakeCursorPreserved": true, "wakeError": "older diagnostic",
+            "wakeSettledZOrder": { "boundary": "absolute_bottom" },
             "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
         }).as_object().cloned().unwrap();
         let current = json!({
@@ -5020,6 +5025,7 @@ mod tests {
         assert_eq!(error.payload["windowStateChangeObserved"], json!(true));
         assert_eq!(error.payload["zOrderLowered"], json!(false));
         assert_eq!(error.payload["wakeZOrderAtBottom"], Value::Null);
+        assert!(!error.payload.contains_key("wakeSettledZOrder"));
         assert_eq!(error.payload["wakeError"], json!("latest failed wake"));
         assert_eq!(error.payload["foregroundPreserved"], Value::Null);
         assert_eq!(error.payload["cursorPreserved"], json!(false));
