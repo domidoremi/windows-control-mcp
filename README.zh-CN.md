@@ -86,6 +86,8 @@ args = []
 | `route`、`captureRoute`、`captureReliable`、`degradedReason` | 实际执行和截图路径、帧可靠性及降级原因。失败时也应检查这些字段。 |
 | `allBlackFrame` | 占位图没有可检测的窗口帧，返回 `allBlackFrame=null`。全黑检测只检查 RGB。`print-window` 返回全黑帧时保留来源，并标记 `captureReliable=false`。非黑帧仍需核对窗口身份和内容是否刷新。 |
 | `dispatched=true` | 提供方已派发操作。应用处理结果仍需检查。 |
+| `targetIdentityMatched=false` | 无法确认接收消息的窗口或控件身份，返回 `backgroundSafe=false`。主窗口的最小化状态单独记录。 |
+| `pendingReleaseCount` | 后台窗口消息或 CDP 操作中，尚未确认发送成功的按键或鼠标松开次数。大于零时返回 `backgroundSafe=false`。重试前先检查应用状态。 |
 | `dispatchStage=before_dispatch` | 最小化策略阻止后台消息或唤醒检查失败时，派发尝试次数为零，`captureAttempted=false`。窗口可能已恢复，需查看 `minimizedWakeApplied`。 |
 | `verification.reason` | 后台消息已取得基线帧，派发结果为 `null` 时，跳过比较并返回 `action_dispatch_partial_or_unconfirmed`。部分消息可能已入队，重试前先检查目标。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
