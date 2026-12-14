@@ -4,7 +4,7 @@
 
 让 MCP 客户端在 Windows 11 上读取指定窗口、操作应用控件，并检查操作结果。服务用 Rust 编写，在当前用户会话中通过 stdio 本地运行。
 
-Cargo 工作区版本：`0.10.144`。
+Cargo 工作区版本：`0.10.146`。
 
 例如，编辑器被浏览器遮住时，可以指定编辑器窗口截图，用 UI Automation 读取保存状态，或等待“已保存”出现。若编辑器已最小化，默认只报告状态。显式唤醒会改变窗口状态，应用仍可能暂停绘制或拒绝输入。
 
@@ -118,13 +118,15 @@ args = []
 
 文字和模板等待在每次截图前后核对同一窗口的身份。目标失效时返回 `target_not_found` 和 `conditionVerified=false`，即使等待的是 `text_absent` 或 `image_absent` 也不会判定内容消失。
 
-每次图片等待只解码一次 PNG。等待期间替换或删除 `templatePath` 指向的文件，后续比较仍使用原图。要换模板，请发起新的等待。
+每次图片等待只解码一次 PNG。等待期间替换或删除 `templatePath` 指向的文件，后续比较仍使用原图。要换模板，请发起新的等待。模板读取或解码失败时返回 `minimizedWakeAttempted=false`、`captureAttempted=false` 和 `conditionVerified=false`。
 
 `observe.start` 的 `ttlMs` 包含初始窗口枚举和订阅注册耗时。写入时已过期会返回 `timeout` 和 `sessionStored=false`。检查原生清理结果后，可延长有效期重试。
 
 即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
 
 `observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。每次采集前后核对句柄、线程和进程。目标失效时该次采样失败，`visualTargetIdentityPhase` 标明阶段。首次采样、路径切换或并发写回时基线目标已变，均建立新基线，`visualChangeObserved=null`。唤醒须在该次采样显式请求。会话不可用时检查 `observation_session_unavailable` 和 `evidence.frameObservation`，保留已发生的采样与唤醒记录，再创建会话。
+
+若更新的帧已写入，旧样本返回 `stale_observation` 和 `baselineUnchanged=true`。采集失败时仍返回原始错误。请单独查看 `windowRefreshApplied` 判断窗口摘要是否更新。
 
 `budgetUsage.screenshotsStarted` 统计会话记录的帧请求，包括预检失败和迟到的样本。`captureAttempts` 统计 `captureAttempted=true` 的样本，包括采集失败。一次请求中即使回退也只计一次。`captureAttemptsUnknown` 统计尝试状态缺失或未知的样本。
 

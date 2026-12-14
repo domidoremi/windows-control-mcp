@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.144`.
+Cargo workspace version: `0.10.146`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -118,13 +118,15 @@ Use `observe.waitFor` for text, template, UIA or window conditions. For repeated
 
 Text and template waits check the same window identity before and after each capture. A lost target stops the wait with `target_not_found` and `conditionVerified=false`, even for `text_absent` and `image_absent`.
 
-Each image wait decodes its PNG once. Replacing or removing `templatePath` during the wait leaves the comparison unchanged. Start a new wait to load a different template.
+Each image wait decodes its PNG once. Replacing or removing `templatePath` during the wait leaves the comparison unchanged. Start a new wait to load a different template. Template read or decode failures report `minimizedWakeAttempted=false`, `captureAttempted=false` and `conditionVerified=false`.
 
 The `observe.start` lifetime (`ttlMs`) includes initial window enumeration and subscription setup. If it expires before storage, the call returns `timeout` with `sessionStored=false`. Check any native cleanup diagnostics before retrying with a longer lifetime.
 
 Both reads collect subscribed UIA signals even with `refresh=false`. If collection fails, `windowRefreshApplied` reports whether the window summary was updated and `nativeEventBufferDrained` reports whether this call drained the native queue. Start a new session if the old one is unavailable.
 
 `observe.snapshot` with `includeFrameDiff=true` compares frames from the same window and route. It checks the handle, thread and process before and after capture. Identity loss fails the sample and reports `visualTargetIdentityPhase`. The first sample, a route switch or a concurrent change of baseline target establishes a new baseline with `visualChangeObserved=null`. Request a wake explicitly for each sample that needs it. On `observation_session_unavailable`, inspect `evidence.frameObservation` for any prior capture and wake before creating a new session.
+
+When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. Check `windowRefreshApplied` separately for the window summary.
 
 In `budgetUsage`, `screenshotsStarted` counts frame requests recorded by the session, including preflight failures and late samples. `captureAttempts` counts samples with `captureAttempted=true`, including failures. A fallback counts once with its original request. `captureAttemptsUnknown` counts samples with missing or unknown attempt status.
 
