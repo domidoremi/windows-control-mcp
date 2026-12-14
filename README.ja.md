@@ -189,4 +189,6 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 
+`win32.failure` の `failureStage` は失敗した手順を示します。クリック要求を開始する前は `clickRequestAttempted` と `dispatched` がともに `false` です。開始後は応答の両方の欄で真偽値が一致した場合に限り `dispatched` が確定し、それ以外は `null` です。応答がない場合はすぐに再試行しないでください。2 枚の画像を比較できない場合、`visualChangeObserved` は `null` です。画像が変わっただけでは `expectedResultVerified` は `false` のままです。
+
 [ツール定義と引数](./native/rust/crates/wcm-core/src/catalog.rs) · [詳細仕様と 0.10.107 までの検証記録](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.ja.md)

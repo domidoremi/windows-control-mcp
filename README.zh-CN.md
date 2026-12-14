@@ -189,4 +189,6 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 
+`win32.failure` 用 `failureStage` 标明失败步骤。尚未请求点击时，`clickRequestAttempted` 和 `dispatched` 均为 `false`。请求开始后，只有两处回执给出相同的布尔值，才能确定 `dispatched`，其余情况为 `null`。缺少回执时不要直接重试。两帧无法比较时，`visualChangeObserved` 为 `null`。仅画面变化时，`expectedResultVerified` 仍为 `false`。
+
 [工具定义与参数](./native/rust/crates/wcm-core/src/catalog.rs) · [详细契约与历史验收记录（截至 0.10.107）](https://github.com/domidoremi/windows-control-mcp/blob/0670d197c8539e95685b4f37c6fc73edf23889c3/README.zh-CN.md)
