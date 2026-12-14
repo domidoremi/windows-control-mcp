@@ -66,6 +66,8 @@ args = []
 
 PrintWindow に切り替える前に、元のウィンドウのスレッドとプロセスを再確認します。`visualTargetIdentityPhase=before_fallback` は、この段階で対象を確認できなかったことを示します。WGC の結果を残し、PrintWindow を使わずに停止します。操作前なら送信を中止します。操作後なら送信記録を残し、画面の変化は不明とします。
 
+`worker_before_capture` は PrintWindow のワーカーが起動後、描画前に対象を見失ったことを示します。`printWindowFallbackAttempted=true` となり、新しい画像は取得できません。隔離デスクトップの `lastOperation` にもこの段階が記録されます。
+
 ウィンドウのキャプチャで `pngPlaceholder=true` の場合、ファイルには 1×1 の透明な代替画像だけが入っています。画像による検証からは除外してください。`pngDimensions` は PNG の実寸を示し、ウィンドウのサイズと異なる場合があります。代替画像の書き込みに失敗した場合、`pngPlaceholderReason` にフレームを取得できなかった理由が残ります。
 
 画像の保存時にウィンドウのハンドル、スレッド、プロセスを照合します。対象を見失うと `target_not_found` を返します。`visualTargetIdentityPhase` を確認してください。`before_output` は書き込み前に停止したため、既存のファイルは変わりません。`after_capture` は最後の照合に失敗したことを示します。`captureOutputCompleted=true` ならファイルは保存済みです。画像は応答に含まれません。この画像は使わないでください。

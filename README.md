@@ -66,6 +66,8 @@ A covered window can still pass the Win32 visibility check. If the check fails a
 
 Before switching to PrintWindow, the tool checks the original window’s thread and process again. `visualTargetIdentityPhase=before_fallback` means it lost the target at this step. It keeps the WGC result and skips PrintWindow. If this happens before an action, nothing is sent. If it happens afterward, the dispatch record remains and visual change is unknown.
 
+`worker_before_capture` means the PrintWindow worker started and lost the target before drawing. The result shows `printWindowFallbackAttempted=true` and no new image. On an isolated desktop, `lastOperation` also records this phase.
+
 For window captures, `pngPlaceholder=true` means the file contains a transparent 1×1 placeholder. Skip it for visual checks. `pngDimensions` gives the file dimensions, which can differ from the window bounds. If writing the placeholder fails, `pngPlaceholderReason` records why no frame was available.
 
 When saving a window screenshot, the tool checks the window handle, thread and process. If it loses the target, it returns `target_not_found`. Check `visualTargetIdentityPhase`. `before_output` means the tool stopped before writing and left any existing file untouched. `after_capture` means the final check failed. If `captureOutputCompleted=true`, a local file was written. The tool withholds the inline image. Skip this screenshot.

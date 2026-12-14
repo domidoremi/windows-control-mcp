@@ -66,6 +66,8 @@ args = []
 
 切换到 PrintWindow 前，工具会复查原窗口的线程和进程。`visualTargetIdentityPhase=before_fallback` 表示这一步无法确认目标。工具会保留 WGC 的结果，跳过 PrintWindow。操作前遇到这种情况会停止派发。操作后遇到时，已记录的派发结果保留，画面变化未知。
 
+`worker_before_capture` 表示 PrintWindow 工作进程已启动，在绘制前失去了目标。此时 `printWindowFallbackAttempted=true`，没有取得新图像。隔离桌面的 `lastOperation` 也会记录失效阶段。
+
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
 
 保存窗口截图时，工具会核对窗口句柄、线程和进程。目标失效会返回 `target_not_found`。查看 `visualTargetIdentityPhase`。`before_output` 表示写入前已停止，原文件不变。`after_capture` 表示最后复查失败。若 `captureOutputCompleted=true`，本地已有文件。工具不会返回内联图片，请跳过这次截图。
