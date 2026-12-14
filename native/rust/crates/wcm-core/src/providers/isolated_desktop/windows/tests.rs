@@ -601,6 +601,7 @@ fn owned_worker_start_failure_is_retained_without_automatic_replay() {
         for key in ["workerRequestCompleted", "workerReady", "verified"] {
             assert_eq!(receipt[key], false, "{key}");
         }
+        assert_eq!(receipt.get("workerInitializationVerified"), Some(&Value::Null));
         assert_eq!(receipt["visualChangeObserved"], Value::Null);
     }
     assert_eq!(failed.payload["backgroundSafe"], false);

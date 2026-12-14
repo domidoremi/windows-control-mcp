@@ -207,23 +207,8 @@ impl ControlWorker {
                 },
                 expires,
             )?;
-            if let Some(error) = reply.error {
-                return Err(ProviderError::new(error.code, error.message, reply.data));
-            }
-            if reply.data.get("workerDesktopName") != Some(&json!(desktop))
-                || reply.data.get("workerDesktopVerified") != Some(&json!(true))
-                || reply.data.get("workerProcessJobVerified") != Some(&json!(true))
-                || reply.data.get("workerProcessId") != Some(&json!(worker.child.id()))
-                || reply.data.get("workerVersion") != Some(&json!(crate::SERVER_VERSION))
-            {
-                return Err(ProviderError::new(
-                    "verification_failed",
-                    "Worker desktop, job, process or version readback did not match.",
-                    reply.data,
-                ));
-            }
+            finish_initialization(&mut data, reply, desktop, worker.child.id())?;
             worker.ready = true;
-            data.extend(reply.data);
             data.extend(worker.summary());
             Ok(data.clone())
         })();
@@ -236,6 +221,10 @@ impl ControlWorker {
                 for (key, value) in err.payload {
                     data.entry(key).or_insert(value);
                 }
+                data.entry("workerRequestSubmitted".to_string()).or_insert(json!(false));
+                data.entry("workerRequestCompleted".to_string()).or_insert(json!(false));
+                data.entry("workerInitializationVerified".to_string()).or_insert(Value::Null);
+                data.insert("backgroundSafe".into(), json!(false));
                 data.insert("partialDispatchPossible".to_string(), json!(true));
                 let cleanup = worker.stop_inner(true);
                 data.insert("workerCleanup".to_string(), json!(cleanup.as_ref().ok()));
@@ -596,6 +585,42 @@ impl Drop for ControlWorker {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn finish_initialization(
+    data: &mut JsonObject, reply: WireReply, desktop: &str, process_id: u32,
+) -> Result<(), ProviderError> {
+    // The exchange checked the request ID and protocol. Admission is a separate check.
+    data.insert("workerRequestSubmitted".into(), json!(true));
+    data.insert("workerRequestCompleted".into(), json!(true));
+    data.insert("workerInitializationVerified".into(), json!(false));
+    if let Some(error) = reply.error {
+        let mut diagnostics = reply.data;
+        diagnostics.retain(|key, _| matches!(key.as_str(), "api" | "hresult" | "nativeError"));
+        return Err(ProviderError::new(error.code, error.message, diagnostics));
+    }
+    for (key, expected) in [
+        ("workerReady", json!(true)),
+        ("workerDesktopName", json!(desktop)),
+        ("workerDesktopVerified", json!(true)),
+        ("workerProcessJobVerified", json!(true)),
+        ("workerProcessId", json!(process_id)),
+        ("workerVersion", json!(crate::SERVER_VERSION)),
+    ] {
+        if reply.data.get(key) != Some(&expected) {
+            data.insert("workerInitializationMismatch".into(), json!(key));
+            return Err(ProviderError::new(
+                "verification_failed",
+                format!("Worker initialization readback did not match: {key}."),
+                JsonObject::new(),
+            ));
+        }
+    }
+    data.insert("workerInitializationVerified".into(), json!(true));
+    for (key, value) in reply.data {
+        data.entry(key).or_insert(value);
+    }
+    Ok(())
 }
 
 // Queue admission alone cannot establish native progress or worker session safety.
@@ -1488,6 +1513,54 @@ impl Write for LimitedBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_reply_checks_readiness_and_identity_before_accepting_worker_evidence() {
+        let valid = json!({
+            "workerReady":true, "workerDesktopName":"owned", "workerDesktopVerified":true,
+            "workerProcessJobVerified":true, "workerProcessId":42, "workerVersion":crate::SERVER_VERSION,
+        });
+        for (key, value) in [
+            ("workerReady", json!(false)), ("workerDesktopName", json!("other")),
+            ("workerDesktopVerified", json!(false)), ("workerProcessJobVerified", json!(false)),
+            ("workerProcessId", json!(43)), ("workerVersion", json!("other")),
+        ] {
+            let mut fields = valid.clone();
+            fields[key] = value;
+            let reply = WireReply::from_result("init".into(), Ok(fields.as_object().unwrap().clone()));
+            let mut data = evidence("startWorker", None);
+            data.insert("workerProcessId".into(), json!(42));
+            let error = finish_initialization(&mut data, reply, "owned", 42).unwrap_err();
+            assert_eq!(error.code, "verification_failed");
+            data.extend(error.payload);
+            assert!(!data.contains_key("workerDesktopVerified"));
+            for receipt in [&data, &last_operation(&data, Some(&error.code))] {
+                assert_eq!(receipt["workerProcessId"], 42);
+                assert_eq!(receipt["workerRequestSubmitted"], true);
+                assert_eq!(receipt["workerRequestCompleted"], true);
+                assert_eq!(receipt["workerInitializationVerified"], false);
+                assert_eq!(receipt["workerInitializationMismatch"], key);
+                assert_eq!(receipt["workerReady"], false);
+                assert_eq!(receipt["verified"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn initialization_rejection_keeps_native_diagnostics_and_a_completed_exchange() {
+        let mut rejection = ProviderError::unavailable("desktop admission failed");
+        rejection.payload.insert("api".into(), json!("SetThreadDesktop(worker)"));
+        rejection.payload.insert("workerDesktopVerified".into(), json!(true));
+        let reply = WireReply::from_result("init".into(), Err(rejection));
+        let mut data = evidence("startWorker", None);
+        let error = finish_initialization(&mut data, reply, "owned", 42).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["api"], "SetThreadDesktop(worker)");
+        assert!(!error.payload.contains_key("workerDesktopVerified"));
+        assert_eq!(data["workerRequestCompleted"], true);
+        assert_eq!(data["workerInitializationVerified"], false);
+        assert_eq!(data["workerReady"], false);
+    }
 
     #[test]
     fn missing_worker_reply_cannot_be_made_safe_by_stable_host_endpoints() {

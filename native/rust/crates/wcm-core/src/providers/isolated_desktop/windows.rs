@@ -702,7 +702,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "cleanupPending", "cleanupReason", "processCleanupVerified", "activeJobProcesses",
         "verified", "workerReady", "workerRequestSubmitted", "workerRequestCompleted",
         "workerFailed", "workerProcessId", "workerProcessCreationAttempted", "workerProcessCreationSucceeded",
-        "workerJobAdmissionVerified",
+        "workerJobAdmissionVerified", "workerInitializationVerified", "workerInitializationMismatch",
         "workerStartupPrimitiveAttempts", "workerStartupPrimitiveAcknowledgements",
         "workerTerminationAcknowledged", "workerCleanup", "workerCleanupFailure",
         "workerCaptureObservationStage", "workerNativeRoute", "workerBackgroundSafe",
