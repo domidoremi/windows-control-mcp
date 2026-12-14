@@ -648,6 +648,9 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         detail: Some(server_info),
     }];
     let mut fixture = None;
+    let mut stage = "fixture.ready";
+    let mut click_requested = false;
+    let mut visual_change = None;
     let outcome = (|| -> Result<(), String> {
         runtime.prepare()?;
         let exe = env::current_exe().map_err(|error| format!("resolve smoke exe: {error}"))?;
@@ -684,13 +687,14 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             }
         }
         steps.push(SmokeStep {
-            name: "fixture.ready".to_string(),
+            name: stage.to_string(),
             ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(occlusion.clone()),
         });
 
         let t0 = Instant::now();
+        stage = "win32.window.list";
         let list = client.tools_call(
             "window.list",
             json!({"limit":200,"evidenceLevel":"standard"}),
@@ -717,21 +721,22 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         }
         let hash = hash.to_string();
         steps.push(SmokeStep {
-            name: "win32.window.list".to_string(),
+            name: stage.to_string(),
             ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"handleHash":hash,"processId":process.process_id()})),
         });
 
         let t0 = Instant::now();
+        stage = "win32.screenshot.before";
         let (before, before_capture) = capture_fixture(&mut client, &hash)?;
         let captured_at = Instant::now();
         steps.push(SmokeStep {
-            name: "win32.screenshot.before".to_string(), ok: before.initial_marker_observed(),
+            name: stage.to_string(), ok: before.initial_marker_observed(),
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"capture":before_capture,"pixels":before,"targetPixelsVerified":before.initial_marker_observed()})),
         });
-        let baseline_session = fixture_session_step("win32.screenshot.before", &before_capture);
+        let baseline_session = fixture_session_step(stage, &before_capture);
         let baseline_safe = baseline_session.ok;
         steps.push(baseline_session);
         if !before.initial_marker_observed() {
@@ -742,11 +747,12 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         }
 
         let t0 = Instant::now();
+        stage = "uia.target.resolve";
         let (target_id, target) = resolve_fixture_button(&mut client, &hash, INITIAL_BUTTON_NAME)?;
-        let resolve_session = fixture_session_step("uia.target.resolve", &target);
+        let resolve_session = fixture_session_step(stage, &target);
         let resolve_safe = resolve_session.ok;
         steps.push(SmokeStep {
-            name: "uia.target.resolve".to_string(),
+            name: stage.to_string(),
             ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(target),
@@ -756,6 +762,8 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             return Err("Session preservation was not confirmed before Invoke. Skipped the click.".to_string());
         }
         let t0 = Instant::now();
+        stage = "uia.action.click";
+        click_requested = true;
         let click = client.tools_call(
             "action.click",
             json!({"targetId":target_id,"evidenceLevel":"standard"}),
@@ -764,12 +772,12 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         let detail = retained_desktop_content(click);
         let acknowledged = fixture_invoke_acknowledged(click, &hash, &target_id);
         steps.push(SmokeStep {
-            name: "uia.action.click".to_string(),
+            name: stage.to_string(),
             ok: acknowledged,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(detail.clone()),
         });
-        steps.push(fixture_session_step("uia.action.click", &detail));
+        steps.push(fixture_session_step(stage, &detail));
         if !acknowledged {
             return Err(format!(
                 "expected one acknowledged UIA Invoke on {target_id} in {hash}; {detail}"
@@ -777,6 +785,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         }
 
         let t0 = Instant::now();
+        stage = "fixture.button.clicked";
         let receipt = process.receive(Duration::from_secs(5))?;
         if receipt.trim() != "BUTTON_CLICKED" {
             return Err(format!(
@@ -784,35 +793,38 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             ));
         }
         steps.push(SmokeStep {
-            name: "fixture.button.clicked".to_string(),
+            name: stage.to_string(),
             ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"handlerReceiptObserved":true,"expectedResultVerified":false})),
         });
         let t0 = Instant::now();
+        stage = "uia.expected-state";
         let (_, observed) = resolve_fixture_button(&mut client, &hash, INVOKED_BUTTON_NAME)?;
         steps.push(SmokeStep {
-            name: "uia.expected-state".to_string(), ok: true,
+            name: stage.to_string(), ok: true,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"observation":observed,"expectedNameObserved":true,"conditionVerified":true})),
         });
-        steps.push(fixture_session_step("uia.expected-state", &observed));
+        steps.push(fixture_session_step(stage, &observed));
         // Runtime throttles from the completed capture, not the request start.
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
+        stage = "win32.screenshot.after";
         let (after, capture) = capture_fixture(&mut client, &hash)?;
         let before_route = before_capture["data"]["captureRoute"].as_str().ok_or("missing baseline capture route")?;
         let after_route = capture["data"]["captureRoute"].as_str().ok_or("missing follow-up capture route")?;
         let (changed, verified, skipped) = before.compare(&after, before_route, after_route);
+        visual_change = changed;
         steps.push(SmokeStep {
-            name: "win32.screenshot.after".to_string(),
+            name: stage.to_string(),
             ok: verified,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"capture":capture,"pixels":after,"visualChangeObserved":changed,
                 "markerTransitionVerified":verified, "comparisonSkippedReason":skipped,
                 "previousCaptureRoute":before_route, "captureRoute":after_route})),
         });
-        steps.push(fixture_session_step("win32.screenshot.after", &capture));
+        steps.push(fixture_session_step(stage, &capture));
         if let Some(reason) = skipped {
             return Err(format!("fixture marker comparison skipped: {reason}"));
         }
@@ -823,18 +835,26 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         }
         steps.push(SmokeStep {
             name: "win32.expected-result".to_string(), ok: true, duration_ms: 0,
-            detail: Some(json!({"expectedResultVerified":true,"expectedButtonName":INVOKED_BUTTON_NAME,
+            detail: Some(json!({"dispatched":true,"visualChangeObserved":changed,
+                "expectedResultVerified":true,"expectedButtonName":INVOKED_BUTTON_NAME,
                 "verificationScope":"synthetic-win32-button-name-and-marker",
                 "realApplicationAcceptancePerformed":false,"strictSessionAcceptancePerformed":false})),
         });
         Ok(())
     })();
     if let Err(error) = outcome {
+        let click = steps.iter().find(|step| step.name == "uia.action.click")
+            .and_then(|step| step.detail.as_ref());
+        let dispatched = fixture_dispatch_status(click_requested, click);
         steps.push(SmokeStep {
             name: "win32.failure".to_string(),
             ok: false,
             duration_ms: 0,
-            detail: Some(json!({"error":error,"expectedResultVerified":false})),
+            detail: Some(json!({
+                "error": error, "failureStage": stage, "clickRequestAttempted": click_requested,
+                "dispatched": dispatched, "visualChangeObserved": visual_change,
+                "expectedResultVerified": false,
+            })),
         });
     }
     // Stop the consumer before destroying the target it may still reference.
@@ -895,7 +915,6 @@ fn retained_desktop_content(content: &Value) -> Value {
         "foregroundPreserved",
         "cursorPreserved",
         "sessionObservationReason",
-        "providerObservation",
         "windowMinimizedBefore",
         "windowMinimizedAfter",
         "windowStateChanged",
@@ -1011,6 +1030,15 @@ fn retained_desktop_content(content: &Value) -> Value {
         retained[section] = Value::Object(selected);
     }
     retained
+}
+
+fn fixture_dispatch_status(requested: bool, click: Option<&Value>) -> Option<bool> {
+    if !requested {
+        return Some(false);
+    }
+    let receipt = click?;
+    let dispatched = receipt["data"]["dispatched"].as_bool()?;
+    (receipt["evidence"]["dispatched"] == dispatched).then_some(dispatched)
 }
 
 fn fixture_session_step(operation: &str, content: &Value) -> SmokeStep {
@@ -1389,6 +1417,22 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_dispatch_requires_a_consistent_receipt_once_the_click_is_requested() {
+        assert_eq!(fixture_dispatch_status(false, None), Some(false));
+        assert_eq!(fixture_dispatch_status(true, None), None);
+        for dispatched in [true, false] {
+            let mut receipt = json!({
+                "data": {"dispatched": dispatched}, "evidence": {"dispatched": dispatched}
+            });
+            assert_eq!(fixture_dispatch_status(true, Some(&receipt)), Some(dispatched));
+            for other in [json!(!dispatched), Value::Null, json!("true")] {
+                receipt["evidence"]["dispatched"] = other;
+                assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
+            }
+        }
+    }
 
     #[test]
     fn fixture_session_requires_consistent_positive_endpoint_evidence() {
