@@ -728,7 +728,7 @@ mod imp {
     pub fn capture_window_rgba_with_options(
         window_handle_hash: &str, options: CaptureOptions,
     ) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_options_and_budget(window_handle_hash, None, options, FrameByteBudget::default())
+        capture_bound_frame(window_handle_hash, options, &mut None)
     }
 
     pub(crate) fn capture_interaction_frame(hash: &str, hwnd: HWND) -> Result<InMemoryFrame, ProviderError> {
@@ -736,24 +736,13 @@ mod imp {
     }
 
     pub(crate) fn capture_checked_frame(
-        hash: &str, hwnd: HWND, frame_budget: FrameByteBudget,
-    ) -> Result<InMemoryFrame, ProviderError> {
-        capture_window_rgba_with_options_and_budget(
-            hash, Some(hwnd), CaptureOptions::default(), frame_budget,
-        )
-    }
-
-    fn capture_window_rgba_with_options_and_budget(
-        window_handle_hash: &str, checked: Option<HWND>, options: CaptureOptions, frame_budget: FrameByteBudget,
+        _hash: &str, hwnd: HWND, frame_budget: FrameByteBudget,
     ) -> Result<InMemoryFrame, ProviderError> {
         let before = SessionSnapshot::capture();
-        let minimized = || match checked {
-            Some(hwnd) => Some(unsafe { IsIconic(hwnd) }.as_bool()),
-            None => is_window_minimized(window_handle_hash),
-        };
+        let options = CaptureOptions::default();
+        let minimized = || Some(unsafe { IsIconic(hwnd) }.as_bool());
         let minimized_before = minimized();
         let mut wake = None;
-        let hwnd = checked.or_else(|| find_window_by_hash(window_handle_hash));
         let result = capture_window_rgba_dispatch(hwnd, None, options, frame_budget, &mut wake);
         let minimized_after = minimized();
         let observation = SessionSnapshot::capture().observation_since(before);
@@ -761,7 +750,7 @@ mod imp {
             result, options, minimized_before, minimized_after, observation, wake,
         );
         #[cfg(test)]
-        tests::notify_capture_completed(window_handle_hash, &result);
+        tests::notify_capture_completed(_hash, &result);
         result
     }
 
@@ -787,7 +776,7 @@ mod imp {
         let mut minimized_before = None;
         let (result, minimized_after) = checked_frame_sample(expected, || visual_target_by_hash(hash), |(hwnd, owner)| {
             minimized_before = Some(unsafe { IsIconic(hwnd) }.as_bool());
-            let result = capture_window_rgba_dispatch(Some(hwnd), Some(owner), options, FrameByteBudget::default(), &mut wake);
+            let result = capture_window_rgba_dispatch(hwnd, Some(owner), options, FrameByteBudget::default(), &mut wake);
             (result, unsafe { IsIconic(hwnd) }.as_bool())
         });
         let observation = SessionSnapshot::capture().observation_since(before);
@@ -904,25 +893,9 @@ mod imp {
     }
 
     fn capture_window_rgba_dispatch(
-        hwnd: Option<HWND>, bound: Option<TargetIdentity>, options: CaptureOptions, frame_budget: FrameByteBudget,
+        hwnd: HWND, bound: Option<TargetIdentity>, options: CaptureOptions, frame_budget: FrameByteBudget,
         wake: &mut Option<BackgroundWakeOutcome>,
     ) -> Result<InMemoryFrame, ProviderError> {
-        let Some(hwnd) = hwnd else {
-            let mut payload = JsonObject::new();
-            payload.insert("ok".to_string(), json!(false));
-            payload.insert("code".to_string(), json!("target_not_found"));
-            payload.insert("degradedReason".to_string(), json!("target_not_found"));
-            payload.insert(
-                "message".to_string(),
-                json!("windowHandleHash did not match a current top-level window."),
-            );
-            mark_capture_not_attempted(&mut payload);
-            return Err(ProviderError::new(
-                "target_not_found",
-                "windowHandleHash did not match a current top-level window.",
-                payload,
-            ));
-        };
         if prepare_minimized_capture(hwnd, bound, options.minimized_strategy, wake)? {
             let mut payload = JsonObject::new();
             payload.insert("ok".to_string(), json!(false));

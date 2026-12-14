@@ -2039,6 +2039,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn single_visual_queries_require_a_bound_target_before_recognition() {
+        let template = base64::engine::general_purpose::STANDARD.encode(encode_rgba_png(2, 2, &[255; 16]));
+        let query = json!({
+            "windowHandleHash": "not-a-window", "text": "expected", "templateBase64": template,
+            "minimizedStrategy": "background_wake",
+        });
+        let query = query.as_object().unwrap();
+        let ocr = crate::providers::ocr::ocr_find_in_window(query).unwrap_err();
+        assert_eq!(ocr.payload["ocrRecognitionAttempted"], false);
+        for error in [ocr, image_find_in_window(query).unwrap_err()] {
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["visualTargetIdentityPhase"], "before_baseline");
+            assert_eq!(error.payload["degradedReason"], "visual_target_identity_unavailable");
+            for key in ["captureAttempted", "minimizedWakeAttempted", "observationCompleted", "backgroundSafe"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn visual_wait_identity_loss_cannot_establish_presence_or_absence() {
         let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
         let template = base64::engine::general_purpose::STANDARD.encode(encode_rgba_png(2, 2, &[255; 16]));
