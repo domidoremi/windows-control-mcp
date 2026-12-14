@@ -4,7 +4,7 @@
 
 Use an MCP client to inspect a specific Windows 11 window, interact with its controls and check the result. This Rust server runs locally over stdio in your Windows user session.
 
-Cargo workspace version: `0.10.140`.
+Cargo workspace version: `0.10.141`.
 
 For example, while a browser covers your editor, you can capture the editor window, read its save status through UI Automation or wait for “Saved” to appear. If the editor is minimized, capture reports that state by default. An explicit wake changes the window state. The app may still pause rendering or ignore input.
 
@@ -94,7 +94,7 @@ For window captures, `pngPlaceholder=true` means the file contains a transparent
 | `visualChangeObservedDuringWait` | For `frame_changed`, any valid comparison that detects a change sets this to `true`, even if the frame returns to baseline or the wait times out. It is `false` if all valid comparisons found no change and `null` if none were possible. Check `conditionVerified` for a match before the deadline. |
 | `evidence.diff` | For same-route, same-size frames, `frame_changed` counts a pixel when any RGB channel differs by at least `channelThreshold`. A positive `changedRatio` records a change. The ratio must reach `minChangeRatio` to qualify. A resize also qualifies and reports `resized=true` and `diff=null`. |
 | `visualTargetIdentityPhase=after_wake` | `action.interact` checks the top-level handle, thread and process between wake and message dispatch even with visual checks off. Identity loss here retains the wake record, returns `target_not_found` with unknown final window state and skips capture and dispatch. |
-| `visualTargetIdentityMatched`, `visualTargetIdentityPhase` | With `verifyVisualChange`, the top-level handle, thread and process are checked before and after each capture. A mismatch or missing sample at baseline blocks dispatch and preserves any capture diagnostics in `evidence`. Later loss preserves the dispatch result, records the failure in `verification` and leaves `visualChangeObserved=null`. Samples cannot exclude reuse on the same thread or changes after a check. |
+| `visualTargetIdentityMatched`, `visualTargetIdentityPhase` | With `verifyVisualChange`, both captures use the checked top-level handle directly. The handle, thread and process are checked before and after each capture. A mismatch or missing sample at baseline blocks dispatch and preserves any capture diagnostics in `evidence`. Later loss preserves the dispatch result, records the failure in `verification` and leaves `visualChangeObserved=null`. Samples cannot exclude reuse on the same thread or changes after a check. |
 | `verification.changeRatioMet` | With `verifyVisualChange` on the `action.interact` background message route, any RGB channel difference of at least 16 counts as a changed pixel. The field is `true` when the fraction reaches `verifyMinChangeRatio` and `false` below it. Resized or incomparable frames have no pixel ratio. Meeting the threshold does not verify the action. |
 | `verified`, `valueVerified`, `conditionVerified` | Each tool checks a specific outcome. A matching control value confirms its current contents. Saving a file needs a separate check. |
 | `selectionChangeObserved`, `selectionVerified` | UIA `InvokePattern` on a list item records selection changes when readable. Only an acknowledged `SelectionItemPattern.Select` with a selected item on readback verifies selection. An already selected item can remain unchanged. |
