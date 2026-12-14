@@ -486,6 +486,25 @@ mod imp {
         scope: &'static str,
     }
 
+    impl UiaSearchTiming {
+        fn setup_failure(
+            mut self, mut error: ProviderError, stage: &str, elapsed: Duration,
+        ) -> ProviderError {
+            self.elapsed_ms = elapsed.as_millis() as u64;
+            self.budget_expired_before_traversal = self.elapsed_ms >= self.budget_ms;
+            error.payload.insert("uiaSearchTiming".to_string(), json!(self));
+            error.payload.insert("uiaFailureStage".to_string(), json!(stage));
+            error.payload.insert("searchComplete".to_string(), json!(false));
+            error.payload.insert("visitedNodes".to_string(), json!(0));
+            if error.code == "timeout" {
+                error.payload.insert("truncated".to_string(), json!(true));
+                error.payload.insert("truncationReason".to_string(), json!("timeout"));
+                error.payload.insert("observationStatus".to_string(), json!("incomplete"));
+            }
+            error
+        }
+    }
+
     struct WalkOutcome {
         found: Option<IUIAutomationElement>,
         visited_nodes: usize,
@@ -498,6 +517,14 @@ mod imp {
     }
 
     impl WalkOutcome {
+        fn finish_by(&mut self, deadline: Instant, finished: Instant) {
+            // A final synchronous property or navigation call can cross the deadline.
+            if finished >= deadline {
+                self.truncated_by_timeout = true;
+                self.found = None;
+            }
+        }
+
         fn is_truncated(&self) -> bool {
             self.truncated_by_nodes || self.truncated_by_depth || self.truncated_by_timeout
         }
@@ -621,6 +648,10 @@ mod imp {
                     }
                 }
             };
+            if Instant::now() >= deadline {
+                truncated_by_timeout = true;
+                break;
+            }
             if matched {
                 if matches_seen == query.index {
                     return WalkOutcome {
@@ -695,47 +726,76 @@ mod imp {
                 "find",
             ));
         }
-        let root_started = Instant::now();
-        let (root, resolved_hash, root_scope) = resolve_root(automation, query.window_handle_hash)?;
-        let root_resolution_ms = root_started.elapsed().as_millis() as u64;
-        let walker_started = Instant::now();
-        let walker = unsafe { automation.ControlViewWalker() }
-            .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
-        let walker_initialization_ms = walker_started.elapsed().as_millis() as u64;
         let budget_ms = timeout_ms.clamp(50, 5000);
         let deadline = started + Duration::from_millis(budget_ms);
+        let root_started = Instant::now();
+        let root_result = resolve_root(automation, query.window_handle_hash);
+        let mut timing = UiaSearchTiming {
+            budget_ms, root_resolution_ms: root_started.elapsed().as_millis() as u64,
+            walker_initialization_ms: 0, traversal_ms: 0, elapsed_ms: 0,
+            budget_expired_before_traversal: false,
+            scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
+        };
+        let (root, resolved_hash, root_scope) = match root_result {
+            Ok(root) => root,
+            Err(err) => return Err(timing.setup_failure(err, "root_resolution", started.elapsed())),
+        };
+        let walker_started = Instant::now();
+        if walker_started >= deadline {
+            let err = uia_error("timeout", "UIA search budget expired resolving the root.", "find");
+            return Err(timing.setup_failure(err, "root_resolution", started.elapsed()));
+        }
+        let walker = unsafe { automation.ControlViewWalker() };
+        timing.walker_initialization_ms = walker_started.elapsed().as_millis() as u64;
+        let walker = match walker {
+            Ok(walker) => walker,
+            Err(e) => {
+                let err = ProviderError::unavailable(format!("ControlViewWalker failed: {e}"));
+                return Err(timing.setup_failure(err, "walker_initialization", started.elapsed()));
+            }
+        };
         let traversal_started = Instant::now();
+        if traversal_started >= deadline {
+            let err = uia_error("timeout", "UIA search budget expired initializing the walker.", "find");
+            return Err(timing.setup_failure(err, "walker_initialization", started.elapsed()));
+        }
         let mut outcome = walk_and_find(
             &walker, root, query, UiaSearchScope::Subtree, deadline,
         );
-        outcome.search_timing = Some(UiaSearchTiming {
-            budget_ms, root_resolution_ms, walker_initialization_ms,
-            traversal_ms: traversal_started.elapsed().as_millis() as u64,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            budget_expired_before_traversal: traversal_started >= deadline,
-            scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
-        });
+        let finished = Instant::now();
+        outcome.finish_by(deadline, finished);
+        timing.traversal_ms = finished.duration_since(traversal_started).as_millis() as u64;
+        timing.elapsed_ms = finished.duration_since(started).as_millis() as u64;
+        outcome.search_timing = Some(timing);
         if let Some(error) = &outcome.read_error {
             let mut error = error.clone();
             outcome.insert_evidence(&mut error.payload);
+            error.payload.insert("uiaFailureStage".to_string(), json!("traversal"));
             error.payload.insert("observationCompleted".to_string(), json!(false));
             error.payload.insert("observationStatus".to_string(), json!("unavailable"));
             return Err(error);
         }
         let Some(found) = outcome.found.take() else {
-            let mut err = uia_error(
-                "target_not_found",
-                "No UI Automation element matched the requested query within the bounded timeout.",
-                "find",
-            );
+            let mut err = if outcome.truncated_by_timeout {
+                uia_error("timeout", "UIA search budget expired before completion.", "find")
+            } else {
+                uia_error("target_not_found", "No UI Automation element matched the requested query.", "find")
+            };
             outcome.insert_evidence(&mut err.payload);
+            if outcome.is_truncated() {
+                err.payload.insert("uiaFailureStage".to_string(), json!("traversal"));
+            }
             err.payload.insert("observationCompleted".to_string(), json!(!outcome.is_truncated()));
             err.payload.insert("observationStatus".to_string(), json!(
                 if outcome.is_truncated() { "incomplete" } else { "not_found" }
             ));
             return Err(err);
         };
-        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope)?;
+        let target = element_to_target(&found, resolved_hash.as_deref(), root_scope).map_err(|mut err| {
+            outcome.insert_evidence(&mut err.payload);
+            err.payload.insert("uiaFailureStage".to_string(), json!("target_readback"));
+            err
+        })?;
         let latency_ms = started.elapsed().as_millis() as u64;
         Ok((found, target, latency_ms, outcome))
     }
@@ -769,12 +829,10 @@ mod imp {
         let query = UiaQuery::from_object(&query_obj)?;
         let (el, fresh_target, _, _) = match find_element(automation, &query, timeout_ms) {
             Ok(found) => found,
-            Err(err) if err.code == "target_not_found" => {
-                return Err(uia_error(
-                    "stale_target",
-                    format!("UIA target disappeared before {action}."),
-                    action,
-                ));
+            Err(mut err) if err.code == "target_not_found" && err.payload.get("truncated") != Some(&Value::Bool(true)) => {
+                let stale = uia_error("stale_target", format!("UIA target disappeared before {action}."), action);
+                err.payload.extend(stale.payload);
+                return Err(ProviderError::new(stale.code, stale.message, err.payload));
             }
             Err(err) => return Err(err),
         };
@@ -813,15 +871,21 @@ mod imp {
         let before = crate::providers::window::SessionSnapshot::capture();
         let mut result = uia_find_dispatch(query, timeout_ms);
         let observation = crate::providers::window::SessionSnapshot::capture().observation_since(before);
-        match &mut result {
-            Ok(payload) => observation.attach(payload, true),
+        let payload = match &mut result {
+            Ok(payload) => payload,
             Err(err) => {
                 err.payload.entry("route".to_string()).or_insert(json!("uia"));
                 err.payload.entry("observationCompleted".to_string()).or_insert(json!(false));
                 err.payload.entry("observationStatus".to_string()).or_insert(json!("unavailable"));
-                observation.attach(&mut err.payload, true);
+                &mut err.payload
             }
+        };
+        crate::providers::screenshot::mark_capture_not_attempted(payload);
+        for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified"] {
+            payload.insert(key.to_string(), json!(false));
         }
+        payload.insert("visualChangeObserved".to_string(), Value::Null);
+        observation.attach(payload, true);
         result
     }
 
@@ -829,15 +893,12 @@ mod imp {
         let query = UiaQuery::from_object(query).map_err(|mut error| {
             for key in [
                 "uiaInitializationAttempted", "uiaSearchAttempted", "targetResolved",
-                "searchComplete", "observationCompleted", "captureAttempted",
-                "captureProduced", "dispatched", "verified",
-                "minimizedWakeAttempted", "minimizedWakeApplied",
+                "searchComplete", "observationCompleted",
             ] {
                 error.payload.insert(key.to_string(), json!(false));
             }
             error.payload.insert("visitedNodes".to_string(), json!(0));
             error.payload.insert("observationStatus".to_string(), json!("unavailable"));
-            error.payload.insert("visualChangeObserved".to_string(), Value::Null);
             error
         })?;
         (|| {
@@ -1386,13 +1447,16 @@ mod imp {
             let search_scope = UiaSearchScope::Descendants;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5000));
             let mut outcome = walk_and_find(&walker, el, &q, search_scope, deadline);
+            outcome.finish_by(deadline, Instant::now());
             let Some(item_el) = outcome.found.take() else {
-                let mut err = selection_error(
-                    "target_not_found",
-                    format!("No selectable child item exactly matched '{value}'."),
-                    "container-exact-name",
-                    search_scope.as_str(),
-                );
+                let (code, message) = if let Some(error) = &outcome.read_error {
+                    (error.code.as_str(), error.message.clone())
+                } else if outcome.truncated_by_timeout {
+                    ("timeout", "UIA child item search exceeded its time budget.".to_string())
+                } else {
+                    ("target_not_found", format!("No selectable child item exactly matched '{value}'."))
+                };
+                let mut err = selection_error(code, message, "container-exact-name", search_scope.as_str());
                 outcome.insert_evidence(&mut err.payload);
                 return Err(err);
             };
@@ -1791,8 +1855,19 @@ mod imp {
             q.insert("name".to_string(), json!("Submit"));
             let err = uia_find(&q, 100).unwrap_err();
             assert_eq!(err.code, "target_not_found");
+            assert_eq!(err.payload["uiaFailureStage"], "root_resolution");
+            assert_eq!(err.payload["uiaSearchTiming"]["budgetMs"], 100);
+            assert_eq!(err.payload["uiaSearchTiming"]["walkerInitializationMs"], 0);
+            assert_eq!(err.payload["uiaSearchTiming"]["traversalMs"], 0);
+            assert_eq!(err.payload["visitedNodes"], 0);
+            assert_eq!(err.payload["searchComplete"], false);
             assert_eq!(err.payload["observationCompleted"], json!(false));
             assert_eq!(err.payload["observationStatus"], json!("unavailable"));
+            assert_eq!(err.payload["captureRoute"], "none");
+            for key in ["captureAttempted", "minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified"] {
+                assert_eq!(err.payload[key], false, "{key}");
+            }
+            assert_eq!(err.payload.get("visualChangeObserved"), Some(&Value::Null));
         }
 
         #[test]
@@ -1808,6 +1883,9 @@ mod imp {
             ] {
                 let err = result.unwrap_err();
                 assert_eq!(err.payload["route"], json!("uia-semantic"));
+                assert_eq!(err.payload["uiaFailureStage"], "root_resolution");
+                assert_eq!(err.payload["uiaSearchTiming"]["budgetMs"], 50);
+                assert_eq!(err.payload["searchComplete"], false);
                 assert_eq!(err.payload["dispatched"], json!(false));
                 assert_eq!(err.payload["dispatchStage"], json!("before_dispatch"));
                 assert_eq!(err.payload["dispatchPrimitiveAttempts"], json!(0));
@@ -1831,6 +1909,25 @@ mod imp {
         }
 
         #[test]
+        fn uia_setup_timeout_records_the_last_attempted_stage_without_traversal() {
+            let timing = UiaSearchTiming {
+                budget_ms: 50, root_resolution_ms: 10, walker_initialization_ms: 40,
+                traversal_ms: 0, elapsed_ms: 0, budget_expired_before_traversal: false,
+                scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
+            };
+            let err = timing.setup_failure(
+                uia_error("timeout", "Expired", "find"), "walker_initialization", Duration::from_millis(50),
+            );
+            assert_eq!(err.payload["uiaFailureStage"], "walker_initialization");
+            assert_eq!(err.payload["uiaSearchTiming"]["budgetExpiredBeforeTraversal"], true);
+            assert_eq!(err.payload["uiaSearchTiming"]["elapsedMs"], 50);
+            assert_eq!(err.payload["visitedNodes"], 0);
+            assert_eq!(err.payload["searchComplete"], false);
+            assert_eq!(err.payload["observationStatus"], "incomplete");
+            assert_eq!(err.payload["truncationReason"], "timeout");
+        }
+
+        #[test]
         fn uia_search_completeness_requires_no_truncation_or_read_error() {
             let mut outcome = WalkOutcome {
                 found: None, visited_nodes: 1, max_depth_reached: 0,
@@ -1846,7 +1943,10 @@ mod imp {
             assert_eq!(evidence["searchComplete"], json!(false));
             assert_eq!(evidence["providerReadError"]["code"], json!("provider_unavailable"));
             outcome.read_error = None;
-            outcome.truncated_by_timeout = true;
+            let deadline = Instant::now() + Duration::from_millis(1);
+            outcome.finish_by(deadline, deadline - Duration::from_nanos(1));
+            assert!(!outcome.is_truncated());
+            outcome.finish_by(deadline, deadline);
             outcome.insert_evidence(&mut evidence);
             assert_eq!(evidence["searchComplete"], json!(false));
             assert_eq!(evidence["truncationReason"], json!("timeout"));

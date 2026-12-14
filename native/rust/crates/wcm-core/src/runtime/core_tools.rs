@@ -2461,7 +2461,7 @@ fn frame_event_receipt(event: &JsonObject) -> Option<(String, Value)> {
 fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) {
     screenshot::copy_capture_evidence(source, destination);
     for key in [
-        "route", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
+        "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
         "truncationReason", "providerReadError", "enumerationScope",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
@@ -4340,6 +4340,28 @@ mod tests {
             assert!(!result.contains_key("data"));
         }
         assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
+    fn uia_wait_preserves_search_selection_without_verifying_an_action() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let payload = json!({
+            "route": "uia", "requestedIndex": 2, "uiaSearchTiming": {"elapsedMs": 8},
+            "captureRoute": "none", "minimizedWakeAttempted": false, "searchComplete": true,
+            "observationCompleted": true, "observationStatus": "not_found",
+            "dispatched": false, "verified": false, "visualChangeObserved": null,
+        });
+        let result = runtime.wait_for_matched(
+            &tool, now_ms(), "uia_absent", 1, Instant::now(), payload.as_object().unwrap().clone(),
+        );
+        for view in [&result["data"], &result["evidence"]] {
+            assert_eq!(view["conditionVerified"], true);
+            for key in ["requestedIndex", "uiaSearchTiming", "captureRoute", "minimizedWakeAttempted",
+                "dispatched", "verified", "visualChangeObserved"] {
+                assert_eq!(view.get(key), Some(&payload[key]), "{key}");
+            }
+        }
     }
 
     #[test]

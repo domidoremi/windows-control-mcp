@@ -552,16 +552,17 @@ mod tests {
             "scope":"synthetic",
         });
         let raw = wcm_core::failure(
-            &tool, wcm_core::now_ms(), "target_not_found", "Synthetic bounded search.",
+            &tool, wcm_core::now_ms(), "timeout", "Synthetic bounded search.",
             "Inspect the retained search budget.",
-            json!({"route":"uia","uiaSearchTiming":timing,"observationCompleted":false,
+            json!({"route":"uia","uiaSearchTiming":timing,"uiaFailureStage":"root_resolution","observationCompleted":false,
                 "observationStatus":"incomplete","verified":false})
                 .as_object().cloned().unwrap(),
             true,
         );
         for level in ["summary", "standard"] {
             let formatted = wcm_core::apply_evidence_level(raw.clone(), Some(level), None);
-            assert_eq!(formatted["error"]["code"], json!("target_not_found"));
+            assert_eq!(formatted["error"]["code"], json!("timeout"));
+            assert_eq!(formatted["evidence"]["uiaFailureStage"], "root_resolution");
             assert_eq!(formatted["evidence"]["uiaSearchTiming"], timing);
             assert_eq!(formatted["evidence"]["observationCompleted"], json!(false));
             assert_eq!(formatted["evidence"]["observationStatus"], json!("incomplete"));
