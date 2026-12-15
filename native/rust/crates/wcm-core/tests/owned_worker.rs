@@ -181,7 +181,8 @@ mod windows_test {
             "windowCount":parent["windows"].as_array().map(Vec::len),
         });
         for key in [
-            "requestSubmitted", "requestCompleted", "workerRequestSubmitted", "workerRequestCompleted",
+            "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
+            "availablePhysicalBytes", "memoryLimitMiB", "workerRequestSubmitted", "workerRequestCompleted",
             "workerReady", "processResumeAcknowledged", "dispatched", "visualChangeObserved", "verified",
             "foregroundPreserved", "cursorPreserved", "backgroundSafe", "cleanupPending",
         ] {
@@ -386,7 +387,28 @@ mod windows_test {
         let setup = setup_receipt(&startup);
         assert_eq!(setup["errorCode"], "timeout");
         assert_eq!(setup["workerRequestSubmitted"], true);
+        for key in ["requestExecutionStarted", "requestExpiredBeforeExecution", "availablePhysicalBytes", "memoryLimitMiB"] {
+            assert_eq!(setup.get(key), Some(&Value::Null));
+        }
         assert!(!setup.to_string().contains("fixture-only"));
+        let denied = setup_receipt(&json!({"ok":false, "error":{"code":"budget_exceeded"}, "evidence":{
+            "action":"create", "sessionId":"fixture-only", "requestSubmitted":true, "requestCompleted":true,
+            "requestExecutionStarted":true, "requestExpiredBeforeExecution":false,
+            "availablePhysicalBytes":2_684_354_559_u64, "memoryLimitMiB":512,
+            "dispatched":false, "visualChangeObserved":null, "verified":false,
+            "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+        }}));
+        assert_eq!(denied["errorCode"], "budget_exceeded");
+        assert_eq!(denied["requestExecutionStarted"], true);
+        assert_eq!(denied["requestExpiredBeforeExecution"], false);
+        assert_eq!(denied["availablePhysicalBytes"].as_u64(), Some(2_684_354_559));
+        assert_eq!(denied["memoryLimitMiB"], 512);
+        assert_eq!(denied["dispatched"], false);
+        assert_eq!(denied.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(denied["verified"], false);
+        assert_eq!(denied["foregroundPreserved"], true);
+        assert_eq!(denied["cursorPreserved"], true);
+        assert!(!denied.to_string().contains("fixture-only"));
         let inspect = setup_receipt(&json!({"ok":true,"data":{"windows":[{"title":"fixture-only"}]}}));
         assert_eq!(inspect["windowCount"], 1);
         assert!(!inspect.to_string().contains("fixture-only"));
