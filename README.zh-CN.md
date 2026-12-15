@@ -124,6 +124,10 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | `workerReady` | `startWorker` 分别记录创建进程和加入作业对象的结果。即使两步都成功，初始化仍可能失败。此时保留已确认的次数，返回 `workerReady=false`。检查 `workerCleanup` 了解清理结果。 |
 | `cleanupAttempted`、`workerProcessHandleRetained` | 隔离会话成功关闭后，顶层 `workerProcessHandleRetained=false` 表示会话已释放工作进程对象。系统句柄是否关闭没有独立验证。查询已归档的会话或再次关闭时返回 `cleanupAttempted=false`，`workerCleanup` 保留上次清理时的观测。 |
 | `workerCleanup` | `workerExitObserved` 记录是否观察到进程退出。`workerRequestThreadReleased` 和 `workerStderrThreadReleased` 分别记录会话是否已释放请求线程和标准错误线程的句柄。两者均为真时才返回 `workerIoReleased=true`。在取得相应线程的结束结果前，`workerRequestThreadPanicked` 和 `workerStderrThreadPanicked` 为 `null`。即使两个句柄都已释放，首次发现线程异常的清理仍会失败。再次关闭时，`cleanupErrors` 保留原始失败。 |
+| `workerExitObservedBeforeJobCleanup` | 显式关闭时，控制端先断开已就绪工作进程的请求通道，在清理 Job 前最多等待 250 毫秒观察退出。采样失败时该值为 `null`，`workerPreCleanupWaitFailure` 记录原因。进程清理后再检查线程释放情况。 |
+| `activeJobProcesses` | `activeJobProcessesBeforeClose` 记录检查工作进程后的首次 Job 活跃数。未启动应用且观察到已就绪工作进程退出时，控制端用剩余等待时间复查非零计数。`activeJobProcessesBeforeTermination` 记录决定是否终止 Job 时的活跃数，大于零才请求终止。 |
+| `workerCleanup` | `workerTerminationPreviouslyAcknowledged` 记录此前直接终止工作进程的调用是否已获应答。已获应答时跳过重复调用，仍检查实际退出。`workerTerminationAttempted` 和 `workerTerminationAcknowledged` 只记录本次关闭。直接终止与进程、Job 终止一起计入 `dispatchPrimitiveAttempts` 和 `dispatchPrimitiveAcknowledgements`。收到应答不能证明已退出。 |
+| `owned-fixture-desktop-close` | 测试控制端单独记录自身的桌面句柄关闭结果。失败时最多执行一次 `cleanup_retry` 并保留首次错误。`desktopObjectDestroyed` 保持 `null`。 |
 | `workerInitializationVerified` | 首次启动时，`workerRequestCompleted=true` 表示收到了匹配的回复。初始化检查通过时本字段为 `true`，被拒绝或检查失败时为 `false`，缺少有效回复时为 `null`。`workerInitializationMismatch` 标出不匹配的字段。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
