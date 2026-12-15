@@ -2547,12 +2547,14 @@ fn apply_frame_observation(
     session.last_frame_observed_at = Some(prepared.observed_at);
     let (status, event_type, changed) = match &prepared.outcome {
         Err(_) => {
-            let reset = session.last_frame_hash.take().is_some();
-            session.last_frame_window_hash = None;
-            session.last_frame_route = None;
-            session.last_frame_composed_100ns = None;
-            #[cfg(windows)]
-            { session.last_frame_identity = None; }
+            let reset = same_window && session.last_frame_hash.take().is_some();
+            if same_window {
+                session.last_frame_window_hash = None;
+                session.last_frame_route = None;
+                session.last_frame_composed_100ns = None;
+                #[cfg(windows)]
+                { session.last_frame_identity = None; }
+            }
             report.insert("baselineReset".to_string(), json!(reset));
             ("unavailable", Some("frame_capture_failed"), None)
         }
@@ -4299,6 +4301,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_other_window_keeps_baseline_for_next_same_window_comparison() {
+        let mut session = session();
+        let mut first = frame_on_route("a", "one", "wgc-d3d11");
+        first.composed_100ns = Some(100);
+        #[cfg(windows)]
+        let baseline_identity = first.identity;
+        apply_frame_observation(&mut session, &first);
+
+        let mut missing = frame_on_route("b", "unused", "wgc-d3d11");
+        missing.observed_at = first.observed_at + Duration::from_millis(1);
+        missing.composed_100ns = None;
+        missing.evidence.insert("captureAttempted".to_string(), json!(false));
+        missing.outcome = Err(crate::providers::ProviderError::unavailable("Target B was not found."));
+        let (failed, event) = apply_frame_observation(&mut session, &missing);
+        assert_eq!(failed["observationStatus"], json!("unavailable"));
+        assert_eq!(failed["baselineReset"], json!(false));
+        assert_eq!(failed["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], json!("frame_capture_failed"));
+        assert_eq!(session.last_frame_hash.as_deref(), Some("one"));
+        assert_eq!(session.last_frame_window_hash.as_deref(), Some("a"));
+        assert_eq!(session.last_frame_route, Some("wgc-d3d11"));
+        assert_eq!(session.last_frame_composed_100ns, Some(100));
+        assert_eq!(session.last_frame_observed_at, Some(missing.observed_at));
+        #[cfg(windows)]
+        assert_eq!(session.last_frame_identity, baseline_identity);
+        assert_eq!(session.capture_attempts, 0);
+
+        let mut delayed = frame_on_route("A", "late", "wgc-d3d11");
+        delayed.observed_at = first.observed_at + Duration::from_micros(500);
+        delayed.composed_100ns = Some(150);
+        let (stale, event) = apply_frame_observation(&mut session, &delayed);
+        assert_eq!(stale["observationStatus"], json!("stale_observation"));
+        assert_eq!(stale["baselineUnchanged"], json!(true));
+        assert_eq!(stale["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], json!("frame_observation_discarded"));
+        assert_eq!(session.last_frame_hash.as_deref(), Some("one"));
+        assert_eq!(session.last_frame_composed_100ns, Some(100));
+        assert_eq!(session.last_frame_observed_at, Some(missing.observed_at));
+
+        let mut next = frame_on_route("A", "two", "wgc-d3d11");
+        next.observed_at = missing.observed_at + Duration::from_millis(1);
+        next.composed_100ns = Some(200);
+        let (changed, event) = apply_frame_observation(&mut session, &next);
+        assert_eq!(changed["observationStatus"], json!("change_observed"));
+        assert_eq!(changed["visualChangeObserved"], json!(true));
+        assert_eq!(event.unwrap()["type"], json!("frame_changed"));
+        assert_eq!(session.last_frame_hash.as_deref(), Some("two"));
+    }
+
+    #[test]
     #[cfg(windows)]
     fn incremental_frame_identity_is_checked_at_capture_and_commit() {
         let mut session = session();
@@ -5299,6 +5351,15 @@ mod tests {
         let start = runtime.run_tool("observe.start", &json!({"includeWindowSummary": false}));
         assert_eq!(start["ok"], json!(true));
         let session_id = start["data"]["sessionId"].as_str().unwrap();
+        let mut observed = runtime.live_session(session_id).unwrap();
+        let seeded_frame = frame_observation("baseline-target", "baseline-hash");
+        observed.last_frame_hash = Some("baseline-hash".to_string());
+        observed.last_frame_window_hash = Some("baseline-target".to_string());
+        observed.last_frame_route = Some("wgc-d3d11");
+        observed.last_frame_composed_100ns = Some(123);
+        observed.last_frame_observed_at = Some(Instant::now());
+        observed.last_frame_identity = seeded_frame.identity;
+        runtime.store_session(observed).unwrap();
         let snapshot = runtime.run_tool("observe.snapshot", &json!({
             "sessionId": session_id, "includeFrameDiff": true,
             "windowHandleHash": "nonexistent-frame-target",
@@ -5310,6 +5371,14 @@ mod tests {
         assert_eq!(snapshot["evidence"]["frameObservation"]["error"]["code"], "target_not_found");
         assert_eq!(snapshot["evidence"]["dispatched"], false);
         assert_eq!(snapshot["data"]["budgetUsage"]["screenshotsStarted"], json!(1));
+        assert_eq!(snapshot["data"]["frameObservation"]["baselineReset"], json!(false));
+        let retained = runtime.live_session(session_id).unwrap();
+        assert_eq!(retained.last_frame_hash.as_deref(), Some("baseline-hash"));
+        assert_eq!(retained.last_frame_window_hash.as_deref(), Some("baseline-target"));
+        assert_eq!(retained.last_frame_route, Some("wgc-d3d11"));
+        assert_eq!(retained.last_frame_composed_100ns, Some(123));
+        assert!(retained.last_frame_observed_at > seeded_frame.observed_at.into());
+        assert_eq!(retained.last_frame_identity, seeded_frame.identity);
         let deltas = snapshot["data"]["deltaEvents"].as_array().unwrap();
         let frame_event = deltas.iter().find(|event| event["type"] == "frame_capture_failed").unwrap();
         assert_eq!(frame_event["verified"], json!(false));
