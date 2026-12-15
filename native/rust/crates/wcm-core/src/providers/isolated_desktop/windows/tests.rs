@@ -589,9 +589,11 @@ fn owned_worker_start_failure_is_retained_without_automatic_replay() {
     let inspected = run(&sessions, json!({"sessionId":id})).unwrap();
     assert_eq!(inspected["lastOperation"]["action"], json!("startWorker"));
     assert_eq!(inspected["lastOperation"]["sessionId"], json!(id));
+    assert_eq!(inspected["workerProcessHandleRetained"], true);
     for receipt in [&failed.payload, inspected["lastOperation"].as_object().unwrap()] {
         for key in ["workerProcessCreationAttempted", "workerProcessCreationSucceeded",
-            "workerJobAdmissionVerified", "workerRequestSubmitted", "dispatched", "partialDispatchPossible"] {
+            "workerJobAdmissionVerified", "workerProcessHandleRetained", "workerRequestSubmitted",
+            "dispatched", "partialDispatchPossible"] {
             assert_eq!(receipt[key], true, "{key}");
         }
         for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
@@ -617,12 +619,34 @@ fn owned_worker_start_failure_is_retained_without_automatic_replay() {
     );
     let closed = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
     assert_eq!(closed["closed"], json!(true));
+    assert_eq!(closed["cleanupAttempted"], true);
+    assert_eq!(closed["workerProcessHandleRetained"], false);
+    assert_eq!(closed["workerCleanup"]["workerExitObserved"], true);
+    assert_eq!(closed["workerCleanup"]["workerIoReleased"], true);
+    let archived = run(&sessions, json!({"action":"inspect","sessionId":id})).unwrap();
+    assert_eq!(archived["lastOperation"]["cleanupAttempted"], true);
+    assert_eq!(archived["lastOperation"]["workerProcessHandleRetained"], false);
+    let repeated = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+    assert_eq!(repeated["alreadyClosed"], true);
+    for receipt in [&archived, &repeated] {
+        assert_eq!(receipt["cleanupAttempted"], false);
+        assert_eq!(receipt["workerProcessHandleRetained"], false);
+        assert_eq!(receipt["workerCleanup"], closed["workerCleanup"]);
+        assert_eq!(receipt["dispatched"], false);
+        assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(receipt["visualChangeObserved"], Value::Null);
+        assert_eq!(receipt["verified"], false);
+    }
     println!(
         "owned-worker-start-failure={}",
         json!({
             "errorCode":failed.code,"workerProcessCreationSucceeded":true,
             "workerExitObserved":failed.payload["workerCleanup"]["workerExitObserved"],
             "workerIoReleased":failed.payload["workerCleanup"]["workerIoReleased"],
+            "workerHandleRetainedAfterClose":closed["workerProcessHandleRetained"],
+            "archivedInspectCleanupAttempted":archived["cleanupAttempted"],
+            "repeatedCloseCleanupAttempted":repeated["cleanupAttempted"],
             "stderrBytesObserved":failed.payload["workerStderrBytesObserved"],
             "replayBlocked":again.code,"closed":closed["closed"],"verified":false
         })

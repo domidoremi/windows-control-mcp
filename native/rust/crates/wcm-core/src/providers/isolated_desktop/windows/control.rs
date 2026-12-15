@@ -595,7 +595,13 @@ impl ControlWorker {
 
 impl Drop for ControlWorker {
     fn drop(&mut self) {
-        let _ = self.stop();
+        // A completed stop already observed the exit and joined both readers.
+        if self.io_thread.is_some()
+            || self.stderr_thread.is_some()
+            || !matches!(self.child.try_wait(), Ok(Some(_)))
+        {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -3682,6 +3688,7 @@ mod tests {
         ));
         assert!(process_alive(process.raw()).unwrap());
         let failed = native.close("explicit_close").unwrap_err();
+        let retained_for_retry = native.worker.is_some();
         let process_stopped_after_failure = !process_alive(process.raw()).unwrap();
         let active_after_failure = if native.job.0.is_some() {
             u64::from(active_processes(native.job.raw()).unwrap())
@@ -3697,6 +3704,8 @@ mod tests {
             json!({
                 "firstCloseErrorCode":failed.code,
                 "workerIoReleaseHeld":true,
+                "workerHandleRetainedAfterFailure":failed.payload["workerProcessHandleRetained"],
+                "workerHandleRetainedAfterRetry":retried["workerProcessHandleRetained"],
                 "ownedProcessStoppedAfterFirstFailure":process_stopped_after_failure,
                 "activeJobProcessesAfterFirstFailure":active_after_failure,
                 "retryClosed":retried["closed"],
@@ -3708,6 +3717,9 @@ mod tests {
         assert_eq!(active_after_failure, 0);
         assert_eq!(failed.code, "timeout");
         assert_eq!(failed.payload["closed"], json!(false));
+        assert!(retained_for_retry);
+        assert_eq!(failed.payload["workerProcessHandleRetained"], true);
+        assert_eq!(failed.payload["cleanupAttempted"], true);
         assert_eq!(failed.payload["cleanupPending"], json!(true));
         assert_eq!(failed.payload["processCleanupVerified"], json!(true));
         assert_eq!(
@@ -3719,7 +3731,12 @@ mod tests {
             json!("timeout")
         );
         assert_eq!(retried["closed"], json!(true));
+        assert!(native.worker.is_none());
+        assert_eq!(retried["workerProcessHandleRetained"], false);
+        assert_eq!(retried["cleanupAttempted"], true);
         assert_eq!(retried["cleanupErrors"].as_array().unwrap().len(), 1);
+        assert_eq!(retried["cleanupErrors"][0]["errorCode"], "timeout");
+        assert_eq!(retried["cleanupErrors"][0]["workerIoReleased"], false);
         assert_eq!(retried["workerCleanup"]["workerIoReleased"], json!(true));
         assert_eq!(retried["verified"], json!(false));
     }

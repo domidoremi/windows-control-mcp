@@ -528,19 +528,7 @@ impl Registry {
             }
             Request::Inspect { id: Some(id) } => match self.sessions.get(&id) {
                 Some(session) => session.inspect(),
-                None => self
-                    .closed
-                    .iter()
-                    .find(|(key, _)| key == &id)
-                    .map(|(_, receipt)| {
-                        let mut data = receipt.clone();
-                        data.insert("action".to_string(), json!("inspect"));
-                        data.insert("dispatched".to_string(), json!(false));
-                        data.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-                        data.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-                        Ok(data)
-                    })
-                    .unwrap_or_else(|| Err(missing(&id))),
+                None => self.closed_receipt(&id, action),
             },
             Request::Launch {
                 id,
@@ -572,16 +560,8 @@ impl Registry {
                     let result = session.close("explicit_close");
                     self.archive_if_closed(&id, &result);
                     result
-                } else if let Some((_, receipt)) = self.closed.iter().find(|(key, _)| key == &id) {
-                    let mut data = receipt.clone();
-                    data.insert("action".to_string(), json!("close"));
-                    data.insert("alreadyClosed".to_string(), json!(true));
-                    data.insert("dispatched".to_string(), json!(false));
-                    data.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-                    data.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
-                    Ok(data)
                 } else {
-                    Err(missing(&id))
+                    self.closed_receipt(&id, action)
                 }
             }
             Request::StartWorker { id } => {
@@ -607,6 +587,25 @@ impl Registry {
                 session.control(&hash, command, request_id)
             }
         }
+    }
+
+    fn closed_receipt(&self, id: &str, action: &str) -> Result<JsonObject, ProviderError> {
+        let (_, receipt) = self
+            .closed
+            .iter()
+            .find(|(key, _)| key == id)
+            .ok_or_else(|| missing(id))?;
+        let mut data = receipt.clone();
+        // Keep the original cleanup observations, but report this request's work separately.
+        data.insert("action".to_string(), json!(action));
+        if action == "close" {
+            data.insert("alreadyClosed".to_string(), json!(true));
+        }
+        data.insert("cleanupAttempted".to_string(), json!(false));
+        data.insert("dispatched".to_string(), json!(false));
+        data.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
+        data.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        Ok(data)
     }
 
     fn cleanup_after_failure(
@@ -637,9 +636,15 @@ impl Registry {
             for key in [
                 "state",
                 "closed",
+                "cleanupAttempted",
                 "cleanupReason",
                 "desktopHandleClosed",
                 "processCleanupVerified",
+                "workerProcessHandleRetained",
+                "workerProcessAlive",
+                "workerReady",
+                "workerCleanup",
+                "workerCleanupFailure",
             ] {
                 if let Some(value) = report.get(key) {
                     err.payload.insert(key.to_string(), value.clone());
@@ -699,7 +704,8 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
         "processId", "processCreationSucceeded", "processResumeAcknowledged",
         "processAdmissionVerified", "expectedDesktopObserved", "closed",
-        "cleanupPending", "cleanupReason", "processCleanupVerified", "activeJobProcesses",
+        "cleanupAttempted", "cleanupPending", "cleanupReason", "processCleanupVerified", "activeJobProcesses",
+        "workerProcessHandleRetained",
         "verified", "workerReady", "workerRequestSubmitted", "workerRequestCompleted",
         "workerFailed", "workerProcessId", "workerProcessCreationAttempted", "workerProcessCreationSucceeded",
         "workerJobAdmissionVerified", "workerInitializationVerified", "workerInitializationMismatch",
@@ -1782,6 +1788,11 @@ impl NativeSession {
             );
             data.extend(err.payload);
             return Err(ProviderError::new(err.code, err.message, data));
+        }
+        if let Some(worker) = self.worker.take() {
+            // workerCleanup describes the stop sample. This field only reports session ownership.
+            drop(worker);
+            data.insert("workerProcessHandleRetained".to_string(), json!(false));
         }
         Ok(data)
     }
