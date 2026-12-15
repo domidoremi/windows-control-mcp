@@ -243,7 +243,9 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 `win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
 
-UIA 検索の制限時間は 1 回につき 50 ミリ秒です。構造化された失敗応答を受け取ると、検索の詳細と独立した `.session` チェックを記録します。`win32.failure` は確認済みの送信状態を保持し、`expectedResultVerified=false` を返します。クリックは再送しません。
+UIA 検索の制限時間は 1 回につき 50 ミリ秒です。検索は幅優先順を保ち、次の兄弟要素を取得する前に現在の候補を調べます。`query.index` は一致した要素を 0 から数えます。構造化された失敗応答を受け取ると、検索の詳細と独立した `.session` チェックを記録します。`win32.failure` は確認済みの送信状態を保持し、`expectedResultVerified=false` を返します。クリックは再送しません。
+
+終了時にプロセスの終了または I/O スレッドの回収を確認できなかった場合、`mcp.shutdown.recheck` または `fixture.shutdown.recheck` が保持中のハンドルを使って 1 回だけ再確認します。各プロセスと対応するスレッドで 1 秒の制限時間を共有します。再確認では要求も終了シグナルも送りません。初回の失敗により検証全体は失敗します。`runtime.cleanup` は両プロセスの終了とスレッドの回収を確認し、スレッドの異常終了が記録されていない場合に限りディレクトリを削除します。
 
 `.session` は欠落した項目を `missingEndpointFields` に、返された値が真でない項目を `unconfirmedEndpointFields` に記録します。どちらかが空でなければ検証は失敗します。`evidence` だけを返す失敗応答には `data` の観測値がありません。欠落だけでは前面ウィンドウやカーソルが変化したと判断できません。
 

@@ -243,7 +243,9 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
-每次 UIA 查找的搜索预算为 50 毫秒。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
+每次 UIA 查找的搜索预算为 50 毫秒。搜索按广度优先顺序检查候选，先检查当前候选再读取下一兄弟节点。`query.index` 从零开始选择匹配项。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
+
+关闭时若未确认进程退出或 I/O 线程回收，`mcp.shutdown.recheck` 或 `fixture.shutdown.recheck` 使用保留的句柄复查一次。每个进程和对应线程共用 1 秒预算。复查不发送请求或终止信号。首次失败仍会使整轮验收失败。`runtime.cleanup` 仅在两个进程均已确认退出、对应线程已回收且未记录线程异常时清理目录。
 
 `.session` 用 `missingEndpointFields` 列出缺失字段，用 `unconfirmedEndpointFields` 列出已返回但未得到肯定结果的字段。任一列表非空，验收均失败。只有 `evidence` 的失败回执缺少 `data` 采样，无法据此判定前台或光标发生变化。
 

@@ -243,7 +243,9 @@ For live acceptance, use a test window with recognizable content. Test occlusion
 
 `win32-fixture` requires one acknowledged UIA `Invoke` on the resolved button with no fallback. It reports RGB changes in `visualChangeObserved` and the expected color transition at the original marker coordinates in `markerTransitionVerified`. If the capture route or frame size changes, these fields are `null` and `false` respectively. `comparisonSkippedReason` reports `capture_route_changed` or `frame_dimensions_changed`. `expectedResultVerified=true` also requires a receipt from the button handler and an independent read of the updated button name.
 
-Each UIA lookup has a 50 ms search budget. On a structured lookup failure, the report keeps the search details and the separate `.session` check. `win32.failure` preserves any confirmed dispatch and sets `expectedResultVerified=false`. The fixture never replays the click.
+Each UIA lookup has a 50 ms search budget. The search checks each candidate before fetching the next sibling. Matches retain breadth-first order and `query.index` selects the zero-based match. On a structured lookup failure, the report keeps the search details and the separate `.session` check. `win32.failure` preserves any confirmed dispatch and sets `expectedResultVerified=false`. The fixture never replays the click.
+
+If process exit or I/O thread release remains unconfirmed after shutdown, `mcp.shutdown.recheck` or `fixture.shutdown.recheck` checks the retained handles once with a shared 1 second budget per process. The check sends no requests or termination signals. The first failure still fails the suite. `runtime.cleanup` requires confirmed exit and thread release without a recorded thread panic for both processes.
 
 `.session` lists missing fields in `missingEndpointFields` and fields present without a positive result in `unconfirmedEndpointFields`. Either list blocks acceptance when nonempty. A failure with only `evidence` lacks the `data` samples. Missing samples do not establish a foreground or cursor change.
 
