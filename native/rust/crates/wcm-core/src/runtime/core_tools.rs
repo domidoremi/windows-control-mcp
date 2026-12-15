@@ -1571,6 +1571,7 @@ impl Runtime {
                     }
                 };
                 let baseline_capture = baseline.capture_evidence();
+                let mut frames = FrameWait::new(&baseline);
                 let mut baseline_observation = JsonObject::new();
                 baseline_observation.insert("route".to_string(), json!("frame-diff"));
                 baseline_observation.insert("observationStatus".to_string(), json!("baseline_captured"));
@@ -1604,8 +1605,8 @@ impl Runtime {
                             );
                         }
                     };
-                    let (matched, payload) = frame_condition_observation(
-                        &baseline, &current, min_change_ratio, channel_threshold, last_observation.as_ref(),
+                    let (matched, payload) = frames.compare(
+                        &current, min_change_ratio, channel_threshold, last_observation.as_ref(),
                     );
                     if matched && Instant::now() < deadline {
                         return self.wait_for_matched(
@@ -2220,69 +2221,85 @@ fn frame_wait_capture_failure(
 }
 
 #[cfg(windows)]
-fn frame_condition_observation(
-    baseline: &screenshot::InMemoryFrame, current: &screenshot::InMemoryFrame,
-    min_change_ratio: f64, channel_threshold: u8, prior: Option<&JsonObject>,
-) -> (bool, JsonObject) {
-    let before = baseline.capture_evidence();
-    let after = current.capture_evidence();
-    let mut payload = JsonObject::new();
-    payload.insert("route".to_string(), json!("frame-diff"));
-    current.attach_capture_evidence(&mut payload);
-    retain_frame_wait_capture_evidence(prior.or(Some(&before)), &after, &mut payload);
-    payload.insert("beforeCapture".to_string(), json!(before));
-    payload.insert("afterCapture".to_string(), json!(after));
-    payload.insert("verified".to_string(), json!(false));
-    let skip = if baseline.route != current.route {
-        Some(("routeMismatchCount", "capture_route_changed"))
-    } else if current.predates(baseline) {
-        Some(("olderCompositionCount", "older_wgc_composition"))
-    } else {
-        None
-    };
-    if let Some((counter, reason)) = skip {
-        let skipped = payload.get(counter).and_then(Value::as_u64).unwrap_or(0);
-        payload.insert(counter.to_string(), json!(skipped + 1));
-        payload.insert("comparisonSkippedReason".to_string(), json!(reason));
-        payload.insert("observationCompleted".to_string(), json!(false));
-        payload.insert("observationStatus".to_string(), json!("comparison_skipped"));
-        for key in ["visualChangeObserved", "resized", "diff"] {
-            payload.insert(key.to_string(), Value::Null);
-        }
-        return (false, payload);
+struct FrameWait<'a> {
+    baseline: &'a screenshot::InMemoryFrame,
+    latest_composition: Option<i64>,
+}
+
+#[cfg(windows)]
+impl<'a> FrameWait<'a> {
+    fn new(baseline: &'a screenshot::InMemoryFrame) -> Self {
+        Self { baseline, latest_composition: baseline.composition_time_100ns() }
     }
-    let resized = current.width != baseline.width || current.height != baseline.height;
-    let diff = (!resized).then(|| vision::compute_frame_diff(
-        &baseline.rgba, &current.rgba, current.width, current.height, channel_threshold,
-    ));
-    let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_pixels > 0);
-    let matched = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_change_ratio);
-    payload.insert("observationCompleted".to_string(), json!(true));
-    payload.insert("observationStatus".to_string(), json!(
-        if changed { "change_observed" } else { "no_change_observed" }
-    ));
-    payload.insert("visualChangeObserved".to_string(), json!(changed));
-    if changed || payload.get("visualChangeObservedDuringWait").is_none_or(Value::is_null) {
-        payload.insert("visualChangeObservedDuringWait".to_string(), json!(changed));
-    }
-    payload.insert("resized".to_string(), json!(resized));
-    let diff = diff.map(|diff| {
-        let mut object = JsonObject::new();
-        object.insert("channelThreshold".to_string(), json!(channel_threshold));
-        object.insert("minChangeRatio".to_string(), json!(min_change_ratio));
-        object.insert("changedPixels".to_string(), json!(diff.changed_pixels));
-        object.insert("sampledPixels".to_string(), json!(diff.sampled_pixels));
-        object.insert("changedRatio".to_string(), json!(diff.changed_ratio));
-        object.insert("meanAbsDiff".to_string(), json!(diff.mean_abs_diff));
-        if let Some((x, y, width, height)) = diff.changed_bounds {
-            object.insert("changedBounds".to_string(), Value::Object(bounds_object(
-                x as i32, y as i32, (x + width) as i32, (y + height) as i32,
-            )));
+
+    fn compare(
+        &mut self, current: &screenshot::InMemoryFrame, min_change_ratio: f64,
+        channel_threshold: u8, prior: Option<&JsonObject>,
+    ) -> (bool, JsonObject) {
+        let baseline = self.baseline;
+        let before = baseline.capture_evidence();
+        let after = current.capture_evidence();
+        let mut payload = JsonObject::new();
+        payload.insert("route".to_string(), json!("frame-diff"));
+        current.attach_capture_evidence(&mut payload);
+        retain_frame_wait_capture_evidence(prior.or(Some(&before)), &after, &mut payload);
+        payload.insert("beforeCapture".to_string(), json!(before));
+        payload.insert("afterCapture".to_string(), json!(after));
+        payload.insert("verified".to_string(), json!(false));
+        let stamp = current.composition_time_100ns();
+        let skip = if baseline.route != current.route {
+            Some(("routeMismatchCount", "capture_route_changed"))
+        } else if stamp.zip(self.latest_composition).is_some_and(|(stamp, latest)| stamp < latest) {
+            Some(("olderCompositionCount", "older_wgc_composition"))
+        } else {
+            None
+        };
+        if let Some((counter, reason)) = skip {
+            let skipped = payload.get(counter).and_then(Value::as_u64).unwrap_or(0);
+            payload.insert(counter.to_string(), json!(skipped + 1));
+            payload.insert("comparisonSkippedReason".to_string(), json!(reason));
+            payload.insert("observationCompleted".to_string(), json!(false));
+            payload.insert("observationStatus".to_string(), json!("comparison_skipped"));
+            for key in ["visualChangeObserved", "resized", "diff"] {
+                payload.insert(key.to_string(), Value::Null);
+            }
+            return (false, payload);
         }
-        object
-    });
-    payload.insert("diff".to_string(), json!(diff));
-    (matched, payload)
+        // The comparison stays anchored to the first frame even as the ordering bound advances.
+        self.latest_composition = stamp.or(self.latest_composition);
+        let resized = current.width != baseline.width || current.height != baseline.height;
+        let diff = (!resized).then(|| vision::compute_frame_diff(
+            &baseline.rgba, &current.rgba, current.width, current.height, channel_threshold,
+        ));
+        let changed = resized || diff.as_ref().is_some_and(|diff| diff.changed_pixels > 0);
+        let matched = resized || diff.as_ref().is_some_and(|diff| diff.changed_ratio >= min_change_ratio);
+        payload.insert("observationCompleted".to_string(), json!(true));
+        payload.insert("observationStatus".to_string(), json!(
+            if changed { "change_observed" } else { "no_change_observed" }
+        ));
+        payload.insert("visualChangeObserved".to_string(), json!(changed));
+        if changed || payload.get("visualChangeObservedDuringWait").is_none_or(Value::is_null) {
+            payload.insert("visualChangeObservedDuringWait".to_string(), json!(changed));
+        }
+        payload.insert("resized".to_string(), json!(resized));
+        let diff = diff.map(|diff| {
+            let mut object = JsonObject::new();
+            object.insert("channelThreshold".to_string(), json!(channel_threshold));
+            object.insert("minChangeRatio".to_string(), json!(min_change_ratio));
+            object.insert("changedPixels".to_string(), json!(diff.changed_pixels));
+            object.insert("sampledPixels".to_string(), json!(diff.sampled_pixels));
+            object.insert("changedRatio".to_string(), json!(diff.changed_ratio));
+            object.insert("meanAbsDiff".to_string(), json!(diff.mean_abs_diff));
+            if let Some((x, y, width, height)) = diff.changed_bounds {
+                object.insert("changedBounds".to_string(), Value::Object(bounds_object(
+                    x as i32, y as i32, (x + width) as i32, (y + height) as i32,
+                )));
+            }
+            object
+        });
+        payload.insert("diff".to_string(), json!(diff));
+        (matched, payload)
+    }
 }
 
 fn mark_wait_skipped(evidence: &mut JsonObject, reason: &str) {
@@ -5147,11 +5164,12 @@ mod tests {
         sample.window_wake = None;
         sample.window_minimized_before = Some(false);
         sample.wgc_observation.cursor_setting = Some(Err("intermediate".into()));
-        let (changed, prior) = frame_condition_observation(&baseline, &sample, 0.01, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (changed, prior) = frames.compare(&sample, 0.01, 16, None);
         assert!(!changed);
         sample.wgc_observation.cursor_setting = Some(Ok(()));
         sample.rgba[0] = 0;
-        let (changed, recovered) = frame_condition_observation(&baseline, &sample, 0.01, 16, Some(&prior));
+        let (changed, recovered) = frames.compare(&sample, 0.01, 16, Some(&prior));
         assert!(changed);
         let mut evidence = JsonObject::new();
         copy_observation_evidence(&recovered, &mut evidence);
@@ -5180,11 +5198,12 @@ mod tests {
         let mut sample = baseline.clone();
         sample.wgc_observation.composed_100ns = Some(99);
         sample.session_observation.cursor_preserved = Some(false);
+        let mut frames = FrameWait::new(&baseline);
         let mut prior = None;
         for width in [1, 2] {
             sample.width = width;
             sample.rgba = vec![0; 4 * width as usize];
-            let (matched, report) = frame_condition_observation(&baseline, &sample, 0.01, 16, prior.as_ref());
+            let (matched, report) = frames.compare(&sample, 0.01, 16, prior.as_ref());
             assert!(!matched);
             assert_eq!(report["comparisonSkippedReason"], "older_wgc_composition");
             assert_eq!(report["olderCompositionCount"], width);
@@ -5201,7 +5220,7 @@ mod tests {
         assert_eq!(err.payload["olderCompositionCount"], 2);
         sample.wgc_observation.composed_100ns = Some(101);
         sample.session_observation.cursor_preserved = Some(true);
-        let (matched, report) = frame_condition_observation(&baseline, &sample, 0.01, 16, prior.as_ref());
+        let (matched, report) = frames.compare(&sample, 0.01, 16, prior.as_ref());
         assert!(matched);
         let mut evidence = JsonObject::new();
         copy_observation_evidence(&report, &mut evidence);
@@ -5210,6 +5229,53 @@ mod tests {
         assert_eq!(evidence["cursorPreserved"], false);
         assert_eq!(evidence["visualChangeObserved"], true);
         assert_eq!(evidence["verified"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_rejects_out_of_order_changes_after_a_newer_unchanged_frame() {
+        let mut baseline = wake_frame();
+        baseline.route = "wgc-d3d11";
+        baseline.wgc_observation.composed_100ns = Some(100);
+        let mut sample = baseline.clone();
+        sample.window_wake = None;
+        sample.window_minimized_before = Some(false);
+        let mut prior = None;
+        let mut frames = FrameWait::new(&baseline);
+        for (route, stamp, width, changed) in [
+            ("wgc-d3d11", Some(300), 1, false),
+            ("print-window", Some(500), 1, true),
+            ("wgc-d3d11", None, 1, false),
+            ("wgc-d3d11", Some(200), 1, true),
+            ("wgc-d3d11", Some(250), 2, true),
+        ] {
+            sample.route = route;
+            sample.wgc_observation.composed_100ns = stamp;
+            sample.width = width;
+            sample.rgba = vec![if changed { 64 } else { 255 }; 4 * width as usize];
+            sample.session_observation.cursor_preserved = Some(stamp != Some(200));
+            let (matched, report) = frames.compare(&sample, 0.01, 16, prior.as_ref());
+            assert!(!matched, "unexpected match at {stamp:?}");
+            if matches!(stamp, Some(200 | 250)) {
+                assert_eq!(report["comparisonSkippedReason"], "older_wgc_composition");
+                assert_eq!(report["olderCompositionCount"], width);
+                assert_eq!(report["visualChangeObserved"], Value::Null);
+                assert_eq!(report["visualChangeObservedDuringWait"], false);
+            }
+            prior = Some(report);
+        }
+        sample.wgc_observation.composed_100ns = Some(301);
+        let (matched, report) = frames.compare(&sample, 0.01, 16, prior.as_ref());
+        assert!(matched);
+        assert_eq!(report["resized"], true);
+        assert_eq!(report["olderCompositionCount"], 2);
+        assert_eq!(report["routeMismatchCount"], 1);
+        assert_eq!(report["minimizedWakeApplied"], true);
+        assert_eq!(report["cursorPreserved"], false);
+        assert_eq!(report["backgroundSafe"], false);
+        assert_eq!(report["visualChangeObservedDuringWait"], true);
+        assert_eq!(report["dispatched"], false);
+        assert_eq!(report["verified"], false);
     }
 
     #[cfg(windows)]
@@ -5223,11 +5289,12 @@ mod tests {
         current.window_minimized_before = Some(false);
         current.window_wake = None;
         current.session_observation.cursor_preserved = Some(false);
+        let mut frames = FrameWait::new(&baseline);
         let mut prior = None;
         for (i, width) in [1, 2].into_iter().enumerate() {
             current.width = width;
             current.rgba = vec![64; 4 * width as usize];
-            let (matched, report) = frame_condition_observation(&baseline, &current, 0.01, 16, prior.as_ref());
+            let (matched, report) = frames.compare(&current, 0.01, 16, prior.as_ref());
             assert!(!matched);
             let mut evidence = JsonObject::new();
             copy_observation_evidence(&report, &mut evidence);
@@ -5258,7 +5325,7 @@ mod tests {
         current.rgba.truncate(4);
         current.degraded_reason = None;
         current.session_observation.cursor_preserved = Some(true);
-        let (matched, report) = frame_condition_observation(&baseline, &current, 0.01, 16, prior.as_ref());
+        let (matched, report) = frames.compare(&current, 0.01, 16, prior.as_ref());
         assert!(matched);
         assert_eq!(report["diff"]["changedPixels"], json!(1));
         assert_eq!(report["routeMismatchCount"], json!(2));
@@ -5279,7 +5346,8 @@ mod tests {
         let mut current = baseline.clone();
         current.window_minimized_before = Some(false);
         current.window_wake = None;
-        let (changed, report) = frame_condition_observation(&baseline, &current, 0.01, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (changed, report) = frames.compare(&current, 0.01, 16, None);
         assert!(!changed);
         assert_eq!(report["windowMinimizedBefore"], json!(true));
         assert_eq!(report["windowMinimizedAfter"], json!(false));
@@ -5325,7 +5393,8 @@ mod tests {
             baseline.session_observation = window::SessionObservation {
                 foreground_preserved: foreground, cursor_preserved: cursor,
             };
-            let (changed, report) = frame_condition_observation(&baseline, &current, 0.01, 16, None);
+            let mut frames = FrameWait::new(&baseline);
+            let (changed, report) = frames.compare(&current, 0.01, 16, None);
             assert!(!changed);
             assert_eq!(report["foregroundPreserved"], json!(foreground));
             assert_eq!(report["cursorPreserved"], json!(cursor));
@@ -5442,13 +5511,14 @@ mod tests {
         wake.z_order_at_bottom = None;
         wake.z_order_above_shell = None;
         assert!(wake.safe_to_continue());
-        let (_, prior) = frame_condition_observation(&baseline, &current, 0.01, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (_, prior) = frames.compare(&current, 0.01, 16, None);
         assert_eq!(prior["afterCapture"]["minimizedWakeAttempted"], false);
         assert_eq!(prior["wakeObservationScope"], "latest_wake_preflight");
         current.window_wake = None;
         current.window_minimized_before = Some(false);
         current.session_observation.cursor_preserved = Some(false);
-        let (_, report) = frame_condition_observation(&baseline, &current, 0.01, 16, Some(&prior));
+        let (_, report) = frames.compare(&current, 0.01, 16, Some(&prior));
         let mut evidence = JsonObject::new();
         copy_observation_evidence(&report, &mut evidence);
         for view in [&report, &evidence] {
@@ -5465,7 +5535,7 @@ mod tests {
             assert_eq!(view["dispatched"], false);
             assert_eq!(view["verified"], false);
         }
-        let (_, next) = frame_condition_observation(&baseline, &baseline, 0.01, 16, Some(&report));
+        let (_, next) = frames.compare(&baseline, 0.01, 16, Some(&report));
         assert_eq!(next["wakeObservationScope"], "latest_recorded_wake_attempt");
         assert_eq!(next["wakeTargetIdentityPhase"], "after_settle");
         assert_eq!(next["cursorPreserved"], false);
@@ -5587,15 +5657,16 @@ mod tests {
         let mut sample = baseline.clone();
         sample.window_wake = None;
         sample.window_minimized_before = Some(false);
-        let (matched, unchanged) = frame_condition_observation(&baseline, &sample, 0.75, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (matched, unchanged) = frames.compare(&sample, 0.75, 16, None);
         assert!(!matched);
         assert_eq!(unchanged["visualChangeObservedDuringWait"], json!(false));
         sample.rgba[0] -= 16;
-        let (matched, transient) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(&unchanged));
+        let (matched, transient) = frames.compare(&sample, 0.75, 16, Some(&unchanged));
         assert!(!matched);
         assert_eq!(transient["diff"]["changedRatio"], json!(0.5));
         sample.rgba[0] += 16;
-        let (matched, restored) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(&transient));
+        let (matched, restored) = frames.compare(&sample, 0.75, 16, Some(&transient));
         assert!(!matched);
         let mut evidence = JsonObject::new();
         copy_observation_evidence(&restored, &mut evidence);
@@ -5604,7 +5675,7 @@ mod tests {
         assert_eq!(evidence["diff"]["changedPixels"], json!(0));
         sample.route = "print-window";
         for (prior, expected) in [(&restored, true), (&unchanged, false)] {
-            let (matched, skipped) = frame_condition_observation(&baseline, &sample, 0.75, 16, Some(prior));
+            let (matched, skipped) = frames.compare(&sample, 0.75, 16, Some(prior));
             assert!(!matched);
             let err = frame_wait_capture_failure(
                 crate::providers::ProviderError::new("provider_unavailable", "sample", JsonObject::new()),
@@ -5630,7 +5701,8 @@ mod tests {
         current.rgba[0] -= 16;
         current.rgba[4] -= 15;
         current.rgba[7] = 0;
-        let (matched, report) = frame_condition_observation(&baseline, &current, 0.75, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (matched, report) = frames.compare(&current, 0.75, 16, None);
         assert!(!matched);
         let mut evidence = JsonObject::new();
         copy_observation_evidence(&report, &mut evidence);
@@ -5644,7 +5716,7 @@ mod tests {
         assert_eq!(evidence["dispatched"], json!(false));
         assert_eq!(evidence["verified"], json!(false));
 
-        let (matched, report) = frame_condition_observation(&baseline, &current, 0.5, 16, None);
+        let (matched, report) = frames.compare(&current, 0.5, 16, None);
         assert!(matched);
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
@@ -5658,7 +5730,7 @@ mod tests {
         assert_eq!(summary["evidence"]["conditionVerified"], json!(true));
         assert_eq!(summary["evidence"]["verified"], json!(false));
 
-        let (matched, report) = frame_condition_observation(&baseline, &current, 0.5, 17, None);
+        let (matched, report) = frames.compare(&current, 0.5, 17, None);
         assert!(!matched);
         assert_eq!(report["visualChangeObserved"], json!(false));
         assert_eq!(report["diff"]["changedPixels"], json!(0));
@@ -5683,7 +5755,8 @@ mod tests {
         let mut current = baseline.clone();
         current.width = 2;
         current.rgba = vec![255; 8];
-        let (changed, report) = frame_condition_observation(&baseline, &current, 0.01, 16, None);
+        let mut frames = FrameWait::new(&baseline);
+        let (changed, report) = frames.compare(&current, 0.01, 16, None);
         assert!(changed);
         assert_eq!(report["resized"], json!(true));
         assert_eq!(report["visualChangeObservedDuringWait"], json!(true));
@@ -5711,7 +5784,7 @@ mod tests {
         assert_eq!(report["captureFrameDimensions"], report["afterCapture"]["captureFrameDimensions"]);
         assert_eq!(report["captureFrameByteCount"], report["afterCapture"]["captureFrameByteCount"]);
 
-        let (changed, unchanged) = frame_condition_observation(&baseline, &baseline, 0.01, 16, None);
+        let (changed, unchanged) = frames.compare(&baseline, 0.01, 16, None);
         assert!(!changed);
         assert_eq!(unchanged["diff"]["changedRatio"], json!(0.0));
         assert_eq!(unchanged["verified"], json!(false));
