@@ -198,6 +198,7 @@ fn attach_progress(evidence: &mut JsonObject, progress: Option<&Progress>) {
 struct ReplyReader {
     header: Vec<u8>,
     envelope: Option<Envelope>,
+    identity_mismatch: Option<&'static str>,
     progress: Option<Progress>,
     pixels: Vec<u8>,
     expected_bytes: usize,
@@ -217,6 +218,7 @@ impl ReplyReader {
         Self {
             header: Vec::new(),
             envelope: None,
+            identity_mismatch: None,
             progress: None,
             pixels: Vec::new(),
             expected_bytes: 0,
@@ -249,20 +251,28 @@ impl ReplyReader {
             })?;
             self.header.clear();
             bytes = &bytes[end + 1..];
-            if envelope.version != crate::SERVER_VERSION
-                || envelope.worker_process != self.worker_process
-                || envelope.target_process != self.target.process
-                || envelope.target_thread != self.target.thread
-                || envelope.target_window != self.target.hwnd
-                || envelope
-                    .desktop
-                    .get("expectedDesktopName")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(self.expected_desktop.as_str())
+            let mismatch = if envelope.version != crate::SERVER_VERSION {
+                Some("version")
+            } else if envelope.worker_process != self.worker_process {
+                Some("workerProcess")
+            } else if envelope.target_process != self.target.process {
+                Some("targetProcess")
+            } else if envelope.target_thread != self.target.thread {
+                Some("targetThread")
+            } else if envelope.target_window != self.target.hwnd {
+                Some("targetWindow")
+            } else if envelope.desktop.get("expectedDesktopName").and_then(serde_json::Value::as_str)
+                != Some(self.expected_desktop.as_str())
             {
+                Some("expectedDesktopName")
+            } else {
+                None
+            };
+            if let Some(field) = mismatch {
+                self.identity_mismatch = Some(field);
                 return Err(failure(
                     "print_window_worker_identity_mismatch",
-                    "Worker reply version or identity does not match the request.",
+                    format!("PrintWindow worker reply does not match the requested {field}."),
                 ));
             }
             if let Reply::Progress { progress } = &envelope.reply {
@@ -761,6 +771,9 @@ impl CaptureChild {
             }
             let pushed = reader.push(&self.io.buffer[..completed.bytes]);
             attach_progress(&mut self.evidence, reader.progress.as_ref());
+            if let Some(field) = reader.identity_mismatch {
+                self.evidence.insert("replyIdentityMismatch".to_string(), json!(field));
+            }
             self.evidence.insert(
                 "workerReplyReceived".to_string(),
                 json!(reader.envelope.is_some()),
@@ -1933,7 +1946,9 @@ mod tests {
 
     #[test]
     fn worker_reply_requires_version_process_thread_window_and_desktop_identity() {
-        for index in 0..6 {
+        for (index, field) in [
+            "version", "workerProcess", "targetProcess", "targetThread", "targetWindow", "expectedDesktopName",
+        ].into_iter().enumerate() {
             let mut reply = envelope(target(), 43);
             match index {
                 0 => reply.version = "0.0.0".to_string(),
@@ -1954,6 +1969,7 @@ mod tests {
                 error.payload["degradedReason"],
                 json!("print_window_worker_identity_mismatch")
             );
+            assert_eq!(reader.identity_mismatch, Some(field));
             assert_eq!(reader.produced(), None);
         }
     }
@@ -2268,6 +2284,7 @@ mod tests {
         }
         if matches!(mode.as_str(),
             "progress_then_stall" | "progress_then_exit" | "progress_then_short_header" | "progress_error_reply"
+                | "progress_version_mismatch"
         ) {
             // A wire-only boundary; this process never queries or captures the target.
             let mut reply = progress_envelope(1, 0);
@@ -2277,6 +2294,12 @@ mod tests {
             reply.target_thread = target.thread;
             for key in ["expectedDesktopName", "threadDesktopName"] {
                 reply.desktop.insert(key.to_string(), json!(std::env::var(DESKTOP_ENV).unwrap()));
+            }
+            if mode == "progress_version_mismatch" {
+                reply.version = "0.0.0".to_string();
+                reply.target_thread += 1;
+                write_reply(&mut pipe, reply, &[]).unwrap();
+                return;
             }
             write_reply(&mut pipe, reply, &[]).unwrap();
             if mode == "progress_then_exit" {
@@ -2438,6 +2461,27 @@ mod tests {
         assert_eq!(error.payload["captureFrameReadbackCompleted"], json!(false));
         assert_eq!(error.payload["captureOutputDelivered"], json!(false));
         assert!(WORKER.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn worker_progress_version_mismatch_reports_first_field_without_accepting_a_frame() {
+        let error = capture_using(
+            target(), FrameByteBudget::default(),
+            |pipe, target, _, desktop| transport_command(pipe, target, "progress_version_mismatch", desktop),
+        ).unwrap_err();
+        assert_eq!(error.payload["degradedReason"], "print_window_worker_identity_mismatch");
+        assert_eq!(error.payload["captureOutputDelivered"], false);
+        assert_eq!(error.payload["dispatched"], false);
+        assert_eq!(error.payload["verified"], false);
+        let worker = &error.payload["printWindowWorker"];
+        assert_eq!(worker["replyIdentityMismatch"], "version");
+        assert_eq!(worker["workerProgressCount"], 0);
+        assert_eq!(worker["workerRequestSubmitted"], true);
+        assert_eq!(worker["workerReplyReceived"], false);
+        assert_eq!(worker["workerExitObserved"], true);
+        assert_eq!(worker["ipcHandlesReleased"], true);
+        assert_eq!(worker["cleanupPending"], false);
+        assert_eq!(worker["frameProduced"], serde_json::Value::Null);
     }
 
     #[test]
