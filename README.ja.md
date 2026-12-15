@@ -128,6 +128,9 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | `activeJobProcesses` | `activeJobProcessesBeforeClose` はワーカーの確認後に初めて取得したジョブの稼働プロセス数です。アプリを起動せず準備済みのワーカーの終了を観測した場合、残りの待機時間内にゼロ以外の値を再確認します。`activeJobProcessesBeforeTermination` に判定時の値を記録し、正の場合にジョブの終了を要求します。 |
 | `workerCleanup` | `workerTerminationPreviouslyAcknowledged` は以前のワーカーへの直接終了要求が受理されたかを示します。受理済みなら再送せず、終了を引き続き確認します。`workerTerminationAttempted` と `workerTerminationAcknowledged` は今回の処理のみを示します。直接終了要求はプロセスとジョブの終了要求と合わせて `dispatchPrimitiveAttempts` と `dispatchPrimitiveAcknowledgements` に集計します。受理だけでは終了を確認できません。 |
 | `owned-fixture-desktop-close` | テストの制御側は自身のデスクトップハンドルを閉じた結果を別途記録します。失敗時は `cleanup_retry` を最大 1 回実行し、最初のエラーを保持します。`desktopObjectDestroyed` は `null` のままです。 |
+| `owned-capture-close` | `--capture-close-fixture` はテスト専用のネイティブウィンドウから基準画像を 1 枚だけ要求します。取得の信頼性を確認し、復号した PNG に赤いマーカーを検出した場合のみ `expectedMarkerVerified` が真になります。基準画像の `visualChangeObserved` は `null` のままです。`owned-session-close` は終了処理の結果を別途記録します。 |
+| `wgcCleanup` | WGC は D3D デバイスプールの使用前に対象の寸法とフレームの上限を確認します。この段階で取得を拒否すると `primitiveAttempts` は 0、`apiAcknowledged` は `null` になります。隔離ワーカーは要求ストリームの終端でキャッシュした D3D 参照を解放します。プロセスの終了は `workerExitObserved` で別途確認します。 |
+| `firstFailedCapture` | 画像の待機テストは、取得できた `wakeTargetIdentityPhase`、`zOrderLowered`、`wakeZOrderAboveShell`、`wakeZOrderBoundary`、`wakeSettledZOrder`、`sessionObservationReason` を保持します。ウィンドウの復元や重なり順の確認だけでは、画像の取得やカーソル位置の維持を確認できません。 |
 | `workerInitializationVerified` | 初回起動時の `workerRequestCompleted=true` は要求に対応する応答を受け取ったことを示します。初期化の確認に成功すると `true`、拒否または不一致なら `false`、有効な応答がなければ `null` です。`workerInitializationMismatch` に一致しなかった項目名が入ります。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |

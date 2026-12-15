@@ -128,6 +128,9 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | `activeJobProcesses` | `activeJobProcessesBeforeClose` 记录检查工作进程后的首次 Job 活跃数。未启动应用且观察到已就绪工作进程退出时，控制端用剩余等待时间复查非零计数。`activeJobProcessesBeforeTermination` 记录决定是否终止 Job 时的活跃数，大于零才请求终止。 |
 | `workerCleanup` | `workerTerminationPreviouslyAcknowledged` 记录此前直接终止工作进程的调用是否已获应答。已获应答时跳过重复调用，仍检查实际退出。`workerTerminationAttempted` 和 `workerTerminationAcknowledged` 只记录本次关闭。直接终止与进程、Job 终止一起计入 `dispatchPrimitiveAttempts` 和 `dispatchPrimitiveAcknowledgements`。收到应答不能证明已退出。 |
 | `owned-fixture-desktop-close` | 测试控制端单独记录自身的桌面句柄关闭结果。失败时最多执行一次 `cleanup_retry` 并保留首次错误。`desktopObjectDestroyed` 保持 `null`。 |
+| `owned-capture-close` | `--capture-close-fixture` 测试只请求自有原生窗口的一帧基线。仅在捕获可靠且解码后的 PNG 包含红色标记时，`expectedMarkerVerified` 才为真。基线的 `visualChangeObserved` 保持 `null`。`owned-session-close` 单独记录清理结果。 |
+| `wgcCleanup` | WGC 在使用 D3D 设备池前检查目标尺寸和帧预算。这一步拒绝采集时，`primitiveAttempts` 为零，`apiAcknowledged` 为 `null`。隔离工作进程读到请求流结束后释放缓存的 D3D 引用。进程退出另查 `workerExitObserved`。 |
+| `firstFailedCapture` | 视觉等待测试在字段可用时保留 `wakeTargetIdentityPhase`、`zOrderLowered`、`wakeZOrderAboveShell`、`wakeZOrderBoundary`、`wakeSettledZOrder` 和 `sessionObservationReason`。窗口已恢复或层级检查通过，均不能单独证明已捕获画面或光标未变。 |
 | `workerInitializationVerified` | 首次启动时，`workerRequestCompleted=true` 表示收到了匹配的回复。初始化检查通过时本字段为 `true`，被拒绝或检查失败时为 `false`，缺少有效回复时为 `null`。`workerInitializationMismatch` 标出不匹配的字段。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
