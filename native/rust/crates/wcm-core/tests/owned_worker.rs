@@ -246,12 +246,14 @@ mod windows_test {
             "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "visualChangeObserved",
             "verified", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
             "cleanupAttempted", "cleanupPending", "closed", "alreadyClosed", "processCleanupVerified",
-            "activeJobProcesses", "desktopHandleClosed", "workerProcessAlive", "workerProcessHandleRetained",
+            "activeJobProcessesBeforeClose", "activeJobProcessesBeforeTermination", "activeJobProcesses",
+            "desktopHandleClosed", "workerProcessAlive", "workerProcessHandleRetained",
         ] {
             record[key] = parent[key].clone();
         }
         for key in [
-            "workerStopAttempted", "workerTerminationAcknowledged", "workerExitObserved",
+            "workerStopAttempted", "workerTerminationAttempted", "workerTerminationAcknowledged",
+            "workerTerminationPreviouslyAcknowledged", "workerExitObservedBeforeJobCleanup", "workerExitObserved",
             "workerExitCode", "workerIoReleased", "workerRequestThreadReleased", "workerStderrThreadReleased",
             "workerRequestThreadPanicked", "workerStderrThreadPanicked",
         ] {
@@ -319,7 +321,9 @@ mod windows_test {
             "action":"close", "sessionId":"fixture-only", "cleanupPending":true,
             "processCleanupVerified":true, "workerProcessHandleRetained":true,
             "dispatched":true, "visualChangeObserved":null, "verified":false,
-            "workerCleanup":{"workerExitObserved":true, "workerIoReleased":false,
+            "workerCleanup":{"workerTerminationAttempted":false, "workerTerminationAcknowledged":false,
+                "workerTerminationPreviouslyAcknowledged":true, "workerExitObservedBeforeJobCleanup":false,
+                "workerExitObserved":true, "workerIoReleased":false,
                 "workerRequestThreadReleased":true, "workerStderrThreadReleased":false,
                 "workerRequestThreadPanicked":false, "workerStderrThreadPanicked":null,
                 "workerStderrPreview":"fixture-only"},
@@ -329,6 +333,10 @@ mod windows_test {
         let receipt = close_receipt(&failed, "initial", before, after);
         assert_eq!(receipt["fixtureUnwinding"], false);
         assert_eq!(receipt["errorCode"], "timeout");
+        assert_eq!(receipt["workerCleanup"]["workerTerminationAttempted"], false);
+        assert_eq!(receipt["workerCleanup"]["workerTerminationAcknowledged"], false);
+        assert_eq!(receipt["workerCleanup"]["workerTerminationPreviouslyAcknowledged"], true);
+        assert_eq!(receipt["workerCleanup"]["workerExitObservedBeforeJobCleanup"], false);
         assert_eq!(receipt["workerCleanup"]["workerRequestThreadReleased"], true);
         assert_eq!(receipt["workerCleanup"]["workerStderrThreadReleased"], false);
         assert_eq!(receipt["workerCleanup"].get("workerStderrThreadPanicked"), Some(&Value::Null));
@@ -340,11 +348,34 @@ mod windows_test {
         assert!(!receipt.to_string().contains("fixture-only"));
         assert!(pending_close_retry(&failed, "fixture-only"));
         assert!(!pending_close_retry(&failed, "other"));
-        struct DesktopProbe<'a>(&'a RefCell<Vec<&'static str>>);
+        let mut desktop_reports = Vec::new();
+        close_fixture_desktop(|| Ok(()), |record| desktop_reports.push(record)).unwrap();
+        assert_eq!(desktop_reports, [json!({
+            "attempt":"initial", "fixtureUnwinding":false, "closeDesktopAttempted":true,
+            "desktopHandleClosed":true, "errorHresult":null, "desktopObjectDestroyed":null,
+        })]);
+        for retry in [Ok(()), Err(-2)] {
+            desktop_reports.clear();
+            let mut outcomes = [Err(-1), retry].into_iter();
+            let first = close_fixture_desktop(|| outcomes.next().unwrap(), |record| desktop_reports.push(record));
+            assert_eq!(first, Err(-1));
+            assert_eq!(desktop_reports.len(), 2);
+            assert_eq!(desktop_reports[0]["attempt"], "initial");
+            assert_eq!(desktop_reports[0]["desktopHandleClosed"], false);
+            assert_eq!(desktop_reports[0]["errorHresult"], -1);
+            assert_eq!(desktop_reports[1]["attempt"], "cleanup_retry");
+            assert_eq!(desktop_reports[1]["desktopHandleClosed"], retry.is_ok());
+            assert_eq!(desktop_reports[1]["errorHresult"], json!(retry.err()));
+        }
+        struct DesktopProbe<'a>(&'a RefCell<Vec<&'static str>>, &'a RefCell<Vec<Value>>);
         impl Drop for DesktopProbe<'_> {
-            fn drop(&mut self) { self.0.borrow_mut().push("desktop"); }
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("desktop");
+                let _ = close_fixture_desktop(|| Err(-3), |record| self.1.borrow_mut().push(record));
+            }
         }
         let events = RefCell::new(Vec::new());
+        let unwind_reports = RefCell::new(Vec::new());
         let first = RefCell::new(Value::Null);
         let original = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = SessionCloseGuard(Some(|| {
@@ -355,12 +386,20 @@ mod windows_test {
                 first.replace(close_receipt(&result, "initial", before, after));
                 result
             }));
-            let _desktop = DesktopProbe(&events);
+            let _desktop = DesktopProbe(&events, &unwind_reports);
             // Exercise real unwinding without invoking the process-wide panic hook.
             std::panic::resume_unwind(Box::new("original fixture failure"));
         })).unwrap_err();
         assert_eq!(original.downcast_ref::<&str>(), Some(&"original fixture failure"));
         assert_eq!(events.take(), ["desktop", "initial", "cleanup_retry"]);
+        let unwind_reports = unwind_reports.take();
+        assert_eq!(unwind_reports.len(), 2);
+        for record in unwind_reports {
+            assert_eq!(record["fixtureUnwinding"], true);
+            assert_eq!(record["errorHresult"], -3);
+            assert_eq!(record["desktopHandleClosed"], false);
+            assert_eq!(record.get("desktopObjectDestroyed"), Some(&Value::Null));
+        }
         let mut expected = receipt;
         expected["fixtureUnwinding"] = json!(true);
         assert_eq!(first.take(), expected);
@@ -1193,6 +1232,27 @@ mod windows_test {
         }));
     }
 
+    // A successful CloseDesktop acknowledges this controller's handle only.
+    fn close_fixture_desktop(
+        mut close: impl FnMut() -> Result<(), i32>,
+        mut report: impl FnMut(Value),
+    ) -> Result<(), i32> {
+        let mut attempt = |name: &str| {
+            let result = close();
+            report(json!({
+                "attempt":name, "fixtureUnwinding":thread::panicking(),
+                "closeDesktopAttempted":true, "desktopHandleClosed":result.is_ok(),
+                "errorHresult":result.err(), "desktopObjectDestroyed":null,
+            }));
+            result
+        };
+        let first = attempt("initial");
+        if first.is_err() {
+            let _ = attempt("cleanup_retry");
+        }
+        first
+    }
+
     struct FixtureDesktop(HDESK);
 
     impl FixtureDesktop {
@@ -1262,9 +1322,20 @@ mod windows_test {
             )
         }
 
+        fn release(&mut self) -> Result<(), i32> {
+            // Disarm Drop before reporting or asserting the first API result.
+            let handle = std::mem::take(&mut self.0);
+            close_fixture_desktop(
+                || unsafe { CloseDesktop(handle) }.map_err(|error| error.code().0),
+                |receipt| {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "owned-fixture-desktop-close={receipt}");
+                },
+            )
+        }
+
         fn close(mut self) {
-            unsafe { CloseDesktop(self.0) }.unwrap();
-            self.0 = HDESK::default();
+            self.release().expect("initial fixture CloseDesktop failed (HRESULT)");
         }
 
         fn child(&self, parent: HWND, expected_pid: u32, id: i32) -> HWND {
@@ -1420,7 +1491,7 @@ mod windows_test {
     impl Drop for FixtureDesktop {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
-                let _ = unsafe { CloseDesktop(self.0) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.release()));
             }
         }
     }
@@ -1534,7 +1605,13 @@ mod windows_test {
         assert_eq!(closed["data"]["processCleanupVerified"], true);
         let cleanup = &closed["data"]["workerCleanup"];
         assert_eq!(cleanup["workerExitObserved"], true);
+        assert_eq!(cleanup["workerExitObservedBeforeJobCleanup"], true);
+        assert_eq!(cleanup["workerExitCode"], 0);
+        assert_eq!(cleanup["workerTerminationAttempted"], false);
         assert_eq!(cleanup["workerIoReleased"], true);
+        assert_eq!(closed["data"]["activeJobProcessesBeforeTermination"], 0);
+        assert_eq!(closed["data"]["dispatched"], false);
+        assert_eq!(closed["data"]["dispatchPrimitiveAttempts"], 0);
         for result in [&created, &started, &inspected, &closed] {
             let stage = &result["data"];
             assert_eq!(stage["systemInputDispatched"], false);
@@ -1552,6 +1629,11 @@ mod windows_test {
         println!("{}", json!({
             "workerInitializationVerified":data["workerInitializationVerified"],
             "workerExitObserved":cleanup["workerExitObserved"], "workerIoReleased":cleanup["workerIoReleased"],
+            "workerExitObservedBeforeJobCleanup":cleanup["workerExitObservedBeforeJobCleanup"],
+            "workerExitCode":cleanup["workerExitCode"],
+            "workerTerminationAttempted":cleanup["workerTerminationAttempted"],
+            "closeDispatched":closed["data"]["dispatched"],
+            "closeDispatchPrimitiveAttempts":closed["data"]["dispatchPrimitiveAttempts"],
             "launchCount":inspected["data"]["launchCount"], "verified":data["verified"],
             "visualChangeObserved":data["visualChangeObserved"], "closed":closed["data"]["closed"],
         }));
@@ -1865,8 +1947,9 @@ mod windows_test {
     fn close_semantic_fixture(
         runtime: &Runtime, id: &str, desktop: FixtureDesktop, before: SessionEndpoint,
     ) -> (Option<bool>, Option<bool>) {
+        let session = owned_session_guard(runtime, id);
         desktop.close();
-        let closed = owned_session_guard(runtime, id).close();
+        let closed = session.close();
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
         assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
