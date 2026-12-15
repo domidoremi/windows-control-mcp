@@ -2597,7 +2597,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
     screenshot::copy_capture_evidence(source, destination);
     for key in [
         "route", "requestedIndex", "uiaSearchTiming", "searchComplete", "visitedNodes", "maxDepthReached", "truncated",
-        "truncationReason", "providerReadError", "enumerationScope",
+        "truncationReason", "providerReadError", "enumerationScope", "enumerationComplete",
         "beforeCapture", "afterCapture", "visualChangeObserved", "visualChangeObservedDuringWait",
         "resized", "diff", "imageMatch",
         "baselineReset", "baselineResetReason", "previousCaptureRoute", "baselineUnchanged", "discardedReason",
@@ -2647,6 +2647,14 @@ fn evaluate_presence_observation(
     }
 }
 
+fn mark_window_wait_read(payload: &mut JsonObject) {
+    screenshot::mark_capture_not_attempted(payload);
+    for key in ["minimizedWakeAttempted", "minimizedWakeApplied", "dispatched", "verified"] {
+        payload.insert(key.into(), json!(false));
+    }
+    payload.insert("visualChangeObserved".into(), Value::Null);
+}
+
 fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
     let selector_keys = ["windowHandleHash", "titleContains", "className", "processName"];
     let window_validation_err = |input_path: &str, message: &str| {
@@ -2656,14 +2664,9 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
         payload.insert("route".to_string(), json!("none"));
         payload.insert("inputPath".to_string(), json!(input_path));
         payload.insert("degradedReason".to_string(), json!("window_selector_invalid"));
-        screenshot::mark_capture_not_attempted(&mut payload);
-        payload.insert("minimizedWakeAttempted".to_string(), json!(false));
-        payload.insert("minimizedWakeApplied".to_string(), json!(false));
+        mark_window_wait_read(&mut payload);
         payload.insert("observationCompleted".to_string(), json!(false));
         payload.insert("observationStatus".to_string(), json!("unavailable"));
-        payload.insert("dispatched".to_string(), json!(false));
-        payload.insert("verified".to_string(), json!(false));
-        payload.insert("visualChangeObserved".to_string(), Value::Null);
         Err(crate::providers::ProviderError::new(
             "validation_failed",
             message,
@@ -2683,11 +2686,18 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
             );
         }
     }
+    let list = match query.get("windowHandleHash").and_then(Value::as_str) {
+        Some(hash) => window::window_list_by_hash(hash),
+        None => window::window_list(200, true),
+    }.map_err(|mut error| {
+        mark_window_wait_read(&mut error.payload);
+        error
+    })?;
+    match_window_list(query, &list)
+}
+
+fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject, crate::providers::ProviderError> {
     let target_hash = query.get("windowHandleHash").and_then(Value::as_str).map(|hash| hash.trim().to_ascii_lowercase());
-    let list = match &target_hash {
-        Some(hash) => window::window_list_by_hash(hash)?,
-        None => window::window_list(200, true)?,
-    };
     let windows = list.get("windows").and_then(Value::as_array).ok_or_else(||
         crate::providers::ProviderError::unavailable("Window list did not contain an array of windows."))?;
     let title_contains = query
@@ -2695,12 +2705,10 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
         .and_then(Value::as_str)
         .map(|s| s.to_ascii_lowercase());
     let class_name = query.get("className").and_then(Value::as_str);
-    let process_name = query
-        .get("processName")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase());
+    let process_name = query.get("processName").and_then(Value::as_str);
 
     let mut matched = None;
+    let mut process_name_unavailable = false;
     for item in windows {
         let Some(obj) = item.as_object() else {
             continue;
@@ -2729,21 +2737,24 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
         {
             continue;
         }
-        if let Some(ref proc_needle) = process_name {
-            let proc_actual = obj
-                .get("processName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if proc_actual != *proc_needle {
+        if let Some(proc_needle) = process_name {
+            // Win32 reports an empty name when it cannot read the process image.
+            let Some(actual) = obj.get("processName").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                process_name_unavailable = true;
+                continue;
+            };
+            if !actual.eq_ignore_ascii_case(proc_needle) {
                 continue;
             }
         }
         matched = Some(obj.clone());
         break;
     }
-    let complete = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
+    let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
+    let complete = enumerated && !process_name_unavailable;
     let mut payload = JsonObject::new();
+    mark_window_wait_read(&mut payload);
+    payload.insert("enumerationComplete".into(), json!(enumerated));
     for key in ["route", "windowHandleHash", "count", "truncated", "enumerationScope"] {
         if let Some(value) = list.get(key) {
             payload.insert(key.to_string(), value.clone());
@@ -2756,10 +2767,14 @@ fn find_matching_window(query: &JsonObject) -> Result<JsonObject, crate::provide
         payload.insert("observationStatus".to_string(), json!("found"));
         Ok(payload)
     } else {
+        if process_name_unavailable {
+            payload.insert("degradedReason".into(), json!("window_process_name_unavailable"));
+        }
         payload.insert("observationStatus".to_string(), json!(if complete { "not_found" } else { "incomplete" }));
         Err(crate::providers::ProviderError::new(
             if complete { "target_not_found" } else { "provider_unavailable" },
             if complete { "No visible top-level window matched the query." }
+                else if process_name_unavailable { "A matching candidate's process name could not be read." }
                 else { "Window enumeration reached its limit before absence could be established." },
             payload,
         ))
@@ -4514,6 +4529,64 @@ mod tests {
             assert!(evaluate_presence_observation("text_absent", Err(error)).is_err());
         }
         assert!(!evaluate_presence_observation("text_absent", Ok(JsonObject::new())).unwrap().0);
+    }
+
+    #[test]
+    fn window_wait_unreadable_process_name_cannot_verify_absence() {
+        let query = json!({"windowHandleHash":"abc", "processName":"editor"});
+        let list = json!({
+            "route":"win32-window-query", "windowHandleHash":"abc", "count":1,
+            "windows":[{"windowHandleHash":"abc", "processName":""}],
+            "truncated":false, "observationCompleted":true, "enumerationScope":"visible_top_level",
+        });
+        let sample = match_window_list(query.as_object().unwrap(), list.as_object().unwrap());
+        let error = evaluate_presence_observation("window_absent", sample).unwrap_err();
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let mut result = runtime.wait_for_provider_failure(&tool, now_ms(), error, 1, Instant::now(), None);
+        assert_eq!(result["error"]["code"], "provider_unavailable");
+        let evidence = result.get_mut("evidence").unwrap().as_object_mut().unwrap();
+        attach_wait_observation(evidence, window::SessionObservation {
+            foreground_preserved: Some(true), cursor_preserved: Some(false),
+        });
+        assert_eq!(evidence["degradedReason"], "window_process_name_unavailable");
+        assert_eq!(evidence["observationStatus"], "incomplete");
+        assert_eq!(evidence["enumerationComplete"], true);
+        assert_eq!(evidence["foregroundPreserved"], true);
+        assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+        for key in ["route", "windowHandleHash", "enumerationScope", "count", "truncated"] {
+            assert_eq!(evidence[key], list[key]);
+        }
+        for key in ["searchComplete", "observationCompleted", "matched", "conditionVerified", "verified",
+            "captureAttempted", "minimizedWakeAttempted", "dispatched", "cursorPreserved", "backgroundSafe"] {
+            assert_eq!(evidence[key], false, "{key}");
+        }
+    }
+
+    #[test]
+    fn window_wait_unreadable_process_name_allows_a_later_match_and_independent_exclusions() {
+        let query = json!({"className":"Editor", "processName":"editor"});
+        let list = json!({"observationCompleted":true, "windows":[
+            {"className":"Editor", "processName":""},
+            {"className":"Editor", "processName":"EDITOR"},
+        ]});
+        let sample = match_window_list(query.as_object().unwrap(), list.as_object().unwrap());
+        let (matched, found) = evaluate_presence_observation("window_present", sample).unwrap();
+        assert!(matched);
+        assert_eq!(found["window"], list["windows"][1]);
+        assert_eq!(found["observationCompleted"], true);
+        assert_eq!(found["enumerationComplete"], true);
+        assert_eq!(found["searchComplete"], false);
+
+        for candidate in [json!({"className":"Other", "processName":""}),
+            json!({"className":"Editor", "processName":"other"})] {
+            let list = json!({"observationCompleted":true, "windows":[candidate]});
+            let sample = match_window_list(query.as_object().unwrap(), list.as_object().unwrap());
+            let (absent, evidence) = evaluate_presence_observation("window_absent", sample).unwrap();
+            assert!(absent);
+            assert_eq!(evidence["searchComplete"], true);
+            assert_eq!(evidence["observationStatus"], "not_found");
+        }
     }
 
     #[test]
