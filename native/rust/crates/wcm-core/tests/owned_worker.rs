@@ -350,6 +350,24 @@ mod windows_test {
     }
 
     pub(super) fn cleanup_receipt_fixture() {
+        let partial = invoke_receipt(&json!({"ok":false,"error":{"code":"timeout"},"evidence":{
+            "sessionId":"fixture-only", "workerRequestSubmitted":true, "workerRequestCompleted":false,
+            "dispatched":null, "dispatchPrimitiveAttempts":1, "dispatchPrimitiveAcknowledgements":0,
+            "visualChangeObserved":null, "verified":false, "cursorPreserved":false,
+            "workerResult":{"title":"fixture-only", "windowStateChanged":true, "pngBase64":"fixture-only"}
+        }}));
+        assert_eq!(partial["errorCode"], "timeout");
+        assert_eq!(partial["workerRequestCompleted"], false);
+        assert_eq!(partial.get("dispatched"), Some(&Value::Null));
+        assert_eq!(partial["dispatchPrimitiveAttempts"], 1);
+        assert_eq!(partial["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(partial["windowStateChanged"], true);
+        assert_eq!(partial["cursorPreserved"], false);
+        assert_eq!(partial["verified"], false);
+        assert_eq!(partial.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(partial.get("expectedTitleObserved"), Some(&Value::Null));
+        assert_eq!(partial.get("expectedMarkerResultVerified"), Some(&Value::Null));
+        assert!(!partial.to_string().contains("fixture-only"));
         let mut failed = json!({"ok":false, "error":{"code":"timeout"}, "evidence":{
             "action":"close", "sessionId":"fixture-only", "cleanupPending":true,
             "processCleanupVerified":true, "workerProcessHandleRetained":true,
@@ -1529,6 +1547,23 @@ mod windows_test {
         result
     }
 
+    fn invoke_receipt(result: &Value) -> Value {
+        let parent = if result["ok"] == true { &result["data"] } else { &result["evidence"] };
+        let mut record = setup_receipt(result);
+        for key in [
+            "workerNativeRoute", "dispatchStage", "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements",
+            "preDispatchWindowIdentityVerified", "postDispatchWindowIdentityVerified", "workerBackgroundSafe",
+        ] {
+            record[key] = parent[key].clone();
+        }
+        for key in ["windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged"] {
+            record[key] = parent["workerResult"][key].clone();
+        }
+        record["expectedTitleObserved"] = Value::Null;
+        record["expectedMarkerResultVerified"] = Value::Null;
+        record
+    }
+
     fn semantic_evidence(result: &Value) -> Value {
         let data = if result["ok"] == json!(true) {
             &result["data"]
@@ -2095,7 +2130,10 @@ mod windows_test {
         assert_eq!(parent["verified"], false);
         assert_eq!(parent.get("visualChangeObserved"), Some(&Value::Null));
         assert_eq!(parent["observationStatus"], "baseline_established");
-        if native["wgcError"] == "GraphicsCaptureItem reported non-positive dimensions" {
+        if let Some(error) = native["wgcError"].as_str().filter(|e| e.starts_with("GraphicsCaptureItem reported non-positive dimensions")) {
+            let (width, height) = error.rsplit_once(": ").unwrap().1.split_once('x').unwrap();
+            let dimensions = (width.parse::<i32>().unwrap(), height.parse::<i32>().unwrap());
+            assert!(dimensions.0 <= 0 || dimensions.1 <= 0);
             assert_eq!(native["wgcCleanup"]["registeredPrimitives"], 0);
             assert_eq!(native["wgcCleanup"].get("apiAcknowledged"), Some(&Value::Null));
         }
@@ -2230,7 +2268,8 @@ mod windows_test {
             }),
         );
         let target = &found["data"]["workerResult"]["target"];
-        let invoked = good(
+        let invoke_before = SessionEndpoint::capture();
+        let invoked = call(
             &runtime,
             json!({
                 "action":"interact","sessionId":id,"windowHandleHash":hash,
@@ -2239,6 +2278,12 @@ mod windows_test {
                 }
             }),
         );
+        let invoke_after = SessionEndpoint::capture();
+        let mut receipt = invoke_receipt(&invoked);
+        receipt["fixtureForegroundPreserved"] = json!(invoke_before.foreground.zip(invoke_after.foreground).map(|(a,b)| a == b));
+        receipt["fixtureCursorPreserved"] = json!(invoke_before.cursor.zip(invoke_after.cursor).map(|(a,b)| a == b));
+        println!("owned-invoke-receipt={receipt}");
+        assert_eq!(invoked["ok"], true, "{receipt}");
         assert_eq!(invoked["data"]["dispatched"], json!(true));
         assert_eq!(invoked["data"]["verified"], json!(false));
         assert_eq!(
@@ -2247,30 +2292,32 @@ mod windows_test {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let inspect = good(&runtime, json!({"action":"inspect","sessionId":id}));
-            if inspect["data"]["windows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|window| {
-                    window["windowHandleHash"] == json!(hash) && window["title"] == json!(CLICKED)
-                })
-            {
+            let inspect = call(&runtime, json!({"action":"inspect","sessionId":id}));
+            let observed = inspect["data"]["windows"].as_array().map(|windows| windows.iter().any(|window| {
+                window["windowHandleHash"] == hash && window["title"] == CLICKED
+            }));
+            if inspect["ok"] != true || observed != Some(false) || Instant::now() >= deadline {
+                receipt["expectedTitleObserved"] = json!(observed);
+                receipt["titleReadback"] = setup_receipt(&inspect);
+                println!("owned-invoke-title={receipt}");
+                assert_eq!(inspect["ok"], true, "{receipt}");
+                assert_eq!(observed, Some(true), "Expected owned fixture title was not independently observed.");
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "Expected owned fixture title was not independently observed."
-            );
             thread::sleep(Duration::from_millis(20));
         }
         desktop.prepare_frame(hwnd);
-        let second = good(
+        let second = call(
             &runtime,
             json!({
                 "action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true
             }),
         );
+        let mut readback = setup_receipt(&second);
+        readback["expectedTitleObserved"] = receipt["expectedTitleObserved"].clone();
+        readback["expectedMarkerResultVerified"] = Value::Null;
+        println!("owned-invoke-capture={readback}");
+        assert_eq!(second["ok"], true, "{readback}");
         assert_eq!(
             second["data"]["workerResult"]["visualChangeObserved"],
             json!(true)
@@ -2292,6 +2339,10 @@ mod windows_test {
             .iter()
             .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
             .count();
+        readback["expectedMarkerResultVerified"] = json!(red > 32 && green > 32);
+        readback["redMarkerPixelsBefore"] = json!(red);
+        readback["greenMarkerPixelsAfter"] = json!(green);
+        println!("owned-invoke-marker={readback}");
         assert!(
             red > 32 && green > 32,
             "Expected marker pixels did not change: red={red}, green={green}"
@@ -3195,7 +3246,8 @@ mod windows_test {
                 "workerDesktopVerified":started["data"]["workerDesktopVerified"],
                 "processResumeAcknowledged":launched["data"]["processResumeAcknowledged"],
                 "interactionDispatched":invoked["data"]["dispatched"],"providerVerified":invoked["data"]["verified"],
-                "expectedTitleObserved":true,"expectedMarkerResultVerified":true,
+                "expectedTitleObserved":receipt["expectedTitleObserved"],
+                "expectedMarkerResultVerified":readback["expectedMarkerResultVerified"],
                 "redMarkerPixels":red,"greenMarkerPixels":green,
                 "captureRoute":second["data"]["workerNativeRoute"],
                 "captureFrameByteBudget":second["data"]["workerResult"]["captureFrameByteBudget"],
