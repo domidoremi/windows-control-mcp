@@ -578,11 +578,9 @@ impl Runtime {
     }
 
     pub(super) fn action_click(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        self.observe_legacy_action(args, || self.action_click_dispatch(tool, started_at, args))
-    }
-
-    fn action_click_dispatch(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        self.action_click_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+        self.observe_legacy_action(args, |target| {
+            self.action_click_dispatch_with_uia(tool, started_at, args, target, &LegacySemanticUiaOps::live())
+        })
     }
 
     fn action_click_dispatch_with_uia(
@@ -590,6 +588,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
+        target: Option<&JsonObject>,
         uia_ops: &LegacySemanticUiaOps<'_>,
     ) -> JsonObject {
         let target_id = match parse_legacy_target_id(args, tool.name) {
@@ -600,12 +599,12 @@ impl Runtime {
             Ok(ms) => ms,
             Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
         };
-        let Some(target) = self.get_target(target_id) else {
+        let Some(target) = target else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
         let route = target.get("route").and_then(Value::as_str).unwrap_or("");
         if route == "dom" {
-            return match dom::dom_action(&target, "click", None, None, 1) {
+            return match dom::dom_action(target, "click", None, None, 1) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
@@ -616,7 +615,7 @@ impl Runtime {
             };
         }
         if route == "maa" {
-            return match maa::native_maa_click(&target) {
+            return match maa::native_maa_click(target) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("maa"));
@@ -627,7 +626,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match (uia_ops.invoke)(&target, timeout_ms) {
+            return match (uia_ops.invoke)(target, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -671,16 +670,9 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        self.observe_legacy_action(args, || self.action_scroll_dispatch(tool, started_at, args))
-    }
-
-    fn action_scroll_dispatch(
-        &self,
-        tool: &ToolDefinition,
-        started_at: i64,
-        args: &JsonObject,
-    ) -> JsonObject {
-        self.action_scroll_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+        self.observe_legacy_action(args, |target| {
+            self.action_scroll_dispatch_with_uia(tool, started_at, args, target, &LegacySemanticUiaOps::live())
+        })
     }
 
     fn action_scroll_dispatch_with_uia(
@@ -688,6 +680,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
+        target: Option<&JsonObject>,
         uia_ops: &LegacySemanticUiaOps<'_>,
     ) -> JsonObject {
         let target_id = match parse_legacy_target_id(args, tool.name) {
@@ -725,12 +718,12 @@ impl Runtime {
             Ok(ms) => ms,
             Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
         };
-        let Some(target) = self.get_target(target_id) else {
+        let Some(target) = target else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
         let route = target.get("route").and_then(Value::as_str).unwrap_or("");
         if route == "dom" {
-            return match dom::dom_action(&target, "scroll", None, Some(direction), amount) {
+            return match dom::dom_action(target, "scroll", None, Some(direction), amount) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
@@ -741,7 +734,7 @@ impl Runtime {
             };
         }
         if route == "maa" {
-            return match maa::native_maa_scroll(&target, direction, amount) {
+            return match maa::native_maa_scroll(target, direction, amount) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("maa"));
@@ -752,7 +745,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match (uia_ops.scroll)(&target, direction, amount, timeout_ms) {
+            return match (uia_ops.scroll)(target, direction, amount, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -795,16 +788,9 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        self.observe_legacy_action(args, || self.action_set_value_dispatch(tool, started_at, args))
-    }
-
-    fn action_set_value_dispatch(
-        &self,
-        tool: &ToolDefinition,
-        started_at: i64,
-        args: &JsonObject,
-    ) -> JsonObject {
-        self.action_set_value_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+        self.observe_legacy_action(args, |target| {
+            self.action_set_value_dispatch_with_uia(tool, started_at, args, target, &LegacySemanticUiaOps::live())
+        })
     }
 
     fn action_set_value_dispatch_with_uia(
@@ -812,6 +798,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
+        target: Option<&JsonObject>,
         uia_ops: &LegacySemanticUiaOps<'_>,
     ) -> JsonObject {
         let target_id = match parse_legacy_target_id(args, tool.name) {
@@ -830,12 +817,12 @@ impl Runtime {
             Ok(ms) => ms,
             Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
         };
-        let Some(target) = self.get_target(target_id) else {
+        let Some(target) = target else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
         let route = target.get("route").and_then(Value::as_str).unwrap_or("");
         if route == "dom" {
-            return match dom::dom_action(&target, "setValue", Some(value), None, 1) {
+            return match dom::dom_action(target, "setValue", Some(value), None, 1) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
@@ -846,7 +833,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match (uia_ops.set_value)(&target, value, timeout_ms) {
+            return match (uia_ops.set_value)(target, value, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -889,16 +876,9 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        self.observe_legacy_action(args, || self.action_select_dispatch(tool, started_at, args))
-    }
-
-    fn action_select_dispatch(
-        &self,
-        tool: &ToolDefinition,
-        started_at: i64,
-        args: &JsonObject,
-    ) -> JsonObject {
-        self.action_select_dispatch_with_uia(tool, started_at, args, &LegacySemanticUiaOps::live())
+        self.observe_legacy_action(args, |target| {
+            self.action_select_dispatch_with_uia(tool, started_at, args, target, &LegacySemanticUiaOps::live())
+        })
     }
 
     fn action_select_dispatch_with_uia(
@@ -906,6 +886,7 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         args: &JsonObject,
+        target: Option<&JsonObject>,
         uia_ops: &LegacySemanticUiaOps<'_>,
     ) -> JsonObject {
         let target_id = match parse_legacy_target_id(args, tool.name) {
@@ -924,12 +905,12 @@ impl Runtime {
             Ok(ms) => ms,
             Err((path, msg)) => return self.legacy_action_validation_failure(tool, started_at, path, &msg),
         };
-        let Some(target) = self.get_target(target_id) else {
+        let Some(target) = target else {
             return self.missing_target_failure(tool, started_at, target_id);
         };
         let route = target.get("route").and_then(Value::as_str).unwrap_or("");
         if route == "dom" {
-            return match dom::dom_action(&target, "select", Some(value), None, 1) {
+            return match dom::dom_action(target, "select", Some(value), None, 1) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("dom"));
@@ -940,7 +921,7 @@ impl Runtime {
             };
         }
         if route == "uia" {
-            return match (uia_ops.select)(&target, value, timeout_ms) {
+            return match (uia_ops.select)(target, value, timeout_ms) {
                 Ok(payload) => {
                     let mut ev = JsonObject::new();
                     ev.insert("provider".to_string(), json!("windows-rust"));
@@ -977,16 +958,21 @@ impl Runtime {
         )
     }
 
+    fn interaction_target(&self, args: &JsonObject) -> Option<JsonObject> {
+        args.get("targetId").and_then(Value::as_str).map(str::trim)
+            .filter(|id| !id.is_empty()).and_then(|id| self.get_target(id))
+    }
+
     fn observe_legacy_action(
         &self,
         args: &JsonObject,
-        dispatch: impl FnOnce() -> JsonObject,
+        dispatch: impl FnOnce(Option<&JsonObject>) -> JsonObject,
     ) -> JsonObject {
-        let target = args.get("targetId").and_then(Value::as_str).and_then(|id| self.get_target(id));
-        let hash = target.as_ref().and_then(|t| t.get("windowHandleHash")).and_then(Value::as_str);
         let before = window::SessionSnapshot::capture();
+        let target = self.interaction_target(args);
+        let hash = target.as_ref().and_then(interaction_window_hash);
         let minimized_before = minimized_state(hash);
-        let result = dispatch();
+        let result = dispatch(target.as_ref());
         let minimized_after = minimized_state(hash);
         let after = window::SessionSnapshot::capture();
         finish_legacy_action_observation(result, before, after, minimized_before, minimized_after)
@@ -1011,8 +997,7 @@ impl Runtime {
     ) -> JsonObject {
         let before_session = window::SessionSnapshot::capture();
         // Resolve once so session samples and dispatch refer to the same cached target.
-        let target = args.get("targetId").and_then(Value::as_str).map(str::trim)
-            .filter(|id| !id.is_empty()).and_then(|id| self.get_target(id));
+        let target = self.interaction_target(args);
         let explicit = interaction_window_hash(args);
         let cached = target.as_ref().and_then(interaction_window_hash);
         let dom = target.as_ref().and_then(|t| t.get("route")).and_then(Value::as_str) == Some("dom");
@@ -3084,6 +3069,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_actions_dispatch_the_observed_target_even_if_the_cache_entry_is_replaced() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let args = json!({"targetId":"  edit\t", "value":"fixture", "direction":"up"});
+        let args = args.as_object().unwrap();
+        let check = |target: &JsonObject| -> Result<JsonObject, ProviderError> {
+            assert_eq!(target["windowHandleHash"], "synthetic-original");
+            Ok(json!({"route":"uia-semantic", "dispatched":true, "verified":false})
+                .as_object().unwrap().clone())
+        };
+        let ops = LegacySemanticUiaOps {
+            invoke: &|target, _| check(target),
+            scroll: &|target, _, _, _| check(target),
+            set_value: &|target, _, _| check(target),
+            select: &|target, _, _| check(target),
+        };
+        for name in ["action.click", "action.scroll", "action.setValue", "action.select"] {
+            let tool = crate::catalog::tool_by_name(name).unwrap();
+            let start = crate::result::now_ms();
+            runtime.set_target("edit", json!({"route":"uia", "windowHandleHash":"synthetic-original"})
+                .as_object().unwrap().clone());
+            let result = runtime.observe_legacy_action(args, |target| {
+                runtime.set_target("edit", json!({"route":"uia", "windowHandleHash":"synthetic-replacement"})
+                    .as_object().unwrap().clone());
+                match name {
+                    "action.click" => runtime.action_click_dispatch_with_uia(&tool, start, args, target, &ops),
+                    "action.scroll" => runtime.action_scroll_dispatch_with_uia(&tool, start, args, target, &ops),
+                    "action.setValue" => runtime.action_set_value_dispatch_with_uia(&tool, start, args, target, &ops),
+                    _ => runtime.action_select_dispatch_with_uia(&tool, start, args, target, &ops),
+                }
+            });
+            assert_eq!(result["ok"], true, "{name}: {result:?}");
+            assert_eq!(result["evidence"]["dispatched"], true);
+            assert_eq!(result["evidence"]["verified"], false);
+            assert_eq!(result["evidence"]["visualChangeObserved"], Value::Null);
+            assert_eq!(runtime.get_target("edit").unwrap()["windowHandleHash"], "synthetic-replacement");
+        }
+    }
+
+    #[test]
     fn legacy_router_failure_reports_no_dispatch_with_session_observations() {
         let mut env = crate::types::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".to_string(), "1".to_string());
@@ -3842,8 +3866,8 @@ mod tests {
         };
         let args = json!({"targetId":"edit", "value":"fixture text"});
         let args = args.as_object().unwrap();
-        let legacy = runtime.observe_legacy_action(args, || runtime.action_set_value_dispatch_with_uia(
-            &crate::catalog::tool_by_name("action.setValue").unwrap(), crate::result::now_ms(), args,
+        let legacy = runtime.observe_legacy_action(args, |target| runtime.action_set_value_dispatch_with_uia(
+            &crate::catalog::tool_by_name("action.setValue").unwrap(), crate::result::now_ms(), args, target,
             &LegacySemanticUiaOps { set_value: &write, ..LegacySemanticUiaOps::live() },
         ));
         let interact = runtime.action_interact_dispatch_with_uia(
@@ -4186,10 +4210,12 @@ mod tests {
             select: &select,
         };
 
+        let cached = runtime.get_target("semantic-uia");
         let res_click = runtime.action_click_dispatch_with_uia(
             &click_tool,
             crate::result::now_ms(),
             json!({ "targetId": "semantic-uia", "timeoutMs": 50.0 }).as_object().unwrap(),
+            cached.as_ref(),
             &ops,
         );
         assert_eq!(res_click["ok"], json!(true));
@@ -4202,6 +4228,7 @@ mod tests {
             json!({ "targetId": "semantic-uia", "direction": "up", "amount": 7.0, "timeoutMs": 1200.0 })
                 .as_object()
                 .unwrap(),
+            cached.as_ref(),
             &ops,
         );
         assert_eq!(res_scroll["ok"], json!(true));
@@ -4215,6 +4242,7 @@ mod tests {
             json!({ "targetId": "semantic-uia", "value": "", "timeoutMs": 60.0 })
                 .as_object()
                 .unwrap(),
+            cached.as_ref(),
             &ops,
         );
         assert_eq!(res_set["ok"], json!(true));
@@ -4227,6 +4255,7 @@ mod tests {
             json!({ "targetId": "semantic-uia", "value": "opt-1", "timeoutMs": 5000.0 })
                 .as_object()
                 .unwrap(),
+            cached.as_ref(),
             &ops,
         );
         assert_eq!(res_select["ok"], json!(true));
