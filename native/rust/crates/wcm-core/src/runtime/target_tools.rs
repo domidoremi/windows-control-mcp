@@ -1259,7 +1259,13 @@ impl Runtime {
             && let Some(t) = target
         {
             let semantic_res = match action {
-                "click" => Some((uia_ops.invoke)(t, timeout_ms)),
+                "click" => match parse_interact_button(action, args) {
+                    Ok(bg_input::MouseButton::Left) => Some((uia_ops.invoke)(t, timeout_ms)),
+                    Ok(_) => None,
+                    Err((path, message)) => return self.action_interact_validation_failure(
+                        tool, started_at, Some(path), &message,
+                    ),
+                },
                 "typeText" => {
                     let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                     if text.is_empty() {
@@ -1400,6 +1406,9 @@ impl Runtime {
                 ev.insert("route".to_string(), json!("uia-semantic"));
                 ev.insert("executionMode".to_string(), json!(execution_mode));
                 ev.insert("degradedReason".to_string(), json!("semantic_action_unsupported"));
+                if action == "click" {
+                    ev.insert("button".to_string(), args["button"].clone());
+                }
                 ev.insert("backgroundSafe".to_string(), json!(true));
                 ev.insert("intrusiveFallbackRequired".to_string(), json!(false));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -1407,7 +1416,11 @@ impl Runtime {
                     tool,
                     started_at,
                     "provider_unavailable",
-                    format!("Semantic UIA route does not support action '{action}' on this target."),
+                    if action == "click" {
+                        "Semantic UIA click supports only the default left button.".to_string()
+                    } else {
+                        format!("Semantic UIA route does not support action '{action}' on this target.")
+                    },
                     "Select an application-specific route; use explicit background messages only for a compatible application and action.",
                     ev,
                     true,
@@ -2023,6 +2036,20 @@ fn interact_field_path(name: &str) -> &'static str {
     }
 }
 
+fn parse_interact_button(action: &str, args: &JsonObject) -> Result<bg_input::MouseButton, (&'static str, String)> {
+    use bg_input::MouseButton;
+    match args.get("button") {
+        None if action == "rightClick" => Ok(MouseButton::Right),
+        None => Ok(MouseButton::Left),
+        Some(value) => match value.as_str().map(|raw| raw.trim().to_ascii_lowercase()).as_deref() {
+            Some("left") => Ok(MouseButton::Left),
+            Some("right") => Ok(MouseButton::Right),
+            Some("middle") => Ok(MouseButton::Middle),
+            _ => Err(("$.button", "action.interact.button must be left, right, or middle.".to_string())),
+        },
+    }
+}
+
 fn parse_interact_integer_arg(
     args: &JsonObject,
     name: &str,
@@ -2119,32 +2146,7 @@ impl<'a> BackgroundAction<'a> {
                 )
             })
         };
-        let button = match args.get("button") {
-            None => {
-                if action == "rightClick" {
-                    bg_input::MouseButton::Right
-                } else {
-                    bg_input::MouseButton::Left
-                }
-            }
-            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-                "left" => bg_input::MouseButton::Left,
-                "right" => bg_input::MouseButton::Right,
-                "middle" => bg_input::MouseButton::Middle,
-                _ => {
-                    return Err((
-                        "$.button",
-                        "action.interact.button must be left, right, or middle.".to_string(),
-                    ));
-                }
-            },
-            Some(_) => {
-                return Err((
-                    "$.button",
-                    "action.interact.button must be left, right, or middle.".to_string(),
-                ));
-            }
-        };
+        let button = parse_interact_button(action, args)?;
         let duration = |default| parse_interact_integer_arg(args, "durationMs", default, 0..=10000)
             .map(|value| value as u64);
         match action {
@@ -2812,6 +2814,51 @@ mod tests {
         assert!(!hint.contains("lower minScore"));
         assert!(runtime.state.read().unwrap().targets.is_empty());
         assert!(!result.contains_key("data"));
+    }
+
+    #[test]
+    fn semantic_click_only_invokes_the_default_button() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("uia-only", json!({"route":"uia"}).as_object().unwrap().clone());
+        let calls = std::cell::Cell::new(0);
+        let invoke = |_: &JsonObject, _: u64| {
+            calls.set(calls.get() + 1);
+            Ok(JsonObject::new())
+        };
+        let ops = UiaSemanticOps { invoke: &invoke, ..UiaSemanticOps::live() };
+        for mode in ["auto", "semantic"] {
+            for button in [Some(json!("right")), Some(json!("middle")), Some(json!("other")),
+                Some(Value::Null), Some(json!(1)), Some(json!("left")), None] {
+                let mut args = json!({"action":"click", "targetId":"uia-only", "executionMode":mode});
+                if let Some(value) = &button {
+                    args["button"] = value.clone();
+                }
+                let mut wake = None;
+                calls.set(0);
+                let result = runtime.action_interact_dispatch_with_uia(
+                    &tool, crate::result::now_ms(), args.as_object().unwrap(), &mut wake, &ops,
+                );
+                let allowed = button.is_none() || button == Some(json!("left"));
+                assert_eq!(calls.get(), i32::from(allowed), "{args}");
+                assert_eq!(result["ok"], allowed, "{args}");
+                assert!(wake.is_none());
+                let ev = &result["evidence"];
+                assert_eq!(ev["dispatched"], allowed);
+                assert_eq!(ev["verified"], false);
+                if allowed { continue; }
+                assert_eq!(ev["fallbackAttempted"], false);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+                if matches!(args["button"].as_str(), Some("right" | "middle")) {
+                    assert_eq!(ev["degradedReason"], "semantic_action_unsupported");
+                    assert_eq!(ev["button"], args["button"]);
+                } else {
+                    assert_eq!(result["error"]["code"], "validation_failed");
+                    assert_eq!(ev["inputPath"], "$.button");
+                }
+            }
+        }
     }
 
     #[test]
