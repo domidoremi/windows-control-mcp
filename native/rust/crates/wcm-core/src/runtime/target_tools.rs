@@ -1033,7 +1033,7 @@ impl Runtime {
                 {
                     payload.insert("verification".to_string(), json!({
                         "method": "frame-diff-observation", "status": "not_performed",
-                        "verified": false, "visualChangeObserved": null,
+                        "observationCompleted": false, "verified": false, "visualChangeObserved": null,
                         "reason": "visual_check_requires_successful_explicit_background_message_dispatch"
                     }));
                 }
@@ -1622,7 +1622,7 @@ impl Runtime {
                     } else if verify_visual && !dispatched {
                         payload.insert("verification".to_string(), json!({
                             "method": "frame-diff-observation", "status": "not_performed",
-                            "verified": false, "visualChangeObserved": null,
+                            "observationCompleted": false, "verified": false, "visualChangeObserved": null,
                             "reason": "action_not_dispatched"
                         }));
                     }
@@ -2468,6 +2468,7 @@ fn failed_visual_observation(stage: &str, err: &crate::providers::ProviderError)
         "method": "frame-diff-observation",
         "status": "unavailable",
         "stage": stage,
+        "observationCompleted": false,
         "verified": false,
         "captureReliable": false,
         "visualChangeObserved": null,
@@ -2482,6 +2483,7 @@ fn skipped_visual_observation(
     json!({
         "method": "frame-diff-observation",
         "status": "not_performed",
+        "observationCompleted": false,
         "reason": match dispatched {
             Some(true) => "provider_failed_after_dispatch",
             Some(false) => "action_dispatch_failed",
@@ -3538,12 +3540,16 @@ mod tests {
     fn failed_visual_observation_retains_provider_diagnostics() {
         let mut error = crate::providers::ProviderError::unavailable("synthetic capture failure");
         error.payload.insert("wgcError".to_string(), json!("synthetic WGC timeout"));
-        let observation = failed_visual_observation("after", &error);
-        assert_eq!(observation["status"], json!("unavailable"));
-        assert_eq!(observation["visualChangeObserved"], Value::Null);
-        assert_eq!(observation["verified"], json!(false));
-        assert_eq!(observation["error"]["message"], json!("synthetic capture failure"));
-        assert_eq!(observation["error"]["evidence"]["wgcError"], json!("synthetic WGC timeout"));
+        for stage in ["before", "after"] {
+            let observation = failed_visual_observation(stage, &error);
+            assert_eq!(observation["stage"], stage);
+            assert_eq!(observation["status"], json!("unavailable"));
+            assert_eq!(observation["observationCompleted"], false);
+            assert_eq!(observation["visualChangeObserved"], Value::Null);
+            assert_eq!(observation["verified"], json!(false));
+            assert_eq!(observation["error"]["message"], json!("synthetic capture failure"));
+            assert_eq!(observation["error"]["evidence"]["wgcError"], json!("synthetic WGC timeout"));
+        }
     }
 
     #[cfg(windows)]
@@ -3557,6 +3563,7 @@ mod tests {
         ] {
             let observation = skipped_visual_observation(&baseline, dispatched);
             assert_eq!(observation["status"], json!("not_performed"));
+            assert_eq!(observation["observationCompleted"], false);
             assert_eq!(observation["reason"], json!(reason));
             assert_eq!(observation["verified"], json!(false));
             assert_eq!(observation["visualChangeObserved"], Value::Null);
@@ -3739,6 +3746,7 @@ mod tests {
                 }
                 if verify {
                     assert_eq!(evidence["verification"]["status"], "not_performed");
+                    assert_eq!(evidence["verification"]["observationCompleted"], false);
                     assert_eq!(evidence["verification"].get("visualChangeObserved"), Some(&Value::Null));
                 } else {
                     assert!(evidence.get("verification").is_none());
