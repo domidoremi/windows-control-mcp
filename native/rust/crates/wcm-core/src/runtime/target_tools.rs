@@ -1349,13 +1349,18 @@ impl Runtime {
                     } else {
                         "right"
                     };
-                    Some((uia_ops.scroll)(t, dir, 3, timeout_ms).map(|mut payload| {
-                        payload.entry("direction".to_string()).or_insert(json!(dir));
-                        payload.entry("amount".to_string()).or_insert(json!(3));
-                        payload.insert("deltaX".to_string(), json!(dx));
-                        payload.insert("deltaY".to_string(), json!(dy));
-                        payload
-                    }))
+                    let steps = 3;
+                    let mut result = (uia_ops.scroll)(t, dir, steps, timeout_ms);
+                    let payload = match &mut result {
+                        Ok(data) => data,
+                        Err(error) => &mut error.payload,
+                    };
+                    payload.entry("direction".to_string()).or_insert(json!(dir));
+                    payload.entry("amount".to_string()).or_insert(json!(steps));
+                    payload.insert("deltaX".to_string(), json!(dx));
+                    payload.insert("deltaY".to_string(), json!(dy));
+                    payload.insert("timeoutMs".to_string(), json!(timeout_ms));
+                    Some(result)
                 }
                 _ => None,
             };
@@ -3847,6 +3852,44 @@ mod tests {
                 assert!(!Value::Object(view).to_string().contains("fixture text"));
             }
         }
+    }
+
+    #[test]
+    fn semantic_scroll_failure_keeps_request_separate_from_partial_readback() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        runtime.set_target("scroll-test", json!({"route":"uia"}).as_object().unwrap().clone());
+        let scroll = |_: &JsonObject, direction: &str, amount: usize, timeout_ms: u64| {
+            assert_eq!((direction, amount, timeout_ms), ("right", 3, 250));
+            Err(ProviderError::new("intrusive_fallback_required", "second step failed", json!({
+                "dispatched":true, "dispatchPrimitiveAttempts":2, "dispatchPrimitiveAcknowledgements":1,
+                "partialDispatchPossible":true, "scrollPercentBefore":20, "scrollPercentAfter":25,
+                "scrollChangeObserved":true, "expectedScrollDirectionObserved":true,
+                "scrollDirectionVerified":false, "visualChangeObserved":null,
+            }).as_object().unwrap().clone()))
+        };
+        let ops = UiaSemanticOps { scroll: &scroll, ..UiaSemanticOps::live() };
+        let args = json!({"action":"scroll", "targetId":"scroll-test", "deltaX":40, "timeoutMs":250});
+        let result = runtime.action_interact_dispatch_with_uia(
+            &tool, crate::result::now_ms(), args.as_object().unwrap(), &mut None, &ops,
+        );
+        assert_eq!(result["error"]["code"], "intrusive_fallback_required");
+        let ev = &result["evidence"];
+        assert_eq!(ev["direction"], "right");
+        assert_eq!(ev["amount"], 3);
+        assert_eq!(ev["deltaX"], 40);
+        assert_eq!(ev["deltaY"], 0);
+        assert_eq!(ev["timeoutMs"], 250);
+        assert_eq!(ev["dispatchPrimitiveAttempts"], 2);
+        assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 1);
+        assert_eq!(ev["dispatched"], true);
+        assert_eq!(ev["partialDispatchPossible"], true);
+        assert_eq!(ev["scrollChangeObserved"], true);
+        assert_eq!(ev["expectedScrollDirectionObserved"], true);
+        assert_eq!(ev["scrollDirectionVerified"], false);
+        assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(ev["verified"], false);
+        assert_eq!(ev["fallbackAttempted"], false);
     }
 
     #[test]
