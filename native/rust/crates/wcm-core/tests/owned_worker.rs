@@ -16,6 +16,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::worker_startup_fixture();
         }
+        Some("--cleanup-receipt-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::cleanup_receipt_fixture();
+        }
         Some("--toggle-readback-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::toggle_readback_fixture();
@@ -212,6 +216,105 @@ mod windows_test {
             stage, started.elapsed().as_millis(), *previous, after,
         ));
         *previous = after;
+    }
+
+    fn close_receipt(
+        result: &Value, attempt: &str, before: SessionEndpoint, after: SessionEndpoint,
+    ) -> Value {
+        let section = if result["ok"] == true { "data" } else { "evidence" };
+        let parent = &result[section];
+        let mut record = json!({
+            "attempt":attempt, "resultOk":result["ok"], "errorCode":result["error"]["code"],
+            "durationMs":result["durationMs"], "responseSection":section,
+            "workerCleanupErrorCode":parent["workerCleanupFailure"]["errorCode"],
+            "workerCleanup":{},
+            "fixtureSessionObservation":{
+                "foregroundBeforeSampled":before.foreground.is_some(),
+                "foregroundAfterSampled":after.foreground.is_some(),
+                "foregroundPreserved":before.foreground.zip(after.foreground).map(|(a,b)| a == b),
+                "cursorBefore":before.cursor, "cursorAfter":after.cursor,
+                "cursorPreserved":before.cursor.zip(after.cursor).map(|(a,b)| a == b),
+                "cursorCoordinateUnits":"physical_pixels",
+                "lastInputTickChanged":before.input_tick.zip(after.input_tick).map(|(a,b)| a != b),
+                "causeEstablished":false, "strictSessionAcceptancePerformed":false,
+            },
+        });
+        // Exclude process/session IDs, captured stderr and unrelated earlier operations.
+        for key in [
+            "requestSubmitted", "requestCompleted", "requestExecutionStarted", "dispatched",
+            "dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements", "visualChangeObserved",
+            "verified", "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+            "cleanupAttempted", "cleanupPending", "closed", "alreadyClosed", "processCleanupVerified",
+            "activeJobProcesses", "desktopHandleClosed", "workerProcessAlive", "workerProcessHandleRetained",
+        ] {
+            record[key] = parent[key].clone();
+        }
+        for key in [
+            "workerStopAttempted", "workerTerminationAcknowledged", "workerExitObserved",
+            "workerExitCode", "workerIoReleased", "workerRequestThreadReleased", "workerStderrThreadReleased",
+            "workerRequestThreadPanicked", "workerStderrThreadPanicked",
+        ] {
+            record["workerCleanup"][key] = parent["workerCleanup"][key].clone();
+        }
+        record
+    }
+
+    fn pending_close_retry(first: &Value, id: &str) -> bool {
+        let evidence = &first["evidence"];
+        first["ok"] == false && evidence["action"] == "close"
+            && evidence["sessionId"] == id && evidence["cleanupPending"] == true
+    }
+
+    fn close_owned_session(runtime: &Runtime, id: &str) -> Value {
+        let close = |attempt: &str| {
+            let before = SessionEndpoint::capture();
+            let result = call(runtime, json!({"action":"close","sessionId":id}));
+            let after = SessionEndpoint::capture();
+            println!("owned-session-close={}", close_receipt(&result, attempt, before, after));
+            result
+        };
+        let first = close("initial");
+        if pending_close_retry(&first, id) {
+            // Only retry pending cleanup. A successful retry cannot pass the original check.
+            close("cleanup_retry");
+        }
+        assert_eq!(first["ok"], true, "initial close failed; see owned-session-close receipts");
+        first
+    }
+
+    pub(super) fn cleanup_receipt_fixture() {
+        let mut failed = json!({"ok":false, "error":{"code":"timeout"}, "evidence":{
+            "action":"close", "sessionId":"fixture-only", "cleanupPending":true,
+            "processCleanupVerified":true, "workerProcessHandleRetained":true,
+            "dispatched":true, "visualChangeObserved":null, "verified":false,
+            "workerCleanup":{"workerExitObserved":true, "workerIoReleased":false,
+                "workerRequestThreadReleased":true, "workerStderrThreadReleased":false,
+                "workerRequestThreadPanicked":false, "workerStderrThreadPanicked":null,
+                "workerStderrPreview":"fixture-only"},
+        }});
+        let before = SessionEndpoint { foreground: Some(1), cursor: Some((2, 3)), input_tick: None };
+        let after = SessionEndpoint { foreground: Some(2), ..Default::default() };
+        let receipt = close_receipt(&failed, "initial", before, after);
+        assert_eq!(receipt["errorCode"], "timeout");
+        assert_eq!(receipt["workerCleanup"]["workerRequestThreadReleased"], true);
+        assert_eq!(receipt["workerCleanup"]["workerStderrThreadReleased"], false);
+        assert_eq!(receipt["workerCleanup"].get("workerStderrThreadPanicked"), Some(&Value::Null));
+        assert_eq!(receipt["fixtureSessionObservation"]["foregroundPreserved"], false);
+        assert_eq!(receipt["fixtureSessionObservation"].get("cursorPreserved"), Some(&Value::Null));
+        assert_eq!(receipt["dispatched"], true);
+        assert_eq!(receipt.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(receipt["verified"], false);
+        assert!(!receipt.to_string().contains("fixture-only"));
+        assert!(pending_close_retry(&failed, "fixture-only"));
+        assert!(!pending_close_retry(&failed, "other"));
+        for (field, value) in [("action", json!("capture")), ("cleanupPending", Value::Null), ("cleanupPending", json!(false))] {
+            let mut rejected = failed.clone();
+            rejected["evidence"][field] = value;
+            assert!(!pending_close_retry(&rejected, "fixture-only"));
+        }
+        failed["ok"] = json!(true);
+        assert!(!pending_close_retry(&failed, "fixture-only"));
+        println!("owned-cleanup-receipt-fixture=synthetic-checks-passed");
     }
 
     fn capture_observation(parent: &Value) -> Value {
@@ -1342,7 +1445,7 @@ mod windows_test {
     pub(super) fn worker_startup_fixture() {
         let (runtime, created, started, id) = start_owned_worker();
         let inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
-        let closed = good(&runtime, json!({"action":"close","sessionId":id}));
+        let closed = close_owned_session(&runtime, &id);
         let data = &started["data"];
         let last = &inspected["data"]["lastOperation"];
         assert_eq!(last["action"], "startWorker");
@@ -1691,7 +1794,7 @@ mod windows_test {
         runtime: &Runtime, id: &str, desktop: FixtureDesktop, before: SessionEndpoint,
     ) -> (Option<bool>, Option<bool>) {
         desktop.close();
-        let closed = good(runtime, json!({"action":"close", "sessionId":id}));
+        let closed = close_owned_session(runtime, id);
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
         assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
@@ -2647,7 +2750,7 @@ mod windows_test {
         record_session_stage("before_cleanup", session_trace_started, &mut session_trace_previous);
         desktop.close();
         record_session_stage("after_fixture_desktop_handle_close", session_trace_started, &mut session_trace_previous);
-        let closed = good(&runtime, json!({"action":"close","sessionId":id}));
+        let closed = close_owned_session(&runtime, &id);
         record_session_stage("after_owned_session_close", session_trace_started, &mut session_trace_previous);
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
