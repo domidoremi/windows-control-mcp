@@ -103,6 +103,8 @@ When saving a window screenshot, the tool checks the window handle, thread and p
 | Browser | Configure a loopback CDP endpoint for DOM targets. Check the page identity and its state after the action. |
 | Custom UI or game | Locate text with WinRT OCR or match a PNG template. Use `executionMode="background"` for window messages only with tested app and action combinations. If unreliable, stop and evaluate an app API or an isolated desktop. |
 
+For a UIA target, `action.interact` with `click` invokes the default control action only when `button` is omitted or set to `left`. In `auto` and `semantic`, `right` and `middle` return `semantic_action_unsupported` without dispatch or fallback.
+
 For UIA scroll, `action.interact` accepts a single nonzero axis. The sign of `deltaX` or `deltaY` selects the direction. `amount` is the planned count of three small steps. Provider failures retain the deltas, `direction`, `amount` and `timeoutMs`. Check `dispatchPrimitiveAcknowledgements` for acknowledged calls. A percentage change alone cannot verify completion or exact distance.
 
 The optional legacy `action.scroll` also retains the requested `direction`, `amount` and `timeoutMs` on UIA provider failure. Read `dispatchPrimitiveAcknowledgements` separately from the planned count.
@@ -126,6 +128,7 @@ Suppose you ask the assistant to click Save. `dispatched=true` means it sent the
 | `pendingReleaseCount` | The number of key or mouse button releases still awaiting dispatch confirmation for window messages or CDP. A positive count sets `backgroundSafe=false`. Check the app before retrying. |
 | `dispatchStage=before_dispatch` | If minimized-window policy blocks a background message or the wake check fails, the dispatch attempt count is zero and `captureAttempted=false`. Check `minimizedWakeApplied` because the window may already be restored. |
 | `verification.reason` | After a successful baseline capture, background messages with `dispatched=null` skip comparison and report `action_dispatch_partial_or_unconfirmed`. Some messages may already be queued. Check the target before retrying. |
+| `interactionPlan` | For parsed isolated interactions, the receipt and `lastOperation` record `operation` and `timeoutMs`. Scroll also records `direction` and planned `units`. The plan excludes text and selectors. Check `dispatchPrimitiveAcknowledgements` and the independent readback separately. |
 | `dispatchStage`, `lastDispatchPrimitive` | Isolated UIA replies and `lastOperation` retain the reported dispatch stage and last attempted method. `partial_or_unconfirmed` can follow a partial action. Inspect the target before retrying. |
 | `route`, `workerNativeRoute` | Isolated replies and `lastOperation` show the request path and the path reported by the worker. If a queued capture, find or interaction gets no valid reply, the worker path, dispatch and visual change are `null`, and `backgroundSafe=false`. Check the target before retrying. |
 | `workerRequestSubmitted` | For isolated captures, searches and actions, the manager receives the request first. `true` means it queued the request for the worker. `false` means it did not. If the manager never replies, the value is `null`. A queued action can still fail. |

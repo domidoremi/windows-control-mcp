@@ -103,6 +103,8 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | 浏览器 | 配置本机回环 CDP 端点后使用 DOM 目标。确认页面身份和操作后的页面状态。 |
 | 自绘应用或游戏 | 用 WinRT OCR 或 PNG 模板定位。仅对已验证的应用和动作显式选 `executionMode="background"` 发送兼容窗口消息。无法可靠执行时停止，评估应用接口或隔离桌面。 |
 
+对 UIA 目标调用 `action.interact` 的 `click` 时，只有省略 `button` 或指定 `left` 才会调用控件的默认操作。`auto` 和 `semantic` 模式下指定 `right` 或 `middle` 会返回 `semantic_action_unsupported`，不派发，也不自动回退。
+
 `action.interact` 通过 UIA 滚动时只接受一个非零轴。`deltaX` 或 `deltaY` 的正负决定方向，`amount` 表示计划执行 3 个小步。提供程序失败时保留原始增量、`direction`、`amount` 和 `timeoutMs`。已确认的调用次数见 `dispatchPrimitiveAcknowledgements`。仅凭百分比变化无法确认全部步骤完成或精确滚动距离。
 
 可选的旧接口 `action.scroll` 在 UIA 提供程序失败时也保留请求的 `direction`、`amount` 和 `timeoutMs`。计划步数与已确认次数 `dispatchPrimitiveAcknowledgements` 分开记录。
@@ -126,6 +128,7 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | `pendingReleaseCount` | 后台窗口消息或 CDP 操作中，尚未确认发送成功的按键或鼠标松开次数。大于零时返回 `backgroundSafe=false`。重试前先检查应用状态。 |
 | `dispatchStage=before_dispatch` | 最小化策略阻止后台消息或唤醒检查失败时，派发尝试次数为零，`captureAttempted=false`。窗口可能已恢复，需查看 `minimizedWakeApplied`。 |
 | `verification.reason` | 后台消息已取得基线帧，派发结果为 `null` 时，跳过比较并返回 `action_dispatch_partial_or_unconfirmed`。部分消息可能已入队，重试前先检查目标。 |
+| `interactionPlan` | 隔离交互请求解析成功后，回执和 `lastOperation` 记录 `operation` 与 `timeoutMs`。滚动还记录 `direction` 和计划步数 `units`。计划不包含文本或选择器。已确认次数 `dispatchPrimitiveAcknowledgements` 和独立读回结果分别核对。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔离 UIA 回执和 `lastOperation` 保留工作进程报告的派发阶段与最后尝试的方法。`partial_or_unconfirmed` 可能已有部分操作生效，重试前应核对目标状态。 |
 | `route`、`workerNativeRoute` | 隔离回执和 `lastOperation` 分别记录请求走的路径和工作进程实际报告的路径。截图、查找或操作请求入队后未收到有效回执时，工作进程路径、派发和画面变化均为 `null`，`backgroundSafe=false`。先检查目标状态，避免重复操作。 |
 | `workerRequestSubmitted` | 隔离截图、查找和操作分两步排队。管理器先接收请求，再转给工作进程。`false` 表示未转交，`true` 表示已进入工作进程的发送队列。管理器未回复时返回 `null`。入队不保证操作生效。 |

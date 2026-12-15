@@ -545,7 +545,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "button": {
                         "type": "string",
                         "enum": ["left", "right", "middle"],
-                        "default": "left"
+                        "default": "left",
+                        "description": "For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback."
                     },
                     "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
@@ -686,7 +687,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 }, "additionalProperties": false },
                 "text": { "type": "string" },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
-                "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "UIA small scroll steps. scrollDirectionVerified covers only the observed direction after all steps and the window identity check." },
+                "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "Planned UIA small scroll steps. See interactionPlan in the receipt and lastOperation. dispatchPrimitiveAcknowledgements counts acknowledged calls. scrollDirectionVerified covers only the observed direction after all steps and the window identity check." },
                 "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 1000 },
                 "acknowledgeIntrusive": { "type": "boolean" },
                 "reason": { "type": "string" }

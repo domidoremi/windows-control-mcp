@@ -103,6 +103,8 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | ブラウザー | ループバックの CDP 接続先を設定して DOM 要素を指定します。ページの識別情報と操作後の状態を確認します。 |
 | 独自描画のアプリやゲーム | WinRT OCR または PNG テンプレートで対象を探します。アプリと操作の組み合わせを検証した場合だけ `executionMode="background"` でウィンドウメッセージを送ります。信頼できない場合は停止し、専用 API や隔離デスクトップを検討します。 |
 
+UIA 対象に対する `action.interact` の `click` は、`button` を省略するか `left` を指定した場合にのみコントロールの既定の操作を呼び出します。`auto` と `semantic` で `right` または `middle` を指定すると `semantic_action_unsupported` を返し、送信もフォールバックも行いません。
+
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
 
 オプションの旧 API `action.scroll` でも UIA プロバイダーの失敗時に要求した `direction`、`amount`、`timeoutMs` を保持します。予定回数と確認済みの回数 `dispatchPrimitiveAcknowledgements` は別々に記録します。
@@ -126,6 +128,7 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | `pendingReleaseCount` | ウィンドウメッセージまたは CDP で、キーやマウスボタンを離す操作の送信を確認できなかった件数です。1 件以上なら `backgroundSafe=false` を返します。再試行する前にアプリの状態を確認してください。 |
 | `dispatchStage=before_dispatch` | 最小化ポリシーでバックグラウンド送信を止めた場合や復元後の確認に失敗した場合、送信試行は 0 回で `captureAttempted=false` です。すでに復元されている場合があるため `minimizedWakeApplied` を確認します。 |
 | `verification.reason` | 基準フレームの取得後、バックグラウンド送信が `dispatched=null` の場合は比較を省略し、`action_dispatch_partial_or_unconfirmed` を返します。一部のメッセージがキューに入っている可能性があるため、再試行前に対象を確認します。 |
+| `interactionPlan` | 解析済みの隔離操作では、応答と `lastOperation` に `operation` と `timeoutMs` を記録します。スクロールでは `direction` と予定回数 `units` も記録します。テキストとセレクターは含めません。確認済みの回数 `dispatchPrimitiveAcknowledgements` と独立した読み取り結果は別々に確認します。 |
 | `dispatchStage`、`lastDispatchPrimitive` | 隔離環境の UIA 応答と `lastOperation` には、ワーカーが報告した送信段階と最後に試行したメソッドが残ります。`partial_or_unconfirmed` の場合は一部の操作が反映されている可能性があるため、再試行前に対象を確認します。 |
 | `route`、`workerNativeRoute` | 隔離環境の応答と `lastOperation` は要求の経路とワーカーが報告した経路を分けて記録します。キューに入った撮影、検索、操作の要求に有効な応答がない場合、ワーカーの経路、送信、画面の変化は `null` となり、`backgroundSafe=false` を返します。再試行の前に対象を確認します。 |
 | `workerRequestSubmitted` | 隔離環境での撮影、検索、操作の要求は最初に管理側が受け取ります。ワーカーへの送信キューに入れた場合は `true`、入れなかった場合は `false` です。管理側から応答がない場合は `null` です。キューに入っても操作が成功するとは限りません。 |
