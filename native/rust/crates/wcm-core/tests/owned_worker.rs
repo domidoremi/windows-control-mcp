@@ -224,7 +224,8 @@ mod windows_test {
         let section = if result["ok"] == true { "data" } else { "evidence" };
         let parent = &result[section];
         let mut record = json!({
-            "attempt":attempt, "resultOk":result["ok"], "errorCode":result["error"]["code"],
+            "attempt":attempt, "fixtureUnwinding":thread::panicking(),
+            "resultOk":result["ok"], "errorCode":result["error"]["code"],
             "durationMs":result["durationMs"], "responseSection":section,
             "workerCleanupErrorCode":parent["workerCleanupFailure"]["errorCode"],
             "workerCleanup":{},
@@ -265,21 +266,52 @@ mod windows_test {
             && evidence["sessionId"] == id && evidence["cleanupPending"] == true
     }
 
-    fn close_owned_session(runtime: &Runtime, id: &str) -> Value {
-        let close = |attempt: &str| {
-            let before = SessionEndpoint::capture();
-            let result = call(runtime, json!({"action":"close","sessionId":id}));
-            let after = SessionEndpoint::capture();
-            println!("owned-session-close={}", close_receipt(&result, attempt, before, after));
-            result
-        };
+    fn close_with_retry(id: &str, mut close: impl FnMut(&'static str) -> Value) -> Value {
         let first = close("initial");
         if pending_close_retry(&first, id) {
             // Only retry pending cleanup. A successful retry cannot pass the original check.
             close("cleanup_retry");
         }
-        assert_eq!(first["ok"], true, "initial close failed; see owned-session-close receipts");
         first
+    }
+
+    struct SessionCloseGuard<F: FnOnce() -> Value>(Option<F>);
+
+    impl<F: FnOnce() -> Value> SessionCloseGuard<F> {
+        fn close(mut self) -> Value {
+            // Disarm before calling the provider or asserting the first result.
+            let first = self.0.take().unwrap()();
+            assert_eq!(first["ok"], true, "initial close failed; see owned-session-close receipts");
+            first
+        }
+    }
+
+    impl<F: FnOnce() -> Value> Drop for SessionCloseGuard<F> {
+        fn drop(&mut self) {
+            // Closing must not replace the original acceptance failure.
+            if let Some(close) = self.0.take()
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(close)).is_err()
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "owned-session-close panicked during cleanup");
+            }
+        }
+    }
+
+    fn owned_session_guard<'a>(runtime: &'a Runtime, id: &'a str) -> SessionCloseGuard<impl FnOnce() -> Value + 'a> {
+        SessionCloseGuard(Some(move || close_with_retry(id, |attempt| {
+            let before = SessionEndpoint::capture();
+            let result = call(runtime, json!({"action":"close","sessionId":id}));
+            let after = SessionEndpoint::capture();
+            let receipt = close_receipt(&result, attempt, before, after);
+            if thread::panicking() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout(), "owned-session-close={receipt}");
+            } else {
+                println!("owned-session-close={receipt}");
+            }
+            result
+        })))
     }
 
     pub(super) fn cleanup_receipt_fixture() {
@@ -295,6 +327,7 @@ mod windows_test {
         let before = SessionEndpoint { foreground: Some(1), cursor: Some((2, 3)), input_tick: None };
         let after = SessionEndpoint { foreground: Some(2), ..Default::default() };
         let receipt = close_receipt(&failed, "initial", before, after);
+        assert_eq!(receipt["fixtureUnwinding"], false);
         assert_eq!(receipt["errorCode"], "timeout");
         assert_eq!(receipt["workerCleanup"]["workerRequestThreadReleased"], true);
         assert_eq!(receipt["workerCleanup"]["workerStderrThreadReleased"], false);
@@ -307,6 +340,45 @@ mod windows_test {
         assert!(!receipt.to_string().contains("fixture-only"));
         assert!(pending_close_retry(&failed, "fixture-only"));
         assert!(!pending_close_retry(&failed, "other"));
+        struct DesktopProbe<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for DesktopProbe<'_> {
+            fn drop(&mut self) { self.0.borrow_mut().push("desktop"); }
+        }
+        let events = RefCell::new(Vec::new());
+        let first = RefCell::new(Value::Null);
+        let original = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SessionCloseGuard(Some(|| {
+                let result = close_with_retry("fixture-only", |attempt| {
+                    events.borrow_mut().push(attempt);
+                    if attempt == "initial" { failed.clone() } else { json!({"ok":true}) }
+                });
+                first.replace(close_receipt(&result, "initial", before, after));
+                result
+            }));
+            let _desktop = DesktopProbe(&events);
+            // Exercise real unwinding without invoking the process-wide panic hook.
+            std::panic::resume_unwind(Box::new("original fixture failure"));
+        })).unwrap_err();
+        assert_eq!(original.downcast_ref::<&str>(), Some(&"original fixture failure"));
+        assert_eq!(events.take(), ["desktop", "initial", "cleanup_retry"]);
+        let mut expected = receipt;
+        expected["fixtureUnwinding"] = json!(true);
+        assert_eq!(first.take(), expected);
+        let explicit = SessionCloseGuard(Some(|| {
+            events.borrow_mut().push("explicit");
+            json!({"ok":true})
+        }));
+        assert_eq!(explicit.close()["ok"], true);
+        assert_eq!(events.take(), ["explicit"]);
+        for id in ["other", "fixture-only"] {
+            let result = close_with_retry(id, |attempt| {
+                events.borrow_mut().push(attempt);
+                failed.clone()
+            });
+            assert_eq!(result, failed);
+            let expected: &[&str] = if id == "other" { &["initial"] } else { &["initial", "cleanup_retry"] };
+            assert_eq!(events.take(), expected);
+        }
         for (field, value) in [("action", json!("capture")), ("cleanupPending", Value::Null), ("cleanupPending", json!(false))] {
             let mut rejected = failed.clone();
             rejected["evidence"][field] = value;
@@ -1445,7 +1517,7 @@ mod windows_test {
     pub(super) fn worker_startup_fixture() {
         let (runtime, created, started, id) = start_owned_worker();
         let inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
-        let closed = close_owned_session(&runtime, &id);
+        let closed = owned_session_guard(&runtime, &id).close();
         let data = &started["data"];
         let last = &inspected["data"]["lastOperation"];
         assert_eq!(last["action"], "startWorker");
@@ -1794,7 +1866,7 @@ mod windows_test {
         runtime: &Runtime, id: &str, desktop: FixtureDesktop, before: SessionEndpoint,
     ) -> (Option<bool>, Option<bool>) {
         desktop.close();
-        let closed = close_owned_session(runtime, id);
+        let closed = owned_session_guard(runtime, id).close();
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
         assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], json!(true));
@@ -1812,7 +1884,10 @@ mod windows_test {
         let cursor_before = sample_physical_cursor();
         let session_trace_started = Instant::now();
         let mut session_trace_previous = SessionEndpoint::capture();
-        let OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd } = start_owned_fixture();
+        let OwnedFixture { runtime, created, started, launched, id, hash, desktop: control_desktop, fixture_pid, hwnd } = start_owned_fixture();
+        let session = owned_session_guard(&runtime, &id);
+        // Locals drop in reverse order. Release our desktop handle before closing the session.
+        let desktop = control_desktop;
         let foreign = call(
             &runtime,
             json!({
@@ -2750,7 +2825,7 @@ mod windows_test {
         record_session_stage("before_cleanup", session_trace_started, &mut session_trace_previous);
         desktop.close();
         record_session_stage("after_fixture_desktop_handle_close", session_trace_started, &mut session_trace_previous);
-        let closed = close_owned_session(&runtime, &id);
+        let closed = session.close();
         record_session_stage("after_owned_session_close", session_trace_started, &mut session_trace_previous);
         assert_eq!(closed["data"]["closed"], json!(true));
         assert_eq!(closed["data"]["processCleanupVerified"], json!(true));
