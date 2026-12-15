@@ -69,6 +69,8 @@ args = []
 
 `captureOutputCompleted=true` 表示 PNG 已保存。返回内联图片前，服务会核对文件大小，并比较写入和读回时的 SHA-256 摘要。核对失败时返回 `captureOutputDelivered=false`，不附图片。
 
+原生和 DOM 截图指定 `includePixels=true` 时，`foregroundPreserved` 和 `cursorPreserved` 比较截图开始前和内联处理结束后的会话采样，读回失败也会采样。提供方的观测结果不同时，`providerObservation` 保留原始记录。仅当两个区间的前台与光标均保持不变且捕获路径安全时，才返回 `backgroundSafe=true`。窗口状态的末次采样仍在截图结束时完成。
+
 PNG 保存后无法读取文件元数据时，返回 `captureStage=output_metadata`、`captureOutputCompleted=true` 和 `captureOutputDelivered=false`。回执保留可用的 WGC 驱动、生命周期、边框、光标设置和清理信息。PrintWindow 回执保留源尺寸、重采样状态和已有的 `wgcError`。
 
 WGC 拒绝非正尺寸的捕获项或帧时，`wgcError` 包含带符号的宽和高（例如 `0x0`）。降低窗口层级后首次读回仍为最小化时，`wakeError` 记录该状态，保留已有的具体错误。

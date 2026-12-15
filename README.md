@@ -69,6 +69,8 @@ Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false
 
 `captureOutputCompleted=true` means the PNG was saved. Before returning an inline image, the server checks the file size and compares the SHA-256 hashes at write time and read time. A failed check returns `captureOutputDelivered=false` and no inline image.
 
+For native and DOM screenshots with `includePixels=true`, `foregroundPreserved` and `cursorPreserved` compare session samples before capture and after inline preparation, including failed reads. If the provider’s samples differ, `providerObservation` retains its earlier result. `backgroundSafe=true` requires both intervals to pass and the capture route to be safe. The window state samples still end at capture.
+
 If file metadata cannot be read after the PNG is saved, the response reports `captureStage=output_metadata`, `captureOutputCompleted=true` and `captureOutputDelivered=false`. It retains available WGC driver, lifecycle, border, cursor and cleanup details. PrintWindow results retain the source dimensions, resampling status and any original `wgcError`.
 
 When WGC rejects a non-positive item or frame size, `wgcError` includes the signed width and height (for example, `0x0`). If the first readback after lowering still shows a minimized target, `wakeError` records that state unless a more specific error is already present.

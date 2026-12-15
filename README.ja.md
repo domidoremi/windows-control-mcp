@@ -69,6 +69,8 @@ args = []
 
 `captureOutputCompleted=true` は PNG の保存が完了したことを示します。画像を応答に含める前に、サーバーはファイルサイズと、書き込み時と読み取り時の SHA-256 ハッシュを照合します。照合に失敗すると `captureOutputDelivered=false` を返し、画像を添付しません。
 
+ネイティブと DOM のスクリーンショットで `includePixels=true` を指定すると、`foregroundPreserved` と `cursorPreserved` は取得開始前とインライン処理終了後のセッションを比較します。読み取りに失敗した場合も測定します。プロバイダーの観測結果が異なる場合は `providerObservation` に保持します。両区間で前面ウィンドウとカーソルが維持され、取得経路も安全な場合のみ `backgroundSafe=true` を返します。ウィンドウ状態の最終測定は画像取得の終了時です。
+
 PNG の保存後にファイルのメタデータを読み取れない場合、`captureStage=output_metadata`、`captureOutputCompleted=true`、`captureOutputDelivered=false` を返します。取得済みの WGC ドライバー、ライフサイクル、枠線、カーソル設定、クリーンアップの情報を保持します。PrintWindow では元の寸法、再サンプリングの有無、記録済みの `wgcError` を保持します。
 
 WGC が幅または高さが 0 以下のキャプチャ項目やフレームを拒否すると、`wgcError` に符号付きの幅と高さ（例 `0x0`）を含めます。ウィンドウの Z 順を下げた直後の読み取りで最小化が続いている場合、既存の具体的なエラーを優先し、なければその状態を `wakeError` に記録します。
