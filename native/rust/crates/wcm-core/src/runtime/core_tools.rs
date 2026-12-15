@@ -2522,7 +2522,10 @@ fn apply_frame_observation(
             let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
             session.last_frame_window_hash = Some(prepared.window_hash.clone());
             session.last_frame_route = Some(*route);
-            session.last_frame_composed_100ns = prepared.composed_100ns;
+            // An untimed frame can update the pixel baseline without erasing the ordering bound.
+            if !has_baseline || prepared.composed_100ns.is_some() {
+                session.last_frame_composed_100ns = prepared.composed_100ns;
+            }
             #[cfg(windows)]
             { session.last_frame_identity = prepared.identity; }
             session.last_frame_hash = Some(hash.clone());
@@ -4326,12 +4329,34 @@ mod tests {
     }
 
     #[test]
+    fn incremental_frame_keeps_order_across_an_untimed_pixel_change() {
+        let mut session = session();
+        let mut first = frame_on_route("a", "original", "wgc-d3d11");
+        first.composed_100ns = Some(200);
+        apply_frame_observation(&mut session, &first);
+        let mut changed = frame_on_route("a", "changed", "wgc-d3d11");
+        let (report, _) = apply_frame_observation(&mut session, &changed);
+        assert_eq!(report["visualChangeObserved"], true);
+        let mut older = frame_on_route("a", "original", "wgc-d3d11");
+        older.composed_100ns = Some(100);
+        let (report, event) = apply_frame_observation(&mut session, &older);
+        assert_eq!(report["discardedReason"], "older_wgc_composition");
+        assert_eq!(report["visualChangeObserved"], Value::Null);
+        assert_eq!(event.unwrap()["type"], "frame_observation_discarded");
+        changed.observed_at = Instant::now();
+        changed.composed_100ns = Some(201);
+        let (report, _) = apply_frame_observation(&mut session, &changed);
+        assert_eq!(report["visualChangeObserved"], false);
+    }
+
+    #[test]
     fn incremental_frame_composition_order_is_local_to_a_timed_wgc_baseline() {
-        for (window, route, stamp, status) in [
-            ("b", "wgc-d3d11", Some(1), "baseline_established"),
-            ("a", "print-window", None, "baseline_established"),
-            ("a", "wgc-d3d11", None, "no_change_observed"),
-            ("a", "wgc-d3d11", Some(2), "no_change_observed"),
+        for (window, route, stamp, status, bound) in [
+            ("b", "wgc-d3d11", Some(1), "baseline_established", Some(1)),
+            ("b", "wgc-d3d11", None, "baseline_established", None),
+            ("a", "print-window", None, "baseline_established", None),
+            ("a", "wgc-d3d11", None, "no_change_observed", Some(2)),
+            ("a", "wgc-d3d11", Some(2), "no_change_observed", Some(2)),
         ] {
             let mut session = session();
             let mut first = frame_on_route("a", "hash", "wgc-d3d11");
@@ -4341,7 +4366,7 @@ mod tests {
             next.composed_100ns = stamp;
             let (report, _) = apply_frame_observation(&mut session, &next);
             assert_eq!(report["observationStatus"], status);
-            assert_eq!(session.last_frame_composed_100ns, stamp);
+            assert_eq!(session.last_frame_composed_100ns, bound);
             next.outcome = Err(crate::providers::ProviderError::unavailable("Lost target"));
             apply_frame_observation(&mut session, &next);
             assert!(session.last_frame_composed_100ns.is_none());

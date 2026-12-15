@@ -1096,7 +1096,7 @@ fn apply_owned_frame_observation(
         hash: data.get("frameHash")?.as_str()?.to_owned(),
         composed_100ns,
     })).flatten();
-    let Some(baseline) = baseline else {
+    let Some(mut baseline) = baseline else {
         let count = previous.len();
         previous.retain(|(previous, _)| previous != &key);
         data.insert("baselineReset".to_string(), json!(previous.len() != count));
@@ -1126,6 +1126,8 @@ fn apply_owned_frame_observation(
                 data.insert("observationStatus".to_string(), json!("stale_observation"));
                 return;
             }
+            // The pixel baseline advances even when WGC omits this frame's time.
+            baseline.composed_100ns = baseline.composed_100ns.or(previous.composed_100ns);
             Some(previous.hash != baseline.hash)
         }
     };
@@ -3414,6 +3416,26 @@ mod tests {
         assert_eq!(failed.payload["baselineReset"], true);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].0, owned_frame_key(&frame_target(2)));
+    }
+
+    #[test]
+    fn owned_frame_keeps_order_across_an_untimed_pixel_change() {
+        let target = frame_target(1);
+        let mut history = VecDeque::new();
+        let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        frame.route = "wgc-d3d11";
+        for (stamp, green, expected) in [
+            (Some(200), 0, "baseline_established"),
+            (None, 255, "change_observed"),
+            (Some(100), 0, "stale_observation"),
+            (Some(201), 255, "no_change_observed"),
+        ] {
+            frame.rgba[1] = green;
+            frame.wgc_observation.composed_100ns = stamp;
+            let result = completed_frame(&target, &mut history, frame.clone(), false, Ok(HWND::default())).unwrap();
+            assert_eq!(result["observationStatus"], expected);
+            assert!(!result.contains_key(FRAME_ORDER_STAMP));
+        }
     }
 
     #[test]
