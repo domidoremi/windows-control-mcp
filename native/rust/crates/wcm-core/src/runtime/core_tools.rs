@@ -2216,11 +2216,19 @@ fn retain_wait_sequence_evidence(
     payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
     payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
     payload.insert("windowStateChanged".to_string(), json!(net_change));
-    // A wake attempt samples a confirmed minimized target, even if restore fails.
-    // Only compare it with endpoints from this capture, not the accumulated attempt flag.
-    let minimized_during_capture = current.get("minimizedWakeAttempted") == Some(&Value::Bool(true))
-        && (current.get("windowMinimizedBefore") == Some(&Value::Bool(false)) || minimized_after == Some(false));
-    let change_observed = if minimized_during_capture || payload.get("minimizedWakeApplied") == Some(&Value::Bool(true)) {
+    // A restore attempt confirms minimization. A matched readback without an attempt
+    // confirms that the target was already restored when the wake helper checked it.
+    let wake_sample = match current.get("minimizedWakeAttempted").and_then(Value::as_bool) {
+        Some(true) => Some(true),
+        Some(false) if current.get("wakeTargetIdentityPhase").and_then(Value::as_str) == Some("readback")
+            && current.get("wakeTargetIdentityMatched") == Some(&Value::Bool(true)) => Some(false),
+        _ => None,
+    };
+    let changed_during_capture = wake_sample.is_some_and(|sample| {
+        [current.get("windowMinimizedBefore").and_then(Value::as_bool), minimized_after]
+            .into_iter().flatten().any(|endpoint| endpoint != sample)
+    });
+    let change_observed = if changed_during_capture || payload.get("minimizedWakeApplied") == Some(&Value::Bool(true)) {
         Some(true)
     } else {
         change_observed
@@ -5967,6 +5975,44 @@ mod tests {
         retain_frame_wait_capture_evidence(Some(&baseline), &current, &mut report);
         assert_eq!(report["windowStateChanged"], json!(true));
         assert_eq!(report["windowStateChangeObserved"], json!(true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_preflight_observes_restore_without_attributing_a_wake() {
+        let mut frame = wake_frame();
+        let wake = frame.window_wake.as_mut().unwrap();
+        wake.was_minimized = false;
+        wake.applied = false;
+        wake.z_order_lowered = false;
+        wake.z_order_at_bottom = None;
+        wake.z_order_above_shell = None;
+        for after in [Some(true), None] {
+            frame.window_minimized_after = after;
+            let sample = frame.capture_evidence();
+            let visual = retain_visual_wait_observation(None, Ok(sample.clone())).unwrap();
+            let mut first = sample.clone();
+            retain_frame_wait_capture_evidence(None, &sample, &mut first);
+            let mut later = first.clone();
+            retain_frame_wait_capture_evidence(Some(&first), &sample, &mut later);
+            for report in [&visual, &first, &later] {
+                assert_eq!(report["windowStateChangeObserved"], true);
+                assert_eq!(report["windowStateChanged"], json!(after.map(|value| !value)));
+                assert_eq!(report["minimizedWakeAttempted"], false);
+                assert_eq!(report["minimizedWakeApplied"], false);
+                assert_eq!(report["wakeObservationScope"], "latest_wake_preflight");
+                assert_eq!(report["foregroundPreserved"], true);
+                assert_eq!(report["cursorPreserved"], true);
+                assert_eq!(report["dispatched"], false);
+                assert_eq!(report["verified"], false);
+            }
+        }
+        for matched in [Some(false), None] {
+            frame.window_wake.as_mut().unwrap().identity_matched = matched;
+            let report = retain_visual_wait_observation(None, Ok(frame.capture_evidence())).unwrap();
+            assert_eq!(report["windowStateChangeObserved"], Value::Null);
+            assert_eq!(report["backgroundSafe"], false);
+        }
     }
 
     #[cfg(windows)]
