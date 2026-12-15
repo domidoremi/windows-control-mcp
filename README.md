@@ -204,6 +204,8 @@ Each image wait decodes its PNG once. Replacing or removing `templatePath` durin
 
 The `observe.start` timer (`ttlMs`) starts before the initial window list is read. If the session expires during UIA registration or at storage, the call returns `timeout` with `sessionStored=false`. `registrationOutcomeUnconfirmed=true` means no registration reply arrived. Check cleanup details in `nativeUiaEvents` before retrying. Windows may still be removing handlers after callbacks stop.
 
+When registration fails before any handler is pending, `registrationState` stays `failed` and `pendingHandlerCount` is zero. An unconfirmed registration or a pending handler still requires cleanup.
+
 If listing windows fails, `windowEnumerationAttempted=true` shows that the call tried to read the window list. `observe.start` creates no session or UIA subscription. `observe.snapshot` and `observe.events` leave the cache and event buffer untouched. They skip wake and capture. `captureRoute=none` means no capture started.
 
 Both reads collect subscribed UIA signals even with `refresh=false`. If collection fails, `windowRefreshApplied` reports whether the window summary was updated and `nativeEventBufferDrained` reports whether this call drained the native queue. Start a new session if the old one is unavailable.
@@ -250,7 +252,9 @@ For live acceptance, use a test window with recognizable content. Test occlusion
 
 `win32-fixture` requires one acknowledged UIA `Invoke` on the resolved button with no fallback. It reports RGB changes in `visualChangeObserved` and the expected color transition at the original marker coordinates in `markerTransitionVerified`. If the capture route or frame size changes, these fields are `null` and `false` respectively. `comparisonSkippedReason` reports `capture_route_changed` or `frame_dimensions_changed`. `expectedResultVerified=true` also requires a receipt from the button handler and an independent read of the updated button name.
 
-Each UIA lookup has a 50 ms search budget. The search checks each candidate before fetching the next sibling. Matches retain breadth-first order and `query.index` selects the zero-based match. On a structured lookup failure, the report keeps the search details and the separate `.session` check. `win32.failure` preserves any confirmed dispatch and sets `expectedResultVerified=false`. The fixture never replays the click.
+The default UIA search budget is 50 ms per lookup. For a separate run, `--uia-search-ms` accepts an integer from 50 to 5000. Both `data` and `evidence` must echo the selected `timeoutMs`. The search checks each candidate before fetching the next sibling. Matches retain breadth-first order and `query.index` selects the zero-based match. On a structured lookup failure, the report keeps the search details and the separate `.session` check. `win32.failure` preserves any confirmed dispatch and sets `expectedResultVerified=false`. The fixture never replays the click.
+
+The MCP server and isolated worker drop cached D3D references when the request loop returns, including on error. `mcp.shutdown` records `serverExitGraceMs` and `serverExitObservedBeforeTermination` even on failure. A failed exit query yields `null` for that sample. `serverTerminationAcknowledged` records the termination response. Only `serverExitObserved` confirms exit.
 
 If process exit or I/O thread release remains unconfirmed after shutdown, `mcp.shutdown.recheck` or `fixture.shutdown.recheck` checks the retained handles once with a shared 1 second budget per process. The check sends no requests or termination signals. The first failure still fails the suite. `runtime.cleanup` requires confirmed exit and thread release without a recorded thread panic for both processes.
 

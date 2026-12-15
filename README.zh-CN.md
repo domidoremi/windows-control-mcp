@@ -204,6 +204,8 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 `observe.start` 的 `ttlMs` 从首次列出窗口前开始计时。注册 UIA 或保存会话时发现已过期，会返回 `timeout` 和 `sessionStored=false`。`registrationOutcomeUnconfirmed=true` 表示没有收到注册结果。重试前请查看 `nativeUiaEvents` 中的清理记录。取消回调后，系统可能仍在移除监听器。
 
+注册明确失败且没有待移除的监听器时，`registrationState` 保持 `failed`，`pendingHandlerCount` 为零。注册结果未确认或仍有待移除的监听器时，仍需请求清理。
+
 列出窗口失败时，`windowEnumerationAttempted=true` 表示已尝试读取窗口列表。`observe.start` 不会创建会话或订阅 UIA。`observe.snapshot` 和 `observe.events` 不会更新缓存、取走事件、唤醒窗口或截图。`captureRoute=none` 表示没有开始截图。
 
 即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
@@ -250,7 +252,9 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
-每次 UIA 查找的搜索预算为 50 毫秒。搜索按广度优先顺序检查候选，先检查当前候选再读取下一兄弟节点。`query.index` 从零开始选择匹配项。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
+每次 UIA 查找默认使用 50 毫秒。独立对照运行可用 `--uia-search-ms` 指定 50 到 5000 之间的整数。`data` 和 `evidence` 中的 `timeoutMs` 都必须与请求一致。搜索按广度优先顺序检查候选，先检查当前候选再读取下一兄弟节点。`query.index` 从零开始选择匹配项。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
+
+MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引用，包括返回错误的路径。`mcp.shutdown` 在失败时也记录 `serverExitGraceMs` 和 `serverExitObservedBeforeTermination`。终止前查询失败时，该次退出观测为 `null`。`serverTerminationAcknowledged` 记录终止应答，确认退出须检查 `serverExitObserved`。
 
 关闭时若未确认进程退出或 I/O 线程回收，`mcp.shutdown.recheck` 或 `fixture.shutdown.recheck` 使用保留的句柄复查一次。每个进程和对应线程共用 1 秒预算。复查不发送请求或终止信号。首次失败仍会使整轮验收失败。`runtime.cleanup` 仅在两个进程均已确认退出、对应线程已回收且未记录线程异常时清理目录。
 
