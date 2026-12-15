@@ -1520,7 +1520,7 @@ pub fn dom_input_dispatch(
         } else {
             JsonObject::new()
         };
-        let mut cleanup = if matches!(action,
+        let mut input_evidence = if matches!(action,
             "click" | "rightClick" | "doubleClick" | "longPress" | "drag" | "pressKey" | "hotkey"
         ) {
             json!({
@@ -1535,13 +1535,13 @@ pub fn dom_input_dispatch(
         } else {
             JsonObject::new()
         };
-        let mut result = dom_input_dispatch_inner(target, action, args, dispatch, &mut focus, &mut cleanup);
+        let mut result = dom_input_dispatch_inner(target, action, args, dispatch, &mut focus, &mut input_evidence);
         let payload = match &mut result {
             Ok(payload) => payload,
             Err(error) => &mut error.payload,
         };
         payload.extend(focus);
-        payload.extend(cleanup);
+        payload.extend(input_evidence);
         result
     }).map_err(dom_action_error)
 }
@@ -1641,9 +1641,12 @@ fn dom_input_dispatch_inner(
     args: &JsonObject,
     dispatch: &mut DispatchProgress,
     focus: &mut JsonObject,
-    cleanup: &mut JsonObject,
+    input_evidence: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
     let plan = DomInputPlan::parse(target, action, args)?;
+    if let DomInputPlan::Mouse { button, .. } = &plan {
+        input_evidence.insert("button".to_string(), json!(button));
+    }
     let ws_url = target
         .get("wsUrl")
         .and_then(Value::as_str)
@@ -1660,7 +1663,7 @@ fn dom_input_dispatch_inner(
             button,
             op,
         } => {
-            dispatch_cdp_mouse_action(ws_url, point, button, op, dispatch, cleanup)?;
+            dispatch_cdp_mouse_action(ws_url, point, button, op, dispatch, input_evidence)?;
         }
         DomInputPlan::Hover { point: (cx, cy) } => {
             send(
@@ -1700,11 +1703,11 @@ fn dom_input_dispatch_inner(
         }
         DomInputPlan::PressKey { key, hold_ms } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
-            dispatch_cdp_keyboard_keys(ws_url, std::slice::from_ref(&key), hold_ms, dispatch, cleanup)?;
+            dispatch_cdp_keyboard_keys(ws_url, std::slice::from_ref(&key), hold_ms, dispatch, input_evidence)?;
         }
         DomInputPlan::Hotkey { keys } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
-            dispatch_cdp_keyboard_keys(ws_url, &keys, 0, dispatch, cleanup)?;
+            dispatch_cdp_keyboard_keys(ws_url, &keys, 0, dispatch, input_evidence)?;
         }
     }
 
@@ -3765,6 +3768,7 @@ mod tests {
             assert_eq!(requests.len(), 3, "{requests:?}");
             assert_eq!(result["ok"], json!(complete), "{result:?}");
             for section in if complete { vec!["data", "evidence"] } else { vec!["evidence"] } {
+                assert_eq!(result[section]["button"], "right");
                 assert_eq!(result[section]["cleanupAttempted"], json!(!complete));
                 assert_eq!(result[section]["cleanupPrimitiveAttempts"], json!(usize::from(!complete)));
                 assert_eq!(result[section]["cleanupPrimitiveAcknowledgements"], json!(usize::from(!complete)));

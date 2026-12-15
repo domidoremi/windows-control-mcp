@@ -2233,7 +2233,12 @@ impl<'a> BackgroundAction<'a> {
                 }
             };
         }
-        match self {
+        let planned_button = match &self {
+            Self::Click(_, _, button, _) | Self::LongPress(_, _, button, _)
+            | Self::Drag(_, _, button, _, _) => Some(button.as_str()),
+            _ => None,
+        };
+        let mut result = match self {
             Self::Click(x, y, button, false) => dispatch!(bg_click, bg_click_hwnd, x, y, space, button),
             Self::Click(x, y, button, true) => dispatch!(bg_double_click, bg_double_click_hwnd, x, y, space, button),
             Self::LongPress(x, y, button, ms) => dispatch!(bg_long_press, bg_long_press_hwnd, x, y, space, button, ms),
@@ -2243,7 +2248,11 @@ impl<'a> BackgroundAction<'a> {
             Self::TypeText(text) => dispatch!(bg_type_text, bg_type_text_hwnd, text),
             Self::PressKey(key, ms) => dispatch!(bg_press_key, bg_press_key_hwnd, key, ms),
             Self::Hotkey(keys) => dispatch!(bg_hotkey, bg_hotkey_hwnd, &keys),
+        };
+        if let (Err(error), Some(button)) = (&mut result, planned_button) {
+            error.payload.insert("button".to_string(), json!(button));
         }
+        result
     }
 }
 
@@ -3637,6 +3646,46 @@ mod tests {
             assert_eq!(observation["visualChangeObserved"], Value::Null);
             assert_eq!(observation["beforeCapture"]["route"], json!(baseline.route));
             assert!(observation.get("afterCapture").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_click_defaults_survive_client_schema_defaults() {
+        let schema = crate::catalog::tool_by_name("action.interact").unwrap().input_schema;
+        let mut args = json!({"x": 1, "y": 2});
+        if let Some(default) = schema["properties"]["button"].get("default") {
+            args["button"] = default.clone();
+        }
+        for (action, expected) in [("click", "left"), ("rightClick", "right"), ("doubleClick", "left")] {
+            let parsed = BackgroundAction::parse(action, args.as_object().unwrap(), None).unwrap();
+            let BackgroundAction::Click(_, _, button, _) = parsed else { panic!("{action}") };
+            assert_eq!(button.as_str(), expected, "{action}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_failed_pointer_dispatch_retains_planned_button() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (action, button, expected) in [
+            ("rightClick", None, "right"), ("rightClick", Some("left"), "left"),
+            ("longPress", Some("middle"), "middle"), ("drag", Some("right"), "right"),
+        ] {
+            let mut args = json!({
+                "executionMode": "background", "action": action, "windowHandleHash": "not-a-window",
+                "x": 1, "y": 2, "toX": 3, "toY": 4,
+            });
+            if let Some(button) = button {
+                args["button"] = json!(button);
+            }
+            let result = runtime.run_tool("action.interact", &args);
+            let ev = &result["evidence"];
+            assert_eq!(result["ok"], false);
+            assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(ev["dispatched"], false);
+            assert_eq!(ev["verified"], false);
+            assert_eq!(ev["button"], expected, "{action}");
         }
     }
 

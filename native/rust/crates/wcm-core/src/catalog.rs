@@ -545,8 +545,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "button": {
                         "type": "string",
                         "enum": ["left", "right", "middle"],
-                        "default": "left",
-                        "description": "For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback."
+                        "description": "For Win32 background and CDP mouse button actions, an explicit button overrides the default (right for rightClick, left otherwise). For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback."
                     },
                     "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
