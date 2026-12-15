@@ -235,7 +235,7 @@ impl Runtime {
                 ev.insert("dispatched".to_string(), json!(false));
                 ev.insert("verified".to_string(), json!(false));
                 ev.insert("visualChangeObserved".to_string(), Value::Null);
-                for key in ["route", "truncated", "observationCompleted", "enumerationScope"] {
+                for key in ["route", "truncated", "titleFilterComplete", "observationCompleted", "enumerationScope"] {
                     if let Some(value) = payload.get(key) {
                         data.insert(key.to_string(), value.clone());
                         ev.insert(key.to_string(), value.clone());
@@ -991,6 +991,24 @@ mod tests {
             assert_eq!(summary["evidence"]["windowEnumerationAttempted"], json!(false));
             assert_eq!(summary["evidence"]["inputPath"], json!("$.limit"));
         }
+    }
+
+    #[test]
+    fn window_list_reports_incomplete_title_filter_separately_from_truncation() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("window.list").unwrap();
+        let mut native = window_list_payload(false);
+        native.insert("titleFilterComplete".into(), json!(false));
+        native.insert("observationCompleted".into(), json!(false));
+        let result = runtime.window_list_with_provider(
+            &tool, now_ms(), &JsonObject::new(), |_, _| Ok(native),
+        );
+        for key in ["titleFilterComplete", "truncated", "observationCompleted"] {
+            assert_eq!(result["data"][key], false);
+            assert_eq!(result["evidence"][key], false);
+        }
+        let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+        assert_eq!(summary["evidence"]["titleFilterComplete"], false);
     }
 
     #[test]

@@ -2708,7 +2708,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     let process_name = query.get("processName").and_then(Value::as_str);
 
     let mut matched = None;
-    let mut process_name_unavailable = false;
+    let mut unreadable = None;
     for item in windows {
         let Some(obj) = item.as_object() else {
             continue;
@@ -2722,36 +2722,39 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         {
             continue;
         }
+        // Only retain an unknown selector when no other field rules out this candidate.
+        let mut missing = None;
         if let Some(ref needle) = title_contains {
-            let title = obj
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !title.contains(needle.as_str()) {
-                continue;
+            match obj.get("title").and_then(Value::as_str)
+                .filter(|_| obj.get("titleReadComplete") != Some(&Value::Bool(false))) {
+                Some(title) if !title.to_ascii_lowercase().contains(needle) => continue,
+                None => missing = Some(("window_title_unavailable", "title")),
+                _ => {}
             }
         }
-        if let Some(cls) = class_name
-            && obj.get("className").and_then(Value::as_str) != Some(cls)
-        {
-            continue;
+        if let Some(cls) = class_name {
+            match obj.get("className").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(actual) if actual != cls => continue,
+                None => { missing.get_or_insert(("window_class_name_unavailable", "class name")); }
+                _ => {}
+            }
         }
         if let Some(proc_needle) = process_name {
-            // Win32 reports an empty name when it cannot read the process image.
-            let Some(actual) = obj.get("processName").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                process_name_unavailable = true;
-                continue;
-            };
-            if !actual.eq_ignore_ascii_case(proc_needle) {
-                continue;
+            match obj.get("processName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(actual) if !actual.eq_ignore_ascii_case(proc_needle) => continue,
+                None => { missing.get_or_insert(("window_process_name_unavailable", "process name")); }
+                _ => {}
             }
+        }
+        if let Some(field) = missing {
+            unreadable.get_or_insert(field);
+            continue;
         }
         matched = Some(obj.clone());
         break;
     }
     let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
-    let complete = enumerated && !process_name_unavailable;
+    let complete = enumerated && unreadable.is_none();
     let mut payload = JsonObject::new();
     mark_window_wait_read(&mut payload);
     payload.insert("enumerationComplete".into(), json!(enumerated));
@@ -2767,15 +2770,18 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         payload.insert("observationStatus".to_string(), json!("found"));
         Ok(payload)
     } else {
-        if process_name_unavailable {
-            payload.insert("degradedReason".into(), json!("window_process_name_unavailable"));
-        }
+        let message = if let Some((reason, field)) = unreadable {
+            payload.insert("degradedReason".into(), json!(reason));
+            format!("A matching candidate's {field} could not be read.")
+        } else if complete {
+            "No visible top-level window matched the query.".to_string()
+        } else {
+            "Window enumeration reached its limit before absence could be established.".to_string()
+        };
         payload.insert("observationStatus".to_string(), json!(if complete { "not_found" } else { "incomplete" }));
         Err(crate::providers::ProviderError::new(
             if complete { "target_not_found" } else { "provider_unavailable" },
-            if complete { "No visible top-level window matched the query." }
-                else if process_name_unavailable { "A matching candidate's process name could not be read." }
-                else { "Window enumeration reached its limit before absence could be established." },
+            message,
             payload,
         ))
     }
@@ -4529,6 +4535,41 @@ mod tests {
             assert!(evaluate_presence_observation("text_absent", Err(error)).is_err());
         }
         assert!(!evaluate_presence_observation("text_absent", Ok(JsonObject::new())).unwrap().0);
+    }
+
+    #[test]
+    fn window_wait_incomplete_title_or_class_is_not_a_negative_match() {
+        let query = json!({"titleContains":"KEY", "className":"Editor", "processName":"editor"});
+        let known = json!({"title":"Longer KEY", "className":"Editor", "processName":"editor"});
+        let observe = |windows: Value| {
+            let list = json!({"observationCompleted":true, "windows":windows});
+            match_window_list(query.as_object().unwrap(), list.as_object().unwrap())
+        };
+        for (candidate, reason) in [
+            (json!({"title":"Long", "titleReadComplete":false, "className":"Editor", "processName":"editor"}),
+                "window_title_unavailable"),
+            (json!({"title":"KEY", "className":"", "processName":"editor"}), "window_class_name_unavailable"),
+        ] {
+            let err = evaluate_presence_observation("window_absent", observe(json!([candidate]))).unwrap_err();
+            assert_eq!(err.code, "provider_unavailable");
+            assert_eq!(err.payload["degradedReason"], reason);
+            assert_eq!(err.payload["enumerationComplete"], true);
+            assert_eq!(err.payload["searchComplete"], false);
+            assert_eq!(err.payload["observationCompleted"], false);
+
+            let hit = observe(json!([candidate, known])).unwrap();
+            assert_eq!(hit["window"], known);
+            assert_eq!(hit["searchComplete"], false);
+            assert_eq!(hit["observationCompleted"], true);
+
+            let mut excluded = candidate;
+            excluded["processName"] = json!("other");
+            let (absent, _) = evaluate_presence_observation("window_absent", observe(json!([excluded]))).unwrap();
+            assert!(absent);
+        }
+        let empty = json!({"title":"", "titleReadComplete":true, "className":"", "processName":""});
+        let (absent, _) = evaluate_presence_observation("window_absent", observe(json!([empty]))).unwrap();
+        assert!(absent);
     }
 
     #[test]

@@ -191,7 +191,9 @@ mod imp {
     use std::path::Path;
 
     use serde_json::{Value, json};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError,
+    };
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -200,7 +202,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetPhysicalCursorPos, GetForegroundWindow, GetWindow,
-        GetShellWindow, GetWindowInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        GetShellWindow, GetWindowInfo, GetWindowTextW, GetWindowThreadProcessId,
         GW_HWNDLAST, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, IsIconic,
         IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWINFO,
@@ -277,23 +279,36 @@ mod imp {
         hash_handle(hwnd_raw(hwnd))
     }
 
+    fn read_title(mut read: impl FnMut(&mut [u16]) -> Option<usize>) -> Option<String> {
+        // The title may grow between Win32 calls. A full buffer can be a prefix.
+        let mut short = [0u16; 512];
+        let copied = read(&mut short)?;
+        if copied < short.len() - 1 {
+            return Some(String::from_utf16_lossy(&short[..copied]));
+        }
+        let mut long = vec![0u16; 65_535 + 2];
+        let copied = read(&mut long)?;
+        (copied < long.len() - 1).then(|| String::from_utf16_lossy(&long[..copied]))
+    }
+
+    fn observed_window_title(hwnd: HWND) -> Option<String> {
+        read_title(|buffer| {
+            unsafe { SetLastError(ERROR_SUCCESS) };
+            let copied = unsafe { GetWindowTextW(hwnd, buffer) };
+            (copied > 0 || (copied == 0 && unsafe { GetLastError() } == ERROR_SUCCESS))
+                .then_some(copied as usize)
+        })
+    }
+
     pub fn window_title(hwnd: HWND) -> String {
-        let len = unsafe { GetWindowTextLengthW(hwnd) };
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len as usize).saturating_add(1)];
-        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if copied <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..copied as usize])
+        observed_window_title(hwnd).unwrap_or_default()
     }
 
     pub fn window_class_name(hwnd: HWND) -> String {
-        let mut buf = vec![0u16; 256];
+        // Leave space for the terminator and a detectable truncation boundary.
+        let mut buf = [0u16; 258];
         let copied = unsafe { GetClassNameW(hwnd, &mut buf) };
-        if copied <= 0 {
+        if copied <= 0 || copied as usize >= buf.len() - 1 {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..copied as usize])
@@ -370,7 +385,7 @@ mod imp {
         }
         let mut process_id: u32 = 0;
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-        let title = window_title(hwnd);
+        let title = observed_window_title(hwnd);
         let rect = window_rect(hwnd);
         let dwm_rect = dpi::dwm_extended_frame_bounds(hwnd)
             .or_else(|| rect.map(|rect| {
@@ -389,7 +404,8 @@ mod imp {
         let handle_hash = hash_handle(hwnd_raw(hwnd));
         obj.insert("processId".to_string(), json!(process_id));
         obj.insert("processName".to_string(), json!(proc_name));
-        obj.insert("title".to_string(), json!(title));
+        obj.insert("titleReadComplete".to_string(), json!(title.is_some()));
+        obj.insert("title".to_string(), json!(title.unwrap_or_default()));
         obj.insert("className".to_string(), json!(class_name));
         obj.insert("handleHash".to_string(), json!(handle_hash));
         obj.insert("windowHandleHash".to_string(), json!(handle_hash));
@@ -719,6 +735,7 @@ mod imp {
         let safe_limit = limit.clamp(1, 200);
         let mut windows: Vec<Value> = Vec::new();
         let mut truncated = false;
+        let mut title_filter_complete = true;
         enum_top_windows(|hwnd| {
             // Hash selection needs no process, DPI, DWM or virtual-desktop metadata
             // from unrelated windows; hydrate only matching candidates.
@@ -728,6 +745,7 @@ mod imp {
             if let Some(info) = window_info(hwnd) {
                 let title = info.get("title").and_then(Value::as_str).unwrap_or("");
                 if !include_untitled && title.trim().is_empty() {
+                    title_filter_complete &= info.get("titleReadComplete") == Some(&Value::Bool(true));
                     return true;
                 }
                 if windows.len() >= safe_limit {
@@ -756,7 +774,8 @@ mod imp {
         out.insert("windows".to_string(), Value::Array(windows));
         out.insert("count".to_string(), json!(count));
         out.insert("truncated".to_string(), json!(truncated));
-        out.insert("observationCompleted".to_string(), json!(!truncated));
+        out.insert("titleFilterComplete".to_string(), json!(title_filter_complete));
+        out.insert("observationCompleted".to_string(), json!(!truncated && title_filter_complete));
         out.insert("enumerationScope".to_string(), json!(enumeration_scope));
         if let Some(hash) = selected_hash {
             out.insert("windowHandleHash".to_string(), json!(hash));
@@ -1155,6 +1174,25 @@ mod imp {
     #[cfg(test)]
     mod geometry_evidence_tests {
         use super::*;
+
+        #[test]
+        fn window_title_retries_a_full_buffer_without_accepting_a_truncated_prefix() {
+            let mut calls = 0;
+            let title = read_title(|buffer| {
+                calls += 1;
+                if calls == 1 {
+                    return Some(buffer.len() - 1);
+                }
+                let text: Vec<_> = "Longer KEY".encode_utf16().collect();
+                buffer[..text.len()].copy_from_slice(&text);
+                Some(text.len())
+            });
+            assert_eq!(title.as_deref(), Some("Longer KEY"));
+            assert_eq!(calls, 2);
+            assert_eq!(read_title(|buffer| Some(buffer.len() - 1)), None);
+            assert_eq!(read_title(|_| None), None);
+            assert_eq!(read_title(|_| Some(0)), Some(String::new()));
+        }
 
         #[test]
         fn hash_lookup_predicate_reads_visibility_only_for_the_matching_candidate() {
