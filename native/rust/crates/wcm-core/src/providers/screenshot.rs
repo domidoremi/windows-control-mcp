@@ -512,8 +512,14 @@ mod imp {
             error.payload.insert("degradedReason".to_string(), json!("print_window_dpi_context_unavailable"));
             error.payload.insert("dpiContextRestored".to_string(), serde_json::Value::Null);
             error.payload.insert("printWindowFrameProduced".to_string(), json!(false));
+            error.payload.insert("captureFrameReadbackCompleted".to_string(), json!(false));
             return Err(error);
         };
+        // Only a complete RGBA readback returns Ok(Some(_)). The worker sends errors without pixels.
+        let result = result.map_err(|mut error| {
+            error.payload.insert("captureFrameReadbackCompleted".to_string(), json!(false));
+            error
+        });
         if restored {
             return result.map_err(|mut error| {
                 error.payload.entry("route".to_string()).or_insert(json!("print-window"));
@@ -536,8 +542,9 @@ mod imp {
                 }));
                 error
             }
-            Ok(_) => {
+            Ok(frame) => {
                 let mut error = ProviderError::unavailable("Could not restore the PrintWindow calling-thread DPI context.");
+                error.payload.insert("captureFrameReadbackCompleted".to_string(), json!(frame.is_some()));
                 error.payload.insert("captureStage".to_string(), json!("dpi_scope_restore"));
                 error.payload.insert("degradedReason".to_string(), json!("print_window_dpi_context_restore_failed"));
                 error
@@ -553,7 +560,7 @@ mod imp {
             }
         }
         error.payload.insert("dpiContextRestored".to_string(), json!(false));
-        error.payload.insert("printWindowFrameProduced".to_string(), json!(produced));
+        error.payload.entry("printWindowFrameProduced".to_string()).or_insert(json!(produced));
         error.payload.insert("backgroundSafe".to_string(), json!(false));
         Err(error)
     }

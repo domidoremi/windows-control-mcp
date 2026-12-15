@@ -2747,6 +2747,7 @@ fn print_window_bounds_reject_empty_and_oversized_rectangles_without_clipping() 
 #[test]
 fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
     let unavailable = finish_print_window_dpi_scope(None).unwrap_err();
+    assert_eq!(unavailable.payload["captureFrameReadbackCompleted"], false);
     assert_eq!(
         unavailable.payload["captureStage"],
         json!("dpi_scope_enter")
@@ -2770,6 +2771,8 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
     };
     let mut error = finish_print_window_dpi_scope(Some((Ok(Some(frame)), false))).unwrap_err();
     assert_eq!(error.payload["captureStage"], json!("dpi_scope_restore"));
+    // The worker serializes this error before the parent adds capture evidence.
+    assert_eq!(error.payload["captureFrameReadbackCompleted"], true);
     assert_eq!(error.payload["printWindowFrameProduced"], json!(true));
     assert_eq!(error.payload["dpiContextRestored"], json!(false));
     assert_eq!(error.payload["captureBounds"]["left"], json!(20));
@@ -2799,6 +2802,8 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
     assert_eq!(error.payload["windowStateChanged"], json!(true));
     assert_eq!(error.payload["observationCompleted"], json!(false));
 
+    let missing = finish_print_window_dpi_scope(Some((Ok(None), false))).unwrap_err();
+    assert_eq!(missing.payload["captureFrameReadbackCompleted"], false);
     let mut original = ProviderError::unavailable("original capture fixture failure");
     original
         .payload
@@ -2809,6 +2814,7 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
     );
     let error = finish_print_window_dpi_scope(Some((Err(original), false))).unwrap_err();
     assert_eq!(error.message, "original capture fixture failure");
+    assert_eq!(error.payload["captureFrameReadbackCompleted"], false);
     assert_eq!(error.payload["captureStage"], json!("fixture_capture"));
     assert_eq!(
         error.payload["degradedReason"],
@@ -2823,4 +2829,12 @@ fn print_window_dpi_scope_failures_preserve_original_errors_and_unsafe_state() {
         error.payload["dpiContextError"]["code"],
         json!("print_window_dpi_context_restore_failed")
     );
+
+    for restored in [true, false] {
+        let mut rejected = ProviderError::unavailable("frame budget exceeded");
+        rejected.payload.insert("printWindowFrameProduced".into(), json!(false));
+        let error = finish_print_window_dpi_scope(Some((Err(rejected), restored))).unwrap_err();
+        assert_eq!(error.payload["printWindowFrameProduced"], false);
+        assert_eq!(error.payload["captureFrameReadbackCompleted"], false);
+    }
 }
