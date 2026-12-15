@@ -731,7 +731,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
 
         let t0 = Instant::now();
         stage = "win32.screenshot.before";
-        let (before, before_capture) = capture_fixture(&mut client, &hash)?;
+        let (before, before_capture) = capture_fixture(&mut client, &hash, stage, t0, &mut steps)?;
         let captured_at = Instant::now();
         steps.push(SmokeStep {
             name: stage.to_string(), ok: before.initial_marker_observed(),
@@ -798,7 +798,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
         stage = "win32.screenshot.after";
-        let (after, capture) = capture_fixture(&mut client, &hash)?;
+        let (after, capture) = capture_fixture(&mut client, &hash, stage, t0, &mut steps)?;
         let before_route = before_capture["data"]["captureRoute"].as_str().ok_or("missing baseline capture route")?;
         let after_route = capture["data"]["captureRoute"].as_str().ok_or("missing follow-up capture route")?;
         let (changed, verified, skipped) = before.compare(&after, before_route, after_route);
@@ -926,6 +926,8 @@ fn retained_desktop_content(content: &Value) -> Value {
         "minimizedStrategy",
         "minimizedWakeAttempted",
         "minimizedWakeApplied",
+        "wakeForegroundPreserved",
+        "wakeCursorPreserved",
         "wakeError",
         "captureCursorRequested",
         "wgcCursorSettingAcknowledged",
@@ -1123,6 +1125,9 @@ fn fixture_invoke_acknowledged(click: &Value, hash: &str, target_id: &str) -> bo
 fn capture_fixture(
     client: &mut McpStdioClient,
     hash: &str,
+    stage: &str,
+    started: Instant,
+    steps: &mut Vec<SmokeStep>,
 ) -> Result<(FixturePixels, Value), String> {
     let response = client.tools_call(
         "screenshot.capture",
@@ -1132,34 +1137,54 @@ fn capture_fixture(
         }),
     )?;
     let content = structured_content(&response, "screenshot.capture(fixture)")?;
+    record_fixture_capture(content, hash, stage, started, steps)
+}
+
+fn record_fixture_capture(
+    content: &Value,
+    hash: &str,
+    stage: &str,
+    started: Instant,
+    steps: &mut Vec<SmokeStep>,
+) -> Result<(FixturePixels, Value), String> {
     let metadata = retained_desktop_content(content);
+    let pixels = validate_fixture_capture(content, hash).inspect_err(|error| {
+        steps.push(SmokeStep {
+            name: stage.to_string(),
+            ok: false,
+            duration_ms: started.elapsed().as_millis(),
+            detail: Some(json!({"capture":metadata,"validationError":error})),
+        });
+        steps.push(fixture_session_step(stage, &metadata));
+    })?;
+    Ok((pixels, metadata))
+}
+
+fn validate_fixture_capture(content: &Value, hash: &str) -> Result<FixturePixels, String> {
     let data = &content["data"];
     if content["ok"].as_bool() != Some(true)
         || data["captureReliable"].as_bool() != Some(true)
         || data["windowHandleHash"].as_str() != Some(hash)
         || !matches!(data["route"].as_str(), Some("wgc-d3d11" | "print-window"))
     {
-        return Err(format!(
-            "fixture capture metadata is not reliable/target-scoped; {metadata}"
-        ));
+        return Err("fixture capture metadata is not reliable/target-scoped".to_string());
     }
     let encoded = data["pngBase64"]
         .as_str()
-        .ok_or_else(|| format!("fixture capture has no delivered inline PNG; {metadata}"))?;
-    let pixels =
-        decode_fixture_pixels(encoded).map_err(|error| format!("{error}; capture={metadata}"))?;
+        .ok_or_else(|| "fixture capture has no delivered inline PNG".to_string())?;
+    let pixels = decode_fixture_pixels(encoded)?;
     if data["width"].as_u64() != Some(u64::from(pixels.width))
         || data["height"].as_u64() != Some(u64::from(pixels.height))
     {
         return Err(format!(
-            "fixture PNG dimensions differ from capture metadata; pixels={}; capture={metadata}", json!(pixels)
+            "fixture PNG dimensions differ from capture metadata; pixels={}", json!(pixels)
         ));
     }
     for field in [
         "captureAttempted", "captureProduced", "captureFrameReadbackCompleted", "captureOutputDelivered",
     ] {
         if data[field].as_bool() != Some(true) {
-            return Err(format!("fixture capture did not complete native stage {field}; {metadata}"));
+            return Err(format!("fixture capture did not complete native stage {field}"));
         }
     }
     if data["captureRoute"] != data["route"]
@@ -1170,10 +1195,10 @@ fn capture_fixture(
         || data["captureFrameByteBudget"].as_u64() != Some(64 * 1024 * 1024)
     {
         return Err(format!(
-            "fixture native-frame metadata differs from the delivered PNG/route; pixels={}; capture={metadata}", json!(pixels)
+            "fixture native-frame metadata differs from the delivered PNG/route; pixels={}", json!(pixels)
         ));
     }
-    Ok((pixels, metadata))
+    Ok(pixels)
 }
 
 fn resolve_fixture_button(
@@ -1518,6 +1543,72 @@ mod tests {
                 assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
             }
         }
+    }
+
+    #[test]
+    fn fixture_failed_initial_capture_preserves_provider_error_and_missing_session_data() {
+        let stage = "win32.screenshot.before";
+        let sample = json!({
+            "captureProduced":true, "captureOutputDelivered":false,
+            "degradedReason":"capture_output_write_failed", "windowStateChanged":false,
+            "foregroundPreserved":true, "cursorPreserved":false, "backgroundSafe":false,
+        });
+        let content = json!({"ok":false,"error":{"code":"provider_unavailable"},"evidence":sample});
+        let mut steps = Vec::new();
+        let error = record_fixture_capture(&content, "fixture", stage, Instant::now(), &mut steps)
+            .err().unwrap();
+        append_fixture_failure(&mut steps, stage, error, false, None);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].name, stage);
+        assert!(!steps[0].ok);
+        let rejected = steps[0].detail.as_ref().unwrap();
+        assert_eq!(rejected["capture"]["error"]["code"], "provider_unavailable");
+        assert_eq!(rejected["capture"]["evidence"], sample);
+        assert_eq!(steps[1].name, "win32.screenshot.before.session");
+        assert!(!steps[1].ok);
+        let session = steps[1].detail.as_ref().unwrap();
+        assert_eq!(session["missingEndpointFields"], json!([
+            "data.foregroundPreserved", "data.cursorPreserved", "data.backgroundSafe",
+        ]));
+        assert_eq!(session["unconfirmedEndpointFields"], json!([
+            "evidence.cursorPreserved", "evidence.backgroundSafe",
+        ]));
+        let failure = steps[2].detail.as_ref().unwrap();
+        assert_eq!(failure["dispatched"], false);
+        assert_eq!(failure.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(failure["expectedResultVerified"], false);
+    }
+
+    #[test]
+    fn fixture_invalid_followup_png_keeps_confirmed_dispatch_without_assuming_change() {
+        let stage = "win32.screenshot.after";
+        let sample = json!({
+            "route":"wgc-d3d11", "captureReliable":true, "windowHandleHash":"fixture",
+            "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+        });
+        let mut content = json!({"ok":true,"data":sample,"evidence":sample});
+        content["data"]["pngBase64"] = json!("invalid*fixture*");
+        let mut steps = vec![SmokeStep {
+            name: "uia.action.click".to_string(), ok: true, duration_ms: 0,
+            detail: Some(json!({"data":{"dispatched":true},"evidence":{"dispatched":true}})),
+        }];
+        let error = record_fixture_capture(&content, "fixture", stage, Instant::now(), &mut steps)
+            .err().unwrap();
+        append_fixture_failure(&mut steps, stage, error, true, None);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[1].name, stage);
+        assert!(!steps[1].ok);
+        let detail = steps[1].detail.as_ref().unwrap();
+        assert_eq!(detail["capture"]["data"], sample);
+        assert!(detail["validationError"].is_string());
+        assert!(!detail.to_string().contains("invalid*fixture*"));
+        assert_eq!(steps[2].name, "win32.screenshot.after.session");
+        assert!(steps[2].ok);
+        let failure = steps[3].detail.as_ref().unwrap();
+        assert_eq!(failure["failureStage"], stage);
+        assert_eq!(failure["dispatched"], true);
+        assert_eq!(failure.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(failure["expectedResultVerified"], false);
     }
 
     #[test]
