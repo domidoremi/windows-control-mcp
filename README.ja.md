@@ -184,7 +184,7 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 画像の待機では PNG を一度だけデコードします。待機中に `templatePath` のファイルを置き換えたり削除したりしても、同じ画像で比較を続けます。テンプレートを変更するには、新たに待機を開始します。テンプレートの読み込みやデコードに失敗すると `minimizedWakeAttempted=false`、`captureAttempted=false`、`conditionVerified=false` を返します。
 
-`observe.start` の有効期間 `ttlMs` には初回のウィンドウ列挙と購読登録の時間も含まれます。保存前に期限が切れると `timeout` と `sessionStored=false` を返します。購読解除の結果を確認してから、有効期間を延ばして再試行します。
+`observe.start` の有効期間 `ttlMs` は最初のウィンドウ一覧を取得する前から数えます。UIA の登録中やセッションの保存時に期限が切れると `timeout` と `sessionStored=false` を返します。`registrationOutcomeUnconfirmed=true` は登録結果の応答が届いていないことを示します。再試行する前に `nativeUiaEvents` で解除状況を確認してください。コールバックの停止後も Windows がハンドラーを削除中の場合があります。
 
 ウィンドウ一覧の取得に失敗した場合、`windowEnumerationAttempted=true` は取得を試みたことを示します。`observe.start` はセッションの作成も UIA の購読も行いません。`observe.snapshot` と `observe.events` はキャッシュの更新、イベントの取り出し、ウィンドウの復元、画像取得を省きます。`captureRoute=none` は画像取得が始まっていないことを示します。
 

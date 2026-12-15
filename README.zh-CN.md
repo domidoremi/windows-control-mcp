@@ -184,7 +184,7 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 每次图片等待只解码一次 PNG。等待期间替换或删除 `templatePath` 指向的文件，后续比较仍使用原图。要换模板，请发起新的等待。模板读取或解码失败时返回 `minimizedWakeAttempted=false`、`captureAttempted=false` 和 `conditionVerified=false`。
 
-`observe.start` 的 `ttlMs` 包含初始窗口枚举和订阅注册耗时。写入时已过期会返回 `timeout` 和 `sessionStored=false`。检查原生清理结果后，可延长有效期重试。
+`observe.start` 的 `ttlMs` 从首次列出窗口前开始计时。注册 UIA 或保存会话时发现已过期，会返回 `timeout` 和 `sessionStored=false`。`registrationOutcomeUnconfirmed=true` 表示没有收到注册结果。重试前请查看 `nativeUiaEvents` 中的清理记录。取消回调后，系统可能仍在移除监听器。
 
 列出窗口失败时，`windowEnumerationAttempted=true` 表示已尝试读取窗口列表。`observe.start` 不会创建会话或订阅 UIA。`observe.snapshot` 和 `observe.events` 不会更新缓存、取走事件、唤醒窗口或截图。`captureRoute=none` 表示没有开始截图。
 

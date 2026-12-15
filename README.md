@@ -184,7 +184,7 @@ When `target.resolve` finds an OCR or image target, `data` and `evidence` report
 
 Each image wait decodes its PNG once. Replacing or removing `templatePath` during the wait leaves the comparison unchanged. Start a new wait to load a different template. Template read or decode failures report `minimizedWakeAttempted=false`, `captureAttempted=false` and `conditionVerified=false`.
 
-The `observe.start` lifetime (`ttlMs`) includes initial window enumeration and subscription setup. If it expires before storage, the call returns `timeout` with `sessionStored=false`. Check any native cleanup diagnostics before retrying with a longer lifetime.
+The `observe.start` timer (`ttlMs`) starts before the initial window list is read. If the session expires during UIA registration or at storage, the call returns `timeout` with `sessionStored=false`. `registrationOutcomeUnconfirmed=true` means no registration reply arrived. Check cleanup details in `nativeUiaEvents` before retrying. Windows may still be removing handlers after callbacks stop.
 
 If listing windows fails, `windowEnumerationAttempted=true` shows that the call tried to read the window list. `observe.start` creates no session or UIA subscription. `observe.snapshot` and `observe.events` leave the cache and event buffer untouched. They skip wake and capture. `captureRoute=none` means no capture started.
 
