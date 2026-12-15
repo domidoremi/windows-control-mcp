@@ -206,7 +206,7 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 UIA の待機に有効なセッションまたは購読がない場合、`attempts=0` と `conditionVerified=false` を返します。`degradedReason` はそれぞれ `observation_session_unavailable` または `native_uia_subscription_unavailable` です。自動でポーリングに切り替えません。
 
-`observe.stop` は今回セッションを削除した場合のみ `releasedBuffers=true` を返します。削除時に期限切れなら `sessionExpired=true` です。再度停止しても解放は行いません。UIA ハンドラーの削除確認は `nativeHandlerRemovalAcknowledged` で確認します。
+`observe.stop` は今回セッションを削除した場合のみ `releasedBuffers=true` を返します。削除時に期限切れなら `sessionExpired=true` です。UIA ハンドラーの削除は `nativeHandlerRemovalAcknowledged` で確認します。確認が取れない場合はセッションが残っている間に再試行してください。購読が終了し、未削除のハンドラーがなければ、記録済みの結果を使います。
 
 </details>
 

@@ -206,7 +206,7 @@ In `budgetUsage`, `screenshotsStarted` counts frame requests recorded by the ses
 
 A UIA wait with a missing session or subscription returns `attempts=0` and `conditionVerified=false`. Check `degradedReason` for `observation_session_unavailable` or `native_uia_subscription_unavailable`. No polling fallback runs.
 
-`observe.stop` reports `releasedBuffers=true` only when this call removes a session, including one that expired before removal (`sessionExpired=true`). A repeated stop releases nothing. Check `nativeHandlerRemovalAcknowledged` separately for UIA cleanup.
+`observe.stop` reports `releasedBuffers=true` only when this call removes a session. `sessionExpired=true` means it had already expired. Check `nativeHandlerRemovalAcknowledged` for UIA cleanup. If confirmation is missing, retry while the session still exists. A retry uses the recorded result when the subscription is closed and no handlers remain.
 
 </details>
 

@@ -206,7 +206,7 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 UIA 等待缺少有效会话或订阅时返回 `attempts=0` 和 `conditionVerified=false`。`degradedReason` 分别为 `observation_session_unavailable` 或 `native_uia_subscription_unavailable`。不会自动转为轮询。
 
-`observe.stop` 仅在本次移除会话时返回 `releasedBuffers=true`，包括移除时已过期的会话（`sessionExpired=true`）。重复停止不会再次释放。UIA 处理器清理须另查 `nativeHandlerRemovalAcknowledged`。
+`observe.stop` 仅在本次移除会话时返回 `releasedBuffers=true`。移除时已过期的会话会标记 `sessionExpired=true`。`nativeHandlerRemovalAcknowledged` 表示是否已确认移除 UIA 监听器。没有收到确认时，可在会话仍存在时重试。订阅已关闭且没有待移除的监听器时，重试会直接使用已有结果。
 
 </details>
 
