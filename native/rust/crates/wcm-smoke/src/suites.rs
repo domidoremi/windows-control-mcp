@@ -625,6 +625,13 @@ fn run_install_rollback_inner(
 }
 
 pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
+    run_win32_fixture_with_budget(options, 50)
+}
+
+pub fn run_win32_fixture_with_budget(options: CoreSmokeOptions, budget_ms: u64) -> Result<SmokeReport, String> {
+    if !(50..=5000).contains(&budget_ms) {
+        return Err("--uia-search-ms requires an integer from 50 to 5000".into());
+    }
     let started = Instant::now();
     let mut runtime = FixtureRuntime::planned()?;
     let runtime_dir = runtime.path().to_string_lossy().into_owned();
@@ -750,7 +757,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
 
         stage = "uia.target.resolve";
         let (target_id, resolve_safe) = resolve_fixture_button(
-            &mut client, &hash, INITIAL_BUTTON_NAME, stage, &mut steps,
+            &mut client, &hash, INITIAL_BUTTON_NAME, stage, budget_ms, &mut steps,
         )?;
         if !resolve_safe {
             return Err("Session preservation was not confirmed before Invoke. Skipped the click.".to_string());
@@ -793,7 +800,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             detail: Some(json!({"handlerReceiptObserved":true,"expectedResultVerified":false})),
         });
         stage = "uia.expected-state";
-        resolve_fixture_button(&mut client, &hash, INVOKED_BUTTON_NAME, stage, &mut steps)?;
+        resolve_fixture_button(&mut client, &hash, INVOKED_BUTTON_NAME, stage, budget_ms, &mut steps)?;
         // Runtime throttles from the completed capture, not the request start.
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
@@ -834,7 +841,14 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
     }
     // Stop the consumer before destroying the target it may still reference.
     let t0 = Instant::now();
-    let mut mcp_closed = append_cleanup(&mut steps, "mcp.shutdown", t0, client.finish());
+    let shutdown = client.finish_report();
+    let mut mcp_closed = cleanup_complete(&shutdown);
+    steps.push(SmokeStep {
+        name: "mcp.shutdown".to_string(),
+        ok: mcp_closed,
+        duration_ms: t0.elapsed().as_millis(),
+        detail: Some(shutdown),
+    });
     let t0 = Instant::now();
     let mut fixture_closed = append_cleanup(
         &mut steps,
@@ -1206,6 +1220,7 @@ fn resolve_fixture_button(
     hash: &str,
     name: &str,
     stage: &str,
+    budget_ms: u64,
     steps: &mut Vec<SmokeStep>,
 ) -> Result<(String, bool), String> {
     let started = Instant::now();
@@ -1213,10 +1228,10 @@ fn resolve_fixture_button(
         "target.resolve",
         json!({"kind":"uia","query":{
         "windowHandleHash":hash,"name":name,"controlType":"Button"
-    },"timeoutMs":50.0,"evidenceLevel":"standard"}),
+    },"timeoutMs":budget_ms,"evidenceLevel":"standard"}),
     )?;
     let content = structured_content(&response, "target.resolve(fixture)")?;
-    record_fixture_button(content, hash, name, stage, started, steps)
+    record_fixture_button(content, hash, name, stage, budget_ms, started, steps)
 }
 
 fn record_fixture_button(
@@ -1224,6 +1239,7 @@ fn record_fixture_button(
     hash: &str,
     name: &str,
     stage: &str,
+    budget_ms: u64,
     started: Instant,
     steps: &mut Vec<SmokeStep>,
 ) -> Result<(String, bool), String> {
@@ -1236,8 +1252,8 @@ fn record_fixture_button(
         || name_observed != Some(true)
         || content.pointer("/data/requestedIndex").and_then(Value::as_u64) != Some(0)
         || content.pointer("/evidence/requestedIndex").and_then(Value::as_u64) != Some(0)
-        || content.pointer("/data/timeoutMs").and_then(Value::as_u64) != Some(50)
-        || content.pointer("/evidence/timeoutMs").and_then(Value::as_u64) != Some(50)
+        || content.pointer("/data/timeoutMs").and_then(Value::as_u64) != Some(budget_ms)
+        || content.pointer("/evidence/timeoutMs").and_then(Value::as_u64) != Some(budget_ms)
         || content.pointer("/data/timeoutScope").and_then(Value::as_str) != Some("uia_search")
         || content.pointer("/evidence/timeoutScope").and_then(Value::as_str) != Some("uia_search")
         || content
@@ -1612,6 +1628,31 @@ mod tests {
     }
 
     #[test]
+    fn fixture_search_budget_is_bounded_and_requires_both_receipts() {
+        for ms in [49, 5001] {
+            let error = run_win32_fixture_with_budget(CoreSmokeOptions::default(), ms).unwrap_err();
+            assert!(error.contains("--uia-search-ms"));
+        }
+        for ms in [50, 500, 5000] {
+            let sample = json!({
+                "timeoutMs":ms, "timeoutScope":"uia_search", "requestedIndex":0,
+                "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+                "targetId":"uia:button", "target":{"windowHandleHash":"fixture", "name":INITIAL_BUTTON_NAME},
+            });
+            let content = json!({"ok":true, "data":sample, "evidence":sample});
+            let read = |result: &Value| record_fixture_button(
+                result, "fixture", INITIAL_BUTTON_NAME, "uia.target.resolve", ms, Instant::now(), &mut Vec::new(),
+            );
+            assert_eq!(read(&content).unwrap(), ("uia:button".into(), true));
+            for section in ["data", "evidence"] {
+                let mut inconsistent = content.clone();
+                inconsistent[section]["timeoutMs"] = json!(ms + 1);
+                assert!(read(&inconsistent).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn fixture_root_timeout_keeps_search_and_session_evidence_before_dispatch() {
         let stage = "uia.target.resolve";
         let sample = json!({
@@ -1623,7 +1664,7 @@ mod tests {
         content["data"]["pngBase64"] = json!("unretained-fixture-data");
         let mut steps = Vec::new();
         let error = record_fixture_button(
-            &content, "fixture", INITIAL_BUTTON_NAME, stage, Instant::now(), &mut steps,
+            &content, "fixture", INITIAL_BUTTON_NAME, stage, 50, Instant::now(), &mut steps,
         ).unwrap_err();
         append_fixture_failure(&mut steps, stage, error, false, None);
         assert_eq!(steps.len(), 3);
@@ -1655,7 +1696,7 @@ mod tests {
         let content = json!({"ok":false,"error":{"code":"timeout"},"evidence":sample});
         let mut steps = Vec::new();
         let error = record_fixture_button(
-            &content, "fixture", INITIAL_BUTTON_NAME, stage, Instant::now(), &mut steps,
+            &content, "fixture", INITIAL_BUTTON_NAME, stage, 50, Instant::now(), &mut steps,
         ).unwrap_err();
         append_fixture_failure(&mut steps, stage, error, false, None);
         assert_eq!(steps[0].detail.as_ref().unwrap()["evidence"], sample);
@@ -1690,7 +1731,7 @@ mod tests {
             detail: Some(json!({"data":{"dispatched":true},"evidence":{"dispatched":true}})),
         }];
         let error = record_fixture_button(
-            &content, "fixture", INVOKED_BUTTON_NAME, stage, Instant::now(), &mut steps,
+            &content, "fixture", INVOKED_BUTTON_NAME, stage, 50, Instant::now(), &mut steps,
         ).unwrap_err();
         append_fixture_failure(&mut steps, stage, error, true, None);
         assert_eq!(steps.len(), 4);

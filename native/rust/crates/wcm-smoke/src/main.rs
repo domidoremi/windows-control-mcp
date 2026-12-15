@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use wcm_smoke::fixture_window::run_fixture_window;
 use wcm_smoke::suites::{
     CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
-    run_install_rollback_smoke, run_win32_fixture_smoke,
+    run_install_rollback_smoke, run_win32_fixture_smoke, run_win32_fixture_with_budget,
 };
 
 fn print_json(value: &SmokeReport) -> ExitCode {
@@ -38,7 +38,7 @@ fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
-    eprintln!("  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>]");
+    eprintln!("  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]");
     eprintln!("  windows-control-smoke agent-lifecycle [--root <dir>]");
     eprintln!("  windows-control-smoke fixture-window [--title <title>]");
 }
@@ -118,9 +118,18 @@ fn run() -> ExitCode {
         }
         "win32-fixture" => {
             let mut opts = CoreSmokeOptions::default();
+            let mut budget = None;
             let mut idx = 0;
             while idx < rest.len() {
                 match rest[idx].as_str() {
+                    "--uia-search-ms" => {
+                        let value = next_arg(rest, &mut idx, "--uia-search-ms");
+                        let Some(ms) = value.ok().and_then(|v| v.parse::<u64>().ok()) else {
+                            eprintln!("--uia-search-ms requires an integer from 50 to 5000");
+                            return ExitCode::from(2);
+                        };
+                        budget = Some(ms);
+                    }
                     "--root" => match next_arg(rest, &mut idx, "--root") {
                         Ok(v) => opts.root = Some(PathBuf::from(v)),
                         Err(e) => {
@@ -142,7 +151,11 @@ fn run() -> ExitCode {
                 }
                 idx += 1;
             }
-            match run_win32_fixture_smoke(opts) {
+            let result = match budget {
+                Some(ms) => run_win32_fixture_with_budget(opts, ms),
+                None => run_win32_fixture_smoke(opts),
+            };
+            match result {
                 Ok(report) => print_json(&report),
                 Err(err) => {
                     eprintln!("smoke win32-fixture: {err}");

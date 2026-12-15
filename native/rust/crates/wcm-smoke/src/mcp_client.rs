@@ -263,7 +263,7 @@ impl McpStdioClient {
     }
 
     pub fn finish(&mut self) -> Result<Value, String> {
-        let report = self.shutdown(false);
+        let report = self.finish_report();
         if cleanup_complete(&report) {
             Ok(report)
         } else {
@@ -273,16 +273,21 @@ impl McpStdioClient {
         }
     }
 
+    pub(crate) fn finish_report(&mut self) -> Value {
+        self.shutdown(false)
+    }
+
     fn shutdown(&mut self, force: bool) -> Value {
         if let Some(report) = &self.cleanup.initial {
             return report.clone();
         }
         self.sender.take();
-        let report = shutdown_stdio_child(
+        let mut report = shutdown_stdio_child(
             &mut self.child,
             &mut self.io_thread,
             if force { Duration::ZERO } else { EXIT_GRACE },
         );
+        report["cleanupCompleted"] = json!(cleanup_complete(&report));
         self.cleanup.initial = Some(report.clone());
         report
     }
@@ -380,6 +385,7 @@ pub(crate) fn shutdown_stdio_child(
         }
     }
     let termination_attempted = status.is_none();
+    let exited_before_termination = query_failure.is_none().then_some(status.is_some());
     let mut termination_acknowledged = None;
     let mut termination_failure = None;
     if termination_attempted {
@@ -398,6 +404,8 @@ pub(crate) fn shutdown_stdio_child(
     let io_panicked = join_finished_io(io_thread, deadline);
     json!({
         "processId": child.id(),
+        "serverExitGraceMs": grace.as_millis(),
+        "serverExitObservedBeforeTermination": exited_before_termination,
         "serverExitObserved": status.is_some(),
         "serverExitCode": status.as_ref().and_then(|status| status.code()),
         "serverTerminationAttempted": termination_attempted,
@@ -596,6 +604,17 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_distinguishes_a_prior_exit_from_termination() {
+        let report = shutdown_stdio_child(&mut exited_child(), &mut None, EXIT_GRACE);
+        assert!(cleanup_complete(&report));
+        assert_eq!(report["serverExitGraceMs"], 250);
+        assert_eq!(report["serverExitObservedBeforeTermination"], true);
+        assert_eq!(report["serverTerminationAttempted"], false);
+        assert_eq!(report.get("serverTerminationAcknowledged"), Some(&Value::Null));
+        assert_eq!(report["serverExitCode"], 0);
+    }
+
+    #[test]
     fn shutdown_recheck_joins_late_io_without_changing_the_initial_failure() {
         let (release, blocked) = mpsc::channel::<()>();
         let mut thread = Some(thread::spawn(move || blocked.recv().unwrap()));
@@ -604,13 +623,15 @@ mod tests {
         let mut client = McpStdioClient {
             child: exited_child(), sender: None, io_thread: thread,
             cleanup: StdioCleanup {
-                initial: Some(json!({"serverExitObserved":true,"serverExitCode":0,
+                initial: Some(json!({"serverExitObserved":true,"serverExitCode":0,"cleanupCompleted":false,
                     "ioThreadReleased":false,"ioThreadPanicked":false})),
                 ..Default::default()
             },
             response_timeout: Duration::ZERO, next_id: 1, server_desc: "controlled".into(),
         };
         let first = client.finish().unwrap_err();
+        assert_eq!(client.finish_report()["cleanupCompleted"], false);
+        assert_eq!(client.finish_report()["ioThreadReleased"], false);
         release.send(()).unwrap();
         let later = client.recheck_shutdown().unwrap();
         assert!(cleanup_complete(&later));
