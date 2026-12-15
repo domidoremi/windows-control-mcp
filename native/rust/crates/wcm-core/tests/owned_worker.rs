@@ -174,6 +174,29 @@ mod windows_test {
         result
     }
 
+    fn setup_receipt(result: &Value) -> Value {
+        let parent = if result["ok"] == true { &result["data"] } else { &result["evidence"] };
+        let mut record = json!({
+            "resultOk":result["ok"], "errorCode":result["error"]["code"], "durationMs":result["durationMs"],
+            "windowCount":parent["windows"].as_array().map(Vec::len),
+        });
+        for key in [
+            "requestSubmitted", "requestCompleted", "workerRequestSubmitted", "workerRequestCompleted",
+            "workerReady", "processResumeAcknowledged", "dispatched", "visualChangeObserved", "verified",
+            "foregroundPreserved", "cursorPreserved", "backgroundSafe", "cleanupPending",
+        ] {
+            record[key] = parent[key].clone();
+        }
+        record
+    }
+
+    fn setup_call(runtime: &Runtime, args: Value) -> Value {
+        let action = args["action"].clone();
+        let result = call(runtime, args);
+        assert!(result["ok"] == true, "Owned fixture {action} failed: {}", setup_receipt(&result));
+        result
+    }
+
     #[derive(Clone, Copy, Default)]
     struct SessionEndpoint {
         foreground: Option<isize>,
@@ -284,6 +307,11 @@ mod windows_test {
     struct SessionCloseGuard<F: FnOnce() -> Value>(Option<F>);
 
     impl<F: FnOnce() -> Value> SessionCloseGuard<F> {
+        // The caller takes responsibility for closing the successfully initialized session.
+        fn handoff(mut self) {
+            self.0 = None;
+        }
+
         fn close(mut self) -> Value {
             // Disarm before calling the provider or asserting the first result.
             let first = self.0.take().unwrap()();
@@ -352,6 +380,16 @@ mod windows_test {
         assert!(!receipt.to_string().contains("fixture-only"));
         assert!(pending_close_retry(&failed, "fixture-only"));
         assert!(!pending_close_retry(&failed, "other"));
+        let mut startup = failed.clone();
+        startup["evidence"]["workerRequestSubmitted"] = json!(true);
+        startup["evidence"]["pixels"] = json!("fixture-only");
+        let setup = setup_receipt(&startup);
+        assert_eq!(setup["errorCode"], "timeout");
+        assert_eq!(setup["workerRequestSubmitted"], true);
+        assert!(!setup.to_string().contains("fixture-only"));
+        let inspect = setup_receipt(&json!({"ok":true,"data":{"windows":[{"title":"fixture-only"}]}}));
+        assert_eq!(inspect["windowCount"], 1);
+        assert!(!inspect.to_string().contains("fixture-only"));
         let mut desktop_reports = Vec::new();
         close_fixture_desktop(|| Ok(()), |record| desktop_reports.push(record)).unwrap();
         assert_eq!(desktop_reports, [json!({
@@ -407,6 +445,10 @@ mod windows_test {
         let mut expected = receipt;
         expected["fixtureUnwinding"] = json!(true);
         assert_eq!(first.take(), expected);
+        SessionCloseGuard(Some(|| {
+            events.borrow_mut().push("premature close");
+            json!({"ok":true})
+        })).handoff();
         let explicit = SessionCloseGuard(Some(|| {
             events.borrow_mut().push("explicit");
             json!({"ok":true})
@@ -1560,20 +1602,21 @@ mod windows_test {
             executable.to_string_lossy().to_string(),
         );
         let runtime = Runtime::new(env);
-        let created = good(
+        let created = setup_call(
             &runtime,
             json!({"action":"create","ttlMs":30_000.0,"memoryLimitMiB":512.0}),
         );
+        let id = created["data"]["sessionId"].as_str().unwrap().to_string();
+        let session = owned_session_guard(&runtime, &id);
         assert_eq!(
             created["data"]["expiresAt"].as_i64().unwrap() - created["data"]["createdAt"].as_i64().unwrap(),
             30_000,
         );
         assert_eq!(created["data"]["memoryLimitMiB"], json!(512));
-        let id = created["data"]["sessionId"].as_str().unwrap().to_string();
         let blocked = call(&runtime, json!({"action":"startWorker","sessionId":id}));
         assert_eq!(blocked["error"]["code"], json!("intrusive_ack_required"));
         assert_eq!(blocked["evidence"]["requestSubmitted"], json!(false));
-        let started = good(
+        let started = setup_call(
             &runtime,
             json!({
                 "action":"startWorker","sessionId":id,
@@ -1590,13 +1633,15 @@ mod windows_test {
             started["data"]["workerVersion"],
             json!(wcm_core::SERVER_VERSION)
         );
+        session.handoff();
         (runtime, created, started, id)
     }
 
     pub(super) fn worker_startup_fixture() {
         let (runtime, created, started, id) = start_owned_worker();
-        let inspected = good(&runtime, json!({"action":"inspect","sessionId":id}));
-        let closed = owned_session_guard(&runtime, &id).close();
+        let session = owned_session_guard(&runtime, &id);
+        let inspected = setup_call(&runtime, json!({"action":"inspect","sessionId":id}));
+        let closed = session.close();
         let data = &started["data"];
         let last = &inspected["data"]["lastOperation"];
         assert_eq!(last["action"], "startWorker");
@@ -1649,8 +1694,10 @@ mod windows_test {
 
     fn start_owned_fixture_with_args(arguments: &[&str]) -> OwnedFixture {
         let (runtime, created, started, id) = start_owned_worker();
+        // Declare this before the desktop so unwinding releases the controller's handle first.
+        let session = owned_session_guard(&runtime, &id);
         let executable = std::env::current_exe().unwrap();
-        let launched = good(
+        let launched = setup_call(
             &runtime,
             json!({
                 "action":"launch","sessionId":id,"executable":executable.to_string_lossy(),
@@ -1661,7 +1708,7 @@ mod windows_test {
         assert_eq!(launched["data"]["processResumeAcknowledged"], json!(true));
         let deadline = Instant::now() + Duration::from_secs(3);
         let hash = loop {
-            let inspect = good(&runtime, json!({"action":"inspect","sessionId":id}));
+            let inspect = setup_call(&runtime, json!({"action":"inspect","sessionId":id}));
             if let Some(target) = inspect["data"]["windows"]
                 .as_array()
                 .unwrap()
@@ -1672,7 +1719,7 @@ mod windows_test {
             }
             assert!(
                 Instant::now() < deadline,
-                "Owned fixture window was not observed: {inspect}"
+                "Owned fixture window was not observed: {}", setup_receipt(&inspect)
             );
             thread::sleep(Duration::from_millis(20));
         };
@@ -1681,6 +1728,7 @@ mod windows_test {
         let desktop = FixtureDesktop::open(created["data"]["desktopName"].as_str().unwrap());
         let fixture_pid = launched["data"]["processId"].as_u64().unwrap() as u32;
         let hwnd = desktop.window(fixture_pid, &hash);
+        session.handoff();
         OwnedFixture { runtime, created, started, launched, id, hash, desktop, fixture_pid, hwnd }
     }
 
