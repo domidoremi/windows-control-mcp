@@ -186,6 +186,8 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 `observe.start` 的 `ttlMs` 包含初始窗口枚举和订阅注册耗时。写入时已过期会返回 `timeout` 和 `sessionStored=false`。检查原生清理结果后，可延长有效期重试。
 
+列出窗口失败时，`windowEnumerationAttempted=true` 表示已尝试读取窗口列表。`observe.start` 不会创建会话或订阅 UIA。`observe.snapshot` 和 `observe.events` 不会更新缓存、取走事件、唤醒窗口或截图。`captureRoute=none` 表示没有开始截图。
+
 即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
 
 `observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。每次采集前后核对句柄、线程和进程。目标失效时该次采样失败，`visualTargetIdentityPhase` 标明阶段。首次采样、路径切换或并发写回时基线目标已变，均建立新基线，`visualChangeObserved=null`。

@@ -186,6 +186,8 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 `observe.start` の有効期間 `ttlMs` には初回のウィンドウ列挙と購読登録の時間も含まれます。保存前に期限が切れると `timeout` と `sessionStored=false` を返します。購読解除の結果を確認してから、有効期間を延ばして再試行します。
 
+ウィンドウ一覧の取得に失敗した場合、`windowEnumerationAttempted=true` は取得を試みたことを示します。`observe.start` はセッションの作成も UIA の購読も行いません。`observe.snapshot` と `observe.events` はキャッシュの更新、イベントの取り出し、ウィンドウの復元、画像取得を省きます。`captureRoute=none` は画像取得が始まっていないことを示します。
+
 `refresh=false` でも両方の読み取りで購読中の UIA 通知を取得します。取得に失敗した場合は、`windowRefreshApplied` でウィンドウ概要の更新有無、`nativeEventBufferDrained` で今回のキューの読み取り有無を確認します。セッションが無効な場合は作り直します。
 
 `observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。取得前後にハンドル、スレッド、プロセスを照合し、対象を確認できない場合は取得に失敗した段階を `visualTargetIdentityPhase` に記録します。初回、経路変更時、並行処理による基準対象の変更時には基準を設定し、`visualChangeObserved=null` を返します。

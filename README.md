@@ -186,6 +186,8 @@ Each image wait decodes its PNG once. Replacing or removing `templatePath` durin
 
 The `observe.start` lifetime (`ttlMs`) includes initial window enumeration and subscription setup. If it expires before storage, the call returns `timeout` with `sessionStored=false`. Check any native cleanup diagnostics before retrying with a longer lifetime.
 
+If listing windows fails, `windowEnumerationAttempted=true` shows that the call tried to read the window list. `observe.start` creates no session or UIA subscription. `observe.snapshot` and `observe.events` leave the cache and event buffer untouched. They skip wake and capture. `captureRoute=none` means no capture started.
+
 Both reads collect subscribed UIA signals even with `refresh=false`. If collection fails, `windowRefreshApplied` reports whether the window summary was updated and `nativeEventBufferDrained` reports whether this call drained the native queue. Start a new session if the old one is unavailable.
 
 `observe.snapshot` with `includeFrameDiff=true` compares frames from the same window and route. It checks the handle, thread and process before and after capture. Identity loss fails the sample and reports `visualTargetIdentityPhase`. The first sample, a route switch or a concurrent change of baseline target establishes a new baseline with `visualChangeObserved=null`.
