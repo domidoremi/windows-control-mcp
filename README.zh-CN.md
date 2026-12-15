@@ -78,6 +78,8 @@ args = []
 
 `worker_before_capture` 表示 PrintWindow 工作进程已启动，在绘制前失去了目标。此时 `printWindowFallbackAttempted=true`，没有取得新图像。隔离桌面的 `lastOperation` 也会记录失效阶段。
 
+PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.replyIdentityMismatch` 记录首个不匹配的字段，工具不交付图像。若字段为 `version`，请确认截图工作进程与调用方版本一致。运行本地测试前先重新构建调试程序。
+
 `worker_after_readback` 表示工作进程已读完像素，复查时无法确认还是原窗口。它会丢弃图片，只返回错误。此时 `captureFrameReadbackCompleted=true`，`captureOutputDelivered=false`。
 
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
@@ -120,6 +122,7 @@ args = []
 | `route`、`workerNativeRoute` | 隔离回执和 `lastOperation` 分别记录请求走的路径和工作进程实际报告的路径。截图、查找或操作请求入队后未收到有效回执时，工作进程路径、派发和画面变化均为 `null`，`backgroundSafe=false`。先检查目标状态，避免重复操作。 |
 | `workerRequestSubmitted` | 隔离截图、查找和操作分两步排队。管理器先接收请求，再转给工作进程。`false` 表示未转交，`true` 表示已进入工作进程的发送队列。管理器未回复时返回 `null`。入队不保证操作生效。 |
 | `workerReady` | `startWorker` 分别记录创建进程和加入作业对象的结果。即使两步都成功，初始化仍可能失败。此时保留已确认的次数，返回 `workerReady=false`。检查 `workerCleanup` 了解清理结果。 |
+| `cleanupAttempted`、`workerProcessHandleRetained` | 隔离会话成功关闭后，顶层 `workerProcessHandleRetained=false` 表示会话已释放工作进程对象。系统句柄是否关闭没有独立验证。查询已归档的会话或再次关闭时返回 `cleanupAttempted=false`，`workerCleanup` 保留上次清理时的观测。 |
 | `workerInitializationVerified` | 首次启动时，`workerRequestCompleted=true` 表示收到了匹配的回复。初始化检查通过时本字段为 `true`，被拒绝或检查失败时为 `false`，缺少有效回复时为 `null`。`workerInitializationMismatch` 标出不匹配的字段。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
@@ -132,7 +135,9 @@ args = []
 | `visualTargetIdentityPhase=after_wake` | `action.interact` 在后台唤醒与消息派发之间复查顶层窗口句柄、线程和进程，即使未开启视觉验证也会检查。此时目标失效会保留唤醒记录，返回 `target_not_found`，最终窗口状态未知，跳过截图和派发。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | 开启 `verifyVisualChange` 时，基线截图前后核对顶层窗口句柄、线程和进程。两次截图都直接使用已核对的句柄。截图期间目标失效时，保留像素读回进度，丢弃的帧标记为 `captureOutputDelivered=false` 和 `captureReliable=false`。目标不匹配或无法读取时停止派发，`evidence` 保留已有截图诊断。后续截图前后也会复查。若目标失效，系统保留已记录的派发结果，`verification` 记录原因，`visualChangeObserved=null`。采样无法排除同线程句柄复用或检查后的变化。 |
 | `message_coordinate_out_of_range` | 后台滚动使用屏幕坐标时，非零滚动请求的 x 和 y 都须在 −32768 到 32767 之间。预检发现越界时，不唤醒、不截图、不发送消息。`visualChangeObserved=null`，`verified=false`。 |
-| `action.interact` 的 `windowHandleHash` | `targetId` 已绑定窗口时，两个参数必须指向同一个窗口。冲突时不会唤醒窗口、截图或发送操作。网页 DOM 目标请省略此参数。 |
+| `windowHandleHash` | `target.resolve`、`automation.step` 的 `resolve`、`screenshot.capture` 和 `action.interact` 在比较窗口标识时忽略 ASCII 大小写和首尾空白。冲突时不唤醒、不截图、不派发。解析 DOM 目标时，外层和 `query` 内都不能传窗口标识。用 `query.pageId`、`query.pageUrl` 或 `query.pageTitle` 选择页面。 |
+| `enumerationComplete`、`searchComplete` | `observe.waitFor` 等待窗口出现或消失时，即使已列出全部窗口，也可能读不到查询所需的字段。如果其他条件无法排除该候选，且未找到明确匹配，返回 `provider_unavailable`、`searchComplete=false` 和 `conditionVerified=false`。`degradedReason` 用 `window_title_unavailable`、`window_class_name_unavailable` 或 `window_process_name_unavailable` 标明首个不可读字段。 |
+| `titleReadComplete`、`titleFilterComplete` | `window.list` 在标题缓冲区读满时重读一次。读取失败或标题超过 65,535 个 UTF-16 代码单元时标记 `titleReadComplete=false`。筛除无标题窗口时，跳过不可读标题会标记 `titleFilterComplete=false` 和 `observationCompleted=false`。增量观察不能据此判定窗口已关闭。 |
 | `verification.observationCompleted` | `true` 表示已比较操作前后的画面。比较失败或跳过时返回 `false`。消息是否发出看 `dispatched`。 |
 | `verification.changeRatioMet` | `action.interact` 的后台消息路径启用 `verifyVisualChange` 后，任一 RGB 通道差值达到 16 就计入变化。变化比例达到 `verifyMinChangeRatio` 返回 `true`，低于门槛返回 `false`。尺寸变化或帧不可比时无比例可用。达标不能验证操作结果。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
@@ -225,6 +230,8 @@ UIA 等待缺少有效会话或订阅时返回 `attempts=0` 和 `conditionVerifi
 
 ```powershell
 cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --locked -j 1 -- -D warnings
+cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
+cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- --test-threads=1
 .\native\rust\target\debug\windows-control-dev.exe workspace-check
 .\native\rust\target\debug\windows-control-dev.exe publication-check
 ```
@@ -232,6 +239,8 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 实测时用内容可识别的测试窗口，分别覆盖遮挡和最小化场景。核对截图身份、唤醒后新内容、预期控件状态、前台和物理光标。按应用与动作记录失败和未验证项。静态检查无法证明具体应用兼容。
 
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
+
+每次 UIA 查找的搜索预算为 50 毫秒。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 

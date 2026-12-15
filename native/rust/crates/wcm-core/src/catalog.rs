@@ -85,6 +85,13 @@ fn bounds_schema() -> Value {
     })
 }
 
+fn resolve_window_hash_schema() -> Value {
+    json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. For DOM, omit both and select a page using query.pageId, query.pageUrl or query.pageTitle. Conflicts stop planning and resolution before provider lookup."
+    })
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -301,7 +308,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "condition": {
                         "type": "string",
-                        "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false.",
+                        "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable or window_process_name_unavailable.",
                         "enum": [
                             "text_present", "text_absent",
                             "image_present", "image_absent",
@@ -345,7 +352,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                             "query": visual_query_schema(),
                             "bounds": bounds_schema(),
                             "guardBounds": bounds_schema(),
-                            "windowHandleHash": { "type": "string" },
+                            "windowHandleHash": resolve_window_hash_schema(),
                             "sessionId": { "type": "string" },
                             "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                         },
@@ -418,7 +425,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "query": visual_query_schema(),
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
-                    "windowHandleHash": { "type": "string" },
+                    "windowHandleHash": resolve_window_hash_schema(),
                     "sessionId": { "type": "string" },
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                 }),
@@ -522,7 +529,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": {
                         "type": "string",
-                        "description": "Must match the window bound to targetId, if any. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
+                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
                     },
                     "targetId": { "type": "string" },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
@@ -571,7 +578,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "screenshot.capture",
             title: "Capture Screenshot",
-            description: "Capture an explicitly selected window or DOM page with reliability, wake and session observations. DOM capture validates the first PNG frame and stream end, retaining CDP and file-output stages without replay. Win32 PrintWindow fallback normalizes complete target-native frames to physical outer bounds, reports source dimensions/resampling, and rejects oversized bounds instead of clipping. Produced pixels do not verify intended actions. Does not fall back to the active foreground window.",
+            description: "Capture an explicitly selected window or DOM page with reliability, wake and session observations. DOM capture validates the first PNG frame and stream end, retaining CDP and file-output stages without replay. Win32 PrintWindow fallback normalizes complete target-native frames to physical outer bounds, reports source dimensions/resampling, and rejects oversized bounds instead of clipping. Rejected worker reply identities report the first mismatched field in printWindowWorker.replyIdentityMismatch. Produced pixels do not verify intended actions. Does not fall back to the active foreground window.",
             capability: "screenshot.capture",
             provider: "capture-router",
             risk: ToolRisk::Observe,
@@ -579,7 +586,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
-                    "windowHandleHash": { "type": "string" },
+                    "windowHandleHash": { "type": "string", "description": "When combined with targetId, the target must identify the same window after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake or capture." },
                     "targetId": { "type": "string" },
                     "includePixels": { "type": "boolean", "default": false, "description": "Read the completed PNG into data.pngBase64. The PNG limit is 16 MiB before Base64 encoding. For window captures, check pngDimensions and skip transparent 1x1 placeholders (pngPlaceholder=true, allBlackFrame=null). Read, size, content or budget failure returns an error with capture evidence and captureOutputDelivered=false. Compare bytes and pngBytesRead for inline_png_size_mismatch. inline_png_content_mismatch means the SHA-256 check could not confirm the saved content. Use evidenceLevel=standard or debug to retain data. pngInlinePrepared reports local preparation only." },
                     "captureCursor": { "type": "boolean", "default": false, "description": "Request cursor inclusion on WGC only. wgcCursorSettingAcknowledged reports setter success, failure or null when not attempted. Check captureRoute separately. Cursor pixels are not verified." },
@@ -597,7 +604,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List top-level windows through the Rust Win32 provider.",
+            description: "List top-level windows through the Rust Win32 provider. An unreadable or possibly truncated title has titleReadComplete=false. When filtering out untitled windows, an unknown title sets titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -660,7 +667,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"),
             input_schema: object_schema(json!({
-                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect" },
+                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations." },
                 "sessionId": { "type": "string" },
                 "windowHandleHash": { "type": "string", "description": "Owned window hash returned by this session's inspect; not imported into ordinary desktop tools." },
                 "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 60000 },

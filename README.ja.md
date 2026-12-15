@@ -78,6 +78,8 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 
 `worker_before_capture` は PrintWindow のワーカーが起動後、描画前に対象を見失ったことを示します。`printWindowFallbackAttempted=true` となり、新しい画像は取得できません。隔離デスクトップの `lastOperation` にもこの段階が記録されます。
 
+PrintWindow の進捗通知または最終応答の識別情報が一致しない場合、`printWindowWorker.replyIdentityMismatch` に最初に不一致となったフィールド名を記録し、画像を返しません。`version` の場合は、キャプチャワーカーと呼び出し元のバージョンを確認してください。ローカルテストの前にデバッグ用の実行ファイルを再ビルドします。
+
 `worker_after_readback` は、画素を読み取った後に元のウィンドウか確認できなかったことを示します。ワーカーは画像を破棄し、`captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` とともにエラーを返します。
 
 ウィンドウのキャプチャで `pngPlaceholder=true` の場合、ファイルには 1×1 の透明な代替画像だけが入っています。画像による検証からは除外してください。`pngDimensions` は PNG の実寸を示し、ウィンドウのサイズと異なる場合があります。代替画像の書き込みに失敗した場合、`pngPlaceholderReason` にフレームを取得できなかった理由が残ります。
@@ -120,6 +122,7 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 | `route`、`workerNativeRoute` | 隔離環境の応答と `lastOperation` は要求の経路とワーカーが報告した経路を分けて記録します。キューに入った撮影、検索、操作の要求に有効な応答がない場合、ワーカーの経路、送信、画面の変化は `null` となり、`backgroundSafe=false` を返します。再試行の前に対象を確認します。 |
 | `workerRequestSubmitted` | 隔離環境での撮影、検索、操作の要求は最初に管理側が受け取ります。ワーカーへの送信キューに入れた場合は `true`、入れなかった場合は `false` です。管理側から応答がない場合は `null` です。キューに入っても操作が成功するとは限りません。 |
 | `workerReady` | `startWorker` はプロセスの作成と Windows ジョブへの割り当てを記録します。両方に成功した後でも初期化に失敗することがあります。その場合は確認済みの回数を保持し、`workerReady=false` を返します。終了処理の結果は `workerCleanup` で確認できます。 |
+| `cleanupAttempted`、`workerProcessHandleRetained` | 隔離セッションの終了に成功した後、最上位の `workerProcessHandleRetained=false` はセッションがワーカーオブジェクトを解放したことを示します。OS ハンドルの解放は別途検証していません。終了済みのセッションを照会したり再び閉じたりすると `cleanupAttempted=false` を返し、`workerCleanup` に前回の終了処理の観測結果を残します。 |
 | `workerInitializationVerified` | 初回起動時の `workerRequestCompleted=true` は要求に対応する応答を受け取ったことを示します。初期化の確認に成功すると `true`、拒否または不一致なら `false`、有効な応答がなければ `null` です。`workerInitializationMismatch` に一致しなかった項目名が入ります。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
@@ -132,7 +135,9 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 | `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | `verifyVisualChange` では各画像の取得前後にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。どちらの画像も確認済みのハンドルから直接取得します。取得中に対象を見失った場合は読み取りの進捗を残し、破棄した画像に `captureOutputDelivered=false` と `captureReliable=false` を記録します。基準画像の取得時に不一致や取得不能があれば送信を中止し、画像取得の診断を `evidence` に残します。送信後に対象を見失った場合は送信結果を保持し、`verification` に理由を記録して `visualChangeObserved=null` とします。同一スレッドでのハンドル再利用や確認後の変化は検出できません。 |
 | `message_coordinate_out_of_range` | 画面座標を使ったバックグラウンドスクロールでは、移動量がゼロでない場合、x と y はともに −32768 から 32767 の範囲に収めます。事前確認で範囲外と判定すると、復元、画像取得、メッセージ送信を行わず、`visualChangeObserved=null` と `verified=false` を返します。 |
-| `action.interact` の `windowHandleHash` | `targetId` にウィンドウが紐づいている場合は、同じウィンドウを指定します。一致しない場合は、復元、撮影、入力の前に停止します。DOM 要素にはこの項目を指定しません。 |
+| `windowHandleHash` | `target.resolve`、`automation.step` の `resolve`、`screenshot.capture`、`action.interact` は識別子を比較するときに ASCII の大文字と小文字の違いと前後の空白を無視します。指定先が異なる場合は復元、撮影、操作の送信前に停止します。DOM 要素を探す場合は `query` の内外ともにウィンドウ識別子を指定できません。ページの選択には `query.pageId`、`query.pageUrl` または `query.pageTitle` を使います。 |
+| `enumerationComplete`、`searchComplete` | `observe.waitFor` でウィンドウの出現や消失を待つとき、全件を列挙できても検索に必要な項目を取得できない場合があります。他の条件で候補を除外できず、一致するウィンドウも確認できなければ、`provider_unavailable`、`searchComplete=false`、`conditionVerified=false` を返します。`degradedReason` は最初に取得できなかった項目を `window_title_unavailable`、`window_class_name_unavailable`、`window_process_name_unavailable` のいずれかで示します。 |
+| `titleReadComplete`、`titleFilterComplete` | `window.list` はタイトルがバッファを満たすと 1 回だけ再取得します。読み取りに失敗した場合やタイトルが UTF-16 で 65,535 コード単位を超える場合は `titleReadComplete=false` になります。無題のウィンドウを除外する際、タイトルを取得できない候補を省くと `titleFilterComplete=false`、`observationCompleted=false` になります。差分観測ではこれを根拠にウィンドウが閉じたとは判定しません。 |
 | `verification.observationCompleted` | `true` は操作前後の画像を比較できたことを示します。比較に失敗した場合や省略した場合は `false` です。メッセージを送ったかどうかは `dispatched` で確認します。 |
 | `verification.changeRatioMet` | `action.interact` のバックグラウンドメッセージで `verifyVisualChange` を有効にすると、いずれかの RGB チャンネルの差が 16 以上の画素を数えます。比率が `verifyMinChangeRatio` 以上なら `true`、未満なら `false` です。サイズ変更時や比較不能時は比率を算出しません。しきい値に達しても操作結果は未検証です。 |
 | `verified`、`valueVerified`、`conditionVerified` | 検証範囲はツールごとに異なります。読み戻した値の一致はその時点の値を確認します。保存の成否は別途確認します。 |
@@ -225,6 +230,8 @@ UIA の待機に有効なセッションまたは購読がない場合、`attemp
 
 ```powershell
 cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --locked -j 1 -- -D warnings
+cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
+cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- --test-threads=1
 .\native\rust\target\debug\windows-control-dev.exe workspace-check
 .\native\rust\target\debug\windows-control-dev.exe publication-check
 ```
@@ -232,6 +239,8 @@ cargo clippy --manifest-path native/rust/Cargo.toml --workspace --all-targets --
 実機では内容を識別できるテストウィンドウを用意し、遮蔽と最小化を別々に検証します。取得対象、復元後の新しい描画、期待したコントロールの状態、前面ウィンドウ、物理カーソルを確認します。アプリと操作ごとに失敗や未検証の項目を記録します。静的検査だけでは互換性を判断できません。
 
 `win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
+
+UIA 検索の制限時間は 1 回につき 50 ミリ秒です。構造化された失敗応答を受け取ると、検索の詳細と独立した `.session` チェックを記録します。`win32.failure` は確認済みの送信状態を保持し、`expectedResultVerified=false` を返します。クリックは再送しません。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 
