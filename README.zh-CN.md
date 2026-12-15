@@ -196,7 +196,7 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 若更新的帧已写入，旧样本返回 `stale_observation` 和 `baselineUnchanged=true`。采集失败时仍返回原始错误。请单独查看 `windowRefreshApplied` 判断窗口摘要是否更新。
 
-同一窗口连续两次用 WGC 截图时，如果后返回的画面合成得更早，快照会保留原基线，记录 `discardedReason=older_wgc_composition`，并将 `visualChangeObserved` 设为 `null`。两帧都要有可用的合成时间。缺少时间或切换到 PrintWindow 时，仍按采集完成时间判断先后。
+同一窗口连续使用 WGC 时，快照和隔离截图会记住最近的有效合成时间。缺少时间的画面仍可更新像素基线。之后收到更早的画面时，系统保留基线，记录 `discardedReason=older_wgc_composition` 和 `visualChangeObserved=null`。切换截图方式或重建基线会重置时间记录。
 
 `isolation.session` 使用已核对的窗口句柄截图。后台唤醒后和操作结束时，工作进程会重新核对句柄和窗口归属。检查失败时不返回图像，并清除该窗口的基线。
 

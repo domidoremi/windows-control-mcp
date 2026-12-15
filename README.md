@@ -196,7 +196,7 @@ Request a wake explicitly for each sample that needs it. After listing windows, 
 
 When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. Check `windowRefreshApplied` separately for the window summary.
 
-Two WGC captures of the same window can finish out of order. If the frame that arrives later was composed earlier, the snapshot keeps the baseline and reports `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. This check requires usable timestamps on both frames. With missing timestamps or a switch to PrintWindow, capture completion time still determines order.
+Snapshots and isolated captures remember the latest valid WGC composition time for the same window. A frame without a timestamp can still update the pixels used for comparison. If an older frame arrives later, the baseline stays in place and the result shows `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. Switching capture methods or rebuilding the baseline resets the time record.
 
 `isolation.session` captures the window using the handle the worker checked. The worker rechecks the handle and window ownership after a background wake and at the end of the operation. If a check fails, it withholds the image and clears that window’s baseline.
 
