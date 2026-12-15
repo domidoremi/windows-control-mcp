@@ -483,8 +483,15 @@ impl TransitionSamples {
         });
         let evidence = result.get("evidence");
         let error = result.get("error");
+        let phase = if self.mutation.is_some() {
+            "fixture_mutation"
+        } else if first_failure.is_some() {
+            "capture_before_mutation"
+        } else {
+            "wait_before_mutation"
+        };
         json!({
-            "condition": condition, "phase": "fixture_mutation", "fixtureCommand": command,
+            "condition": condition, "phase": phase, "fixtureCommand": command,
             "mutationError": self.mutation.as_ref().and_then(|r| r.as_ref().err()).map(|e| brief(&e.message)),
             "successfulCaptures": self.successful_captures, "firstFailedCapture": first_failure,
             "waitOk": result.get("ok"), "waitErrorCode": error.map(|e| &e["code"]),
@@ -1015,6 +1022,9 @@ fn visual_mutation_command_distinguishes_queued_unknown_and_completed_results() 
     samples.mutation = Some(request_mutation(mutation, Duration::ZERO, |cmd| sender.send(cmd)));
     let receipt = samples.command_receipt(mutation);
     assert_eq!(receipt["stage"], "reply_timeout");
+    let report = samples.mutation_failure_report("image_present", &receipt, &JsonObject::new());
+    assert_eq!(report["phase"], "fixture_mutation");
+    assert!(report["fixtureCommand"]["executionAcknowledged"].is_null());
     assert_eq!(receipt["sent"], true);
     assert!(receipt["executionAcknowledged"].is_null());
     assert!(commands.try_recv().unwrap().reply.send(Ok(JsonObject::new())).is_err());
@@ -1057,6 +1067,8 @@ fn visual_mutation_failure_keeps_first_capture_failure_and_single_frame_early_ex
     }));
     samples.captures.push(json!({ "error": { "code": "later" } }));
     let report = samples.mutation_failure_report("frame_changed", &command, result.as_object().unwrap());
+    assert_eq!(report["phase"], "capture_before_mutation");
+    assert_eq!(report["firstFailedCapture"]["degradedReason"], "minimized_wake_failed");
     assert_eq!(report["successfulCaptures"], 0);
     assert_eq!(report["fixtureCommand"]["command"], "destroy");
     assert_eq!(report["fixtureCommand"]["sent"], false);
@@ -1071,6 +1083,7 @@ fn visual_mutation_failure_keeps_first_capture_failure_and_single_frame_early_ex
     samples.successful_captures = 1;
     let early = json!({"ok": true, "evidence": {"attempts": 1, "conditionVerified": true}});
     let report = samples.mutation_failure_report("text_absent", &command, early.as_object().unwrap());
+    assert_eq!(report["phase"], "wait_before_mutation");
     assert_eq!(report["successfulCaptures"], 1);
     assert!(report["firstFailedCapture"].is_null());
     assert_eq!(report["conditionVerified"], true);
