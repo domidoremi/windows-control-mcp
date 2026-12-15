@@ -746,18 +746,10 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             return Err("Session preservation was not confirmed after the initial capture. Skipped the click.".to_string());
         }
 
-        let t0 = Instant::now();
         stage = "uia.target.resolve";
-        let (target_id, target) = resolve_fixture_button(&mut client, &hash, INITIAL_BUTTON_NAME)?;
-        let resolve_session = fixture_session_step(stage, &target);
-        let resolve_safe = resolve_session.ok;
-        steps.push(SmokeStep {
-            name: stage.to_string(),
-            ok: true,
-            duration_ms: t0.elapsed().as_millis(),
-            detail: Some(target),
-        });
-        steps.push(resolve_session);
+        let (target_id, resolve_safe) = resolve_fixture_button(
+            &mut client, &hash, INITIAL_BUTTON_NAME, stage, &mut steps,
+        )?;
         if !resolve_safe {
             return Err("Session preservation was not confirmed before Invoke. Skipped the click.".to_string());
         }
@@ -798,15 +790,8 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             duration_ms: t0.elapsed().as_millis(),
             detail: Some(json!({"handlerReceiptObserved":true,"expectedResultVerified":false})),
         });
-        let t0 = Instant::now();
         stage = "uia.expected-state";
-        let (_, observed) = resolve_fixture_button(&mut client, &hash, INVOKED_BUTTON_NAME)?;
-        steps.push(SmokeStep {
-            name: stage.to_string(), ok: true,
-            duration_ms: t0.elapsed().as_millis(),
-            detail: Some(json!({"observation":observed,"expectedNameObserved":true,"conditionVerified":true})),
-        });
-        steps.push(fixture_session_step(stage, &observed));
+        resolve_fixture_button(&mut client, &hash, INVOKED_BUTTON_NAME, stage, &mut steps)?;
         // Runtime throttles from the completed capture, not the request start.
         thread::sleep(Duration::from_secs(1).saturating_sub(captured_at.elapsed()));
         let t0 = Instant::now();
@@ -843,19 +828,7 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         Ok(())
     })();
     if let Err(error) = outcome {
-        let click = steps.iter().find(|step| step.name == "uia.action.click")
-            .and_then(|step| step.detail.as_ref());
-        let dispatched = fixture_dispatch_status(click_requested, click);
-        steps.push(SmokeStep {
-            name: "win32.failure".to_string(),
-            ok: false,
-            duration_ms: 0,
-            detail: Some(json!({
-                "error": error, "failureStage": stage, "clickRequestAttempted": click_requested,
-                "dispatched": dispatched, "visualChangeObserved": visual_change,
-                "expectedResultVerified": false,
-            })),
-        });
+        append_fixture_failure(&mut steps, stage, error, click_requested, visual_change);
     }
     // Stop the consumer before destroying the target it may still reference.
     let t0 = Instant::now();
@@ -1032,6 +1005,28 @@ fn retained_desktop_content(content: &Value) -> Value {
     retained
 }
 
+fn append_fixture_failure(
+    steps: &mut Vec<SmokeStep>,
+    stage: &str,
+    error: String,
+    click_requested: bool,
+    visual_change: Option<bool>,
+) {
+    let click = steps.iter().find(|step| step.name == "uia.action.click")
+        .and_then(|step| step.detail.as_ref());
+    let dispatched = fixture_dispatch_status(click_requested, click);
+    steps.push(SmokeStep {
+        name: "win32.failure".to_string(),
+        ok: false,
+        duration_ms: 0,
+        detail: Some(json!({
+            "error": error, "failureStage": stage, "clickRequestAttempted": click_requested,
+            "dispatched": dispatched, "visualChangeObserved": visual_change,
+            "expectedResultVerified": false,
+        })),
+    });
+}
+
 fn fixture_dispatch_status(requested: bool, click: Option<&Value>) -> Option<bool> {
     if !requested {
         return Some(false);
@@ -1142,7 +1137,10 @@ fn resolve_fixture_button(
     client: &mut McpStdioClient,
     hash: &str,
     name: &str,
-) -> Result<(String, Value), String> {
+    stage: &str,
+    steps: &mut Vec<SmokeStep>,
+) -> Result<(String, bool), String> {
+    let started = Instant::now();
     let response = client.tools_call(
         "target.resolve",
         json!({"kind":"uia","query":{
@@ -1150,9 +1148,24 @@ fn resolve_fixture_button(
     },"timeoutMs":50.0,"evidenceLevel":"standard"}),
     )?;
     let content = structured_content(&response, "target.resolve(fixture)")?;
+    record_fixture_button(content, hash, name, stage, started, steps)
+}
+
+fn record_fixture_button(
+    content: &Value,
+    hash: &str,
+    name: &str,
+    stage: &str,
+    started: Instant,
+    steps: &mut Vec<SmokeStep>,
+) -> Result<(String, bool), String> {
     let metadata = retained_desktop_content(content);
-    if content["ok"].as_bool() != Some(true)
-        || content.pointer("/data/target/name").and_then(Value::as_str) != Some(name)
+    let session = fixture_session_step(stage, &metadata);
+    let session_ok = session.ok;
+    let name_observed = content.pointer("/data/target/name").and_then(Value::as_str)
+        .map(|observed| observed == name);
+    let result = if content["ok"].as_bool() != Some(true)
+        || name_observed != Some(true)
         || content.pointer("/data/requestedIndex").and_then(Value::as_u64) != Some(0)
         || content.pointer("/evidence/requestedIndex").and_then(Value::as_u64) != Some(0)
         || content.pointer("/data/timeoutMs").and_then(Value::as_u64) != Some(50)
@@ -1164,15 +1177,25 @@ fn resolve_fixture_button(
             .and_then(Value::as_str)
             != Some(hash)
     {
-        return Err(format!(
-            "expected fixture button state was not independently read; expectedName={name}; {metadata}"
-        ));
-    }
-    let id = content
-        .pointer("/data/targetId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("fixture UIA result has no target id; {metadata}"))?;
-    Ok((id.to_string(), metadata))
+        Err(format!("expected fixture button state was not independently read; expectedName={name}"))
+    } else {
+        content.pointer("/data/targetId").and_then(Value::as_str)
+            .ok_or_else(|| "fixture UIA result has no target id".to_string())
+    };
+    // A rejected result can still carry usable search timing and session samples.
+    let detail = if stage == "uia.expected-state" {
+        json!({"observation":metadata, "expectedNameObserved":name_observed, "conditionVerified":result.is_ok()})
+    } else {
+        metadata
+    };
+    steps.push(SmokeStep {
+        name: stage.to_string(),
+        ok: result.is_ok(),
+        duration_ms: started.elapsed().as_millis(),
+        detail: Some(detail),
+    });
+    steps.push(session);
+    result.map(|id| (id.to_string(), session_ok))
 }
 
 pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, String> {
@@ -1432,6 +1455,78 @@ mod tests {
                 assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
             }
         }
+    }
+
+    #[test]
+    fn fixture_root_timeout_keeps_search_and_session_evidence_before_dispatch() {
+        let stage = "uia.target.resolve";
+        let sample = json!({
+            "timeoutMs":50, "timeoutScope":"uia_search", "uiaFailureStage":"root_resolution",
+            "visitedNodes":0, "uiaSearchTiming":{"budgetMs":50,"budgetExpiredBeforeTraversal":true},
+            "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+        });
+        let mut content = json!({"ok":false,"error":{"code":"timeout"},"data":sample,"evidence":sample});
+        content["data"]["pngBase64"] = json!("unretained-fixture-data");
+        let mut steps = Vec::new();
+        let error = record_fixture_button(
+            &content, "fixture", INITIAL_BUTTON_NAME, stage, Instant::now(), &mut steps,
+        ).unwrap_err();
+        append_fixture_failure(&mut steps, stage, error, false, None);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].name, stage);
+        assert!(!steps[0].ok);
+        let observed = steps[0].detail.as_ref().unwrap();
+        assert_eq!(observed["error"]["code"], "timeout");
+        assert_eq!(observed["data"], sample);
+        assert_eq!(observed["evidence"], sample);
+        assert_eq!(steps[1].name, "uia.target.resolve.session");
+        assert!(steps[1].ok);
+        assert_eq!(steps[2].name, "win32.failure");
+        let failure = steps[2].detail.as_ref().unwrap();
+        assert_eq!(failure["failureStage"], stage);
+        assert_eq!(failure["clickRequestAttempted"], false);
+        assert_eq!(failure["dispatched"], false);
+        assert_eq!(failure.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(failure["expectedResultVerified"], false);
+    }
+
+    #[test]
+    fn fixture_failed_button_readback_keeps_dispatch_and_independent_session_failure() {
+        let stage = "uia.expected-state";
+        let sample = json!({
+            "timeoutMs":50, "timeoutScope":"uia_search", "requestedIndex":0,
+            "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+        });
+        let mut content = json!({"ok":true,"data":sample,"evidence":sample});
+        content["data"]["targetId"] = json!("uia:button");
+        content["data"]["target"] = json!({"name":INITIAL_BUTTON_NAME,"windowHandleHash":"fixture"});
+        content["evidence"]["cursorPreserved"] = Value::Null;
+        let mut steps = vec![SmokeStep {
+            name: "uia.action.click".to_string(),
+            ok: true,
+            duration_ms: 0,
+            detail: Some(json!({"data":{"dispatched":true},"evidence":{"dispatched":true}})),
+        }];
+        let error = record_fixture_button(
+            &content, "fixture", INVOKED_BUTTON_NAME, stage, Instant::now(), &mut steps,
+        ).unwrap_err();
+        append_fixture_failure(&mut steps, stage, error, true, None);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[1].name, stage);
+        assert!(!steps[1].ok);
+        let observed = steps[1].detail.as_ref().unwrap();
+        assert_eq!(observed["observation"]["data"]["target"]["name"], INITIAL_BUTTON_NAME);
+        assert_eq!(observed["observation"]["evidence"].get("cursorPreserved"), Some(&Value::Null));
+        assert_eq!(observed["expectedNameObserved"], false);
+        assert_eq!(observed["conditionVerified"], false);
+        assert_eq!(steps[2].name, "uia.expected-state.session");
+        assert!(!steps[2].ok);
+        assert_eq!(steps[3].name, "win32.failure");
+        let failure = steps[3].detail.as_ref().unwrap();
+        assert_eq!(failure["failureStage"], stage);
+        assert_eq!(failure["dispatched"], true);
+        assert_eq!(failure.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(failure["expectedResultVerified"], false);
     }
 
     #[test]
