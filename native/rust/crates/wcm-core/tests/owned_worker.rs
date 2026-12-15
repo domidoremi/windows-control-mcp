@@ -538,7 +538,7 @@ mod windows_test {
             "captureReliable", "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
             "captureOutputDelivered", "printWindowFallbackAttempted", "captureFrameDimensions",
             "captureFrameByteCount", "captureFrameByteBudget", "captureStage", "wgcError", "wgcCleanup", "wgcFrameTiming",
-            "printWindowWorker",
+            "printWindowWorker", "printWindowSourceDimensions", "printWindowResampled",
             "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "wokeFromMinimized",
         ] {
             capture.insert(key.to_string(), native[key].clone());
@@ -700,6 +700,7 @@ mod windows_test {
         list_client: Option<wcm_core::providers::dpi::ScreenRect>,
         read_only_window: Option<wcm_core::providers::dpi::ScreenRect>,
         read_only_client: Option<wcm_core::providers::dpi::ScreenRect>,
+        read_only_value_matches: Option<bool>,
     }
 
     impl FixtureFrameGeometry {
@@ -711,6 +712,26 @@ mod windows_test {
                 ("readOnlyClient", self.read_only_client),
             ]
         }
+    }
+
+    fn dark_pixel_sample(frame: &wcm_core::providers::vision::DecodedRgba, bounds: [i64; 4]) -> Value {
+        let [left, top, right, bottom] = bounds;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (right, bottom, left, top);
+        let mut count = 0;
+        for y in top..bottom {
+            for x in left..right {
+                let offset = (y * i64::from(frame.width) + x) as usize * 4;
+                if frame.rgba[offset..offset + 3].iter().all(|channel| *channel < 128) {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let extent = (count > 0).then_some([min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]);
+        json!({"count":count,"boundsInFrame":extent,"rgbEachBelow":128})
     }
 
     fn fixture_region_comparison(
@@ -794,6 +815,11 @@ mod windows_test {
                         if a[3] != b[3] { alpha[partition] += 1; }
                     }
                     region["projected"] = json!(true);
+                    if name == "readOnlyClient" {
+                        let rect = [left, top, right, bottom];
+                        region["beforeDarkPixels"] = dark_pixel_sample(before_frame, rect);
+                        region["afterDarkPixels"] = dark_pixel_sample(after_frame, rect);
+                    }
                     region["boundsInFrame"] = json!([left, top, right - left, bottom - top]);
                     for (key, value) in [
                         ("rawChangedPixelsInside", raw[0]), ("rawChangedPixelsOutside", raw[1]),
@@ -812,6 +838,8 @@ mod windows_test {
         json!({
             "beforeOuterScreenBounds":screen_bounds(before_geometry.outer),
             "afterOuterScreenBounds":screen_bounds(after_geometry.outer),
+            "readOnlyValueMatchesAfterFirstCapture":before_geometry.read_only_value_matches,
+            "readOnlyValueMatchesAfterSecondCapture":after_geometry.read_only_value_matches,
             "captureProjectionFailure":projection_failure,"regions":regions,
             "rgbChannelThreshold":1,"coordinateUnits":"physical_pixels",
             "geometryObservationScope":"adjacent-pmv2-geometry-query-snapshots",
@@ -831,6 +859,7 @@ mod windows_test {
             list_client:Some(ScreenRect::new(-99,50,-97,52)),
             read_only_window:Some(ScreenRect::new(-100,50,-99,51)),
             read_only_client:Some(ScreenRect::new(-100,50,-99,51)),
+            read_only_value_matches:Some(true),
         };
         let compare = |after: &DecodedRgba, after_geometry: FixtureFrameGeometry, after_result: &Value| {
             fixture_region_comparison(&result, &before, geometry, after_result, after, after_geometry)
@@ -842,6 +871,16 @@ mod windows_test {
         assert_eq!(unchanged["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(false));
 
         let mut changed = DecodedRgba { width:4, height:2, rgba:before.rgba.clone() };
+        changed.rgba[..4].copy_from_slice(&[127, 0, 0, 255]);
+        let dark = compare(&changed, FixtureFrameGeometry { read_only_value_matches:Some(false), ..geometry }, &result);
+        let client = &dark["regions"]["readOnlyClient"];
+        assert_eq!(client["beforeDarkPixels"]["count"], 0);
+        assert_eq!(client["beforeDarkPixels"]["boundsInFrame"], Value::Null);
+        assert_eq!(client["afterDarkPixels"]["count"], 1);
+        assert_eq!(client["afterDarkPixels"]["boundsInFrame"], json!([0,0,1,1]));
+        assert_eq!(dark["readOnlyValueMatchesAfterFirstCapture"], true);
+        assert_eq!(dark["readOnlyValueMatchesAfterSecondCapture"], false);
+        changed.rgba.clone_from(&before.rgba);
         changed.rgba[24] = 255;
         let inside = compare(&changed, geometry, &result);
         assert_eq!(inside["regions"]["listClient"]["rawChangedPixelsInside"], json!(1));
@@ -912,7 +951,7 @@ mod windows_test {
         assert_eq!(moved["realApplicationAcceptancePerformed"], json!(false));
         assert_eq!(moved["frameFreshnessVerified"], json!(false));
         println!("owned-read-only-region-fixture={}", json!({
-            "ok":true,"caseCount":13,"comparisonScope":"controlled-original-rgba-control-regions",
+            "ok":true,"caseCount":14,"comparisonScope":"controlled-original-rgba-control-regions",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
@@ -925,6 +964,7 @@ mod windows_test {
             "observationStatus":"no_change_observed","verified":false,
             "backgroundSafe":false,"workerBackgroundSafe":false,
             "workerResult":{"frameHash":"unchanged-synthetic-hash","captureReliable":true,
+                "printWindowSourceDimensions":{"width":1,"height":1},"printWindowResampled":true,
                 "printWindowWorker":{"workerObservationScope":"current_request",
                     "workerRequestSubmitted":true,"workerExitObserved":true,"resourceReleaseVerified":false},
                 "sessionObservationReason":"synthetic-unavailable"}
@@ -940,6 +980,8 @@ mod windows_test {
         assert_eq!(unchanged["beforeCapture"]["workerForegroundPreserved"], Value::Null);
         assert_eq!(unchanged["beforeCapture"]["workerBackgroundSafe"], json!(false));
         assert_eq!(unchanged["afterCapture"]["providerVerified"], json!(false));
+        assert_eq!(unchanged["beforeCapture"]["printWindowSourceDimensions"], json!({"width":1,"height":1}));
+        assert_eq!(unchanged["afterCapture"]["printWindowResampled"], true);
         assert_eq!(
             unchanged["afterCapture"]["printWindowWorker"],
             result["data"]["workerResult"]["printWindowWorker"],
@@ -1473,6 +1515,7 @@ mod windows_test {
                 list_client:dpi::client_rect_in_screen(list),
                 read_only_window:dpi::window_rect_in_screen(read_only),
                 read_only_client:dpi::client_rect_in_screen(read_only),
+                read_only_value_matches:Some(self.text(parent, expected_pid, READ_ONLY_ID) == READ_ONLY_VALUE),
             }
         }
 
