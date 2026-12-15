@@ -155,6 +155,33 @@ struct FixtureCommand {
     reply: mpsc::Sender<Result<JsonObject, String>>,
 }
 
+struct MutationFailure {
+    stage: &'static str,
+    message: String,
+}
+
+fn request_mutation(
+    mutation: FixtureMutation,
+    timeout: Duration,
+    send: impl FnOnce(FixtureCommand) -> Result<(), mpsc::SendError<FixtureCommand>>,
+) -> Result<JsonObject, MutationFailure> {
+    let (reply, receive) = mpsc::channel();
+    send(FixtureCommand { mutation, reply }).map_err(|error| MutationFailure {
+        stage: "send_disconnected",
+        message: error.to_string(),
+    })?;
+    receive
+        .recv_timeout(timeout)
+        .map_err(|error| MutationFailure {
+            stage: match error {
+                mpsc::RecvTimeoutError::Timeout => "reply_timeout",
+                mpsc::RecvTimeoutError::Disconnected => "reply_disconnected",
+            },
+            message: error.to_string(),
+        })?
+        .map_err(|message| MutationFailure { stage: "execution_error", message })
+}
+
 struct FixtureResources {
     hwnd: HWND,
     class: Vec<u16>,
@@ -401,8 +428,73 @@ fn checked_marker_pixels(frame: &InMemoryFrame, client: RECT) -> usize {
 struct TransitionSamples {
     successful_captures: usize,
     captures: Vec<serde_json::Value>,
-    mutation: Option<Result<JsonObject, String>>,
+    mutation: Option<Result<JsonObject, MutationFailure>>,
     first_pixels: Option<CapturedPixels>,
+}
+
+impl TransitionSamples {
+    fn command_receipt(&self, mutation: FixtureMutation) -> serde_json::Value {
+        let stage = match &self.mutation {
+            None => "not_triggered",
+            Some(Err(error)) => error.stage,
+            Some(Ok(_)) => "acknowledged",
+        };
+        // A queued command can still execute after a lost or late reply.
+        let acknowledged = match stage {
+            "reply_timeout" | "reply_disconnected" => None,
+            _ => Some(stage == "acknowledged"),
+        };
+        json!({
+            "command": match mutation {
+                FixtureMutation::Reveal => "reveal", FixtureMutation::Destroy => "destroy",
+            },
+            "stage": stage, "sent": !matches!(stage, "not_triggered" | "send_disconnected"),
+            "executionAcknowledged": acknowledged,
+        })
+    }
+
+    fn mutation_failure_report(
+        &self, condition: &str, command: &serde_json::Value, result: &JsonObject,
+    ) -> serde_json::Value {
+        // Keep the full provider and channel messages in live_visual_wait_transition only.
+        let brief = |message: &str| message.chars().take(256).collect::<String>();
+        let first_failure = self.captures.iter().find(|sample| sample.get("error").is_some());
+        let first_failure = first_failure.map(|sample| {
+            let mut failure = json!({ "error": {
+                "code": sample["error"]["code"],
+                "message": sample["error"]["message"].as_str().map(brief),
+            }});
+            for key in [
+                "captureRoute", "captureStage", "captureAttempted", "captureProduced", "degradedReason",
+                "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "wakeTargetIdentityMatched",
+                "wakeZOrderAtBottom", "wakeForegroundPreserved", "wakeCursorPreserved",
+                "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+            ] {
+                if let Some(value) = sample["capture"].get(key) {
+                    failure[key] = value.clone();
+                }
+            }
+            if let Some(message) = sample["capture"]["wakeError"].as_str() {
+                failure["wakeError"] = json!(brief(message));
+            }
+            failure
+        });
+        let evidence = result.get("evidence");
+        let error = result.get("error");
+        json!({
+            "condition": condition, "phase": "fixture_mutation", "fixtureCommand": command,
+            "mutationError": self.mutation.as_ref().and_then(|r| r.as_ref().err()).map(|e| brief(&e.message)),
+            "successfulCaptures": self.successful_captures, "firstFailedCapture": first_failure,
+            "waitOk": result.get("ok"), "waitErrorCode": error.map(|e| &e["code"]),
+            "waitErrorMessage": error.and_then(|e| e["message"].as_str()).map(brief),
+            "attempts": evidence.map(|e| &e["attempts"]), "elapsedMs": evidence.map(|e| &e["elapsedMs"]),
+            "conditionVerified": evidence.map(|e| &e["conditionVerified"]),
+            "visualChangeObserved": evidence.map(|e| &e["visualChangeObserved"]),
+            "windowStateChangeObserved": evidence.map(|e| &e["windowStateChangeObserved"]),
+            "inputDispatchPerformed": false, "expectedResultVerified": false,
+        })
+    }
 }
 
 /// Retains one real frame; comparisons do not call the production diff implementation.
@@ -563,18 +655,9 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
                     "independentPixelComparison": pixel_comparison,
                 }));
                     if samples.successful_captures == 2 {
-                        let (reply, receive) = mpsc::channel();
-                        samples.mutation = Some(
-                            commands
-                                .send(FixtureCommand { mutation, reply })
-                                .map_err(|error| error.to_string())
-                                .and_then(|()| {
-                                    receive
-                                        .recv_timeout(Duration::from_secs(2))
-                                        .map_err(|error| error.to_string())
-                                })
-                                .and_then(|outcome| outcome),
-                        );
+                        samples.mutation = Some(request_mutation(mutation, Duration::from_secs(2), |command| {
+                            commands.send(command)
+                        }));
                     }
                 }
                 Err(error) => samples.captures.push(json!({
@@ -599,16 +682,32 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     let input_after = transition_input_tick();
     let window_present_after = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
     let minimized_after = window_present_after.then(|| unsafe { IsIconic(fixture.hwnd) }.as_bool());
+    let samples = samples.borrow();
+    let command = samples.command_receipt(mutation);
+    if !samples.mutation.as_ref().is_some_and(Result::is_ok) {
+        // Joining the window thread can itself fail. Keep the original wait and command outcome.
+        let mut report = samples.mutation_failure_report(condition, &command, &result);
+        report["independentMinimizedBefore"] = json!(minimized_before);
+        report["independentMinimizedAfter"] = json!(minimized_after);
+        report["windowPresentAfter"] = json!(window_present_after);
+        report["foregroundBefore"] = json!(before.foreground);
+        report["foregroundAfter"] = json!(after.foreground);
+        report["cursorBefore"] = json!(before.cursor);
+        report["cursorAfter"] = json!(after.cursor);
+        report["inputTickBefore"] = json!(input_before);
+        report["inputTickAfter"] = json!(input_after);
+        eprintln!("visual_wait_failure={report}");
+    }
     let cleanup = fixture.finish();
     let window_present_after_cleanup = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
     let after_cleanup = SessionSnapshot::capture();
     let input_after_cleanup = transition_input_tick();
-    let samples = samples.borrow();
     println!(
         "live_visual_wait_transition={}",
         json!({
             "condition": condition, "result": result, "captures": samples.captures,
-            "successfulCaptures": samples.successful_captures, "mutation": samples.mutation,
+            "successfulCaptures": samples.successful_captures, "fixtureCommand": command,
+            "mutation": samples.mutation.as_ref().map(|r| r.as_ref().map_err(|e| &e.message)),
             "baselineCapture": baseline.capture_evidence(),
             "baselineMatchingMarkerPixels": baseline_marker_pixels,
             "independentMinimizedBefore": minimized_before, "independentMinimizedAfter": minimized_after,
@@ -853,6 +952,81 @@ fn live_frame_wait_transition_matches_drawn_pixels_and_retains_initial_wake() {
 #[test]
 fn live_frame_wait_transition_window_loss_retains_baseline_and_failure() {
     run_visual_wait_transition("frame_changed", FixtureMutation::Destroy);
+}
+
+#[test]
+fn visual_mutation_command_distinguishes_queued_unknown_and_completed_results() {
+    let mutation = FixtureMutation::Reveal;
+    let mut samples = TransitionSamples::default();
+    let receipt = samples.command_receipt(mutation);
+    assert_eq!(receipt["stage"], "not_triggered");
+    assert_eq!(receipt["sent"], false);
+
+    let (sender, commands) = mpsc::channel();
+    // Leave the command queued. Timeout cannot establish whether the worker will execute it.
+    samples.mutation = Some(request_mutation(mutation, Duration::ZERO, |cmd| sender.send(cmd)));
+    let receipt = samples.command_receipt(mutation);
+    assert_eq!(receipt["stage"], "reply_timeout");
+    assert_eq!(receipt["sent"], true);
+    assert!(receipt["executionAcknowledged"].is_null());
+    assert!(commands.try_recv().unwrap().reply.send(Ok(JsonObject::new())).is_err());
+    drop(commands);
+    samples.mutation = Some(request_mutation(mutation, Duration::ZERO, |cmd| sender.send(cmd)));
+    let receipt = samples.command_receipt(mutation);
+    assert_eq!(receipt["stage"], "send_disconnected");
+    assert_eq!(receipt["sent"], false);
+
+    for (reply, stage, acknowledgment) in [
+        (None, "reply_disconnected", None),
+        (Some(Err("paint failed".to_owned())), "execution_error", Some(false)),
+        (Some(Ok(JsonObject::new())), "acknowledged", Some(true)),
+    ] {
+        samples.mutation = Some(request_mutation(mutation, Duration::from_secs(1), |cmd| {
+            if let Some(reply) = reply {
+                cmd.reply.send(reply).unwrap();
+            }
+            Ok(())
+        }));
+        let receipt = samples.command_receipt(mutation);
+        assert_eq!(receipt["stage"], stage);
+        assert_eq!(receipt["sent"], true);
+        assert_eq!(receipt["executionAcknowledged"], json!(acknowledgment));
+    }
+}
+
+#[test]
+fn visual_mutation_failure_keeps_first_capture_failure_and_single_frame_early_exit() {
+    let mut samples = TransitionSamples::default();
+    let command = samples.command_receipt(FixtureMutation::Destroy);
+    let result = json!({
+        "ok": false, "error": { "code": "provider_unavailable", "message": "失".repeat(4096) },
+        "evidence": { "attempts": 0, "windowStateChangeObserved": true },
+    });
+    samples.captures.push(json!({
+        "capture": { "degradedReason": "minimized_wake_failed", "wakeCursorPreserved": false,
+            "wakeForegroundPreserved": null, "printWindowWorker": "x".repeat(8192) },
+        "error": { "code": "provider_unavailable", "message": "wake failed" },
+    }));
+    samples.captures.push(json!({ "error": { "code": "later" } }));
+    let report = samples.mutation_failure_report("frame_changed", &command, result.as_object().unwrap());
+    assert_eq!(report["successfulCaptures"], 0);
+    assert_eq!(report["fixtureCommand"]["command"], "destroy");
+    assert_eq!(report["fixtureCommand"]["sent"], false);
+    assert_eq!(report["firstFailedCapture"]["error"]["message"], "wake failed");
+    assert_eq!(report["firstFailedCapture"]["wakeCursorPreserved"], false);
+    assert_eq!(report["firstFailedCapture"].get("wakeForegroundPreserved"), Some(&json!(null)));
+    assert_eq!(report["windowStateChangeObserved"], true);
+    assert!(report.to_string().len() < 2048);
+    assert_eq!(result["error"]["message"], "失".repeat(4096));
+
+    samples.captures = vec![json!({ "capture": { "captureProduced": true } })];
+    samples.successful_captures = 1;
+    let early = json!({"ok": true, "evidence": {"attempts": 1, "conditionVerified": true}});
+    let report = samples.mutation_failure_report("text_absent", &command, early.as_object().unwrap());
+    assert_eq!(report["successfulCaptures"], 1);
+    assert!(report["firstFailedCapture"].is_null());
+    assert_eq!(report["conditionVerified"], true);
+    assert_eq!(report["expectedResultVerified"], false);
 }
 
 #[test]
