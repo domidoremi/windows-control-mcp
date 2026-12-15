@@ -1593,6 +1593,7 @@ fn prepare_owned_capture(
         })();
         if let Err(error) = encoded {
             data.insert("pngEncodingCompleted".to_string(), json!(false));
+            data.insert("captureOutputDelivered".to_string(), json!(false));
             return Err(ProviderError::new(
                 "budget_exceeded",
                 format!("Owned PNG encoding failed: {error}"),
@@ -2940,6 +2941,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(failed.code, "budget_exceeded");
         assert_eq!(failed.payload["pngEncodingCompleted"], json!(false));
+        let relayed = finish_worker_reply(
+            JsonObject::new(),
+            WireReply::from_result("controlled-png-budget".to_string(), Err(failed)),
+            true,
+        )
+        .unwrap_err();
+        let recorded = super::super::last_operation(&relayed.payload, Some(&relayed.code));
+        for receipt in [
+            relayed.payload["workerResult"].as_object().unwrap(),
+            &relayed.payload,
+            &recorded,
+        ] {
+            assert!(!receipt.contains_key("pngBase64"));
+            assert_eq!(receipt["captureFrameReadbackCompleted"], true);
+            assert_eq!(receipt["captureOutputDelivered"], false);
+            assert_eq!(receipt["captureReliable"], true);
+            assert_eq!(receipt["minimizedWakeApplied"], true);
+            assert_eq!(receipt["windowStateChanged"], true);
+            assert_eq!(receipt["baselineReset"], true);
+            assert_eq!(receipt["visualChangeObserved"], serde_json::Value::Null);
+            assert_eq!(receipt["observationCompleted"], false);
+        }
         assert!(
             !previous
                 .iter()
@@ -2950,15 +2973,6 @@ mod tests {
                 .iter()
                 .any(|(key, _)| key == &owned_frame_key(&other))
         );
-        assert_eq!(failed.payload["baselineReset"], json!(true));
-        assert_eq!(
-            failed.payload["visualChangeObserved"],
-            serde_json::Value::Null
-        );
-        assert_eq!(failed.payload["observationCompleted"], json!(false));
-        assert_eq!(failed.payload["captureReliable"], json!(true));
-        assert_eq!(failed.payload["minimizedWakeApplied"], json!(true));
-        assert_eq!(failed.payload["windowStateChanged"], json!(true));
         let recovered = completed_frame(
             &target,
             &mut previous,
