@@ -570,8 +570,8 @@ mod imp {
         }
     }
 
-    struct WalkOutcome {
-        found: Option<IUIAutomationElement>,
+    struct WalkOutcome<T = IUIAutomationElement> {
+        found: Option<T>,
         visited_nodes: usize,
         max_depth_reached: usize,
         truncated_by_nodes: bool,
@@ -582,7 +582,7 @@ mod imp {
         search_timing: Option<UiaSearchTiming>,
     }
 
-    impl WalkOutcome {
+    impl<T> WalkOutcome<T> {
         fn finish_by(&mut self, deadline: Instant, finished: Instant) {
             // A final synchronous property or navigation call can cross the deadline.
             if finished >= deadline {
@@ -681,8 +681,22 @@ mod imp {
         scope: UiaSearchScope,
         deadline: Instant,
     ) -> WalkOutcome {
-        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
-        queue.push_back((root, 0));
+        walk_breadth_first(
+            root, scope, query.index, TraversalBudget { deadline, now: Instant::now, crossed_by: None },
+            |node, budget| query.matches(node, budget),
+            |node, step| walk_element(walker, node, step),
+        )
+    }
+
+    fn walk_breadth_first<T, F: Fn() -> Instant>(
+        root: T, scope: UiaSearchScope, index: usize, mut budget: TraversalBudget<F>,
+        mut matches_query: impl FnMut(&T, &mut TraversalBudget<F>) -> Result<bool, ProviderError>,
+        mut navigate: impl FnMut(&T, WalkStep) -> Result<Option<T>, ProviderError>,
+    ) -> WalkOutcome<T> {
+        // Match each sibling as it arrives. Expand checked parents in FIFO order only
+        // after their sibling group ends, so a deeper match cannot outrank a peer.
+        let mut parents = VecDeque::new();
+        let mut next = Some((root, 0usize));
         let mut visited = 0usize;
         let mut max_depth_reached = 0usize;
         let mut matches_seen = 0usize;
@@ -690,10 +704,9 @@ mod imp {
         let mut truncated_by_depth = false;
         let mut truncated_by_timeout = false;
         let mut read_error = None;
-        let mut budget = TraversalBudget { deadline, now: Instant::now, crossed_by: None };
 
-        'walk: while let Some((node, depth)) = queue.pop_front() {
-            if Instant::now() >= deadline {
+        'walk: while let Some((node, depth)) = next.take() {
+            if (budget.now)() >= budget.deadline {
                 truncated_by_timeout = true;
                 break;
             }
@@ -707,7 +720,7 @@ mod imp {
             let matched = if depth == 0 && matches!(scope, UiaSearchScope::Descendants) {
                 false
             } else {
-                match query.matches(&node, &mut budget) {
+                match matches_query(&node, &mut budget) {
                     Ok(matched) => matched,
                     Err(err) => {
                         read_error = Some(err);
@@ -715,12 +728,12 @@ mod imp {
                     }
                 }
             };
-            if Instant::now() >= deadline {
+            if (budget.now)() >= budget.deadline {
                 truncated_by_timeout = true;
                 break;
             }
             if matched {
-                if matches_seen == query.index {
+                if matches_seen == index {
                     return WalkOutcome {
                         found: Some(node),
                         visited_nodes: visited,
@@ -738,34 +751,32 @@ mod imp {
 
             if depth >= MAX_TRAVERSAL_DEPTH {
                 truncated_by_depth = true;
-                continue;
             }
-            let mut child = match budget.read("GetFirstChildElement", || walk_element(walker, &node, WalkStep::FirstChild)) {
-                Ok(Some(Some(child))) => child,
-                Ok(Some(None)) => continue,
-                Ok(None) => {
-                    truncated_by_timeout = true;
-                    break;
+            // The root's siblings are outside both supported search scopes.
+            if depth > 0 {
+                match budget.read("GetNextSiblingElement", || navigate(&node, WalkStep::NextSibling)) {
+                    Ok(Some(sibling)) => next = sibling.map(|sibling| (sibling, depth)),
+                    Ok(None) => {
+                        truncated_by_timeout = true;
+                        break;
+                    }
+                    Err(err) => {
+                        read_error = Some(err);
+                        break;
+                    }
                 }
-                Err(err) => {
-                    read_error = Some(err);
-                    break;
-                }
-            };
-            loop {
-                if Instant::now() >= deadline {
-                    truncated_by_timeout = true;
-                    break 'walk;
-                }
-                if visited.saturating_add(queue.len()) < MAX_TRAVERSAL_QUEUE {
-                    queue.push_back((child.clone(), depth + 1));
-                } else {
+            }
+            if depth < MAX_TRAVERSAL_DEPTH {
+                if parents.len() >= MAX_TRAVERSAL_QUEUE {
                     truncated_by_nodes = true;
                     break;
                 }
-                match budget.read("GetNextSiblingElement", || walk_element(walker, &child, WalkStep::NextSibling)) {
-                    Ok(Some(Some(sib))) => child = sib,
-                    Ok(Some(None)) => break,
+                parents.push_back((node, depth));
+            }
+            while next.is_none() {
+                let Some((parent, parent_depth)) = parents.pop_front() else { break 'walk };
+                match budget.read("GetFirstChildElement", || navigate(&parent, WalkStep::FirstChild)) {
+                    Ok(Some(child)) => next = child.map(|child| (child, parent_depth + 1)),
                     Ok(None) => {
                         truncated_by_timeout = true;
                         break 'walk;
@@ -2049,8 +2060,114 @@ mod imp {
         }
 
         #[test]
+        fn uia_walk_first_child_hit_skips_sibling_navigation() {
+            let now = Instant::now();
+            let budget = TraversalBudget {
+                deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
+            };
+            let outcome = walk_breadth_first(
+                0, UiaSearchScope::Subtree, 0, budget, |node, _| Ok(*node == 1),
+                |node, step| match (*node, step) {
+                    (0, WalkStep::FirstChild) => Ok(Some(1)),
+                    _ => panic!("unexpected navigation after the first match"),
+                },
+            );
+            assert_eq!(outcome.found, Some(1));
+            assert_eq!(outcome.visited_nodes, 2);
+            assert_eq!(outcome.max_depth_reached, 1);
+            assert!(!outcome.is_truncated());
+        }
+
+        #[test]
+        fn uia_walk_preserves_peer_priority_scope_and_match_index() {
+            // Root 0 has children 1 and 2. Their children are 3 and 4 respectively.
+            for (scope, index, expected) in [
+                (UiaSearchScope::Subtree, 0, 0), (UiaSearchScope::Subtree, 1, 2),
+                (UiaSearchScope::Descendants, 0, 2), (UiaSearchScope::Descendants, 1, 3),
+                (UiaSearchScope::Descendants, 2, 4),
+            ] {
+                let now = Instant::now();
+                let budget = TraversalBudget {
+                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
+                };
+                let mut checked = Vec::new();
+                let outcome = walk_breadth_first(
+                    0usize, scope, index, budget,
+                    |node, _| { checked.push(*node); Ok(*node != 1) },
+                    |node, step| Ok(match (*node, step) {
+                        (0, WalkStep::FirstChild) => Some(1),
+                        (1, WalkStep::NextSibling) => Some(2),
+                        (1, WalkStep::FirstChild) => Some(3),
+                        (2, WalkStep::FirstChild) => Some(4),
+                        _ => None,
+                    }),
+                );
+                assert_eq!(outcome.found, Some(expected));
+                assert_eq!(outcome.visited_nodes, expected + 1);
+                let first = usize::from(matches!(scope, UiaSearchScope::Descendants));
+                assert_eq!(checked, (first..=expected).collect::<Vec<_>>());
+            }
+        }
+
+        #[test]
+        fn uia_walk_rejects_late_siblings_and_keeps_navigation_errors() {
+            for failure in [false, true] {
+                let start = Instant::now();
+                let now = std::cell::Cell::new(start);
+                let deadline = start + Duration::from_millis(50);
+                let budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+                let mut outcome = walk_breadth_first(
+                    0, UiaSearchScope::Subtree, 0, budget, |node, _| Ok(*node == 2),
+                    |node, step| match (*node, step) {
+                        (0, WalkStep::FirstChild) => Ok(Some(1)),
+                        (1, WalkStep::NextSibling) => {
+                            now.set(deadline);
+                            if failure { Err(ProviderError::unavailable("navigation failed")) } else { Ok(Some(2)) }
+                        }
+                        _ => panic!("navigation after deadline"),
+                    },
+                );
+                outcome.finish_by(deadline, now.get());
+                assert!(outcome.found.is_none());
+                assert_eq!(outcome.visited_nodes, 2);
+                assert_eq!(outcome.deadline_operation, Some("GetNextSiblingElement"));
+                assert_eq!(outcome.truncation_reason(), Some("timeout"));
+                assert_eq!(outcome.read_error.is_some(), failure);
+            }
+        }
+
+        #[test]
+        fn uia_walk_reports_incomplete_search_at_depth_and_node_limits() {
+            for deep in [false, true] {
+                let now = Instant::now();
+                let budget = TraversalBudget {
+                    deadline: now + Duration::from_millis(50), now: || now, crossed_by: None,
+                };
+                let outcome = walk_breadth_first(
+                    0usize, UiaSearchScope::Subtree, 0, budget, |_, _| Ok(false),
+                    |node, step| Ok(match step {
+                        WalkStep::FirstChild if deep || *node == 0 => Some(*node + 1),
+                        WalkStep::NextSibling if !deep => Some(*node + 1),
+                        _ => None,
+                    }),
+                );
+                let mut evidence = JsonObject::new();
+                outcome.insert_evidence(&mut evidence);
+                assert_eq!(evidence["searchComplete"], false);
+                if deep {
+                    assert_eq!(outcome.max_depth_reached, MAX_TRAVERSAL_DEPTH);
+                    assert_eq!(outcome.visited_nodes, MAX_TRAVERSAL_DEPTH + 1);
+                    assert_eq!(outcome.truncation_reason(), Some("depth_limit"));
+                } else {
+                    assert_eq!(outcome.visited_nodes, MAX_TRAVERSAL_NODES);
+                    assert_eq!(outcome.truncation_reason(), Some("node_limit"));
+                }
+            }
+        }
+
+        #[test]
         fn uia_search_completeness_requires_no_truncation_or_read_error() {
-            let mut outcome = WalkOutcome {
+            let mut outcome: WalkOutcome = WalkOutcome {
                 found: None, visited_nodes: 1, max_depth_reached: 0,
                 truncated_by_nodes: false, truncated_by_depth: false, truncated_by_timeout: false,
                 deadline_operation: None, read_error: None, search_timing: None,
