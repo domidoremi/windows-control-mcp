@@ -13,6 +13,7 @@ use wcm_dev::client_entry::{MCP_BIN_NAME, default_root, resolve_cargo_command};
 pub const MAX_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_RECHECK: Duration = Duration::from_secs(1);
 const EXIT_GRACE: Duration = Duration::from_millis(250);
 
 struct IoCommand {
@@ -27,7 +28,7 @@ pub struct McpStdioClient {
     child: Child,
     sender: Option<mpsc::SyncSender<IoCommand>>,
     io_thread: Option<thread::JoinHandle<()>>,
-    cleanup_report: Option<Value>,
+    cleanup: StdioCleanup,
     response_timeout: Duration,
     next_id: u64,
     pub server_desc: String,
@@ -72,7 +73,7 @@ impl McpStdioClient {
             child,
             sender: None,
             io_thread: None,
-            cleanup_report: None,
+            cleanup: StdioCleanup::default(),
             response_timeout,
             next_id: 1,
             server_desc: desc,
@@ -273,7 +274,7 @@ impl McpStdioClient {
     }
 
     fn shutdown(&mut self, force: bool) -> Value {
-        if let Some(report) = &self.cleanup_report {
+        if let Some(report) = &self.cleanup.initial {
             return report.clone();
         }
         self.sender.take();
@@ -282,19 +283,71 @@ impl McpStdioClient {
             &mut self.io_thread,
             if force { Duration::ZERO } else { EXIT_GRACE },
         );
-        self.cleanup_report = Some(report.clone());
+        self.cleanup.initial = Some(report.clone());
         report
+    }
+
+    pub(crate) fn recheck_shutdown(&mut self) -> Option<Value> {
+        self.cleanup.recheck(&mut self.child, &mut self.io_thread)
     }
 }
 
 impl Drop for McpStdioClient {
     fn drop(&mut self) {
-        if self.cleanup_report.is_none() {
+        if self.cleanup.initial.is_none() {
             let report = self.shutdown(false);
             if !cleanup_complete(&report) {
                 eprintln!("MCP smoke cleanup is not complete: {report}");
             }
         }
+        if self.cleanup.recheck.is_none() && let Some(report) = self.recheck_shutdown() {
+            eprintln!("MCP smoke cleanup recheck: {report}");
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StdioCleanup {
+    pub(crate) initial: Option<Value>,
+    pub(crate) recheck: Option<Value>,
+}
+
+impl StdioCleanup {
+    // A late exit can release the runtime directory but cannot erase a failed first close.
+    pub(crate) fn recheck(
+        &mut self,
+        child: &mut Child,
+        io_thread: &mut Option<thread::JoinHandle<()>>,
+    ) -> Option<Value> {
+        let first = self.initial.as_ref()?;
+        if first["serverExitObserved"] == true && first["ioThreadReleased"] == true {
+            return None;
+        }
+        let report = self.recheck.get_or_insert_with(|| {
+            let deadline = Instant::now() + CLEANUP_RECHECK;
+            let mut report = json!({
+                "processId": child.id(), "cleanupTimeoutMs": CLEANUP_RECHECK.as_millis(),
+                "serverTerminationAttempted":false, "serverTerminationAcknowledged":null,
+                "serverTerminationFailure":null, "serverExitQueryFailure":null,
+                "serverExitObserved":first["serverExitObserved"], "serverExitCode":first["serverExitCode"],
+            });
+            if let Some(role) = first.get("processRole") {
+                report["processRole"] = role.clone();
+            }
+            if first["serverExitObserved"] != true {
+                let mut failure = None;
+                let status = wait_for_exit(child, deadline, &mut failure);
+                report["serverExitObserved"] = json!(status.is_some());
+                report["serverExitCode"] = json!(status.and_then(|exit| exit.code()));
+                report["serverExitQueryFailure"] = json!(failure);
+            }
+            let panicked = join_finished_io(io_thread, deadline);
+            report["ioThreadReleased"] = json!(io_thread.is_none());
+            report["ioThreadPanicked"] = json!(first["ioThreadPanicked"] == true || panicked);
+            report["cleanupCompleted"] = json!(cleanup_complete(&report));
+            report
+        });
+        Some(report.clone())
     }
 }
 
@@ -339,34 +392,10 @@ pub(crate) fn shutdown_stdio_child(
             }
         }
     }
-    while status.is_none() {
-        match child.try_wait() {
-            Ok(observed) => status = observed,
-            Err(error) => {
-                query_failure.get_or_insert_with(|| error.to_string());
-                break;
-            }
-        }
-        if status.is_some() || Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+    if status.is_none() {
+        status = wait_for_exit(child, deadline, &mut query_failure);
     }
-    while io_thread
-        .as_ref()
-        .is_some_and(|thread| !thread.is_finished())
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let mut io_panicked = false;
-    if io_thread
-        .as_ref()
-        .is_some_and(thread::JoinHandle::is_finished)
-        && let Some(thread) = io_thread.take()
-    {
-        io_panicked = thread.join().is_err();
-    }
+    let io_panicked = join_finished_io(io_thread, deadline);
     json!({
         "processId": child.id(),
         "serverExitObserved": status.is_some(),
@@ -379,6 +408,42 @@ pub(crate) fn shutdown_stdio_child(
         "ioThreadPanicked": io_panicked,
         "cleanupTimeoutMs": CLEANUP_TIMEOUT.as_millis(),
     })
+}
+
+fn wait_for_exit(
+    child: &mut Child,
+    deadline: Instant,
+    query_failure: &mut Option<String>,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                query_failure.get_or_insert_with(|| error.to_string());
+                return None;
+            }
+        }
+    }
+}
+
+fn join_finished_io(io_thread: &mut Option<thread::JoinHandle<()>>, deadline: Instant) -> bool {
+    while io_thread
+        .as_ref()
+        .is_some_and(|thread| !thread.is_finished())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if io_thread
+        .as_ref()
+        .is_some_and(thread::JoinHandle::is_finished)
+        && let Some(thread) = io_thread.take()
+    {
+        return thread.join().is_err();
+    }
+    false
 }
 
 fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<IoCommand>) {
@@ -519,6 +584,81 @@ mod tests {
     use std::fs;
     use std::io::{self, Cursor, Read};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn exited_child() -> Child {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        child
+    }
+
+    #[test]
+    fn shutdown_recheck_joins_late_io_without_changing_the_initial_failure() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let mut thread = Some(thread::spawn(move || blocked.recv().unwrap()));
+        assert!(!join_finished_io(&mut thread, Instant::now()));
+        assert!(thread.is_some());
+        let mut client = McpStdioClient {
+            child: exited_child(), sender: None, io_thread: thread,
+            cleanup: StdioCleanup {
+                initial: Some(json!({"serverExitObserved":true,"serverExitCode":0,
+                    "ioThreadReleased":false,"ioThreadPanicked":false})),
+                ..Default::default()
+            },
+            response_timeout: Duration::ZERO, next_id: 1, server_desc: "controlled".into(),
+        };
+        let first = client.finish().unwrap_err();
+        release.send(()).unwrap();
+        let later = client.recheck_shutdown().unwrap();
+        assert!(cleanup_complete(&later));
+        assert_eq!(later["serverExitCode"], 0);
+        assert_eq!(later["serverTerminationAttempted"], false);
+        assert!(client.io_thread.is_none());
+        assert_eq!(client.finish().unwrap_err(), first);
+        assert_eq!(client.recheck_shutdown().unwrap(), later);
+        assert!(client.ping().unwrap_err().contains("request not queued"));
+    }
+
+    #[test]
+    fn shutdown_recheck_observes_exit_without_losing_a_previous_reader_panic() {
+        let mut child = exited_child();
+        for panicked in [true, false] {
+            let mut cleanup = StdioCleanup {
+                initial: Some(json!({"serverExitObserved":false,"ioThreadReleased":true,
+                    "ioThreadPanicked":panicked, "processRole":"win32-fixture"})),
+                ..Default::default()
+            };
+            let later = cleanup.recheck(&mut child, &mut None).unwrap();
+            assert_eq!(later["processRole"], "win32-fixture");
+            assert_eq!(later["serverExitObserved"], true);
+            assert_eq!(later["ioThreadPanicked"], panicked);
+            assert_eq!(later["cleanupCompleted"], !panicked);
+            assert_eq!(later["serverTerminationAttempted"], false);
+            let mut settled = StdioCleanup { initial: Some(later), ..Default::default() };
+            assert!(settled.recheck(&mut child, &mut None).is_none());
+        }
+    }
+
+    #[test]
+    fn shutdown_recheck_remains_incomplete_when_the_reader_is_still_blocked() {
+        let mut child = exited_child();
+        let (release, blocked) = mpsc::channel::<()>();
+        let mut reader = Some(thread::spawn(move || blocked.recv().unwrap()));
+        let mut cleanup = StdioCleanup {
+            initial: Some(json!({"serverExitObserved":true,"ioThreadReleased":false,
+                "ioThreadPanicked":false})),
+            ..Default::default()
+        };
+        let later = cleanup.recheck(&mut child, &mut reader).unwrap();
+        assert_eq!(later["ioThreadReleased"], false);
+        assert!(!cleanup_complete(&later));
+        release.send(()).unwrap();
+        reader.take().unwrap().join().unwrap();
+        assert_eq!(cleanup.recheck(&mut child, &mut reader).unwrap(), later);
+    }
 
     #[test]
     fn response_line_budget_includes_delimiter_and_preserves_the_next_line() {

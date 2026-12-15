@@ -18,7 +18,7 @@ use wcm_dev::install::{
 use crate::fixture_pixels::{FixturePixels, decode_fixture_pixels};
 use crate::fixture_process::{FixtureProcess, FixtureRuntime};
 use crate::fixture_window::{INITIAL_BUTTON_NAME, INVOKED_BUTTON_NAME};
-use crate::mcp_client::McpStdioClient;
+use crate::mcp_client::{McpStdioClient, cleanup_complete};
 
 #[derive(Debug, Clone, Default)]
 pub struct CoreSmokeOptions {
@@ -660,6 +660,8 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             runtime.path().display()
         );
         let process = fixture.insert(FixtureProcess::spawn(&exe, &title)?);
+        // Keep the child available for shutdown even if its stdout reader fails to start.
+        process.start_reader()?;
         let t0 = Instant::now();
         let ready = process.receive(Duration::from_secs(5))?;
         if ready.trim() != "READY" {
@@ -832,9 +834,9 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
     }
     // Stop the consumer before destroying the target it may still reference.
     let t0 = Instant::now();
-    let mcp_closed = append_cleanup(&mut steps, "mcp.shutdown", t0, client.finish());
+    let mut mcp_closed = append_cleanup(&mut steps, "mcp.shutdown", t0, client.finish());
     let t0 = Instant::now();
-    let fixture_closed = append_cleanup(
+    let mut fixture_closed = append_cleanup(
         &mut steps,
         "fixture.shutdown",
         t0,
@@ -843,6 +845,16 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
             None => Ok(json!({"fixtureSpawned":false})),
         },
     );
+    if !mcp_closed {
+        mcp_closed = append_shutdown_recheck(&mut steps, "mcp.shutdown.recheck", || {
+            client.recheck_shutdown()
+        });
+    }
+    if !fixture_closed && let Some(process) = &mut fixture {
+        fixture_closed = append_shutdown_recheck(&mut steps, "fixture.shutdown.recheck", || {
+            process.recheck_shutdown()
+        });
+    }
     let t0 = Instant::now();
     let cleanup = runtime.finish(fixture_closed && mcp_closed);
     append_cleanup(&mut steps, "runtime.cleanup", t0, cleanup);
@@ -854,6 +866,25 @@ pub fn run_win32_fixture_smoke(options: CoreSmokeOptions) -> Result<SmokeReport,
         step_count: steps.len(),
         steps,
     })
+}
+
+fn append_shutdown_recheck(
+    steps: &mut Vec<SmokeStep>,
+    name: &str,
+    observe: impl FnOnce() -> Option<Value>,
+) -> bool {
+    let started = Instant::now();
+    let Some(report) = observe() else {
+        return false;
+    };
+    let ok = cleanup_complete(&report);
+    steps.push(SmokeStep {
+        name: name.to_string(),
+        ok,
+        duration_ms: started.elapsed().as_millis(),
+        detail: Some(report),
+    });
+    ok
 }
 
 fn append_cleanup(
@@ -1452,6 +1483,26 @@ fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_recheck_allows_runtime_cleanup_but_keeps_the_first_shutdown_failure() {
+        let mut runtime = FixtureRuntime::planned().unwrap();
+        runtime.prepare().unwrap();
+        let mut steps = Vec::new();
+        assert!(!append_cleanup(&mut steps, "mcp.shutdown", Instant::now(), Err("initial timeout".into())));
+        assert!(append_cleanup(&mut steps, "fixture.shutdown", Instant::now(), Ok(json!({}))));
+        let closed = append_shutdown_recheck(&mut steps, "mcp.shutdown.recheck", || {
+            Some(json!({"serverExitObserved":true,"ioThreadReleased":true,"ioThreadPanicked":false}))
+        });
+        assert!(closed);
+        assert_eq!(runtime.finish(closed).unwrap()["runtimeRemoved"], true);
+        assert!(!runtime.path().exists());
+        assert!(!steps.iter().all(|step| step.ok));
+        assert_eq!(steps[0].detail.as_ref().unwrap()["error"], "initial timeout");
+        assert_eq!(steps[2].name, "mcp.shutdown.recheck");
+        assert!(!append_shutdown_recheck(&mut steps, "fixture.shutdown.recheck", || None));
+        assert_eq!(steps.len(), 3);
+    }
 
     #[test]
     fn fixture_dispatch_requires_a_consistent_receipt_once_the_click_is_requested() {

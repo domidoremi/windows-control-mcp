@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::mcp_client::{cleanup_complete, read_stdio_line, shutdown_stdio_child};
+use crate::mcp_client::{StdioCleanup, cleanup_complete, read_stdio_line, shutdown_stdio_child};
 
 const MAX_SIGNAL_BYTES: usize = 4096;
 
@@ -17,7 +17,7 @@ pub(crate) struct FixtureProcess {
     child: Child,
     signals: Option<mpsc::Receiver<Result<String, String>>>,
     reader: Option<thread::JoinHandle<()>>,
-    cleanup: Option<Value>,
+    cleanup: StdioCleanup,
 }
 
 impl FixtureProcess {
@@ -29,20 +29,15 @@ impl FixtureProcess {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| format!("spawn Win32 fixture: {error}"))?;
-        let mut fixture = Self {
+        Ok(Self {
             child,
             signals: None,
             reader: None,
-            cleanup: None,
-        };
-        if let Err(error) = fixture.start_reader() {
-            let cleanup = fixture.stop();
-            return Err(format!("{error}; cleanup={cleanup}"));
-        }
-        Ok(fixture)
+            cleanup: StdioCleanup::default(),
+        })
     }
 
-    fn start_reader(&mut self) -> Result<(), String> {
+    pub(crate) fn start_reader(&mut self) -> Result<(), String> {
         let stdout = self
             .child
             .stdout
@@ -86,14 +81,14 @@ impl FixtureProcess {
     }
 
     fn stop(&mut self) -> Value {
-        if let Some(cleanup) = &self.cleanup {
+        if let Some(cleanup) = &self.cleanup.initial {
             return cleanup.clone();
         }
         // Disconnect before joining: a full signal queue must not pin its reader.
         self.signals.take();
         let mut cleanup = shutdown_stdio_child(&mut self.child, &mut self.reader, Duration::ZERO);
         cleanup["processRole"] = json!("win32-fixture");
-        self.cleanup = Some(cleanup.clone());
+        self.cleanup.initial = Some(cleanup.clone());
         cleanup
     }
 
@@ -107,15 +102,22 @@ impl FixtureProcess {
             ))
         }
     }
+
+    pub(crate) fn recheck_shutdown(&mut self) -> Option<Value> {
+        self.cleanup.recheck(&mut self.child, &mut self.reader)
+    }
 }
 
 impl Drop for FixtureProcess {
     fn drop(&mut self) {
-        if self.cleanup.is_none() {
+        if self.cleanup.initial.is_none() {
             let cleanup = self.stop();
             if !cleanup_complete(&cleanup) {
                 eprintln!("Win32 fixture cleanup is not complete: {cleanup}");
             }
+        }
+        if self.cleanup.recheck.is_none() && let Some(report) = self.recheck_shutdown() {
+            eprintln!("Win32 fixture cleanup recheck: {report}");
         }
     }
 }
@@ -326,6 +328,25 @@ impl Drop for FixtureRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_fixture_stdout_still_leaves_the_child_available_for_shutdown() {
+        let child = Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut fixture = FixtureProcess {
+            child, signals: None, reader: None, cleanup: StdioCleanup::default(),
+        };
+        assert!(fixture.start_reader().unwrap_err().contains("stdout is unavailable"));
+        let report = fixture.finish().unwrap();
+        assert_eq!(report["processId"], fixture.process_id());
+        assert_eq!(report["serverExitObserved"], true);
+        assert_eq!(report["ioThreadReleased"], true);
+        assert!(fixture.recheck_shutdown().is_none());
+        assert_eq!(fixture.finish().unwrap(), report);
+    }
 
     #[test]
     fn fixture_signal_wait_distinguishes_receipt_timeout_and_reader_failure() {
