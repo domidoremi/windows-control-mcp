@@ -263,7 +263,9 @@ fn run_transition_fixture(
         .map_err(|error| error.to_string())?;
     let mut message = MSG::default();
     while !stop.load(Ordering::Acquire) {
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        while !stop.load(Ordering::Acquire)
+            && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+        {
             let _ = unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
@@ -441,6 +443,28 @@ impl CapturedPixels {
     }
 }
 
+fn baseline_failure_report(condition: &str, error: &ProviderError) -> serde_json::Value {
+    let mut report = json!({
+        "condition": condition, "phase": "baseline_capture", "waitStarted": false,
+        "inputDispatchPerformed": false, "expectedResultVerified": false,
+        "error": { "code": error.code, "message": error.message },
+    });
+    for key in [
+        "captureRoute", "captureStage", "degradedReason", "wgcError", "wgcCleanupFailed",
+        "captureAttempted", "captureProduced", "captureOutputDelivered", "captureReliable",
+        "printWindowFallbackAttempted", "windowMinimizedBefore", "windowMinimizedAfter",
+        "minimizedWakeAttempted", "minimizedWakeApplied", "foregroundPreserved", "cursorPreserved",
+    ] {
+        if let Some(value) = error.payload.get(key) {
+            report[key] = value.clone();
+        }
+    }
+    if let Some(worker) = error.payload.get("printWindowWorker") {
+        report["printWindowCleanupPending"] = worker["cleanupPending"].clone();
+    }
+    report
+}
+
 fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     use base64::Engine as _;
 
@@ -455,7 +479,21 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         ..Default::default()
     };
     unsafe { GetWindowInfo(fixture.hwnd, &mut info) }.unwrap();
-    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default())
+        .unwrap_or_else(|error| {
+            // Record the original failure even if joining the fixture also fails.
+            eprintln!("visual_wait_failure={}", baseline_failure_report(condition, &error));
+            let cleanup = fixture.finish();
+            let present = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+            let session = SessionSnapshot::capture().observation_since(setup_before);
+            panic!("visual_wait_baseline_failed={}", json!({
+                "condition": condition, "code": error.code, "message": error.message,
+                "fixtureCleanup": cleanup, "fixtureWorkerJoined": true,
+                "windowPresentAfterCleanup": present,
+                "setupToCleanupForegroundPreserved": session.foreground_preserved,
+                "setupToCleanupCursorPreserved": session.cursor_preserved,
+            }));
+        });
     let baseline_marker_pixels = checked_marker_pixels(&baseline, info.rcClient);
     let query = if frame_wait {
         json!({ "windowHandleHash": hash, "minimizedStrategy": "background_wake" })
@@ -815,6 +853,28 @@ fn live_frame_wait_transition_matches_drawn_pixels_and_retains_initial_wake() {
 #[test]
 fn live_frame_wait_transition_window_loss_retains_baseline_and_failure() {
     run_visual_wait_transition("frame_changed", FixtureMutation::Destroy);
+}
+
+#[test]
+fn baseline_failure_report_keeps_capture_and_cleanup_errors_without_full_worker_logs() {
+    let mut error = ProviderError::unavailable("fixture capture failed");
+    error.payload = json!({
+        "captureRoute": "print-window", "captureStage": "print_window_worker",
+        "wgcError": "WGC unavailable", "captureProduced": false,
+        "foregroundPreserved": null, "cursorPreserved": false,
+        "printWindowWorker": { "cleanupPending": true, "details": "x".repeat(8192) },
+    }).as_object().unwrap().clone();
+    let report = baseline_failure_report("text_absent", &error);
+    assert_eq!(report["error"]["message"], error.message);
+    assert_eq!(report["captureRoute"], "print-window");
+    assert_eq!(report["wgcError"], "WGC unavailable");
+    assert_eq!(report["printWindowCleanupPending"], true);
+    assert_eq!(report["waitStarted"], false);
+    assert_eq!(report["expectedResultVerified"], false);
+    assert_eq!(report.get("foregroundPreserved"), Some(&serde_json::Value::Null));
+    assert_eq!(report["cursorPreserved"], false);
+    assert!(report.get("printWindowWorker").is_none());
+    assert!(report.to_string().len() < 1024);
 }
 
 #[test]
