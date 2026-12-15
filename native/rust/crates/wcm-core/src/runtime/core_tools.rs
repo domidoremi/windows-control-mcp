@@ -2176,6 +2176,13 @@ fn retain_wait_sequence_evidence(
     if let Some(error) = last_error {
         payload.insert("lastWgcCursorSettingError".to_string(), error.clone());
     }
+    // A successful PrintWindow sample can still carry the original WGC failure.
+    let error = current.get("wgcError").and_then(Value::as_str);
+    let count = prior.and_then(|p| p.get("wgcErrorCount")).and_then(Value::as_u64).unwrap_or(0);
+    payload.insert("wgcErrorCount".into(), json!(count + u64::from(error.is_some())));
+    if let Some(message) = error.or_else(|| prior?.get("lastWgcError")?.as_str()) {
+        payload.insert("lastWgcError".into(), json!(message));
+    }
     let observed_any = |samples: &[Option<bool>]| {
         if samples.contains(&Some(true)) {
             Some(true)
@@ -2604,7 +2611,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "visualTargetIdentityScope", "visualTargetIdentityPhase", "visualTargetIdentityMatched",
         "captureError", "captureDegradedReason",
         "comparisonSkippedReason", "routeMismatchCount", "olderCompositionCount",
-        "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
+        "wgcCursorSettingFailureCount", "lastWgcCursorSettingError", "wgcErrorCount", "lastWgcError",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
         "wakeObservationScope", "visualWaitObservationScope",
         "firstVisualObservation", "latestVisualObservation", "lastCompletedVisualObservation",
@@ -5659,6 +5666,32 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn visual_wait_retains_intermediate_wgc_errors_across_recovery_and_failure() {
+        let first = json!({"captureRoute":"wgc-d3d11", "wgcError":null});
+        let mut prior = retain_visual_wait_observation(None, Ok(first.as_object().unwrap().clone())).unwrap();
+        assert_eq!(prior["wgcErrorCount"], 0);
+        assert!(!prior.contains_key("lastWgcError"));
+        for reason in ["native timeout", "black frame"] {
+            let fallback = json!({"captureRoute":"print-window", "wgcError":reason});
+            prior = retain_visual_wait_observation(Some(&prior), Ok(fallback.as_object().unwrap().clone())).unwrap();
+        }
+        let recovered = retain_visual_wait_observation(Some(&prior), Ok(first.as_object().unwrap().clone())).unwrap();
+        let mut evidence = JsonObject::new();
+        copy_observation_evidence(&recovered, &mut evidence);
+        assert_eq!(evidence["wgcErrorCount"], 2);
+        assert_eq!(evidence["lastWgcError"], "black frame");
+        assert_eq!(evidence["wgcError"], Value::Null);
+        assert_eq!(evidence["latestVisualObservation"]["captureRoute"], "wgc-d3d11");
+        assert_eq!(evidence["visualChangeObserved"], Value::Null);
+        let err = crate::providers::ProviderError::new("provider_unavailable", "no capture", JsonObject::new());
+        let err = retain_visual_wait_observation(Some(&recovered), Err(err)).unwrap_err();
+        assert_eq!(err.payload["wgcErrorCount"], 2);
+        assert_eq!(err.payload["lastWgcError"], "black frame");
+        assert!(!err.payload.contains_key("wgcError"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn frame_wait_skips_other_routes_and_resumes_against_the_original_baseline() {
         let mut baseline = wake_frame();
         baseline.route = "wgc-d3d11";
@@ -5671,6 +5704,7 @@ mod tests {
         let mut frames = FrameWait::new(&baseline);
         let mut prior = None;
         for (i, width) in [1, 2].into_iter().enumerate() {
+            current.wgc_error = Some(format!("timeout {width}"));
             current.width = width;
             current.rgba = vec![64; 4 * width as usize];
             let (matched, report) = frames.compare(&current, 0.01, 16, prior.as_ref());
@@ -5699,7 +5733,10 @@ mod tests {
             Some(&baseline.capture_evidence()), prior.as_ref(),
         );
         assert_eq!(err.payload["routeMismatchCount"], json!(2));
+        assert_eq!(err.payload["wgcErrorCount"], 2);
+        assert_eq!(err.payload["lastWgcError"], "timeout 2");
         current.route = baseline.route;
+        current.wgc_error = None;
         current.width = 1;
         current.rgba.truncate(4);
         current.degraded_reason = None;
@@ -5708,6 +5745,9 @@ mod tests {
         assert!(matched);
         assert_eq!(report["diff"]["changedPixels"], json!(1));
         assert_eq!(report["routeMismatchCount"], json!(2));
+        assert_eq!(report["wgcErrorCount"], 2);
+        assert_eq!(report["lastWgcError"], "timeout 2");
+        assert_eq!(report["wgcError"], Value::Null);
         assert!(!report.contains_key("comparisonSkippedReason"));
         assert_eq!(report["minimizedWakeApplied"], json!(true));
         assert_eq!(report["cursorPreserved"], json!(false));
