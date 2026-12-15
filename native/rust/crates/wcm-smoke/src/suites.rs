@@ -1037,21 +1037,33 @@ fn fixture_dispatch_status(requested: bool, click: Option<&Value>) -> Option<boo
 }
 
 fn fixture_session_step(operation: &str, content: &Value) -> SmokeStep {
-    let preserved = |receipt: &Value| {
-        receipt["foregroundPreserved"] == true
-            && receipt["cursorPreserved"] == true
-            && receipt["backgroundSafe"] == true
+    let mut missing = Vec::new();
+    let mut unconfirmed = Vec::new();
+    let mut check = |path: &str, receipt: &Value| {
+        for field in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+            match receipt.get(field) {
+                Some(Value::Bool(true)) => {}
+                Some(_) => unconfirmed.push(format!("{path}.{field}")),
+                None => missing.push(format!("{path}.{field}")),
+            }
+        }
     };
-    let ok = ["data", "evidence"].iter().all(|&section| {
+    for section in ["data", "evidence"] {
         let receipt = &content[section];
-        preserved(receipt) && receipt.get("providerObservation").is_none_or(preserved)
-    });
+        check(section, receipt);
+        if let Some(provider) = receipt.get("providerObservation") {
+            check(&format!("{section}.providerObservation"), provider);
+        }
+    }
+    let ok = missing.is_empty() && unconfirmed.is_empty();
     SmokeStep {
         name: format!("{operation}.session"),
         ok,
         duration_ms: 0,
         detail: Some(json!({
             "endpointChecksPassed": ok,
+            "missingEndpointFields": missing,
+            "unconfirmedEndpointFields": unconfirmed,
             "strictSessionAcceptancePerformed": false,
         })),
     }
@@ -1491,6 +1503,34 @@ mod tests {
     }
 
     #[test]
+    fn fixture_traversal_timeout_distinguishes_missing_fields_from_changed_endpoints() {
+        let stage = "uia.target.resolve";
+        let sample = json!({
+            "timeoutMs":50, "timeoutScope":"uia_search", "uiaFailureStage":"traversal",
+            "visitedNodes":1, "uiaSearchTiming":{"budgetMs":50,"windowLookupMs":1,"elementFromHandleMs":27},
+            "foregroundPreserved":true, "cursorPreserved":true, "backgroundSafe":true,
+        });
+        let content = json!({"ok":false,"error":{"code":"timeout"},"evidence":sample});
+        let mut steps = Vec::new();
+        let error = record_fixture_button(
+            &content, "fixture", INITIAL_BUTTON_NAME, stage, Instant::now(), &mut steps,
+        ).unwrap_err();
+        append_fixture_failure(&mut steps, stage, error, false, None);
+        assert_eq!(steps[0].detail.as_ref().unwrap()["evidence"], sample);
+        assert!(!steps[1].ok);
+        let session = steps[1].detail.as_ref().unwrap();
+        assert_eq!(session["missingEndpointFields"], json!([
+            "data.foregroundPreserved", "data.cursorPreserved", "data.backgroundSafe",
+        ]));
+        assert_eq!(session["unconfirmedEndpointFields"], json!([]));
+        let failure = steps[2].detail.as_ref().unwrap();
+        assert_eq!(failure["clickRequestAttempted"], false);
+        assert_eq!(failure["dispatched"], false);
+        assert_eq!(failure.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(failure["expectedResultVerified"], false);
+    }
+
+    #[test]
     fn fixture_failed_button_readback_keeps_dispatch_and_independent_session_failure() {
         let stage = "uia.expected-state";
         let sample = json!({
@@ -1521,6 +1561,9 @@ mod tests {
         assert_eq!(observed["conditionVerified"], false);
         assert_eq!(steps[2].name, "uia.expected-state.session");
         assert!(!steps[2].ok);
+        let session = steps[2].detail.as_ref().unwrap();
+        assert_eq!(session["missingEndpointFields"], json!([]));
+        assert_eq!(session["unconfirmedEndpointFields"], json!(["evidence.cursorPreserved"]));
         assert_eq!(steps[3].name, "win32.failure");
         let failure = steps[3].detail.as_ref().unwrap();
         assert_eq!(failure["failureStage"], stage);
