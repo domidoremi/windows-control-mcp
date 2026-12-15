@@ -20,6 +20,10 @@ fn main() {
             assert_eq!(args.len(), 1);
             windows_test::cleanup_receipt_fixture();
         }
+        Some("--capture-close-fixture") => {
+            assert_eq!(args.len(), 1);
+            windows_test::capture_close_fixture();
+        }
         Some("--toggle-readback-fixture") => {
             assert_eq!(args.len(), 1);
             windows_test::toggle_readback_fixture();
@@ -490,7 +494,7 @@ mod windows_test {
         json!({
             "resultOk":result["ok"], "responseSection":section, "error":error,
             "capture":capture_observation(&result[section]),
-            "decodedFrame":wake_frame_observation(&result[section]),
+            "decodedFrame":marker_frame_observation(&result[section]),
             "fixtureSessionObservation":{
                 "foregroundBefore":before.foreground, "foregroundAfter":after.foreground,
                 "cursorBefore":before.cursor, "cursorAfter":after.cursor,
@@ -506,12 +510,13 @@ mod windows_test {
         })
     }
 
-    fn wake_frame_observation(parent: &Value) -> Value {
+    fn marker_frame_observation(parent: &Value) -> Value {
         let encoded = parent["workerResult"]["pngBase64"].as_str();
         let mut observation = json!({
             "pngAvailable":encoded.is_some(), "decodeAttempted":encoded.is_some(),
             "base64DecodeCompleted":false, "pngDecodeAttempted":false, "decodeCompleted":false,
             "pngByteCount":null, "dimensions":null, "rgbaByteCount":null,
+            "redPixelCount":null, "redMarkerObserved":null,
             "greenPixelCount":null, "greenMarkerObserved":null, "decodeError":null,
             "greenMarkerPolicy":{
                 "minimumGreenExclusive":200, "maximumRedExclusive":80,
@@ -545,6 +550,9 @@ mod windows_test {
         };
         let green_pixels = frame.rgba.as_chunks::<4>().0.iter()
             .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count();
+        let red_pixels = red_marker_pixels(&frame);
+        observation["redPixelCount"] = json!(red_pixels);
+        observation["redMarkerObserved"] = json!(red_pixels > 32);
         observation["decodeCompleted"] = json!(true);
         observation["dimensions"] = json!({"width":frame.width, "height":frame.height});
         observation["rgbaByteCount"] = json!(frame.rgba.len());
@@ -1961,6 +1969,76 @@ mod windows_test {
         (foreground, cursor)
     }
 
+    fn red_marker_pixels(frame: &wcm_core::providers::vision::DecodedRgba) -> usize {
+        frame.rgba.as_chunks::<4>().0.iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80).count()
+    }
+
+    pub(super) fn capture_close_fixture() {
+        let started = Instant::now();
+        let initial = SessionEndpoint::capture();
+        let OwnedFixture { runtime, id, hash, desktop: control_desktop, hwnd, .. } = start_owned_fixture();
+        let session = owned_session_guard(&runtime, &id);
+        let desktop = control_desktop;
+        desktop.prepare_frame(hwnd);
+        let before = SessionEndpoint::capture();
+        let capture_started = Instant::now();
+        let captured = call(&runtime, json!({
+            "action":"capture", "sessionId":id, "windowHandleHash":hash, "includePixels":true,
+        }));
+        let after = SessionEndpoint::capture();
+        let elapsed = capture_started.elapsed().as_millis();
+        let parent = if captured["ok"] == true { &captured["data"] } else { &captured["evidence"] };
+        let frame = marker_frame_observation(parent);
+        let native = &parent["workerResult"];
+        let print = &native["printWindowWorker"];
+        let mut print_cleanup = json!({});
+        for key in ["workerExitObserved", "ioCompleted", "ipcHandlesReleased", "cleanupPending"] {
+            print_cleanup[key] = print[key].clone();
+        }
+        let verified = captured["ok"] == true && parent["captureReliable"] == true && frame["redMarkerObserved"] == true;
+        println!("owned-capture-close={}", json!({
+            "resultOk":captured["ok"], "errorCode":captured["error"]["code"], "durationMs":captured["durationMs"],
+            "workerRequestSubmitted":parent["workerRequestSubmitted"], "workerRequestCompleted":parent["workerRequestCompleted"],
+            "captureRoute":parent["captureRoute"], "captureReliable":parent["captureReliable"],
+            "wgcError":native["wgcError"].as_str().map(|s| s.chars().take(256).collect::<String>()),
+            "wgcCleanupAttempts":native["wgcCleanup"]["primitiveAttempts"],
+            "wgcCleanupAcknowledged":native["wgcCleanup"]["apiAcknowledged"], "printWindowWorker":print_cleanup,
+            "windowMinimizedBefore":parent["windowMinimizedBefore"], "windowMinimizedAfter":parent["windowMinimizedAfter"],
+            "windowStateChanged":parent["windowStateChanged"], "backgroundSafe":parent["backgroundSafe"],
+            "dispatched":parent["dispatched"], "visualChangeObserved":parent["visualChangeObserved"],
+            "providerVerified":parent["verified"], "observationStatus":parent["observationStatus"],
+            "decodedFrame":frame, "expectedMarkerVerified":verified,
+            "fixtureSessionObservation":session_stage_observation("capture", elapsed, before, after),
+        }));
+        desktop.close();
+        let closed = session.close();
+        let endpoints = session_stage_observation("capture_close", started.elapsed().as_millis(), initial, SessionEndpoint::capture());
+        println!("owned-session-stage={endpoints}");
+        assert_eq!(closed["data"]["closed"], true);
+        assert_eq!(closed["data"]["processCleanupVerified"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerExitObserved"], true);
+        assert_eq!(closed["data"]["workerCleanup"]["workerIoReleased"], true);
+        assert!(verified);
+        assert_eq!(parent["workerRequestCompleted"], true);
+        assert_eq!(parent["dispatched"], false);
+        assert_eq!(parent["verified"], false);
+        assert_eq!(parent.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(parent["observationStatus"], "baseline_established");
+        if native["wgcError"] == "GraphicsCaptureItem reported non-positive dimensions" {
+            assert_eq!(native["wgcCleanup"]["registeredPrimitives"], 0);
+            assert_eq!(native["wgcCleanup"].get("apiAcknowledged"), Some(&Value::Null));
+        }
+        if parent["captureRoute"] == "print-window" {
+            assert_eq!(print["workerExitObserved"], true);
+            assert_eq!(print["ioCompleted"], true);
+            assert_eq!(print["ipcHandlesReleased"], true);
+            assert_eq!(print["cleanupPending"], false);
+        }
+        assert_eq!(endpoints["foregroundPreserved"], true);
+        assert_eq!(endpoints["cursorPreserved"], true);
+    }
+
     pub(super) fn acceptance() {
         let foreground_before = unsafe { GetForegroundWindow() }.0 as isize;
         assert_ne!(foreground_before, 0, "independent foreground sample unavailable");
@@ -2057,13 +2135,7 @@ mod windows_test {
                 .unwrap(),
         )
         .unwrap();
-        let red = before_frame
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80)
-            .count();
+        let red = red_marker_pixels(&before_frame);
         let root_found = good(
             &runtime,
             json!({
