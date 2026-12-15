@@ -520,7 +520,10 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback.",
                         "default": "auto"
                     },
-                    "windowHandleHash": { "type": "string" },
+                    "windowHandleHash": {
+                        "type": "string",
+                        "description": "Must match the window bound to targetId, if any. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
+                    },
                     "targetId": { "type": "string" },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },

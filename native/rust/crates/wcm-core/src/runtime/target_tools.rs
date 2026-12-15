@@ -998,21 +998,44 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
+        self.action_interact_dispatch_with_uia(tool, started_at, args, &mut None, &UiaSemanticOps::live())
+    }
+
+    fn action_interact_dispatch_with_uia(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        wake: &mut Option<window::BackgroundWakeOutcome>,
+        uia_ops: &UiaSemanticOps<'_>,
+    ) -> JsonObject {
         let before_session = window::SessionSnapshot::capture();
+        // Resolve once so session samples and dispatch refer to the same cached target.
+        let target = args.get("targetId").and_then(Value::as_str).map(str::trim)
+            .filter(|id| !id.is_empty()).and_then(|id| self.get_target(id));
+        let explicit = interaction_window_hash(args);
+        let cached = target.as_ref().and_then(interaction_window_hash);
+        let dom = target.as_ref().and_then(|t| t.get("route")).and_then(Value::as_str) == Some("dom");
+        let conflict = explicit.is_some_and(|hash| dom || cached.is_some_and(|bound| bound != hash));
+        let window_hash = if conflict { None } else { explicit.or(cached) };
         #[cfg(windows)]
-        let window_hash = args.get("windowHandleHash").and_then(Value::as_str)
-            .filter(|hash| !hash.trim().is_empty()).map(|hash| hash.trim().to_string())
-            .or_else(|| args.get("targetId").and_then(Value::as_str)
-                .and_then(|id| self.get_target(id.trim()))
-                .and_then(|target| target.get("windowHandleHash").and_then(Value::as_str).map(str::to_string)));
-        #[cfg(windows)]
-        let minimized_before = window_hash.as_deref().and_then(window::is_window_minimized);
+        let minimized_before = window_hash.and_then(window::is_window_minimized);
         #[cfg(not(windows))]
         let minimized_before: Option<bool> = None;
-        let mut wake = None;
-        let mut result = self.action_interact_dispatch(tool, started_at, args, &mut wake);
+        let mut result = if conflict {
+            self.action_interact_validation_failure(
+                tool, started_at, Some("$.windowHandleHash"),
+                if dom {
+                    "Omit windowHandleHash for a DOM target."
+                } else {
+                    "windowHandleHash conflicts with the window bound to targetId."
+                },
+            )
+        } else {
+            self.action_interact_dispatch(tool, started_at, args, wake, uia_ops, (target.as_ref(), window_hash))
+        };
         #[cfg(windows)]
-        let minimized_after = window_hash.as_deref().and_then(window::is_window_minimized);
+        let minimized_after = window_hash.and_then(window::is_window_minimized);
         #[cfg(not(windows))]
         let minimized_after: Option<bool> = None;
         let observation = window::SessionSnapshot::capture().observation_since(before_session);
@@ -1052,23 +1075,8 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
         wake_outcome: &mut Option<window::BackgroundWakeOutcome>,
-    ) -> JsonObject {
-        self.action_interact_dispatch_with_uia(
-            tool,
-            started_at,
-            args,
-            wake_outcome,
-            &UiaSemanticOps::live(),
-        )
-    }
-
-    fn action_interact_dispatch_with_uia(
-        &self,
-        tool: &ToolDefinition,
-        started_at: i64,
-        args: &JsonObject,
-        wake_outcome: &mut Option<window::BackgroundWakeOutcome>,
         uia_ops: &UiaSemanticOps<'_>,
+        (target, window_hash): (Option<&JsonObject>, Option<&str>),
     ) -> JsonObject {
         for key in args.keys() {
             if !matches!(
@@ -1220,11 +1228,13 @@ impl Runtime {
             }
         };
 
-        let target_opt = match args.get("targetId") {
-            None => None,
+        match args.get("targetId") {
+            None => {}
             Some(Value::String(raw)) => {
                 let trimmed = raw.trim();
-                (!trimmed.is_empty()).then(|| (trimmed.to_string(), self.get_target(trimmed)))
+                if !trimmed.is_empty() && target.is_none() {
+                    return self.missing_target_failure(tool, started_at, trimmed);
+                }
             }
             Some(_) => {
                 return self.action_interact_validation_failure(
@@ -1234,14 +1244,9 @@ impl Runtime {
                     "action.interact.targetId must be a string.",
                 );
             }
-        };
-
-        if let Some((ref id, None)) = target_opt {
-            return self.missing_target_failure(tool, started_at, id);
         }
-        let target = target_opt.and_then(|(_, t)| t);
+
         let target_route = target
-            .as_ref()
             .and_then(|t| t.get("route"))
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -1249,19 +1254,19 @@ impl Runtime {
         // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
         if execution_mode == "intrusive" {
             if let Some(invalid) =
-                self.validate_intrusive_interact_args(tool, started_at, action, args, target.as_ref())
+                self.validate_intrusive_interact_args(tool, started_at, action, args, target)
             {
                 return invalid;
             }
             if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
                 return blocked;
             }
-            return self.action_interact_intrusive(tool, started_at, action, args, target.as_ref());
+            return self.action_interact_intrusive(tool, started_at, action, args, target);
         }
 
         // 2. DOM / CDP route. A protocol acknowledgement is not an outcome assertion.
         if target_route == "dom"
-            && let Some(ref t) = target
+            && let Some(t) = target
         {
             return match dom::dom_input_dispatch(t, action, args) {
                 Ok(mut payload) => {
@@ -1306,7 +1311,7 @@ impl Runtime {
         // 3. Semantic UIA route when executionMode is "semantic" or "auto".
         if (execution_mode == "semantic" || execution_mode == "auto")
             && target_route == "uia"
-            && let Some(ref t) = target
+            && let Some(t) = target
         {
             let semantic_res = match action {
                 "click" => Some((uia_ops.invoke)(t, timeout_ms)),
@@ -1480,31 +1485,18 @@ impl Runtime {
         }
 
         // 4. Explicit background Win32 message route for compatible applications.
-        let window_hash = args
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                target
-                    .as_ref()
-                    .and_then(|t| t.get("windowHandleHash"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("");
-
-        if window_hash.is_empty() {
+        let Some(window_hash) = window_hash else {
             return self.action_interact_validation_failure(
                 tool,
                 started_at,
                 Some("$.windowHandleHash"),
                 "action.interact requires windowHandleHash or a targetId with windowHandleHash/DOM route.",
             );
-        }
+        };
 
         #[cfg(windows)]
         {
-            let prepared = match BackgroundAction::parse(action, args, target.as_ref()) {
+            let prepared = match BackgroundAction::parse(action, args, target) {
                 Ok(prepared) => prepared,
                 Err((path, message)) => {
                     return self.action_interact_validation_failure(
@@ -2301,6 +2293,10 @@ impl<'a> BackgroundAction<'a> {
             Self::Hotkey(keys) => dispatch!(bg_hotkey, bg_hotkey_hwnd, &keys),
         }
     }
+}
+
+fn interaction_window_hash(source: &JsonObject) -> Option<&str> {
+    source.get("windowHandleHash").and_then(Value::as_str).map(str::trim).filter(|hash| !hash.is_empty())
 }
 
 fn attach_interaction_window_state(
@@ -3951,7 +3947,7 @@ mod tests {
         for (args, expected_dir, expected_timeout, expected_dx, expected_dy) in [
             (json!({"action":"scroll", "targetId":"semantic-uia"}), "down", 800, 0, -120),
             (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":-40.0}), "left", 800, -40, 0),
-            (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":40}), "right", 800, 40, 0),
+            (json!({"action":"scroll", "targetId":"semantic-uia", "windowHandleHash":" not-a-window ", "deltaX":40}), "right", 800, 40, 0),
             (
                 json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 120.0, "timeoutMs": 50.0 }),
                 "up",
@@ -4441,6 +4437,42 @@ mod tests {
             assert!(!res.contains_key("data"), "{bad_args}");
         }
         assert_eq!(runtime.state.read().unwrap().targets.len(), before_count);
+    }
+
+    #[test]
+    fn action_interact_rejects_conflicting_window_selectors_before_routing() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        for (route, mode) in [
+            ("uia", "auto"), ("uia", "semantic"), ("point", "background"),
+            ("dom", "auto"), ("point", "intrusive"),
+        ] {
+            let mut target = json!({"route":route, "x":10, "y":20});
+            if route != "dom" {
+                target["windowHandleHash"] = json!("synthetic-a");
+            }
+            runtime.set_target("cached", target.as_object().unwrap().clone());
+            let args = json!({
+                "action":"click", "targetId":" cached ", "windowHandleHash":"synthetic-b",
+                "executionMode":mode, "verifyVisualChange":true, "minimizedStrategy":"background_wake"
+            });
+            let result = runtime.action_interact(&tool, crate::result::now_ms(), args.as_object().unwrap());
+            assert_eq!(result["ok"], false, "{route}/{mode}: {result:?}");
+            assert_eq!(result["error"]["code"], "validation_failed");
+            let ev = &result["evidence"];
+            assert_eq!(ev["inputPath"], "$.windowHandleHash");
+            assert_eq!(ev["route"], "none");
+            assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+            for key in ["dispatched", "partialDispatchPossible", "fallbackAttempted", "verified",
+                        "minimizedWakeAttempted", "minimizedWakeApplied", "captureAttempted"] {
+                assert_eq!(ev[key], false, "{route}/{mode}: {key}");
+            }
+            for key in ["windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "visualChangeObserved"] {
+                assert_eq!(ev.get(key), Some(&Value::Null), "{route}/{mode}: {key}");
+            }
+            assert_eq!(ev["verification"]["observationCompleted"], false);
+            assert!(ev.get("foregroundPreserved").is_some() && ev.get("cursorPreserved").is_some());
+        }
     }
 
     #[test]
