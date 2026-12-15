@@ -277,7 +277,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.stop",
             title: "Stop Observation",
-            description: "Cancel native callbacks and wait for individual handler removals before releasing the session buffers. Unacknowledged cleanup returns diagnostics and retains a live session for explicit retry; TTL and eviction cancel callbacks.",
+            description: "Cancel native callbacks and wait for individual handler removals before releasing the session buffers. Unacknowledged cleanup returns diagnostics. Retry while the session is available. A retry reuses completed removal only for a closed subscription with no pending handlers. TTL and eviction cancel callbacks.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,

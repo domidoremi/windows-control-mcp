@@ -1100,15 +1100,18 @@ mod imp {
     }
 
     impl Lease {
+        fn cleanup_complete(&self) -> bool {
+            self.buffer.phase.load(Ordering::Acquire) == CLOSED
+                && self.buffer.pending_handlers.load(Ordering::Relaxed) == 0
+        }
+
         pub(super) fn cancel(&self) {
             self.cancel_with_reason(CancellationReason::SubscriptionCancelled);
         }
 
         fn cancel_with_reason(&self, reason: CancellationReason) {
             self.buffer.cancel(reason);
-            if self.buffer.phase.load(Ordering::Acquire) == CLOSED
-                && self.buffer.pending_handlers.load(Ordering::Relaxed) == 0
-            {
+            if self.cleanup_complete() {
                 return;
             }
             if let Err(error) = self.commands.try_send(Command::Close {
@@ -1123,6 +1126,10 @@ mod imp {
 
         pub(super) fn close(&self) -> Result<JsonObject, ProviderError> {
             self.buffer.cancel(CancellationReason::ExplicitClose);
+            // TTL cleanup or an earlier close can finish after its caller stopped waiting.
+            if self.cleanup_complete() {
+                return Ok(self.buffer.snapshot());
+            }
             let (reply, receive) = mpsc::channel();
             self.commands
                 .try_send(Command::Close {
@@ -1354,6 +1361,43 @@ mod imp {
                     && !event.contains_key("runtimeId")
             }));
             assert!(!json!(batch.events).to_string().contains("must-not-enter"));
+        }
+
+        #[test]
+        fn close_reuses_completed_removal_after_a_lost_reply() {
+            let buffer = buffer();
+            buffer.phase.store(ACTIVE, Ordering::Release);
+            buffer.pending_handlers.store(2, Ordering::Relaxed);
+            buffer.registration_attempts.store(2, Ordering::Relaxed);
+            buffer.registration_acknowledgements.store(2, Ordering::Relaxed);
+            let (commands, receive) = mpsc::sync_channel(1);
+            let lease = Lease { buffer, commands };
+            let worker = thread::spawn(move || {
+                let Command::Close { buffer, reply: Some(reply) } = receive.recv().unwrap() else {
+                    panic!("expected an explicit close");
+                };
+                buffer.cleanup_attempts.store(2, Ordering::Relaxed);
+                buffer.cleanup_acknowledgements.store(2, Ordering::Relaxed);
+                buffer.pending_handlers.store(0, Ordering::Relaxed);
+                buffer.phase.store(CLOSED, Ordering::Release);
+                drop(reply);
+            });
+            assert!(lease.close().unwrap_err().message.contains("not acknowledged"));
+            worker.join().unwrap();
+            let status = lease.close().unwrap();
+            assert_eq!(status["registrationState"], "closed");
+            assert_eq!(status["pendingHandlerCount"], 0);
+            assert_eq!(status["cleanupAcknowledgements"], 2);
+            assert_eq!(status["cleanupAttempts"], 2);
+            assert_eq!(status["verified"], false);
+        }
+
+        #[test]
+        fn zero_pending_handlers_without_closed_state_still_requires_a_reply() {
+            let (commands, receive) = mpsc::sync_channel(1);
+            drop(receive);
+            let lease = Lease { buffer: buffer(), commands };
+            assert!(lease.close().unwrap_err().message.contains("not queued"));
         }
 
         #[test]
