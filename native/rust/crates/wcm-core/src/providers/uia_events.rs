@@ -1101,7 +1101,9 @@ mod imp {
 
     impl Lease {
         fn cleanup_complete(&self) -> bool {
-            self.buffer.phase.load(Ordering::Acquire) == CLOSED
+            // A failed registration with no handlers has nothing to remove.
+            // A redundant Close could replace FAILED before the caller samples it.
+            matches!(self.buffer.phase.load(Ordering::Acquire), CLOSED | FAILED)
                 && self.buffer.pending_handlers.load(Ordering::Relaxed) == 0
         }
 
@@ -1575,6 +1577,28 @@ mod imp {
             );
             assert_eq!(status["verified"], json!(false));
             drop(receive);
+        }
+
+        #[test]
+        fn failed_registration_keeps_failure_without_skipping_pending_cleanup() {
+            for (phase, pending, should_close) in [(FAILED, 0, false), (FAILED, 1, true), (PREPARING, 0, true)] {
+                let buffer = buffer();
+                buffer.pending_handlers.store(pending, Ordering::Relaxed);
+                buffer.phase.store(phase, Ordering::Release);
+                let (commands, receive) = mpsc::sync_channel(1);
+                let lease = Arc::new(Lease { buffer: Arc::clone(&buffer), commands });
+                let failure = failed_subscription(lease, ProviderError::unavailable("registration failed"));
+                let status = &failure.payload["nativeUiaEvents"];
+                assert_eq!(status["pendingHandlerCount"], pending);
+                if phase == FAILED {
+                    assert_eq!(status["registrationState"], "failed");
+                }
+                if should_close {
+                    assert!(matches!(receive.try_recv(), Ok(Command::Close { reply: None, .. })));
+                } else {
+                    assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                }
+            }
         }
 
         #[test]
