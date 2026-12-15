@@ -543,12 +543,22 @@ impl Runtime {
                             &mut error.payload, before_session, window::SessionSnapshot::capture(),
                             minimized_before, crate::providers::action_evidence::minimized_state(Some(hash)),
                         );
-                        error.payload.insert("route".to_string(), json!("uia-native-events"));
+                        let attempted = error.payload.entry("nativeUiaSubscriptionAttempted").or_insert(json!(true)) == &json!(true);
+                        error.payload.insert("route".to_string(), json!(if attempted { "uia-native-events" } else { "none" }));
+                        error.payload.insert("sessionStored".into(), json!(false));
+                        error.payload.insert("expiresAt".into(), json!(expires_at));
+                        error.payload.insert("windowEnumerationAttempted".into(), json!(include_window_summary));
+                        screenshot::mark_capture_not_attempted(&mut error.payload);
+                        error.payload.insert("dispatched".into(), json!(false));
                         error.payload.insert("fallbackAttempted".to_string(), json!(false));
                         error.payload.insert("verified".to_string(), json!(false));
                         return self.windows_provider_failure(
                             tool, started_at, &error,
-                            "Inspect native UIA diagnostics or explicitly retry request-driven observation; no session was created.",
+                            if error.code == "timeout" {
+                                "Inspect any native cleanup diagnostics and retry observe.start with a longer ttlMs."
+                            } else {
+                                "Inspect native UIA diagnostics or explicitly retry request-driven observation; no session was created."
+                            },
                         );
                     }
                 }
@@ -3686,6 +3696,10 @@ mod tests {
         }));
         assert_eq!(failed["error"]["code"], json!("target_not_found"), "{failed:?}");
         assert_eq!(failed["evidence"]["route"], json!("uia-native-events"));
+        assert_eq!(failed["evidence"]["nativeUiaSubscriptionAttempted"], true);
+        for key in ["sessionStored", "windowEnumerationAttempted", "captureAttempted", "dispatched"] {
+            assert_eq!(failed["evidence"][key], false);
+        }
         assert_eq!(failed["evidence"]["verified"], json!(false));
         assert_eq!(failed["evidence"]["fallbackAttempted"], json!(false));
         assert_eq!(failed["evidence"]["minimizedWakeAttempted"], json!(false));

@@ -183,8 +183,21 @@ impl EventBuffer {
         if !self.is_cancelled() {
             return Ok(());
         }
+        Err(self.registration_cancelled(stage))
+    }
+
+    #[cfg(windows)]
+    fn registration_cancelled(&self, stage: &str) -> ProviderError {
         let reason = self.cancellation_reason();
-        let mut error = ProviderError::unavailable("UIA subscription cancelled.");
+        let mut error = if reason == Some("session_ttl_expired") {
+            ProviderError::new(
+                "timeout",
+                "Observation TTL elapsed during UIA subscription setup.",
+                JsonObject::new(),
+            )
+        } else {
+            ProviderError::unavailable("UIA subscription cancelled.")
+        };
         error.payload.insert("eventStage".to_string(), json!(stage));
         error
             .payload
@@ -201,7 +214,7 @@ impl EventBuffer {
             .payload
             .insert("observationCompleted".to_string(), json!(false));
         error.payload.insert("verified".to_string(), json!(false));
-        Err(error)
+        error
     }
 
     fn diagnostic(&self, error: &ProviderError) {
@@ -1173,24 +1186,31 @@ mod imp {
         hash: &str,
         ttl: Duration,
     ) -> Result<NativeSubscription, ProviderError> {
-        if ttl.is_zero() {
-            return Err(ProviderError::unavailable(
-                "UIA subscription expired before registration.",
-            ));
-        }
         let expires_at = Instant::now() + ttl;
         let buffer = Arc::new(EventBuffer::new(
             session_id.to_string(),
             hash.to_string(),
             expires_at,
         ));
-        let worker = worker()?;
+        if let Err(mut error) = buffer.check_registration("before_worker") {
+            error.payload.insert("nativeUiaSubscriptionAttempted".into(), json!(false));
+            return Err(error);
+        }
+        register(buffer, &worker()?.commands)
+    }
+
+    fn register(
+        buffer: Arc<EventBuffer>,
+        commands: &mpsc::SyncSender<Command>,
+    ) -> Result<NativeSubscription, ProviderError> {
+        // Initializing the shared MTA can consume the rest of this session's TTL.
+        buffer.check_registration("before_registration_queue")?;
         let lease = Arc::new(Lease {
             buffer: Arc::clone(&buffer),
-            commands: worker.commands.clone(),
+            commands: commands.clone(),
         });
         let (reply, receive) = mpsc::channel();
-        if let Err(error) = worker.commands.try_send(Command::Subscribe {
+        if let Err(error) = commands.try_send(Command::Subscribe {
             buffer: Arc::clone(&buffer),
             reply,
         }) {
@@ -1201,14 +1221,23 @@ mod imp {
             ));
             return Err(failed_subscription(lease, failure));
         }
-        match receive.recv_timeout(COMMAND_TIMEOUT) {
+        let remaining = buffer.expires_at.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(remaining.min(COMMAND_TIMEOUT)) {
             Ok(Ok(())) => acknowledged_subscription(lease),
             Ok(Err(error)) => Err(failed_subscription(lease, error)),
             Err(error) => {
-                buffer.cancel(CancellationReason::RegistrationOutcomeUnconfirmed);
-                let mut failure = ProviderError::unavailable(format!(
-                    "UIA registration outcome is unconfirmed: {error}"
-                ));
+                let mut failure = match error {
+                    mpsc::RecvTimeoutError::Timeout if Instant::now() >= buffer.expires_at => {
+                        buffer.cancel(CancellationReason::TtlExpired);
+                        buffer.registration_cancelled("registration_wait")
+                    }
+                    _ => {
+                        buffer.cancel(CancellationReason::RegistrationOutcomeUnconfirmed);
+                        ProviderError::unavailable(format!(
+                            "UIA registration outcome is unconfirmed: {error}"
+                        ))
+                    }
+                };
                 failure
                     .payload
                     .insert("registrationOutcomeUnconfirmed".to_string(), json!(true));
@@ -1387,6 +1416,44 @@ mod imp {
         }
 
         #[test]
+        fn expired_setup_skips_worker_start_and_registration_queue() {
+            let before = registry_status();
+            let error = subscribe("expired", "target", Duration::ZERO).unwrap_err();
+            assert_eq!(error.code, "timeout");
+            assert_eq!(error.payload["eventStage"], "before_worker");
+            assert_eq!(error.payload["nativeUiaSubscriptionAttempted"], false);
+            assert_eq!(registry_status()["workerState"], before["workerState"]);
+
+            let expired = Arc::new(EventBuffer::new("expired".into(), "target".into(), Instant::now()));
+            let (commands, receive) = mpsc::sync_channel(1);
+            let error = register(expired, &commands).unwrap_err();
+            assert_eq!(error.code, "timeout");
+            assert_eq!(error.payload["eventStage"], "before_registration_queue");
+            assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+
+        #[test]
+        fn registration_wait_expires_without_claiming_handler_removal() {
+            let buffer = Arc::new(EventBuffer::new(
+                "waiting".into(), "target".into(), Instant::now() + Duration::from_millis(100),
+            ));
+            // Keep the registration in the queue without a worker to acknowledge it.
+            let (commands, receive) = mpsc::sync_channel(2);
+            let started = Instant::now();
+            let error = register(buffer, &commands).unwrap_err();
+            assert!(started.elapsed() < COMMAND_TIMEOUT);
+            assert_eq!(error.code, "timeout");
+            assert_eq!(error.payload["eventStage"], "registration_wait");
+            assert_eq!(error.payload["registrationOutcomeUnconfirmed"], true);
+            let status = &error.payload["nativeUiaEvents"];
+            assert_eq!(status["cancellationReason"], "session_ttl_expired");
+            assert_eq!(status["callbacksCancelled"], true);
+            assert_eq!(status["cleanupAcknowledgements"], 0);
+            assert!(matches!(receive.try_recv(), Ok(Command::Subscribe { .. })));
+            assert!(matches!(receive.try_recv(), Ok(Command::Close { reply: None, .. })));
+        }
+
+        #[test]
         fn an_expired_registration_reply_does_not_create_a_subscription() {
             let buffer = Arc::new(EventBuffer::new(
                 "expired-registration".to_string(),
@@ -1405,7 +1472,7 @@ mod imp {
                 commands,
             }))
             .unwrap_err();
-            assert_eq!(failure.code, "provider_unavailable");
+            assert_eq!(failure.code, "timeout");
             assert_eq!(failure.payload["eventStage"], json!("registration_reply"));
             let status = &failure.payload["nativeUiaEvents"];
             assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
@@ -1446,7 +1513,8 @@ mod imp {
                 commands,
             }))
             .unwrap_err();
-            assert_eq!(failure.message, "UIA subscription cancelled.");
+            assert_eq!(failure.code, "timeout");
+            assert_eq!(failure.payload["degradedReason"], "native_subscription_ttl_expired");
             let status = &failure.payload["nativeUiaEvents"];
             assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
             assert_eq!(status["callbacksCancelled"], json!(true));
