@@ -771,7 +771,7 @@ impl Runtime {
                 .filter(|s| !s.is_empty())
             {
                 if let Some(ref explicit_hash) = explicit_window_hash {
-                    if explicit_hash != h {
+                    if !explicit_hash.eq_ignore_ascii_case(h) {
                         return screenshot_validation_failure(
                             self,
                             tool,
@@ -1543,7 +1543,7 @@ mod tests {
         // Consistent dual selector reaches the throttle check instead of failing conflict validation.
         let consistent_throttled = runtime.run_tool(
             "screenshot.capture",
-            &json!({ "windowHandleHash": "hash-a", "targetId": "uia-hash-a" }),
+            &json!({ "windowHandleHash": " HASH-A ", "targetId": "uia-hash-a" }),
         );
         assert_eq!(consistent_throttled["error"]["code"], json!("budget_exceeded"));
 

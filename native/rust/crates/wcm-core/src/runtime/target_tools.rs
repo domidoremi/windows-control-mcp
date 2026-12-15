@@ -134,49 +134,21 @@ impl Runtime {
                 "target.resolve.sessionId must be a string.",
             );
         }
-        if let Some(hash_val) = args.get("windowHandleHash") {
-            let Some(trimmed) = hash_val
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+        let resolved_window_hash = match crate::plan::resolve_window_hash(kind, args) {
+            Ok(hash) => hash,
+            Err(err) => {
                 return self.target_resolve_validation_failure(
                     tool,
                     started_at,
                     kind,
-                    "$.windowHandleHash",
-                    "target_resolve_window_handle_hash_invalid",
-                    "target.resolve.windowHandleHash must be a non-empty string when provided.",
+                    &format!("$.{}", err.field),
+                    err.reason,
+                    err.message,
                 );
-            };
-            if let Some(existing) = query.get("windowHandleHash") {
-                let Some(existing_trimmed) = existing
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return self.target_resolve_validation_failure(
-                        tool,
-                        started_at,
-                        kind,
-                        "$.query.windowHandleHash",
-                        "target_resolve_window_handle_hash_invalid",
-                        "target.resolve query.windowHandleHash must be a non-empty string when provided.",
-                    );
-                };
-                if existing_trimmed != trimmed {
-                    return self.target_resolve_validation_failure(
-                        tool,
-                        started_at,
-                        kind,
-                        "$.windowHandleHash",
-                        "target_resolve_window_handle_hash_conflict",
-                        "target.resolve.windowHandleHash conflicts with query.windowHandleHash.",
-                    );
-                }
-            } else {
-                query.insert("windowHandleHash".to_string(), json!(trimmed));
             }
+        };
+        if let Some(hash) = resolved_window_hash {
+            query.insert("windowHandleHash".to_string(), json!(hash));
         }
         let parsed_bounds = match args.get("bounds") {
             None => None,
@@ -325,22 +297,6 @@ impl Runtime {
                         "target_bounds_missing",
                         &format!("target.resolve(kind={kind}) requires bounds."),
                     );
-                };
-                let resolved_window_hash = match query.get("windowHandleHash") {
-                    None => None,
-                    Some(Value::String(raw)) if !raw.trim().is_empty() => {
-                        Some(raw.trim().to_string())
-                    }
-                    Some(_) => {
-                        return self.target_resolve_validation_failure(
-                            tool,
-                            started_at,
-                            kind,
-                            "$.query.windowHandleHash",
-                            "target_resolve_window_handle_hash_invalid",
-                            "target.resolve query.windowHandleHash must be a non-empty string when provided.",
-                        );
-                    }
                 };
                 let target_id = format!("{kind}:{}", trace_id());
                 let mut target = JsonObject::new();
@@ -1001,7 +957,9 @@ impl Runtime {
         let explicit = interaction_window_hash(args);
         let cached = target.as_ref().and_then(interaction_window_hash);
         let dom = target.as_ref().and_then(|t| t.get("route")).and_then(Value::as_str) == Some("dom");
-        let conflict = explicit.is_some_and(|hash| dom || cached.is_some_and(|bound| bound != hash));
+        let conflict = explicit.is_some_and(|hash| {
+            dom || cached.is_some_and(|bound| !bound.eq_ignore_ascii_case(hash))
+        });
         let window_hash = if conflict { None } else { explicit.or(cached) };
         #[cfg(windows)]
         let minimized_before = window_hash.and_then(window::is_window_minimized);
@@ -3971,7 +3929,7 @@ mod tests {
         for (args, expected_dir, expected_timeout, expected_dx, expected_dy) in [
             (json!({"action":"scroll", "targetId":"semantic-uia"}), "down", 800, 0, -120),
             (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":-40.0}), "left", 800, -40, 0),
-            (json!({"action":"scroll", "targetId":"semantic-uia", "windowHandleHash":" not-a-window ", "deltaX":40}), "right", 800, 40, 0),
+            (json!({"action":"scroll", "targetId":"semantic-uia", "windowHandleHash":" NOT-a-WINDOW ", "deltaX":40}), "right", 800, 40, 0),
             (
                 json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 120.0, "timeoutMs": 50.0 }),
                 "up",
@@ -4369,7 +4327,8 @@ mod tests {
                 "kind": "point",
                 "bounds": { "left": 25.0, "top": 30.0, "width": 0.0, "height": 0.0 },
                 "guardBounds": { "left": 0, "top": 0, "width": 100, "height": 100 },
-                "windowHandleHash": "0123456789abcdef"
+                "windowHandleHash": " 0123456789ABCDEF ",
+                "query": { "windowHandleHash": "0123456789abcdef" }
             }),
         );
         assert_eq!(guarded_ok["ok"], json!(true), "{guarded_ok:?}");
@@ -4401,6 +4360,8 @@ mod tests {
             (json!({ "kind": "unknown" }), "$.kind"),
             (json!({ "kind": "point", "extraField": true }), "$.extraField"),
             (json!({ "kind": "uia", "query": "not-an-object" }), "$.query"),
+            (json!({ "kind": "dom", "windowHandleHash": "abc", "query": { "selector": "button" } }), "$.windowHandleHash"),
+            (json!({ "kind": "dom", "query": { "windowHandleHash": "abc", "selector": "button" } }), "$.query.windowHandleHash"),
             (json!({ "kind": "point", "sessionId": 42, "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.sessionId"),
             (json!({ "kind": "point", "windowHandleHash": "   ", "bounds": { "left": 0, "top": 0, "width": 1, "height": 1 } }), "$.windowHandleHash"),
             (
@@ -4450,6 +4411,10 @@ mod tests {
             let ev = &res["evidence"];
             assert_eq!(ev["inputPath"], json!(expected_path), "{bad_args}: {ev}");
             assert_eq!(ev["route"], json!("none"), "{bad_args}");
+            if bad_args["kind"] == "dom" {
+                assert_eq!(ev["degradedReason"], "target_resolve_window_handle_hash_conflict");
+                assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+            }
             for key in [
                 "resolverAttempted",
                 "targetResolved",

@@ -168,6 +168,48 @@ impl std::fmt::Display for AutomationPlanError {
     }
 }
 
+pub(crate) struct ResolveWindowError {
+    pub field: &'static str,
+    pub reason: &'static str,
+    pub message: &'static str,
+}
+
+// Planning and execution must agree on which window the resolver can bind.
+pub(crate) fn resolve_window_hash<'a>(
+    kind: &str, args: &'a JsonObject,
+) -> Result<Option<&'a str>, ResolveWindowError> {
+    let mut selected: Option<&str> = None;
+    for (field, value) in [
+        ("windowHandleHash", args.get("windowHandleHash")),
+        ("query.windowHandleHash", args.get("query").and_then(|q| q.get("windowHandleHash"))),
+    ] {
+        let Some(value) = value else { continue };
+        if kind == "dom" {
+            return Err(ResolveWindowError {
+                field,
+                reason: "target_resolve_window_handle_hash_conflict",
+                message: "Omit windowHandleHash for a DOM target. Select the page with pageId, pageUrl or pageTitle.",
+            });
+        }
+        let Some(hash) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ResolveWindowError {
+                field,
+                reason: "target_resolve_window_handle_hash_invalid",
+                message: "Each supplied windowHandleHash must be a non-empty string.",
+            });
+        };
+        if selected.is_some_and(|prior| !prior.eq_ignore_ascii_case(hash)) {
+            return Err(ResolveWindowError {
+                field: "windowHandleHash",
+                reason: "target_resolve_window_handle_hash_conflict",
+                message: "windowHandleHash conflicts with query.windowHandleHash.",
+            });
+        }
+        selected = Some(hash);
+    }
+    Ok(selected)
+}
+
 pub(crate) fn integral_json_i64(
     value: &Value,
     range: std::ops::RangeInclusive<i64>,
@@ -460,14 +502,9 @@ pub fn build_automation_plan_checked(
             "automation.step resolve.sessionId must be a string.",
         ));
     }
-    if let Some(hash_val) = resolve_args.get("windowHandleHash")
-        && !hash_val.as_str().is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(AutomationPlanError::new(
-            "$.resolve.windowHandleHash",
-            "automation.step resolve.windowHandleHash must be a non-empty string when provided.",
-        ));
-    }
+    resolve_window_hash(resolve_kind, resolve_args).map_err(|err| {
+        AutomationPlanError::new(format!("$.resolve.{}", err.field), err.message)
+    })?;
     let parsed_bounds = if let Some(bounds_val) = resolve_args.get("bounds") {
         let (bounds, _) = parse_validated_bounds(
             bounds_val,
@@ -1391,6 +1428,22 @@ mod tests {
             (
                 json!({ "resolve": { "kind": "uia", "query": "bad" } }),
                 "$.resolve.query",
+            ),
+            (
+                json!({ "resolve": { "kind": "dom", "windowHandleHash": "abc", "query": { "selector": "button" } } }),
+                "$.resolve.windowHandleHash",
+            ),
+            (
+                json!({ "resolve": { "kind": "dom", "query": { "windowHandleHash": "abc", "selector": "button" } } }),
+                "$.resolve.query.windowHandleHash",
+            ),
+            (
+                json!({ "resolve": { "kind": "uia", "windowHandleHash": "abc", "query": { "windowHandleHash": "def" } } }),
+                "$.resolve.windowHandleHash",
+            ),
+            (
+                json!({ "resolve": { "kind": "uia", "query": { "windowHandleHash": " " } } }),
+                "$.resolve.query.windowHandleHash",
             ),
             (
                 json!({ "resolve": { "kind": "window-region", "bounds": { "left": 0, "top": 0, "width": 0, "height": 10 } } }),
