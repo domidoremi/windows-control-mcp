@@ -179,7 +179,7 @@ Win32 后台指针操作使用 UIA、OCR 或模板目标的中心点时，坐标
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 分别记录尝试唤醒、实际唤醒及前后最小化状态差异。 |
 | `wakeObservationScope` | 等待画面、文字或图片时，系统会记住之前的唤醒尝试。最近一次只做了检查，记为 `latest_wake_preflight`。尝试过恢复窗口，记为 `latest_recorded_wake_attempt`。后续普通截图保留这个标记。 |
 | 视觉等待中的 `background_wake` | 等待画面、文字或图片时，恢复窗口前会核对截图目标的线程和进程。任一项变化或无法读取，就跳过恢复和置底。 |
-| `windowStateChangeObserved` | 等待期间确认窗口已还原，或中途确认最小化且本次采样至少一端未最小化时，记为 `true`，即使 `minimizedWakeApplied` 为 `false`。`windowStateChanged` 只比较首尾状态，两端相同时为 `false`，缺少任一端时为 `null`。 |
+| `windowStateChangeObserved` | 等待期间确认窗口已还原，或中途确认最小化且本次采样至少一端未最小化时，记为 `true`，即使 `minimizedWakeApplied` 为 `false`。`windowStateChanged` 只比较首尾状态，两端相同时为 `false`，缺少任一端时为 `null`。 唤醒前复查确认同一目标已恢复，且该次捕获至少一端为最小化时，`windowStateChangeObserved` 为 `true`。该次采样记录 `minimizedWakeAttempted=false` 和 `minimizedWakeApplied=false`，恢复原因未知。 |
 | `postWakeWindowIdentityVerified` | 在自有非输入桌面上，工作进程会在恢复前核对原目标的线程和进程。恢复和截图前都会先检查桌面，再确认会话未过期。截图回执和 `lastOperation` 记录唤醒后、截图前的目标复查。`null` 表示没有复查结果。缺少前台或光标采样时无法确认后台安全。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者记录置底后的首次位置。恢复成功后，共享桌面和自有桌面都会等待 50 毫秒，再检查一次。后者记录复查的 `atBottom`、`aboveShell` 和 `boundary`。两次都要确认窗口在最底层，或紧挨最底层的 Shell 窗口上方。窗口再次最小化或位置无法确认时，停止截图和派发。自有桌面的会话到期也会停止截图。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共享桌面上，恢复后将前台窗口和物理光标位置与唤醒前比较。首次检查通过后，等待 50 毫秒再与唤醒前比较。任一次出现 `false` 或 `null` 都会阻止后续截图或消息派发。采样无法判定变化原因，也无法排除采样间的短暂变化。 |
