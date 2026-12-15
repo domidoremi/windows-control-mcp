@@ -1649,8 +1649,14 @@ impl NativeSession {
         self.sealed = true;
         self.cleanup_reason = Some(reason.to_string());
         let mut data = self.summary("close");
-        let mut attempts = 0;
-        let mut acknowledgements = 0;
+        let (before_job, settle) = match &mut self.worker {
+            Some(worker) if reason == "explicit_close" => {
+                let (sample, deadline) = worker.before_job_cleanup();
+                (Some(sample), deadline)
+            }
+            _ => (None, None),
+        };
+        let mut dispatch = CloseDispatch::default();
         // Owned processes can hold worker I/O. Terminate and observe them
         // before waiting for I/O release, without increasing either deadline.
         let process_cleanup = (|| {
@@ -1659,7 +1665,7 @@ impl NativeSession {
                 if process_alive(process.process.raw())?
                     && !in_job(process.process.raw(), self.job.raw())?
                 {
-                    attempts += 1;
+                    dispatch.attempts += 1;
                     unsafe {
                         windows::Win32::System::Threading::TerminateProcess(
                             process.process.raw(),
@@ -1669,17 +1675,27 @@ impl NativeSession {
                     .map_err(|err| {
                         native_error("TerminateProcess(unadmitted-owned-process)", err)
                     })?;
-                    acknowledgements += 1;
+                    dispatch.acknowledgements += 1;
                 }
             }
             if self.job.0.is_some() {
-                let active = active_processes(self.job.raw())?;
+                let mut active = active_processes(self.job.raw())?;
                 data.insert("activeJobProcessesBeforeClose".to_string(), json!(active));
+                // A signaled worker can still be counted by the job. Only a
+                // worker-only session may spend the remainder of its grace here.
+                if self.processes.is_empty() && let Some(deadline) = settle {
+                    while active > 0 && Instant::now() < deadline {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10)));
+                        active = active_processes(self.job.raw())?;
+                    }
+                }
+                data.insert("activeJobProcessesBeforeTermination".into(), json!(active));
                 if active > 0 {
-                    attempts += 1;
+                    dispatch.attempts += 1;
                     unsafe { TerminateJobObject(self.job.raw(), 1) }
                         .map_err(|err| native_error("TerminateJobObject", err))?;
-                    acknowledgements += 1;
+                    dispatch.acknowledgements += 1;
                 }
                 let deadline = Instant::now() + CLEANUP_TIMEOUT;
                 loop {
@@ -1714,7 +1730,7 @@ impl NativeSession {
         })();
         // Process cleanup failures must not skip independent worker cleanup.
         let worker_failure = if let Some(worker) = &mut self.worker {
-            let stopped = worker.stop();
+            let stopped = worker.stop(before_job, &mut dispatch);
             data.extend(worker.summary());
             match stopped {
                 Ok(stopped) => {
@@ -1747,19 +1763,7 @@ impl NativeSession {
         })();
         data.insert("cleanupReason".to_string(), json!(reason));
         data.insert("cleanupAttempted".to_string(), json!(true));
-        data.insert("dispatchPrimitiveAttempts".to_string(), json!(attempts));
-        data.insert(
-            "dispatchPrimitiveAcknowledgements".to_string(),
-            json!(acknowledgements),
-        );
-        data.insert(
-            "dispatched".to_string(),
-            json!(if attempts == acknowledgements {
-                Some(attempts > 0)
-            } else {
-                None
-            }),
-        );
+        dispatch.record(&mut data);
         data.insert(
             "desktopHandleClosed".to_string(),
             json!(self.desktop.is_none()),
@@ -1795,6 +1799,22 @@ impl NativeSession {
             data.insert("workerProcessHandleRetained".to_string(), json!(false));
         }
         Ok(data)
+    }
+}
+
+#[derive(Default)]
+struct CloseDispatch {
+    attempts: usize,
+    acknowledgements: usize,
+}
+
+impl CloseDispatch {
+    fn record(&self, data: &mut JsonObject) {
+        let complete = self.attempts == self.acknowledgements;
+        data.insert("dispatchPrimitiveAttempts".into(), json!(self.attempts));
+        data.insert("dispatchPrimitiveAcknowledgements".into(), json!(self.acknowledgements));
+        data.insert("dispatched".into(), json!(complete.then_some(self.attempts > 0)));
+        data.insert("partialDispatchPossible".into(), json!(!complete));
     }
 }
 

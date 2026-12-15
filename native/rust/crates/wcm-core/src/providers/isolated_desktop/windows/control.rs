@@ -21,6 +21,7 @@ use super::super::control::{
 use super::*;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_EXIT_MS: u32 = 250;
 const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 // WinNT.h JOB_OBJECT_QUERY; not emitted by windows 0.61.3 metadata.
 const JOB_OBJECT_QUERY: u32 = 0x0004;
@@ -144,8 +145,40 @@ impl WorkerThread {
     }
 }
 
+#[derive(Default)]
+struct WorkerTermination {
+    acknowledged: bool,
+}
+
+impl WorkerTermination {
+    fn begin_attempt(&self, data: &mut JsonObject) {
+        data.insert("workerTerminationPreviouslyAcknowledged".into(), json!(self.acknowledged));
+        data.insert("workerTerminationAttempted".into(), json!(false));
+        data.insert("workerTerminationAcknowledged".into(), json!(false));
+    }
+
+    fn request(
+        &mut self,
+        data: &mut JsonObject,
+        dispatch: &mut CloseDispatch,
+        kill: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if self.acknowledged {
+            return Ok(());
+        }
+        dispatch.attempts += 1;
+        data.insert("workerTerminationAttempted".into(), json!(true));
+        let result = kill();
+        self.acknowledged = result.is_ok();
+        dispatch.acknowledgements += usize::from(self.acknowledged);
+        data.insert("workerTerminationAcknowledged".into(), json!(self.acknowledged));
+        result
+    }
+}
+
 pub(super) struct ControlWorker {
     child: Child,
+    termination: WorkerTermination,
     sender: Option<mpsc::SyncSender<IoCommand>>,
     io_thread: WorkerThread,
     stderr_thread: WorkerThread,
@@ -188,6 +221,7 @@ impl ControlWorker {
             })?;
         let mut worker = Self {
             child,
+            termination: WorkerTermination::default(),
             sender: None,
             io_thread: WorkerThread::default(),
             stderr_thread: WorkerThread::default(),
@@ -497,12 +531,35 @@ impl ControlWorker {
         data
     }
 
-    pub(super) fn stop(&mut self) -> Result<JsonObject, ProviderError> {
-        self.stop_inner(false)
+    fn disconnect(&mut self) {
+        self.ready = false;
+        self.sender.take();
+        self.child.stdin.take();
+    }
+
+    pub(super) fn before_job_cleanup(&mut self) -> (JsonObject, Option<Instant>) {
+        // Closing the request channel lets the worker see EOF. Never join the
+        // I/O threads here: another process in the job may hold a pipe open.
+        let allow_grace = self.ready && !self.termination.acknowledged;
+        self.disconnect();
+        let mut sample = JsonObject::new();
+        let timeout = if allow_grace { GRACEFUL_EXIT_MS } else { 0 };
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
+        let observed = match unsafe { WaitForSingleObject(self.handle(), timeout) } {
+            WAIT_OBJECT_0 => Some(true),
+            WAIT_TIMEOUT => Some(false),
+            _ => {
+                sample.insert("workerPreCleanupWaitFailure".into(), json!(windows::core::Error::from_win32().to_string()));
+                None
+            }
+        };
+        sample.insert("workerExitObservedBeforeJobCleanup".into(), json!(observed));
+        let settle = (allow_grace && observed == Some(true)).then_some(deadline);
+        (sample, settle)
     }
 
     fn stop_after_failure(&mut self, data: &mut JsonObject) {
-        let cleanup = self.stop_inner(true).unwrap_or_else(|err| {
+        let cleanup = self.stop_inner(true, JsonObject::new(), &mut CloseDispatch::default()).unwrap_or_else(|err| {
             data.insert("workerCleanupFailure".into(), json!(error_detail(&err)));
             err.payload
         });
@@ -519,19 +576,31 @@ impl ControlWorker {
         data.insert("workerIoReleased".into(), json!(request_released && stderr_released));
     }
 
-    fn stop_inner(&mut self, force: bool) -> Result<JsonObject, ProviderError> {
-        self.ready = false;
-        self.sender.take();
-        self.child.stdin.take();
-        let mut data = self.summary();
+    pub(super) fn stop(
+        &mut self,
+        before_job: Option<JsonObject>,
+        dispatch: &mut CloseDispatch,
+    ) -> Result<JsonObject, ProviderError> {
+        self.stop_inner(before_job.is_some(), before_job.unwrap_or_default(), dispatch)
+    }
+
+    fn stop_inner(
+        &mut self,
+        skip_grace: bool,
+        mut data: JsonObject,
+        dispatch: &mut CloseDispatch,
+    ) -> Result<JsonObject, ProviderError> {
+        self.disconnect();
+        data.extend(self.summary());
+        self.termination.begin_attempt(&mut data);
         data.insert("workerStopAttempted".to_string(), json!(true));
         data.insert("workerExitObserved".into(), json!(false));
         self.record_thread_cleanup(&mut data);
         let graceful_deadline = Instant::now()
-            + if force {
+            + if skip_grace || self.termination.acknowledged {
                 Duration::ZERO
             } else {
-                Duration::from_millis(250)
+                Duration::from_millis(u64::from(GRACEFUL_EXIT_MS))
             };
         let query_error = |err| ProviderError::new(
             "provider_unavailable", format!("Worker exit query failed: {err}"), data.clone(),
@@ -541,40 +610,26 @@ impl ControlWorker {
             thread::sleep(Duration::from_millis(10));
             status = self.child.try_wait().map_err(query_error)?;
         }
-        if status.is_none() {
-            // Child::kill uses the retained process handle, not a reopened PID.
-            match self.child.kill() {
-                Ok(()) => {
-                    data.insert("workerTerminationAcknowledged".to_string(), json!(true));
-                }
-                Err(err) => {
-                    data.insert("workerTerminationAcknowledged".to_string(), json!(false));
-                    data.insert(
-                        "workerTerminationFailure".to_string(),
-                        json!(err.to_string()),
-                    );
-                    // Exit can race the retained-handle termination call. Keep
-                    // its failure and independently read the actual outcome.
-                    status = self.child.try_wait().map_err(|query| {
-                        ProviderError::new(
-                            "provider_unavailable",
-                            format!(
-                                "Worker exit readback after termination failure failed: {query}"
-                            ),
-                            data.clone(),
-                        )
-                    })?;
-                    if status.is_none() {
-                        return Err(ProviderError::new(
-                            "provider_unavailable",
-                            format!("Owned worker termination failed: {err}"),
-                            data,
-                        ));
-                    }
-                }
+        // Child::kill uses the retained process handle, not a reopened PID.
+        if status.is_none()
+            && let Err(err) = self.termination.request(&mut data, dispatch, || self.child.kill())
+        {
+            data.insert("workerTerminationFailure".into(), json!(err.to_string()));
+            // Exit can race termination. Keep its failure and read back the outcome.
+            status = self.child.try_wait().map_err(|query| {
+                ProviderError::new(
+                    "provider_unavailable",
+                    format!("Worker exit readback after termination failure failed: {query}"),
+                    data.clone(),
+                )
+            })?;
+            if status.is_none() {
+                return Err(ProviderError::new(
+                    "provider_unavailable",
+                    format!("Owned worker termination failed: {err}"),
+                    data,
+                ));
             }
-        } else {
-            data.insert("workerTerminationAcknowledged".to_string(), json!(false));
         }
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         while status.is_none() && Instant::now() < deadline {
@@ -622,7 +677,7 @@ impl Drop for ControlWorker {
             || self.stderr_thread.handle.is_some()
             || !matches!(self.child.try_wait(), Ok(Some(_)))
         {
-            let _ = self.stop();
+            let _ = self.stop(None, &mut CloseDispatch::default());
         }
     }
 }
@@ -3590,6 +3645,56 @@ mod tests {
     }
 
     #[test]
+    fn worker_termination_retries_only_unacknowledged_calls() {
+        let mut termination = WorkerTermination::default();
+        let mut calls = 0;
+        for (prior, attempted, acknowledged, dispatched) in [
+            (false, true, false, None),
+            (false, true, true, Some(true)),
+            (true, false, false, Some(false)),
+            (true, false, false, Some(false)),
+        ] {
+            let mut data = JsonObject::new();
+            let mut dispatch = CloseDispatch::default();
+            termination.begin_attempt(&mut data);
+            let result = termination.request(&mut data, &mut dispatch, || {
+                calls += 1;
+                if calls == 1 { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+            });
+            dispatch.record(&mut data);
+            assert_eq!(result.is_ok(), prior || acknowledged);
+            assert_eq!(data["workerTerminationPreviouslyAcknowledged"], prior);
+            assert_eq!(data["workerTerminationAttempted"], attempted);
+            assert_eq!(data["workerTerminationAcknowledged"], acknowledged);
+            assert_eq!(data["dispatchPrimitiveAttempts"], usize::from(attempted));
+            assert_eq!(data["dispatchPrimitiveAcknowledgements"], usize::from(acknowledged));
+            assert_eq!(data["dispatched"], json!(dispatched));
+            assert_eq!(data["partialDispatchPossible"], dispatched.is_none());
+            assert!(!data.contains_key("workerExitObserved"));
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn worker_termination_adds_to_job_dispatch_even_on_failure() {
+        for success in [false, true] {
+            let mut termination = WorkerTermination::default();
+            let mut dispatch = CloseDispatch { attempts: 1, acknowledgements: 1 };
+            let mut data = JsonObject::new();
+            termination.begin_attempt(&mut data);
+            let result = termination.request(&mut data, &mut dispatch, || {
+                if success { Ok(()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            });
+            assert_eq!(result.is_ok(), success);
+            dispatch.record(&mut data);
+            assert_eq!(data["dispatchPrimitiveAttempts"], 2);
+            assert_eq!(data["dispatchPrimitiveAcknowledgements"], 1 + usize::from(success));
+            assert_eq!(data["dispatched"], json!(success.then_some(true)));
+            assert_eq!(data["partialDispatchPossible"], !success);
+        }
+    }
+
+    #[test]
     fn owned_job_termination_precedes_dependent_worker_io_release() {
         let mut native =
             NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
@@ -3758,6 +3863,13 @@ mod tests {
         assert_eq!(failed.payload["cleanupPending"], json!(true));
         assert_eq!(failed.payload["processCleanupVerified"], json!(true));
         let cleanup = &failed.payload["workerCleanup"];
+        assert_eq!(cleanup["workerExitObservedBeforeJobCleanup"], true);
+        assert_eq!(cleanup["workerTerminationAttempted"], false);
+        assert_eq!(failed.payload["dispatchPrimitiveAttempts"], 1);
+        assert_eq!(failed.payload["dispatched"], true);
+        assert_eq!(retried["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(retried["dispatched"], false);
+        assert_eq!(retried["cleanupErrors"][0]["workerExitObservedBeforeJobCleanup"], true);
         assert_eq!(cleanup["workerExitObserved"], true);
         assert_eq!(cleanup["workerRequestThreadReleased"], hold_stderr);
         assert_eq!(cleanup["workerStderrThreadReleased"], !hold_stderr);
