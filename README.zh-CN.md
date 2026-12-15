@@ -69,6 +69,8 @@ args = []
 
 `captureOutputCompleted=true` 表示 PNG 已保存。返回内联图片前，服务会核对文件大小，并比较写入和读回时的 SHA-256 摘要。核对失败时返回 `captureOutputDelivered=false`，不附图片。
 
+PNG 保存后无法读取文件元数据时，返回 `captureStage=output_metadata`、`captureOutputCompleted=true` 和 `captureOutputDelivered=false`。回执保留可用的 WGC 驱动、生命周期、边框、光标设置和清理信息。PrintWindow 回执保留源尺寸、重采样状态和已有的 `wgcError`。
+
 - `inline_png_size_mismatch` 表示文件为空，或无法确认大小一致。请对照 `bytes` 和 `pngBytesRead`。
 - `inline_png_content_mismatch` 表示大小相同，内容无法确认一致。这项检查只核对文件，不能证明应用已刷新画面或完成操作。
 
@@ -165,6 +167,7 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` 仅作用于 WGC。OCR、模板匹配和画面等待会请求排除光标。设置调用成功为 `true`，失败为 `false` 并保留 `wgcCursorSettingError`，未调用为 `null`。另查最终截图路径和图中光标。 |
 | `wgcFrameTiming.withinCaptureInterval` | WGC 拿到帧后，`true` 表示 Windows 在这次采集期间合成了画面。`false` 表示合成时间在区间外，`null` 表示时间无法判断。查看 `reason` 了解原因。即使 `captureReliable=true`，也不能据此确认应用已重绘（`applicationRedrawVerified=false`）。回退到 PrintWindow 时，这个时间只属于之前的 WGC 帧。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | `observe.waitFor` 在画面变化等待和指定窗口的 OCR、模板等待中累计设置失败次数，保留最近一次错误。未调用不计入失败，后续成功不清零。 |
+| `wgcErrorCount`、`lastWgcError` | `observe.waitFor` 在 `frame_changed` 和指定窗口的 OCR、模板等待中累计 `wgcError` 为字符串的样本数，包括成功回落到 PrintWindow 的样本。后续成功仍保留累计值和最近一次错误。当前帧单独报告实际捕获路径和可靠性。 |
 | `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` 顶层字段比较调用前后的前台和光标。若返回 `foregroundChanged` 和 `pointerMoved`，它们使用相同端点，缺少任一端的对应采样时返回 `null`。端点相同无法排除中途变化。 |
 
 单次截图返回 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。是否尝试截图、是否唤醒窗口分别查 `captureAttempted` 和 `minimizedWakeApplied`。

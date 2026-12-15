@@ -69,6 +69,8 @@ Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false
 
 `captureOutputCompleted=true` means the PNG was saved. Before returning an inline image, the server checks the file size and compares the SHA-256 hashes at write time and read time. A failed check returns `captureOutputDelivered=false` and no inline image.
 
+If file metadata cannot be read after the PNG is saved, the response reports `captureStage=output_metadata`, `captureOutputCompleted=true` and `captureOutputDelivered=false`. It retains available WGC driver, lifecycle, border, cursor and cleanup details. PrintWindow results retain the source dimensions, resampling status and any original `wgcError`.
+
 - `inline_png_size_mismatch` means the file was empty or the size could not be confirmed. Compare `bytes` with `pngBytesRead`.
 - `inline_png_content_mismatch` means the sizes matched and the server could not confirm that the contents matched. This check covers the file only. It cannot confirm that the app redrew the window or completed an action.
 
@@ -165,6 +167,7 @@ Suppose you ask the assistant to click Save. `dispatched=true` means it sent the
 | `captureCursorRequested`, `wgcCursorSettingAcknowledged` | `captureCursor` applies only to WGC. OCR, template matching and frame waits request cursor exclusion. The setter reports `true` on success, `false` with `wgcCursorSettingError` on failure, and `null` if skipped. Check the final route and cursor pixels separately. |
 | `wgcFrameTiming.withinCaptureInterval` | When WGC receives a frame, `true` means Windows composed it during this capture. `false` means the timestamp falls outside the interval. `null` means the timing is unknown. See `reason` for details. Even with `captureReliable=true`, app redraw remains unverified (`applicationRedrawVerified=false`). After a PrintWindow fallback, this timing applies only to the earlier WGC frame. |
 | `wgcCursorSettingFailureCount`, `lastWgcCursorSettingError` | For frame changes and fixed-window OCR or template searches, `observe.waitFor` counts failed setter calls and retains the latest error. Skipped calls do not count. Later success does not reset the count. |
+| `wgcErrorCount`, `lastWgcError` | For `frame_changed` and fixed-window OCR or template waits, `observe.waitFor` counts samples with a string `wgcError`, including successful PrintWindow fallbacks. Later success preserves the count and latest error. The current frame reports its own route and reliability. |
 | `foregroundPreserved`, `cursorPreserved` | Top-level `observe.waitFor` fields compare the foreground window and cursor at the start and end of the call. When present, `foregroundChanged` and `pointerMoved` use the same endpoints and return `null` if either sample is missing. Matching endpoints cannot rule out changes in between. |
 
 UIA waits, frame waits and fixed-window OCR and template waits also track each field across samples. For UIA, `lastObservation` retains the individual read when available. When the aggregate differs from the call endpoints, check `providerObservation` (or `waitObservation` if the provider already supplied its own record). Any observed change yields `false`. Otherwise a missing sample yields `null`, and only consistent samples yield `true`.

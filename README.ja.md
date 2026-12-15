@@ -69,6 +69,8 @@ args = []
 
 `captureOutputCompleted=true` は PNG の保存が完了したことを示します。画像を応答に含める前に、サーバーはファイルサイズと、書き込み時と読み取り時の SHA-256 ハッシュを照合します。照合に失敗すると `captureOutputDelivered=false` を返し、画像を添付しません。
 
+PNG の保存後にファイルのメタデータを読み取れない場合、`captureStage=output_metadata`、`captureOutputCompleted=true`、`captureOutputDelivered=false` を返します。取得済みの WGC ドライバー、ライフサイクル、枠線、カーソル設定、クリーンアップの情報を保持します。PrintWindow では元の寸法、再サンプリングの有無、記録済みの `wgcError` を保持します。
+
 - `inline_png_size_mismatch` はファイルが空か、サイズの一致を確認できなかったことを示します。`bytes` と `pngBytesRead` を比べてください。
 - `inline_png_content_mismatch` はサイズが同じでも内容の一致を確認できなかったことを示します。照合の対象はファイルだけです。アプリが画面を再描画したか、操作を完了したかは確認できません。
 
@@ -165,6 +167,7 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | `captureCursorRequested`、`wgcCursorSettingAcknowledged` | `captureCursor` は WGC 専用です。OCR、テンプレート照合、画面変化の待機ではカーソルの除外を要求します。設定 API が成功した場合は `true`、失敗した場合は `false` と `wgcCursorSettingError`、未呼び出しの場合は `null` を返します。最終経路と画像内のカーソルは別途確認します。 |
 | `wgcFrameTiming.withinCaptureInterval` | WGC がフレームを受け取ると、`true` は今回の取得中に Windows が画面を合成したことを示します。`false` は合成時刻が取得期間外、`null` は判定不能です。理由は `reason` に記録します。`captureReliable=true` でもアプリの再描画は未確認です（`applicationRedrawVerified=false`）。PrintWindow に切り替えた場合、この時刻は先に受け取った WGC フレームだけに適用されます。 |
 | `wgcCursorSettingFailureCount`、`lastWgcCursorSettingError` | 画面変化の待機と指定ウィンドウの OCR・テンプレート照合の待機では、`observe.waitFor` が設定の失敗回数と直近のエラーを保持します。未呼び出しは数えず、後で成功しても累計は変わりません。 |
+| `wgcErrorCount`、`lastWgcError` | `frame_changed` と指定ウィンドウの OCR・テンプレート照合の待機では、`observe.waitFor` が `wgcError` に文字列を持つサンプルを数えます。PrintWindow への切り替えに成功した場合も含みます。後で成功しても累計と直近のエラーを保持し、現在のフレームの取得経路と信頼性は個別に報告します。 |
 | `foregroundPreserved`、`cursorPreserved` | `observe.waitFor` の最上位フィールドは呼び出し前後の前面ウィンドウとカーソルを比較します。`foregroundChanged` と `pointerMoved` がある場合は同じ時点を比較し、片方でも観測値が欠けていれば `null` を返します。前後が一致しても途中の変化は否定できません。 |
 
 UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機では、各観測の結果も個別に集計します。UIA の `lastObservation` は該当する検索時の観測値を保持します。集計結果が呼び出し前後の比較と異なる場合は `providerObservation`（プロバイダーの記録がすでにある場合は `waitObservation`）を確認します。一度でも変化を観測すると `false`、変化が観測されず欠測があれば `null`、すべての観測で維持された場合のみ `true` を返します。
