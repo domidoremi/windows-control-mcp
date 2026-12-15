@@ -577,6 +577,11 @@ mod imp {
                 ),
                 _ => Some("Background wake Z-order readback was unavailable.".to_string()),
             });
+            if result.still_minimized {
+                result.error.get_or_insert_with(|| {
+                    "Window was still minimized at initial background wake readback.".into()
+                });
+            }
         }
         result
     }
@@ -1068,6 +1073,24 @@ mod imp {
                     assert_eq!(receipt["wakeZOrderAtBottom"], Value::Null);
                     assert!(!wake.restored_at_background_boundary());
                 }
+            }
+        }
+
+        #[test]
+        fn wake_while_still_minimized_reports_readback_without_replacing_lowering_failure() {
+            for lower_error in [None, Some("lowering failed")] {
+                let wake = restore_checked(Some(OWNER), || Some(OWNER), || true, || (),
+                    || lower_error.map_or(Ok(()), |reason| Err(reason.to_string())), || (Some(true), None));
+                let mut receipt = JsonObject::new();
+                wake.attach(&mut receipt);
+                assert_eq!(receipt["wakeTargetIdentityMatched"], true);
+                assert_eq!(receipt["minimizedWakeApplied"], false);
+                assert_eq!(receipt["zOrderLowered"], lower_error.is_none());
+                assert_eq!(receipt["wakeZOrderAtBottom"], true);
+                assert_eq!(receipt.get("wakeError"), Some(&json!(lower_error.unwrap_or(
+                    "Window was still minimized at initial background wake readback."
+                ))));
+                assert!(!wake.restored_at_background_boundary());
             }
         }
 
