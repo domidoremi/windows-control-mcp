@@ -306,16 +306,19 @@ mod imp {
             .map_err(|e| format!("CreateForWindow failed: {e}"))
     }
 
-    fn validate_frame_content_size(
-        content: SizeInt32, surface_width: u32, surface_height: u32,
-    ) -> Result<(u32, u32), String> {
+    fn positive_dimensions(source: &str, content: SizeInt32) -> Result<(u32, u32), String> {
         if content.Width <= 0 || content.Height <= 0 {
             return Err(format!(
-                "WGC frame ContentSize reported non-positive dimensions: {}x{}",
+                "{source} reported non-positive dimensions: {}x{}",
                 content.Width, content.Height,
             ));
         }
-        let (width, height) = (content.Width as u32, content.Height as u32);
+        Ok((content.Width as u32, content.Height as u32))
+    }
+
+    fn validate_frame_content_size(
+        (width, height): (u32, u32), surface_width: u32, surface_height: u32,
+    ) -> Result<(u32, u32), String> {
         if width > surface_width || height > surface_height {
             return Err(format!(
                 "WGC frame_content_size_exceeds_surface: content={width}x{height} surface={surface_width}x{surface_height}",
@@ -328,7 +331,7 @@ mod imp {
         d3d_device: &ID3D11Device,
         d3d_context: &ID3D11DeviceContext,
         source_texture: &ID3D11Texture2D,
-        content_size: SizeInt32,
+        content_size: (u32, u32),
         frame_budget: FrameByteBudget,
     ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -441,10 +444,8 @@ mod imp {
         let size = item
             .Size()
             .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
-        if size.Width <= 0 || size.Height <= 0 {
-            return Err("GraphicsCaptureItem reported non-positive dimensions".to_string().into());
-        }
-        frame_budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
+        let (width, height) = positive_dimensions("GraphicsCaptureItem", size)?;
+        frame_budget.validate(width, height, "wgc_item_size")?;
 
         let pool_mutex = D3D_POOL.get_or_init(|| Mutex::new(None));
         let mut guard = pool_mutex
@@ -547,6 +548,7 @@ mod imp {
         observation.frame_timing = Some(timing);
         let content_size = frame.ContentSize()
             .map_err(|e| format!("Direct3D11CaptureFrame::ContentSize failed: {e}"))?;
+        let content_size = positive_dimensions("WGC frame ContentSize", content_size)?;
         let surface = frame
             .Surface()
             .map_err(|e| format!("Direct3D11CaptureFrame::Surface failed: {e}"))?;
@@ -662,11 +664,26 @@ mod imp {
         }
 
         #[test]
+        fn invalid_wgc_dimensions_preserve_signed_readback_before_surface_access() {
+            for source in ["GraphicsCaptureItem", "WGC frame ContentSize"] {
+                for (width, height) in [(0, 0), (0, 1), (1, 0), (-1, 1), (1, -1)] {
+                    let size = SizeInt32 { Width: width, Height: height };
+                    assert_eq!(positive_dimensions(source, size).unwrap_err(),
+                        format!("{source} reported non-positive dimensions: {width}x{height}"));
+                }
+            }
+        }
+
+        #[test]
         fn frame_content_size_excludes_unused_surface_regions_and_rejects_clipping() {
-            assert_eq!(validate_frame_content_size(SizeInt32 { Width: 4, Height: 3 }, 4, 3).unwrap(), (4, 3));
-            assert_eq!(validate_frame_content_size(SizeInt32 { Width: 2, Height: 1 }, 4, 3).unwrap(), (2, 1));
+            let check = |width, height| {
+                let size = positive_dimensions("WGC frame ContentSize", SizeInt32 { Width: width, Height: height })?;
+                validate_frame_content_size(size, 4, 3)
+            };
+            assert_eq!(check(4, 3).unwrap(), (4, 3));
+            assert_eq!(check(2, 1).unwrap(), (2, 1));
             for (width, height) in [(0, 1), (1, 0), (-1, 1), (1, -1), (5, 3), (4, 4)] {
-                assert!(validate_frame_content_size(SizeInt32 { Width: width, Height: height }, 4, 3).is_err());
+                assert!(check(width, height).is_err());
             }
         }
 
@@ -690,7 +707,7 @@ mod imp {
             unsafe { ctx.d3d_device.CreateTexture2D(&desc, Some(&initial), Some(&mut texture)) }.unwrap();
             let texture = texture.unwrap();
             let (width, height, rgba) = readback_texture_to_rgba(
-                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 2, Height: 2 },
+                &ctx.d3d_device, &ctx.d3d_context, &texture, (2, 2),
                 FrameByteBudget::new(16),
             ).unwrap();
             assert_eq!((width, height), (2, 2));
@@ -699,14 +716,14 @@ mod imp {
                 11, 6, 1, 255, 12, 6, 2, 255,
             ]);
             let clipped = readback_texture_to_rgba(
-                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 5, Height: 3 },
+                &ctx.d3d_device, &ctx.d3d_context, &texture, (5, 3),
                 FrameByteBudget::default(),
             ).unwrap_err();
             assert!(clipped.to_string().contains("frame_content_size_exceeds_surface"), "{clipped}");
             // Initial 2x2 bounds fit; the actual 4x3 frame must not allocate a
             // new capture staging texture or RGBA plane beyond that budget.
             let enlarged = readback_texture_to_rgba(
-                &ctx.d3d_device, &ctx.d3d_context, &texture, SizeInt32 { Width: 4, Height: 3 },
+                &ctx.d3d_device, &ctx.d3d_context, &texture, (4, 3),
                 FrameByteBudget::new(16),
             ).unwrap_err();
             let CaptureError::BudgetExceeded(exceeded) = enlarged else {
