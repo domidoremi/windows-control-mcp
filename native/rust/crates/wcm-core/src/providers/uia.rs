@@ -403,41 +403,44 @@ mod imp {
             })
         }
 
-        fn matches(&self, el: &IUIAutomationElement) -> Result<bool, ProviderError> {
+        fn matches(
+            &self, el: &IUIAutomationElement, budget: &mut TraversalBudget<impl Fn() -> Instant>,
+        ) -> Result<bool, ProviderError> {
             if let Some(expected_rid) = self.runtime_id_hash
-                && !element_runtime_id_hash(el)?.eq_ignore_ascii_case(expected_rid)
+                && budget.read("GetRuntimeId", || element_runtime_id_hash(el))?
+                    .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected_rid))
             {
                 return Ok(false);
             }
             if let Some(expected_aid) = self.automation_id {
-                let actual = unsafe { el.CurrentAutomationId() }
+                let actual = budget.read("CurrentAutomationId", || unsafe { el.CurrentAutomationId() }
                     .map(|b| b.to_string())
-                    .map_err(|err| ProviderError::unavailable(format!("UIA AutomationId read failed: {err}")))?;
-                if !actual.eq_ignore_ascii_case(expected_aid) {
+                    .map_err(|err| ProviderError::unavailable(format!("UIA AutomationId read failed: {err}"))))?;
+                if actual.is_none_or(|value| !value.eq_ignore_ascii_case(expected_aid)) {
                     return Ok(false);
                 }
             }
             if let Some(expected_ct) = self.control_type {
-                let actual = unsafe { el.CurrentControlType() }
+                let actual = budget.read("CurrentControlType", || unsafe { el.CurrentControlType() }
                     .map(control_type_name)
-                    .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}")))?;
-                if !actual.eq_ignore_ascii_case(expected_ct) {
+                    .map_err(|err| ProviderError::unavailable(format!("UIA ControlType read failed: {err}"))))?;
+                if actual.is_none_or(|value| !value.eq_ignore_ascii_case(expected_ct)) {
                     return Ok(false);
                 }
             }
             if let Some(expected_cls) = self.class_name {
-                let actual = unsafe { el.CurrentClassName() }
+                let actual = budget.read("CurrentClassName", || unsafe { el.CurrentClassName() }
                     .map(|b| b.to_string())
-                    .map_err(|err| ProviderError::unavailable(format!("UIA ClassName read failed: {err}")))?;
-                if !actual.eq_ignore_ascii_case(expected_cls) {
+                    .map_err(|err| ProviderError::unavailable(format!("UIA ClassName read failed: {err}"))))?;
+                if actual.is_none_or(|value| !value.eq_ignore_ascii_case(expected_cls)) {
                     return Ok(false);
                 }
             }
             if self.name.is_some() {
-                let actual = unsafe { el.CurrentName() }
+                let actual = budget.read("CurrentName", || unsafe { el.CurrentName() }
                     .map(|b| b.to_string())
-                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}")))?;
-                if !self.matches_name(&actual) {
+                    .map_err(|err| ProviderError::unavailable(format!("UIA Name read failed: {err}"))))?;
+                if actual.is_none_or(|value| !self.matches_name(&value)) {
                     return Ok(false);
                 }
             }
@@ -445,29 +448,67 @@ mod imp {
         }
     }
 
+    struct TraversalBudget<F> {
+        deadline: Instant,
+        now: F,
+        crossed_by: Option<&'static str>,
+    }
+
+    impl<F: Fn() -> Instant> TraversalBudget<F> {
+        // Synchronous reads can cross the deadline. Preserve errors but discard late values.
+        fn read<T>(
+            &mut self, operation: &'static str, read: impl FnOnce() -> Result<T, ProviderError>,
+        ) -> Result<Option<T>, ProviderError> {
+            if (self.now)() >= self.deadline {
+                return Ok(None);
+            }
+            let result = read();
+            if (self.now)() >= self.deadline {
+                self.crossed_by = Some(operation);
+                return result.map(|_| None);
+            }
+            result.map(Some)
+        }
+    }
+
     fn resolve_root(
         automation: &IUIAutomation,
         window_handle_hash: Option<&str>,
+        timing: &mut UiaSearchTiming,
+        deadline: Instant,
     ) -> Result<(IUIAutomationElement, Option<String>, &'static str), ProviderError> {
-        if let Some(hash) = window_handle_hash {
-            let Some(hwnd) = find_window_by_hash(hash) else {
-                return Err(uia_error(
-                    "target_not_found",
-                    "windowHandleHash did not match a current top-level window.",
-                    "find",
-                ));
-            };
-            let el = unsafe { automation.ElementFromHandle(hwnd) }.map_err(|e| {
-                ProviderError::unavailable(format!("ElementFromHandle failed: {e}"))
-            })?;
-            return Ok((el, Some(hash.to_string()), "window"));
+        let lookup_started = Instant::now();
+        if lookup_started >= deadline {
+            return Err(uia_error("timeout", "UIA search budget expired before window lookup.", "find"));
         }
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.0.is_null()
-            && let Ok(el) = unsafe { automation.ElementFromHandle(fg) }
-        {
-            let hash = hash_handle_from_hwnd(fg);
-            return Ok((el, Some(hash), "foreground"));
+        let hwnd = match window_handle_hash {
+            Some(hash) => find_window_by_hash(hash),
+            None => {
+                let fg = unsafe { GetForegroundWindow() };
+                (!fg.0.is_null()).then_some(fg)
+            }
+        };
+        timing.window_lookup_ms = Some(lookup_started.elapsed().as_millis() as u64);
+        if let Some(hwnd) = hwnd {
+            let element = timing.bind_window(deadline, Instant::now, || unsafe {
+                automation.ElementFromHandle(hwnd)
+            })?;
+            if let Some(hash) = window_handle_hash {
+                let el = element.map_err(|e| ProviderError::unavailable(format!("ElementFromHandle failed: {e}")))?;
+                return Ok((el, Some(hash.to_string()), "window"));
+            }
+            if let Ok(el) = element {
+                return Ok((el, Some(hash_handle_from_hwnd(hwnd)), "foreground"));
+            }
+        } else if window_handle_hash.is_some() {
+            return Err(uia_error(
+                "target_not_found",
+                "windowHandleHash did not match a current top-level window.",
+                "find",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(uia_error("timeout", "UIA search budget expired before desktop root lookup.", "find"));
         }
         let root = unsafe { automation.GetRootElement() }
             .map_err(|e| ProviderError::unavailable(format!("GetRootElement failed: {e}")))?;
@@ -479,14 +520,38 @@ mod imp {
     struct UiaSearchTiming {
         budget_ms: u64,
         root_resolution_ms: u64,
+        window_lookup_ms: Option<u64>,
+        element_from_handle_ms: Option<u64>,
         walker_initialization_ms: u64,
         traversal_ms: u64,
+        traversal_deadline_operation: Option<&'static str>,
         elapsed_ms: u64,
         budget_expired_before_traversal: bool,
         scope: &'static str,
     }
 
     impl UiaSearchTiming {
+        fn new(budget_ms: u64) -> Self {
+            Self {
+                budget_ms, root_resolution_ms: 0, window_lookup_ms: None, element_from_handle_ms: None,
+                walker_initialization_ms: 0, traversal_ms: 0, traversal_deadline_operation: None,
+                elapsed_ms: 0, budget_expired_before_traversal: false,
+                scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
+            }
+        }
+
+        fn bind_window<T>(
+            &mut self, deadline: Instant, mut now: impl FnMut() -> Instant, bind: impl FnOnce() -> T,
+        ) -> Result<T, ProviderError> {
+            let started = now();
+            if started >= deadline {
+                return Err(uia_error("timeout", "UIA search budget expired before ElementFromHandle.", "find"));
+            }
+            let result = bind();
+            self.element_from_handle_ms = Some(now().duration_since(started).as_millis() as u64);
+            Ok(result)
+        }
+
         fn setup_failure(
             mut self, mut error: ProviderError, stage: &str, elapsed: Duration,
         ) -> ProviderError {
@@ -512,6 +577,7 @@ mod imp {
         truncated_by_nodes: bool,
         truncated_by_depth: bool,
         truncated_by_timeout: bool,
+        deadline_operation: Option<&'static str>,
         read_error: Option<ProviderError>,
         search_timing: Option<UiaSearchTiming>,
     }
@@ -624,6 +690,7 @@ mod imp {
         let mut truncated_by_depth = false;
         let mut truncated_by_timeout = false;
         let mut read_error = None;
+        let mut budget = TraversalBudget { deadline, now: Instant::now, crossed_by: None };
 
         'walk: while let Some((node, depth)) = queue.pop_front() {
             if Instant::now() >= deadline {
@@ -640,7 +707,7 @@ mod imp {
             let matched = if depth == 0 && matches!(scope, UiaSearchScope::Descendants) {
                 false
             } else {
-                match query.matches(&node) {
+                match query.matches(&node, &mut budget) {
                     Ok(matched) => matched,
                     Err(err) => {
                         read_error = Some(err);
@@ -661,6 +728,7 @@ mod imp {
                         truncated_by_nodes,
                         truncated_by_depth,
                         truncated_by_timeout,
+                        deadline_operation: budget.crossed_by,
                         read_error,
                         search_timing: None,
                     };
@@ -672,9 +740,13 @@ mod imp {
                 truncated_by_depth = true;
                 continue;
             }
-            let mut child = match walk_element(walker, &node, WalkStep::FirstChild) {
-                Ok(Some(child)) => child,
-                Ok(None) => continue,
+            let mut child = match budget.read("GetFirstChildElement", || walk_element(walker, &node, WalkStep::FirstChild)) {
+                Ok(Some(Some(child))) => child,
+                Ok(Some(None)) => continue,
+                Ok(None) => {
+                    truncated_by_timeout = true;
+                    break;
+                }
                 Err(err) => {
                     read_error = Some(err);
                     break;
@@ -691,9 +763,13 @@ mod imp {
                     truncated_by_nodes = true;
                     break;
                 }
-                match walk_element(walker, &child, WalkStep::NextSibling) {
-                    Ok(Some(sib)) => child = sib,
-                    Ok(None) => break,
+                match budget.read("GetNextSiblingElement", || walk_element(walker, &child, WalkStep::NextSibling)) {
+                    Ok(Some(Some(sib))) => child = sib,
+                    Ok(Some(None)) => break,
+                    Ok(None) => {
+                        truncated_by_timeout = true;
+                        break 'walk;
+                    }
                     Err(err) => {
                         read_error = Some(err);
                         break 'walk;
@@ -708,6 +784,7 @@ mod imp {
             truncated_by_nodes,
             truncated_by_depth,
             truncated_by_timeout,
+            deadline_operation: budget.crossed_by,
             read_error,
             search_timing: None,
         }
@@ -729,13 +806,9 @@ mod imp {
         let budget_ms = timeout_ms.clamp(50, 5000);
         let deadline = started + Duration::from_millis(budget_ms);
         let root_started = Instant::now();
-        let root_result = resolve_root(automation, query.window_handle_hash);
-        let mut timing = UiaSearchTiming {
-            budget_ms, root_resolution_ms: root_started.elapsed().as_millis() as u64,
-            walker_initialization_ms: 0, traversal_ms: 0, elapsed_ms: 0,
-            budget_expired_before_traversal: false,
-            scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
-        };
+        let mut timing = UiaSearchTiming::new(budget_ms);
+        let root_result = resolve_root(automation, query.window_handle_hash, &mut timing, deadline);
+        timing.root_resolution_ms = root_started.elapsed().as_millis() as u64;
         let (root, resolved_hash, root_scope) = match root_result {
             Ok(root) => root,
             Err(err) => return Err(timing.setup_failure(err, "root_resolution", started.elapsed())),
@@ -765,6 +838,7 @@ mod imp {
         let finished = Instant::now();
         outcome.finish_by(deadline, finished);
         timing.traversal_ms = finished.duration_since(traversal_started).as_millis() as u64;
+        timing.traversal_deadline_operation = outcome.deadline_operation;
         timing.elapsed_ms = finished.duration_since(started).as_millis() as u64;
         outcome.search_timing = Some(timing);
         if let Some(error) = &outcome.read_error {
@@ -1845,6 +1919,8 @@ mod imp {
             assert_eq!(err.code, "target_not_found");
             assert_eq!(err.payload["uiaFailureStage"], "root_resolution");
             assert_eq!(err.payload["uiaSearchTiming"]["budgetMs"], 100);
+            assert!(err.payload["uiaSearchTiming"]["windowLookupMs"].is_u64());
+            assert_eq!(err.payload["uiaSearchTiming"].get("elementFromHandleMs"), Some(&Value::Null));
             assert_eq!(err.payload["uiaSearchTiming"]["walkerInitializationMs"], 0);
             assert_eq!(err.payload["uiaSearchTiming"]["traversalMs"], 0);
             assert_eq!(err.payload["visitedNodes"], 0);
@@ -1897,11 +1973,68 @@ mod imp {
         }
 
         #[test]
+        fn uia_root_binding_obeys_the_original_deadline_and_records_only_attempted_calls() {
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(50);
+            let unstarted = json!(UiaSearchTiming::new(50));
+            for field in ["windowLookupMs", "elementFromHandleMs", "traversalDeadlineOperation"] {
+                assert_eq!(unstarted.get(field), Some(&Value::Null));
+            }
+            for millis in [49, 50, 51] {
+                let mut timing = UiaSearchTiming::new(50);
+                let mut calls = 0;
+                let now = std::cell::Cell::new(start + Duration::from_millis(millis));
+                timing.window_lookup_ms = Some(millis);
+                let result = timing.bind_window(deadline, || now.get(), || {
+                    calls += 1;
+                    now.set(now.get() + Duration::from_millis(2));
+                });
+                if millis == 49 {
+                    assert!(result.is_ok());
+                    assert_eq!(calls, 1);
+                    assert_eq!(timing.element_from_handle_ms, Some(2));
+                    assert!(now.get() >= deadline);
+                } else {
+                    assert_eq!(calls, 0);
+                    let error = timing.setup_failure(result.unwrap_err(), "root_resolution", now.get() - start);
+                    assert_eq!(error.code, "timeout");
+                    let evidence = &error.payload["uiaSearchTiming"];
+                    assert_eq!(evidence["windowLookupMs"], millis);
+                    assert_eq!(evidence.get("elementFromHandleMs"), Some(&Value::Null));
+                    assert_eq!(evidence["budgetExpiredBeforeTraversal"], true);
+                }
+            }
+        }
+
+        #[test]
+        fn uia_traversal_stops_before_the_next_property_and_preserves_late_read_errors() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let now = std::cell::Cell::new(deadline - Duration::from_millis(1));
+            let mut budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+            assert_eq!(budget.read("CurrentAutomationId", || Ok(1)).unwrap(), Some(1));
+            let late = budget.read("CurrentControlType", || {
+                now.set(deadline);
+                Ok("Button")
+            }).unwrap();
+            assert!(late.is_none());
+            let skipped = budget.read::<()>("CurrentName", || panic!("started a late property read"));
+            assert_eq!(skipped.unwrap(), None);
+            assert_eq!(budget.crossed_by, Some("CurrentControlType"));
+
+            now.set(deadline - Duration::from_millis(1));
+            let mut budget = TraversalBudget { deadline, now: || now.get(), crossed_by: None };
+            let error = budget.read::<()>("GetFirstChildElement", || {
+                now.set(deadline + Duration::from_millis(1));
+                Err(ProviderError::unavailable("navigation failed"))
+            }).unwrap_err();
+            assert_eq!(error.message, "navigation failed");
+            assert_eq!(budget.crossed_by, Some("GetFirstChildElement"));
+        }
+
+        #[test]
         fn uia_setup_timeout_records_the_last_attempted_stage_without_traversal() {
             let timing = UiaSearchTiming {
-                budget_ms: 50, root_resolution_ms: 10, walker_initialization_ms: 40,
-                traversal_ms: 0, elapsed_ms: 0, budget_expired_before_traversal: false,
-                scope: "root_walker_and_traversal_excludes_com_initialization_and_target_readback",
+                root_resolution_ms: 10, walker_initialization_ms: 40, ..UiaSearchTiming::new(50)
             };
             let err = timing.setup_failure(
                 uia_error("timeout", "Expired", "find"), "walker_initialization", Duration::from_millis(50),
@@ -1920,7 +2053,7 @@ mod imp {
             let mut outcome = WalkOutcome {
                 found: None, visited_nodes: 1, max_depth_reached: 0,
                 truncated_by_nodes: false, truncated_by_depth: false, truncated_by_timeout: false,
-                read_error: None, search_timing: None,
+                deadline_operation: None, read_error: None, search_timing: None,
             };
             let mut evidence = JsonObject::new();
             outcome.insert_evidence(&mut evidence);
@@ -1939,9 +2072,8 @@ mod imp {
             assert_eq!(evidence["searchComplete"], json!(false));
             assert_eq!(evidence["truncationReason"], json!("timeout"));
             outcome.search_timing = Some(UiaSearchTiming {
-                budget_ms: 50, root_resolution_ms: 60, walker_initialization_ms: 0,
-                traversal_ms: 0, elapsed_ms: 60, budget_expired_before_traversal: true,
-                scope: "synthetic",
+                root_resolution_ms: 60, elapsed_ms: 60, budget_expired_before_traversal: true,
+                scope: "synthetic", ..UiaSearchTiming::new(50)
             });
             outcome.insert_evidence(&mut evidence);
             assert_eq!(evidence["uiaSearchTiming"]["budgetMs"], json!(50));
