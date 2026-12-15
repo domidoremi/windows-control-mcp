@@ -86,6 +86,8 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 
 PrintWindow 读回帧后，如果 DPI 上下文恢复失败、目标身份复查失败或无法确认工作进程的桌面清理完成，工具不会交付像素。错误回执保留已知的 `printWindowSourceDimensions` 和 `printWindowResampled`。此时 `captureFrameReadbackCompleted=true` 与 `captureOutputDelivered=false` 可同时出现。
 
+隔离捕获指定 `includePixels=true` 时，PNG 编码失败返回 `budget_exceeded`，省略 `pngBase64`。工作进程结果、外层回执和 `lastOperation` 均保留 `captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` 和 `visualChangeObserved=null`。仅清除此目标的基线。下一次成功捕获为该目标重建基线。
+
 `worker_after_readback` 表示工作进程已读完像素，复查时无法确认还是原窗口。它会丢弃图片，只返回错误。此时 `captureFrameReadbackCompleted=true`，`captureOutputDelivered=false`。
 
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
@@ -290,6 +292,8 @@ MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引�
 隔离夹具的启动失败回执保留 `requestExecutionStarted` 和 `requestExpiredBeforeExecution`。内存准入失败时还记录可用物理内存 `availablePhysicalBytes`（字节）和预算 `memoryLimitMiB`（MiB）。缺失值保持 `null`。
 
 隔离夹具按阶段输出 `owned-invoke-receipt`、`owned-invoke-title`、`owned-invoke-capture` 和 `owned-invoke-marker`。`verified` 表示提供程序的验证结果。后续捕获报告 `visualChangeObserved`。独立核对标题和像素标记时，`expectedTitleObserved` 和 `expectedMarkerResultVerified` 在各自得出结果前保持 `null`。
+
+隔离夹具核实列表选中项后，在搜索缺失项前用 `owned-selection-preflight-frame-comparison` 比较连续两帧。这两帧及跨搜索的帧对均须逐像素一致。`beforeListPixels` 和 `afterListPixels` 记录投影到帧内的列表客户区颜色计数。选中项通过原生索引读回验证。单凭帧差无法确定原因。
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 

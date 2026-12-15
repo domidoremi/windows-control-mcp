@@ -86,6 +86,8 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 
 PrintWindow がフレームを読み取った後、DPI コンテキストの復元や対象の再確認に失敗した場合、またはワーカーのデスクトップの後処理を確認できない場合は、画像を返しません。エラーには取得済みの `printWindowSourceDimensions` と `printWindowResampled` が残ります。`captureFrameReadbackCompleted=true` と `captureOutputDelivered=false` は両立します。
 
+隔離キャプチャで `includePixels=true` を指定した場合、PNG エンコードに失敗すると `budget_exceeded` を返し、`pngBase64` を省略します。ワーカーの結果、外側の応答、`lastOperation` は `captureFrameReadbackCompleted=true`、`captureOutputDelivered=false`、`visualChangeObserved=null` を保持します。この対象の基準フレームだけを破棄し、次のキャプチャ成功時に再設定します。
+
 `worker_after_readback` は、画素を読み取った後に元のウィンドウか確認できなかったことを示します。ワーカーは画像を破棄し、`captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` とともにエラーを返します。
 
 ウィンドウのキャプチャで `pngPlaceholder=true` の場合、ファイルには 1×1 の透明な代替画像だけが入っています。画像による検証からは除外してください。`pngDimensions` は PNG の実寸を示し、ウィンドウのサイズと異なる場合があります。代替画像の書き込みに失敗した場合、`pngPlaceholderReason` にフレームを取得できなかった理由が残ります。
@@ -290,6 +292,8 @@ MCP サーバーと隔離ワーカーは要求ループの正常終了時とエ�
 隔離テストの起動失敗記録には `requestExecutionStarted` と `requestExpiredBeforeExecution` を保持します。メモリ不足で作成を拒否した場合は利用可能な物理メモリ `availablePhysicalBytes`（バイト）と予算 `memoryLimitMiB`（MiB）も記録します。欠落した値は `null` のままです。
 
 隔離テストは各段階で `owned-invoke-receipt`、`owned-invoke-title`、`owned-invoke-capture`、`owned-invoke-marker` を出力します。`verified` はプロバイダーの検証結果を示します。後続のキャプチャは `visualChangeObserved` を報告します。タイトルとピクセルマーカーの独立した確認結果 `expectedTitleObserved` と `expectedMarkerResultVerified` は、それぞれの結果が得られるまで `null` です。
+
+隔離テストではリストの選択を確認し、存在しない項目の検索前に `owned-selection-preflight-frame-comparison` で連続する 2 フレームを比較します。この組と検索前後の組の両方で全ピクセルの一致を要求します。`beforeListPixels` と `afterListPixels` はフレームに投影したリストのクライアント領域の色別ピクセル数を記録します。選択項目はネイティブのインデックスを読み戻して確認します。フレーム差分だけでは原因を特定できません。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 

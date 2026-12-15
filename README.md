@@ -86,6 +86,8 @@ If a PrintWindow progress or final reply fails the identity check, `printWindowW
 
 After PrintWindow reads a frame, a failed DPI context restore, a failed target identity recheck or unconfirmed worker desktop cleanup withholds the pixels. The error retains `printWindowSourceDimensions` and `printWindowResampled` when known. `captureFrameReadbackCompleted=true` can coexist with `captureOutputDelivered=false`.
 
+For an isolated capture with `includePixels=true`, a PNG encoding failure returns `budget_exceeded` without `pngBase64`. The worker result, outer response and `lastOperation` retain `captureFrameReadbackCompleted=true`, `captureOutputDelivered=false` and `visualChangeObserved=null`. Only this target loses its baseline. Its next successful frame establishes a new baseline.
+
 `worker_after_readback` means the worker read the pixels and could no longer confirm the original window. It discards the image and returns an error with `captureFrameReadbackCompleted=true` and `captureOutputDelivered=false`.
 
 For window captures, `pngPlaceholder=true` means the file contains a transparent 1×1 placeholder. Skip it for visual checks. `pngDimensions` gives the file dimensions, which can differ from the window bounds. If writing the placeholder fails, `pngPlaceholderReason` records why no frame was available.
@@ -290,6 +292,8 @@ The visual wait fixture records `fixtureCommand.stage`, `sent` and `executionAck
 Owned setup failure receipts keep `requestExecutionStarted` and `requestExpiredBeforeExecution`. Memory admission failures also report `availablePhysicalBytes` in bytes and `memoryLimitMiB` in MiB. Missing values remain `null`.
 
 The owned fixture emits `owned-invoke-receipt`, `owned-invoke-title`, `owned-invoke-capture` and `owned-invoke-marker` as each stage runs. `verified` describes the provider result. The follow-up capture reports `visualChangeObserved`. Independent checks leave `expectedTitleObserved` and `expectedMarkerResultVerified` at `null` until each has a result.
+
+After a verified list selection, `owned-selection-preflight-frame-comparison` compares two consecutive captures before the missing-item search. Both this pair and the pair spanning the search require pixel equality. `beforeListPixels` and `afterListPixels` report color counts in the projected list client area. The fixture verifies selection by reading the native index. A frame difference alone cannot identify its cause.
 
 The fixture checks the foreground window and cursor at both ends of each screenshot, UIA lookup and click. Each `.session` step requires `foregroundPreserved`, `cursorPreserved` and `backgroundSafe` to be true in `data`, `evidence` and any `providerObservation`. A failed check before the click skips input. A later failure fails the suite and preserves the independent button and image results. These samples cannot rule out brief changes between checks (`strictSessionAcceptancePerformed=false`).
 
