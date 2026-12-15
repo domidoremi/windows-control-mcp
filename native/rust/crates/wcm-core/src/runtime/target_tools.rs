@@ -713,13 +713,15 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.interaction_provider_failure(
-                    tool,
-                    started_at,
-                    &err,
-                    "uia-semantic",
-                    "Re-resolve the target or use an intrusive fallback tool when authorized.",
-                ),
+                Err(mut err) => {
+                    err.payload.insert("direction".to_string(), json!(direction));
+                    err.payload.insert("amount".to_string(), json!(amount));
+                    err.payload.insert("timeoutMs".to_string(), json!(timeout_ms));
+                    self.interaction_provider_failure(
+                        tool, started_at, &err, "uia-semantic",
+                        "Re-resolve the target or use an intrusive fallback tool when authorized.",
+                    )
+                }
             };
         }
         let mut ev = JsonObject::new();
@@ -2483,6 +2485,42 @@ fn frame_diff_observation(before: &screenshot::InMemoryFrame, after: &screenshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_scroll_failure_retains_plan_before_and_during_dispatch() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.scroll").unwrap();
+        let args = json!({"targetId":"fixture", "direction":"left", "amount":7, "timeoutMs":450});
+        let target = json!({"route":"uia"});
+        for partial in [false, true] {
+            let scroll = |_: &JsonObject, direction: &str, amount: usize, timeout_ms: u64| {
+                assert_eq!((direction, amount, timeout_ms), ("left", 7, 450));
+                Err(ProviderError::new("intrusive_fallback_required", "scroll failed", json!({
+                    "dispatched":partial, "partialDispatchPossible":partial,
+                    "dispatchPrimitiveAttempts":if partial { 2 } else { 0 },
+                    "dispatchPrimitiveAcknowledgements":usize::from(partial),
+                    "scrollChangeObserved":partial.then_some(true), "scrollDirectionVerified":false,
+                    "visualChangeObserved":null,
+                }).as_object().unwrap().clone()))
+            };
+            let ops = LegacySemanticUiaOps { scroll: &scroll, ..LegacySemanticUiaOps::live() };
+            let result = runtime.action_scroll_dispatch_with_uia(
+                &tool, crate::result::now_ms(), args.as_object().unwrap(), target.as_object(), &ops,
+            );
+            assert_eq!(result["error"]["code"], "intrusive_fallback_required");
+            let ev = &result["evidence"];
+            assert_eq!(ev["direction"], "left");
+            assert_eq!(ev["amount"], 7);
+            assert_eq!(ev["timeoutMs"], 450);
+            assert_eq!(ev["dispatched"], partial);
+            assert_eq!(ev["dispatchPrimitiveAttempts"], if partial { 2 } else { 0 });
+            assert_eq!(ev["dispatchPrimitiveAcknowledgements"], usize::from(partial));
+            assert_eq!(ev["scrollChangeObserved"], json!(partial.then_some(true)));
+            assert_eq!(ev["scrollDirectionVerified"], false);
+            assert_eq!(ev["verified"], false);
+            assert_eq!(ev["fallbackAttempted"], false);
+        }
+    }
 
     #[test]
     fn visual_resolution_keeps_provider_observations_without_verifying_actions() {
