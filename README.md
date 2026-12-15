@@ -109,6 +109,8 @@ For a UIA target, `action.interact` with `click` invokes the default control act
 
 For Win32 background messages and CDP, `rightClick` defaults to `right`. Other mouse button actions default to `left`. An explicit `button` overrides either default. Provider dispatch receipts retain the planned `button` even on failure. Check `dispatched` separately.
 
+For Win32 background pointer actions, the center of a UIA, OCR or image target uses screen pixels. Omit `coordSpace` or use `coordSpace="screen"` to use that center. With `coordSpace="client"`, provide both `x` and `y` relative to the top-level client area. Omitting both returns `validation_failed` at `$.coordSpace` before wake, capture or dispatch.
+
 For UIA scroll, `action.interact` accepts a single nonzero axis. The sign of `deltaX` or `deltaY` selects the direction. `amount` is the planned count of three small steps. Provider failures retain the deltas, `direction`, `amount` and `timeoutMs`. Check `dispatchPrimitiveAcknowledgements` for acknowledged calls. A percentage change alone cannot verify completion or exact distance.
 
 The optional legacy `action.scroll` also retains the requested `direction`, `amount` and `timeoutMs` on UIA provider failure. Read `dispatchPrimitiveAcknowledgements` separately from the planned count.

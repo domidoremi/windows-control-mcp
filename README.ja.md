@@ -109,6 +109,8 @@ UIA 対象に対する `action.interact` の `click` は、`button` を省略す
 
 Win32 バックグラウンドメッセージと CDP では、`rightClick` の既定値は `right`、ボタンを使うその他のマウス操作の既定値は `left` です。明示した `button` が優先されます。プロバイダーの送信処理が失敗した場合も、予定した `button` が記録されます。送信の有無は `dispatched` で確認します。
 
+Win32 のバックグラウンドポインター操作で UIA、OCR、画像テンプレートの対象の中心点を使う場合、座標は画面上の物理ピクセルです。`coordSpace` を省略するか `coordSpace="screen"` を指定します。`coordSpace="client"` の場合はトップレベルウィンドウのクライアント領域を基準に `x` と `y` を指定します。両方を省略すると `$.coordSpace` で `validation_failed` を返し、復元、キャプチャ、送信は行いません。
+
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
 
 オプションの旧 API `action.scroll` でも UIA プロバイダーの失敗時に要求した `direction`、`amount`、`timeoutMs` を保持します。予定回数と確認済みの回数 `dispatchPrimitiveAcknowledgements` は別々に記録します。
