@@ -241,7 +241,7 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 復元は必要な回ごとに明示します。ウィンドウの一覧を取得した後、セッションを再確認します。この時点で停止済みまたは期限切れなら、復元と画像取得を省きます。確認後にセッションを停止しても、許可済みの取得は完了する場合があります。`observation_session_unavailable` が返ったら、`evidence.frameObservation` で実行済みの取得や復元を確認してください。
 
-新しいフレームが先に反映された場合、古いサンプルは `stale_observation` と `baselineUnchanged=true` を返します。取得に失敗した場合は元のエラーも返します。ウィンドウ一覧の更新は `windowRefreshApplied` で確認します。
+新しいフレームが先に反映された場合、古いサンプルは `stale_observation` と `baselineUnchanged=true` を返します。取得に失敗した場合は元のエラーも返します。別の対象への取得失敗では現在の対象の基準を維持し、`baselineReset=false` とサンプルの順序時刻を更新します。現在の対象を再取得すると引き続きフレームの変化を検出できます。ウィンドウ一覧の更新は `windowRefreshApplied` で確認します。
 
 同じウィンドウを WGC で連続して取得すると、スナップショットと隔離環境での画像取得は直近の有効な合成時刻を記録します。時刻のない画像でも比較用の画素は更新できます。それより古い画像が後から届いた場合は基準画像を維持し、`discardedReason=older_wgc_composition` と `visualChangeObserved=null` を返します。取得方法の切り替えや基準画像の再設定で時刻の記録をリセットします。
 

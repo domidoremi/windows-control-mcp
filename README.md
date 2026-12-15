@@ -241,7 +241,7 @@ Both reads collect subscribed UIA signals even with `refresh=false`. If collecti
 
 Request a wake explicitly for each sample that needs it. After listing windows, the snapshot checks the session again. If it has stopped or expired, the snapshot skips wake and capture. A capture that passed this check can still finish after the session stops. On `observation_session_unavailable`, check `evidence.frameObservation` for any capture or wake that took place.
 
-When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. Check `windowRefreshApplied` separately for the window summary.
+When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. A failed sample for a different target keeps the current target's baseline, reports `baselineReset=false`, and advances the sample ordering time. A later sample of the current target can still detect its frame change. Check `windowRefreshApplied` separately for the window summary.
 
 Snapshots and isolated captures remember the latest valid WGC composition time for the same window. A frame without a timestamp can still update the pixels used for comparison. If an older frame arrives later, the baseline stays in place and the result shows `discardedReason=older_wgc_composition` and `visualChangeObserved=null`. Switching capture methods or rebuilding the baseline resets the time record.
 
