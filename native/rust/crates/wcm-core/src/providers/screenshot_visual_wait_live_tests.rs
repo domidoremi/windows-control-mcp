@@ -467,9 +467,10 @@ impl TransitionSamples {
             for key in [
                 "captureRoute", "captureStage", "captureAttempted", "captureProduced", "degradedReason",
                 "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
-                "minimizedWakeAttempted", "minimizedWakeApplied", "wakeTargetIdentityMatched",
-                "wakeZOrderAtBottom", "wakeForegroundPreserved", "wakeCursorPreserved",
-                "foregroundPreserved", "cursorPreserved", "backgroundSafe",
+                "minimizedWakeAttempted", "minimizedWakeApplied", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
+                "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
+                "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved",
+                "foregroundPreserved", "cursorPreserved", "sessionObservationReason", "backgroundSafe",
             ] {
                 if let Some(value) = sample["capture"].get(key) {
                     failure[key] = value.clone();
@@ -1027,6 +1028,54 @@ fn visual_mutation_failure_keeps_first_capture_failure_and_single_frame_early_ex
     assert!(report["firstFailedCapture"].is_null());
     assert_eq!(report["conditionVerified"], true);
     assert_eq!(report["expectedResultVerified"], false);
+}
+
+#[test]
+fn visual_mutation_failure_distinguishes_cursor_change_from_lost_shell_boundary() {
+    let mut capture = json!({
+        "degradedReason": "minimized_wake_failed", "captureAttempted": false,
+        "minimizedWakeApplied": true, "windowStateChanged": true,
+        "wakeTargetIdentityMatched": true, "wakeTargetIdentityPhase": "readback",
+        "zOrderLowered": true, "wakeZOrderAtBottom": false, "wakeZOrderAboveShell": true,
+        "wakeZOrderBoundary": "immediate_shell_predecessor", "wakeForegroundPreserved": true,
+        "wakeCursorPreserved": false, "sessionObservationReason": "user_session_changed_during_operation",
+    });
+    let report_for = |capture: &serde_json::Value| {
+        let mut samples = TransitionSamples::default();
+        samples.captures.push(json!({
+            "capture": capture, "error": { "code": "provider_unavailable", "message": "wake failed" },
+        }));
+        let command = samples.command_receipt(FixtureMutation::Reveal);
+        let result = json!({"ok": false, "evidence": {"windowStateChangeObserved": true}});
+        let report = samples.mutation_failure_report("frame_changed", &command, result.as_object().unwrap());
+        assert_eq!(report["successfulCaptures"], 0);
+        assert_eq!(report["fixtureCommand"]["sent"], false);
+        assert_eq!(report["windowStateChangeObserved"], true);
+        assert_eq!(report["expectedResultVerified"], false);
+        let failure = &report["firstFailedCapture"];
+        assert_eq!(failure["zOrderLowered"], true);
+        assert_eq!(failure["wakeZOrderAtBottom"], false);
+        assert_eq!(failure["wakeZOrderAboveShell"], true);
+        assert_eq!(failure["wakeZOrderBoundary"], "immediate_shell_predecessor");
+        failure.clone()
+    };
+    let initial = report_for(&capture);
+    assert_eq!(initial["wakeTargetIdentityPhase"], "readback");
+    assert_eq!(initial["wakeCursorPreserved"], false);
+    assert_eq!(initial["sessionObservationReason"], "user_session_changed_during_operation");
+    assert!(initial.get("wakeSettledZOrder").is_none());
+
+    capture.as_object_mut().unwrap().remove("sessionObservationReason");
+    capture["wakeTargetIdentityPhase"] = json!("after_settle");
+    capture["wakeCursorPreserved"] = json!(true);
+    capture["wakeSettledZOrder"] = json!({"atBottom": false, "aboveShell": false, "boundary": "unconfirmed"});
+    capture["wakeError"] = json!("失".repeat(4096));
+    let settled = report_for(&capture);
+    assert_eq!(settled["wakeTargetIdentityPhase"], "after_settle");
+    assert_eq!(settled["wakeCursorPreserved"], true);
+    assert!(settled.get("sessionObservationReason").is_none());
+    assert_eq!(settled["wakeSettledZOrder"], capture["wakeSettledZOrder"]);
+    assert_eq!(settled["wakeError"], "失".repeat(256));
 }
 
 #[test]
