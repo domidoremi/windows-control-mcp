@@ -531,7 +531,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
                     },
-                    "targetId": { "type": "string" },
+                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming." },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "toX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },

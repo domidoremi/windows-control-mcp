@@ -1175,10 +1175,9 @@ impl Runtime {
 
         match args.get("targetId") {
             None => {}
-            Some(Value::String(raw)) => {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() && target.is_none() {
-                    return self.missing_target_failure(tool, started_at, trimmed);
+            Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                if target.is_none() {
+                    return self.missing_target_failure(tool, started_at, raw.trim());
                 }
             }
             Some(_) => {
@@ -1186,7 +1185,7 @@ impl Runtime {
                     tool,
                     started_at,
                     Some("$.targetId"),
-                    "action.interact.targetId must be a string.",
+                    "action.interact.targetId must be a non-empty string.",
                 );
             }
         }
@@ -4738,6 +4737,32 @@ mod tests {
             assert!(!res.contains_key("data"), "{bad_args}");
         }
         assert_eq!(runtime.state.read().unwrap().targets.len(), before_count);
+    }
+
+    #[test]
+    fn action_interact_rejects_blank_target_before_window_or_coordinate_routing() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for mode in ["background", "auto", "semantic", "intrusive"] {
+            for id in ["", "  \t", "\u{3000}"] {
+                let args = json!({
+                    "action":"click", "executionMode":mode, "targetId":id,
+                    "windowHandleHash":"synthetic-window", "x":10, "y":20,
+                    "minimizedStrategy":"background_wake", "verifyVisualChange":true
+                });
+                let result = runtime.run_tool("action.interact", &args);
+                assert_eq!(result["ok"], false, "{args}: {result:?}");
+                assert_eq!(result["error"]["code"], "validation_failed", "{args}: {result:?}");
+                let ev = &result["evidence"];
+                assert_eq!(ev["inputPath"], "$.targetId", "{args}: {ev}");
+                assert_eq!(ev["route"], "none");
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                for key in ["dispatched", "verified", "minimizedWakeAttempted", "captureAttempted"] {
+                    assert_eq!(ev[key], false, "{args}: {key}");
+                }
+                assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+                assert!(ev.get("foregroundPreserved").is_some() && ev.get("cursorPreserved").is_some());
+            }
+        }
     }
 
     #[test]
