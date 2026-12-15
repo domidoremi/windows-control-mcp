@@ -71,6 +71,8 @@ args = []
 
 PNG の保存後にファイルのメタデータを読み取れない場合、`captureStage=output_metadata`、`captureOutputCompleted=true`、`captureOutputDelivered=false` を返します。取得済みの WGC ドライバー、ライフサイクル、枠線、カーソル設定、クリーンアップの情報を保持します。PrintWindow では元の寸法、再サンプリングの有無、記録済みの `wgcError` を保持します。
 
+WGC が幅または高さが 0 以下のキャプチャ項目やフレームを拒否すると、`wgcError` に符号付きの幅と高さ（例 `0x0`）を含めます。ウィンドウの Z 順を下げた直後の読み取りで最小化が続いている場合、既存の具体的なエラーを優先し、なければその状態を `wakeError` に記録します。
+
 - `inline_png_size_mismatch` はファイルが空か、サイズの一致を確認できなかったことを示します。`bytes` と `pngBytesRead` を比べてください。
 - `inline_png_content_mismatch` はサイズが同じでも内容の一致を確認できなかったことを示します。照合の対象はファイルだけです。アプリが画面を再描画したか、操作を完了したかは確認できません。
 
@@ -102,6 +104,8 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | 独自描画のアプリやゲーム | WinRT OCR または PNG テンプレートで対象を探します。アプリと操作の組み合わせを検証した場合だけ `executionMode="background"` でウィンドウメッセージを送ります。信頼できない場合は停止し、専用 API や隔離デスクトップを検討します。 |
 
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
+
+オプションの旧 API `action.scroll` でも UIA プロバイダーの失敗時に要求した `direction`、`amount`、`timeoutMs` を保持します。予定回数と確認済みの回数 `dispatchPrimitiveAcknowledgements` は別々に記録します。
 
 `SendInput` は現在のセッションに影響します。システム入力には `intrusive` 経路の明示的な許可が必要です。`intrusiveFallbackRequired` が返った場合は失敗の原因を確認し、自動的な権限拡大や再実行を避けます。
 
@@ -272,6 +276,8 @@ MCP サーバーと隔離ワーカーは要求ループの正常終了時とエ�
 視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストはセッション ID の取得時点から起動失敗時の終了処理を有効にします。起動失敗の記録にはセッション ID、ウィンドウタイトル、画素を含めません。スタックが巻き戻されると、制御側で開いたデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
 
 隔離テストの起動失敗記録には `requestExecutionStarted` と `requestExpiredBeforeExecution` を保持します。メモリ不足で作成を拒否した場合は利用可能な物理メモリ `availablePhysicalBytes`（バイト）と予算 `memoryLimitMiB`（MiB）も記録します。欠落した値は `null` のままです。
+
+隔離テストは各段階で `owned-invoke-receipt`、`owned-invoke-title`、`owned-invoke-capture`、`owned-invoke-marker` を出力します。`verified` はプロバイダーの検証結果を示します。後続のキャプチャは `visualChangeObserved` を報告します。タイトルとピクセルマーカーの独立した確認結果 `expectedTitleObserved` と `expectedMarkerResultVerified` は、それぞれの結果が得られるまで `null` です。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 

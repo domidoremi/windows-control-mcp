@@ -71,6 +71,8 @@ Check `structuredContent.ok`, `error` and `evidence` first. `includePixels=false
 
 If file metadata cannot be read after the PNG is saved, the response reports `captureStage=output_metadata`, `captureOutputCompleted=true` and `captureOutputDelivered=false`. It retains available WGC driver, lifecycle, border, cursor and cleanup details. PrintWindow results retain the source dimensions, resampling status and any original `wgcError`.
 
+When WGC rejects a non-positive item or frame size, `wgcError` includes the signed width and height (for example, `0x0`). If the first readback after lowering still shows a minimized target, `wakeError` records that state unless a more specific error is already present.
+
 - `inline_png_size_mismatch` means the file was empty or the size could not be confirmed. Compare `bytes` with `pngBytesRead`.
 - `inline_png_content_mismatch` means the sizes matched and the server could not confirm that the contents matched. This check covers the file only. It cannot confirm that the app redrew the window or completed an action.
 
@@ -102,6 +104,8 @@ When saving a window screenshot, the tool checks the window handle, thread and p
 | Custom UI or game | Locate text with WinRT OCR or match a PNG template. Use `executionMode="background"` for window messages only with tested app and action combinations. If unreliable, stop and evaluate an app API or an isolated desktop. |
 
 For UIA scroll, `action.interact` accepts a single nonzero axis. The sign of `deltaX` or `deltaY` selects the direction. `amount` is the planned count of three small steps. Provider failures retain the deltas, `direction`, `amount` and `timeoutMs`. Check `dispatchPrimitiveAcknowledgements` for acknowledged calls. A percentage change alone cannot verify completion or exact distance.
+
+The optional legacy `action.scroll` also retains the requested `direction`, `amount` and `timeoutMs` on UIA provider failure. Read `dispatchPrimitiveAcknowledgements` separately from the planned count.
 
 `SendInput` can affect your current session. System input requires explicit authorization for the `intrusive` route. On `intrusiveFallbackRequired`, inspect the failure before proceeding. Avoid automatic escalation or replay.
 
@@ -272,6 +276,8 @@ If a structured screenshot response fails validation, the failed step keeps filt
 The visual wait fixture records `fixtureCommand.stage`, `sent` and `executionAcknowledged`. A timeout or a disconnected reply after sending leaves acknowledgment `null`. When execution is unconfirmed, `visual_wait_failure` records the wait and capture observations. Acknowledgment alone cannot verify the expected result. The owned-worker acceptance fixture guards setup from the moment it receives a session ID. Setup failure receipts omit session IDs, window titles and pixels. On stack unwinding it releases any controller desktop handle before attempting session close and marks `owned-session-close` with `fixtureUnwinding=true`. Only a failed close with matching session and `cleanupPending=true` permits one `cleanup_retry`. The initial failure remains recorded.
 
 Owned setup failure receipts keep `requestExecutionStarted` and `requestExpiredBeforeExecution`. Memory admission failures also report `availablePhysicalBytes` in bytes and `memoryLimitMiB` in MiB. Missing values remain `null`.
+
+The owned fixture emits `owned-invoke-receipt`, `owned-invoke-title`, `owned-invoke-capture` and `owned-invoke-marker` as each stage runs. `verified` describes the provider result. The follow-up capture reports `visualChangeObserved`. Independent checks leave `expectedTitleObserved` and `expectedMarkerResultVerified` at `null` until each has a result.
 
 The fixture checks the foreground window and cursor at both ends of each screenshot, UIA lookup and click. Each `.session` step requires `foregroundPreserved`, `cursorPreserved` and `backgroundSafe` to be true in `data`, `evidence` and any `providerObservation`. A failed check before the click skips input. A later failure fails the suite and preserves the independent button and image results. These samples cannot rule out brief changes between checks (`strictSessionAcceptancePerformed=false`).
 

@@ -71,6 +71,8 @@ args = []
 
 PNG 保存后无法读取文件元数据时，返回 `captureStage=output_metadata`、`captureOutputCompleted=true` 和 `captureOutputDelivered=false`。回执保留可用的 WGC 驱动、生命周期、边框、光标设置和清理信息。PrintWindow 回执保留源尺寸、重采样状态和已有的 `wgcError`。
 
+WGC 拒绝非正尺寸的捕获项或帧时，`wgcError` 包含带符号的宽和高（例如 `0x0`）。降低窗口层级后首次读回仍为最小化时，`wakeError` 记录该状态，保留已有的具体错误。
+
 - `inline_png_size_mismatch` 表示文件为空，或无法确认大小一致。请对照 `bytes` 和 `pngBytesRead`。
 - `inline_png_content_mismatch` 表示大小相同，内容无法确认一致。这项检查只核对文件，不能证明应用已刷新画面或完成操作。
 
@@ -102,6 +104,8 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | 自绘应用或游戏 | 用 WinRT OCR 或 PNG 模板定位。仅对已验证的应用和动作显式选 `executionMode="background"` 发送兼容窗口消息。无法可靠执行时停止，评估应用接口或隔离桌面。 |
 
 `action.interact` 通过 UIA 滚动时只接受一个非零轴。`deltaX` 或 `deltaY` 的正负决定方向，`amount` 表示计划执行 3 个小步。提供程序失败时保留原始增量、`direction`、`amount` 和 `timeoutMs`。已确认的调用次数见 `dispatchPrimitiveAcknowledgements`。仅凭百分比变化无法确认全部步骤完成或精确滚动距离。
+
+可选的旧接口 `action.scroll` 在 UIA 提供程序失败时也保留请求的 `direction`、`amount` 和 `timeoutMs`。计划步数与已确认次数 `dispatchPrimitiveAcknowledgements` 分开记录。
 
 `SendInput` 会影响当前会话。系统输入需要明确授权的 `intrusive` 路径。遇到 `intrusiveFallbackRequired` 时先检查失败原因，不自动升级权限或重放操作。
 
@@ -272,6 +276,8 @@ MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引�
 视觉等待夹具记录 `fixtureCommand.stage`、`sent` 和 `executionAcknowledged`。发送后应答超时或断开时，执行确认值为 `null`。执行未确认时，`visual_wait_failure` 记录等待和捕获观测。仅收到执行确认无法验证预期结果。隔离验收夹具从取得会话 ID 开始保护启动过程。启动失败回执省略会话 ID、窗口标题和像素。栈展开时先释放已打开的控制端桌面句柄，再尝试关闭会话，`owned-session-close` 标记 `fixtureUnwinding=true`。仅当关闭失败、会话匹配且 `cleanupPending=true` 时允许一次 `cleanup_retry`，保留首次失败。
 
 隔离夹具的启动失败回执保留 `requestExecutionStarted` 和 `requestExpiredBeforeExecution`。内存准入失败时还记录可用物理内存 `availablePhysicalBytes`（字节）和预算 `memoryLimitMiB`（MiB）。缺失值保持 `null`。
+
+隔离夹具按阶段输出 `owned-invoke-receipt`、`owned-invoke-title`、`owned-invoke-capture` 和 `owned-invoke-marker`。`verified` 表示提供程序的验证结果。后续捕获报告 `visualChangeObserved`。独立核对标题和像素标记时，`expectedTitleObserved` 和 `expectedMarkerResultVerified` 在各自得出结果前保持 `null`。
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 
