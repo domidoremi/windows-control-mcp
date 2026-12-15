@@ -132,6 +132,7 @@ args = []
 | `visualTargetIdentityPhase=after_wake` | `action.interact` 在后台唤醒与消息派发之间复查顶层窗口句柄、线程和进程，即使未开启视觉验证也会检查。此时目标失效会保留唤醒记录，返回 `target_not_found`，最终窗口状态未知，跳过截图和派发。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | 开启 `verifyVisualChange` 时，基线截图前后核对顶层窗口句柄、线程和进程。两次截图都直接使用已核对的句柄。截图期间目标失效时，保留像素读回进度，丢弃的帧标记为 `captureOutputDelivered=false` 和 `captureReliable=false`。目标不匹配或无法读取时停止派发，`evidence` 保留已有截图诊断。后续截图前后也会复查。若目标失效，系统保留已记录的派发结果，`verification` 记录原因，`visualChangeObserved=null`。采样无法排除同线程句柄复用或检查后的变化。 |
 | `message_coordinate_out_of_range` | 后台滚动使用屏幕坐标时，非零滚动请求的 x 和 y 都须在 −32768 到 32767 之间。预检发现越界时，不唤醒、不截图、不发送消息。`visualChangeObserved=null`，`verified=false`。 |
+| `verification.observationCompleted` | `true` 表示已比较操作前后的画面。比较失败或跳过时返回 `false`。消息是否发出看 `dispatched`。 |
 | `verification.changeRatioMet` | `action.interact` 的后台消息路径启用 `verifyVisualChange` 后，任一 RGB 通道差值达到 16 就计入变化。变化比例达到 `verifyMinChangeRatio` 返回 `true`，低于门槛返回 `false`。尺寸变化或帧不可比时无比例可用。达标不能验证操作结果。 |
 | `verified`、`valueVerified`、`conditionVerified` | 按工具判断验证范围。例如控件值读回一致仅确认当时的值，保存成功还需单独检查。 |
 | `valueChangeObserved`、`expectedValueObserved` | 可选的 `action.setValue` 在网页填写前和同步事件处理后检查同一个文本框。原值已正确时，两项分别为 `false` 和 `true`。只检查仍在当前页面、`autocomplete` 为空、`on` 或 `off` 的普通文本框和多行文本框。无法核对时两项为 `null`，`valueVerified=false`。回执不含读回的文本。 |
