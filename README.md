@@ -188,7 +188,9 @@ The `observe.start` lifetime (`ttlMs`) includes initial window enumeration and s
 
 Both reads collect subscribed UIA signals even with `refresh=false`. If collection fails, `windowRefreshApplied` reports whether the window summary was updated and `nativeEventBufferDrained` reports whether this call drained the native queue. Start a new session if the old one is unavailable.
 
-`observe.snapshot` with `includeFrameDiff=true` compares frames from the same window and route. It checks the handle, thread and process before and after capture. Identity loss fails the sample and reports `visualTargetIdentityPhase`. The first sample, a route switch or a concurrent change of baseline target establishes a new baseline with `visualChangeObserved=null`. Request a wake explicitly for each sample that needs it. On `observation_session_unavailable`, inspect `evidence.frameObservation` for any prior capture and wake before creating a new session.
+`observe.snapshot` with `includeFrameDiff=true` compares frames from the same window and route. It checks the handle, thread and process before and after capture. Identity loss fails the sample and reports `visualTargetIdentityPhase`. The first sample, a route switch or a concurrent change of baseline target establishes a new baseline with `visualChangeObserved=null`.
+
+Request a wake explicitly for each sample that needs it. After listing windows, the snapshot checks the session again. If it has stopped or expired, the snapshot skips wake and capture. A capture that passed this check can still finish after the session stops. On `observation_session_unavailable`, check `evidence.frameObservation` for any capture or wake that took place.
 
 When a newer frame has already been applied, the older sample reports `stale_observation` and `baselineUnchanged=true`. A failed capture still returns its error. Check `windowRefreshApplied` separately for the window summary.
 

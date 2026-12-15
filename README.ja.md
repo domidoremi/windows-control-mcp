@@ -188,7 +188,9 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 `refresh=false` でも両方の読み取りで購読中の UIA 通知を取得します。取得に失敗した場合は、`windowRefreshApplied` でウィンドウ概要の更新有無、`nativeEventBufferDrained` で今回のキューの読み取り有無を確認します。セッションが無効な場合は作り直します。
 
-`observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。取得前後にハンドル、スレッド、プロセスを照合し、対象を確認できない場合は取得に失敗した段階を `visualTargetIdentityPhase` に記録します。初回、経路変更時、並行処理による基準対象の変更時には基準を設定し、`visualChangeObserved=null` を返します。復元は必要な回ごとに明示します。`observation_session_unavailable` の場合は `evidence.frameObservation` で実行済みの取得や復元を確認してからセッションを作り直します。
+`observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。取得前後にハンドル、スレッド、プロセスを照合し、対象を確認できない場合は取得に失敗した段階を `visualTargetIdentityPhase` に記録します。初回、経路変更時、並行処理による基準対象の変更時には基準を設定し、`visualChangeObserved=null` を返します。
+
+復元は必要な回ごとに明示します。ウィンドウの一覧を取得した後、セッションを再確認します。この時点で停止済みまたは期限切れなら、復元と画像取得を省きます。確認後にセッションを停止しても、許可済みの取得は完了する場合があります。`observation_session_unavailable` が返ったら、`evidence.frameObservation` で実行済みの取得や復元を確認してください。
 
 新しいフレームが先に反映された場合、古いサンプルは `stale_observation` と `baselineUnchanged=true` を返します。取得に失敗した場合は元のエラーも返します。ウィンドウ一覧の更新は `windowRefreshApplied` で確認します。
 

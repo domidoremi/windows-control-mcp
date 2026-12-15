@@ -188,7 +188,9 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
 
-`observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。每次采集前后核对句柄、线程和进程。目标失效时该次采样失败，`visualTargetIdentityPhase` 标明阶段。首次采样、路径切换或并发写回时基线目标已变，均建立新基线，`visualChangeObserved=null`。唤醒须在该次采样显式请求。会话不可用时检查 `observation_session_unavailable` 和 `evidence.frameObservation`，保留已发生的采样与唤醒记录，再创建会话。
+`observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。每次采集前后核对句柄、线程和进程。目标失效时该次采样失败，`visualTargetIdentityPhase` 标明阶段。首次采样、路径切换或并发写回时基线目标已变，均建立新基线，`visualChangeObserved=null`。
+
+每次需要唤醒窗口时都要明确请求。列出窗口后，快照会再次检查会话。此时会话已停止或过期，就跳过唤醒和截图。检查通过后停止会话，已获准的采集仍可能完成。遇到 `observation_session_unavailable` 时，查看 `evidence.frameObservation` 确认已发生的采集与唤醒。
 
 若更新的帧已写入，旧样本返回 `stale_observation` 和 `baselineUnchanged=true`。采集失败时仍返回原始错误。请单独查看 `windowRefreshApplied` 判断窗口摘要是否更新。
 
