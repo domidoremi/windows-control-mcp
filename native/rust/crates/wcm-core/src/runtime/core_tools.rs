@@ -4028,6 +4028,8 @@ mod tests {
                 "baselineResetReason": "capture_route_changed", "minimizedWakeApplied": true,
                 "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
                 "wgcCleanupFailed": true, "verified": false, "visualChangeObserved": null,
+                "wgcCleanup": {"apiAcknowledged":false, "resourceReleaseVerified":false,
+                    "errors":[{"resource":"GraphicsCaptureSession.Close", "hresult":"0x80004005"}]},
             }),
             json!({ "type": "frame_changed", "visualChangeObserved": true, "verified": false }),
             json!({
@@ -4040,13 +4042,23 @@ mod tests {
         observed.events.remove(0);
         observed.dropped_events = 1;
         runtime.store_session(observed).unwrap();
-        let page = |cursor, limit| {
-            let result = runtime.run_tool("observe.events", &json!({
+        let read = |cursor, limit| {
+            runtime.run_tool("observe.events", &json!({
                 "sessionId": "test", "cursor": cursor, "limit": limit,
-            }));
-            crate::result::apply_evidence_level(result, Some("summary"), None)
+            }))
         };
-        let first = page(0, 2);
+        let page = |cursor, limit| crate::result::apply_evidence_level(read(cursor, limit), Some("summary"), None);
+        let mut raw = read(0, 2);
+        // Model a later read with session observations opposite to those at frame capture.
+        raw.get_mut("evidence").unwrap()["foregroundPreserved"] = json!(false);
+        raw.get_mut("evidence").unwrap()["cursorPreserved"] = json!(true);
+        let standard = crate::result::apply_evidence_level(raw.clone(), Some("standard"), None);
+        let error = &standard["evidence"]["frameReceipts"]["2"]["wgcCleanup"]["errors"][0];
+        assert_eq!(error["resource"], "GraphicsCaptureSession.Close");
+        assert_eq!(error["hresult"], "0x80004005");
+        let first = crate::result::apply_evidence_level(raw, Some("summary"), None);
+        assert_eq!(first["evidence"]["foregroundPreserved"], false);
+        assert_eq!(first["evidence"]["cursorPreserved"], true);
         assert_eq!(first["summary"]["cursor"], 1);
         assert_eq!(first["summary"]["nextCursor"], 3);
         let receipts = first["evidence"]["frameReceipts"].as_object().unwrap();
@@ -4057,6 +4069,9 @@ mod tests {
         assert_eq!(baseline["captureRoute"], "print_window");
         assert_eq!(baseline["minimizedWakeApplied"], true);
         assert_eq!(baseline["wgcCleanupFailed"], true);
+        assert_eq!(baseline["wgcCleanup"]["apiAcknowledged"], false);
+        assert_eq!(baseline["wgcCleanup"]["resourceReleaseVerified"], false);
+        assert_eq!(baseline["wgcCleanup"]["errorsCount"], 1);
         assert_eq!(baseline["foregroundPreserved"], true);
         assert_eq!(baseline["cursorPreserved"], false);
         assert_eq!(baseline["backgroundSafe"], false);
