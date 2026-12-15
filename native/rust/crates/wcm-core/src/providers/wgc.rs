@@ -184,6 +184,15 @@ mod imp {
     static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
     static CAPTURE_RUNTIME_PIN: OnceLock<Result<(), String>> = OnceLock::new();
 
+    pub(crate) fn release_owned_worker_device() {
+        // The dedicated worker has finished serving requests. Drop native
+        // references outside the lock, without unpinning GraphicsCapture.dll.
+        if let Some(pool) = D3D_POOL.get() {
+            let device = pool.lock().unwrap_or_else(|err| err.into_inner()).take();
+            drop(device);
+        }
+    }
+
     fn ensure_capture_runtime_pinned() -> Result<(), String> {
         // WGC Close can leave native callbacks pending after apartment teardown.
         CAPTURE_RUNTIME_PIN.get_or_init(|| pin_system_module("GraphicsCapture.dll")).clone()
@@ -425,6 +434,17 @@ mod imp {
             return Err("Windows.Graphics.Capture is not supported on this OS session".to_string().into());
         }
 
+        // A non-input desktop can expose an item without a usable surface.
+        // Reject it before initializing the process-wide D3D cache.
+        let item = create_capture_item_for_window(hwnd)?;
+        let size = item
+            .Size()
+            .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err("GraphicsCaptureItem reported non-positive dimensions".to_string().into());
+        }
+        frame_budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
+
         let pool_mutex = D3D_POOL.get_or_init(|| Mutex::new(None));
         let mut guard = pool_mutex
             .lock()
@@ -447,15 +467,6 @@ mod imp {
             "IDirect3DDevice.Close",
             cleanup,
         );
-
-        let item = create_capture_item_for_window(hwnd)?;
-        let size = item
-            .Size()
-            .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
-        if size.Width <= 0 || size.Height <= 0 {
-            return Err("GraphicsCaptureItem reported non-positive dimensions".to_string().into());
-        }
-        frame_budget.validate(size.Width as u32, size.Height as u32, "wgc_item_size")?;
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &*winrt_device,
@@ -786,9 +797,11 @@ mod imp {
                 )
             }).join().unwrap();
             let cleanup = rejected.cleanup.payload();
-            assert_eq!(cleanup["primitiveAttempts"], serde_json::json!(1),
+            assert_eq!(cleanup["registeredPrimitives"], serde_json::json!(0));
+            assert_eq!(cleanup["primitiveAttempts"], serde_json::json!(0),
                 "WGC budget probe result: {:?}, cleanup: {cleanup:?}", rejected.result.as_ref().err());
-            assert_eq!(cleanup["apiAcknowledged"], serde_json::json!(true));
+            assert_eq!(cleanup.get("apiAcknowledged"), Some(&serde_json::Value::Null));
+            assert_eq!(cleanup["observationComplete"], serde_json::json!(true));
             assert_eq!(cleanup["resourceReleaseVerified"], serde_json::json!(false));
             let error = rejected.result.unwrap_err();
             let CaptureError::BudgetExceeded(exceeded) = error else {
@@ -820,7 +833,7 @@ mod imp {
 pub use imp::capture_window_frame;
 
 #[cfg(windows)]
-pub(crate) use imp::capture_window_frame_with_budget;
+pub(crate) use imp::{capture_window_frame_with_budget, release_owned_worker_device};
 
 #[cfg(test)]
 mod tests {

@@ -1068,6 +1068,7 @@ fn run_native_worker(
         write_packet(&mut stdout, &reply, MAX_REPLY_BYTES)
             .map_err(|err| ProviderError::unavailable(format!("Worker reply failed: {err}")))?;
     }
+    crate::providers::wgc::release_owned_worker_device();
     Ok(())
 }
 
