@@ -926,6 +926,53 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
 }
 
 #[test]
+fn live_background_dispatch_stops_if_target_minimizes_after_baseline() {
+    let _dpi = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let mut fixture = TransitionFixture::start(false);
+    let hwnd = fixture.hwnd;
+    let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
+    let scope = CaptureObserverScope::enter(hash.clone(), Box::new(move |result| {
+        if result.is_ok() {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        }
+    }));
+    let runtime = crate::runtime::Runtime::new(crate::types::RuntimeEnv::new());
+    let before = SessionSnapshot::capture();
+    let result = runtime.run_tool("action.interact", &json!({
+        "executionMode":"background", "action":"pressKey", "key":"Enter",
+        "windowHandleHash":hash, "minimizedStrategy":"report_only", "verifyVisualChange":true,
+    }));
+    drop(scope);
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    let after = SessionSnapshot::capture();
+    let cleanup = fixture.finish();
+    let ev = &result["evidence"];
+    println!("baseline_minimize={ev} before={before:?} after={after:?} cleanup={cleanup:?}");
+    assert_eq!(cleanup["destroyWindowAcknowledged"], true);
+    assert_eq!(cleanup["unregisterClassAcknowledged"], true);
+    assert!(minimized);
+    assert_eq!(result["ok"], false);
+    assert_eq!(ev["degradedReason"], "target_minimized_during_baseline");
+    assert_eq!(ev["windowMinimizedAtBaselineRecheck"], true);
+    assert_eq!(ev["minimizedStrategy"], "report_only");
+    assert_eq!(ev["minimizedWakeAttempted"], false);
+    assert_eq!(ev["backgroundSafe"], true);
+    assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+    assert_eq!(ev["observationCompleted"], false);
+    assert_eq!(ev.get("visualChangeObserved"), Some(&serde_json::Value::Null));
+    assert_eq!(ev["verification"]["reason"], "target_minimized_during_baseline");
+    assert_eq!(ev["verification"]["beforeCapture"]["windowMinimizedAfter"], false);
+    assert_eq!(ev["windowMinimizedAfter"], true);
+    assert_eq!(ev["windowStateChanged"], true);
+    assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+    assert_eq!(ev["dispatched"], false);
+    assert_eq!(ev["verified"], false);
+    assert_eq!(ev["foregroundPreserved"], true);
+    assert_eq!(ev["cursorPreserved"], true);
+    assert_eq!(before, after);
+}
+
+#[test]
 fn live_visual_wait_transition_image_present_retains_initial_wake() {
     run_visual_wait_transition("image_present", FixtureMutation::Reveal);
 }

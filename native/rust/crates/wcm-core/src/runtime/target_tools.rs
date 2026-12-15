@@ -1548,10 +1548,13 @@ impl Runtime {
             ) {
                 Ok(Some(preflight)) => preflight,
                 Ok(None) => return minimized_action_blocked(tool, started_at, minimized_strategy),
-                Err(err) => return self.interaction_provider_failure(
-                    tool, started_at, &err, "none",
-                    "Resolve the target again. No message was sent.",
-                ),
+                Err(mut err) => {
+                    err.payload.insert("minimizedStrategy".into(), json!(minimized_strategy));
+                    return self.interaction_provider_failure(
+                        tool, started_at, &err, "none",
+                        "Check window state and resolve the target again. No message was sent.",
+                    );
+                }
             };
             let bg_result = prepared.dispatch(top, window_hash, coord_space);
 
@@ -2356,6 +2359,24 @@ fn interaction_sample_match(sample: &InteractionFrame, current: impl FnOnce() ->
 }
 
 #[cfg(windows)]
+fn minimized_baseline_error(sample: &InteractionFrame, minimized_at_recheck: bool) -> ProviderError {
+    const REASON: &str = "target_minimized_during_baseline";
+    let verification = match sample {
+        Err(err) => failed_visual_observation("before", err),
+        Ok(frame) => skipped_visual_report(frame, REASON),
+    };
+    let mut evidence = json!({
+        "visualTargetIdentityMatched": true, "visualTargetIdentityPhase": "after_baseline",
+        "visualTargetIdentityScope": "top_level_hwnd_thread_process",
+        "windowMinimizedAtBaselineRecheck": minimized_at_recheck,
+        "degradedReason": REASON, "verification": verification,
+        "verificationMethod": "frame-diff-observation", "observationCompleted": false,
+    }).as_object().cloned().unwrap_or_default();
+    mark_action_blocked_before_dispatch(&mut evidence);
+    ProviderError::new("provider_unavailable", "Target was minimized during baseline capture.", evidence)
+}
+
+#[cfg(windows)]
 fn interaction_preflight(
     wake_target: Option<VisualTarget>, verify_visual: bool, mut target: impl FnMut() -> Option<VisualTarget>,
     capture: impl FnOnce(VisualTarget) -> InteractionFrame, minimized_after_wake: Option<bool>,
@@ -2374,8 +2395,18 @@ fn interaction_preflight(
             return Ok(Some((Some(owner.0), None)));
         }
         let sample = capture(owner);
+        let minimized_at_recheck = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(owner.0) }.as_bool();
         let matched = interaction_sample_match(&sample, || target().map(|current| current == owner));
         if matched == Some(true) {
+            // The target can minimize after the initial policy check, including after a wake.
+            let minimized = match &sample {
+                Ok(frame) => frame.window_minimized_after == Some(true),
+                Err(err) => err.payload.get("windowMinimizedAfter") == Some(&Value::Bool(true))
+                    || err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_no_frame"),
+            };
+            if minimized || minimized_at_recheck {
+                return Err(minimized_baseline_error(&sample, minimized_at_recheck));
+            }
             return Ok(Some((Some(owner.0), Some((owner, sample)))));
         }
         ("after_baseline", matched, Some(sample))
@@ -2437,15 +2468,20 @@ fn failed_visual_observation(stage: &str, err: &crate::providers::ProviderError)
 fn skipped_visual_observation(
     before: &screenshot::InMemoryFrame, dispatched: Option<bool>,
 ) -> JsonObject {
+    skipped_visual_report(before, match dispatched {
+        Some(true) => "provider_failed_after_dispatch",
+        Some(false) => "action_dispatch_failed",
+        None => "action_dispatch_partial_or_unconfirmed",
+    })
+}
+
+#[cfg(windows)]
+fn skipped_visual_report(before: &screenshot::InMemoryFrame, reason: &str) -> JsonObject {
     json!({
         "method": "frame-diff-observation",
         "status": "not_performed",
         "observationCompleted": false,
-        "reason": match dispatched {
-            Some(true) => "provider_failed_after_dispatch",
-            Some(false) => "action_dispatch_failed",
-            None => "action_dispatch_partial_or_unconfirmed",
-        },
+        "reason": reason,
         "verified": false,
         "visualChangeObserved": null,
         "beforeCapture": frame_capture_evidence(before),
@@ -3349,6 +3385,46 @@ mod tests {
         }
         let (top, baseline) = interaction_preflight(None, false, || unreachable!(), |_| unreachable!(), None).unwrap().unwrap();
         assert!(top.is_none() && baseline.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn minimized_visual_baseline_blocks_dispatch_and_retains_samples() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        for wake in [None, Some(owner)] {
+            for (reason, after) in [("minimized_no_frame", Some(false)), ("capture_failed", Some(true))] {
+                let capture = |_| {
+                    let mut error = ProviderError::unavailable("baseline failed");
+                    error.payload = json!({
+                        "degradedReason": reason, "windowMinimizedAfter": after,
+                        "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
+                        "captureAttempted": reason != "minimized_no_frame",
+                    }).as_object().cloned().unwrap();
+                    Err(error)
+                };
+                let error = interaction_preflight(wake, true, || Some(owner), capture, Some(false))
+                    .err().expect("minimized baseline permitted dispatch");
+                let ev = error.payload;
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["verified"], false);
+                assert_eq!(ev["visualTargetIdentityMatched"], true);
+                let sample = &ev["verification"]["error"]["evidence"];
+                assert_eq!(sample["degradedReason"], reason);
+                assert_eq!(sample["windowMinimizedAfter"], json!(after));
+                assert_eq!(sample["foregroundPreserved"], true);
+                assert_eq!(sample["cursorPreserved"], false);
+                assert!(!visual_capture_samples_safe(&ev));
+            }
+            let mut baseline = frame(1, 1, [1, 2, 3, 255]);
+            baseline.window_minimized_after = Some(true);
+            let error = interaction_preflight(wake, true, || Some(owner), |_| Ok(baseline), Some(false))
+                .err().expect("target minimized after readback");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(error.payload["verification"]["beforeCapture"]["windowMinimizedAfter"], true);
+        }
+        let unavailable = |_| Err(ProviderError::unavailable("ordinary capture failure"));
+        assert!(interaction_preflight(None, true, || Some(owner), unavailable, None).unwrap().is_some());
     }
 
     #[cfg(windows)]
