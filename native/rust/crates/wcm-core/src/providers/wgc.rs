@@ -184,8 +184,9 @@ mod imp {
     static WGC_SUPPORTED: OnceLock<bool> = OnceLock::new();
     static CAPTURE_RUNTIME_PIN: OnceLock<Result<(), String>> = OnceLock::new();
 
-    pub(crate) fn release_owned_worker_device() {
-        // The dedicated worker has finished serving requests. Drop native
+    /// Release the process cache after the last capture request at shutdown.
+    pub fn release_device_on_shutdown() {
+        // The process has finished serving requests. Drop native
         // references outside the lock, without unpinning GraphicsCapture.dll.
         if let Some(pool) = D3D_POOL.get() {
             let device = pool.lock().unwrap_or_else(|err| err.into_inner()).take();
@@ -833,7 +834,10 @@ mod imp {
 pub use imp::capture_window_frame;
 
 #[cfg(windows)]
-pub(crate) use imp::{capture_window_frame_with_budget, release_owned_worker_device};
+pub(crate) use imp::capture_window_frame_with_budget;
+
+#[cfg(windows)]
+pub use imp::release_device_on_shutdown;
 
 #[cfg(test)]
 mod tests {

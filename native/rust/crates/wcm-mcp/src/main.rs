@@ -28,7 +28,10 @@ fn main() {
     let server = wcm_mcp::Server::new(&runtime);
     let stdin = io::stdin();
     let stdout = io::stdout();
-    if let Err(err) = server.serve(stdin.lock(), stdout.lock()) {
+    let result = server.serve(stdin.lock(), stdout.lock());
+    #[cfg(windows)]
+    wcm_core::providers::wgc::release_device_on_shutdown();
+    if let Err(err) = result {
         eprintln!("windows-control-mcp-native stdio error: {err}");
         std::process::exit(1);
     }

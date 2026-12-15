@@ -900,12 +900,14 @@ pub(super) fn serve(desktop_name: &str, job_name: &str) -> Result<(), ProviderEr
         .name("wcm-owned-native-control".to_string())
         .stack_size(1024 * 1024)
         .spawn(move || {
-            run_native_worker(
+            let result = run_native_worker(
                 HDESK(raw as *mut _),
                 &expected_desktop,
                 &expected_job,
                 initial,
-            )
+            );
+            crate::providers::wgc::release_device_on_shutdown();
+            result
         });
     let result = match worker {
         Ok(worker) => worker.join().unwrap_or_else(|_| {
@@ -1068,7 +1070,6 @@ fn run_native_worker(
         write_packet(&mut stdout, &reply, MAX_REPLY_BYTES)
             .map_err(|err| ProviderError::unavailable(format!("Worker reply failed: {err}")))?;
     }
-    crate::providers::wgc::release_owned_worker_device();
     Ok(())
 }
 
