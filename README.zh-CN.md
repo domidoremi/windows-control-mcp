@@ -84,6 +84,8 @@ WGC 拒绝非正尺寸的捕获项或帧时，`wgcError` 包含带符号的宽�
 
 PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.replyIdentityMismatch` 记录首个不匹配的字段，工具不交付图像。若字段为 `version`，请确认截图工作进程与调用方版本一致。运行本地测试前先重新构建调试程序。
 
+PrintWindow 读回帧后，如果目标身份复查失败或无法确认工作进程的桌面清理完成，工具不会交付像素。错误回执保留已知的 `printWindowSourceDimensions` 和 `printWindowResampled`。此时 `captureFrameReadbackCompleted=true` 与 `captureOutputDelivered=false` 可同时出现。
+
 `worker_after_readback` 表示工作进程已读完像素，复查时无法确认还是原窗口。它会丢弃图片，只返回错误。此时 `captureFrameReadbackCompleted=true`，`captureOutputDelivered=false`。
 
 窗口截图返回 `pngPlaceholder=true` 时，文件里只有 1×1 透明占位图，视觉验证应跳过该图。`pngDimensions` 表示文件的实际尺寸，可能与窗口边界不同。占位图写入失败时，`pngPlaceholderReason` 保留未取得画面的原因。
@@ -150,7 +152,7 @@ Win32 后台消息和 CDP 的 `rightClick` 默认使用 `right`，其他需要�
 | `observe.waitFor` | 把窗口标识填在 `windowHandleHash` 或 `query.windowHandleHash`。工具会去掉首尾空白。标识为空或两处不一致时，请求会在查询会话、截图或唤醒窗口前停止。 |
 | `frame_changed` | `frame_changed` 在每次采集前后与基线目标核对顶层窗口句柄、线程和进程。无法读取或不匹配时，等待以 `target_not_found` 结束，`visualTargetIdentityPhase` 标明失效阶段，`visualChangeObservedDuringWait` 保留此前有效比较的结果。 |
 | `older_wgc_composition` | `frame_changed`、指定窗口的文字和模板等待会记住本次等待中最新的有效 WGC 合成时间。旧帧不会送去识别，也不能证明目标出现或消失。更早的画面会被跳过，次数记在 `olderCompositionCount`。缺少时间或切换截图方式不会清空记录。像素和尺寸始终与第一帧比较。操作后若收到比操作前更早的画面，保留派发结果，返回 `visualChangeObserved=null` 和 `verified=false`。 |
-| `lastCompletedVisualObservation` | 文字或模板检查跳过旧帧或失败时，这里会显示上一次完整检查的摘要。没有完整记录时省略。摘要不含目标 ID、坐标或正文，不能用来判定等待成功。 |
+| `lastCompletedVisualObservation` | 文字或模板检查跳过旧帧或失败时，这里会显示上一次完整检查的摘要。没有完整记录时省略。摘要不含目标 ID、坐标或正文，不能用来判定等待成功。摘要保留该次检查已有的 `printWindowSourceDimensions`、`printWindowResampled` 和 `wgcCleanup`。 |
 | `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
 | `evidence.diff` | `frame_changed` 比较同路径、同尺寸的帧。任一 RGB 通道差值达到 `channelThreshold` 就计为一个变化像素。`changedRatio` 大于零即记录变化，达到 `minChangeRatio` 才满足比例条件。尺寸变化也满足条件，此时 `resized=true`、`diff=null`。 |
 | `visualTargetIdentityPhase=after_wake` | `action.interact` 在后台唤醒与消息派发之间复查顶层窗口句柄、线程和进程，即使未开启视觉验证也会检查。此时目标失效会保留唤醒记录，返回 `target_not_found`，最终窗口状态未知，跳过截图和派发。 |

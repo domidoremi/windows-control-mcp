@@ -84,6 +84,8 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 
 PrintWindow の進捗通知または最終応答の識別情報が一致しない場合、`printWindowWorker.replyIdentityMismatch` に最初に不一致となったフィールド名を記録し、画像を返しません。`version` の場合は、キャプチャワーカーと呼び出し元のバージョンを確認してください。ローカルテストの前にデバッグ用の実行ファイルを再ビルドします。
 
+PrintWindow がフレームを読み取った後、対象の再確認に失敗した場合や、ワーカーのデスクトップの後処理を確認できない場合は、画像を返しません。エラーには取得済みの `printWindowSourceDimensions` と `printWindowResampled` が残ります。`captureFrameReadbackCompleted=true` と `captureOutputDelivered=false` は両立します。
+
 `worker_after_readback` は、画素を読み取った後に元のウィンドウか確認できなかったことを示します。ワーカーは画像を破棄し、`captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` とともにエラーを返します。
 
 ウィンドウのキャプチャで `pngPlaceholder=true` の場合、ファイルには 1×1 の透明な代替画像だけが入っています。画像による検証からは除外してください。`pngDimensions` は PNG の実寸を示し、ウィンドウのサイズと異なる場合があります。代替画像の書き込みに失敗した場合、`pngPlaceholderReason` にフレームを取得できなかった理由が残ります。
@@ -150,7 +152,7 @@ Win32 バックグラウンドメッセージと CDP では、`rightClick` の�
 | `observe.waitFor` | ウィンドウ ID は `windowHandleHash` または `query.windowHandleHash` に指定します。前後の空白を取り除いた後で ID が空の場合や、両方の ID が一致しない場合は、セッションの検索、画面の取得、ウィンドウの復元を行う前に停止します。 |
 | `frame_changed` | `frame_changed` は各取得の前後にトップレベルウィンドウのハンドル、スレッド、プロセスを最初の対象と照合します。取得不能または不一致の場合は `target_not_found` で待機を終了し、`visualTargetIdentityPhase` に失敗した段階を記録します。`visualChangeObservedDuringWait` はそれまでの有効な比較結果を保持します。 |
 | `older_wgc_composition` | `frame_changed` と指定ウィンドウの文字・画像の待機では、最新の有効な WGC 合成時刻を記録します。古い画像では認識を行わず、対象の有無も判定しません。それより古い画像は除外し、回数を `olderCompositionCount` に記録します。時刻が不明な場合や取得方法が変わった場合も記録は残ります。画素とサイズは最初の画像と比較します。操作後の画像が操作前より古い場合は送信結果を保持し、`visualChangeObserved=null` と `verified=false` を返します。 |
-| `lastCompletedVisualObservation` | 文字や画像の確認で古いフレームを除外した場合や、確認に失敗した場合に、直近の完了した確認の要約があれば表示します。対象 ID、座標、認識した本文は含みません。待機の成功判定には使いません。 |
+| `lastCompletedVisualObservation` | 文字や画像の確認で古いフレームを除外した場合や、確認に失敗した場合に、直近の完了した確認の要約があれば表示します。対象 ID、座標、認識した本文は含みません。待機の成功判定には使いません。その確認で取得した `printWindowSourceDimensions`、`printWindowResampled`、`wgcCleanup` も要約に含めます。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
 | `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。 |
