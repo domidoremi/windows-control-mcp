@@ -11,14 +11,14 @@ use windows::Win32::Foundation::{E_NOTIMPL, HINSTANCE, HWND, LPARAM, LRESULT, WP
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, IRawElementProviderSimple_Impl, ProviderOptions,
-    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, IValueProvider, IValueProvider_Impl,
+    ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
     StructureChangeType_ChildrenInvalidated, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_PATTERN_ID, UIA_PROPERTY_ID, UiaDisconnectProvider, UiaHostProviderFromHwnd,
-    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
-    UiaReturnRawElementProvider, UiaRootObjectId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_ValuePatternId,
+    UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
+    UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, UnregisterClassW, WM_GETOBJECT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_OVERLAPPEDWINDOW,
 };
-use windows::core::{Error, IUnknown, PCWSTR, implement};
+use windows::core::{BOOL, BSTR, Error, IUnknown, IUnknownImpl, Interface, PCWSTR, implement};
 
 use super::{NativeSubscription, subscribe};
 use crate::providers::uia::{ComGuard, create_automation};
@@ -40,9 +40,12 @@ struct ProviderState {
     hwnd: AtomicIsize,
     name: Mutex<String>,
     name_reads: AtomicUsize,
+    value: Mutex<String>,
+    value_writes: AtomicUsize,
+    ignore_write: AtomicBool,
 }
 
-#[implement(IRawElementProviderSimple)]
+#[implement(IRawElementProviderSimple, IValueProvider)]
 struct FixtureProvider {
     state: Arc<ProviderState>,
 }
@@ -52,8 +55,10 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
 
-    fn GetPatternProvider(&self, _pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
-        // This event fixture does not provide semantic patterns.
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
+        if pattern == UIA_ValuePatternId {
+            return self.to_interface::<IValueProvider>().cast();
+        }
         Err(Error::from_hresult(E_NOTIMPL))
     }
 
@@ -77,7 +82,7 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
             || property == UIA_IsEnabledPropertyId
         {
             Ok(VARIANT::from(true))
-        } else if property == UIA_IsOffscreenPropertyId {
+        } else if property == UIA_IsOffscreenPropertyId || property == UIA_IsPasswordPropertyId {
             Ok(VARIANT::from(false))
         } else {
             Ok(VARIANT::default())
@@ -87,6 +92,34 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
         let hwnd = HWND(self.state.hwnd.load(Ordering::Acquire) as *mut std::ffi::c_void);
         unsafe { UiaHostProviderFromHwnd(hwnd) }
+    }
+}
+
+impl IValueProvider_Impl for FixtureProvider_Impl {
+    fn SetValue(&self, val: &PCWSTR) -> windows::core::Result<()> {
+        let text = unsafe { val.to_string() }.map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        if !self.state.ignore_write.load(Ordering::Acquire) {
+            *self
+                .state
+                .value
+                .lock()
+                .map_err(|_| Error::from_hresult(E_NOTIMPL))? = text;
+        }
+        self.state.value_writes.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn Value(&self) -> windows::core::Result<BSTR> {
+        let value = self
+            .state
+            .value
+            .lock()
+            .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        Ok(BSTR::from(value.as_str()))
+    }
+
+    fn IsReadOnly(&self) -> windows::core::Result<BOOL> {
+        Ok(false.into())
     }
 }
 
@@ -227,7 +260,9 @@ fn run_fixture(
         .map_err(|error| error.to_string())?;
     let mut message = MSG::default();
     while !stop.load(Ordering::Acquire) {
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        while !stop.load(Ordering::Acquire)
+            && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+        {
             let _ = unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
@@ -286,6 +321,9 @@ impl Fixture {
             hwnd: AtomicIsize::new(0),
             name: Mutex::new("uia-event-initial".to_string()),
             name_reads: AtomicUsize::new(0),
+            value: Mutex::new("initial".to_string()),
+            value_writes: AtomicUsize::new(0),
+            ignore_write: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -427,6 +465,112 @@ fn last_input_tick() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut input) }
         .as_bool()
         .then_some(input.dwTime)
+}
+
+fn quiet_session_before_fixture() -> (SessionSnapshot, u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let first = SessionSnapshot::capture();
+        let tick = last_input_tick().expect("missing input sample before UIA fixture");
+        thread::sleep(Duration::from_millis(500));
+        if first.foreground.is_some()
+            && first.cursor.is_some()
+            && last_input_tick() == Some(tick)
+            && SessionSnapshot::capture() == first
+        {
+            return (first, tick);
+        }
+    }
+    panic!("no stable foreground, cursor and input samples before starting UIA fixture");
+}
+
+#[test]
+fn native_value_pattern_distinguishes_acknowledgement_change_and_exact_readback() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let check_session = |stage: &str, fixture: &Fixture| {
+        let checkpoint = SessionSnapshot::capture();
+        let session = checkpoint.observation_since(before);
+        let input_changed = last_input_tick().map(|tick| tick != input_before);
+        let writes = fixture.state.value_writes.load(Ordering::Acquire);
+        let target_foreground = checkpoint.foreground == Some(fixture.hwnd.0 as isize);
+        eprintln!(
+            "UIA value fixture {stage}: writes={writes} {session:?} inputTickChanged={input_changed:?} targetForeground={target_foreground}"
+        );
+        assert_eq!(session.foreground_preserved, Some(true), "{stage}");
+        assert_eq!(session.cursor_preserved, Some(true), "{stage}");
+        assert!(!target_foreground, "{stage}");
+    };
+    check_session("created", &fixture);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let resolved = runtime.run_tool(
+        "target.resolve",
+        &json!({
+            "kind":"uia", "windowHandleHash":hash.to_ascii_uppercase(), "timeoutMs":3000,
+            "query":{"windowHandleHash":hash, "name":"uia-event-initial"}
+        }),
+    );
+    assert_eq!(resolved["ok"], true, "{resolved:?}");
+    let target_id = resolved["data"]["targetId"].as_str().unwrap();
+    assert_eq!(resolved["data"]["target"]["windowHandleHash"], hash);
+    check_session("resolved", &fixture);
+    let conflict = runtime.run_tool(
+        "action.interact",
+        &json!({
+            "targetId":target_id, "windowHandleHash":"synthetic-different-window",
+            "action":"typeText", "text":"not sent", "executionMode":"semantic"
+        }),
+    );
+    assert_eq!(conflict["error"]["code"], "validation_failed");
+    assert_eq!(conflict["evidence"]["dispatched"], false);
+    assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+    check_session("conflict rejected", &fixture);
+    let expected = "原生 UIA 🪟";
+    for (writes, text, ignore, changed, matched) in [
+        (1, expected, false, true, true),
+        (2, expected, false, false, true),
+        (3, "ignored fixture value", true, false, false),
+    ] {
+        check_session("before write", &fixture);
+        fixture.state.ignore_write.store(ignore, Ordering::Release);
+        let result = runtime.run_tool(
+            "action.interact",
+            &json!({
+                "targetId":format!(" {target_id} "), "windowHandleHash":hash.to_ascii_uppercase(),
+                "action":"typeText", "text":text, "executionMode":"semantic", "timeoutMs":3000
+            }),
+        );
+        check_session("after write", &fixture);
+        assert_eq!(result["ok"], true, "{result:?}");
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), writes);
+        assert_eq!(*fixture.state.value.lock().unwrap(), expected);
+        for payload in [&result["data"], &result["evidence"]] {
+            assert_eq!(payload["route"], "uia-semantic");
+            assert_eq!(payload["dispatched"], true);
+            assert_eq!(payload["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(payload["verificationMethod"], "uia_value_readback");
+            assert_eq!(payload["valueChangeObserved"], changed, "{payload}");
+            assert_eq!(payload["expectedValueObserved"], matched);
+            assert_eq!(payload["valueVerified"], matched);
+            assert_eq!(payload["verified"], false);
+            assert_eq!(payload.get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["foregroundPreserved", "cursorPreserved", "backgroundSafe"] {
+                assert_eq!(payload[key], true, "{key}: {payload}");
+            }
+            for key in [
+                "fallbackAttempted",
+                "minimizedWakeAttempted",
+                "windowMinimizedBefore",
+                "windowMinimizedAfter",
+            ] {
+                assert_eq!(payload[key], false, "{key}: {payload}");
+            }
+        }
+    }
+    fixture.finish();
+    assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+    check_session("closed", &fixture);
 }
 
 #[test]
