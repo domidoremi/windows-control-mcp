@@ -212,7 +212,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.start",
             title: "Start Observation",
-            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back.",
+            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back. Initial enumeration failure reports sessionStored=false and nativeUiaSubscriptionAttempted=false.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -235,7 +235,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. Frames and signals do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -258,7 +258,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.frameReceipts keeps this page's historical frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.frameReceipts keeps this page's historical frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,

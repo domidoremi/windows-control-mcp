@@ -509,10 +509,22 @@ impl Runtime {
         let initial_summary = if include_window_summary {
             match collect_lightweight_window_summary(64) {
                 Ok(summary) => summary,
-                Err(error) => return self.windows_provider_failure(
-                    tool, started_at, &error,
-                    "Inspect the window enumeration diagnostics; no observation session was created.",
-                ),
+                Err(mut error) => {
+                    mark_summary_failure(&mut error.payload);
+                    error.payload.insert("sessionStored".into(), json!(false));
+                    error.payload.insert("nativeUiaSubscriptionAttempted".into(), json!(false));
+                    let minimized_after = if include_uia_events {
+                        crate::providers::action_evidence::minimized_state(uia_hash.as_deref())
+                    } else { None };
+                    crate::providers::action_evidence::attach_session(
+                        &mut error.payload, before_session, window::SessionSnapshot::capture(),
+                        minimized_before, minimized_after,
+                    );
+                    return self.windows_provider_failure(
+                        tool, started_at, &error,
+                        "Inspect the window enumeration diagnostics. No observation session was created.",
+                    );
+                }
             }
         } else {
             WindowSummary { windows: Vec::new(), complete: false }
@@ -850,10 +862,7 @@ impl Runtime {
             };
             let curr_windows = match collect_lightweight_window_summary(64) {
                 Ok(summary) => summary,
-                Err(error) => return self.windows_provider_failure(
-                    tool, started_at, &error,
-                    "Window enumeration failed; the cached window summary and frame baseline were not changed.",
-                ),
+                Err(error) => return self.summary_refresh_failure(tool, started_at, error),
             };
             let curr_active = current_active_window_hash();
             let observed_at = Instant::now();
@@ -966,6 +975,16 @@ impl Runtime {
         finish_snapshot(tool, started_at, data, evidence, frame_report, frame_error)
     }
 
+    fn summary_refresh_failure(
+        &self, tool: &ToolDefinition, started_at: i64, mut error: crate::providers::ProviderError,
+    ) -> JsonObject {
+        mark_summary_failure(&mut error.payload);
+        self.windows_provider_failure(
+            tool, started_at, &error,
+            "Window enumeration failed. This read did not update the session or drain events. Retry the refresh.",
+        )
+    }
+
     fn capture_if_session_live(
         &self, session_id: &str, capture: impl FnOnce() -> FrameObservation,
     ) -> Option<FrameObservation> {
@@ -1067,10 +1086,7 @@ impl Runtime {
             }
             let curr_windows = match collect_lightweight_window_summary(64) {
                 Ok(summary) => summary,
-                Err(error) => return self.windows_provider_failure(
-                    tool, started_at, &error,
-                    "Window enumeration failed; the cached summary and event buffer were not changed.",
-                ),
+                Err(error) => return self.summary_refresh_failure(tool, started_at, error),
             };
             let curr_active = current_active_window_hash();
             let observed_at = Instant::now();
@@ -2331,9 +2347,15 @@ fn mark_observation_read_skipped(evidence: &mut JsonObject) {
         "minimizedWakeApplied", "observationCompleted", "dispatched", "verified"] {
         evidence.insert(key.to_string(), json!(false));
     }
-    evidence.insert("route".to_string(), json!("none"));
+    evidence.entry("route".to_string()).or_insert_with(|| json!("none"));
     evidence.insert("observationStatus".to_string(), json!("unavailable"));
     evidence.insert("visualChangeObserved".to_string(), Value::Null);
+}
+
+fn mark_summary_failure(evidence: &mut JsonObject) {
+    mark_observation_read_skipped(evidence);
+    evidence.insert("windowEnumerationAttempted".into(), json!(true));
+    evidence.entry("degradedReason".to_string()).or_insert_with(|| json!("window_enumeration_failed"));
 }
 
 fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
@@ -3764,6 +3786,31 @@ mod tests {
         assert_eq!(summary.windows[0]["geometryComplete"], json!(false));
         assert_eq!(summary.windows[0]["geometryErrors"], json!(["capture_bounds_unavailable"]));
         assert_eq!(summary.windows[0]["geometryCoordinateSpace"], json!("physical_screen"));
+    }
+
+    #[test]
+    fn window_summary_failure_keeps_route_and_reports_skipped_capture_and_event_reads() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for name in ["observe.snapshot", "observe.events"] {
+            let tool = crate::catalog::tool_by_name(name).unwrap();
+            let mut error = crate::providers::ProviderError::unavailable("Enumeration failed");
+            error.payload.insert("route".into(), json!("win32-window-list"));
+            error.payload.insert("enumerationScope".into(), json!("visible_titled_top_level"));
+            let result = runtime.summary_refresh_failure(&tool, now_ms(), error);
+            let result = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["route"], "win32-window-list");
+            assert_eq!(evidence["enumerationScope"], "visible_titled_top_level");
+            assert_eq!(evidence["degradedReason"], "window_enumeration_failed");
+            assert_eq!(evidence["windowEnumerationAttempted"], true);
+            assert_eq!(evidence["captureRoute"], "none");
+            assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+            for key in ["captureAttempted", "minimizedWakeAttempted", "minimizedWakeApplied",
+                "windowRefreshApplied", "nativeEventBufferDrained", "observationCompleted", "dispatched", "verified"] {
+                assert_eq!(evidence[key], false, "{name}/{key}");
+            }
+        }
     }
 
     #[test]
@@ -5924,6 +5971,13 @@ mod tests {
         }
         let start = runtime.run_tool("observe.start", &json!({}));
         assert_eq!(start["error"]["code"], json!("provider_unavailable"));
+        assert_eq!(start["evidence"]["windowEnumerationAttempted"], true);
+        for key in ["nativeUiaSubscriptionAttempted", "sessionStored", "minimizedWakeAttempted", "verified"] {
+            assert_eq!(start["evidence"][key], false, "{key}");
+        }
+        for key in ["foregroundPreserved", "cursorPreserved"] {
+            assert_eq!(start["evidence"].get(key), Some(&Value::Null));
+        }
     }
 
     #[test]
