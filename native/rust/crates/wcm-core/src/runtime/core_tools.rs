@@ -2141,7 +2141,8 @@ fn retain_visual_wait_observation(
         {
             let mut summary = JsonObject::new();
             for key in [
-                "route", "captureRoute", "captureReliable", "wgcFrameTiming", "observationStatus",
+                "route", "captureRoute", "captureReliable", "wgcFrameTiming", "wgcCleanup",
+                "printWindowSourceDimensions", "printWindowResampled", "observationStatus",
                 "matchCount", "occurrence", "score", "minScore", "foregroundPreserved", "cursorPreserved",
             ] {
                 if let Some(value) = previous.get(key) {
@@ -5468,7 +5469,9 @@ mod tests {
         let mut prior = first;
         for (index, status) in ["found", "not_found"].into_iter().enumerate() {
             let summary = json!({
-                "route":"winrt-ocr", "captureRoute":"wgc-d3d11", "observationStatus":status,
+                "route":"winrt-ocr", "captureRoute":"print-window", "observationStatus":status,
+                "wgcCleanup":{"apiAcknowledged":true,"resourceReleaseVerified":false},
+                "printWindowSourceDimensions":{"width":360,"height":220}, "printWindowResampled":true,
                 "foregroundPreserved":true, "cursorPreserved":false, "matchCount":1-index,
             });
             let mut read = summary.as_object().unwrap().clone();
