@@ -540,7 +540,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["screen", "client"],
                         "default": "screen",
-                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates."
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates."
                     },
                     "button": {
                         "type": "string",

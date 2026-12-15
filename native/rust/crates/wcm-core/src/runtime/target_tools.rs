@@ -2128,6 +2128,15 @@ impl<'a> BackgroundAction<'a> {
         target: Option<&JsonObject>,
     ) -> Result<Self, (&'static str, String)> {
         let point = || {
+            if !args.contains_key("x") && !args.contains_key("y")
+                && matches!(target.and_then(|t| t.get("route")).and_then(Value::as_str),
+                    Some("uia" | "ocr" | "image-template"))
+                && args.get("coordSpace").and_then(Value::as_str)
+                    .is_some_and(|space| space.trim().eq_ignore_ascii_case("client"))
+            {
+                return Err(("$.coordSpace",
+                    "Resolved bounds are in screen pixels. Use screen coordinates or provide explicit client x and y.".to_string()));
+            }
             extract_point_from_args_or_target(args, target).ok_or_else(|| {
                 let path = if args.contains_key("x") || args.contains_key("y") {
                     let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
@@ -4312,6 +4321,51 @@ mod tests {
             assert_eq!(result["evidence"]["dispatched"], json!(false));
             assert_eq!(result["evidence"]["dispatchPrimitiveAttempts"], json!(0));
             assert_eq!(result["evidence"]["verified"], json!(false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_client_coordinates_never_reinterpret_resolved_screen_bounds() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for route in ["uia", "ocr", "image-template"] {
+            let target = json!({
+                "route":route, "windowHandleHash":"not-a-window",
+                "bounds":{"left":-300,"top":600,"width":40,"height":20}
+            });
+            runtime.set_target(route, target.as_object().unwrap().clone());
+            for action in ["click", "doubleClick", "rightClick", "longPress", "hover", "drag", "scroll"] {
+                let args = json!({
+                    "action":action, "targetId":route, "executionMode":"background",
+                    "coordSpace":" CLIENT ", "toX":90, "toY":100, "deltaY":-120,
+                    "minimizedStrategy":"background_wake", "verifyVisualChange":true,
+                });
+                let result = runtime.run_tool("action.interact", &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{route} {action}: {result:?}");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], "$.coordSpace");
+                for key in ["minimizedWakeAttempted", "captureAttempted", "dispatched", "verified"] {
+                    assert_eq!(evidence[key], false, "{key}");
+                }
+                assert!(evidence["visualChangeObserved"].is_null());
+            }
+            for (args, expected) in [
+                (json!({}), (-280, 610)),
+                (json!({"coordSpace":"screen"}), (-280, 610)),
+                (json!({"coordSpace":"client", "x":12, "y":34}), (12, 34)),
+            ] {
+                let prepared = BackgroundAction::parse("hover", args.as_object().unwrap(), target.as_object()).unwrap();
+                let BackgroundAction::Hover(x, y) = prepared else { panic!("hover") };
+                assert_eq!((x, y), expected);
+            }
+            for (args, path) in [
+                (json!({"coordSpace":"client", "x":10}), "$.y"),
+                (json!({"coordSpace":"client", "y":20}), "$.x"),
+            ] {
+                let Err((missing, _)) = BackgroundAction::parse("click", args.as_object().unwrap(), target.as_object())
+                    else { panic!("partial client point accepted") };
+                assert_eq!(missing, path);
+            }
         }
     }
 
