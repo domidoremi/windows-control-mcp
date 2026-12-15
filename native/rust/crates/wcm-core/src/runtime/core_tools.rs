@@ -859,8 +859,12 @@ impl Runtime {
             let observed_at = Instant::now();
             let sampled_at = now_ms();
             if let Some(watch_hash) = watch_hash {
-                // Capture and hash before acquiring the runtime state write lock.
-                prepared_frame = Some(prepare_frame_observation(&watch_hash, minimized_strategy, &previous));
+                prepared_frame = self.capture_if_session_live(session_id, || {
+                    prepare_frame_observation(&watch_hash, minimized_strategy, &previous)
+                });
+                if prepared_frame.is_none() {
+                    return self.missing_observation_read(tool, started_at, None);
+                }
             }
             let Some(updated) = self.update_session(session_id, |s| {
                 let (mut emitted, applied) = refresh_window_summary(
@@ -960,6 +964,14 @@ impl Runtime {
         }
         let frame_error = prepared_frame.and_then(|frame| frame.outcome.err());
         finish_snapshot(tool, started_at, data, evidence, frame_report, frame_error)
+    }
+
+    fn capture_if_session_live(
+        &self, session_id: &str, capture: impl FnOnce() -> FrameObservation,
+    ) -> Option<FrameObservation> {
+        // Enumeration can outlive the session. Release the lock before any wake or capture.
+        self.with_live_session(session_id, |_| ())?;
+        Some(capture())
     }
 
     fn missing_observation_read(
@@ -4022,6 +4034,29 @@ mod tests {
             }
         }
         assert!(runtime.state.read().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn incremental_frame_rechecks_session_after_enumeration_before_capture() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for expired in [true, false] {
+            runtime.store_session(session()).unwrap();
+            let previous = runtime.live_session("test").unwrap();
+            if expired {
+                runtime.update_session("test", |s| s.expires_at = now_ms()).unwrap();
+            } else {
+                runtime.delete_session("test").unwrap();
+            }
+            let frame = runtime.capture_if_session_live(&previous.id, || panic!("capture after session loss"));
+            assert!(frame.is_none());
+            assert!(runtime.state.read().unwrap().sessions.is_empty());
+        }
+        runtime.store_session(session()).unwrap();
+        let frame = runtime.capture_if_session_live("test", || {
+            assert!(runtime.state.try_write().is_ok(), "runtime locked during capture");
+            frame_on_route("target", "hash", "wgc-d3d11")
+        });
+        assert_eq!(frame.unwrap().window_hash, "target");
     }
 
     #[test]
