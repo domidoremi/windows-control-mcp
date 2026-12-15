@@ -630,8 +630,7 @@ mod windows_test {
                 return observation;
             }
         };
-        let green_pixels = frame.rgba.as_chunks::<4>().0.iter()
-            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count();
+        let green_pixels = green_marker_pixels(&frame);
         let red_pixels = red_marker_pixels(&frame);
         observation["redPixelCount"] = json!(red_pixels);
         observation["redMarkerObserved"] = json!(red_pixels > 32);
@@ -2093,6 +2092,11 @@ mod windows_test {
             .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80).count()
     }
 
+    fn green_marker_pixels(frame: &wcm_core::providers::vision::DecodedRgba) -> usize {
+        frame.rgba.as_chunks::<4>().0.iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80).count()
+    }
+
     pub(super) fn capture_close_fixture() {
         let started = Instant::now();
         let initial = SessionEndpoint::capture();
@@ -2332,6 +2336,7 @@ mod windows_test {
         readback["expectedMarkerResultVerified"] = Value::Null;
         println!("owned-invoke-capture={readback}");
         assert_eq!(second["ok"], true, "{readback}");
+        let second_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         assert_eq!(
             second["data"]["workerResult"]["visualChangeObserved"],
             json!(true)
@@ -2346,13 +2351,7 @@ mod windows_test {
                 .unwrap(),
         )
         .unwrap();
-        let green = after_frame
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
-            .count();
+        let green = green_marker_pixels(&after_frame);
         readback["expectedMarkerResultVerified"] = json!(red > 32 && green > 32);
         readback["redMarkerPixelsBefore"] = json!(red);
         readback["greenMarkerPixelsAfter"] = json!(green);
@@ -2370,9 +2369,14 @@ mod windows_test {
                 &STANDARD.decode(result["data"]["workerResult"]["pngBase64"].as_str().unwrap()).unwrap(),
             ).unwrap()
         };
+        let stable_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let stable_pixels = decode_frame(&stable);
         let mut stable_frame_comparison = capture_frame_comparison(
             &second, &after_frame, &stable, &stable_pixels,
+        );
+        stable_frame_comparison["fixtureRegions"] = fixture_region_comparison(
+            &second, &after_frame, second_geometry,
+            &stable, &stable_pixels, stable_geometry,
         );
         stable_frame_comparison["fixturePaintAfterPair"] =
             desktop.paint_progress_after_pair(hwnd, fixture_pid);
@@ -2467,35 +2471,30 @@ mod windows_test {
             recovered["data"]["observationStatus"],
             json!("baseline_established")
         );
-        let recovery_frame = wcm_core::providers::vision::decode_png_bytes(
-            &STANDARD
-                .decode(
-                    recovered["data"]["workerResult"]["pngBase64"]
-                        .as_str()
-                        .unwrap(),
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        let recovery_green = recovery_frame
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
-            .count();
+        let recovery_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let recovery_frame = decode_frame(&recovered);
+        let recovery_green = green_marker_pixels(&recovery_frame);
         assert!(recovery_green > 32);
         let recovery_stable = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
+        let recovery_stable_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let recovery_stable_frame = decode_frame(&recovery_stable);
+        let recovery_stable_green = green_marker_pixels(&recovery_stable_frame);
         let mut recovery_frame_comparison = capture_frame_comparison(
             &recovered, &recovery_frame, &recovery_stable, &recovery_stable_frame,
         );
+        recovery_frame_comparison["fixtureRegions"] = fixture_region_comparison(
+            &recovered, &recovery_frame, recovery_geometry,
+            &recovery_stable, &recovery_stable_frame, recovery_stable_geometry,
+        );
+        recovery_frame_comparison["greenMarkerPixelsBefore"] = json!(recovery_green);
+        recovery_frame_comparison["greenMarkerPixelsAfter"] = json!(recovery_stable_green);
         recovery_frame_comparison["fixturePaintAfterPair"] =
             desktop.paint_progress_after_pair(hwnd, fixture_pid);
         println!("owned-recovery-frame-comparison={recovery_frame_comparison}");
+        assert!(recovery_stable_green > 32, "Missing recovery marker: {recovery_frame_comparison}");
         assert_eq!(
             recovery_stable["data"]["visualChangeObserved"],
             recovery_frame_comparison["decodedFrameChanged"],
