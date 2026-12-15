@@ -87,6 +87,32 @@ fn prepare_screenshot_pixels<R: Read>(
     Err(ProviderError::new(code, message, payload))
 }
 
+fn prepare_screenshot_output<R: Read>(
+    payload: JsonObject,
+    before_inline_capture: Option<window::SessionSnapshot>,
+    open: impl FnOnce() -> std::io::Result<R>,
+    sample_after: impl FnOnce() -> window::SessionSnapshot,
+) -> Result<JsonObject, ProviderError> {
+    let mut result = prepare_screenshot_pixels(payload, before_inline_capture.is_some(), MAX_PNG_BYTES, open);
+    if let Some(before) = before_inline_capture {
+        let outer = sample_after().observation_since(before);
+        let payload = match &mut result {
+            Ok(data) => data,
+            Err(error) => &mut error.payload,
+        };
+        // Only the session interval extends through readback. Keep the provider's window samples.
+        let minimized_before = payload.get("windowMinimizedBefore").and_then(Value::as_bool);
+        let minimized_after = payload.get("windowMinimizedAfter").and_then(Value::as_bool);
+        crate::providers::action_evidence::retain_provider_observation(
+            payload, outer, minimized_before, minimized_after,
+        );
+        let provider_safe = payload.get("backgroundSafe") == Some(&json!(true));
+        payload.remove("sessionObservationReason");
+        outer.attach(payload, provider_safe);
+    }
+    result
+}
+
 fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
     let mut evidence = JsonObject::new();
     evidence.insert("provider".to_string(), json!("windows-rust"));
@@ -101,6 +127,7 @@ fn window_capture_evidence(payload: &JsonObject) -> JsonObject {
         "windowState",
         "pngPlaceholder",
         "pngDimensions",
+        "providerObservation",
         "dispatched",
         "verified",
         "visualChangeObserved",
@@ -852,8 +879,9 @@ impl Runtime {
                         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         payload.insert("minimizedWakeApplied".to_string(), json!(false));
                         self.set_last_screenshot_timestamp(now_ms());
-                        let payload = match prepare_screenshot_pixels(
-                            payload, include_pixels, MAX_PNG_BYTES, || File::open(&out_path),
+                        let payload = match prepare_screenshot_output(
+                            payload, include_pixels.then_some(before_session), || File::open(&out_path),
+                            window::SessionSnapshot::capture,
                         ) {
                             Ok(payload) => payload,
                             Err(err) => return self.windows_provider_failure(tool, started_at, &err,
@@ -864,7 +892,7 @@ impl Runtime {
                         ev.insert("route".to_string(), json!("dom"));
                         for key in ["captureCursorRequested", "wgcCursorSettingAcknowledged",
                             "captureReliable", "backgroundSafe", "foregroundPreserved", "cursorPreserved",
-                            "sessionObservationReason", "minimizedStrategy", "minimizedStrategyScope",
+                            "sessionObservationReason", "providerObservation", "minimizedStrategy", "minimizedStrategyScope",
                             "windowStateChanged", "wokeFromMinimized", "minimizedWakeAttempted", "minimizedWakeApplied"]
                             .into_iter().chain(PNG_EVIDENCE_FIELDS).chain(dom::SCREENSHOT_EVIDENCE_FIELDS) {
                             if let Some(value) = payload.get(key) {
@@ -894,6 +922,7 @@ impl Runtime {
             .join("screenshots")
             .join(format!("shot_{}.png", trace_id()));
 
+        let before_inline_capture = include_pixels.then(window::SessionSnapshot::capture);
         match screenshot::screenshot_capture_with_options(
             &window_hash,
             &out_path,
@@ -904,8 +933,8 @@ impl Runtime {
         ) {
             Ok(payload) => {
                 self.set_last_screenshot_timestamp(now_ms());
-                let payload = match prepare_screenshot_pixels(
-                    payload, include_pixels, MAX_PNG_BYTES, || File::open(&out_path),
+                let payload = match prepare_screenshot_output(
+                    payload, before_inline_capture, || File::open(&out_path), window::SessionSnapshot::capture,
                 ) {
                     Ok(payload) => payload,
                     Err(err) => return self.windows_provider_failure(tool, started_at, &err,
@@ -1313,6 +1342,90 @@ mod tests {
             assert_eq!(result["evidence"]["degradedReason"], original["degradedReason"]);
             assert!(!result.contains_key("data"));
         }
+    }
+
+    #[test]
+    fn screenshot_inline_session_records_late_changes_without_losing_read_failures() {
+        let before = window::SessionSnapshot { foreground: Some(11), cursor: Some((3, 5)) };
+        let mut captured = captured_png_payload("print-window");
+        captured.remove("sessionObservationReason");
+        before.observation_since(before).attach(&mut captured, true);
+        let error = prepare_screenshot_output(
+            captured, Some(before), || Ok(LateReadFailure(std::io::Cursor::new(vec![1, 2, 3]))),
+            || window::SessionSnapshot { cursor: Some((4, 5)), ..before },
+        ).unwrap_err();
+        let payload = error.payload;
+        assert_eq!(payload["pngBytesRead"], 3);
+        assert_eq!(payload["pngReadFailureReason"], "inline_png_read_failed");
+        assert_eq!(payload["captureOutputCompleted"], true);
+        assert_eq!(payload["captureOutputDelivered"], false);
+        assert!(!payload.contains_key("pngBase64"));
+        assert_eq!(payload["foregroundPreserved"], true);
+        assert_eq!(payload["cursorPreserved"], false);
+        assert_eq!(payload["backgroundSafe"], false);
+        assert_eq!(payload["providerObservation"]["cursorPreserved"], true);
+        assert_eq!(payload["sessionObservationReason"], "user_session_changed_during_operation");
+        assert_eq!(payload["degradedReason"], "wgc_unavailable_print_window_fallback");
+    }
+
+    #[test]
+    fn screenshot_inline_session_preserves_provider_and_outer_intervals() {
+        let before = window::SessionSnapshot { foreground: Some(11), cursor: Some((3, 5)) };
+        let changed = window::SessionSnapshot { foreground: Some(12), ..before };
+        let missing = window::SessionSnapshot { cursor: None, ..before };
+        for (inner, outer, route_safe) in [
+            (before, changed, true), (changed, before, true),
+            (before, missing, true), (missing, before, true),
+            (before, before, false), (before, before, true),
+        ] {
+            let png = b"abcd";
+            let mut captured = json!({
+                "route":"windows-graphics-capture", "bytes":png.len(),
+                "pngSha256":format!("{:x}", Sha256::digest(png)),
+                "windowMinimizedBefore":true, "windowMinimizedAfter":false,
+                "minimizedWakeApplied":true, "windowStateChanged":true,
+                "dispatched":false, "verified":false, "visualChangeObserved":null,
+            }).as_object().unwrap().clone();
+            let provider = inner.observation_since(before);
+            provider.attach(&mut captured, route_safe);
+            let payload = prepare_screenshot_output(
+                captured, Some(before), || Ok(png.as_slice()), || outer,
+            ).unwrap();
+            let evidence = window_capture_evidence(&payload);
+            assert!(payload["pngBase64"].is_string());
+            assert!(!evidence.contains_key("pngBase64"));
+            for data in [&payload, &evidence] {
+                assert_eq!(data["foregroundPreserved"], json!(outer.observation_since(before).foreground_preserved));
+                assert_eq!(data["cursorPreserved"], json!(outer.observation_since(before).cursor_preserved));
+                assert_eq!(data["backgroundSafe"], route_safe && inner == before && outer == before);
+                assert_eq!(data["windowStateChanged"], true);
+                assert_eq!(data["minimizedWakeApplied"], true);
+                assert_eq!(data["dispatched"], false);
+                assert_eq!(data["verified"], false);
+                assert_eq!(data["visualChangeObserved"], Value::Null);
+                assert_eq!(data.contains_key("sessionObservationReason"), outer != before);
+                assert_eq!(data.contains_key("providerObservation"), inner != outer);
+                if inner != outer {
+                    let prior = &data["providerObservation"];
+                    assert_eq!(prior["cursorPreserved"], json!(provider.cursor_preserved));
+                    assert_eq!(prior["foregroundPreserved"], json!(provider.foreground_preserved));
+                    assert_eq!(prior.get("sessionObservationReason").is_some(), inner != before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_inline_session_skips_metadata_only_output() {
+        let original = captured_png_payload("dom");
+        let data = prepare_screenshot_output::<&[u8]>(
+            original.clone(), None, || panic!("unexpected read"), || panic!("unexpected sample"),
+        ).unwrap();
+        for (key, value) in original {
+            assert_eq!(data[&key], value);
+        }
+        assert_eq!(data["pngReadAttempted"], false);
+        assert!(!data.contains_key("providerObservation"));
     }
 
     struct LateReadFailure(std::io::Cursor<Vec<u8>>);
