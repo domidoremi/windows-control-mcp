@@ -105,6 +105,8 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 
 UIA 対象に対する `action.interact` の `click` は、`button` を省略するか `left` を指定した場合にのみコントロールの既定の操作を呼び出します。`auto` と `semantic` で `right` または `middle` を指定すると `semantic_action_unsupported` を返し、送信もフォールバックも行いません。
 
+Win32 バックグラウンドメッセージと CDP では、`rightClick` の既定値は `right`、ボタンを使うその他のマウス操作の既定値は `left` です。明示した `button` が優先されます。プロバイダーの送信処理が失敗した場合も、予定した `button` が記録されます。送信の有無は `dispatched` で確認します。
+
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
 
 オプションの旧 API `action.scroll` でも UIA プロバイダーの失敗時に要求した `direction`、`amount`、`timeoutMs` を保持します。予定回数と確認済みの回数 `dispatchPrimitiveAcknowledgements` は別々に記録します。
@@ -168,7 +170,7 @@ UIA 対象に対する `action.interact` の `click` は、`button` を省略す
 | `minimizedWakeAttempted`、`minimizedWakeApplied`、`windowStateChanged` | 復元の試行、実際の復元、前後の最小化状態の差をそれぞれ記録します。 |
 | `wakeObservationScope` | 画面の変化、文字、画像の待機中は、それまでの復元の試行を記録します。直近の確認で復元を要求しなかった場合は `latest_wake_preflight`、復元を試みた場合は `latest_recorded_wake_attempt` です。通常の画像取得ではこの値を維持します。 |
 | 画像取得を伴う待機中の `background_wake` | 画面の変化、文字、画像の待機中は、復元直前にウィンドウのスレッドとプロセスを画像取得の対象と照合します。どちらかが変わった場合や取得できない場合は、復元と最背面への移動を省略します。 |
-| `windowStateChangeObserved` | 待機中に復元を確認すると、再び最小化されても `true` になります。最初と最後がともに最小化状態なら `windowStateChanged` は `false`、最後の状態が不明なら `null` です。 |
+| `windowStateChangeObserved` | 復元を確認した場合、または採取中に最小化を確認し、その採取の開始時か終了時に最小化されていなかった場合は、`minimizedWakeApplied` が `false` でも `true` になります。`windowStateChanged` は待機の最初と最後だけを比較し、同じなら `false`、どちらかが不明なら `null` です。 |
 | `postWakeWindowIdentityVerified` | 専用の非入力デスクトップでは、復元直前に元の対象のスレッドとプロセスを照合します。復元前と撮影前には、デスクトップの確認後にセッションの有効期限を再確認します。復元後かつ撮影前の対象確認の結果を撮影記録と `lastOperation` に残します。`null` は確認結果がないことを示します。前面ウィンドウやカーソルの観測値が欠ける場合、安全性は確認できません。 |
 | `wakeZOrderBoundary`、`wakeSettledZOrder` | 前者は最背面への移動直後の位置を記録します。復元後、共有デスクトップと専用デスクトップは 50 ミリ秒待って再確認します。後者は再確認時の `atBottom`、`aboveShell`、`boundary` を記録します。どちらも最背面か、最背面の Shell ウィンドウのすぐ手前にあることが必要です。再び最小化された場合や位置を確認できない場合は画像取得と送信を中止します。専用デスクトップのセッションが期限切れになると撮影を中止します。 |
 | `wakeForegroundPreserved`、`wakeCursorPreserved` | 共有デスクトップでは復元後に前面ウィンドウと物理カーソルの位置を復元前の値と比較します。最初の確認に成功した場合は 50 ミリ秒後に同じ基準で再確認します。いずれかが `false` または `null` なら画像取得とメッセージ送信を中止します。変化の原因や観測間の一時的な変化は判定できません。 |
