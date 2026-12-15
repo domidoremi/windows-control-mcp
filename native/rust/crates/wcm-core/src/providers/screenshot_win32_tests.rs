@@ -2388,8 +2388,58 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     assert_eq!(image.rgba, vec![255; 16]);
     let mut expected = completed_frame_evidence(2, 2, 16, false, true, Some(FrameByteBudget::default()));
     expected.insert("allBlackFrame".to_string(), json!(false));
+    expected.insert("wgcBorderDisabled".into(), json!(true));
+    expected.insert("wgcCursorDisabled".into(), json!(true));
+    expected.insert("d3dDriver".into(), json!("controlled"));
+    expected.insert("wgcRuntimeLifetime".into(), json!("controlled"));
+    expected.insert("wgcCleanup".into(), json!(controlled_wgc_cleanup(false).payload()));
     assert_eq!(outcome.capture_progress, expected);
-    assert_eq!(outcome.wgc_cleanup.unwrap()["apiAcknowledged"], json!(true));
+    assert_eq!(outcome.capture_progress["wgcCleanup"]["apiAcknowledged"], json!(true));
+}
+
+#[test]
+fn png_metadata_failure_preserves_native_frame_diagnostics_without_delivery() {
+    let file = PrintFixturePng(std::env::temp_dir().join(format!(
+        "wcm-metadata-{}.png", crate::result::trace_id(),
+    )));
+    let output = stable_output(&file.0);
+    let bounds = normalize_capture_bounds(0, 0, 2, 2);
+    let budget = FrameByteBudget::default();
+    for fallback in [false, true] {
+        let outcome = if fallback {
+            write_print_window_frame(
+                &output, PrintWindowFrame {
+                    bounds, source_dimensions: (4, 4), rgba: vec![255; 16], all_black: false, worker: None,
+                }, false, Some("WGC unavailable".into()), controlled_wgc_cleanup(false).payload(), budget,
+            )
+        } else {
+            capture_window_background_from_wgc_result(
+                synthetic_target(), bounds, &output, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false), budget,
+            )
+        }.unwrap();
+        let success = read_png_metadata(&file.0, outcome.capture_progress.clone()).unwrap();
+        assert_eq!(success["captureOutputDelivered"], true);
+        assert_eq!(success["bytes"], fs::metadata(&file.0).unwrap().len());
+        let error = read_png_metadata(&file.0.join("missing"), outcome.capture_progress).unwrap_err();
+        assert_eq!(error.code, "provider_unavailable");
+        let receipt = error.payload;
+        assert_eq!(receipt["captureStage"], "output_metadata");
+        assert_eq!(receipt["captureOutputCompleted"], true);
+        assert_eq!(receipt["captureOutputDelivered"], false);
+        assert_eq!(receipt["captureFrameReadbackCompleted"], true);
+        assert_eq!(receipt["wgcCleanup"]["apiAcknowledged"], true);
+        assert!(!receipt.contains_key("bytes"));
+        if fallback {
+            assert_eq!(receipt["wgcError"], "WGC unavailable");
+            assert_eq!(receipt["printWindowResampled"], true);
+            assert_eq!(receipt["printWindowSourceDimensions"], json!({"width":4,"height":4}));
+        } else {
+            assert_eq!(receipt["wgcRuntimeLifetime"], "controlled");
+            assert_eq!(receipt["d3dDriver"], "controlled");
+            assert_eq!(receipt["wgcBorderDisabled"], true);
+            assert_eq!(receipt["wgcCursorDisabled"], true);
+        }
+    }
 }
 
 #[test]
@@ -2451,6 +2501,11 @@ fn completed_native_frames_retain_readback_when_png_output_write_fails() {
         );
         assert_eq!(error.payload["wgcCleanup"]["apiAcknowledged"], json!(true));
         assert_eq!(error.payload["wgcCleanup"]["resourceReleaseVerified"], json!(false));
+        if !fallback {
+            assert_eq!(error.payload["d3dDriver"], "controlled");
+            assert_eq!(error.payload["wgcBorderDisabled"], true);
+            assert_eq!(error.payload["wgcCursorDisabled"], true);
+        }
         if fallback {
             assert_eq!(error.payload["wgcError"], json!(wgc_error));
             assert_eq!(error.payload["printWindowFrameProduced"], json!(true));
@@ -2576,11 +2631,6 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
                 "width": outer.right - outer.left, "height": outer.bottom - outer.top,
             }),
         );
-        attach_print_window_source_dimensions(
-            &mut evidence,
-            outcome.print_window_source_dimensions.unwrap(),
-            (outcome.width, outcome.height),
-        );
         record_print_session(before, &mut evidence);
         assert_print_worker_completed(&evidence);
         assert_eq!(outcome.route, "print-window");
@@ -2596,10 +2646,7 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         );
         assert_eq!(evidence["captureFrameByteCount"], json!(image.rgba.len()));
         assert_eq!(image.rgba.len(), image.width as usize * image.height as usize * 4);
-        assert_eq!(
-            outcome.wgc_error.as_deref(),
-            Some("controlled WGC unavailable")
-        );
+        assert_eq!(evidence["wgcError"], "controlled WGC unavailable");
         assert_eq!(
             (image.width, image.height),
             (

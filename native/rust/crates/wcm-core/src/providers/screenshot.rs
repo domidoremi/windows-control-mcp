@@ -325,13 +325,6 @@ mod imp {
         warning: Option<&'static str>,
         degraded_reason: Option<&'static str>,
         intrusive_fallback_required: bool,
-        border_disabled: Option<bool>,
-        cursor_disabled: Option<bool>,
-        d3d_driver: Option<&'static str>,
-        wgc_error: Option<String>,
-        wgc_runtime_lifetime: Option<&'static str>,
-        wgc_cleanup: Option<JsonObject>,
-        print_window_source_dimensions: Option<(u32, u32)>,
         capture_progress: JsonObject,
     }
 
@@ -1269,6 +1262,11 @@ mod imp {
                             Some(frame_budget),
                         );
                         progress.insert("allBlackFrame".to_string(), json!(all_black));
+                        progress.insert("wgcBorderDisabled".into(), json!(frame.border_disabled));
+                        progress.insert("wgcCursorDisabled".into(), json!(frame.cursor_disabled));
+                        progress.insert("d3dDriver".into(), json!(frame.driver_kind));
+                        progress.insert("wgcRuntimeLifetime".into(), json!(frame.runtime_lifetime));
+                        progress.insert("wgcCleanup".into(), json!(wgc_cleanup));
                         progress
                     };
                     let png_sha256 = output.write(frame.width, frame.height, &frame.rgba)
@@ -1276,8 +1274,6 @@ mod imp {
                             err.payload.extend(frame_evidence(false));
                             err.payload.insert("route".to_string(), json!("wgc-d3d11"));
                             err.payload.insert("captureRoute".to_string(), json!("wgc-d3d11"));
-                            err.payload.insert("wgcRuntimeLifetime".to_string(), json!(frame.runtime_lifetime));
-                            err.payload.insert("wgcCleanup".to_string(), json!(wgc_cleanup));
                             err
                         })?;
                     return Ok(CaptureOutcome {
@@ -1293,13 +1289,6 @@ mod imp {
                         warning: all_black.then_some("blank_or_black_frame_detected"),
                         degraded_reason: all_black.then_some("wgc_black_frame"),
                         intrusive_fallback_required: false,
-                        border_disabled: Some(frame.border_disabled),
-                        cursor_disabled: Some(frame.cursor_disabled),
-                        d3d_driver: Some(frame.driver_kind),
-                        wgc_error: None,
-                        wgc_runtime_lifetime: Some(frame.runtime_lifetime),
-                        wgc_cleanup: Some(wgc_cleanup),
-                        print_window_source_dimensions: None,
                         capture_progress: frame_evidence(true),
                     });
                 }
@@ -1361,6 +1350,14 @@ mod imp {
         } else {
             "wgc_unavailable_used_print_window"
         };
+        let mut capture_progress = print_window_frame_evidence(&frame, true, frame_budget);
+        attach_print_window_source_dimensions(
+            &mut capture_progress, frame.source_dimensions, (frame.bounds.width, frame.bounds.height),
+        );
+        capture_progress.insert("wgcCleanup".into(), serde_json::Value::Object(wgc_cleanup));
+        if let Some(message) = wgc_error {
+            capture_progress.insert("wgcError".into(), serde_json::Value::String(message));
+        }
         Ok(CaptureOutcome {
             png_sha256,
             route: "print-window",
@@ -1374,14 +1371,7 @@ mod imp {
             warning: Some(if frame.all_black { "blank_or_black_frame_detected" } else { degraded }),
             degraded_reason: Some(degraded),
             intrusive_fallback_required: frame.all_black,
-            border_disabled: None,
-            cursor_disabled: None,
-            d3d_driver: None,
-            wgc_error,
-            wgc_runtime_lifetime: None,
-            wgc_cleanup: Some(wgc_cleanup),
-            print_window_source_dimensions: Some(frame.source_dimensions),
-            capture_progress: print_window_frame_evidence(&frame, true, frame_budget),
+            capture_progress,
         })
     }
 
@@ -1540,6 +1530,23 @@ mod imp {
         progress.insert("pngDimensions".to_string(), json!({ "width": width, "height": height }));
     }
 
+    fn read_png_metadata(path: &Path, mut progress: JsonObject) -> Result<JsonObject, ProviderError> {
+        progress.insert("captureOutputCompleted".into(), json!(true));
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                progress.insert("bytes".into(), json!(metadata.len()));
+                Ok(progress)
+            }
+            Err(err) => {
+                let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
+                progress.insert("captureStage".into(), json!("output_metadata"));
+                progress.insert("captureOutputDelivered".into(), json!(false));
+                error.payload.extend(progress);
+                Err(error)
+            }
+        }
+    }
+
     fn file_window_state(minimized: bool, visible: bool) -> &'static str {
         match (minimized, visible) {
             (true, _) => "minimized",
@@ -1600,13 +1607,6 @@ mod imp {
         let mut capture_left = bounds.left;
         let mut capture_top = bounds.top;
 
-        let mut border_disabled: Option<bool> = None;
-        let mut cursor_disabled: Option<bool> = None;
-        let mut d3d_driver: Option<&'static str> = None;
-        let mut wgc_error: Option<String> = None;
-        let mut wgc_runtime_lifetime: Option<&'static str> = None;
-        let mut wgc_cleanup = None;
-        let mut print_window_source_dimensions = None;
         let mut capture_progress = JsonObject::new();
         mark_capture_not_attempted(&mut capture_progress);
 
@@ -1655,13 +1655,6 @@ mod imp {
                 options.capture_cursor,
                 output,
             ).map_err(retain_state)?;
-            border_disabled = outcome.border_disabled;
-            cursor_disabled = outcome.cursor_disabled;
-            d3d_driver = outcome.d3d_driver;
-            wgc_error = outcome.wgc_error;
-            wgc_runtime_lifetime = outcome.wgc_runtime_lifetime;
-            wgc_cleanup = outcome.wgc_cleanup;
-            print_window_source_dimensions = outcome.print_window_source_dimensions;
             capture_progress = outcome.capture_progress;
             capture_left = outcome.left;
             capture_top = outcome.top;
@@ -1681,37 +1674,17 @@ mod imp {
 
         record_png_output(&mut capture_progress, cap_w, cap_h);
         capture_progress.insert("windowState".to_string(), json!(window_state));
-        let bytes = fs::metadata(output.path)
-            .map_err(|err| {
-                let mut error = ProviderError::unavailable(format!("Read captured PNG metadata failed: {err}"));
-                error.payload.extend(capture_progress.clone());
-                error.payload.insert("route".to_string(), json!(route));
-                error.payload.insert("captureRoute".to_string(), json!(route));
-                error.payload.insert("captureStage".to_string(), json!("output_metadata"));
-                error.payload.insert("captureMethod".to_string(), json!(capture_method));
-                if let Some(reason) = degraded_reason {
-                    error.payload.insert("degradedReason".to_string(), json!(reason));
-                }
-                error.payload.insert("captureOutputCompleted".to_string(), json!(true));
-                error.payload.insert("captureOutputDelivered".to_string(), json!(false));
-                if let Some(cleanup) = &wgc_cleanup {
-                    error.payload.insert("wgcCleanup".to_string(), json!(cleanup));
-                }
-                if let Some(message) = &wgc_error {
-                    error.payload.insert("wgcError".to_string(), json!(message));
-                }
-                error
-            })?.len();
-        let mut out = JsonObject::new();
-        out.extend(capture_progress);
+        capture_progress.insert("route".to_string(), json!(route));
+        capture_progress.insert("captureRoute".to_string(), json!(route));
+        capture_progress.insert("captureMethod".to_string(), json!(capture_method));
+        if let Some(reason) = degraded_reason {
+            capture_progress.insert("degradedReason".to_string(), json!(reason));
+        }
+        let mut out = read_png_metadata(output.path, capture_progress)?;
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
-        out.insert("route".to_string(), json!(route));
-        out.insert("captureRoute".to_string(), json!(route));
-        out.insert("captureOutputCompleted".to_string(), json!(true));
         out.insert("path".to_string(), json!(output.path.display().to_string()));
-        out.insert("bytes".to_string(), json!(bytes));
         out.insert("pngSha256".into(), json!(png_sha256));
         out.insert("width".to_string(), json!(cap_w));
         out.insert("height".to_string(), json!(cap_h));
@@ -1724,31 +1697,6 @@ mod imp {
         if let Some(warn) = warning {
             out.insert("captureWarning".to_string(), json!(warn));
         }
-        if let Some(reason) = degraded_reason {
-            out.insert("degradedReason".to_string(), json!(reason));
-        }
-        if let Some(disabled) = border_disabled {
-            out.insert("wgcBorderDisabled".to_string(), json!(disabled));
-        }
-        if let Some(disabled) = cursor_disabled {
-            out.insert("wgcCursorDisabled".to_string(), json!(disabled));
-        }
-        if let Some(driver) = d3d_driver {
-            out.insert("d3dDriver".to_string(), json!(driver));
-        }
-        if let Some(err) = wgc_error {
-            out.insert("wgcError".to_string(), json!(err));
-        }
-        if let Some(lifetime) = wgc_runtime_lifetime {
-            out.insert("wgcRuntimeLifetime".to_string(), json!(lifetime));
-        }
-        if let Some(cleanup) = wgc_cleanup {
-            out.insert("wgcCleanup".to_string(), json!(cleanup));
-        }
-        if let Some(source) = print_window_source_dimensions {
-            attach_print_window_source_dimensions(&mut out, source, (cap_w, cap_h));
-        }
-        out.insert("captureMethod".to_string(), json!(capture_method));
         out.insert("captureReliable".to_string(), json!(capture_reliable));
         out.insert("backgroundSafe".to_string(), json!(background_safe));
         out.insert("windowStateChanged".to_string(), json!(minimized_wake_applied));
