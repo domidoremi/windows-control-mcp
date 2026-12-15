@@ -101,6 +101,8 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | ブラウザー | ループバックの CDP 接続先を設定して DOM 要素を指定します。ページの識別情報と操作後の状態を確認します。 |
 | 独自描画のアプリやゲーム | WinRT OCR または PNG テンプレートで対象を探します。アプリと操作の組み合わせを検証した場合だけ `executionMode="background"` でウィンドウメッセージを送ります。信頼できない場合は停止し、専用 API や隔離デスクトップを検討します。 |
 
+`action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
+
 `SendInput` は現在のセッションに影響します。システム入力には `intrusive` 経路の明示的な許可が必要です。`intrusiveFallbackRequired` が返った場合は失敗の原因を確認し、自動的な権限拡大や再実行を避けます。
 
 ## 結果の読み方
@@ -179,6 +181,8 @@ UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機�
 ### 条件の成立を待つ
 
 `observe.waitFor` で文字、テンプレート、UIA 要素、ウィンドウに関する条件を待ちます。継続的な観測では `observe.start` でセッションを開始し、`observe.snapshot` で更新、`observe.events` で差分を取得し、最後に `observe.stop` を呼びます。`includeUiaEvents=true` で対象を購読した場合も通知後に状態を読み取ります。
+
+`observe.events` は現在のページに含まれる過去のフレーム観測値を `evidence.frameReceipts` に返します。最上位の前面ウィンドウとカーソルの観測値は今回の読み取りに対応します。WGC の解放処理が失敗した場合、`summary` は `wgcCleanup` に `errorsCount` を保持し、`standard` は各リソース名と HRESULT を保持します。
 
 <details>
 <summary>待機条件、タイムアウト、後処理</summary>
@@ -266,6 +270,8 @@ MCP サーバーと隔離ワーカーは要求ループの正常終了時とエ�
 構造化されたキャプチャ応答の検証に失敗した場合、失敗したステップは抽出済みの `detail.capture` と `detail.validationError` を保持し、別の `.session` ステップを記録します。送信確認後に 2 枚目のフレームを比較できない場合は `dispatched=true`、`visualChangeObserved=null`、`expectedResultVerified=false` を保持します。
 
 視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストはセッション ID の取得時点から起動失敗時の終了処理を有効にします。起動失敗の記録にはセッション ID、ウィンドウタイトル、画素を含めません。スタックが巻き戻されると、制御側で開いたデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
+
+隔離テストの起動失敗記録には `requestExecutionStarted` と `requestExpiredBeforeExecution` を保持します。メモリ不足で作成を拒否した場合は利用可能な物理メモリ `availablePhysicalBytes`（バイト）と予算 `memoryLimitMiB`（MiB）も記録します。欠落した値は `null` のままです。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 

@@ -101,6 +101,8 @@ When saving a window screenshot, the tool checks the window handle, thread and p
 | Browser | Configure a loopback CDP endpoint for DOM targets. Check the page identity and its state after the action. |
 | Custom UI or game | Locate text with WinRT OCR or match a PNG template. Use `executionMode="background"` for window messages only with tested app and action combinations. If unreliable, stop and evaluate an app API or an isolated desktop. |
 
+For UIA scroll, `action.interact` accepts a single nonzero axis. The sign of `deltaX` or `deltaY` selects the direction. `amount` is the planned count of three small steps. Provider failures retain the deltas, `direction`, `amount` and `timeoutMs`. Check `dispatchPrimitiveAcknowledgements` for acknowledged calls. A percentage change alone cannot verify completion or exact distance.
+
 `SendInput` can affect your current session. System input requires explicit authorization for the `intrusive` route. On `intrusiveFallbackRequired`, inspect the failure before proceeding. Avoid automatic escalation or replay.
 
 ## Interpret results
@@ -179,6 +181,8 @@ A single screenshot reports `dispatched=false`, `visualChangeObserved=null`, and
 ### Wait for a condition
 
 Use `observe.waitFor` for text, template, UIA or window conditions. For repeated checks, create a session with `observe.start`, refresh with `observe.snapshot`, read changes with `observe.events` and call `observe.stop` when done. With `includeUiaEvents=true`, subscribe to a specific window and recheck the state after each signal.
+
+`observe.events` returns historical frame observations for the current page in `evidence.frameReceipts`. Top-level foreground and cursor samples cover the read. For failed WGC cleanup, `summary` reports `errorsCount` under `wgcCleanup`. `standard` retains each resource and HRESULT.
 
 <details>
 <summary>Wait conditions, timeouts and cleanup</summary>
@@ -266,6 +270,8 @@ If process exit or I/O thread release remains unconfirmed after shutdown, `mcp.s
 If a structured screenshot response fails validation, the failed step keeps filtered `detail.capture`, `detail.validationError` and a separate `.session` step. If the second frame cannot be compared after confirmed dispatch, `dispatched=true`, `visualChangeObserved=null` and `expectedResultVerified=false`.
 
 The visual wait fixture records `fixtureCommand.stage`, `sent` and `executionAcknowledged`. A timeout or a disconnected reply after sending leaves acknowledgment `null`. When execution is unconfirmed, `visual_wait_failure` records the wait and capture observations. Acknowledgment alone cannot verify the expected result. The owned-worker acceptance fixture guards setup from the moment it receives a session ID. Setup failure receipts omit session IDs, window titles and pixels. On stack unwinding it releases any controller desktop handle before attempting session close and marks `owned-session-close` with `fixtureUnwinding=true`. Only a failed close with matching session and `cleanupPending=true` permits one `cleanup_retry`. The initial failure remains recorded.
+
+Owned setup failure receipts keep `requestExecutionStarted` and `requestExpiredBeforeExecution`. Memory admission failures also report `availablePhysicalBytes` in bytes and `memoryLimitMiB` in MiB. Missing values remain `null`.
 
 The fixture checks the foreground window and cursor at both ends of each screenshot, UIA lookup and click. Each `.session` step requires `foregroundPreserved`, `cursorPreserved` and `backgroundSafe` to be true in `data`, `evidence` and any `providerObservation`. A failed check before the click skips input. A later failure fails the suite and preserves the independent button and image results. These samples cannot rule out brief changes between checks (`strictSessionAcceptancePerformed=false`).
 
