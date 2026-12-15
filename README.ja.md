@@ -249,6 +249,10 @@ UIA 検索の制限時間は 1 回につき 50 ミリ秒です。検索は幅優
 
 `.session` は欠落した項目を `missingEndpointFields` に、返された値が真でない項目を `unconfirmedEndpointFields` に記録します。どちらかが空でなければ検証は失敗します。`evidence` だけを返す失敗応答には `data` の観測値がありません。欠落だけでは前面ウィンドウやカーソルが変化したと判断できません。
 
+構造化されたキャプチャ応答の検証に失敗した場合、失敗したステップは抽出済みの `detail.capture` と `detail.validationError` を保持し、別の `.session` ステップを記録します。送信確認後に 2 枚目のフレームを比較できない場合は `dispatched=true`、`visualChangeObserved=null`、`expectedResultVerified=false` を保持します。
+
+視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストの準備後にスタックが巻き戻されると、制御側のデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
+
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 
 `win32.failure` の `failureStage` は失敗した手順を示します。クリック要求を開始する前は `clickRequestAttempted` と `dispatched` がともに `false` です。開始後は応答の両方の欄で真偽値が一致した場合に限り `dispatched` が確定し、それ以外は `null` です。応答がない場合はすぐに再試行しないでください。2 枚の画像を比較できない場合、`visualChangeObserved` は `null` です。画像が変わっただけでは `expectedResultVerified` は `false` のままです。
