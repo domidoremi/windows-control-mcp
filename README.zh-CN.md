@@ -204,7 +204,7 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 `observe.start` 的 `ttlMs` 从首次列出窗口前开始计时。注册 UIA 或保存会话时发现已过期，会返回 `timeout` 和 `sessionStored=false`。`registrationOutcomeUnconfirmed=true` 表示没有收到注册结果。重试前请查看 `nativeUiaEvents` 中的清理记录。取消回调后，系统可能仍在移除监听器。
 
-注册明确失败且没有待移除的监听器时，`registrationState` 保持 `failed`，`pendingHandlerCount` 为零。注册结果未确认或仍有待移除的监听器时，仍需请求清理。
+首次尝试挂接监听器之前注册失败时，已排队的关闭请求也会保留 `registrationState` 为 `failed`。`pendingHandlerCount` 和 `cleanupAttempts` 均为零。注册结果未确认时仍需请求清理。尝试挂接后，移除全部确认时返回 `closed`，仍有待移除的监听器时返回 `cleanup_failed`。
 
 列出窗口失败时，`windowEnumerationAttempted=true` 表示已尝试读取窗口列表。`observe.start` 不会创建会话或订阅 UIA。`observe.snapshot` 和 `observe.events` 不会更新缓存、取走事件、唤醒窗口或截图。`captureRoute=none` 表示没有开始截图。
 
@@ -262,7 +262,7 @@ MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引�
 
 结构化截图响应校验失败时，失败步骤保留经过筛选的 `detail.capture` 和 `detail.validationError`，并单独记录 `.session` 步骤。确认派发后若无法比较第二帧，保留 `dispatched=true`、`visualChangeObserved=null` 和 `expectedResultVerified=false`。
 
-视觉等待夹具记录 `fixtureCommand.stage`、`sent` 和 `executionAcknowledged`。发送后应答超时或断开时，执行确认值为 `null`。执行未确认时，`visual_wait_failure` 记录等待和捕获观测。仅收到执行确认无法验证预期结果。隔离验收夹具建立后若发生栈展开，先释放控制端桌面句柄，再尝试关闭会话，`owned-session-close` 标记 `fixtureUnwinding=true`。仅当关闭失败、会话匹配且 `cleanupPending=true` 时允许一次 `cleanup_retry`，保留首次失败。
+视觉等待夹具记录 `fixtureCommand.stage`、`sent` 和 `executionAcknowledged`。发送后应答超时或断开时，执行确认值为 `null`。执行未确认时，`visual_wait_failure` 记录等待和捕获观测。仅收到执行确认无法验证预期结果。隔离验收夹具从取得会话 ID 开始保护启动过程。启动失败回执省略会话 ID、窗口标题和像素。栈展开时先释放已打开的控制端桌面句柄，再尝试关闭会话，`owned-session-close` 标记 `fixtureUnwinding=true`。仅当关闭失败、会话匹配且 `cleanupPending=true` 时允许一次 `cleanup_retry`，保留首次失败。
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 

@@ -204,7 +204,7 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 `observe.start` の有効期間 `ttlMs` は最初のウィンドウ一覧を取得する前から数えます。UIA の登録中やセッションの保存時に期限が切れると `timeout` と `sessionStored=false` を返します。`registrationOutcomeUnconfirmed=true` は登録結果の応答が届いていないことを示します。再試行する前に `nativeUiaEvents` で解除状況を確認してください。コールバックの停止後も Windows がハンドラーを削除中の場合があります。
 
-登録の失敗が確定し、解除待ちのハンドラーがない場合、`registrationState` は `failed` のままで `pendingHandlerCount` はゼロです。登録結果が未確認の場合や解除待ちのハンドラーがある場合は引き続き解除を要求します。
+最初のハンドラー追加を試みる前に登録が失敗した場合、キュー内の終了要求を後で処理しても `registrationState` は `failed` のままです。`pendingHandlerCount` と `cleanupAttempts` はゼロです。登録結果が未確認の場合は引き続き解除を要求します。追加を試みた後は、全件の解除を確認すると `closed`、未解除のハンドラーが残ると `cleanup_failed` を返します。
 
 ウィンドウ一覧の取得に失敗した場合、`windowEnumerationAttempted=true` は取得を試みたことを示します。`observe.start` はセッションの作成も UIA の購読も行いません。`observe.snapshot` と `observe.events` はキャッシュの更新、イベントの取り出し、ウィンドウの復元、画像取得を省きます。`captureRoute=none` は画像取得が始まっていないことを示します。
 
@@ -262,7 +262,7 @@ MCP サーバーと隔離ワーカーは要求ループの正常終了時とエ�
 
 構造化されたキャプチャ応答の検証に失敗した場合、失敗したステップは抽出済みの `detail.capture` と `detail.validationError` を保持し、別の `.session` ステップを記録します。送信確認後に 2 枚目のフレームを比較できない場合は `dispatched=true`、`visualChangeObserved=null`、`expectedResultVerified=false` を保持します。
 
-視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストの準備後にスタックが巻き戻されると、制御側のデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
+視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストはセッション ID の取得時点から起動失敗時の終了処理を有効にします。起動失敗の記録にはセッション ID、ウィンドウタイトル、画素を含めません。スタックが巻き戻されると、制御側で開いたデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 
