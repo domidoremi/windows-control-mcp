@@ -121,11 +121,34 @@ struct StderrObservation {
     read_error: Option<String>,
 }
 
+#[derive(Default)]
+struct WorkerThread {
+    handle: Option<thread::JoinHandle<()>>,
+    panicked: Option<bool>,
+}
+
+impl WorkerThread {
+    // A later close can finish releasing resources without losing a prior join failure.
+    fn join_until(&mut self, deadline: Instant) -> bool {
+        while self.handle.as_ref().is_some_and(|handle| !handle.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let Some(handle) = self.handle.take_if(|handle| handle.is_finished()) else {
+            return false;
+        };
+        let panicked = handle.join().is_err();
+        self.panicked = Some(panicked);
+        panicked
+    }
+}
+
 pub(super) struct ControlWorker {
     child: Child,
     sender: Option<mpsc::SyncSender<IoCommand>>,
-    io_thread: Option<thread::JoinHandle<()>>,
-    stderr_thread: Option<thread::JoinHandle<()>>,
+    io_thread: WorkerThread,
+    stderr_thread: WorkerThread,
     stderr: Arc<Mutex<StderrObservation>>,
     ready: bool,
     failed: bool,
@@ -166,8 +189,8 @@ impl ControlWorker {
         let mut worker = Self {
             child,
             sender: None,
-            io_thread: None,
-            stderr_thread: None,
+            io_thread: WorkerThread::default(),
+            stderr_thread: WorkerThread::default(),
             stderr: Arc::new(Mutex::new(StderrObservation::default())),
             ready: false,
             failed: false,
@@ -238,14 +261,7 @@ impl ControlWorker {
                 data.entry("workerInitializationVerified".to_string()).or_insert(Value::Null);
                 data.insert("backgroundSafe".into(), json!(false));
                 data.insert("partialDispatchPossible".to_string(), json!(true));
-                let cleanup = worker.stop_inner(true);
-                data.insert("workerCleanup".to_string(), json!(cleanup.as_ref().ok()));
-                if let Err(cleanup) = cleanup {
-                    data.insert(
-                        "workerCleanupFailure".to_string(),
-                        json!(error_detail(&cleanup)),
-                    );
-                }
+                worker.stop_after_failure(&mut data);
                 data.extend(worker.summary());
                 Err(ProviderError::new(err.code, err.message, data))
             }
@@ -279,7 +295,7 @@ impl ControlWorker {
             .take()
             .ok_or_else(|| ProviderError::unavailable("Worker stderr is unavailable."))?;
         let stderr_state = Arc::clone(&self.stderr);
-        self.stderr_thread = Some(
+        self.stderr_thread.handle = Some(
             thread::Builder::new()
                 .name("wcm-owned-worker-stderr".to_string())
                 .stack_size(256 * 1024)
@@ -313,7 +329,7 @@ impl ControlWorker {
                 })?,
         );
         let (sender, receive) = mpsc::sync_channel::<IoCommand>(1);
-        self.io_thread = Some(
+        self.io_thread.handle = Some(
             thread::Builder::new()
                 .name("wcm-owned-worker-io".to_string())
                 .stack_size(1024 * 1024)
@@ -431,15 +447,7 @@ impl ControlWorker {
                 }
                 self.failed = true;
                 self.ready = false;
-                let cleanup = self.stop_inner(true);
-                err.payload
-                    .insert("workerCleanup".to_string(), json!(cleanup.as_ref().ok()));
-                if let Err(cleanup) = cleanup {
-                    err.payload.insert(
-                        "workerCleanupFailure".to_string(),
-                        json!(error_detail(&cleanup)),
-                    );
-                }
+                self.stop_after_failure(&mut err.payload);
                 err.payload.extend(self.summary());
                 err.payload.insert("workerFailed".to_string(), json!(true));
                 Err(err)
@@ -493,26 +501,45 @@ impl ControlWorker {
         self.stop_inner(false)
     }
 
+    fn stop_after_failure(&mut self, data: &mut JsonObject) {
+        let cleanup = self.stop_inner(true).unwrap_or_else(|err| {
+            data.insert("workerCleanupFailure".into(), json!(error_detail(&err)));
+            err.payload
+        });
+        data.insert("workerCleanup".into(), Value::Object(cleanup));
+    }
+
+    fn record_thread_cleanup(&self, data: &mut JsonObject) {
+        let request_released = self.io_thread.handle.is_none();
+        let stderr_released = self.stderr_thread.handle.is_none();
+        data.insert("workerRequestThreadReleased".into(), json!(request_released));
+        data.insert("workerStderrThreadReleased".into(), json!(stderr_released));
+        data.insert("workerRequestThreadPanicked".into(), json!(self.io_thread.panicked));
+        data.insert("workerStderrThreadPanicked".into(), json!(self.stderr_thread.panicked));
+        data.insert("workerIoReleased".into(), json!(request_released && stderr_released));
+    }
+
     fn stop_inner(&mut self, force: bool) -> Result<JsonObject, ProviderError> {
         self.ready = false;
         self.sender.take();
         self.child.stdin.take();
         let mut data = self.summary();
         data.insert("workerStopAttempted".to_string(), json!(true));
+        data.insert("workerExitObserved".into(), json!(false));
+        self.record_thread_cleanup(&mut data);
         let graceful_deadline = Instant::now()
             + if force {
                 Duration::ZERO
             } else {
                 Duration::from_millis(250)
             };
-        let mut status = self.child.try_wait().map_err(|err| {
-            ProviderError::unavailable(format!("Worker exit query failed: {err}"))
-        })?;
+        let query_error = |err| ProviderError::new(
+            "provider_unavailable", format!("Worker exit query failed: {err}"), data.clone(),
+        );
+        let mut status = self.child.try_wait().map_err(query_error)?;
         while status.is_none() && Instant::now() < graceful_deadline {
             thread::sleep(Duration::from_millis(10));
-            status = self.child.try_wait().map_err(|err| {
-                ProviderError::unavailable(format!("Worker exit query failed: {err}"))
-            })?;
+            status = self.child.try_wait().map_err(query_error)?;
         }
         if status.is_none() {
             // Child::kill uses the retained process handle, not a reopened PID.
@@ -565,27 +592,22 @@ impl ControlWorker {
             "workerExitCode".to_string(),
             json!(status.and_then(|status| status.code())),
         );
-        for handle in [&mut self.io_thread, &mut self.stderr_thread] {
-            while handle.as_ref().is_some_and(|thread| !thread.is_finished())
-                && Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if handle.as_ref().is_some_and(thread::JoinHandle::is_finished)
-                && let Some(thread) = handle.take()
-            {
-                let _ = thread.join();
-            }
-        }
+        let request_panicked = self.io_thread.join_until(deadline);
+        let stderr_panicked = self.stderr_thread.join_until(deadline);
+        self.failed |= request_panicked || stderr_panicked;
         data.extend(self.summary());
-        data.insert(
-            "workerIoReleased".to_string(),
-            json!(self.io_thread.is_none() && self.stderr_thread.is_none()),
-        );
-        if status.is_none() || self.io_thread.is_some() || self.stderr_thread.is_some() {
+        self.record_thread_cleanup(&mut data);
+        if status.is_none() || self.io_thread.handle.is_some() || self.stderr_thread.handle.is_some() {
             return Err(ProviderError::new(
                 "timeout",
                 "Worker cleanup is not yet independently observed.",
+                data,
+            ));
+        }
+        if request_panicked || stderr_panicked {
+            return Err(ProviderError::new(
+                "provider_unavailable",
+                "A worker I/O thread panicked during cleanup.",
                 data,
             ));
         }
@@ -596,8 +618,8 @@ impl ControlWorker {
 impl Drop for ControlWorker {
     fn drop(&mut self) {
         // A completed stop already observed the exit and joined both readers.
-        if self.io_thread.is_some()
-            || self.stderr_thread.is_some()
+        if self.io_thread.handle.is_some()
+            || self.stderr_thread.handle.is_some()
             || !matches!(self.child.try_wait(), Ok(Some(_)))
         {
             let _ = self.stop();
@@ -3598,10 +3620,10 @@ mod tests {
         let (ready, received) = mpsc::sync_channel(1);
         let (finished, wait_result) = mpsc::sync_channel(1);
         let worker = native.worker.as_mut().unwrap();
-        assert!(worker.io_thread.is_none());
+        assert!(worker.io_thread.handle.is_none());
         // A task-owned stand-in for I/O held by an owned process. Its retained
         // process handle outlives the helper; no desktop or input is switched.
-        worker.io_thread = Some(thread::spawn(move || {
+        worker.io_thread.handle = Some(thread::spawn(move || {
             ready.send(()).unwrap();
             let outcome = unsafe { WaitForSingleObject(HANDLE(process_raw as *mut _), 5000) };
             let _ = finished.send(outcome.0);
@@ -3644,6 +3666,15 @@ mod tests {
 
     #[test]
     fn owned_job_cleanup_continues_after_worker_io_release_timeout() {
+        verify_worker_thread_timeout(false);
+    }
+
+    #[test]
+    fn owned_job_cleanup_records_blocked_stderr_separately() {
+        verify_worker_thread_timeout(true);
+    }
+
+    fn verify_worker_thread_timeout(hold_stderr: bool) {
         let mut native =
             NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
         native.verify_desktop().unwrap();
@@ -3656,11 +3687,13 @@ mod tests {
             json!(true)
         );
         let worker = native.worker.as_mut().unwrap();
-        assert!(worker.io_thread.is_none());
+        let held = if hold_stderr { &mut worker.stderr_thread } else { &mut worker.io_thread };
+        assert!(held.handle.is_none());
         let (release, blocked) = mpsc::sync_channel(1);
         // Hold a task-owned thread, not a real pipe or input desktop. The
         // production stop method must report its bounded release timeout.
-        worker.io_thread = Some(thread::spawn(move || {
+        held.panicked = None;
+        held.handle = Some(thread::spawn(move || {
             let _ = blocked.recv_timeout(Duration::from_secs(10));
         }));
         let launched = native
@@ -3704,6 +3737,8 @@ mod tests {
             json!({
                 "firstCloseErrorCode":failed.code,
                 "workerIoReleaseHeld":true,
+                "workerRequestThreadReleased":failed.payload["workerCleanup"]["workerRequestThreadReleased"],
+                "workerStderrThreadReleased":failed.payload["workerCleanup"]["workerStderrThreadReleased"],
                 "workerHandleRetainedAfterFailure":failed.payload["workerProcessHandleRetained"],
                 "workerHandleRetainedAfterRetry":retried["workerProcessHandleRetained"],
                 "ownedProcessStoppedAfterFirstFailure":process_stopped_after_failure,
@@ -3722,6 +3757,12 @@ mod tests {
         assert_eq!(failed.payload["cleanupAttempted"], true);
         assert_eq!(failed.payload["cleanupPending"], json!(true));
         assert_eq!(failed.payload["processCleanupVerified"], json!(true));
+        let cleanup = &failed.payload["workerCleanup"];
+        assert_eq!(cleanup["workerExitObserved"], true);
+        assert_eq!(cleanup["workerRequestThreadReleased"], hold_stderr);
+        assert_eq!(cleanup["workerStderrThreadReleased"], !hold_stderr);
+        let held_panic = if hold_stderr { "workerStderrThreadPanicked" } else { "workerRequestThreadPanicked" };
+        assert_eq!(cleanup.get(held_panic), Some(&Value::Null));
         assert_eq!(
             failed.payload["workerCleanup"]["workerIoReleased"],
             json!(false)
@@ -3737,7 +3778,34 @@ mod tests {
         assert_eq!(retried["cleanupErrors"].as_array().unwrap().len(), 1);
         assert_eq!(retried["cleanupErrors"][0]["errorCode"], "timeout");
         assert_eq!(retried["cleanupErrors"][0]["workerIoReleased"], false);
+        assert_eq!(retried["cleanupErrors"][0]["workerRequestThreadReleased"], hold_stderr);
+        assert_eq!(retried["cleanupErrors"][0]["workerStderrThreadReleased"], !hold_stderr);
+        assert_eq!(retried["workerCleanup"]["workerRequestThreadReleased"], true);
+        assert_eq!(retried["workerCleanup"]["workerStderrThreadReleased"], true);
+        assert_eq!(retried["workerCleanup"][held_panic], false);
         assert_eq!(retried["workerCleanup"]["workerIoReleased"], json!(true));
         assert_eq!(retried["verified"], json!(false));
+    }
+
+    #[test]
+    fn worker_join_panic_is_reported_once_and_retained_after_release() {
+        let mut native =
+            NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+        native.verify_desktop().unwrap();
+        let startup = native.start_worker(&std::env::current_exe().unwrap()).unwrap_err();
+        assert_eq!(startup.payload["workerCleanup"]["workerIoReleased"], true);
+        let worker = native.worker.as_mut().unwrap();
+        worker.stderr_thread.handle = Some(thread::spawn(|| panic!("controlled stderr failure")));
+        let failed = native.close("explicit_close").unwrap_err();
+        let retried = native.close("explicit_close").unwrap();
+        assert_eq!(failed.code, "provider_unavailable");
+        assert_eq!(failed.payload["cleanupPending"], true);
+        assert_eq!(failed.payload["workerCleanup"]["workerIoReleased"], true);
+        assert_eq!(failed.payload["workerCleanup"]["workerStderrThreadPanicked"], true);
+        assert_eq!(retried["closed"], true);
+        assert_eq!(retried["workerProcessHandleRetained"], false);
+        assert_eq!(retried["workerCleanup"]["workerStderrThreadPanicked"], true);
+        assert_eq!(retried["cleanupErrors"][0]["workerStderrThreadPanicked"], true);
+        assert_eq!(retried["verified"], false);
     }
 }
