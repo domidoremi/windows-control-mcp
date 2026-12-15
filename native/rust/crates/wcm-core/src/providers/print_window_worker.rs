@@ -1093,6 +1093,30 @@ fn current_desktop_name() -> Result<String, ProviderError> {
     desktop_name(desktop)
 }
 
+fn desktop_cleanup_failure(frame: Option<&CapturedFrame>) -> ProviderError {
+    let mut error = failure(
+        "print_window_worker_desktop_cleanup_failed",
+        "Worker desktop cleanup was not confirmed; frame output was withheld.",
+    );
+    for key in ["captureProduced", "captureFrameReadbackCompleted"] {
+        error.payload.insert(key.into(), json!(frame.is_some()));
+    }
+    if let Some(frame) = frame {
+        frame.attach_source_dimensions(&mut error);
+    }
+    error
+}
+
+impl CapturedFrame {
+    fn attach_source_dimensions(&self, error: &mut ProviderError) {
+        super::screenshot::attach_print_window_source_dimensions(
+            &mut error.payload,
+            (self.source_width, self.source_height),
+            (self.width, self.height),
+        );
+    }
+}
+
 fn capture_on_desktop(
     expected: &str,
     capture: impl FnOnce(&JsonObject) -> Result<Option<CapturedFrame>, ProviderError>,
@@ -1183,19 +1207,8 @@ fn capture_on_desktop(
     data.insert("desktopHandleRetained".to_string(), json!(closed.is_err()));
     let cleanup_complete = restore_verified && closed.is_ok();
     data.insert("cleanupCompleted".to_string(), json!(cleanup_complete));
-    if !cleanup_complete && result.is_ok() {
-        let produced = result.as_ref().is_ok_and(Option::is_some);
-        let mut error = failure(
-            "print_window_worker_desktop_cleanup_failed",
-            "Worker desktop cleanup was not confirmed; frame output was withheld.",
-        );
-        error
-            .payload
-            .insert("captureProduced".to_string(), json!(produced));
-        error
-            .payload
-            .insert("captureFrameReadbackCompleted".to_string(), json!(produced));
-        result = Err(error);
+    if !cleanup_complete && let Ok(frame) = &result {
+        result = Err(desktop_cleanup_failure(frame.as_ref()));
     }
     if let Err(error) = restored {
         data.insert("restoreFailure".to_string(), json!(error.to_string()));
@@ -1414,8 +1427,11 @@ fn capture_bound_target(
     };
     check(false)?;
     let frame = capture()?;
-    if frame.is_some() {
-        check(true)?;
+    if let Some(captured) = &frame {
+        check(true).map_err(|mut error| {
+            captured.attach_source_dimensions(&mut error);
+            error
+        })?;
     }
     Ok(frame)
 }
@@ -1514,7 +1530,24 @@ pub(crate) fn serve(
             || capture(target, FrameByteBudget::new(max_bytes), &mut |stage| progress.report(stage)),
         )
     });
-    let (reply, pixels) = match result {
+    let (reply, pixels) = capture_reply(result);
+    write_reply(
+        &mut pipe,
+        Envelope {
+            version: crate::SERVER_VERSION.to_string(),
+            worker_process: std::process::id(),
+            target_process: process,
+            target_thread: thread,
+            reply,
+            target_window: hwnd,
+            desktop,
+        },
+        &pixels,
+    )
+}
+
+fn capture_reply(result: Result<Option<CapturedFrame>, ProviderError>) -> (Reply, Vec<u8>) {
+    match result {
         Ok(Some(frame)) => (
             Reply::Frame {
                 frame: FrameHeader {
@@ -1539,20 +1572,7 @@ pub(crate) fn serve(
             },
             Vec::new(),
         ),
-    };
-    write_reply(
-        &mut pipe,
-        Envelope {
-            version: crate::SERVER_VERSION.to_string(),
-            worker_process: std::process::id(),
-            target_process: process,
-            target_thread: thread,
-            reply,
-            target_window: hwnd,
-            desktop,
-        },
-        &pixels,
-    )
+    }
 }
 
 fn open_worker_pipe(name: &str, parent: u32) -> Result<File, ProviderError> {
@@ -2078,6 +2098,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_desktop_cleanup_failure_preserves_readback_geometry_without_pixels() {
+        let frame = CapturedFrame {
+            width: 2, height: 2, left: 0, top: 0, source_width: 1, source_height: 1,
+            all_black: false, rgba: vec![255; 16],
+        };
+        for captured in [Some(&frame), None] {
+            let mut reply = envelope(target(), 43);
+            reply.desktop.insert("cleanupCompleted".into(), json!(false));
+            let (error, pixels) = capture_reply(Err(desktop_cleanup_failure(captured)));
+            assert!(pixels.is_empty());
+            reply.reply = error;
+            let mut reader = test_reader(FrameByteBudget::default());
+            reader.push(&packet(&reply, &pixels)).unwrap();
+            assert_eq!(reader.envelope.as_ref().unwrap().desktop["cleanupCompleted"], false);
+            assert_eq!(reader.produced(), Some(captured.is_some()));
+            assert_eq!(reader.readback_completed(), Some(captured.is_some()));
+            let error = reader.finish().unwrap_err();
+            assert_eq!(error.payload["degradedReason"], "print_window_worker_desktop_cleanup_failed");
+            for key in ["captureOutputDelivered", "captureReliable", "dispatched", "verified"] {
+                assert_eq!(error.payload[key], false, "{key}");
+            }
+            if captured.is_some() {
+                assert_eq!(error.payload["printWindowSourceDimensions"], json!({"width":1,"height":1}));
+                assert_eq!(error.payload["printWindowResampled"], true);
+            } else {
+                assert!(!error.payload.contains_key("printWindowSourceDimensions"));
+                assert!(!error.payload.contains_key("printWindowResampled"));
+            }
+        }
+    }
+
+    #[test]
     fn worker_target_loss_after_readback_withholds_pixels_and_reports_progress() {
         let owner = TargetIdentity { thread: 11, process: 22 };
         let capture = || Ok(Some(CapturedFrame {
@@ -2098,6 +2150,8 @@ mod tests {
             let error = reader.finish().unwrap_err();
             assert_eq!(error.code, "target_not_found");
             assert_eq!(error.payload["visualTargetIdentityPhase"], "worker_after_readback");
+            assert_eq!(error.payload["printWindowSourceDimensions"], json!({"width":1,"height":1}));
+            assert_eq!(error.payload["printWindowResampled"], false);
             assert_eq!(error.payload["visualTargetIdentityMatched"], json!(current.map(|_| false)));
             for key in ["captureOutputDelivered", "captureReliable", "backgroundSafe", "dispatched", "verified"] {
                 assert_eq!(error.payload[key], false, "{key}");

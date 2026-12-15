@@ -263,7 +263,7 @@ mod imp {
         rgba
     }
 
-    fn attach_print_window_source_dimensions(
+    pub(crate) fn attach_print_window_source_dimensions(
         payload: &mut JsonObject, source: (u32, u32), output: (u32, u32),
     ) {
         payload.insert("printWindowSourceDimensions".to_string(), json!({
@@ -2208,7 +2208,7 @@ pub use imp::{
 #[cfg(windows)]
 pub(crate) use imp::{VisualCapture, VisualWait, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
 #[cfg(windows)]
-pub(crate) use imp::serve_print_window_worker;
+pub(crate) use imp::{attach_print_window_source_dimensions, serve_print_window_worker};
 
 #[cfg(not(windows))]
 pub fn screenshot_capture(
