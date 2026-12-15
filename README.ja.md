@@ -123,6 +123,7 @@ PrintWindow の進捗通知または最終応答の識別情報が一致しな�
 | `workerRequestSubmitted` | 隔離環境での撮影、検索、操作の要求は最初に管理側が受け取ります。ワーカーへの送信キューに入れた場合は `true`、入れなかった場合は `false` です。管理側から応答がない場合は `null` です。キューに入っても操作が成功するとは限りません。 |
 | `workerReady` | `startWorker` はプロセスの作成と Windows ジョブへの割り当てを記録します。両方に成功した後でも初期化に失敗することがあります。その場合は確認済みの回数を保持し、`workerReady=false` を返します。終了処理の結果は `workerCleanup` で確認できます。 |
 | `cleanupAttempted`、`workerProcessHandleRetained` | 隔離セッションの終了に成功した後、最上位の `workerProcessHandleRetained=false` はセッションがワーカーオブジェクトを解放したことを示します。OS ハンドルの解放は別途検証していません。終了済みのセッションを照会したり再び閉じたりすると `cleanupAttempted=false` を返し、`workerCleanup` に前回の終了処理の観測結果を残します。 |
+| `workerCleanup` | `workerExitObserved` はプロセスの終了を観測したかどうかを示します。`workerRequestThreadReleased` と `workerStderrThreadReleased` は要求処理と標準エラー読み取りの各スレッドのハンドルを解放したかどうかを示します。両方が真の場合にのみ `workerIoReleased=true` を返します。`workerRequestThreadPanicked` と `workerStderrThreadPanicked` は各スレッドの終了結果を取得するまで `null` です。両方のハンドルを解放しても、スレッドのパニックを初めて検出した終了処理は失敗します。再度閉じたときも `cleanupErrors` に失敗の記録を残します。 |
 | `workerInitializationVerified` | 初回起動時の `workerRequestCompleted=true` は要求に対応する応答を受け取ったことを示します。初期化の確認に成功すると `true`、拒否または不一致なら `false`、有効な応答がなければ `null` です。`workerInitializationMismatch` に一致しなかった項目名が入ります。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔離環境の応答と `lastOperation` は検索の失敗段階と所要時間を保持します。`workerForegroundPreserved` と `workerCursorPreserved` はワーカーの観測結果をホストと分けて記録します。検索後にウィンドウの同一性を確認できない場合、応答から対象を除きます。 |
 | `visualChangeObserved` | `true` は変化あり、`false` は変化を検出せず、`null` は比較不能です。アニメーションでも変化します。 |
@@ -173,6 +174,8 @@ UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機�
 <summary>待機条件、タイムアウト、後処理</summary>
 
 UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。検索時に記録された `requestedIndex` と `uiaSearchTiming` は `observe.waitFor` の結果にも含まれます。
+
+`uiaSearchTiming.windowLookupMs` はウィンドウの検索時間、`elementFromHandleMs` はハンドルから UIA 要素を取得する時間を記録します。実行しなかった処理には `null` を返します。両方の処理に同じ検索期限を適用し、ウィンドウ検索で期限に達した場合は UIA 要素の取得を省略します。すでに開始した同期呼び出しは期限を過ぎてから戻る場合があります。`traversalDeadlineOperation` は処理前後の観測時刻が期限をまたいだプロパティの読み取り操作またはツリーの移動操作を記録します。該当する観測がなければ `null` を返します。
 
 `uiaFailureStage` はルート解決、ウォーカー初期化、走査、対象の読み取りのどの段階で失敗したかを示します。検索期限に達すると `timeout` を返し、要素の有無は確定しません。検索時間には COM 初期化と対象の読み取りを含めません。実行中の同期呼び出しは中断できません。
 
@@ -241,6 +244,8 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 `win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
 
 UIA 検索の制限時間は 1 回につき 50 ミリ秒です。構造化された失敗応答を受け取ると、検索の詳細と独立した `.session` チェックを記録します。`win32.failure` は確認済みの送信状態を保持し、`expectedResultVerified=false` を返します。クリックは再送しません。
+
+`.session` は欠落した項目を `missingEndpointFields` に、返された値が真でない項目を `unconfirmedEndpointFields` に記録します。どちらかが空でなければ検証は失敗します。`evidence` だけを返す失敗応答には `data` の観測値がありません。欠落だけでは前面ウィンドウやカーソルが変化したと判断できません。
 
 各スクリーンショット、UIA 検索、クリックの前後で前面ウィンドウとカーソルを確認します。各 `.session` ステップでは `data`、`evidence`、および存在する場合は `providerObservation` の `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` がすべて `true` であることを求めます。クリック前の確認に失敗すると入力を省略します。クリック後の確認に失敗するとテスト全体は失敗し、ボタンと画像の検証結果は個別に残ります。測定の間の一時的な変化は検出できない場合があります（`strictSessionAcceptancePerformed=false`）。
 

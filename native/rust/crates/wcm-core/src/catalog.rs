@@ -427,7 +427,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "guardBounds": bounds_schema(),
                     "windowHandleHash": resolve_window_hash_schema(),
                     "sessionId": { "type": "string" },
-                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
+                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }
                 }),
                 &["kind"],
             ),
@@ -667,7 +667,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"),
             input_schema: object_schema(json!({
-                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations." },
+                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations. Check workerExitObserved separately from workerRequestThreadReleased and workerStderrThreadReleased. workerIoReleased does not rule out workerRequestThreadPanicked or workerStderrThreadPanicked. A panic status is null until the thread has been joined." },
                 "sessionId": { "type": "string" },
                 "windowHandleHash": { "type": "string", "description": "Owned window hash returned by this session's inspect; not imported into ordinary desktop tools." },
                 "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 60000 },

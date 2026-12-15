@@ -123,6 +123,7 @@ PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.r
 | `workerRequestSubmitted` | 隔离截图、查找和操作分两步排队。管理器先接收请求，再转给工作进程。`false` 表示未转交，`true` 表示已进入工作进程的发送队列。管理器未回复时返回 `null`。入队不保证操作生效。 |
 | `workerReady` | `startWorker` 分别记录创建进程和加入作业对象的结果。即使两步都成功，初始化仍可能失败。此时保留已确认的次数，返回 `workerReady=false`。检查 `workerCleanup` 了解清理结果。 |
 | `cleanupAttempted`、`workerProcessHandleRetained` | 隔离会话成功关闭后，顶层 `workerProcessHandleRetained=false` 表示会话已释放工作进程对象。系统句柄是否关闭没有独立验证。查询已归档的会话或再次关闭时返回 `cleanupAttempted=false`，`workerCleanup` 保留上次清理时的观测。 |
+| `workerCleanup` | `workerExitObserved` 记录是否观察到进程退出。`workerRequestThreadReleased` 和 `workerStderrThreadReleased` 分别记录会话是否已释放请求线程和标准错误线程的句柄。两者均为真时才返回 `workerIoReleased=true`。在取得相应线程的结束结果前，`workerRequestThreadPanicked` 和 `workerStderrThreadPanicked` 为 `null`。即使两个句柄都已释放，首次发现线程异常的清理仍会失败。再次关闭时，`cleanupErrors` 保留原始失败。 |
 | `workerInitializationVerified` | 首次启动时，`workerRequestCompleted=true` 表示收到了匹配的回复。初始化检查通过时本字段为 `true`，被拒绝或检查失败时为 `false`，缺少有效回复时为 `null`。`workerInitializationMismatch` 标出不匹配的字段。 |
 | `uiaFailureStage`、`uiaSearchTiming` | 隔离回执和 `lastOperation` 保留查询失败阶段和耗时。`workerForegroundPreserved` 和 `workerCursorPreserved` 单独记录工作进程的前台与光标观测。查询后窗口身份校验失败时，回执移除目标。 |
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
@@ -173,6 +174,8 @@ UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别
 <summary>查看等待条件、超时和资源释放规则</summary>
 
 UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。提供方有记录时，`observe.waitFor` 会返回本次查询的索引 `requestedIndex` 和耗时 `uiaSearchTiming`。
+
+`uiaSearchTiming.windowLookupMs` 记录查找窗口的耗时，`elementFromHandleMs` 记录通过句柄获取 UIA 元素的耗时。未执行的步骤返回 `null`。两步共用搜索截止时间。查找窗口耗尽预算后，跳过后续的 UIA 绑定。已经开始的同步调用可能在截止时间后才返回。`traversalDeadlineOperation` 记录前后采样跨过截止时间的属性读取或树导航操作，未观察到这类操作时返回 `null`。
 
 `uiaFailureStage` 标明根节点解析、遍历器初始化、遍历或目标读回的失败阶段。搜索达到截止时间时返回 `timeout`，不能据此确认控件存在或缺失。搜索预算不含 COM 初始化和目标读回，无法中断进行中的同步调用。
 
@@ -241,6 +244,8 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
 每次 UIA 查找的搜索预算为 50 毫秒。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
+
+`.session` 用 `missingEndpointFields` 列出缺失字段，用 `unconfirmedEndpointFields` 列出已返回但未得到肯定结果的字段。任一列表非空，验收均失败。只有 `evidence` 的失败回执缺少 `data` 采样，无法据此判定前台或光标发生变化。
 
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 
