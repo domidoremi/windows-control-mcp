@@ -775,16 +775,45 @@ mod imp {
         result
     }
 
+    #[derive(Default)]
+    pub(crate) struct VisualWait {
+        target: Option<FrameIdentity>,
+        latest_composition: Option<i64>,
+    }
+
+    impl VisualWait {
+        pub(crate) fn check_frame(&mut self, frame: &InMemoryFrame) -> Result<(), ProviderError> {
+            let Some(stamp) = frame.composition_time_100ns() else { return Ok(()) };
+            if self.latest_composition.is_some_and(|latest| stamp < latest) {
+                let mut evidence = JsonObject::new();
+                frame.attach_capture_evidence(&mut evidence);
+                evidence.insert("captureOutputDelivered".into(), json!(false));
+                evidence.insert("observationCompleted".into(), json!(false));
+                evidence.insert("observationStatus".into(), json!("stale_observation"));
+                evidence.insert("discardedReason".into(), json!("older_wgc_composition"));
+                return Err(ProviderError::new(
+                    "stale_observation", "Skipped recognition on an older WGC frame.", evidence,
+                ));
+            }
+            self.latest_composition = Some(stamp);
+            Ok(())
+        }
+    }
+
     pub(crate) enum VisualCapture<'a> {
         Single,
-        Wait(&'a mut Option<FrameIdentity>),
+        Wait(&'a mut VisualWait),
     }
 
     impl VisualCapture<'_> {
         pub(crate) fn capture(self, hash: &str, options: CaptureOptions) -> Result<InMemoryFrame, ProviderError> {
             match self {
                 Self::Single => capture_window_rgba_with_options(hash, options),
-                Self::Wait(target) => capture_bound_frame(hash, options, target),
+                Self::Wait(wait) => {
+                    let frame = capture_bound_frame(hash, options, &mut wait.target)?;
+                    wait.check_frame(&frame)?;
+                    Ok(frame)
+                }
             }
         }
     }
@@ -2229,7 +2258,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{VisualCapture, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
+pub(crate) use imp::{VisualCapture, VisualWait, capture_bound_frame, capture_checked_frame, capture_interaction_frame, fallback_identity_error, worker_identity_error};
 #[cfg(windows)]
 pub(crate) use imp::serve_print_window_worker;
 

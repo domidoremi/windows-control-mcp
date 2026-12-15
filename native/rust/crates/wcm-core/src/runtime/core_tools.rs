@@ -1670,7 +1670,7 @@ impl Runtime {
             }
         } else {
             #[cfg(windows)]
-            let mut visual_target = None;
+            let mut visual_target = screenshot::VisualWait::default();
             #[cfg(windows)]
             let mut image = vision::ImageQuery::new(&query);
             loop {
@@ -2119,11 +2119,16 @@ fn retain_visual_wait_observation(
     }
     let first = prior.and_then(|prior| prior.get("firstVisualObservation")).cloned()
         .unwrap_or_else(|| json!(current));
+    let stale = matches!(&observation, Err(err) if older_visual_frame(err));
     let payload = match &mut observation {
         Ok(payload) => payload,
         Err(err) => &mut err.payload,
     };
     retain_wait_sequence_evidence(prior, &current, payload);
+    let skipped = prior.and_then(|p| p.get("olderCompositionCount")).and_then(Value::as_u64).unwrap_or(0);
+    if stale || skipped > 0 {
+        payload.insert("olderCompositionCount".into(), json!(skipped + u64::from(stale)));
+    }
     payload.insert("visualWaitObservationScope".to_string(), json!("fixed_window_provider_samples"));
     payload.insert("firstVisualObservation".to_string(), first);
     payload.insert("latestVisualObservation".to_string(), json!(current));
@@ -2594,12 +2599,22 @@ fn uia_wait_observation(payload: JsonObject) -> Result<JsonObject, crate::provid
     Ok(payload)
 }
 
+fn older_visual_frame(error: &crate::providers::ProviderError) -> bool {
+    error.code == "stale_observation"
+        && error.payload.get("discardedReason").and_then(Value::as_str) == Some("older_wgc_composition")
+}
+
 fn evaluate_presence_observation(
     condition: &str, observation: Result<JsonObject, crate::providers::ProviderError>,
 ) -> Result<(bool, JsonObject), crate::providers::ProviderError> {
     let wants_presence = condition.ends_with("_present");
     match observation {
         Ok(payload) => Ok((wants_presence, payload)),
+        Err(err) if older_visual_frame(&err)
+            && matches!(condition, "text_present" | "text_absent" | "image_present" | "image_absent") =>
+        {
+            Ok((false, err.payload))
+        }
         Err(err) if err.code == "target_not_found"
             && err.payload.get("observationCompleted").and_then(Value::as_bool) == Some(true)
             && err.payload.get("observationStatus").and_then(Value::as_str) == Some("not_found") =>
@@ -5273,6 +5288,54 @@ mod tests {
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
             capture_cursor: false, wgc_observation: Default::default(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_skips_older_frames_before_recognition_for_presence_and_absence() {
+        let mut wait = screenshot::VisualWait::default();
+        let mut frame = wake_frame();
+        frame.route = "wgc-d3d11";
+        frame.wgc_observation.composed_100ns = Some(200);
+        wait.check_frame(&frame).unwrap();
+        let first = retain_visual_wait_observation(None, Ok(frame.capture_evidence())).unwrap();
+        frame.window_wake = None;
+        frame.window_minimized_before = Some(false);
+        frame.wgc_observation.composed_100ns = None;
+        wait.check_frame(&frame).unwrap();
+        frame.route = "print-window";
+        frame.wgc_observation.composed_100ns = Some(500);
+        wait.check_frame(&frame).unwrap();
+        frame.route = "wgc-d3d11";
+        frame.session_observation.cursor_preserved = Some(false);
+        let mut last = first;
+        for (index, stamp) in [100, 150].into_iter().enumerate() {
+            frame.wgc_observation.composed_100ns = Some(stamp);
+            let stale = wait.check_frame(&frame).unwrap_err();
+            let sample = retain_visual_wait_observation(Some(&last), Err(stale));
+            for condition in ["text_present", "text_absent", "image_present", "image_absent"] {
+                let (matched, report) = evaluate_presence_observation(condition, sample.clone()).unwrap();
+                assert!(!matched);
+                assert_eq!(report["observationCompleted"], false);
+                assert_eq!(report["captureOutputDelivered"], false);
+                assert_eq!(report["captureRoute"], "wgc-d3d11");
+                assert_eq!(report["discardedReason"], "older_wgc_composition");
+                assert_eq!(report["olderCompositionCount"], index + 1);
+                assert_eq!(report["cursorPreserved"], false);
+                assert_eq!(report["minimizedWakeAttempted"], true);
+            }
+            assert!(evaluate_presence_observation("uia_absent", sample.clone()).is_err());
+            last = sample.unwrap_err().payload;
+        }
+        frame.session_observation.cursor_preserved = Some(true);
+        frame.wgc_observation.composed_100ns = Some(201);
+        wait.check_frame(&frame).unwrap();
+        let sample = retain_visual_wait_observation(Some(&last), Ok(frame.capture_evidence()));
+        let (matched, report) = evaluate_presence_observation("image_present", sample).unwrap();
+        assert!(matched);
+        assert_eq!(report["olderCompositionCount"], 2);
+        assert_eq!(report["cursorPreserved"], false);
+        assert!(!report.contains_key("discardedReason"));
     }
 
     #[cfg(windows)]
