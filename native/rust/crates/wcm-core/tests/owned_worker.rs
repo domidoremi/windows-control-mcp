@@ -734,6 +734,31 @@ mod windows_test {
         json!({"count":count,"boundsInFrame":extent,"rgbEachBelow":128})
     }
 
+    fn list_pixel_sample(frame: &wcm_core::providers::vision::DecodedRgba, bounds: [i64; 4]) -> Value {
+        let [left, top, right, bottom] = bounds;
+        let mut white = 0;
+        let mut blue = 0;
+        let mut dark = 0;
+        let mut blue_rows = Vec::new();
+        for y in top..bottom {
+            let previous = blue;
+            for x in left..right {
+                let index = (y * i64::from(frame.width) + x) as usize;
+                let [r, g, b, _] = frame.rgba.as_chunks::<4>().0[index];
+                white += u32::from(r == 255 && g == 255 && b == 255);
+                dark += u32::from(r < 128 && g < 128 && b < 128);
+                blue += u32::from(b > g && g > r && b - r >= 64);
+            }
+            if blue > previous {
+                blue_rows.push([y, i64::from(blue - previous)]);
+            }
+        }
+        json!({
+            "whitePixels":white,"darkPixels":dark,"bluePixels":blue,
+            "bluePixelsByFrameY":blue_rows,"selectionVerifiedByColor":false,
+        })
+    }
+
     fn fixture_region_comparison(
         before: &Value,
         before_frame: &wcm_core::providers::vision::DecodedRgba,
@@ -819,6 +844,10 @@ mod windows_test {
                         let rect = [left, top, right, bottom];
                         region["beforeDarkPixels"] = dark_pixel_sample(before_frame, rect);
                         region["afterDarkPixels"] = dark_pixel_sample(after_frame, rect);
+                    } else if name == "listClient" {
+                        let rect = [left, top, right, bottom];
+                        region["beforeListPixels"] = list_pixel_sample(before_frame, rect);
+                        region["afterListPixels"] = list_pixel_sample(after_frame, rect);
                     }
                     region["boundsInFrame"] = json!([left, top, right - left, bottom - top]);
                     for (key, value) in [
@@ -871,6 +900,18 @@ mod windows_test {
         assert_eq!(unchanged["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(false));
 
         let mut changed = DecodedRgba { width:4, height:2, rgba:before.rgba.clone() };
+        changed.rgba[4..8].copy_from_slice(&[109,177,230,255]);
+        changed.rgba[8..12].copy_from_slice(&[255,255,255,0]);
+        changed.rgba[20..24].copy_from_slice(&[0,0,0,255]);
+        changed.rgba[24..28].copy_from_slice(&[192,200,255,255]);
+        let list = compare(&changed, geometry, &result);
+        let list_client = &list["regions"]["listClient"];
+        assert_eq!(list_client["beforeListPixels"]["bluePixels"], 0);
+        assert_eq!(list_client["afterListPixels"], json!({
+            "whitePixels":1,"darkPixels":1,"bluePixels":1,
+            "bluePixelsByFrameY":[[0,1]],"selectionVerifiedByColor":false,
+        }));
+        changed.rgba.clone_from(&before.rgba);
         changed.rgba[..4].copy_from_slice(&[127, 0, 0, 255]);
         let dark = compare(&changed, FixtureFrameGeometry { read_only_value_matches:Some(false), ..geometry }, &result);
         let client = &dark["regions"]["readOnlyClient"];
@@ -951,7 +992,7 @@ mod windows_test {
         assert_eq!(moved["realApplicationAcceptancePerformed"], json!(false));
         assert_eq!(moved["frameFreshnessVerified"], json!(false));
         println!("owned-read-only-region-fixture={}", json!({
-            "ok":true,"caseCount":14,"comparisonScope":"controlled-original-rgba-control-regions",
+            "ok":true,"caseCount":15,"comparisonScope":"controlled-original-rgba-control-regions",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
@@ -2893,12 +2934,49 @@ mod windows_test {
             json!("descendants")
         );
         desktop.prepare_frame(hwnd);
+        let preflight_started = Instant::now();
+        let preflight_before = SessionEndpoint::capture();
         let selection_frame = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(selection_frame["data"]["visualChangeObserved"], json!(true));
         let selection_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        // Keep the first frame. A mismatch here predates the missing-item search.
+        let selection_baseline = good(
+            &runtime,
+            json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
+        );
+        let baseline_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let baseline_state = desktop.list_state(hwnd, fixture_pid);
+        let preflight_after = SessionEndpoint::capture();
+        let preflight_elapsed = preflight_started.elapsed().as_millis();
+        let selection_pixels = decode_frame(&selection_frame);
+        let baseline_pixels = decode_frame(&selection_baseline);
+        let mut selection_preflight = capture_frame_comparison(
+            &selection_frame, &selection_pixels, &selection_baseline, &baseline_pixels,
+        );
+        selection_preflight["fixtureRegions"] = fixture_region_comparison(
+            &selection_frame, &selection_pixels, selection_geometry,
+            &selection_baseline, &baseline_pixels, baseline_geometry,
+        );
+        selection_preflight["session"] = session_stage_observation(
+            "before_missing_selection", preflight_elapsed, preflight_before, preflight_after,
+        );
+        selection_preflight["selectionStateBefore"] = json!(selection_after);
+        selection_preflight["selectionStateAfter"] = json!(baseline_state);
+        selection_preflight["missingSelectionAttempted"] = json!(false);
+        selection_preflight["fixturePaintAfterPair"] = desktop.paint_progress_after_pair(hwnd, fixture_pid);
+        println!("owned-selection-preflight-frame-comparison={selection_preflight}");
+        assert_eq!(baseline_state, selection_after);
+        assert_eq!(
+            selection_baseline["data"]["visualChangeObserved"], selection_preflight["decodedFrameChanged"],
+            "Selection preflight disagrees with decoded frames: {selection_preflight}",
+        );
+        assert_eq!(
+            selection_preflight["decodedFrameChanged"], false,
+            "Frame changed before missing-item search: {selection_preflight}",
+        );
         let selection_foreground_before = unsafe { GetForegroundWindow() };
         let selection_cursor_before = sample_physical_cursor();
         let missing_selection = call(
@@ -2933,15 +3011,14 @@ mod windows_test {
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         let missing_selection_geometry = desktop.frame_geometry(hwnd, fixture_pid);
-        let selection_pixels = decode_frame(&selection_frame);
         let missing_selection_pixels = decode_frame(&missing_selection_stable);
         let mut missing_selection_frame_comparison = capture_frame_comparison(
-            &selection_frame, &selection_pixels, &missing_selection_stable, &missing_selection_pixels,
+            &selection_baseline, &baseline_pixels, &missing_selection_stable, &missing_selection_pixels,
         );
         let selection_foreground_after = unsafe { GetForegroundWindow() };
         let selection_cursor_after = sample_physical_cursor();
         missing_selection_frame_comparison["fixtureRegions"] = fixture_region_comparison(
-            &selection_frame, &selection_pixels, selection_geometry,
+            &selection_baseline, &baseline_pixels, baseline_geometry,
             &missing_selection_stable, &missing_selection_pixels, missing_selection_geometry,
         );
         missing_selection_frame_comparison["fixturePaintAfterPair"] =
@@ -2968,7 +3045,7 @@ mod windows_test {
         assert_eq!(
             missing_selection_stable["data"]["visualChangeObserved"],
             json!(false),
-            "Missing-selection rejection changed the controlled frame: {missing_selection_frame_comparison}",
+            "Frames differ across missing-item search: {missing_selection_frame_comparison}",
         );
         record_session_stage("before_scroll", session_trace_started, &mut session_trace_previous);
         let scrolled = good(
@@ -3114,7 +3191,7 @@ mod windows_test {
         assert_eq!(
             failed_semantic_stable["data"]["visualChangeObserved"],
             json!(false),
-            "Read-only rejection changed the controlled frame: {read_only_frame_comparison}",
+            "Frames differ across read-only rejection: {read_only_frame_comparison}",
         );
         let direct_found = good(
             &runtime,
@@ -3217,6 +3294,7 @@ mod windows_test {
         semantic_checks["readOnlyFrameComparison"] = read_only_frame_comparison;
         semantic_checks["readOnlyPreflightFrameComparison"] = read_only_preflight_comparison;
         semantic_checks["missingSelectionFrameComparison"] = missing_selection_frame_comparison;
+        semantic_checks["selectionPreflightFrameComparison"] = selection_preflight;
         assert_eq!(
             semantic_checks["semanticFrameChangeObserved"],
             json!(true),
