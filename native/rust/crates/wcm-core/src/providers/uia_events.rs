@@ -1016,7 +1016,9 @@ mod imp {
                                 if result.is_ok() {
                                     result = buffer.check_registration("after_registration");
                                 }
-                                if result.is_err() {
+                                // Before the first add attempt there is nothing to remove.
+                                // Let the registration failure below set the terminal state.
+                                if result.is_err() && buffer.pending_handlers.load(Ordering::Relaxed) > 0 {
                                     buffer
                                         .note_cancellation(CancellationReason::RegistrationFailed);
                                     let _ = registration.cleanup(automation);
@@ -1069,9 +1071,8 @@ mod imp {
                     if owns_registration && buffer.pending_handlers.load(Ordering::Relaxed) == 0 {
                         registrations.remove(&buffer.id);
                     }
-                    if buffer.pending_handlers.load(Ordering::Relaxed) == 0 {
-                        buffer.phase.store(CLOSED, Ordering::Release);
-                    }
+                    // Registration::cleanup records removal. A queued Close can also
+                    // arrive after registration failed without installing any handlers.
                     metrics.update(&registrations);
                     if let Some(reply) = reply {
                         let _ = reply.send(result);
@@ -1577,6 +1578,29 @@ mod imp {
             );
             assert_eq!(status["verified"], json!(false));
             drop(receive);
+        }
+
+        #[test]
+        fn queued_close_after_cancelled_registration_preserves_failure() {
+            let _apartment = ComGuard::init_mta().unwrap();
+            let automation = create_automation().unwrap();
+            let buffer = buffer();
+            let (commands, receive) = mpsc::sync_channel(2);
+            let (reply, registration) = mpsc::channel();
+            commands.try_send(Command::Subscribe { buffer: Arc::clone(&buffer), reply }).unwrap();
+            // The caller stopped waiting before the worker serviced either command.
+            buffer.cancel(CancellationReason::RegistrationOutcomeUnconfirmed);
+            drop(Lease { buffer: Arc::clone(&buffer), commands });
+            run_worker(&automation, receive, &Metrics::default());
+            let failure = registration.try_recv().unwrap().unwrap_err();
+            assert_eq!(failure.payload["eventStage"], "before_registration");
+            let status = buffer.snapshot();
+            assert_eq!(status["registrationState"], "failed");
+            assert_eq!(status["registrationAttempts"], 0);
+            assert_eq!(status["pendingHandlerCount"], 0);
+            assert_eq!(status["cleanupAttempts"], 0);
+            assert_eq!(status["cleanupAcknowledgements"], 0);
+            assert_eq!(status["verified"], false);
         }
 
         #[test]
