@@ -2129,6 +2129,28 @@ fn retain_visual_wait_observation(
     if stale || skipped > 0 {
         payload.insert("olderCompositionCount".into(), json!(skipped + u64::from(stale)));
     }
+    // Keep the last completed read separate from a skipped or failed sample. Never
+    // expose a previous target as actionable or duplicate recognized text here.
+    if current.get("observationCompleted") != Some(&Value::Bool(true))
+        && let Some(prior) = prior
+    {
+        if let Some(previous) = prior.get("lastCompletedVisualObservation") {
+            payload.insert("lastCompletedVisualObservation".into(), previous.clone());
+        } else if let Some(previous) = prior.get("latestVisualObservation").and_then(Value::as_object)
+            && previous.get("observationCompleted") == Some(&Value::Bool(true))
+        {
+            let mut summary = JsonObject::new();
+            for key in [
+                "route", "captureRoute", "captureReliable", "wgcFrameTiming", "observationStatus",
+                "matchCount", "occurrence", "score", "minScore", "foregroundPreserved", "cursorPreserved",
+            ] {
+                if let Some(value) = previous.get(key) {
+                    summary.insert(key.into(), value.clone());
+                }
+            }
+            payload.insert("lastCompletedVisualObservation".into(), Value::Object(summary));
+        }
+    }
     payload.insert("visualWaitObservationScope".to_string(), json!("fixed_window_provider_samples"));
     payload.insert("firstVisualObservation".to_string(), first);
     payload.insert("latestVisualObservation".to_string(), json!(current));
@@ -2585,7 +2607,7 @@ fn copy_observation_evidence(source: &JsonObject, destination: &mut JsonObject) 
         "wgcCursorSettingFailureCount", "lastWgcCursorSettingError",
         "dispatched", "verified", "windowStateChangeObserved", "frameWaitObservationScope",
         "wakeObservationScope", "visualWaitObservationScope",
-        "firstVisualObservation", "latestVisualObservation",
+        "firstVisualObservation", "latestVisualObservation", "lastCompletedVisualObservation",
     ] {
         if let Some(value) = source.get(key) {
             destination.insert(key.to_string(), value.clone());
@@ -5287,6 +5309,65 @@ mod tests {
             }),
             print_window_source_dimensions: None, print_window_worker: None, frame_byte_budget: None,
             capture_cursor: false, wgc_observation: Default::default(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_wait_keeps_only_the_latest_completed_read_across_skips_and_failure() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let first = json!({"observationCompleted":true, "observationStatus":"found", "score":0.75});
+        let first = retain_visual_wait_observation(None, Ok(first.as_object().unwrap().clone())).unwrap();
+        let mut wait = screenshot::VisualWait::default();
+        let mut frame = wake_frame();
+        frame.route = "wgc-d3d11";
+        frame.wgc_observation.composed_100ns = Some(200);
+        wait.check_frame(&frame).unwrap();
+        frame.wgc_observation.composed_100ns = Some(100);
+        let stale = wait.check_frame(&frame).unwrap_err();
+        let mut prior = first;
+        for (index, status) in ["found", "not_found"].into_iter().enumerate() {
+            let summary = json!({
+                "route":"winrt-ocr", "captureRoute":"wgc-d3d11", "observationStatus":status,
+                "foregroundPreserved":true, "cursorPreserved":false, "matchCount":1-index,
+            });
+            let mut read = summary.as_object().unwrap().clone();
+            read.insert("observationCompleted".into(), json!(true));
+            let outcome = if status == "found" {
+                read.insert("target".into(), json!({"targetId":"old", "text":"previous"}));
+                Ok(read)
+            } else {
+                read.insert("recognizedLines".into(), json!(["previous"]));
+                Err(crate::providers::ProviderError::new("target_not_found", "missing", read))
+            };
+            let sample = retain_visual_wait_observation(Some(&prior), outcome);
+            let condition = if status == "found" { "text_absent" } else { "text_present" };
+            let (matched, completed) = evaluate_presence_observation(condition, sample).unwrap();
+            assert!(!matched);
+            assert!(!completed.contains_key("lastCompletedVisualObservation"));
+            prior = completed;
+            for _ in 0..2 {
+                let sample = retain_visual_wait_observation(Some(&prior), Err(stale.clone()));
+                let (matched, skipped) = evaluate_presence_observation(condition, sample).unwrap();
+                assert!(!matched);
+                let mut evidence = JsonObject::new();
+                copy_observation_evidence(&skipped, &mut evidence);
+                assert_eq!(evidence["lastCompletedVisualObservation"], summary);
+                assert_eq!(evidence["latestVisualObservation"]["observationStatus"], "stale_observation");
+                assert_eq!(evidence["observationCompleted"], false);
+                prior = skipped;
+            }
+            let err = crate::providers::ProviderError::new("provider_unavailable", "capture failed", JsonObject::new());
+            let err = retain_visual_wait_observation(Some(&prior), Err(err)).unwrap_err();
+            let result = runtime.wait_for_provider_failure(&tool, now_ms(), err, 5, Instant::now(), Some(prior.clone()));
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["lastCompletedVisualObservation"], summary);
+            assert_eq!(evidence["latestVisualObservation"]["error"]["code"], "provider_unavailable");
+            assert_eq!(evidence["olderCompositionCount"], (index + 1) * 2);
+            assert_eq!(evidence["conditionVerified"], false);
+            assert_eq!(evidence["verified"], false);
+            assert_eq!(evidence["dispatched"], false);
         }
     }
 
