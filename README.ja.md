@@ -84,7 +84,7 @@ PrintWindow に切り替える前に、元のウィンドウのスレッドと�
 
 PrintWindow の進捗通知または最終応答の識別情報が一致しない場合、`printWindowWorker.replyIdentityMismatch` に最初に不一致となったフィールド名を記録し、画像を返しません。`version` の場合は、キャプチャワーカーと呼び出し元のバージョンを確認してください。ローカルテストの前にデバッグ用の実行ファイルを再ビルドします。
 
-PrintWindow がフレームを読み取った後、対象の再確認に失敗した場合や、ワーカーのデスクトップの後処理を確認できない場合は、画像を返しません。エラーには取得済みの `printWindowSourceDimensions` と `printWindowResampled` が残ります。`captureFrameReadbackCompleted=true` と `captureOutputDelivered=false` は両立します。
+PrintWindow がフレームを読み取った後、DPI コンテキストの復元や対象の再確認に失敗した場合、またはワーカーのデスクトップの後処理を確認できない場合は、画像を返しません。エラーには取得済みの `printWindowSourceDimensions` と `printWindowResampled` が残ります。`captureFrameReadbackCompleted=true` と `captureOutputDelivered=false` は両立します。
 
 `worker_after_readback` は、画素を読み取った後に元のウィンドウか確認できなかったことを示します。ワーカーは画像を破棄し、`captureFrameReadbackCompleted=true`、`captureOutputDelivered=false` とともにエラーを返します。
 
@@ -280,6 +280,8 @@ MCP サーバーと隔離ワーカーは要求ループの正常終了時とエ�
 `.session` は欠落した項目を `missingEndpointFields` に、返された値が真でない項目を `unconfirmedEndpointFields` に記録します。どちらかが空でなければ検証は失敗します。`evidence` だけを返す失敗応答には `data` の観測値がありません。欠落だけでは前面ウィンドウやカーソルが変化したと判断できません。
 
 構造化されたキャプチャ応答の検証に失敗した場合、失敗したステップは抽出済みの `detail.capture` と `detail.validationError` を保持し、別の `.session` ステップを記録します。送信確認後に 2 枚目のフレームを比較できない場合は `dispatched=true`、`visualChangeObserved=null`、`expectedResultVerified=false` を保持します。
+
+テストが変更を要求する前に終了した場合、`visual_wait_failure.phase` はキャプチャの失敗があれば `capture_before_mutation`、なければ `wait_before_mutation` です。コマンドの送信や実行に失敗した場合、または応答がない場合は `fixture_mutation` です。
 
 視覚待機のテストは `fixtureCommand.stage`、`sent`、`executionAcknowledged` を記録します。送信後に応答がタイムアウトするか切断された場合、実行確認は `null` です。実行を確認できない場合、`visual_wait_failure` に待機とキャプチャの観測結果を記録します。実行確認だけでは期待した結果を検証できません。隔離テストはセッション ID の取得時点から起動失敗時の終了処理を有効にします。起動失敗の記録にはセッション ID、ウィンドウタイトル、画素を含めません。スタックが巻き戻されると、制御側で開いたデスクトップハンドルを解放してからセッションの終了を試み、`owned-session-close` に `fixtureUnwinding=true` を記録します。終了に失敗し、セッションが一致して `cleanupPending=true` の場合のみ `cleanup_retry` を 1 回許可し、最初の失敗を保持します。
 

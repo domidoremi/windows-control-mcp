@@ -84,7 +84,7 @@ WGC 拒绝非正尺寸的捕获项或帧时，`wgcError` 包含带符号的宽�
 
 PrintWindow 的进度或最终回执身份校验失败时，`printWindowWorker.replyIdentityMismatch` 记录首个不匹配的字段，工具不交付图像。若字段为 `version`，请确认截图工作进程与调用方版本一致。运行本地测试前先重新构建调试程序。
 
-PrintWindow 读回帧后，如果目标身份复查失败或无法确认工作进程的桌面清理完成，工具不会交付像素。错误回执保留已知的 `printWindowSourceDimensions` 和 `printWindowResampled`。此时 `captureFrameReadbackCompleted=true` 与 `captureOutputDelivered=false` 可同时出现。
+PrintWindow 读回帧后，如果 DPI 上下文恢复失败、目标身份复查失败或无法确认工作进程的桌面清理完成，工具不会交付像素。错误回执保留已知的 `printWindowSourceDimensions` 和 `printWindowResampled`。此时 `captureFrameReadbackCompleted=true` 与 `captureOutputDelivered=false` 可同时出现。
 
 `worker_after_readback` 表示工作进程已读完像素，复查时无法确认还是原窗口。它会丢弃图片，只返回错误。此时 `captureFrameReadbackCompleted=true`，`captureOutputDelivered=false`。
 
@@ -280,6 +280,8 @@ MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引�
 `.session` 用 `missingEndpointFields` 列出缺失字段，用 `unconfirmedEndpointFields` 列出已返回但未得到肯定结果的字段。任一列表非空，验收均失败。只有 `evidence` 的失败回执缺少 `data` 采样，无法据此判定前台或光标发生变化。
 
 结构化截图响应校验失败时，失败步骤保留经过筛选的 `detail.capture` 和 `detail.validationError`，并单独记录 `.session` 步骤。确认派发后若无法比较第二帧，保留 `dispatched=true`、`visualChangeObserved=null` 和 `expectedResultVerified=false`。
+
+夹具尚未请求变更时，若捕获曾失败，`visual_wait_failure.phase` 为 `capture_before_mutation`，否则为 `wait_before_mutation`。命令发送失败、执行失败或未收到应答时为 `fixture_mutation`。
 
 视觉等待夹具记录 `fixtureCommand.stage`、`sent` 和 `executionAcknowledged`。发送后应答超时或断开时，执行确认值为 `null`。执行未确认时，`visual_wait_failure` 记录等待和捕获观测。仅收到执行确认无法验证预期结果。隔离验收夹具从取得会话 ID 开始保护启动过程。启动失败回执省略会话 ID、窗口标题和像素。栈展开时先释放已打开的控制端桌面句柄，再尝试关闭会话，`owned-session-close` 标记 `fixtureUnwinding=true`。仅当关闭失败、会话匹配且 `cleanupPending=true` 时允许一次 `cleanup_retry`，保留首次失败。
 

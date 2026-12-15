@@ -84,7 +84,7 @@ Before switching to PrintWindow, the tool checks the original window’s thread 
 
 If a PrintWindow progress or final reply fails the identity check, `printWindowWorker.replyIdentityMismatch` identifies the first mismatched field. No image is delivered. For `version`, check that the capture worker and caller use the same version. Rebuild the debug binaries before running local tests.
 
-After PrintWindow reads a frame, a failed target identity recheck or unconfirmed worker desktop cleanup withholds the pixels. The error retains `printWindowSourceDimensions` and `printWindowResampled` when known. `captureFrameReadbackCompleted=true` can coexist with `captureOutputDelivered=false`.
+After PrintWindow reads a frame, a failed DPI context restore, a failed target identity recheck or unconfirmed worker desktop cleanup withholds the pixels. The error retains `printWindowSourceDimensions` and `printWindowResampled` when known. `captureFrameReadbackCompleted=true` can coexist with `captureOutputDelivered=false`.
 
 `worker_after_readback` means the worker read the pixels and could no longer confirm the original window. It discards the image and returns an error with `captureFrameReadbackCompleted=true` and `captureOutputDelivered=false`.
 
@@ -280,6 +280,8 @@ If process exit or I/O thread release remains unconfirmed after shutdown, `mcp.s
 `.session` lists missing fields in `missingEndpointFields` and fields present without a positive result in `unconfirmedEndpointFields`. Either list blocks acceptance when nonempty. A failure with only `evidence` lacks the `data` samples. Missing samples do not establish a foreground or cursor change.
 
 If a structured screenshot response fails validation, the failed step keeps filtered `detail.capture`, `detail.validationError` and a separate `.session` step. If the second frame cannot be compared after confirmed dispatch, `dispatched=true`, `visualChangeObserved=null` and `expectedResultVerified=false`.
+
+Before the fixture requests a change, `visual_wait_failure.phase` reports `capture_before_mutation` if a capture failed and `wait_before_mutation` otherwise. A failed command or missing reply reports `fixture_mutation`.
 
 The visual wait fixture records `fixtureCommand.stage`, `sent` and `executionAcknowledged`. A timeout or a disconnected reply after sending leaves acknowledgment `null`. When execution is unconfirmed, `visual_wait_failure` records the wait and capture observations. Acknowledgment alone cannot verify the expected result. The owned-worker acceptance fixture guards setup from the moment it receives a session ID. Setup failure receipts omit session IDs, window titles and pixels. On stack unwinding it releases any controller desktop handle before attempting session close and marks `owned-session-close` with `fixtureUnwinding=true`. Only a failed close with matching session and `cleanupPending=true` permits one `cleanup_retry`. The initial failure remains recorded.
 
