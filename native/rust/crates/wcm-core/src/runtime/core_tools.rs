@@ -2215,8 +2215,11 @@ fn retain_wait_sequence_evidence(
     payload.insert("windowMinimizedBefore".to_string(), json!(minimized_before));
     payload.insert("windowMinimizedAfter".to_string(), json!(minimized_after));
     payload.insert("windowStateChanged".to_string(), json!(net_change));
-    // Restore readback can confirm a transition even if the window minimizes again before capture ends.
-    let change_observed = if payload.get("minimizedWakeApplied") == Some(&Value::Bool(true)) {
+    // A wake attempt samples a confirmed minimized target, even if restore fails.
+    // Only compare it with endpoints from this capture, not the accumulated attempt flag.
+    let minimized_during_capture = current.get("minimizedWakeAttempted") == Some(&Value::Bool(true))
+        && (current.get("windowMinimizedBefore") == Some(&Value::Bool(false)) || minimized_after == Some(false));
+    let change_observed = if minimized_during_capture || payload.get("minimizedWakeApplied") == Some(&Value::Bool(true)) {
         Some(true)
     } else {
         change_observed
@@ -5889,6 +5892,38 @@ mod tests {
             assert_eq!(latest["providerObservation"]["cursorPreserved"], json!(cursor));
             assert_eq!(latest["backgroundSafe"], json!(false));
             assert_eq!(latest["verified"], json!(false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_failed_wake_retains_intermediate_minimization() {
+        for (before, after, attempted, observed) in [
+            (Some(false), Some(false), true, Some(true)),
+            (Some(false), None, true, Some(true)),
+            (None, Some(false), true, Some(true)),
+            (Some(true), Some(true), true, Some(false)),
+            (None, None, true, None),
+            (Some(false), Some(false), false, Some(false)),
+        ] {
+            let net = before.zip(after).map(|(a, b)| a != b);
+            let mut error = crate::providers::ProviderError::unavailable("wake failed");
+            error.payload = json!({
+                "windowMinimizedBefore": before, "windowMinimizedAfter": after,
+                "windowStateChanged": net, "minimizedWakeAttempted": attempted,
+                "minimizedWakeApplied": false, "wakeTargetIdentityPhase": "readback",
+                "degradedReason": "minimized_wake_failed", "captureAttempted": false,
+                "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
+            }).as_object().cloned().unwrap();
+            let report = frame_wait_capture_failure(error, None, None).payload;
+            assert_eq!(report["windowStateChangeObserved"], json!(observed), "{before:?}/{after:?}");
+            assert_eq!(report["windowStateChanged"], json!(net));
+            assert_eq!(report["minimizedWakeApplied"], false);
+            assert_eq!(report["foregroundPreserved"], true);
+            assert_eq!(report["cursorPreserved"], false);
+            assert_eq!(report["dispatched"], false);
+            assert_eq!(report["verified"], false);
+            assert_eq!(report["visualChangeObserved"], Value::Null);
         }
     }
 
