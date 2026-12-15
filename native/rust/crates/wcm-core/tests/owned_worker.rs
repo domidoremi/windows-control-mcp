@@ -2018,7 +2018,17 @@ mod windows_test {
             }));
             let observed = desktop.list_state(hwnd, fixture_pid);
             let receipt = &result["evidence"];
+            let inspected = call(&runtime, json!({"action":"inspect", "sessionId":id}));
+            let last = &inspected["data"]["lastOperation"];
+            let retained = inspected["ok"] == true && last["requestId"] == receipt["requestId"]
+                && ["interactionPlan", "workerForegroundPreserved", "workerCursorPreserved",
+                    "dispatched", "dispatchPrimitiveAcknowledgements", "scrollDirectionVerified"]
+                    .iter().all(|key| last.get(key) == receipt.get(key));
             println!("scroll-receipt={}", json!({
+                "interactionPlan":receipt["interactionPlan"], "lastOperationRetained":retained,
+                "workerForegroundPreserved":receipt["workerForegroundPreserved"],
+                "workerCursorPreserved":receipt["workerCursorPreserved"],
+                "windowStateChanged":receipt["windowStateChanged"], "providerVerified":receipt["verified"],
                 "direction":direction, "beforeIndex":initial.1, "afterIndex":observed.1,
                 "beforePercent":receipt["scrollPercentBefore"], "afterPercent":receipt["scrollPercentAfter"],
                 "dispatched":receipt["dispatched"], "acknowledgements":receipt["dispatchPrimitiveAcknowledgements"],
@@ -2027,13 +2037,17 @@ mod windows_test {
                 "backgroundSafe":receipt["backgroundSafe"], "error":result["error"]["code"]
             }));
             let ok = result["ok"] == json!(true);
-            results.push((direction, units, initial, observed, result));
+            results.push((direction, units, initial, observed, result, retained));
             if !ok { break; }
         }
         let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
         assert_eq!(results.len(), 3);
-        for (direction, units, initial, observed, result) in results {
+        for (direction, units, initial, observed, result, retained) in results {
             let receipt = &result["evidence"];
+            assert!(retained);
+            assert_eq!(receipt["interactionPlan"], json!({
+                "operation":"scroll", "direction":direction, "units":units, "timeoutMs":1000,
+            }));
             let moved = units == 2;
             assert_eq!(initial.0, observed.0);
             assert_eq!(initial.1 != observed.1, moved);

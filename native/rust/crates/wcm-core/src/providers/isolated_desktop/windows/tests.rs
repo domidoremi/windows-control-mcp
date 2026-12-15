@@ -81,6 +81,33 @@ fn owned_manager_queue_expiration_prevents_create_and_retains_receipts() {
 }
 
 #[test]
+fn owned_interaction_plan_survives_queue_expiration_and_early_rejection() {
+    let mut registry = Registry::default();
+    let sessions = IsolationSessions::default();
+    for (input, plan) in [
+        (json!({"operation":"scroll","direction":"left","units":7,"timeoutMs":450}),
+            json!({"operation":"scroll","direction":"left","units":7,"timeoutMs":450})),
+        (json!({"operation":"scroll"}), json!({"operation":"scroll","direction":"down","units":3,"timeoutMs":1000})),
+        (json!({"operation":"setValue","text":"private-text"}), json!({"operation":"setValue","timeoutMs":1000})),
+    ] {
+        let mut args = json!({"action":"interact","sessionId":"controlled","windowHandleHash":"0123456789abcdef",
+            "selectors":{"automationId":"private-selector"}});
+        args.as_object_mut().unwrap().extend(input.as_object().unwrap().clone());
+        let request = Request::parse(args.as_object().unwrap()).unwrap();
+        let rejected = run(&sessions, args).unwrap_err();
+        let expired = run_queued(&mut registry, request, "expired", Instant::now()).unwrap_err();
+        let archived = &registry.expired_requests.back().unwrap().1;
+        for receipt in [&rejected.payload, &expired.payload, archived] {
+            assert_eq!(receipt.get("interactionPlan"), Some(&plan));
+            assert_eq!(receipt["dispatched"], false);
+            assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(receipt["verified"], false);
+            assert!(!json!(receipt).to_string().contains("private-"));
+        }
+    }
+}
+
+#[test]
 fn owned_manager_queue_expiration_blocks_capture_without_wake_or_worker_submission() {
     let mut registry = Registry::default();
     for strategy in [MinimizedStrategy::ReportOnly, MinimizedStrategy::BackgroundWake] {

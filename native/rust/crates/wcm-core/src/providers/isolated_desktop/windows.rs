@@ -151,6 +151,9 @@ impl IsolationSessions {
 
     fn submit(&self, request: Request, control: Option<ControlKind>) -> Result<JsonObject, ProviderError> {
         let mut base = evidence(request.action(), request.id());
+        if let Some(plan) = interaction_plan(&request) {
+            base.insert("interactionPlan".to_string(), plan);
+        }
         let request_id = crate::trace_id();
         base.insert("requestId".to_string(), json!(request_id));
         let sender = {
@@ -223,6 +226,18 @@ impl IsolationSessions {
             Err(error) => Err(manager_reply_failure(base, error, control)),
         }
     }
+}
+
+fn interaction_plan(request: &Request) -> Option<Value> {
+    let Request::Control { command: ControlCommand::Interact {
+        operation, direction, units, timeout_ms, ..
+    }, .. } = request else { return None };
+    let mut plan = json!({"operation":operation, "timeoutMs":timeout_ms});
+    if operation == "scroll" {
+        plan["direction"] = json!(direction);
+        plan["units"] = json!(units);
+    }
+    Some(plan)
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +423,7 @@ impl Registry {
         let id = request.id().map(ToString::to_string);
         let action = request.action();
         let control = ControlKind::from_request(&request);
+        let plan = interaction_plan(&request);
         // This is only an admission gate. A request admitted before its deadline
         // may still finish after the caller stops waiting; native calls are not cancelled.
         let expired = Instant::now() >= deadline;
@@ -443,6 +459,9 @@ impl Registry {
         payload.insert("requestCompleted".to_string(), json!(true));
         payload.insert("requestExecutionStarted".to_string(), json!(!expired));
         payload.insert("requestExpiredBeforeExecution".to_string(), json!(expired));
+        if let Some(plan) = plan {
+            payload.insert("interactionPlan".to_string(), plan);
+        }
         let operation = last_operation(payload, error_code.as_deref());
         if action != "inspect"
             && let Some(id) = id
@@ -700,7 +719,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
     copy_worker_search(payload, &mut operation);
     crate::providers::action_evidence::copy_dispatch_and_readback(payload, &mut operation);
     for key in [
-        "action", "sessionId", "requestId", "route", "fallbackAttempted",
+        "action", "sessionId", "requestId", "route", "fallbackAttempted", "interactionPlan",
         "requestSubmitted", "requestCompleted", "requestExecutionStarted", "requestExpiredBeforeExecution",
         "processId", "processCreationSucceeded", "processResumeAcknowledged",
         "processAdmissionVerified", "expectedDesktopObserved", "closed",
