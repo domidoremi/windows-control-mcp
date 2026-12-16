@@ -110,6 +110,7 @@ mod windows_test {
     const CLICKED: &str = "Wcm owned worker fixture clicked";
     const EDIT_ID: i32 = 78;
     const LIST_ID: i32 = 79;
+    const LIST_LABEL_ID: i32 = 81;
     const READ_ONLY_ID: i32 = 80;
     const CHECKBOX_ID: i32 = 82;
     const EDIT_INITIAL: &str = "Initial owned text";
@@ -696,6 +697,7 @@ mod windows_test {
     #[derive(Clone, Copy, Default)]
     struct FixtureFrameGeometry {
         outer: Option<wcm_core::providers::dpi::ScreenRect>,
+        list_label: Option<wcm_core::providers::dpi::ScreenRect>,
         list_window: Option<wcm_core::providers::dpi::ScreenRect>,
         list_client: Option<wcm_core::providers::dpi::ScreenRect>,
         read_only_window: Option<wcm_core::providers::dpi::ScreenRect>,
@@ -704,8 +706,9 @@ mod windows_test {
     }
 
     impl FixtureFrameGeometry {
-        fn regions(self) -> [(&'static str, Option<wcm_core::providers::dpi::ScreenRect>); 4] {
+        fn regions(self) -> [(&'static str, Option<wcm_core::providers::dpi::ScreenRect>); 5] {
             [
+                ("listLabel", self.list_label),
                 ("listWindow", self.list_window),
                 ("listClient", self.list_client),
                 ("readOnlyWindow", self.read_only_window),
@@ -884,6 +887,7 @@ mod windows_test {
         let before = DecodedRgba { width:4, height:2, rgba:[0,255,0,255].repeat(8) };
         let geometry = FixtureFrameGeometry {
             outer:Some(ScreenRect::new(-100,50,-96,52)),
+            list_label:Some(ScreenRect::new(-97,50,-96,51)),
             list_window:Some(ScreenRect::new(-99,50,-97,52)),
             list_client:Some(ScreenRect::new(-99,50,-97,52)),
             read_only_window:Some(ScreenRect::new(-100,50,-99,51)),
@@ -900,6 +904,13 @@ mod windows_test {
         assert_eq!(unchanged["regions"]["listClient"]["rawChangesConfinedToRegion"], json!(false));
 
         let mut changed = DecodedRgba { width:4, height:2, rgba:before.rgba.clone() };
+        changed.rgba[12] = 255;
+        let label = compare(&changed, geometry, &result);
+        assert_eq!(label["regions"]["listLabel"]["boundsInFrame"], json!([3,0,1,1]));
+        assert_eq!(label["regions"]["listLabel"]["rgbChangedPixelsInside"], 1);
+        assert_eq!(label["regions"]["listWindow"]["rgbChangedPixelsInside"], 0);
+        assert_eq!(label["regions"]["listWindow"]["rgbChangedPixelsOutside"], 1);
+        changed.rgba.clone_from(&before.rgba);
         changed.rgba[4..8].copy_from_slice(&[109,177,230,255]);
         changed.rgba[8..12].copy_from_slice(&[255,255,255,0]);
         changed.rgba[20..24].copy_from_slice(&[0,0,0,255]);
@@ -992,7 +1003,7 @@ mod windows_test {
         assert_eq!(moved["realApplicationAcceptancePerformed"], json!(false));
         assert_eq!(moved["frameFreshnessVerified"], json!(false));
         println!("owned-read-only-region-fixture={}", json!({
-            "ok":true,"caseCount":15,"comparisonScope":"controlled-original-rgba-control-regions",
+            "ok":true,"caseCount":16,"comparisonScope":"controlled-original-rgba-control-regions",
             "nativeCapturePerformed":false,"strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,"frameFreshnessVerified":false,
         }));
@@ -1552,6 +1563,7 @@ mod windows_test {
             let read_only = self.child(parent, expected_pid, READ_ONLY_ID);
             FixtureFrameGeometry {
                 outer:dpi::window_rect_in_screen(parent),
+                list_label:dpi::window_rect_in_screen(self.child(parent, expected_pid, LIST_LABEL_ID)),
                 list_window:dpi::window_rect_in_screen(list),
                 list_client:dpi::client_rect_in_screen(list),
                 read_only_window:dpi::window_rect_in_screen(read_only),
@@ -1588,7 +1600,7 @@ mod windows_test {
                 ("edit", self.child(parent, expected_pid, EDIT_ID)),
                 ("list", self.child(parent, expected_pid, LIST_ID)),
                 ("readOnly", self.child(parent, expected_pid, READ_ONLY_ID)),
-                ("label", self.child(parent, expected_pid, 81)),
+                ("label", self.child(parent, expected_pid, LIST_LABEL_ID)),
             ].into_iter().map(|(name, hwnd)| json!({
                 "control":name,
                 "updateRegionNonempty":unsafe { GetUpdateRect(hwnd, None, false) }.as_bool(),
@@ -3066,7 +3078,12 @@ mod windows_test {
         assert_eq!(scroll_after.0, SELECTED_INDEX);
 
         record_session_stage("after_scroll_state_readback", session_trace_started, &mut session_trace_previous);
-        desktop.prepare_frame(hwnd);
+        // Only the list scrolled. Avoid invalidating the label and unrelated controls.
+        assert_eq!(
+            read_message(hwnd, PREPARE_FRAME_MESSAGE, WPARAM(LIST_ID as usize), LPARAM(0)),
+            1,
+            "Owned list redraw and owner-thread GDI flush must acknowledge after scroll.",
+        );
         record_session_stage("after_semantic_frame_prepare", session_trace_started, &mut session_trace_previous);
         let semantic_frame = good(
             &runtime,
@@ -3097,6 +3114,7 @@ mod windows_test {
         );
         read_only_preflight_comparison["readOnlyRejectionAttempted"] = json!(false);
         read_only_preflight_comparison["observationStage"] = json!("before_read_only_rejection");
+        read_only_preflight_comparison["postScrollRedrawTarget"] = json!("listWindow");
         read_only_preflight_comparison["fixturePaintAfterPair"] =
             desktop.paint_progress_after_pair(hwnd, fixture_pid);
         println!("owned-read-only-preflight-frame-comparison={read_only_preflight_comparison}");
@@ -3413,6 +3431,7 @@ mod windows_test {
         acceptance["fixtureFramePreparation"] = json!({
             "method":"RedrawWindow","apiAcknowledged":true,
             "beforeBaselineCaptures":5,"afterStableOrRejectedCaptures":0,
+            "postScrollRedrawTarget":"listWindow",
             "scope":"owned-fixture-only",
         });
         acceptance["cursorCoordinateUnits"] = json!("physical_pixels");
@@ -3545,9 +3564,19 @@ mod windows_test {
                 return result;
             }
             if message == PREPARE_FRAME_MESSAGE {
+                let target = match wp.0 {
+                    0 => hwnd,
+                    id if id == LIST_ID as usize => {
+                        let Ok(list) = (unsafe { GetDlgItem(Some(hwnd), LIST_ID) }) else {
+                            return LRESULT(0);
+                        };
+                        list
+                    }
+                    _ => return LRESULT(0),
+                };
                 let redrawn = unsafe {
                     RedrawWindow(
-                        Some(hwnd), None, None,
+                        Some(target), None, None,
                         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
                     )
                 }.as_bool();
@@ -3731,7 +3760,7 @@ mod windows_test {
                 140,
                 12,
                 Some(hwnd),
-                Some(HMENU(81usize as *mut _)),
+                Some(HMENU(LIST_LABEL_ID as usize as *mut _)),
                 None,
                 None,
             )
