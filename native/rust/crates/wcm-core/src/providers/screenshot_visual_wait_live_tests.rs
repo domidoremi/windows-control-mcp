@@ -469,7 +469,7 @@ impl TransitionSamples {
                 "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged",
                 "minimizedWakeAttempted", "minimizedWakeApplied", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
                 "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-                "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved",
+                "wakeSettledZOrder", "wakeSettledMinimized", "wakeForegroundPreserved", "wakeCursorPreserved",
                 "foregroundPreserved", "cursorPreserved", "sessionObservationReason", "backgroundSafe",
             ] {
                 if let Some(value) = sample["capture"].get(key) {
@@ -1124,17 +1124,20 @@ fn visual_mutation_failure_distinguishes_cursor_change_from_lost_shell_boundary(
     assert_eq!(initial["wakeCursorPreserved"], false);
     assert_eq!(initial["sessionObservationReason"], "user_session_changed_during_operation");
     assert!(initial.get("wakeSettledZOrder").is_none());
+    assert!(initial.get("wakeSettledMinimized").is_none());
 
     capture.as_object_mut().unwrap().remove("sessionObservationReason");
     capture["wakeTargetIdentityPhase"] = json!("after_settle");
     capture["wakeCursorPreserved"] = json!(true);
     capture["wakeSettledZOrder"] = json!({"atBottom": false, "aboveShell": false, "boundary": "unconfirmed"});
+    capture["wakeSettledMinimized"] = json!(true);
     capture["wakeError"] = json!("失".repeat(4096));
     let settled = report_for(&capture);
     assert_eq!(settled["wakeTargetIdentityPhase"], "after_settle");
     assert_eq!(settled["wakeCursorPreserved"], true);
     assert!(settled.get("sessionObservationReason").is_none());
     assert_eq!(settled["wakeSettledZOrder"], capture["wakeSettledZOrder"]);
+    assert_eq!(settled["wakeSettledMinimized"], true);
     assert_eq!(settled["wakeError"], "失".repeat(256));
 }
 

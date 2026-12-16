@@ -2249,7 +2249,8 @@ fn retain_wait_sequence_evidence(
     };
     for key in [
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeSettledMinimized",
+        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = wake.get(key) {
@@ -5933,6 +5934,7 @@ mod tests {
         assert_eq!(report["afterCapture"]["windowStateChanged"], json!(false));
         assert_eq!(report["wakeZOrderAtBottom"], json!(true));
         assert_eq!(report["wakeSettledZOrder"]["boundary"], "immediate_shell_predecessor");
+        assert_eq!(report["wakeSettledMinimized"], false);
         assert_eq!(report["backgroundSafe"], json!(true));
         assert_eq!(report["dispatched"], json!(false));
         assert_eq!(report["verified"], json!(false));
@@ -6166,6 +6168,7 @@ mod tests {
             assert_eq!(view["minimizedWakeApplied"], true);
             assert_eq!(view["zOrderLowered"], false);
             assert!(!view.contains_key("wakeSettledZOrder"));
+            assert!(!view.contains_key("wakeSettledMinimized"));
             assert_eq!(view["wakeCursorPreserved"], true);
             assert_eq!(view["cursorPreserved"], false);
             assert_eq!(view["foregroundPreserved"], true);
@@ -6225,6 +6228,7 @@ mod tests {
             "zOrderLowered": true, "wakeZOrderAtBottom": true,
             "wakeForegroundPreserved": true, "wakeCursorPreserved": true, "wakeError": "older diagnostic",
             "wakeSettledZOrder": { "boundary": "absolute_bottom" },
+            "wakeSettledMinimized": false,
             "foregroundPreserved": true, "cursorPreserved": true, "backgroundSafe": true,
         }).as_object().cloned().unwrap();
         let current = json!({
@@ -6264,6 +6268,7 @@ mod tests {
         assert_eq!(error.payload["zOrderLowered"], json!(false));
         assert_eq!(error.payload["wakeZOrderAtBottom"], Value::Null);
         assert!(!error.payload.contains_key("wakeSettledZOrder"));
+        assert!(!error.payload.contains_key("wakeSettledMinimized"));
         assert_eq!(error.payload["wakeError"], json!("latest failed wake"));
         assert_eq!(error.payload["foregroundPreserved"], Value::Null);
         assert_eq!(error.payload["cursorPreserved"], json!(false));

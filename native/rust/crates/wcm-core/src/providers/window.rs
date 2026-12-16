@@ -153,6 +153,7 @@ impl BackgroundWakeOutcome {
             json!(confirmed_boundary((self.z_order_at_bottom, self.z_order_above_shell)).unwrap_or("unconfirmed")),
         );
         if self.identity_phase == WakeIdentityPhase::AfterSettle {
+            payload.insert("wakeSettledMinimized".into(), json!(self.trusted_final_sample(Some(self.still_minimized))));
             payload.insert("wakeSettledZOrder".into(), json!({
                 "atBottom": self.settled_z_order.0,
                 "aboveShell": self.settled_z_order.1,
@@ -1112,6 +1113,7 @@ mod imp {
                     assert_eq!(receipt["minimizedWakeApplied"], true);
                     assert_eq!(receipt["wakeZOrderAtBottom"], true);
                     assert_eq!(receipt["wakeSettledZOrder"]["atBottom"], json!((observed == Some(OWNER)).then_some(true)));
+                    assert_eq!(receipt.get("wakeSettledMinimized"), Some(&json!((observed == Some(OWNER)).then_some(minimized_again))));
                     assert_eq!(wake.safe_to_continue(), observed == Some(OWNER) && !minimized_again);
                     assert_eq!(wake.trusted_final_sample(Some(minimized_again)),
                         (observed == Some(OWNER)).then_some(minimized_again));
@@ -1135,6 +1137,7 @@ mod imp {
                 let mut first = JsonObject::new();
                 wake.attach(&mut first);
                 assert!(!first.contains_key("wakeSettledZOrder"));
+                assert!(!first.contains_key("wakeSettledMinimized"));
                 wake.foreground_preserved = Some(true);
                 wake.cursor_preserved = Some(true);
                 check_settled_target(&mut wake, OWNER, Some(OWNER), false, boundary, SessionObservation {

@@ -3475,6 +3475,7 @@ mod tests {
         attach_interaction_session(&mut evidence, after.observation_since(before), false);
         eprintln!("wake-recheck={evidence:?} before={before:?} after={after:?}");
         assert_eq!(evidence["degradedReason"], "minimized_wake_failed");
+        assert_eq!(evidence["wakeSettledMinimized"], false);
         for key in ["windowMinimizedBefore", "minimizedWakeApplied", "windowMinimizedAtWakeRecheck",
             "windowMinimizedAfter", "foregroundPreserved", "cursorPreserved"] {
             assert_eq!(evidence[key], true, "{key}");

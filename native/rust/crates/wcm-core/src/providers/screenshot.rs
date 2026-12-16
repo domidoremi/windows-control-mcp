@@ -83,7 +83,8 @@ pub(crate) fn copy_capture_evidence(
         "windowStateChanged", "minimizedStrategy", "observationCompleted", "observationStatus",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeSettledMinimized",
+        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
     ] {
         if let Some(value) = source.get(key) {
@@ -2085,6 +2086,7 @@ mod imp {
                     super::super::copy_capture_evidence(&err.payload, &mut receipt);
                     assert_eq!(receipt["wakeTargetIdentityMatched"], json!(matched));
                     assert_eq!(receipt["wakeTargetIdentityPhase"], "after_settle");
+                    assert_eq!(receipt.get("wakeSettledMinimized"), Some(&serde_json::Value::Null));
                     assert_eq!(receipt["minimizedWakeApplied"], true);
                     assert_eq!(receipt["windowMinimizedAfter"], serde_json::Value::Null);
                     assert_eq!(receipt["windowStateChanged"], serde_json::Value::Null);
