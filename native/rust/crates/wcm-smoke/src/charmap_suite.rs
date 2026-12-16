@@ -5,6 +5,61 @@ use serde_json::{Value, json};
 #[cfg(any(windows, test))]
 use wcm_core::providers::vision::DecodedRgba;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CharmapScenario {
+    #[default]
+    Full,
+    CaptureWake,
+    Semantic,
+    Background,
+}
+
+impl CharmapScenario {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "full" => Ok(Self::Full),
+            "capture-wake" => Ok(Self::CaptureWake),
+            "semantic" => Ok(Self::Semantic),
+            "background" => Ok(Self::Background),
+            _ => Err("--scenario requires full, capture-wake, semantic or background".into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::CaptureWake => "capture-wake",
+            Self::Semantic => "semantic",
+            Self::Background => "background",
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn interaction_modes(self) -> &'static [&'static str] {
+        match self {
+            Self::Full => &["semantic", "background"],
+            Self::CaptureWake => &[],
+            Self::Semantic => &["semantic"],
+            Self::Background => &["background"],
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn includes_wake(self) -> bool {
+        matches!(self, Self::Full | Self::CaptureWake)
+    }
+
+    #[cfg(any(windows, test))]
+    fn verification_scope(self) -> &'static str {
+        match self {
+            Self::Full => "owned_charmap_advanced_view_checkbox_occlusion_and_explicit_wake",
+            Self::CaptureWake => "owned_charmap_occlusion_and_explicit_wake",
+            Self::Semantic => "owned_charmap_occluded_semantic_checkbox",
+            Self::Background => "owned_charmap_occluded_background_checkbox",
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 fn compare_occluded_frame(
     before: &DecodedRgba,
@@ -435,12 +490,27 @@ mod imp {
         Ok(())
     }
 
-    pub fn run_charmap_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
+    pub fn run_charmap_scenario(
+        options: CoreSmokeOptions,
+        scenario: CharmapScenario,
+    ) -> Result<SmokeReport, String> {
         if options.server_bin.is_none() {
             return Err("charmap requires --server-bin pointing to an already built server".into());
         }
         let started = Instant::now();
         let mut steps = Vec::new();
+        step(
+            &mut steps,
+            "application.acceptance-scope",
+            true,
+            Instant::now(),
+            json!({"selectedScenario":scenario.as_str(),
+                "fullSuiteRequested":scenario == CharmapScenario::Full,
+                "plannedInteractionModes":scenario.interaction_modes(),
+                "minimizationPlanned":scenario.includes_wake(),
+                "expectedResultVerified":false,
+                "arbitraryApplicationCompatibilityVerified":false}),
+        );
         let mut runtime = FixtureRuntime::planned()?;
         runtime.prepare()?;
         let runtime_dir = runtime.path().to_string_lossy().into_owned();
@@ -514,99 +584,109 @@ mod imp {
                 return Err("occluded frame did not preserve the target baseline content".into());
             }
 
-            stage = "application.semantic.click";
-            interact(server, application, &mut steps, "semantic", stage)?;
-            stage = "application.background.click";
-            interact(server, application, &mut steps, "background", stage)?;
+            for mode in scenario.interaction_modes() {
+                stage = if *mode == "semantic" {
+                    "application.semantic.click"
+                } else {
+                    "application.background.click"
+                };
+                interact(server, application, &mut steps, mode, stage)?;
+            }
 
-            // The clicks may change focus rendering even when they restore the checkbox value.
-            // Wake compares with the immediately preceding application state, at the same threshold.
-            thread::sleep(Duration::from_secs(1));
-            stage = "application.capture.before-minimize";
-            let (before_minimize, before_minimize_route) =
-                capture(server, &mut steps, stage, hash, "report_only")?;
-            step(
-                &mut steps,
-                "application.capture.interaction-difference",
-                true,
-                Instant::now(),
-                json!({
-                    "initialBaselineComparison":compare_occluded_frame(&before, &before_minimize, &before_route, &before_minimize_route),
-                    "observationOnly":true,"causeEstablished":false,
-                }),
-            );
-            stage = "application.minimize";
-            native_operation(&mut steps, stage, || application.minimize_noactivate())?;
-            let minimized = application.read_state()?;
-            if minimized["windowMinimized"] != true {
-                return Err("application did not become minimized".into());
-            }
-            thread::sleep(Duration::from_secs(1));
-            stage = "application.minimized.report-only";
-            let report = call(
-                server,
-                &mut steps,
-                stage,
-                "screenshot.capture",
-                json!({"windowHandleHash":hash,
-                "includePixels":true,"captureCursor":false,"minimizedStrategy":"report_only","evidenceLevel":"standard"}),
-            );
-            let still = native_operation(&mut steps, "application.minimized.native-state", || {
-                application.read_state()
-            });
-            let report = report?;
-            let still = still?;
-            let report_only = report["data"]["captureProduced"] == false
-                && report["data"]["captureReliable"] == false
-                && report["data"]["minimizedWakeAttempted"] == false
-                && report["data"]["minimizedWakeApplied"] == false
-                && still["windowMinimized"] == true;
-            step(
-                &mut steps,
-                "application.minimized.expected-state",
-                report_only,
-                Instant::now(),
-                json!({
-                "nativeState":still,"expectedResultVerified":report_only,"verificationScope":"minimized_report_only_preserves_state"}),
-            );
-            if !report_only {
-                return Err(
-                    "report_only did not preserve the minimized application boundary".into(),
+            if scenario.includes_wake() {
+                // The clicks may change focus rendering even when they restore the checkbox value.
+                // Wake compares with the immediately preceding application state, at the same threshold.
+                thread::sleep(Duration::from_secs(1));
+                stage = "application.capture.before-minimize";
+                let (before_minimize, before_minimize_route) =
+                    capture(server, &mut steps, stage, hash, "report_only")?;
+                step(
+                    &mut steps,
+                    "application.capture.interaction-difference",
+                    true,
+                    Instant::now(),
+                    json!({
+                        "initialBaselineComparison":compare_occluded_frame(&before, &before_minimize, &before_route, &before_minimize_route),
+                        "observationOnly":true,"causeEstablished":false,
+                    }),
                 );
+                stage = "application.minimize";
+                native_operation(&mut steps, stage, || application.minimize_noactivate())?;
+                let minimized = application.read_state()?;
+                if minimized["windowMinimized"] != true {
+                    return Err("application did not become minimized".into());
+                }
+                thread::sleep(Duration::from_secs(1));
+                stage = "application.minimized.report-only";
+                let report = call(
+                    server,
+                    &mut steps,
+                    stage,
+                    "screenshot.capture",
+                    json!({"windowHandleHash":hash,
+                    "includePixels":true,"captureCursor":false,"minimizedStrategy":"report_only","evidenceLevel":"standard"}),
+                );
+                let still = native_operation(&mut steps, "application.minimized.native-state", || {
+                    application.read_state()
+                });
+                let report = report?;
+                let still = still?;
+                let report_only = report["data"]["captureProduced"] == false
+                    && report["data"]["captureReliable"] == false
+                    && report["data"]["minimizedWakeAttempted"] == false
+                    && report["data"]["minimizedWakeApplied"] == false
+                    && still["windowMinimized"] == true;
+                step(
+                    &mut steps,
+                    "application.minimized.expected-state",
+                    report_only,
+                    Instant::now(),
+                    json!({
+                    "nativeState":still,"expectedResultVerified":report_only,"verificationScope":"minimized_report_only_preserves_state"}),
+                );
+                if !report_only {
+                    return Err(
+                        "report_only did not preserve the minimized application boundary".into(),
+                    );
+                }
+                thread::sleep(Duration::from_secs(1));
+                stage = "application.minimized.background-wake";
+                let restored = capture(server, &mut steps, stage, hash, "background_wake");
+                let state = native_operation(&mut steps, "application.restored.native-state", || {
+                    application.read_state()
+                });
+                let (restored, restored_route) = restored?;
+                let state = state?;
+                let content = compare_occluded_frame(
+                    &before_minimize,
+                    &restored,
+                    &before_minimize_route,
+                    &restored_route,
+                );
+                let woke = state["windowMinimized"] == false
+                    && state["identityMatched"] == true
+                    && content["expectedResultVerified"] == true;
+                step(
+                    &mut steps,
+                    "application.restored.expected-content",
+                    woke,
+                    Instant::now(),
+                    json!({
+                    "nativeState":state,"frameComparison":content,"expectedResultVerified":woke,
+                    "interactionWhileMinimizedVerified":false}),
+                );
+                if !woke {
+                    return Err("restored application state or target content was not verified".into());
+                }
+                for mode in scenario.interaction_modes() {
+                    stage = if *mode == "semantic" {
+                        "application.restored.semantic.click"
+                    } else {
+                        "application.restored.background.click"
+                    };
+                    interact(server, application, &mut steps, mode, stage)?;
+                }
             }
-            thread::sleep(Duration::from_secs(1));
-            stage = "application.minimized.background-wake";
-            let restored = capture(server, &mut steps, stage, hash, "background_wake");
-            let state = native_operation(&mut steps, "application.restored.native-state", || {
-                application.read_state()
-            });
-            let (restored, restored_route) = restored?;
-            let state = state?;
-            let content = compare_occluded_frame(
-                &before_minimize,
-                &restored,
-                &before_minimize_route,
-                &restored_route,
-            );
-            let woke = state["windowMinimized"] == false
-                && state["identityMatched"] == true
-                && content["expectedResultVerified"] == true;
-            step(
-                &mut steps,
-                "application.restored.expected-content",
-                woke,
-                Instant::now(),
-                json!({
-                "nativeState":state,"frameComparison":content,"expectedResultVerified":woke,
-                "interactionWhileMinimizedVerified":false}),
-            );
-            if !woke {
-                return Err("restored application state or target content was not verified".into());
-            }
-            stage = "application.restored.semantic.click";
-            interact(server, application, &mut steps, "semantic", stage)?;
-            stage = "application.restored.background.click";
-            interact(server, application, &mut steps, "background", stage)?;
             step(
                 &mut steps,
                 "application.expected-result",
@@ -614,7 +694,9 @@ mod imp {
                 Instant::now(),
                 json!({
                 "realApplicationAcceptancePerformed":true,"expectedResultVerified":true,
-                "verificationScope":"owned_charmap_advanced_view_checkbox_occlusion_and_explicit_wake",
+                "selectedScenario":scenario.as_str(),
+                "fullSuiteAcceptancePerformed":scenario == CharmapScenario::Full,
+                "verificationScope":scenario.verification_scope(),
                 "providerVerified":false,"strictSessionAcceptancePerformed":false,
                 "interactionWhileMinimizedVerified":false,"arbitraryApplicationCompatibilityVerified":false}),
             );
@@ -627,6 +709,7 @@ mod imp {
                 false,
                 Instant::now(),
                 json!({"failureStage":stage,"error":error,
+                "selectedScenario":scenario.as_str(),"fullSuiteAcceptancePerformed":false,
                 "expectedResultVerified":false,"strictSessionAcceptancePerformed":false,
                 "interactionWhileMinimizedVerified":false}),
             );
@@ -689,7 +772,11 @@ mod imp {
         );
         Ok(SmokeReport {
             ok: steps.iter().all(|step| step.ok),
-            suite: "charmap".to_string(),
+            suite: if scenario == CharmapScenario::Full {
+                "charmap".to_string()
+            } else {
+                format!("charmap-{}", scenario.as_str())
+            },
             server: server_desc,
             duration_ms: started.elapsed().as_millis(),
             step_count: steps.len(),
@@ -699,18 +786,43 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::run_charmap_smoke;
+pub use imp::run_charmap_scenario;
 
 #[cfg(not(windows))]
-pub fn run_charmap_smoke(
+pub fn run_charmap_scenario(
     _: crate::suites::CoreSmokeOptions,
+    _: CharmapScenario,
 ) -> Result<crate::suites::SmokeReport, String> {
     Err("charmap application acceptance requires Windows".into())
+}
+
+pub fn run_charmap_smoke(
+    options: crate::suites::CoreSmokeOptions,
+) -> Result<crate::suites::SmokeReport, String> {
+    run_charmap_scenario(options, CharmapScenario::Full)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_application_acceptance_cannot_select_the_full_interaction_sequence() {
+        let full = CharmapScenario::default();
+        assert_eq!(full, CharmapScenario::Full);
+        assert_eq!(full.interaction_modes(), &["semantic", "background"]);
+        assert!(full.includes_wake());
+        let capture = CharmapScenario::parse("capture-wake").unwrap();
+        assert!(capture.interaction_modes().is_empty());
+        assert!(capture.includes_wake());
+        for (selection, mode) in [("semantic", "semantic"), ("background", "background")] {
+            let scenario = CharmapScenario::parse(selection).unwrap();
+            assert_eq!(scenario.interaction_modes(), &[mode]);
+            assert!(!scenario.includes_wake());
+            assert_ne!(scenario.verification_scope(), full.verification_scope());
+        }
+        assert_ne!(capture.verification_scope(), full.verification_scope());
+    }
 
     #[test]
     fn application_occlusion_check_requires_content_and_a_comparable_target_baseline() {

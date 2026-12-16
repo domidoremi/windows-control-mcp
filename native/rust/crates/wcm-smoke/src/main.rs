@@ -4,7 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use wcm_smoke::charmap_suite::run_charmap_smoke;
+use wcm_smoke::charmap_suite::{CharmapScenario, run_charmap_scenario};
 use wcm_smoke::fixture_window::run_fixture_window;
 use wcm_smoke::suites::{
     CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
@@ -35,6 +35,26 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn charmap_options(args: &[String]) -> Result<(CoreSmokeOptions, CharmapScenario), String> {
+    let mut options = CoreSmokeOptions::default();
+    let mut scenario = CharmapScenario::default();
+    let mut idx = 0;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        if !matches!(flag, "--root" | "--server-bin" | "--scenario") {
+            return Err(format!("unknown argument for charmap: {flag}"));
+        }
+        let value = next_arg(args, &mut idx, flag)?;
+        match flag {
+            "--root" => options.root = Some(PathBuf::from(value)),
+            "--server-bin" => options.server_bin = Some(PathBuf::from(value)),
+            _ => scenario = CharmapScenario::parse(&value)?,
+        }
+        idx += 1;
+    }
+    Ok((options, scenario))
+}
+
 fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
@@ -42,7 +62,9 @@ fn print_usage() {
     eprintln!(
         "  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]"
     );
-    eprintln!("  windows-control-smoke charmap [--root <dir>] --server-bin <path>");
+    eprintln!(
+        "  windows-control-smoke charmap [--root <dir>] --server-bin <path> [--scenario full|capture-wake|semantic|background]"
+    );
     eprintln!("  windows-control-smoke agent-lifecycle [--root <dir>]");
     eprintln!("  windows-control-smoke fixture-window [--title <title>]");
 }
@@ -168,29 +190,14 @@ fn run() -> ExitCode {
             }
         }
         "charmap" => {
-            let mut opts = CoreSmokeOptions::default();
-            let mut idx = 0;
-            while idx < rest.len() {
-                let flag = rest[idx].as_str();
-                if !matches!(flag, "--root" | "--server-bin") {
-                    eprintln!("unknown argument for charmap: {flag}");
+            let (opts, scenario) = match charmap_options(rest) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!("{error}");
                     return ExitCode::from(2);
                 }
-                let value = match next_arg(rest, &mut idx, flag) {
-                    Ok(value) => PathBuf::from(value),
-                    Err(error) => {
-                        eprintln!("{error}");
-                        return ExitCode::from(2);
-                    }
-                };
-                if flag == "--root" {
-                    opts.root = Some(value);
-                } else {
-                    opts.server_bin = Some(value);
-                }
-                idx += 1;
-            }
-            match run_charmap_smoke(opts) {
+            };
+            match run_charmap_scenario(opts, scenario) {
                 Ok(report) => print_json(&report),
                 Err(error) => {
                     eprintln!("smoke charmap: {error}");
@@ -263,4 +270,36 @@ fn run() -> ExitCode {
 
 fn main() -> ExitCode {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charmap_cli_preserves_full_default_and_selects_one_explicit_scenario() {
+        let args = ["--server-bin", "C:/a server/native.exe", "--root", "C:/a root"]
+            .map(String::from);
+        let (options, scenario) = charmap_options(&args).unwrap();
+        assert_eq!(scenario, CharmapScenario::Full);
+        assert_eq!(options.server_bin, Some(PathBuf::from("C:/a server/native.exe")));
+        assert_eq!(options.root, Some(PathBuf::from("C:/a root")));
+        for value in ["capture-wake", "semantic", "background"] {
+            let mut selected = args.to_vec();
+            selected.extend(["--scenario".into(), value.into()]);
+            assert_eq!(charmap_options(&selected).unwrap().1.as_str(), value);
+        }
+    }
+
+    #[test]
+    fn charmap_cli_rejects_unknown_or_incomplete_selection_before_launch() {
+        for args in [
+            vec!["--scenario"],
+            vec!["--scenario", "invalid"],
+            vec!["--scenario", ""],
+            vec!["--scenario", "background", "--unexpected"],
+        ] {
+            assert!(charmap_options(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+        }
+    }
 }
