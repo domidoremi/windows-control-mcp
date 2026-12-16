@@ -117,6 +117,8 @@ When `action.interact` includes `targetId`, the ID must resolve after trimming. 
 
 For Win32 background pointer actions, the center of a UIA, OCR or image target uses screen pixels. Omit `coordSpace` or use `coordSpace="screen"` to use that center. With `coordSpace="client"`, provide both `x` and `y` relative to the top-level client area. Omitting both returns `validation_failed` at `$.coordSpace` before wake, capture or dispatch.
 
+For Win32 background scroll, `action.interact` retains the parsed `deltaX` and `deltaY` in success and failure receipts, including the default `(0, -120)`. Target lookup, minimized-window policy and visual preflight failures preserve this plan without claiming that a wheel message was queued. Check `dispatchPrimitiveAttempts` and `dispatchPrimitiveAcknowledgements` separately.
+
 For UIA scroll, `action.interact` accepts a single nonzero axis. The sign of `deltaX` or `deltaY` selects the direction. `amount` is the planned count of three small steps. Provider failures retain the deltas, `direction`, `amount` and `timeoutMs`. Check `dispatchPrimitiveAcknowledgements` for acknowledged calls. A percentage change alone cannot verify completion or exact distance.
 
 After CDP scroll arguments are parsed, receipts retain the planned `deltaX` and `deltaY` even on failure. Positive `deltaY` means up. Only the outgoing CDP request reverses this sign. If the reply is lost, `dispatched=null` leaves delivery unconfirmed. Read back the page position before retrying. A CDP input call is confirmed only by a matching id, no error, and an object `result`; an empty object is valid. Missing, null, and non-object results leave dispatch and cleanup unconfirmed, with an outstanding button release kept in `pendingReleaseCount`.

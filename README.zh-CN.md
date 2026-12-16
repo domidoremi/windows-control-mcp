@@ -117,6 +117,8 @@ Win32 后台消息和 CDP 的 `rightClick` 默认使用 `right`，其他需要�
 
 Win32 后台指针操作使用 UIA、OCR 或模板目标的中心点时，坐标单位为屏幕物理像素。省略 `coordSpace` 或指定 `coordSpace="screen"` 即可使用该中心点。指定 `coordSpace="client"` 时须提供相对于顶层窗口客户区的 `x` 和 `y`。两者都省略时，`$.coordSpace` 返回 `validation_failed`，不唤醒、不截图、不派发。
 
+`action.interact` 的 Win32 后台滚轮在成功和失败回执中均保留已解析的 `deltaX` 和 `deltaY`，包括默认值 `(0, -120)`。目标查找失败、最小化策略拒绝和视觉预检失败也保留计划增量。计划值不代表滚轮消息已入队，发送尝试和确认次数分别见 `dispatchPrimitiveAttempts` 与 `dispatchPrimitiveAcknowledgements`。
+
 `action.interact` 通过 UIA 滚动时只接受一个非零轴。`deltaX` 或 `deltaY` 的正负决定方向，`amount` 表示计划执行 3 个小步。提供程序失败时保留原始增量、`direction`、`amount` 和 `timeoutMs`。已确认的调用次数见 `dispatchPrimitiveAcknowledgements`。仅凭百分比变化无法确认全部步骤完成或精确滚动距离。
 
 CDP 滚动参数解析成功后，失败回执也保留计划的 `deltaX` 和 `deltaY`。`deltaY` 为正表示向上，仅发送给 CDP 的值会反转符号。若应答丢失，`dispatched=null` 表示无法确认派发结果。重试前先读回页面位置。CDP 输入调用仅在收到 id 匹配、无错误且 `result` 为对象的应答后确认，空对象有效。缺失、null 或非对象结果均无法确认派发或清理；尚待释放的按钮会保留在 `pendingReleaseCount`。

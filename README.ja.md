@@ -117,6 +117,8 @@ Win32 バックグラウンドメッセージと CDP では、`rightClick` の�
 
 Win32 のバックグラウンドポインター操作で UIA、OCR、画像テンプレートの対象の中心点を使う場合、座標は画面上の物理ピクセルです。`coordSpace` を省略するか `coordSpace="screen"` を指定します。`coordSpace="client"` の場合はトップレベルウィンドウのクライアント領域を基準に `x` と `y` を指定します。両方を省略すると `$.coordSpace` で `validation_failed` を返し、復元、キャプチャ、送信は行いません。
 
+Win32 バックグラウンドスクロールでは、`action.interact` は成功時も失敗時も解析済みの `deltaX` と `deltaY` を保持します。既定値は `(0, -120)` です。対象の検索失敗、最小化ポリシーによる拒否、画面の事前確認失敗でも予定値を保持します。予定値はホイールメッセージのキュー投入を示しません。試行数と確認数は `dispatchPrimitiveAttempts` と `dispatchPrimitiveAcknowledgements` に別々に記録します。
+
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
 
 CDP スクロールの引数を解析した後は、失敗時も予定した `deltaX` と `deltaY` を記録します。正の `deltaY` は上方向を表し、CDP への送信時だけ符号を反転します。応答が失われると `dispatched=null` となり、送信結果は未確認です。再試行前にページのスクロール位置を確認します。CDP 入力呼び出しは、id が一致しエラーがなく `result` がオブジェクトである場合にだけ確認済みです。空のオブジェクトは有効です。result がない場合、null、または非オブジェクトの場合、入力とクリーンアップは未確認となり、未解放のボタンは `pendingReleaseCount` に記録されます。
