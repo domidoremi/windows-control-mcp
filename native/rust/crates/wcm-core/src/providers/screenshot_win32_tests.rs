@@ -2576,6 +2576,14 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
     attach_memory_capture_failure(
         &mut error, Some(false), Some(false), observation, CaptureOptions::default(), None,
     );
+    println!(
+        "print-window-frame-budget-acceptance={}",
+        json!({
+            "code": error.code, "message": error.message, "payload": error.payload,
+            "fixtureWmPrintCallsBefore": print_calls,
+            "fixtureWmPrintCallsAfter": PRINT_WINDOW_CALLS.load(Ordering::SeqCst),
+        }),
+    );
     assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
     assert_eq!(error.code, "budget_exceeded");
     assert_eq!(error.payload["captureStage"], json!("print_window_physical_size"));
@@ -2587,7 +2595,6 @@ fn print_window_budget_failure_retains_wgc_and_session_evidence_without_renderin
     assert_eq!(error.payload["observationCompleted"], json!(false));
     assert!(error.payload.contains_key("foregroundPreserved"));
     assert!(error.payload.contains_key("cursorPreserved"));
-    println!("print-window-frame-budget-acceptance={}", json!(error.payload));
 }
 
 #[test]
