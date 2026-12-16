@@ -1496,7 +1496,7 @@ impl Runtime {
                 screenshot::mark_capture_not_attempted(&mut err.payload);
                 return self.interaction_provider_failure(
                     tool, started_at, &err, "win32-bg-message",
-                    "Use screen coordinates within the Win32 message range or select a semantic route.",
+                    "Use Win32 wheel deltas and screen coordinates in the signed 16-bit range or select a semantic route.",
                 );
             }
             let no_op = prepared.is_no_op();
@@ -2109,13 +2109,12 @@ impl<'a> BackgroundAction<'a> {
     }
 
     fn validate_before_wake(&self, space: bg_input::CoordSpace) -> Result<(), crate::providers::ProviderError> {
-        // Only screen-space wheel inputs already equal the final message coordinates.
-        // Client/child conversion requires a current window and is validated by the provider.
-        if space == bg_input::CoordSpace::Screen
-            && let Self::Scroll(x, y, dx, dy) = self
-            && (*dx != 0 || *dy != 0)
-        {
-            bg_input::checked_message_lparam(*x, *y, space)?;
+        if let Self::Scroll(x, y, dx, dy) = self {
+            bg_input::checked_wheel_deltas(*dx, *dy)?;
+            // Client points need a current window for conversion to screen coordinates.
+            if space == bg_input::CoordSpace::Screen && !self.is_no_op() {
+                bg_input::checked_message_lparam(*x, *y, space)?;
+            }
         }
         Ok(())
     }
@@ -3925,6 +3924,38 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn background_wheel_rejects_either_oversized_axis_before_wake_or_partial_dispatch() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (dx, dy) in [(32768, -120), (120, -32769), (i32::MIN, i32::MAX)] {
+            for space in ["screen", "client"] {
+                for level in ["summary", "standard"] {
+                    let result = runtime.run_tool("action.interact", &json!({
+                        "action":"scroll", "executionMode":"background", "windowHandleHash":"not-a-window",
+                        "coordSpace":space, "x":10, "y":20, "deltaX":dx, "deltaY":dy,
+                        "minimizedStrategy":"background_wake", "verifyVisualChange":true, "evidenceLevel":level,
+                    }));
+                    let result = crate::result::apply_evidence_level(result, Some(level), None);
+                    assert_eq!(result["error"]["code"], "validation_failed", "{result:?}");
+                    let ev = &result["evidence"];
+                    assert_eq!(ev["degradedReason"], "message_wheel_delta_out_of_range");
+                    assert_eq!(ev["route"], "win32-bg-message");
+                    assert_eq!(ev["deltaX"], dx);
+                    assert_eq!(ev["deltaY"], dy);
+                    assert_eq!(ev["dispatchStage"], "before_dispatch");
+                    assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+                    assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+                    for field in ["minimizedWakeAttempted", "captureAttempted", "dispatched",
+                        "partialDispatchPossible", "verified"] {
+                        assert_eq!(ev[field], false, "{level} {space} {field}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn out_of_range_scroll_reports_no_wake_capture_or_dispatch_at_both_evidence_levels() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         for level in ["standard", "summary"] {
@@ -4190,6 +4221,7 @@ mod tests {
         for (args, expected_dir, expected_timeout, expected_dx, expected_dy) in [
             (json!({"action":"scroll", "targetId":"semantic-uia"}), "down", 800, 0, -120),
             (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":-40.0}), "left", 800, -40, 0),
+            (json!({"action":"scroll", "targetId":"semantic-uia", "deltaX":40000}), "right", 800, 40000, 0),
             (json!({"action":"scroll", "targetId":"semantic-uia", "windowHandleHash":" NOT-a-WINDOW ", "deltaX":40}), "right", 800, 40, 0),
             (
                 json!({ "action": "scroll", "targetId": "semantic-uia", "executionMode": "semantic", "deltaY": 120.0, "timeoutMs": 50.0 }),

@@ -69,12 +69,8 @@ pub(crate) fn checked_message_lparam(
 ) -> Result<isize, crate::providers::ProviderError> {
     let (Ok(message_x), Ok(message_y)) = (i16::try_from(x), i16::try_from(y)) else {
         let message = "Win32 message coordinates must fit signed 16-bit values.";
-        let payload = crate::types::JsonObject::from_iter([
-            ("ok".to_string(), json!(false)),
-            ("code".to_string(), json!("validation_failed")),
-            ("message".to_string(), json!(message)),
-            ("route".to_string(), json!("win32-bg-message")),
-            ("degradedReason".to_string(), json!("message_coordinate_out_of_range")),
+        let mut err = message_range_error(message, "message_coordinate_out_of_range");
+        err.payload.extend([
             ("messagePoint".to_string(), json!({ "x": x, "y": y })),
             ("messageCoordSpace".to_string(), json!(match message_space {
                 CoordSpace::Client => "client",
@@ -84,25 +80,53 @@ pub(crate) fn checked_message_lparam(
             ("messageCoordinateRange".to_string(), json!({
                 "min": i16::MIN, "max": i16::MAX,
             })),
-            ("dispatched".to_string(), json!(false)),
-            ("dispatchStage".to_string(), json!("before_dispatch")),
-            ("dispatchPrimitiveAttempts".to_string(), json!(0)),
-            ("dispatchPrimitiveAcknowledgements".to_string(), json!(0)),
-            ("partialDispatchPossible".to_string(), json!(false)),
-            ("failedPrimitivePostAttempted".to_string(), json!(false)),
-            ("cleanupAttempted".to_string(), json!(false)),
-            ("cleanupPrimitiveAttempts".to_string(), json!(0)),
-            ("cleanupPrimitiveAcknowledgements".to_string(), json!(0)),
-            ("cleanupDispatchAcknowledged".to_string(), serde_json::Value::Null),
-            ("pendingReleaseCount".to_string(), json!(0)),
-            ("inputStateVerified".to_string(), json!(false)),
-            ("verified".to_string(), json!(false)),
-            ("fallbackAttempted".to_string(), json!(false)),
-            ("intrusiveFallbackRequired".to_string(), json!(false)),
         ]);
-        return Err(crate::providers::ProviderError::new("validation_failed", message, payload));
+        return Err(err);
     };
     Ok(pack_lparam_xy(i32::from(message_x), i32::from(message_y)))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn checked_wheel_deltas(dx: i32, dy: i32) -> Result<(i16, i16), crate::providers::ProviderError> {
+    match (i16::try_from(dx), i16::try_from(dy)) {
+        (Ok(x), Ok(y)) => Ok((x, y)),
+        _ => {
+            let mut err = message_range_error(
+                "Win32 wheel deltaX and deltaY must each be between -32768 and 32767.",
+                "message_wheel_delta_out_of_range",
+            );
+            err.payload.insert("deltaX".into(), json!(dx));
+            err.payload.insert("deltaY".into(), json!(dy));
+            Err(err)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn message_range_error(message: &str, reason: &str) -> crate::providers::ProviderError {
+    let payload = crate::types::JsonObject::from_iter([
+        ("ok".to_string(), json!(false)),
+        ("code".to_string(), json!("validation_failed")),
+        ("message".to_string(), json!(message)),
+        ("route".to_string(), json!("win32-bg-message")),
+        ("degradedReason".to_string(), json!(reason)),
+        ("dispatched".to_string(), json!(false)),
+        ("dispatchStage".to_string(), json!("before_dispatch")),
+        ("dispatchPrimitiveAttempts".to_string(), json!(0)),
+        ("dispatchPrimitiveAcknowledgements".to_string(), json!(0)),
+        ("partialDispatchPossible".to_string(), json!(false)),
+        ("failedPrimitivePostAttempted".to_string(), json!(false)),
+        ("cleanupAttempted".to_string(), json!(false)),
+        ("cleanupPrimitiveAttempts".to_string(), json!(0)),
+        ("cleanupPrimitiveAcknowledgements".to_string(), json!(0)),
+        ("cleanupDispatchAcknowledged".to_string(), serde_json::Value::Null),
+        ("pendingReleaseCount".to_string(), json!(0)),
+        ("inputStateVerified".to_string(), json!(false)),
+        ("verified".to_string(), json!(false)),
+        ("fallbackAttempted".to_string(), json!(false)),
+        ("intrusiveFallbackRequired".to_string(), json!(false)),
+    ]);
+    crate::providers::ProviderError::new("validation_failed", message, payload)
 }
 
 /// Pack wheel delta and modifier key flags into Win32 `WPARAM` (`MAKEWPARAM(key_state, delta)`).
@@ -1183,6 +1207,7 @@ mod imp {
         delta_x: i32,
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
+        let (delta_x, delta_y) = super::checked_wheel_deltas(delta_x, delta_y)?;
         let (target, cx, cy, sx, sy) = resolve_child_target(ctx.top, x, y, coord_space)?;
         let releases = if delta_x == 0 && delta_y == 0 {
             // No message is encoded or posted for a zero-delta action.
@@ -1191,12 +1216,10 @@ mod imp {
             let screen_lparam = checked_message_lparam(sx, sy, CoordSpace::Screen)?;
             ctx.sequence(target, |sequence| {
                 if delta_y != 0 {
-                    let clamped = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    sequence.post(WM_MOUSEWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+                    sequence.post(WM_MOUSEWHEEL, pack_wheel_wparam(delta_y, 0), screen_lparam)?;
                 }
                 if delta_x != 0 {
-                    let clamped = delta_x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    sequence.post(WM_MOUSEHWHEEL, pack_wheel_wparam(clamped, 0), screen_lparam)?;
+                    sequence.post(WM_MOUSEHWHEEL, pack_wheel_wparam(delta_x, 0), screen_lparam)?;
                 }
                 Ok(())
             })?
@@ -2002,6 +2025,18 @@ mod tests {
                     assert!(checked_message_lparam(x, y, CoordSpace::Client).is_ok());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wheel_deltas_preserve_both_signed_limits_and_reject_overflow() {
+        assert_eq!(checked_wheel_deltas(-32768, 32767).unwrap(), (i16::MIN, i16::MAX));
+        assert_eq!(checked_wheel_deltas(32767, -32768).unwrap(), (i16::MAX, i16::MIN));
+        for (dx, dy) in [(32768, -120), (-32769, 0), (120, 32768), (0, -32769)] {
+            let err = checked_wheel_deltas(dx, dy).unwrap_err();
+            assert_eq!(err.payload["deltaX"], dx);
+            assert_eq!(err.payload["deltaY"], dy);
+            assert_eq!(err.payload["dispatchPrimitiveAttempts"], 0);
         }
     }
 
@@ -2937,6 +2972,25 @@ mod tests {
         assert_eq!(invalid_screen_scroll["evidence"]["windowStateChanged"], json!(false));
         assert!(invalid_screen_scroll["evidence"]["verification"].get("beforeCapture").is_none());
         assert_live_session_preserved(before_range_check, invalid_screen_scroll["evidence"].as_object().unwrap());
+        assert!(unsafe { IsIconic(target_hwnd) }.as_bool());
+        let before_delta_check = crate::providers::window::SessionSnapshot::capture();
+        let invalid_delta = runtime.run_tool("action.interact", &json!({
+            "action": "scroll", "executionMode": "background", "windowHandleHash": target_hash,
+            "coordSpace": "client", "x": 10, "y": 20, "deltaX": 40000, "deltaY": -120,
+            "minimizedStrategy": "background_wake", "verifyVisualChange": true,
+        }));
+        assert_eq!(invalid_delta["error"]["code"], "validation_failed", "{invalid_delta:?}");
+        let ev = &invalid_delta["evidence"];
+        assert_eq!(ev["degradedReason"], "message_wheel_delta_out_of_range");
+        assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(ev["windowMinimizedBefore"], true);
+        assert_eq!(ev["windowMinimizedAfter"], true);
+        assert_eq!(ev.get("visualChangeObserved"), Some(&serde_json::Value::Null));
+        for key in ["minimizedWakeAttempted", "windowStateChanged", "captureAttempted", "dispatched", "verified"] {
+            assert_eq!(ev[key], false, "{key}: {invalid_delta:?}");
+        }
+        assert_live_session_preserved(before_delta_check, ev.as_object().unwrap());
         assert!(unsafe { IsIconic(target_hwnd) }.as_bool());
         let out_of_range_no_op = runtime.run_tool("action.interact", &json!({
             "action": "scroll", "executionMode": "background", "windowHandleHash": target_hash,

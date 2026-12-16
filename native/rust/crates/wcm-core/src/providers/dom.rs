@@ -5277,7 +5277,10 @@ mod tests {
         assert_eq!(wheel["deltaY"], json!(120));
         assert_eq!(wheel["verified"], json!(false));
 
-        for (args, dx, dy) in [(json!({"deltaX":-15.0}), -15., 0.), (json!({}), 0., 120.)] {
+        for (args, dx, dy) in [
+            (json!({"deltaX":-15.0}), -15., 0.), (json!({}), 0., 120.),
+            (json!({"deltaX":40000, "deltaY":-40000}), 40000., 40000.),
+        ] {
             let mock = MockCdp::start(vec![Some(json!({}))]);
             let wheel = dom_input_dispatch(&mock.target, "scroll", args.as_object().unwrap()).unwrap();
             let requests = mock.finish();
