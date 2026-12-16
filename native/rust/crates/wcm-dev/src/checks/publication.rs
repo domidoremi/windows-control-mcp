@@ -11,7 +11,12 @@ use crate::client_entry::{
 
 use super::workspace::FORBIDDEN_LEGACY_WORKSPACE_PATHS;
 use super::{IgnoreEntry, Issue, PublicationCheckResult};
-const EXPECTED_TRACKED_DOCS: [&str; 3] = ["README.ja.md", "README.md", "README.zh-CN.md"];
+const EXPECTED_TRACKED_DOCS: [&str; 4] = [
+    "CHANGELOG.md",
+    "README.ja.md",
+    "README.md",
+    "README.zh-CN.md",
+];
 
 const REQUIRED_IGNORED_PATHS: [&str; 6] = [
     ".env",
