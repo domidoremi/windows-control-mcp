@@ -299,6 +299,8 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 .\native\rust\target\debug\windows-control-smoke.exe charmap --root . --server-bin .\native\rust\target\debug\windows-control-mcp-native.exe
 ```
 
+`--scenario` 默认 `full`，保持完整操作顺序并在首个操作失败后停止。`capture-wake` 仅验收遮挡、最小化只报告捕获和显式唤醒，不执行交互；`semantic` 和 `background` 分别验收遮挡及所选路径的一次复选框交互。每次调用新建应用实例，记录所选场景、计划操作和实际失败。专项报告使用独立套件名称，返回 `fullSuiteAcceptancePerformed=false`；专项通过不得替代失败或未执行的完整验收。各场景均要求原有会话检查、独立结果读回和清理。
+
 - 应用交互按 UIA automation ID `119` 定位“高级查看”复选框，语义点击要求 `TogglePattern`。显式后台点击使用独立读回的物理屏幕坐标，要求 `resolvedChildHash` 与该复选框一致。两条路径均不发送系统输入、不操作剪贴板。
 - 遮挡验收创建专用非激活遮挡窗口，检查矩形包含和 Z 序邻接，再将目标截图与基线比较。路径和尺寸必须相同；内容检查排除空白基线和品红遮挡画面。`applicationRedrawVerified=false` 保持不变：内容一致不能证明应用已重新绘制。
 - 最小化单独验收。`report_only` 必须保持原生窗口最小化，不尝试唤醒、不生成可靠帧。显式 `background_wake` 必须核对唤醒回执、独立观察到的恢复状态，并将目标内容与最小化前紧邻采集的基线比较。与初始基线的差异另存为 `observationOnly=true`、`causeEstablished=false`，原因未确认时不作归因。后续交互仅在恢复后执行。`interactionWhileMinimizedVerified=false` 保持不变。

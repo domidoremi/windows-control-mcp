@@ -299,6 +299,8 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 .\native\rust\target\debug\windows-control-smoke.exe charmap --root . --server-bin .\native\rust\target\debug\windows-control-mcp-native.exe
 ```
 
+`--scenario` の既定値は `full` で、元の操作順序を維持し、最初の操作失敗後に停止します。`capture-wake` は遮蔽、最小化状態の報告のみの取得、明示的な復元を検証し、操作は送信しません。`semantic` と `background` はそれぞれ遮蔽と選択した経路でのチェックボックス操作だけを検証します。呼び出しごとに新しいアプリを作成し、選択したシナリオ、予定の操作、実際の失敗を記録します。個別のレポートは別のスイート名と `fullSuiteAcceptancePerformed=false` を使用し、その成功で失敗した、または未実行の完全な検証を置き換えてはなりません。すべてのシナリオで元のセッション確認、独立した結果の読み取り、終了処理を要求します。
+
 - アプリの操作は UIA automation ID `119` で詳細表示のチェックボックスを特定し、セマンティックなクリックに `TogglePattern` を要求します。明示的なバックグラウンドクリックは独立して取得した物理画面座標を使い、`resolvedChildHash` がそのチェックボックスと一致することを要求します。どちらもシステム入力の送信やクリップボード操作は行いません。
 - 遮蔽の検証はアクティブ化しない専用ウィンドウを作成し、矩形の包含と Z オーダーの隣接を確認してから、対象の画像を基準画像と比較します。取得経路と寸法の一致を要求し、内容の確認で空白の基準画像とマゼンタの遮蔽画像を除外します。`applicationRedrawVerified=false` を保持します。内容の一致だけではアプリの新しい再描画を確認できません。
 - 最小化は別の段階で検証します。`report_only` はネイティブウィンドウの最小化を維持し、復元の試行や信頼できるフレームの生成を行わないことを要求します。明示的な `background_wake` では復元の応答と独立して観測した復元状態を確認し、対象画像を最小化の直前に取得した基準画像と比較します。初期の基準画像との差分は `observationOnly=true`、`causeEstablished=false` として別に記録し、未確認の原因には帰属させません。後続の操作は復元後だけに行い、`interactionWhileMinimizedVerified=false` を保持します。
