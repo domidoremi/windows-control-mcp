@@ -119,7 +119,7 @@ Win32 のバックグラウンドポインター操作で UIA、OCR、画像テ�
 
 `action.interact` の UIA スクロールでは、非ゼロの軸は 1 つだけ指定できます。`deltaX` または `deltaY` の符号が方向を決め、`amount` は予定した小刻みな操作 3 回を示します。プロバイダーの失敗時にも元の増分、`direction`、`amount`、`timeoutMs` を保持します。応答を確認した回数は `dispatchPrimitiveAcknowledgements` に記録します。割合の変化だけでは全操作の完了や正確な移動距離を確認できません。
 
-CDP スクロールの引数を解析した後は、失敗時も予定した `deltaX` と `deltaY` を記録します。正の `deltaY` は上方向を表し、CDP への送信時だけ符号を反転します。応答が失われると `dispatched=null` となり、送信結果は未確認です。再試行前にページのスクロール位置を確認します。
+CDP スクロールの引数を解析した後は、失敗時も予定した `deltaX` と `deltaY` を記録します。正の `deltaY` は上方向を表し、CDP への送信時だけ符号を反転します。応答が失われると `dispatched=null` となり、送信結果は未確認です。再試行前にページのスクロール位置を確認します。CDP 入力呼び出しは、id が一致しエラーがなく `result` がオブジェクトである場合にだけ確認済みです。空のオブジェクトは有効です。result がない場合、null、または非オブジェクトの場合、入力とクリーンアップは未確認となり、未解放のボタンは `pendingReleaseCount` に記録されます。
 
 オプションの旧 API `action.scroll` でも UIA プロバイダーの失敗時に要求した `direction`、`amount`、`timeoutMs` を保持します。予定回数と確認済みの回数 `dispatchPrimitiveAcknowledgements` は別々に記録します。
 
