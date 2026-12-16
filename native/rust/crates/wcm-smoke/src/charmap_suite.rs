@@ -309,6 +309,7 @@ mod imp {
         let hash = state["windowHandleHash"]
             .as_str()
             .ok_or("missing window hash")?;
+        let mut wait_query = json!({"windowHandleHash":hash,"automationId":"119","controlType":"CheckBox"});
         let args = if mode == "semantic" {
             let resolved = call(
                 client,
@@ -328,6 +329,9 @@ mod imp {
             {
                 return Err("resolved application checkbox identity/pattern differs".into());
             }
+            let runtime_id = target["runtimeIdHash"].as_str().filter(|id| !id.is_empty())
+                .ok_or("resolved checkbox has no runtime ID")?;
+            wait_query["runtimeIdHash"] = json!(runtime_id);
             json!({"action":"click","executionMode":"semantic","targetId":target["targetId"],"timeoutMs":1000,"evidenceLevel":"standard"})
         } else {
             let bounds = &state["checkboxBounds"];
@@ -366,7 +370,69 @@ mod imp {
         if !acknowledged || !target_matches {
             return Err("interaction dispatch or checkbox destination was not confirmed".into());
         }
-        observed
+        observed?;
+
+        // This is a new read-only observation after the independent native oracle.
+        // Keep the original dispatch receipt and its immediate readback unchanged.
+        let expected = if before == 0 { "on" } else { "off" };
+        let native_session = if mode == "background" {
+            let started = call(
+                client, steps, &format!("{stage}.state-wait.start"), "observe.start",
+                json!({"windowHandleHash":hash,"includeUiaEvents":true,"includeWindowSummary":false,"ttlMs":10000,"evidenceLevel":"standard"}),
+            )?;
+            Some(started["data"]["sessionId"].as_str().ok_or("native state wait has no session ID")?.to_string())
+        } else {
+            None
+        };
+        let mut wait_args = json!({
+            "condition":"uia_toggle_state","expectedToggleState":expected,"query":wait_query,
+            "timeoutMs":5000,"intervalMs":100,"evidenceLevel":"standard",
+        });
+        if let Some(session_id) = &native_session {
+            wait_args["sessionId"] = json!(session_id);
+            wait_args["eventFallbackMs"] = json!(2000);
+        }
+        let waited = call(client, steps, &format!("{stage}.state-wait"), "observe.waitFor", wait_args);
+        let stopped = if let Some(session_id) = &native_session {
+            call(
+                client, steps, &format!("{stage}.state-wait.stop"), "observe.stop",
+                json!({"sessionId":session_id,"evidenceLevel":"standard"}),
+            ).map(|_| ())
+        } else {
+            Ok(())
+        };
+        let waited = waited?;
+        stopped?;
+        let condition_verified = ["data", "evidence"].iter().all(|section| {
+            let payload = &waited[section];
+            payload["conditionVerified"] == true
+                && payload["toggleState"] == expected
+                && payload["expectedToggleState"] == expected
+                && payload["uiaStateIdentityMatched"] == true
+                && payload["toggleStateObservation"]["readCompleted"] == true
+                && payload["dispatched"] == false
+                && payload["verified"] == false
+                && payload["captureAttempted"] == false
+                && payload["minimizedWakeAttempted"] == false
+                && payload.get("visualChangeObserved") == Some(&Value::Null)
+        }) && waited["data"]["target"]["windowHandleHash"] == hash
+            && waited["data"]["target"]["automationId"] == "119"
+            && waited["data"]["target"]["controlType"] == "CheckBox"
+            && waited["data"]["waitRoute"] == if native_session.is_some() {
+                "uia-native-events-with-periodic-recheck"
+            } else {
+                "interval-polling"
+            };
+        step(
+            steps, &format!("{stage}.state-wait.expected-result"), condition_verified, Instant::now(),
+            json!({"conditionVerified":condition_verified,"expectedToggleState":expected,
+                "verificationScope":"read_only_toggle_state_after_native_oracle","originalDispatchReceiptRetained":true,
+                "providerVerified":false,"actionCauseEstablished":false}),
+        );
+        if !condition_verified {
+            return Err("independent UIA toggle state wait was not verified".into());
+        }
+        Ok(())
     }
 
     pub fn run_charmap_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
