@@ -2331,17 +2331,24 @@ impl<'a> FrameWait<'a> {
         payload.insert("afterCapture".to_string(), json!(after));
         payload.insert("verified".to_string(), json!(false));
         let stamp = current.composition_time_100ns();
-        let skip = if baseline.route != current.route {
-            Some(("routeMismatchCount", "capture_route_changed"))
-        } else if stamp.zip(self.latest_composition).is_some_and(|(stamp, latest)| stamp < latest) {
-            Some(("olderCompositionCount", "older_wgc_composition"))
-        } else {
-            None
-        };
-        if let Some((counter, reason)) = skip {
-            let skipped = payload.get(counter).and_then(Value::as_u64).unwrap_or(0);
-            payload.insert(counter.to_string(), json!(skipped + 1));
-            payload.insert("comparisonSkippedReason".to_string(), json!(reason));
+        let route_mismatch = baseline.route != current.route;
+        let older_composition = stamp.zip(self.latest_composition)
+            .is_some_and(|(stamp, latest)| stamp < latest);
+        // A different capture route blocks comparison, but WGC samples still have an order.
+        self.latest_composition = self.latest_composition.max(stamp);
+        if route_mismatch || older_composition {
+            for (applies, counter) in [
+                (route_mismatch, "routeMismatchCount"),
+                (older_composition, "olderCompositionCount"),
+            ] {
+                if applies {
+                    let skipped = payload.get(counter).and_then(Value::as_u64).unwrap_or(0);
+                    payload.insert(counter.to_string(), json!(skipped + 1));
+                }
+            }
+            payload.insert("comparisonSkippedReason".to_string(), json!(
+                if route_mismatch { "capture_route_changed" } else { "older_wgc_composition" }
+            ));
             payload.insert("observationCompleted".to_string(), json!(false));
             payload.insert("observationStatus".to_string(), json!("comparison_skipped"));
             for key in ["visualChangeObserved", "resized", "diff"] {
@@ -2350,7 +2357,6 @@ impl<'a> FrameWait<'a> {
             return (false, payload);
         }
         // The comparison stays anchored to the first frame even as the ordering bound advances.
-        self.latest_composition = stamp.or(self.latest_composition);
         let resized = current.width != baseline.width || current.height != baseline.height;
         let diff = (!resized).then(|| vision::compute_frame_diff(
             &baseline.rgba, &current.rgba, current.width, current.height, channel_threshold,
@@ -5786,6 +5792,50 @@ mod tests {
         assert_eq!(err.payload["wgcErrorCount"], 2);
         assert_eq!(err.payload["lastWgcError"], "black frame");
         assert!(!err.payload.contains_key("wgcError"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_wait_counts_older_compositions_across_route_mismatches() {
+        let mut baseline = wake_frame();
+        baseline.route = "print-window";
+        let mut sample = baseline.clone();
+        sample.route = "wgc-d3d11";
+        sample.wgc_observation.composed_100ns = Some(300);
+        let mut frames = FrameWait::new(&baseline);
+        let (matched, first) = frames.compare(&sample, 0.01, 16, None);
+        assert!(!matched);
+        assert_eq!(first["routeMismatchCount"], 1);
+        assert!(!first.contains_key("olderCompositionCount"));
+        assert_eq!(first["comparisonSkippedReason"], "capture_route_changed");
+
+        sample.wgc_observation.composed_100ns = Some(200);
+        sample.session_observation.cursor_preserved = Some(false);
+        sample.rgba[0] = 0;
+        let (matched, second) = frames.compare(&sample, 0.01, 16, Some(&first));
+        assert!(!matched);
+        assert_eq!(second["routeMismatchCount"], 2);
+        assert_eq!(second["olderCompositionCount"], 1);
+        assert_eq!(second["comparisonSkippedReason"], "capture_route_changed");
+        assert_eq!(second["visualChangeObserved"], Value::Null);
+        assert_eq!(second["diff"], Value::Null);
+        assert_eq!(second["visualChangeObservedDuringWait"], Value::Null);
+        assert_eq!(second["dispatched"], false);
+        assert_eq!(second["verified"], false);
+
+        sample.route = baseline.route;
+        sample.session_observation.cursor_preserved = Some(true);
+        let (matched, recovered) = frames.compare(&sample, 0.01, 16, Some(&second));
+        assert!(matched);
+        assert_eq!(recovered["beforeCapture"]["route"], "print-window");
+        assert_eq!(recovered["afterCapture"]["route"], "print-window");
+        assert_eq!(recovered["diff"]["changedPixels"], 1);
+        assert_eq!(recovered["routeMismatchCount"], 2);
+        assert_eq!(recovered["olderCompositionCount"], 1);
+        assert_eq!(recovered["cursorPreserved"], false);
+        assert_eq!(recovered["foregroundPreserved"], true);
+        assert_eq!(recovered["visualChangeObservedDuringWait"], true);
+        assert_eq!(recovered["verified"], false);
     }
 
     #[cfg(windows)]
