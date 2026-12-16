@@ -2510,6 +2510,7 @@ fn prepare_frame_observation(
     evidence.insert("minimizedStrategy".to_string(), json!(minimized_strategy.as_str()));
     evidence.insert("windowHandleHash".to_string(), json!(window_hash));
     evidence.insert("timestampMs".to_string(), json!(now_ms()));
+    evidence.insert("dispatched".to_string(), json!(false));
     evidence.insert("verified".to_string(), json!(false));
     FrameObservation {
         window_hash: window_hash.to_string(), observed_at, composed_100ns, evidence, outcome,
@@ -5387,7 +5388,6 @@ mod tests {
         assert_eq!(retained.last_frame_identity, seeded_frame.identity);
         let deltas = snapshot["data"]["deltaEvents"].as_array().unwrap();
         let frame_event = deltas.iter().find(|event| event["type"] == "frame_capture_failed").unwrap();
-        assert_eq!(frame_event["verified"], json!(false));
         assert!(frame_event["seq"].is_u64());
 
         let events = runtime.run_tool("observe.events", &json!({"sessionId": session_id, "limit": 100}));
@@ -5398,10 +5398,11 @@ mod tests {
         assert_eq!(receipt["type"], "frame_capture_failed");
         assert_eq!(receipt["error"], frame_event["error"]);
         assert_eq!(receipt["observationStatus"], "unavailable");
-        assert_eq!(receipt["verified"], false);
         assert_eq!(receipt["windowHandleHash"], "nonexistent-frame-target");
-        #[cfg(windows)]
-        for view in [receipt, &snapshot["evidence"], &snapshot["data"], frame_event] {
+        for view in [&snapshot["data"]["frameObservation"], frame_event, receipt, &snapshot["evidence"], &snapshot["data"]] {
+            assert_eq!(view.get("dispatched"), Some(&json!(false)));
+            assert_eq!(view["verified"], false);
+            assert_eq!(view.get("visualChangeObserved"), Some(&Value::Null));
             assert_eq!(view["visualTargetIdentityPhase"], "before_baseline");
             assert_eq!(view["visualTargetIdentityScope"], "top_level_hwnd_thread_process");
             assert_eq!(view["visualTargetIdentityMatched"], Value::Null);
