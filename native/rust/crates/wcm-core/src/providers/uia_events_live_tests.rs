@@ -26,7 +26,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+    GetWindowLongPtrW, HWND_BOTTOM, IsWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, UnregisterClassW, WM_GETOBJECT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_OVERLAPPEDWINDOW,
@@ -514,39 +514,70 @@ impl Fixture {
         })
     }
 
-    fn finish(&mut self) {
+    fn try_finish(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::Release);
-        let worker = self.worker.take().unwrap();
+        let Some(worker) = self.worker.as_ref() else {
+            return Ok(());
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
         while !worker.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            worker.is_finished(),
-            "UIA fixture cleanup did not finish within three seconds"
-        );
-        worker.join().unwrap().unwrap();
+        if !worker.is_finished() {
+            return Err("UIA fixture cleanup did not finish within three seconds".to_string());
+        }
+        self.worker.take().unwrap().join()
+            .map_err(|_| "UIA fixture worker panicked during cleanup".to_string())?
+    }
+
+    fn finish(&mut self) {
+        let outcome = self.try_finish();
+        assert!(outcome.is_ok(), "UIA fixture cleanup failed: {outcome:?}");
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !worker.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if worker.is_finished() {
-                match worker.join() {
-                    Ok(Ok(())) => {}
-                    outcome => eprintln!("UIA fixture teardown failed: {outcome:?}"),
-                }
-            } else {
-                eprintln!("UIA fixture teardown remains pending after three seconds");
-            }
+        if let Err(error) = self.try_finish() {
+            eprintln!("UIA fixture teardown failed: {error}");
         }
     }
+}
+
+fn complete_acceptance_after_cleanup<T>(
+    outcome: std::thread::Result<T>, cleanup: impl FnOnce(),
+) -> T {
+    let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));
+    match (outcome, cleanup) {
+        (Err(original), _) => std::panic::resume_unwind(original),
+        (Ok(_), Err(failure)) => std::panic::resume_unwind(failure),
+        (Ok(value), Ok(())) => value,
+    }
+}
+
+#[test]
+fn acceptance_cleanup_runs_after_failure_without_replacing_the_original_assertion() {
+    for cleanup_fails in [false, true] {
+        let mut cleaned = false;
+        let original = std::panic::catch_unwind(|| panic!("original acceptance failure"));
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            complete_acceptance_after_cleanup(original, || {
+                cleaned = true;
+                assert!(!cleanup_fails, "independent cleanup failure");
+            });
+        })).unwrap_err();
+        assert!(cleaned);
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"original acceptance failure"));
+    }
+}
+
+#[test]
+fn acceptance_cleanup_failure_rejects_an_otherwise_successful_run() {
+    assert_eq!(complete_acceptance_after_cleanup(Ok(7), || {}), 7);
+    let failure = std::panic::catch_unwind(|| {
+        complete_acceptance_after_cleanup(Ok(7), || panic!("independent cleanup failure"));
+    }).unwrap_err();
+    assert_eq!(failure.downcast_ref::<&str>(), Some(&"independent cleanup failure"));
 }
 
 fn collect_signals(subscription: &NativeSubscription) -> Vec<JsonObject> {
@@ -717,6 +748,8 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
     let (before, input_before) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
     let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let mut cleanup_session = None;
     let check_session = |stage: &str, fixture: &Fixture| {
         let checkpoint = SessionSnapshot::capture();
         let observation = checkpoint.observation_since(before);
@@ -733,6 +766,19 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
         assert!(!target_foreground, "{stage}");
         assert_eq!(toggle_calls, 0, "{stage}");
         assert_eq!(value_writes, 0, "{stage}");
+    };
+    let record_receipt = |stage: &str, receipt: &JsonObject| {
+        let checkpoint = SessionSnapshot::capture();
+        eprintln!("UIA toggle wait receipt={}", json!({
+            "stage":stage, "receipt":receipt,
+            "foregroundBefore":before.foreground, "foregroundAfter":checkpoint.foreground,
+            "cursorBefore":before.cursor, "cursorAfter":checkpoint.cursor,
+            "lastInputTickBefore":input_before, "lastInputTickAfter":last_input_tick(),
+            "toggleCalls":fixture.state.toggle_calls.load(Ordering::Acquire),
+            "valueWrites":fixture.state.value_writes.load(Ordering::Acquire),
+            "targetForeground":checkpoint.foreground == Some(fixture.hwnd.0 as isize),
+            "systemInputDispatched":false, "strictSessionAcceptancePerformed":false,
+        }));
     };
     let check_read = |observation: &Value, expected: &str, raw_state: i32| {
         assert_eq!(observation["observationCompleted"], true, "{observation}");
@@ -779,160 +825,207 @@ fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_mat
         assert_eq!(payload["captureRoute"], "none");
         assert_eq!(payload["visualChangeObserved"], Value::Null);
     };
-    assert_eq!(
-        fixture.state.toggle_state.load(Ordering::Acquire),
-        ToggleState_Off.0
-    );
-    check_session("created with default off", &fixture);
-    let runtime = Runtime::new(RuntimeEnv::new());
-    let start = runtime.run_tool(
-        "observe.start",
-        &json!({
-            "includeUiaEvents": true, "includeWindowSummary": false,
-            "windowHandleHash": hash, "ttlMs": 20000,
-        }),
-    );
-    assert_eq!(start["ok"], true, "{start:?}");
-    assert_eq!(
-        start["data"]["nativeUiaEvents"]["registrationAcknowledgements"],
-        2
-    );
-    let session_id = start["data"]["sessionId"].as_str().unwrap();
-    check_session("subscribed", &fixture);
-
-    // The fixture copies off before the helper sends on and raises its property event.
-    let mutation = fixture.change_toggle_after_next_read(ToggleState_On, true);
-    let matched = runtime.run_tool(
-        "observe.waitFor",
-        &json!({
-            "sessionId": session_id, "condition": "uia_toggle_state",
-            "expectedToggleState": "on", "timeoutMs": 3000,
-            "intervalMs": 50, "eventFallbackMs": 1000,
-        }),
-    );
-    mutation.join().unwrap().unwrap();
-    assert_eq!(matched["ok"], true, "{matched:?}");
-    assert!(matched["data"]["attempts"].as_u64().unwrap() >= 2, "{matched:?}");
-    assert!(
-        matched["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1,
-        "{matched:?}"
-    );
-    for payload in [&matched["data"], &matched["evidence"]] {
-        check_wait(payload, "on", "on", true);
-    }
-    check_read(&matched["data"]["lastObservation"], "on", ToggleState_On.0);
-    assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_On.0);
-    check_session("event matched on", &fixture);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let toggle_signal = loop {
-        let page = runtime.run_tool(
-            "observe.events",
-            &json!({"sessionId": session_id, "refresh": false, "limit": 100}),
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(
+            fixture.state.toggle_state.load(Ordering::Acquire),
+            ToggleState_Off.0
         );
-        assert_eq!(page["ok"], true, "{page:?}");
-        if let Some(signal) = page["data"]["events"].as_array().unwrap().iter()
-            .find(|event| event["property"] == "toggleState")
-        {
-            break signal.clone();
+        check_session("created with default off", &fixture);
+        let start = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeUiaEvents": true, "includeWindowSummary": false,
+                "windowHandleHash": hash, "ttlMs": 20000,
+            }),
+        );
+        cleanup_session = start["data"]["sessionId"].as_str().map(str::to_string);
+        record_receipt("subscription start", &start);
+        assert_eq!(start["ok"], true, "{start:?}");
+        assert_eq!(
+            start["data"]["nativeUiaEvents"]["registrationAcknowledgements"],
+            2
+        );
+        let session_id = start["data"]["sessionId"].as_str().unwrap();
+        check_session("subscribed", &fixture);
+
+        // The fixture copies off before the helper sends on and raises its property event.
+        let mutation = fixture.change_toggle_after_next_read(ToggleState_On, true);
+        let matched = runtime.run_tool(
+            "observe.waitFor",
+            &json!({
+                "sessionId": session_id, "condition": "uia_toggle_state",
+                "expectedToggleState": "on", "timeoutMs": 3000,
+                "intervalMs": 50, "eventFallbackMs": 1000,
+            }),
+        );
+        record_receipt("event matched on", &matched);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(matched["ok"], true, "{matched:?}");
+        assert!(matched["data"]["attempts"].as_u64().unwrap() >= 2, "{matched:?}");
+        assert!(
+            matched["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1,
+            "{matched:?}"
+        );
+        for payload in [&matched["data"], &matched["evidence"]] {
+            check_wait(payload, "on", "on", true);
         }
-        assert!(Instant::now() < deadline, "toggle signal lost or consumed: {page:?}");
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert!(toggle_signal["seq"].is_u64(), "{toggle_signal}");
-    assert_eq!(toggle_signal["eventSource"], "uia-native");
-    assert_eq!(toggle_signal["verified"], false);
+        check_read(&matched["data"]["lastObservation"], "on", ToggleState_On.0);
+        assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_On.0);
+        check_session("event matched on", &fixture);
 
-    // No event is raised for off; the periodic state read must discover this change.
-    let mutation = fixture.change_toggle_after_next_read(ToggleState_Off, false);
-    let periodic = runtime.run_tool(
-        "observe.waitFor",
-        &json!({
-            "sessionId": session_id, "condition": "uia_toggle_state",
-            "expectedToggleState": "off", "timeoutMs": 3000,
-            "intervalMs": 50, "eventFallbackMs": 150,
-        }),
-    );
-    mutation.join().unwrap().unwrap();
-    assert_eq!(periodic["ok"], true, "{periodic:?}");
-    assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
-    assert_eq!(periodic["data"]["nativeEventWakeups"], 0, "{periodic:?}");
-    for payload in [&periodic["data"], &periodic["evidence"]] {
-        check_wait(payload, "off", "off", true);
-    }
-    check_read(&periodic["data"]["lastObservation"], "off", ToggleState_Off.0);
-    assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_Off.0);
-    check_session("periodic matched off", &fixture);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let toggle_signal = loop {
+            let page = runtime.run_tool(
+                "observe.events",
+                &json!({"sessionId": session_id, "refresh": false, "limit": 100}),
+            );
+            assert_eq!(page["ok"], true, "{page:?}");
+            if let Some(signal) = page["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["property"] == "toggleState")
+            {
+                break signal.clone();
+            }
+            assert!(Instant::now() < deadline, "toggle signal lost or consumed: {page:?}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(toggle_signal["seq"].is_u64(), "{toggle_signal}");
+        assert_eq!(toggle_signal["eventSource"], "uia-native");
+        assert_eq!(toggle_signal["verified"], false);
 
-    // A completed off read remains a valid negative observation when on times out.
-    let mismatch = runtime.run_tool(
-        "observe.waitFor",
-        &json!({
-            "sessionId": session_id, "condition": "uia_toggle_state",
-            "expectedToggleState": "on", "timeoutMs": 500,
-            "intervalMs": 50, "eventFallbackMs": 150,
-        }),
-    );
-    assert_eq!(mismatch["ok"], false, "{mismatch:?}");
-    assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
-    check_wait(&mismatch["evidence"], "on", "off", false);
-    check_read(&mismatch["evidence"]["lastObservation"], "off", ToggleState_Off.0);
-    assert!(mismatch["evidence"]["periodicRechecks"].as_u64().unwrap() >= 1);
-    check_session("valid off timed out", &fixture);
+        // No event is raised for off; the periodic state read must discover this change.
+        let mutation = fixture.change_toggle_after_next_read(ToggleState_Off, false);
+        let periodic = runtime.run_tool(
+            "observe.waitFor",
+            &json!({
+                "sessionId": session_id, "condition": "uia_toggle_state",
+                "expectedToggleState": "off", "timeoutMs": 3000,
+                "intervalMs": 50, "eventFallbackMs": 150,
+            }),
+        );
+        record_receipt("periodic matched off", &periodic);
+        mutation.join().unwrap().unwrap();
+        assert_eq!(periodic["ok"], true, "{periodic:?}");
+        assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
+        assert_eq!(periodic["data"]["nativeEventWakeups"], 0, "{periodic:?}");
+        for payload in [&periodic["data"], &periodic["evidence"]] {
+            check_wait(payload, "off", "off", true);
+        }
+        check_read(&periodic["data"]["lastObservation"], "off", ToggleState_Off.0);
+        assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_Off.0);
+        check_session("periodic matched off", &fixture);
 
-    // Hold a synchronous matching read past the deadline; a late on cannot fulfill the wait.
-    fixture.change_toggle(ToggleState_On, false);
-    let late_hold = Duration::from_millis(1200);
-    let release = fixture.delay_next_toggle_read(late_hold);
-    let late = runtime.run_tool(
-        "observe.waitFor",
-        &json!({
-            "sessionId": session_id, "condition": "uia_toggle_state",
-            "expectedToggleState": "on", "timeoutMs": 800,
-            "intervalMs": 50, "eventFallbackMs": 150,
-        }),
-    );
-    let held = release.join().unwrap().unwrap();
-    assert!(held >= late_hold, "read gate released early: {held:?}");
-    assert_eq!(late["ok"], false, "{late:?}");
-    assert_eq!(late["error"]["code"], "timeout", "{late:?}");
-    assert_eq!(late["evidence"]["attempts"], 1, "{late:?}");
-    check_wait(&late["evidence"], "on", "on", false);
-    check_read(&late["evidence"]["lastObservation"], "on", ToggleState_On.0);
-    assert!(
-        late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"]
-            .as_u64().unwrap() >= 1200,
-        "{late:?}"
-    );
-    check_session("late on timed out", &fixture);
+        // A completed off read remains a valid negative observation when on times out.
+        let mismatch = runtime.run_tool(
+            "observe.waitFor",
+            &json!({
+                "sessionId": session_id, "condition": "uia_toggle_state",
+                "expectedToggleState": "on", "timeoutMs": 500,
+                "intervalMs": 50, "eventFallbackMs": 150,
+            }),
+        );
+        record_receipt("valid off timed out", &mismatch);
+        assert_eq!(mismatch["ok"], false, "{mismatch:?}");
+        assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+        check_wait(&mismatch["evidence"], "on", "off", false);
+        check_read(&mismatch["evidence"]["lastObservation"], "off", ToggleState_Off.0);
+        assert!(mismatch["evidence"]["periodicRechecks"].as_u64().unwrap() >= 1);
+        check_session("valid off timed out", &fixture);
 
-    let retained = runtime.run_tool(
-        "observe.events",
-        &json!({"sessionId": session_id, "cursor": 0, "refresh": false, "limit": 100}),
-    );
-    assert_eq!(retained["ok"], true, "{retained:?}");
-    assert!(
-        retained["data"]["events"].as_array().unwrap().contains(&toggle_signal),
-        "waits removed or altered the native signal: {retained:?}"
-    );
-    let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
-    assert_eq!(stopped["ok"], true, "{stopped:?}");
-    assert_eq!(stopped["data"]["nativeHandlerRemovalAcknowledged"], true);
-    assert_eq!(stopped["data"]["nativeUiaEvents"]["pendingHandlerCount"], 0);
-    assert_eq!(super::registry_status()["retainedRegistrationTargets"], 0);
-    check_session("handlers removed", &fixture);
-    fixture.finish();
-    assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
-    check_session("closed", &fixture);
-    eprintln!(
-        "Native toggle wait acceptance: target={hash}; eventWakeups={}; periodicRechecks={}; mismatchStatus={}; lateStatus={} lateReadMs={} held={held:?}; signalSeq={}; no dispatch, activation, cursor movement or input tick change observed; handlers and fixture closed.",
-        matched["data"]["nativeEventWakeups"],
-        periodic["data"]["periodicRechecks"],
-        mismatch["evidence"]["status"],
-        late["evidence"]["status"],
-        late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"],
-        toggle_signal["seq"],
-    );
+        // Hold a synchronous matching read past the deadline; a late on cannot fulfill the wait.
+        fixture.change_toggle(ToggleState_On, false);
+        let late_hold = Duration::from_millis(1200);
+        let release = fixture.delay_next_toggle_read(late_hold);
+        let late = runtime.run_tool(
+            "observe.waitFor",
+            &json!({
+                "sessionId": session_id, "condition": "uia_toggle_state",
+                "expectedToggleState": "on", "timeoutMs": 800,
+                "intervalMs": 50, "eventFallbackMs": 150,
+            }),
+        );
+        record_receipt("late on timed out", &late);
+        let held = release.join().unwrap().unwrap();
+        assert!(held >= late_hold, "read gate released early: {held:?}");
+        assert_eq!(late["ok"], false, "{late:?}");
+        assert_eq!(late["error"]["code"], "timeout", "{late:?}");
+        assert_eq!(late["evidence"]["attempts"], 1, "{late:?}");
+        check_wait(&late["evidence"], "on", "on", false);
+        check_read(&late["evidence"]["lastObservation"], "on", ToggleState_On.0);
+        assert!(
+            late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"]
+                .as_u64().unwrap() >= 1200,
+            "{late:?}"
+        );
+        check_session("late on timed out", &fixture);
+
+        let retained = runtime.run_tool(
+            "observe.events",
+            &json!({"sessionId": session_id, "cursor": 0, "refresh": false, "limit": 100}),
+        );
+        assert_eq!(retained["ok"], true, "{retained:?}");
+        assert!(
+            retained["data"]["events"].as_array().unwrap().contains(&toggle_signal),
+            "waits removed or altered the native signal: {retained:?}"
+        );
+        json!({
+            "target":hash, "eventWakeups":matched["data"]["nativeEventWakeups"],
+            "periodicRechecks":periodic["data"]["periodicRechecks"],
+            "mismatchStatus":mismatch["evidence"]["observationStatus"], "lateStatus":late["evidence"]["observationStatus"],
+            "lateReadMs":late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"],
+            "heldMs":held.as_millis() as u64, "signalSeq":toggle_signal["seq"],
+        })
+    }));
+    let acceptance_failed = outcome.is_err();
+    let acceptance = complete_acceptance_after_cleanup(outcome, || {
+        let before_cleanup = SessionSnapshot::capture();
+        let input_before_cleanup = last_input_tick();
+        let stopped = cleanup_session.as_ref().map(|session_id| {
+            runtime.run_tool("observe.stop", &json!({"sessionId":session_id}))
+        });
+        let registry = super::registry_status();
+        let after_stop = SessionSnapshot::capture();
+        let input_after_stop = last_input_tick();
+        // Observe fixture cleanup even when stop or an earlier acceptance assertion failed.
+        let finished = fixture.try_finish();
+        let after_cleanup = SessionSnapshot::capture();
+        let input_after_cleanup = last_input_tick();
+        let window_exists = unsafe { IsWindow(Some(fixture.hwnd)) }.as_bool();
+        let handlers_removed = stopped.as_ref().is_none_or(|receipt| {
+            receipt["ok"] == true
+                && receipt["data"]["nativeHandlerRemovalAcknowledged"] == true
+                && receipt["data"]["nativeUiaEvents"]["pendingHandlerCount"] == 0
+        }) && registry["retainedRegistrationTargets"] == 0;
+        let fixture_closed = finished.is_ok() && fixture.worker.is_none()
+            && fixture.state.hwnd.load(Ordering::Acquire) == 0 && !window_exists;
+        eprintln!("UIA toggle wait cleanup={}", json!({
+            "acceptanceFailed":acceptance_failed, "stopAttempted":stopped.is_some(),
+            "stopReceipt":stopped, "registry":registry, "handlersRemoved":handlers_removed,
+            "fixtureCleanupError":finished.as_ref().err(),
+            "fixtureThreadJoined":fixture.worker.is_none(), "fixtureWindowExists":window_exists,
+            "fixtureHwndCleared":fixture.state.hwnd.load(Ordering::Acquire) == 0,
+            "fixtureClosed":fixture_closed,
+            "foregroundBeforeAcceptance":before.foreground, "cursorBeforeAcceptance":before.cursor,
+            "lastInputTickBeforeAcceptance":input_before,
+            "foregroundBeforeCleanup":before_cleanup.foreground, "cursorBeforeCleanup":before_cleanup.cursor,
+            "lastInputTickBeforeCleanup":input_before_cleanup,
+            "foregroundAfterStop":after_stop.foreground, "cursorAfterStop":after_stop.cursor,
+            "lastInputTickAfterStop":input_after_stop,
+            "foregroundAfterCleanup":after_cleanup.foreground, "cursorAfterCleanup":after_cleanup.cursor,
+            "lastInputTickAfterCleanup":input_after_cleanup,
+            "toggleCalls":fixture.state.toggle_calls.load(Ordering::Acquire),
+            "valueWrites":fixture.state.value_writes.load(Ordering::Acquire),
+            "systemInputDispatched":false, "strictSessionAcceptancePerformed":false,
+        }));
+        assert!(handlers_removed, "native handlers were not independently confirmed removed");
+        assert!(fixture_closed, "fixture cleanup did not complete: {finished:?}");
+        assert_eq!(after_stop, before, "session endpoints changed before fixture shutdown");
+        assert_eq!(input_after_stop, Some(input_before), "input tick changed before fixture shutdown");
+        assert_eq!(after_cleanup, before, "session endpoints changed during toggle acceptance or cleanup");
+        assert_eq!(input_after_cleanup, Some(input_before), "input tick changed during toggle acceptance or cleanup");
+        assert_eq!(fixture.state.toggle_calls.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.state.value_writes.load(Ordering::Acquire), 0);
+    });
+    eprintln!("Native toggle wait acceptance: {acceptance}; handlers and fixture closed; no dispatch or sampled session change observed.");
 }
 
 #[test]
