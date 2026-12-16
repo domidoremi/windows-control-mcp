@@ -210,6 +210,10 @@ UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别
 
 `observe.events` 在 `evidence.frameReceipts` 中返回当前页的历史帧观测。顶层前台和光标采样对应本次读取。WGC 清理失败时，`summary` 在 `wgcCleanup` 中保留 `errorsCount`，`standard` 保留每项资源名和 HRESULT。嵌套的 `frameObservation`、帧事件和对应回执即使采集失败也会记录 `dispatched=false` 和 `verified=false`。显式请求的唤醒单独记录。
 
+`observe.events` 还在 `evidence.windowReceipts` 中按事件 `seq` 返回请求页的窗口和前台事件对象。范围包括前台变化、观测和不可用采样，窗口出现、观测和关闭，标题、最小化状态和边界变化，边界观测和不可用采样，以及丢弃的窗口观测。原生事件读取失败时，错误响应保留缓存中请求页的窗口回执和游标边界。`summary` 保留标量字段和嵌套对象；长字符串和数组沿用通用的预览与计数规则。
+
+`observe.snapshot` 在同一字段中保留本次增量里的窗口事件，截图失败或后续原生事件读取失败时仍保留。无增量的缓存快照和不含窗口事件的事件页省略 `windowReceipts`。每个事件保持 `verified=false`。顶层前台和光标采样描述本次读取，不能解释为历史 `active_window_changed` 事件，也不能据此确认应用已达到预期结果。
+
 <details>
 <summary>查看等待条件、超时和资源释放规则</summary>
 

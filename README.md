@@ -210,6 +210,10 @@ Use `observe.waitFor` for text, template, UIA or window conditions. For repeated
 
 `observe.events` returns historical frame observations for the current page in `evidence.frameReceipts`. Top-level foreground and cursor samples cover the read. For failed WGC cleanup, `summary` reports `errorsCount` under `wgcCleanup`. `standard` retains each resource and HRESULT. The nested `frameObservation`, each frame event and its receipt report `dispatched=false` and `verified=false` even if capture fails. A requested wake is recorded separately.
 
+`observe.events` also returns the requested page's window and foreground event objects in `evidence.windowReceipts`, keyed by event `seq`. The scope includes foreground changes, observations and unavailable samples; window opening, observations and closure; title, minimized-state and bounds changes; bounds observations and unavailable samples; and discarded window observations. If native-event draining fails, the error retains the cached requested page's window receipts and cursor bounds. `summary` retains scalar fields and nested objects; long strings and arrays follow the normal preview and count rules.
+
+`observe.snapshot` retains window events from its current delta in the same field, including when capture or a subsequent native-event drain fails. Cached snapshots without a delta and event pages without window events omit `windowReceipts`. Each event remains `verified=false`. Top-level foreground and cursor samples describe the current read and must not be interpreted as the historical `active_window_changed` event or verification of an expected application result.
+
 <details>
 <summary>Wait conditions, timeouts and cleanup</summary>
 
