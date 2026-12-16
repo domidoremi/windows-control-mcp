@@ -2583,12 +2583,22 @@ fn apply_frame_observation(
     let earlier_composition = same_window && same_identity && session.last_frame_route == Some("wgc-d3d11")
         && matches!(&prepared.outcome, Ok(("wgc-d3d11", _)))
         && prepared.composed_100ns.zip(session.last_frame_composed_100ns).is_some_and(|(new, prior)| new < prior);
-    if earlier_composition || session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
+    // A failed sample cannot invalidate a baseline established for another identity while it ran.
+    let mismatched_failure = same_window && !same_identity && session.last_frame_hash.is_some()
+        && prepared.outcome.is_err();
+    if mismatched_failure || earlier_composition
+        || session.last_frame_observed_at.is_some_and(|latest| prepared.observed_at < latest) {
         report.insert("observationStatus".to_string(), json!("stale_observation"));
         report.insert("observationCompleted".to_string(), json!(false));
         report.insert("baselineUnchanged".to_string(), json!(true));
         report.insert("visualChangeObserved".to_string(), Value::Null);
-        let reason = if earlier_composition { "older_wgc_composition" } else { "newer_frame_observation_already_applied" };
+        let reason = if mismatched_failure {
+            "frame_identity_does_not_match_baseline"
+        } else if earlier_composition {
+            "older_wgc_composition"
+        } else {
+            "newer_frame_observation_already_applied"
+        };
         report.insert("discardedReason".to_string(), json!(reason));
         let mut event = report.clone();
         event.insert("type".to_string(), json!("frame_observation_discarded"));
@@ -4568,6 +4578,77 @@ mod tests {
         let (report, _) = apply_frame_observation(&mut session, &failed);
         assert_eq!(report["baselineReset"], true);
         assert!(session.last_frame_identity.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn late_failed_frame_with_another_identity_preserves_current_baseline_and_order() {
+        for bound in [true, false] {
+            for attempted in [true, false] {
+                let mut session = session();
+                let mut failed = frame_on_route("A", "unused", "wgc-d3d11");
+                if !bound {
+                    failed.identity = None;
+                }
+                let mut current = frame_on_route("a", "new", "wgc-d3d11");
+                current.identity = Some((windows::Win32::Foundation::HWND::default(),
+                    window::TargetIdentity { thread: 7, process: 12 }).into());
+                current.composed_100ns = Some(200);
+                apply_frame_observation(&mut session, &current);
+                failed.observed_at = current.observed_at + Duration::from_millis(2);
+                let error = crate::providers::ProviderError::new(
+                    "target_not_found", "Frame target identity could not be confirmed.",
+                    json!({
+                        "observationStatus": "unavailable", "observationCompleted": false,
+                        "captureAttempted": attempted, "captureReliable": false,
+                        "foregroundPreserved": true, "cursorPreserved": false, "backgroundSafe": false,
+                        "visualTargetIdentityMatched": false, "dispatched": false, "verified": false,
+                    }).as_object().unwrap().clone(),
+                );
+                failed.evidence = error.payload.clone();
+                failed.evidence.insert("error".into(), json!({"code": error.code, "message": error.message}));
+                failed.outcome = Err(error);
+                let (report, event) = apply_frame_observation(&mut session, &failed);
+                let mut event = event.unwrap();
+                assert_eq!(event["type"], "frame_observation_discarded");
+                event.insert("seq".into(), json!(1));
+                let (_, receipt) = frame_event_receipt(&event).unwrap();
+                let tool = crate::catalog::tool_by_name("observe.snapshot").unwrap();
+                let result = finish_snapshot(
+                    &tool, now_ms(), JsonObject::new(), JsonObject::new(), Some(report), failed.outcome.err(),
+                );
+                assert_eq!(result["ok"], false);
+                assert_eq!(result["error"]["code"], "target_not_found");
+                let summary = crate::result::summarize_evidence(result.get("evidence"));
+                for view in [&result["data"], &result["evidence"], &result["data"]["frameObservation"],
+                    &summary["frameObservation"], &receipt] {
+                    assert_eq!(view["observationStatus"], "stale_observation");
+                    assert_eq!(view["discardedReason"], "frame_identity_does_not_match_baseline");
+                    assert_eq!(view["baselineUnchanged"], true);
+                    assert_eq!(view["captureAttempted"], attempted);
+                    assert_eq!(view["cursorPreserved"], false);
+                    assert_eq!(view["backgroundSafe"], false);
+                    assert_eq!(view["visualChangeObserved"], Value::Null);
+                    assert_eq!(view["verified"], false);
+                }
+                assert_eq!(session.last_frame_window_hash.as_deref(), Some("a"));
+                assert_eq!(session.last_frame_hash.as_deref(), Some("new"));
+                assert_eq!(session.last_frame_identity, current.identity);
+                assert_eq!(session.last_frame_route, Some("wgc-d3d11"));
+                assert_eq!(session.last_frame_composed_100ns, Some(200));
+                assert_eq!(session.last_frame_observed_at, Some(current.observed_at));
+                assert_eq!(session.screenshots_started, 2);
+                assert_eq!(session.capture_attempts, u64::from(attempted));
+
+                current.observed_at += Duration::from_millis(1);
+                current.composed_100ns = Some(300);
+                current.outcome = Ok(("wgc-d3d11", "changed".to_string()));
+                let (next, event) = apply_frame_observation(&mut session, &current);
+                assert_eq!(next["observationStatus"], "change_observed");
+                assert_eq!(next["visualChangeObserved"], true);
+                assert_eq!(event.unwrap()["type"], "frame_changed");
+            }
+        }
     }
 
     #[test]
