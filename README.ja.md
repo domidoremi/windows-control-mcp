@@ -215,6 +215,12 @@ UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機�
 
 UIA 検索は `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。検索時に記録された `requestedIndex` と `uiaSearchTiming` は `observe.waitFor` の結果にも含まれます。
 
+`condition="uia_toggle_state"` では `expectedToggleState="off"`、`"on"`、`"indeterminate"` のいずれかを必須とし、他の条件ではこの引数を拒否します。対象ウィンドウは `windowHandleHash`、`query.windowHandleHash` またはネイティブセッションから指定します。状態を読むたびに新しい UIA automation を作成し、検索で要素を特定し直して `CurrentToggleState` を読みます。復元、画面取得、入力送信は行いません。既定は一定間隔のポーリングです。明示的な `sessionId` はネイティブ UIA イベントによる起床と定期的な再確認を再利用し、通知だけでは条件は成立しません。
+
+`toggleState` の一致は `conditionVerified=true` だけを確定し、`verified=false`、`dispatched=false`、`visualChangeObserved=null` を保持します。先行するクリックの検証、原因の確定、即時応答の変更は行いません。`toggleStateObservation` は `method`、`readAttempted`、`readCompleted`、`rawState`、`hresult`、`error`、`elapsedMs` を保持します。待機全体を元のトップレベルウィンドウのハンドル、スレッド、プロセスに固定し、各状態読み取りの前後で照合して `uiaStateIdentityScope`、`uiaStateIdentityPhase`、`uiaStateIdentityMatched` を保持します。
+
+読み取り失敗、未知の状態、`TogglePattern` の欠落、識別情報の変更は、再試行やフォールバックなしで直ちに待機を終了します。検索が完了して要素が見つからない場合と、有効な状態が期待値と異なる場合は待機を続けられます。同期 COM は全体の期限を超える場合があり、期限後の一致は成功にできません。
+
 `uiaSearchTiming.windowLookupMs` はウィンドウの検索時間、`elementFromHandleMs` はハンドルから UIA 要素を取得する時間を記録します。実行しなかった処理には `null` を返します。両方の処理に同じ検索期限を適用し、ウィンドウ検索で期限に達した場合は UIA 要素の取得を省略します。すでに開始した同期呼び出しは期限を過ぎてから戻る場合があります。`traversalDeadlineOperation` は処理前後の観測時刻が期限をまたいだプロパティの読み取り操作またはツリーの移動操作を記録します。該当する観測がなければ `null` を返します。
 
 `uiaFailureStage` はルート解決、ウォーカー初期化、走査、対象の読み取りのどの段階で失敗したかを示します。検索期限に達すると `timeout` を返し、要素の有無は確定しません。検索時間には COM 初期化と対象の読み取りを含めません。実行中の同期呼び出しは中断できません。
@@ -243,7 +249,7 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 ウィンドウ一覧の取得に失敗した場合、`windowEnumerationAttempted=true` は取得を試みたことを示します。`observe.start` はセッションの作成も UIA の購読も行いません。`observe.snapshot` と `observe.events` はキャッシュの更新、イベントの取り出し、ウィンドウの復元、画像取得を省きます。`captureRoute=none` は画像取得が始まっていないことを示します。
 
-`refresh=false` でも両方の読み取りで購読中の UIA 通知を取得します。取得に失敗した場合は、`windowRefreshApplied` でウィンドウ概要の更新有無、`nativeEventBufferDrained` で今回のキューの読み取り有無を確認します。セッションが無効な場合は作り直します。
+`refresh=false` でも両方の読み取りで購読中の UIA 通知を取得します。`uia_property_changed.property` は `name`、`enabled`、`offscreen`、`value`、`toggleState` のいずれかを報告し、条件の確認には独立した状態の読み取りを必要とします。取得に失敗した場合は、`windowRefreshApplied` でウィンドウ概要の更新有無、`nativeEventBufferDrained` で今回のキューの読み取り有無を確認します。セッションが無効な場合は作り直します。
 
 `observe.snapshot` の `includeFrameDiff=true` は同じウィンドウと取得経路のフレームを比較します。取得前後にハンドル、スレッド、プロセスを照合し、対象を確認できない場合は取得に失敗した段階を `visualTargetIdentityPhase` に記録します。初回、経路変更時、並行処理による基準対象の変更時には基準を設定し、`visualChangeObserved=null` を返します。
 
@@ -294,7 +300,7 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 - アプリの操作は UIA automation ID `119` で詳細表示のチェックボックスを特定し、セマンティックなクリックに `TogglePattern` を要求します。明示的なバックグラウンドクリックは独立して取得した物理画面座標を使い、`resolvedChildHash` がそのチェックボックスと一致することを要求します。どちらもシステム入力の送信やクリップボード操作は行いません。
 - 遮蔽の検証はアクティブ化しない専用ウィンドウを作成し、矩形の包含と Z オーダーの隣接を確認してから、対象の画像を基準画像と比較します。取得経路と寸法の一致を要求し、内容の確認で空白の基準画像とマゼンタの遮蔽画像を除外します。`applicationRedrawVerified=false` を保持します。内容の一致だけではアプリの新しい再描画を確認できません。
 - 最小化は別の段階で検証します。`report_only` はネイティブウィンドウの最小化を維持し、復元の試行や信頼できるフレームの生成を行わないことを要求します。明示的な `background_wake` では復元の応答と独立して観測した復元状態を確認し、対象画像を最小化の直前に取得した基準画像と比較します。初期の基準画像との差分は `observationOnly=true`、`causeEstablished=false` として別に記録し、未確認の原因には帰属させません。後続の操作は復元後だけに行い、`interactionWhileMinimizedVerified=false` を保持します。
-- UIA の即時 Toggle 読み戻しはアプリの更新より前になる場合があります。スイートは `BM_GETCHECK` と `IsWindowVisible` を最大 3 秒間独立してポーリングし、期待したチェック状態とレイアウトを確認します。送信、`visualChangeObserved`、プロバイダーの `verified`/`providerVerified`、`expectedResultVerified` は個別に記録します。操作要求の失敗やセッションの観測値の変化後も、読み取り専用でネイティブの結果を確認し、失敗を保持して、そのクリックを再送しません。
+- スイートは元のクリックの即時 UIA Toggle 応答を保持し、プロバイダーが返した `verified=false` も保持します。`BM_GETCHECK` と `IsWindowVisible` を最大 3 秒間独立してポーリングし、期待したチェック状態とレイアウトを確認してから、別の条件確認として `uia_toggle_state` を実行します。一致した読み取りは `conditionVerified=true` だけを確定し、クリックの応答を書き換えず、原因も確定しません。送信、`visualChangeObserved`、プロバイダーの `verified`/`providerVerified`、`expectedResultVerified` は個別に記録します。操作要求の失敗やセッションの観測値の変化後も、読み取り専用でネイティブの結果を確認し、失敗を保持して、そのクリックを再送しません。
 - 操作の前後とネイティブの読み戻し中に前面ウィンドウと物理カーソルを採取します。端点の採取では連続したセッションの安全性を確認できません（`strictSessionAcceptancePerformed=false`）。終了処理は MCP コンシューマーの停止、遮蔽ウィンドウの終了、アプリのチェック状態の初期値への復元とプロセス終了の確認の順に実行し、成功後だけ実行時の出力を削除します。互換性の範囲は記録したアプリのバージョン、コントロール、操作に限定し、任意のアプリとの互換性は未検証のままです。
 
 `win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。

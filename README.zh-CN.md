@@ -215,6 +215,12 @@ UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别
 
 UIA 查找返回 `captureRoute=none`、`minimizedWakeAttempted=false`、`dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。提供方有记录时，`observe.waitFor` 会返回本次查询的索引 `requestedIndex` 和耗时 `uiaSearchTiming`。
 
+`condition="uia_toggle_state"` 必须指定 `expectedToggleState="off"`、`"on"` 或 `"indeterminate"`；其他条件拒绝该参数。窗口必须来自 `windowHandleHash`、`query.windowHandleHash` 或原生会话。每次状态读取新建 UIA automation、按查询重新定位并读取 `CurrentToggleState`，不唤醒、不截图、不发送输入。默认按间隔轮询；显式 `sessionId` 复用原生 UIA 事件唤醒和定期复查，信号本身不能满足条件。
+
+`toggleState` 匹配仅建立 `conditionVerified=true`，保持 `verified=false`、`dispatched=false` 和 `visualChangeObserved=null`，不验证先前点击、不建立因果关系、不修改其即时回执。`toggleStateObservation` 保留 `method`、`readAttempted`、`readCompleted`、`rawState`、`hresult`、`error` 和 `elapsedMs`。等待全过程固定原始顶层窗口句柄、线程和进程，每次状态读取前后核对身份，保留 `uiaStateIdentityScope`、`uiaStateIdentityPhase` 和 `uiaStateIdentityMatched`。
+
+读取失败、未知状态、缺少 `TogglePattern` 或身份变化立即终止等待，不重试、不回落。已完成的查询未找到控件时可以继续等待；有效状态与预期值不同也可继续轮询。同步 COM 可能超出总截止时间，晚到的匹配不能成功。
+
 `uiaSearchTiming.windowLookupMs` 记录查找窗口的耗时，`elementFromHandleMs` 记录通过句柄获取 UIA 元素的耗时。未执行的步骤返回 `null`。两步共用搜索截止时间。查找窗口耗尽预算后，跳过后续的 UIA 绑定。已经开始的同步调用可能在截止时间后才返回。`traversalDeadlineOperation` 记录前后采样跨过截止时间的属性读取或树导航操作，未观察到这类操作时返回 `null`。
 
 `uiaFailureStage` 标明根节点解析、遍历器初始化、遍历或目标读回的失败阶段。搜索达到截止时间时返回 `timeout`，不能据此确认控件存在或缺失。搜索预算不含 COM 初始化和目标读回，无法中断进行中的同步调用。
@@ -243,7 +249,7 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 列出窗口失败时，`windowEnumerationAttempted=true` 表示已尝试读取窗口列表。`observe.start` 不会创建会话或订阅 UIA。`observe.snapshot` 和 `observe.events` 不会更新缓存、取走事件、唤醒窗口或截图。`captureRoute=none` 表示没有开始截图。
 
-即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
+即使 `refresh=false`，快照和增量读取也会收取已订阅的 UIA 信号。`uia_property_changed.property` 返回 `name`、`enabled`、`offscreen`、`value` 或 `toggleState`；信号必须经过独立状态读取才能确认条件。读取失败时，`windowRefreshApplied` 表示是否已更新窗口摘要，`nativeEventBufferDrained` 表示本次是否已读取原生队列。失效会话无法续读，需重新创建。
 
 `observe.snapshot` 的 `includeFrameDiff=true` 仅比较同一窗口、同一路径的帧。每次采集前后核对句柄、线程和进程。目标失效时该次采样失败，`visualTargetIdentityPhase` 标明阶段。首次采样、路径切换或并发写回时基线目标已变，均建立新基线，`visualChangeObserved=null`。
 
@@ -294,7 +300,7 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 - 应用交互按 UIA automation ID `119` 定位“高级查看”复选框，语义点击要求 `TogglePattern`。显式后台点击使用独立读回的物理屏幕坐标，要求 `resolvedChildHash` 与该复选框一致。两条路径均不发送系统输入、不操作剪贴板。
 - 遮挡验收创建专用非激活遮挡窗口，检查矩形包含和 Z 序邻接，再将目标截图与基线比较。路径和尺寸必须相同；内容检查排除空白基线和品红遮挡画面。`applicationRedrawVerified=false` 保持不变：内容一致不能证明应用已重新绘制。
 - 最小化单独验收。`report_only` 必须保持原生窗口最小化，不尝试唤醒、不生成可靠帧。显式 `background_wake` 必须核对唤醒回执、独立观察到的恢复状态，并将目标内容与最小化前紧邻采集的基线比较。与初始基线的差异另存为 `observationOnly=true`、`causeEstablished=false`，原因未确认时不作归因。后续交互仅在恢复后执行。`interactionWhileMinimizedVerified=false` 保持不变。
-- UIA 即时 Toggle 读回可能早于应用更新。套件最多用 3 秒独立轮询 `BM_GETCHECK` 和 `IsWindowVisible`，验证预期复选框和布局状态。派发、`visualChangeObserved`、提供程序的 `verified`/`providerVerified` 与 `expectedResultVerified` 分别记录。交互请求失败或会话观测变化后，套件仍只读核对原生结果，保留失败，不重放该次点击。
+- 套件保留原点击的 UIA Toggle 即时回执，包括提供方返回的 `verified=false`。最多用 3 秒独立轮询 `BM_GETCHECK` 和 `IsWindowVisible` 验证预期复选框和布局状态，再单独运行 `uia_toggle_state` 条件检查。匹配的读取仅建立 `conditionVerified=true`，不改写点击回执、不建立因果关系。派发、`visualChangeObserved`、提供程序的 `verified`/`providerVerified` 与 `expectedResultVerified` 分别记录。交互请求失败或会话观测变化后，套件仍只读核对原生结果，保留失败，不重放该次点击。
 - 操作前后及原生读回期间必须采样前台窗口和物理光标。端点采样不等于连续会话安全（`strictSessionAcceptancePerformed=false`）。清理依次停止 MCP 消费者、关闭遮挡窗口、恢复应用复选框初值并确认进程退出；仅在清理成功后删除运行时输出。兼容结论限定到记录的应用版本、控件和操作，任意应用兼容仍未验证。
 
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
