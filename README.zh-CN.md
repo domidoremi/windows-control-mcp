@@ -159,7 +159,7 @@ Win32 后台指针操作使用 UIA、OCR 或模板目标的中心点时，坐标
 | `visualChangeObserved` | `true` 表示观察到画面变化，`false` 表示未检测到变化，`null` 表示无法比较。动画也会造成变化。 |
 | `observe.waitFor` | 把窗口标识填在 `windowHandleHash` 或 `query.windowHandleHash`。工具会去掉首尾空白。标识为空或两处不一致时，请求会在查询会话、截图或唤醒窗口前停止。 |
 | `frame_changed` | `frame_changed` 在每次采集前后与基线目标核对顶层窗口句柄、线程和进程。无法读取或不匹配时，等待以 `target_not_found` 结束，`visualTargetIdentityPhase` 标明失效阶段，`visualChangeObservedDuringWait` 保留此前有效比较的结果。 |
-| `older_wgc_composition` | `frame_changed`、指定窗口的文字和模板等待会记住本次等待中最新的有效 WGC 合成时间。旧帧不会送去识别，也不能证明目标出现或消失。更早的画面会被跳过，次数记在 `olderCompositionCount`。缺少时间或切换截图方式不会清空记录。像素和尺寸始终与第一帧比较。操作后若收到比操作前更早的画面，保留派发结果，返回 `visualChangeObserved=null` 和 `verified=false`。 |
+| `older_wgc_composition` | `frame_changed`、指定窗口的文字和模板等待会记住本次等待中最新的有效 WGC 合成时间。旧帧不会送去识别，也不能证明目标出现或消失。更早的画面会被跳过，次数记在 `olderCompositionCount`。缺少时间或切换截图方式不会清空记录。在 `frame_changed` 中，若 WGC 帧与基线路由不同且合成时间早于已记录的最新时间，`routeMismatchCount` 和 `olderCompositionCount` 同时递增，跳过像素比较，原因记为 `capture_route_changed`。像素和尺寸始终与第一帧比较。操作后若收到比操作前更早的画面，保留派发结果，返回 `visualChangeObserved=null` 和 `verified=false`。 |
 | `lastCompletedVisualObservation` | 文字或模板检查跳过旧帧或失败时，这里会显示上一次完整检查的摘要。没有完整记录时省略。摘要不含目标 ID、坐标或正文，不能用来判定等待成功。摘要保留该次检查已有的 `printWindowSourceDimensions`、`printWindowResampled` 和 `wgcCleanup`。 |
 | `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
 | `evidence.diff` | `frame_changed` 比较同路径、同尺寸的帧。任一 RGB 通道差值达到 `channelThreshold` 就计为一个变化像素。`changedRatio` 大于零即记录变化，达到 `minChangeRatio` 才满足比例条件。尺寸变化也满足条件，此时 `resized=true`、`diff=null`。 |
