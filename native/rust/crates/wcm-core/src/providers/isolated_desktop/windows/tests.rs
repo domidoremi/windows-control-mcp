@@ -22,6 +22,42 @@ fn run_queued(
 }
 
 #[test]
+fn archived_close_separates_unconfirmed_termination_from_later_requests() {
+    let id = "archived-worker".to_string();
+    let mut registry = Registry::default();
+    let mut closed = evidence("close", Some(&id));
+    closed.insert("closed".into(), json!(true));
+    closed.insert("cleanupAttempted".into(), json!(true));
+    closed.insert("workerCleanup".into(), json!({
+        "workerTerminationAttempted":true, "workerTerminationAcknowledged":false,
+        "workerTerminationFailure":"exit race", "workerExitObserved":true, "workerIoReleased":true,
+    }));
+    CloseDispatch { attempts: 1, acknowledgements: 0 }.record(&mut closed);
+    closed.insert("lastOperation".into(), json!(last_operation(&closed, None)));
+    registry.archive_if_closed(&id, &Ok(closed.clone()));
+
+    let inspect = || Request::Inspect { id: Some(id.clone()) };
+    let before = registry.handle(inspect(), "before", Instant::now() + REQUEST_TIMEOUT).unwrap();
+    let repeated = registry.handle(Request::Close { id: id.clone() }, "again", Instant::now() + REQUEST_TIMEOUT).unwrap();
+    let after = registry.handle(inspect(), "after", Instant::now() + REQUEST_TIMEOUT).unwrap();
+    for receipt in [&before, &repeated, &after] {
+        assert_eq!(receipt["cleanupAttempted"], false);
+        assert_eq!(receipt["workerCleanup"], closed["workerCleanup"]);
+        assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(receipt["dispatched"], false);
+        assert_eq!(receipt["partialDispatchPossible"], false);
+    }
+    assert_eq!(before["lastOperation"]["dispatched"], Value::Null);
+    assert_eq!(before["lastOperation"]["partialDispatchPossible"], true);
+    assert_eq!(before["lastOperation"]["dispatchPrimitiveAttempts"], 1);
+    assert_eq!(repeated["alreadyClosed"], true);
+    assert_eq!(after["lastOperation"]["requestId"], "again");
+    assert_eq!(after["lastOperation"]["dispatched"], false);
+    assert_eq!(after["lastOperation"]["partialDispatchPossible"], false);
+}
+
+#[test]
 fn owned_manager_queue_expiration_prevents_create_and_retains_receipts() {
     let mut registry = Registry::default();
     let (sender, receive) = mpsc::sync_channel(4);

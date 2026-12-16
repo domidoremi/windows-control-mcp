@@ -621,9 +621,7 @@ impl Registry {
             data.insert("alreadyClosed".to_string(), json!(true));
         }
         data.insert("cleanupAttempted".to_string(), json!(false));
-        data.insert("dispatched".to_string(), json!(false));
-        data.insert("dispatchPrimitiveAttempts".to_string(), json!(0));
-        data.insert("dispatchPrimitiveAcknowledgements".to_string(), json!(0));
+        CloseDispatch::default().record(&mut data);
         Ok(data)
     }
 
