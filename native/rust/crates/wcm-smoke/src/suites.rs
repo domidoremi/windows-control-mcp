@@ -1083,7 +1083,7 @@ fn fixture_dispatch_status(requested: bool, click: Option<&Value>) -> Option<boo
     (receipt["evidence"]["dispatched"] == dispatched).then_some(dispatched)
 }
 
-fn fixture_session_step(operation: &str, content: &Value) -> SmokeStep {
+pub(crate) fn fixture_session_step(operation: &str, content: &Value) -> SmokeStep {
     let mut missing = Vec::new();
     let mut unconfirmed = Vec::new();
     let mut check = |path: &str, receipt: &Value| {
@@ -1497,7 +1497,7 @@ fn http_exchange(port: u16, request: &str) -> Result<String, String> {
     Ok(buf)
 }
 
-fn initialized_server_info(response: &Value) -> Result<Value, String> {
+pub(crate) fn initialized_server_info(response: &Value) -> Result<Value, String> {
     let name = response
         .pointer("/result/serverInfo/name")
         .and_then(Value::as_str)
@@ -1512,7 +1512,7 @@ fn initialized_server_info(response: &Value) -> Result<Value, String> {
     Ok(json!({ "serverName": name, "serverVersion": version }))
 }
 
-fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value, String> {
+pub(crate) fn structured_content<'a>(response: &'a Value, label: &str) -> Result<&'a Value, String> {
     if let Some(err) = response.get("error") {
         return Err(format!("{label} returned JSON-RPC error: {err}"));
     }

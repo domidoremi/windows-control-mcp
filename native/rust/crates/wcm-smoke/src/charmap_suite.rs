@@ -1,0 +1,681 @@
+//! Explicit application acceptance; this suite never runs in the default tests.
+
+#[cfg(any(windows, test))]
+use serde_json::{Value, json};
+#[cfg(any(windows, test))]
+use wcm_core::providers::vision::DecodedRgba;
+
+#[cfg(any(windows, test))]
+fn compare_occluded_frame(
+    before: &DecodedRgba,
+    after: &DecodedRgba,
+    before_route: &str,
+    after_route: &str,
+) -> Value {
+    if before_route != after_route || (before.width, before.height) != (after.width, after.height) {
+        return json!({"expectedResultVerified":false,"comparisonSkippedReason":"capture_route_or_dimensions_changed"});
+    }
+    let mut matching = 0_u64;
+    let mut dark = 0_u64;
+    let mut light = 0_u64;
+    let mut occluder = 0_u64;
+    let pixels = before.rgba.as_chunks::<4>().0;
+    for (old, new) in pixels.iter().zip(after.rgba.as_chunks::<4>().0) {
+        if old[..3]
+            .iter()
+            .zip(&new[..3])
+            .all(|(a, b)| a.abs_diff(*b) <= 4)
+        {
+            matching += 1;
+        }
+        if old[..3].iter().all(|&c| c < 80) {
+            dark += 1;
+        }
+        if old[..3].iter().all(|&c| c > 180) {
+            light += 1;
+        }
+        if new[0].abs_diff(220) <= 4 && new[1].abs_diff(20) <= 4 && new[2].abs_diff(180) <= 4 {
+            occluder += 1;
+        }
+    }
+    let count = pixels.len() as u64;
+    // A stable empty frame or the solid occluder cannot satisfy this application check.
+    let verified = count > 0
+        && dark >= 256
+        && light >= 256
+        && matching * 100 >= count * 98
+        && occluder * 100 < count;
+    json!({"expectedResultVerified":verified,"matchingPixels":matching,"sampledPixels":count,
+        "baselineDarkPixels":dark,"baselineLightPixels":light,"occluderColorPixels":occluder,
+        "verificationScope":"owned_charmap_same_route_baseline_content",
+        "applicationRedrawVerified":false})
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use wcm_core::providers::vision::decode_png_bytes;
+
+    use super::*;
+    use crate::charmap_occluder::OwnedOccluder;
+    use crate::charmap_process::{CharmapProcess, session_snapshot};
+    use crate::fixture_process::FixtureRuntime;
+    use crate::mcp_client::{McpStdioClient, cleanup_complete};
+    use crate::suites::{
+        CoreSmokeOptions, SmokeReport, SmokeStep, fixture_session_step, initialized_server_info,
+        structured_content,
+    };
+
+    fn step(steps: &mut Vec<SmokeStep>, name: &str, ok: bool, started: Instant, detail: Value) {
+        steps.push(SmokeStep {
+            name: name.to_string(),
+            ok,
+            duration_ms: started.elapsed().as_millis(),
+            detail: Some(detail),
+        });
+    }
+
+    fn native_session_preserved(before: &Value, after: &Value) -> bool {
+        ["foregroundHandleHash", "cursor"]
+            .iter()
+            .all(|key| !before[key].is_null() && before[key] == after[key])
+    }
+
+    fn native_operation(
+        steps: &mut Vec<SmokeStep>,
+        name: &str,
+        operation: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let before = session_snapshot();
+        let result = operation();
+        let after = session_snapshot();
+        let preserved = native_session_preserved(&before, &after);
+        step(
+            steps,
+            name,
+            result.is_ok() && preserved,
+            started,
+            json!({"result":result.as_ref().ok(),
+            "error":result.as_ref().err(),"sessionBefore":before,"sessionAfter":after,
+            "endpointChecksPassed":preserved,"strictSessionAcceptancePerformed":false}),
+        );
+        let value = result?;
+        if !preserved {
+            return Err(format!("session endpoints changed during {name}"));
+        }
+        Ok(value)
+    }
+
+    fn call(
+        client: &mut McpStdioClient,
+        steps: &mut Vec<SmokeStep>,
+        stage: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let before = session_snapshot();
+        let response = client.tools_call(tool, args);
+        let after = session_snapshot();
+        let content = response
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|response| structured_content(response, stage).cloned());
+        let mut retained = content.as_ref().ok().cloned();
+        if let Some(content) = retained.as_mut() {
+            for section in ["data", "summary", "evidence"] {
+                if let Some(object) = content[section].as_object_mut() {
+                    object.remove("pngBase64");
+                }
+            }
+        }
+        let ok = content.as_ref().is_ok_and(|content| content["ok"] == true);
+        step(
+            steps,
+            stage,
+            ok,
+            started,
+            json!({"providerReceipt":retained,"transportError":content.as_ref().err(),
+            "sessionBefore":before,"sessionAfter":after,
+            "endpointChecksPassed":native_session_preserved(&before,&after),"strictSessionAcceptancePerformed":false}),
+        );
+        let content = content?;
+        let session = fixture_session_step(stage, &content);
+        let safe = session.ok && native_session_preserved(&before, &after);
+        steps.push(session);
+        if !safe {
+            return Err(format!("session preservation unconfirmed during {stage}"));
+        }
+        if !ok {
+            return Err(format!("{stage} returned a failed provider receipt"));
+        }
+        Ok(content)
+    }
+
+    fn capture(
+        client: &mut McpStdioClient,
+        steps: &mut Vec<SmokeStep>,
+        stage: &str,
+        hash: &str,
+        strategy: &str,
+    ) -> Result<(DecodedRgba, String), String> {
+        let content = call(
+            client,
+            steps,
+            stage,
+            "screenshot.capture",
+            json!({"windowHandleHash":hash,
+            "includePixels":true,"captureCursor":false,"minimizedStrategy":strategy,"evidenceLevel":"standard"}),
+        )?;
+        let data = &content["data"];
+        if data["captureReliable"] != true
+            || data["windowHandleHash"] != hash
+            || data["captureOutputDelivered"] != true
+            || !matches!(data["route"].as_str(), Some("wgc-d3d11" | "print-window"))
+        {
+            return Err(format!("{stage} did not deliver a reliable target frame"));
+        }
+        let png = STANDARD
+            .decode(data["pngBase64"].as_str().ok_or("missing inline PNG")?)
+            .map_err(|error| format!("decode application PNG Base64: {error}"))?;
+        let frame = decode_png_bytes(&png)
+            .map_err(|error| format!("decode application PNG: {}", error.message))?;
+        if data["width"].as_u64() != Some(u64::from(frame.width))
+            || data["height"].as_u64() != Some(u64::from(frame.height))
+        {
+            return Err("application PNG dimensions do not match receipt".into());
+        }
+        for field in [
+            "captureAttempted",
+            "captureProduced",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+        ] {
+            if data[field] != true {
+                return Err(format!("{stage} did not complete native stage {field}"));
+            }
+        }
+        if strategy == "background_wake" {
+            let wake_confirmed = ["data", "evidence"].iter().all(|section| {
+                let wake = &content[section];
+                [
+                    "minimizedWakeAttempted",
+                    "minimizedWakeApplied",
+                    "wokeFromMinimized",
+                    "zOrderLowered",
+                    "wakeTargetIdentityMatched",
+                    "wakeForegroundPreserved",
+                    "wakeCursorPreserved",
+                ]
+                .iter()
+                .all(|field| wake[field] == true)
+                    && wake["minimizedStrategy"] == "background_wake"
+                    && wake["wakeSettledMinimized"] == false
+                    && matches!(
+                        wake["wakeSettledZOrder"]["boundary"].as_str(),
+                        Some("absolute_bottom" | "immediate_shell_predecessor")
+                    )
+            });
+            if !wake_confirmed {
+                return Err(format!(
+                    "{stage} did not confirm the settled nonactivating wake boundary"
+                ));
+            }
+        }
+        Ok((
+            frame,
+            data["route"]
+                .as_str()
+                .ok_or("missing capture route")?
+                .to_string(),
+        ))
+    }
+
+    fn expect_state(
+        app: &CharmapProcess,
+        expected: i64,
+        steps: &mut Vec<SmokeStep>,
+        name: &str,
+        dispatch_session: &Value,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let mut samples = Vec::new();
+        let mut sessions = Vec::new();
+        let result = (|| {
+            loop {
+                let state = app.read_state()?;
+                sessions.push(session_snapshot());
+                let matches = state["checkboxCheckState"] == expected
+                    && state["advancedControlsVisible"] == (expected == 1)
+                    && state["identityMatched"] == true
+                    && state["windowMinimized"] == false;
+                samples.push(state);
+                if matches {
+                    return Ok(());
+                }
+                if started.elapsed() >= Duration::from_secs(3) {
+                    return Err(
+                        "expected native checkbox/layout state was not observed".to_string()
+                    );
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })();
+        let after = session_snapshot();
+        let preserved = native_session_preserved(dispatch_session, &after)
+            && sessions
+                .iter()
+                .all(|sample| native_session_preserved(dispatch_session, sample));
+        step(
+            steps,
+            name,
+            result.is_ok() && preserved,
+            started,
+            json!({"nativeSamples":samples,"readbackMethod":"BM_GETCHECK_and_IsWindowVisible",
+            "expectedCheckboxState":expected,"expectedResultVerified":result.is_ok(),"error":result.as_ref().err(),
+            "providerVerified":false,"verificationScope":"owned_charmap_advanced_view_checkbox_and_layout",
+            "sessionBeforeDispatch":dispatch_session,"sessionSamples":sessions,"sessionAfter":after,"endpointChecksPassed":preserved,
+            "strictSessionAcceptancePerformed":false}),
+        );
+        result?;
+        if !preserved {
+            return Err(format!("session endpoints changed during {name}"));
+        }
+        Ok(())
+    }
+
+    fn interact(
+        client: &mut McpStdioClient,
+        app: &CharmapProcess,
+        steps: &mut Vec<SmokeStep>,
+        mode: &str,
+        stage: &str,
+    ) -> Result<(), String> {
+        let state = app.read_state()?;
+        let before = state["checkboxCheckState"]
+            .as_i64()
+            .ok_or("missing checkbox state")?;
+        if !matches!(before, 0 | 1)
+            || state["identityMatched"] != true
+            || state["windowMinimized"] != false
+        {
+            return Err("application state is not eligible for an interaction".into());
+        }
+        let hash = state["windowHandleHash"]
+            .as_str()
+            .ok_or("missing window hash")?;
+        let args = if mode == "semantic" {
+            let resolved = call(
+                client,
+                steps,
+                &format!("{stage}.resolve"),
+                "target.resolve",
+                json!({"kind":"uia",
+                "query":{"windowHandleHash":hash,"automationId":"119","controlType":"CheckBox"},"timeoutMs":1000,"evidenceLevel":"standard"}),
+            )?;
+            let target = &resolved["data"]["target"];
+            if target["windowHandleHash"] != hash
+                || target["automationId"] != "119"
+                || target["controlType"] != "CheckBox"
+                || !target["supportedPatterns"]
+                    .as_array()
+                    .is_some_and(|patterns| patterns.iter().any(|p| p == "Toggle"))
+            {
+                return Err("resolved application checkbox identity/pattern differs".into());
+            }
+            json!({"action":"click","executionMode":"semantic","targetId":target["targetId"],"timeoutMs":1000,"evidenceLevel":"standard"})
+        } else {
+            let bounds = &state["checkboxBounds"];
+            let center = |offset: &str, extent: &str| -> Result<i64, String> {
+                Ok(bounds[offset].as_i64().ok_or("missing physical offset")?
+                    + bounds[extent].as_i64().ok_or("missing physical extent")? / 2)
+            };
+            json!({"action":"click","executionMode":"background","windowHandleHash":hash,
+                "x":center("left","width")?,"y":center("top","height")?,"coordSpace":"screen",
+                "verifyVisualChange":true,"timeoutMs":1000,"evidenceLevel":"standard"})
+        };
+        let dispatch_session = session_snapshot();
+        let receipt = call(client, steps, stage, "action.interact", args);
+        // A failed session check or missing reply cannot establish that no action ran.
+        // Observe the intended state before returning the original call failure; never replay.
+        let observed = expect_state(
+            app,
+            1 - before,
+            steps,
+            &format!("{stage}.expected-state"),
+            &dispatch_session,
+        );
+        let receipt = receipt?;
+        let data = &receipt["data"];
+        let acknowledged = ["data", "evidence"].iter().all(|section| {
+            receipt[section]["dispatched"] == true
+                && receipt[section]["dispatchStage"] == "acknowledged"
+                && receipt[section]["verified"] == false
+                && receipt[section]["fallbackAttempted"] == false
+        });
+        let target_matches = if mode == "semantic" {
+            data["lastDispatchPrimitive"] == "TogglePattern.Toggle"
+        } else {
+            data["resolvedChildHash"] == state["checkboxHash"]
+        };
+        if !acknowledged || !target_matches {
+            return Err("interaction dispatch or checkbox destination was not confirmed".into());
+        }
+        observed
+    }
+
+    pub fn run_charmap_smoke(options: CoreSmokeOptions) -> Result<SmokeReport, String> {
+        if options.server_bin.is_none() {
+            return Err("charmap requires --server-bin pointing to an already built server".into());
+        }
+        let started = Instant::now();
+        let mut steps = Vec::new();
+        let mut runtime = FixtureRuntime::planned()?;
+        runtime.prepare()?;
+        let runtime_dir = runtime.path().to_string_lossy().into_owned();
+        let mut client = None;
+        let mut app = None;
+        let mut occluder = None;
+        let mut stage = "initialize";
+        let mut server_desc = String::new();
+        let outcome = (|| -> Result<(), String> {
+            let server = client.insert(McpStdioClient::spawn(
+                options.root.as_deref(),
+                options.server_bin.as_deref(),
+                &[
+                    ("WINDOWS_CONTROL_MCP_PROFILE", "desktop-auto"),
+                    ("WINDOWS_CONTROL_MCP_ENABLE_AUDIT", "0"),
+                    ("WINDOWS_CONTROL_MCP_RUNTIME_DIR", &runtime_dir),
+                ],
+            )?);
+            server_desc.clone_from(&server.server_desc);
+            let t0 = Instant::now();
+            let response = server.initialize()?;
+            step(
+                &mut steps,
+                stage,
+                true,
+                t0,
+                initialized_server_info(&response)?,
+            );
+            stage = "application.ready";
+            native_operation(&mut steps, stage, || {
+                app.insert(CharmapProcess::spawn()?).show_noactivate()
+            })?;
+            let application = app.as_ref().ok_or("owned application unavailable")?;
+            let initial = application.read_state()?;
+            let hash = initial["windowHandleHash"]
+                .as_str()
+                .ok_or("missing owned application hash")?;
+            stage = "application.capture.baseline";
+            let (before, before_route) = capture(server, &mut steps, stage, hash, "report_only")?;
+            stage = "application.occlusion";
+            native_operation(&mut steps, stage, || {
+                let cover = occluder.insert(OwnedOccluder::create(application.window_handle())?);
+                cover.evidence()
+            })?;
+            let cover = occluder
+                .as_ref()
+                .ok_or("occluder unavailable")?
+                .evidence()?;
+            if cover["targetContainedByOccluder"] != true
+                || cover["occluderImmediatelyAboveTarget"] != true
+                || cover["occluderVisible"] != true
+                || cover["targetVisible"] != true
+                || cover["paintApiFailureObserved"] != false
+            {
+                return Err("application occlusion was not independently confirmed".into());
+            }
+            // The screenshot limiter measures completed captures.
+            thread::sleep(Duration::from_secs(1));
+            stage = "application.capture.occluded";
+            let (after, after_route) = capture(server, &mut steps, stage, hash, "report_only")?;
+            let result = compare_occluded_frame(&before, &after, &before_route, &after_route);
+            let verified = result["expectedResultVerified"] == true;
+            step(
+                &mut steps,
+                "application.capture.expected-content",
+                verified,
+                Instant::now(),
+                result,
+            );
+            if !verified {
+                return Err("occluded frame did not preserve the target baseline content".into());
+            }
+
+            stage = "application.semantic.click";
+            interact(server, application, &mut steps, "semantic", stage)?;
+            stage = "application.background.click";
+            interact(server, application, &mut steps, "background", stage)?;
+
+            // The clicks may change focus rendering even when they restore the checkbox value.
+            // Wake compares with the immediately preceding application state, at the same threshold.
+            thread::sleep(Duration::from_secs(1));
+            stage = "application.capture.before-minimize";
+            let (before_minimize, before_minimize_route) =
+                capture(server, &mut steps, stage, hash, "report_only")?;
+            step(
+                &mut steps,
+                "application.capture.interaction-difference",
+                true,
+                Instant::now(),
+                json!({
+                    "initialBaselineComparison":compare_occluded_frame(&before, &before_minimize, &before_route, &before_minimize_route),
+                    "observationOnly":true,"causeEstablished":false,
+                }),
+            );
+            stage = "application.minimize";
+            native_operation(&mut steps, stage, || application.minimize_noactivate())?;
+            let minimized = application.read_state()?;
+            if minimized["windowMinimized"] != true {
+                return Err("application did not become minimized".into());
+            }
+            thread::sleep(Duration::from_secs(1));
+            stage = "application.minimized.report-only";
+            let report = call(
+                server,
+                &mut steps,
+                stage,
+                "screenshot.capture",
+                json!({"windowHandleHash":hash,
+                "includePixels":true,"captureCursor":false,"minimizedStrategy":"report_only","evidenceLevel":"standard"}),
+            );
+            let still = native_operation(&mut steps, "application.minimized.native-state", || {
+                application.read_state()
+            });
+            let report = report?;
+            let still = still?;
+            let report_only = report["data"]["captureProduced"] == false
+                && report["data"]["captureReliable"] == false
+                && report["data"]["minimizedWakeAttempted"] == false
+                && report["data"]["minimizedWakeApplied"] == false
+                && still["windowMinimized"] == true;
+            step(
+                &mut steps,
+                "application.minimized.expected-state",
+                report_only,
+                Instant::now(),
+                json!({
+                "nativeState":still,"expectedResultVerified":report_only,"verificationScope":"minimized_report_only_preserves_state"}),
+            );
+            if !report_only {
+                return Err(
+                    "report_only did not preserve the minimized application boundary".into(),
+                );
+            }
+            thread::sleep(Duration::from_secs(1));
+            stage = "application.minimized.background-wake";
+            let restored = capture(server, &mut steps, stage, hash, "background_wake");
+            let state = native_operation(&mut steps, "application.restored.native-state", || {
+                application.read_state()
+            });
+            let (restored, restored_route) = restored?;
+            let state = state?;
+            let content = compare_occluded_frame(
+                &before_minimize,
+                &restored,
+                &before_minimize_route,
+                &restored_route,
+            );
+            let woke = state["windowMinimized"] == false
+                && state["identityMatched"] == true
+                && content["expectedResultVerified"] == true;
+            step(
+                &mut steps,
+                "application.restored.expected-content",
+                woke,
+                Instant::now(),
+                json!({
+                "nativeState":state,"frameComparison":content,"expectedResultVerified":woke,
+                "interactionWhileMinimizedVerified":false}),
+            );
+            if !woke {
+                return Err("restored application state or target content was not verified".into());
+            }
+            stage = "application.restored.semantic.click";
+            interact(server, application, &mut steps, "semantic", stage)?;
+            stage = "application.restored.background.click";
+            interact(server, application, &mut steps, "background", stage)?;
+            step(
+                &mut steps,
+                "application.expected-result",
+                true,
+                Instant::now(),
+                json!({
+                "realApplicationAcceptancePerformed":true,"expectedResultVerified":true,
+                "verificationScope":"owned_charmap_advanced_view_checkbox_occlusion_and_explicit_wake",
+                "providerVerified":false,"strictSessionAcceptancePerformed":false,
+                "interactionWhileMinimizedVerified":false,"arbitraryApplicationCompatibilityVerified":false}),
+            );
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            step(
+                &mut steps,
+                "application.failure",
+                false,
+                Instant::now(),
+                json!({"failureStage":stage,"error":error,
+                "expectedResultVerified":false,"strictSessionAcceptancePerformed":false,
+                "interactionWhileMinimizedVerified":false}),
+            );
+        }
+        // Release the capture consumer before destroying its windows.
+        let mut mcp_closed = true;
+        if let Some(server) = &mut client {
+            let t0 = Instant::now();
+            let report = server.finish_report();
+            mcp_closed = cleanup_complete(&report);
+            step(&mut steps, "mcp.shutdown", mcp_closed, t0, report);
+            if !mcp_closed && let Some(report) = server.recheck_shutdown() {
+                mcp_closed = cleanup_complete(&report);
+                step(
+                    &mut steps,
+                    "mcp.shutdown.recheck",
+                    mcp_closed,
+                    Instant::now(),
+                    report,
+                );
+            }
+        }
+        let mut windows_closed = true;
+        if let Some(cover) = &mut occluder {
+            let t0 = Instant::now();
+            let before = session_snapshot();
+            let report = cover.finish();
+            let after = session_snapshot();
+            windows_closed = report.is_ok();
+            step(
+                &mut steps,
+                "occluder.shutdown",
+                windows_closed && native_session_preserved(&before, &after),
+                t0,
+                json!({"result":report.as_ref().ok(),"error":report.as_ref().err(),"sessionBefore":before,"sessionAfter":after}),
+            );
+        }
+        if let Some(application) = &mut app {
+            let t0 = Instant::now();
+            let before = session_snapshot();
+            let report = application.finish();
+            let after = session_snapshot();
+            windows_closed &= report.is_ok();
+            step(
+                &mut steps,
+                "application.shutdown",
+                report.is_ok() && native_session_preserved(&before, &after),
+                t0,
+                json!({"result":report.as_ref().ok(),"error":report.as_ref().err(),"sessionBefore":before,"sessionAfter":after}),
+            );
+        }
+        let t0 = Instant::now();
+        let cleanup = runtime.finish(mcp_closed && windows_closed);
+        step(
+            &mut steps,
+            "runtime.cleanup",
+            cleanup.is_ok(),
+            t0,
+            json!({"result":cleanup.as_ref().ok(),"error":cleanup.as_ref().err()}),
+        );
+        Ok(SmokeReport {
+            ok: steps.iter().all(|step| step.ok),
+            suite: "charmap".to_string(),
+            server: server_desc,
+            duration_ms: started.elapsed().as_millis(),
+            step_count: steps.len(),
+            steps,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use imp::run_charmap_smoke;
+
+#[cfg(not(windows))]
+pub fn run_charmap_smoke(
+    _: crate::suites::CoreSmokeOptions,
+) -> Result<crate::suites::SmokeReport, String> {
+    Err("charmap application acceptance requires Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_occlusion_check_requires_content_and_a_comparable_target_baseline() {
+        let patterned = DecodedRgba {
+            width: 32,
+            height: 32,
+            rgba: [[0, 0, 0, 255].repeat(512), [240, 240, 240, 255].repeat(512)].concat(),
+        };
+        let white = DecodedRgba {
+            width: 32,
+            height: 32,
+            rgba: [255; 4].repeat(1024),
+        };
+        let cover = DecodedRgba {
+            width: 32,
+            height: 32,
+            rgba: [220, 20, 180, 255].repeat(1024),
+        };
+        assert_eq!(
+            compare_occluded_frame(&patterned, &patterned, "wgc-d3d11", "wgc-d3d11")["expectedResultVerified"],
+            true
+        );
+        for (before, after, route) in [
+            (&white, &white, "wgc-d3d11"),
+            (&patterned, &cover, "wgc-d3d11"),
+            (&patterned, &patterned, "print-window"),
+        ] {
+            assert_eq!(
+                compare_occluded_frame(before, after, "wgc-d3d11", route)["expectedResultVerified"],
+                false
+            );
+        }
+    }
+}

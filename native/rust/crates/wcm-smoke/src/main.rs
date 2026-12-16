@@ -4,6 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use wcm_smoke::charmap_suite::run_charmap_smoke;
 use wcm_smoke::fixture_window::run_fixture_window;
 use wcm_smoke::suites::{
     CoreSmokeOptions, SmokeReport, run_agent_lifecycle_smoke, run_core_smoke,
@@ -38,7 +39,10 @@ fn print_usage() {
     eprintln!("usage:");
     eprintln!("  windows-control-smoke core [--root <dir>] [--server-bin <path>]");
     eprintln!("  windows-control-smoke install-rollback [--root <dir>]");
-    eprintln!("  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]");
+    eprintln!(
+        "  windows-control-smoke win32-fixture [--root <dir>] [--server-bin <path>] [--uia-search-ms <50..5000>]"
+    );
+    eprintln!("  windows-control-smoke charmap [--root <dir>] --server-bin <path>");
     eprintln!("  windows-control-smoke agent-lifecycle [--root <dir>]");
     eprintln!("  windows-control-smoke fixture-window [--title <title>]");
 }
@@ -159,6 +163,37 @@ fn run() -> ExitCode {
                 Ok(report) => print_json(&report),
                 Err(err) => {
                     eprintln!("smoke win32-fixture: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "charmap" => {
+            let mut opts = CoreSmokeOptions::default();
+            let mut idx = 0;
+            while idx < rest.len() {
+                let flag = rest[idx].as_str();
+                if !matches!(flag, "--root" | "--server-bin") {
+                    eprintln!("unknown argument for charmap: {flag}");
+                    return ExitCode::from(2);
+                }
+                let value = match next_arg(rest, &mut idx, flag) {
+                    Ok(value) => PathBuf::from(value),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return ExitCode::from(2);
+                    }
+                };
+                if flag == "--root" {
+                    opts.root = Some(value);
+                } else {
+                    opts.server_bin = Some(value);
+                }
+                idx += 1;
+            }
+            match run_charmap_smoke(opts) {
+                Ok(report) => print_json(&report),
+                Err(error) => {
+                    eprintln!("smoke charmap: {error}");
                     ExitCode::from(1)
                 }
             }

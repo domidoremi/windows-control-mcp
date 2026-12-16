@@ -1,5 +1,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+#[cfg(windows)]
+mod charmap_occluder;
+#[cfg(windows)]
+mod charmap_process;
+pub mod charmap_suite;
 mod fixture_pixels;
 mod fixture_process;
 pub mod fixture_window;
