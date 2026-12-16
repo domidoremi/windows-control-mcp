@@ -787,14 +787,17 @@ impl CaptureChild {
             if let Some(envelope) = &reader.envelope {
                 self.evidence
                     .insert("desktop".to_string(), json!(envelope.desktop));
-                if let Reply::Error { code, message, payload } = &envelope.reply
-                    && payload.get("workerProgressWriteFailed") == Some(&json!(true))
-                {
-                    self.evidence.insert("workerProgressWriteFailure".to_string(), json!({
-                        "stage":payload.get("workerProgressWriteStage"),
-                        "sequence":payload.get("workerProgressWriteSequence"),
-                        "code":code,"message":message,
+                if let Reply::Error { code, message, payload } = &envelope.reply {
+                    self.evidence.insert("workerReportedError".to_string(), json!({
+                        "code":code,"message":message,"payload":payload,
                     }));
+                    if payload.get("workerProgressWriteFailed") == Some(&json!(true)) {
+                        self.evidence.insert("workerProgressWriteFailure".to_string(), json!({
+                            "stage":payload.get("workerProgressWriteStage"),
+                            "sequence":payload.get("workerProgressWriteSequence"),
+                            "code":code,"message":message,
+                        }));
+                    }
                 }
             }
             pushed?;
@@ -2336,6 +2339,32 @@ mod tests {
         if mode == "exit_without_reply" {
             return;
         }
+        if matches!(mode.as_str(), "error_reply_then_eof_stall" | "error_reply_then_nonzero_exit") {
+            // Synthetic error report only; no target query or native capture occurs.
+            let mut reply = envelope(target, std::process::id());
+            reply.desktop.insert(
+                "expectedDesktopName".to_string(),
+                json!(std::env::var(DESKTOP_ENV).unwrap()),
+            );
+            reply.reply = Reply::Error {
+                code: "budget_exceeded".to_string(),
+                message: "original worker frame budget error".to_string(),
+                payload: json!({
+                    "captureStage":"print_window_physical_size",
+                    "requiredBytes":64,
+                    "budgetBytes":16,
+                    "printWindowFrameProduced":false,
+                    "captureFrameReadbackCompleted":false,
+                }).as_object().unwrap().clone(),
+            };
+            write_reply(&mut pipe, reply, &[]).unwrap();
+            drop(pipe);
+            if mode == "error_reply_then_nonzero_exit" {
+                std::process::exit(23);
+            }
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
         if matches!(mode.as_str(),
             "progress_then_stall" | "progress_then_exit" | "progress_then_short_header" | "progress_error_reply"
                 | "progress_version_mismatch"
@@ -2492,6 +2521,71 @@ mod tests {
         assert_eq!(worker["resourceReleaseVerified"], json!(false));
         assert_eq!(worker["verified"], json!(false));
         assert!(WORKER.lock().unwrap().active.is_none());
+    }
+
+    fn assert_reported_worker_error_survives_lifecycle_failure(mode: &str, reason: &str) {
+        let started = Instant::now();
+        let error = capture_using(
+            target(), FrameByteBudget::default(),
+            |pipe, target, _, desktop| transport_command(pipe, target, mode, desktop),
+        ).unwrap_err();
+        eprintln!("print-worker-reported-error-acceptance={}", json!({
+            "fixture":mode,"nativeCapturePerformed":false,
+            "expectedApplicationResultVerified":false,"strictSessionAcceptancePerformed":false,
+            "elapsedMs":started.elapsed().as_millis(),
+            "error":{"code":error.code,"message":error.message,"payload":error.payload},
+        }));
+        assert_eq!(error.code, "provider_unavailable");
+        assert_eq!(error.payload["degradedReason"], reason);
+        assert_eq!(error.payload["captureOutputDelivered"], false);
+        assert_eq!(error.payload["dispatched"], false);
+        assert_eq!(error.payload["verified"], false);
+        let worker = &error.payload["printWindowWorker"];
+        for key in ["workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+            "workerIpcEofObserved", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
+            assert_eq!(worker[key], true, "{key}");
+        }
+        for key in ["frameProduced", "frameReadbackCompleted", "cleanupPending",
+            "pendingProcessRetained", "resourceReleaseVerified", "verified"] {
+            assert_eq!(worker[key], false, "{key}");
+        }
+        if mode == "error_reply_then_eof_stall" {
+            assert_eq!(error.message, "Worker replied but did not exit before its wait deadline.");
+            assert_eq!(worker["workerTerminationAttempted"], true);
+            assert_eq!(worker["workerTerminationAcknowledged"], true);
+        } else {
+            assert_eq!(error.message, "Worker did not exit successfully.");
+            assert_eq!(worker["workerTerminationAttempted"], false);
+            assert_eq!(worker["workerTerminationAcknowledged"], serde_json::Value::Null);
+            assert_eq!(worker["workerExitCode"], 23);
+        }
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(WORKER.lock().unwrap().active.is_none());
+        assert_eq!(worker["workerReportedError"], json!({
+            "code":"budget_exceeded",
+            "message":"original worker frame budget error",
+            "payload":{
+                "captureStage":"print_window_physical_size",
+                "requiredBytes":64,
+                "budgetBytes":16,
+                "printWindowFrameProduced":false,
+                "captureFrameReadbackCompleted":false,
+            },
+        }));
+    }
+
+    #[test]
+    fn reported_worker_error_survives_exit_timeout_after_eof() {
+        assert_reported_worker_error_survives_lifecycle_failure(
+            "error_reply_then_eof_stall", "print_window_worker_timeout",
+        );
+    }
+
+    #[test]
+    fn reported_worker_error_survives_nonzero_exit_after_eof() {
+        assert_reported_worker_error_survives_lifecycle_failure(
+            "error_reply_then_nonzero_exit", "print_window_worker_exited",
+        );
     }
 
     #[test]
