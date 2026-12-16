@@ -257,6 +257,8 @@ OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选�
 
 若更新的帧已写入，旧样本返回 `stale_observation` 和 `baselineUnchanged=true`。采集失败时仍返回原始错误。不同目标采样失败时会保留当前目标的基线，返回 `baselineReset=false` 并推进样本顺序时间。之后再次采样当前目标仍可检测帧变化。请单独查看 `windowRefreshApplied` 判断窗口摘要是否更新。
 
+同一窗口哈希已有基线时，身份缺失或与当前基线不同的失败样本会被丢弃，返回 `observationStatus=stale_observation`、`discardedReason=frame_identity_does_not_match_baseline` 和 `baselineUnchanged=true`。基线哈希、路径、身份、WGC 合成时间和样本顺序时间均保持不变。预算计数仍按请求和尝试状态记录该样本。响应仍为失败，保留原始错误以及前台、光标和 `backgroundSafe` 观测，返回 `visualChangeObserved=null` 和 `verified=false`。绑定当前基线身份且未过时的失败样本仍会重置该基线。
+
 同一窗口连续使用 WGC 时，快照和隔离截图会记住最近的有效合成时间。缺少时间的画面仍可更新像素基线。之后收到更早的画面时，系统保留基线，记录 `discardedReason=older_wgc_composition` 和 `visualChangeObserved=null`。切换截图方式或重建基线会重置时间记录。
 
 `isolation.session` 使用已核对的窗口句柄截图。后台唤醒后和操作结束时，工作进程会重新核对句柄和窗口归属。检查失败时不返回图像，并清除该窗口的基线。

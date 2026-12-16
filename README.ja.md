@@ -257,6 +257,8 @@ OCR は候補を一致度順に並べ、`query.occurrence` で選択します。
 
 新しいフレームが先に反映された場合、古いサンプルは `stale_observation` と `baselineUnchanged=true` を返します。取得に失敗した場合は元のエラーも返します。別の対象への取得失敗では現在の対象の基準を維持し、`baselineReset=false` とサンプルの順序時刻を更新します。現在の対象を再取得すると引き続きフレームの変化を検出できます。ウィンドウ一覧の更新は `windowRefreshApplied` で確認します。
 
+同じウィンドウハッシュに基準画像がある場合、識別情報が欠けているか現在の基準と異なる失敗サンプルを破棄し、`observationStatus=stale_observation`、`discardedReason=frame_identity_does_not_match_baseline`、`baselineUnchanged=true` を返します。基準のハッシュ、取得経路、識別情報、WGC 合成時刻、サンプルの順序時刻は変更しません。予算の集計には引き続き要求と試行の状態を記録します。応答は失敗のまま、元のエラーと前面ウィンドウ、カーソル、`backgroundSafe` の観測を保持し、`visualChangeObserved=null` と `verified=false` を返します。現在の基準と同じ識別情報を持つ古くない失敗サンプルは、引き続きその基準をリセットします。
+
 同じウィンドウを WGC で連続して取得すると、スナップショットと隔離環境での画像取得は直近の有効な合成時刻を記録します。時刻のない画像でも比較用の画素は更新できます。それより古い画像が後から届いた場合は基準画像を維持し、`discardedReason=older_wgc_composition` と `visualChangeObserved=null` を返します。取得方法の切り替えや基準画像の再設定で時刻の記録をリセットします。
 
 `isolation.session` は確認済みのウィンドウハンドルを使って画像を取得します。ワーカーはバックグラウンドでの復元後と操作の終了時に、ハンドルとウィンドウの所属を再確認します。確認に失敗すると画像を返さず、そのウィンドウの基準画像を消去します。
