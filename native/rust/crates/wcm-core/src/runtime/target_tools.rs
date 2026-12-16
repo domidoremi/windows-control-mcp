@@ -1545,8 +1545,7 @@ impl Runtime {
             let (top, baseline_frame) = match interaction_preflight(
                 wake_target, verify_visual && !no_op, visual_target, capture, minimized_after_wake,
             ) {
-                Ok(Some(preflight)) => preflight,
-                Ok(None) => return minimized_action_blocked(tool, started_at, minimized_strategy),
+                Ok(preflight) => preflight,
                 Err(mut err) => {
                     err.payload.insert("minimizedStrategy".into(), json!(minimized_strategy));
                     return self.interaction_provider_failure(
@@ -2387,19 +2386,32 @@ fn minimized_baseline_error(sample: &InteractionFrame, minimized_at_recheck: boo
 fn interaction_preflight(
     wake_target: Option<VisualTarget>, verify_visual: bool, mut target: impl FnMut() -> Option<VisualTarget>,
     capture: impl FnOnce(VisualTarget) -> InteractionFrame, minimized_after_wake: Option<bool>,
-) -> Result<Option<InteractionPreflight>, ProviderError> {
+) -> Result<InteractionPreflight, ProviderError> {
     if !verify_visual && wake_target.is_none() {
-        return Ok(Some((None, None)));
+        return Ok((None, None));
     }
     let current = target();
     let (phase, matched, sample) = if wake_target.is_some() && current != wake_target {
         ("after_wake", current.map(|_| false), None)
     } else if let Some(owner) = current {
         if wake_target.is_some() && minimized_after_wake != Some(false) {
-            return Ok(None);
+            let mut evidence = json!({
+                "visualTargetIdentityMatched": true, "visualTargetIdentityPhase": "after_wake",
+                "visualTargetIdentityScope": "top_level_hwnd_thread_process",
+                "windowMinimizedAtWakeRecheck": minimized_after_wake,
+                "backgroundSafe": false, "degradedReason": "minimized_wake_failed",
+                "intrusiveFallbackRequired": false,
+            }).as_object().cloned().unwrap_or_default();
+            mark_interaction_blocked(&mut evidence);
+            let message = if minimized_after_wake == Some(true) {
+                "Target was minimized again after background wake."
+            } else {
+                "Target minimized state was unavailable after background wake."
+            };
+            return Err(ProviderError::new("provider_unavailable", message, evidence));
         }
         if !verify_visual {
-            return Ok(Some((Some(owner.0), None)));
+            return Ok((Some(owner.0), None));
         }
         let sample = capture(owner);
         let minimized_at_recheck = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(owner.0) }.as_bool();
@@ -2414,7 +2426,7 @@ fn interaction_preflight(
             if minimized || minimized_at_recheck {
                 return Err(minimized_baseline_error(&sample, minimized_at_recheck));
             }
-            return Ok(Some((Some(owner.0), Some((owner, sample)))));
+            return Ok((Some(owner.0), Some((owner, sample))));
         }
         ("after_baseline", matched, Some(sample))
     } else {
@@ -3368,6 +3380,7 @@ mod tests {
                 let mut evidence = err.payload;
                 attach_interaction_window_state(&mut evidence, Some(true), Some(false), Some(&wake));
                 assert_eq!(evidence["visualTargetIdentityPhase"], "after_wake");
+                assert!(!evidence.contains_key("windowMinimizedAtWakeRecheck"));
                 assert_eq!(evidence["visualTargetIdentityMatched"], json!(observed.map(|_| false)));
                 assert_eq!(evidence["minimizedWakeApplied"], true);
                 assert_eq!(evidence["wakeTargetIdentityMatched"], true);
@@ -3380,18 +3393,99 @@ mod tests {
                 }
             }
             for minimized in [None, Some(true)] {
-                assert!(interaction_preflight(Some(owner), verify, || Some(owner), |_| unreachable!(), minimized).unwrap().is_none());
+                let error = interaction_preflight(Some(owner), verify, || Some(owner), |_| unreachable!(), minimized)
+                    .err().expect("blocked wake must retain its recheck sample");
+                assert_eq!(error.code, "provider_unavailable");
+                let mut ev = error.payload;
+                // A later restore must not erase the reason dispatch was blocked.
+                attach_interaction_window_state(&mut ev, Some(true), Some(false), Some(&wake));
+                attach_interaction_session(&mut ev, window::SessionObservation {
+                    foreground_preserved: Some(true), cursor_preserved: Some(true),
+                }, false);
+                assert_eq!(ev["degradedReason"], "minimized_wake_failed");
+                assert_eq!(ev["visualTargetIdentityMatched"], true);
+                assert_eq!(ev["visualTargetIdentityPhase"], "after_wake");
+                assert_eq!(ev.get("windowMinimizedAtWakeRecheck"), Some(&json!(minimized)));
+                assert_eq!(ev["windowMinimizedAfter"], false);
+                assert_eq!(ev["windowStateChanged"], true);
+                assert_eq!(ev["minimizedWakeApplied"], true);
+                assert_eq!(ev["wakeSettledZOrder"]["boundary"], "absolute_bottom");
+                assert_eq!(ev["foregroundPreserved"], true);
+                assert_eq!(ev["cursorPreserved"], true);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+                for field in ["backgroundSafe", "captureAttempted", "dispatched", "verified", "fallbackAttempted"] {
+                    assert_eq!(ev[field], false, "{field}");
+                }
             }
             let (top, baseline) = interaction_preflight(Some(owner), verify, || Some(owner), |target| {
                 assert!(target == owner);
                 assert!(verify);
                 Ok(frame(1, 1, [1, 2, 3, 255]))
-            }, Some(false)).unwrap().unwrap();
+            }, Some(false)).unwrap();
             assert_eq!(top, Some(owner.0));
             assert_eq!(baseline.is_some(), verify);
         }
-        let (top, baseline) = interaction_preflight(None, false, || unreachable!(), |_| unreachable!(), None).unwrap().unwrap();
+        let (top, baseline) = interaction_preflight(None, false, || unreachable!(), |_| unreachable!(), None).unwrap();
         assert!(top.is_none() && baseline.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_interaction_recheck_blocks_reminimized_window_after_settled_wake() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsIconic, ShowWindow, SW_SHOWMINNOACTIVE,
+            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let before = window::SessionSnapshot::capture();
+        let target = Window(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE, w!("STATIC"), w!("WCM wake recheck"),
+                WS_OVERLAPPEDWINDOW, 140, 140, 120, 80, None, None, None, None,
+            )
+        }.unwrap());
+        let hwnd = target.0;
+        let hash = window::hash_handle_from_hwnd(hwnd);
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        let initial = window::is_window_minimized(&hash);
+        assert_eq!(initial, Some(true));
+        let (owner, wake) = window::wake_interaction_target(&hash).unwrap();
+        assert!(wake.applied && wake.safe_to_continue(), "{wake:?}");
+        assert!(!unsafe { IsIconic(hwnd) }.as_bool());
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        let error = interaction_preflight(
+            owner, true, || window::visual_target_by_hash(&hash), |_| panic!("unexpected capture"),
+            window::is_window_minimized(&hash),
+        ).err().expect("re-minimization must block dispatch");
+        let mut evidence = error.payload;
+        attach_interaction_window_state(&mut evidence, initial, window::is_window_minimized(&hash), Some(&wake));
+        assert!(unsafe { IsIconic(hwnd) }.as_bool());
+        drop(target);
+        let after = window::SessionSnapshot::capture();
+        attach_interaction_session(&mut evidence, after.observation_since(before), false);
+        eprintln!("wake-recheck={evidence:?} before={before:?} after={after:?}");
+        assert_eq!(evidence["degradedReason"], "minimized_wake_failed");
+        for key in ["windowMinimizedBefore", "minimizedWakeApplied", "windowMinimizedAtWakeRecheck",
+            "windowMinimizedAfter", "foregroundPreserved", "cursorPreserved"] {
+            assert_eq!(evidence[key], true, "{key}");
+        }
+        for key in ["windowStateChanged", "captureAttempted", "dispatched", "verified"] {
+            assert_eq!(evidence[key], false, "{key}");
+        }
+        assert_eq!(evidence["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(evidence.get("visualChangeObserved"), Some(&Value::Null));
+        assert_eq!(before, after);
     }
 
     #[cfg(windows)]
@@ -3431,7 +3525,7 @@ mod tests {
             assert_eq!(error.payload["verification"]["beforeCapture"]["windowMinimizedAfter"], true);
         }
         let unavailable = |_| Err(ProviderError::unavailable("ordinary capture failure"));
-        assert!(interaction_preflight(None, true, || Some(owner), unavailable, None).unwrap().is_some());
+        assert!(interaction_preflight(None, true, || Some(owner), unavailable, None).unwrap().1.is_some());
     }
 
     #[cfg(windows)]
@@ -3510,7 +3604,7 @@ mod tests {
     fn visual_followup_loss_prevents_difference_without_erasing_dispatch() {
         let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
         let other = (owner.0, window::TargetIdentity { thread: 33, process: 22 });
-        let (_, baseline) = interaction_preflight(None, true, || Some(owner), |_| Ok(frame(1, 1, [1, 2, 3, 255])), None).unwrap().unwrap();
+        let (_, baseline) = interaction_preflight(None, true, || Some(owner), |_| Ok(frame(1, 1, [1, 2, 3, 255])), None).unwrap();
         let (_, before) = baseline.unwrap();
         let before = before.unwrap();
         let capture = |target| { assert!(target == owner); Ok(frame(1, 1, [200, 2, 3, 255])) };
