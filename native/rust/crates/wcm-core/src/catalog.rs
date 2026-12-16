@@ -299,36 +299,55 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.waitFor",
             title: "Wait For Condition",
-            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
+            description: "Observe a condition without activating a window. Frame waits retain sampled wake/state/session evidence across captures; beforeCapture and afterCapture retain the baseline and latest capture, including failures. A baseline alone does not complete a comparison. Frame, text and image waits check the original top-level handle, thread and process before and after each capture. Missing or changed identity ends the wait with target_not_found and visualTargetIdentityPhase. frame_changed keeps its baseline and skips route changes (routeMismatchCount) and WGC frames older than the latest usable composition time seen in this wait (olderCompositionCount). Fixed-window text and image waits also skip older WGC frames before recognition and count them in olderCompositionCount. Missing times and route changes do not reset this bound. If the latest fixed-window text or image sample is incomplete, lastCompletedVisualObservation summarizes the last completed read when available. It cannot satisfy the wait. Frame and fixed-window visual waits report wgcCursorSettingFailureCount and lastWgcCursorSettingError across samples. wgcErrorCount counts samples with a wgcError string, including successful PrintWindow fallbacks. lastWgcError retains the latest such error after recovery. Optional sessionId reuses a live native UIA target subscription for uia_present/uia_absent/uia_toggle_state; signals trigger independent condition reads with bounded periodic rechecks and do not consume events. Default is interval polling. uia_toggle_state creates fresh UIA automation, resolves the query and reads CurrentToggleState without wake, capture or input. It pins the original top-level handle, thread and process and checks identity before and after each state read. Matching state sets conditionVerified=true with verified=false, dispatched=false and visualChangeObserved=null; it does not verify an action, establish cause or rewrite an earlier click receipt. Cancellation/errors do not fall back. Absence requires a completed negative read; conditionVerified does not verify an action or cause. Same-connection stdio stop is queued; TTL or concurrent same-Runtime stop can cancel.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
             default_visible: true,
             enable_env: None,
-            input_schema: object_schema(
-                json!({
-                    "condition": {
-                        "type": "string",
-                        "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable or window_process_name_unavailable.",
-                        "enum": [
-                            "text_present", "text_absent",
-                            "image_present", "image_absent",
-                            "frame_changed",
-                            "uia_present", "uia_absent",
-                            "window_present", "window_absent"
-                        ]
-                    },
-                    "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent are supported." },
-                    "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
-                    "query": visual_query_schema(),
-                    "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
-                    "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
-                    "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
-                    "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01, "description": "Minimum changed pixel fraction for frame_changed. A smaller nonzero fraction still reports visualChangeObserved=true for that sample. A resize qualifies without a pixel diff. visualChangeObservedDuringWait records any change across valid comparisons, or null if none could be compared. Only an omitted field uses 0.01. Invalid types or values outside 0.0001..=1.0 are rejected before capture, wake or native-session admission. Other conditions do not use this threshold, but an explicitly invalid value is still rejected." },
-                    "channelThreshold": { "type": "integer", "minimum": 1, "maximum": 255, "default": 16, "description": "A pixel counts as changed when any RGB channel differs by at least this value. Alpha is ignored. For comparable frames, evidence.diff reports both thresholds and the measured changedRatio." }
-                }),
-                &["condition"],
-            ),
+            input_schema: {
+                let mut schema = object_schema(
+                    json!({
+                        "condition": {
+                            "type": "string",
+                            "description": "image_present and image_absent reuse the first decoded PNG for this wait. A new wait reads the template again. Template input and decoding failures return minimizedWakeAttempted=false, captureAttempted=false and conditionVerified=false. For window_present and window_absent, enumerationComplete does not guarantee searchComplete. If no definite match exists and a remaining candidate lacks a required field, return conditionVerified=false with window_title_unavailable, window_class_name_unavailable or window_process_name_unavailable. uia_toggle_state requires expectedToggleState and an explicit windowHandleHash, query.windowHandleHash or native session window. toggleState reports the observed state. toggleStateObservation retains method, readAttempted, readCompleted, rawState, hresult, error and elapsedMs. uiaStateIdentityScope, uiaStateIdentityPhase and uiaStateIdentityMatched retain identity evidence. Read failures, unknown states, missing TogglePattern or identity changes end immediately without retry or fallback. A completed query finding no element or a valid nonmatching state can keep waiting; incomplete or failed reads cannot count as nonmatches. Synchronous COM can exceed the overall deadline; late matches cannot succeed.",
+                            "enum": [
+                                "text_present", "text_absent",
+                                "image_present", "image_absent",
+                                "frame_changed",
+                                "uia_present", "uia_absent", "uia_toggle_state",
+                                "window_present", "window_absent"
+                            ]
+                        },
+                        "expectedToggleState": { "type": "string", "enum": ["off", "on", "indeterminate"], "description": "Required only for condition=uia_toggle_state; other conditions reject this argument. A matching independent CurrentToggleState read establishes conditionVerified only and leaves the original click receipt unchanged." },
+                        "sessionId": { "type": "string", "description": "Explicit native UIA waiting through an observe.start(includeUiaEvents=true) session. The query must use that session's window. Only uia_present/uia_absent/uia_toggle_state are supported. Signals wake independent reads with periodic rechecks; they do not prove the requested condition." },
+                        "windowHandleHash": { "type": "string", "description": "Supply here or in query.windowHandleHash. Both are trimmed and must be non-empty when provided. If both are supplied, they must match ignoring ASCII case. Invalid values stop the wait before session lookup, capture or wake." },
+                        "query": visual_query_schema(),
+                        "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000, "default": 3000 },
+                        "intervalMs": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 200, "description": "Polling interval, or minimum delay between native-triggered condition reads; not the UIA scan budget." },
+                        "eventFallbackMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 2000, "description": "Periodic condition recheck when sessionId selects native waiting; must be at least intervalMs. Missing UIA signals never prove unchanged state or content absence." },
+                        "minChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.01, "description": "Minimum changed pixel fraction for frame_changed. A smaller nonzero fraction still reports visualChangeObserved=true for that sample. A resize qualifies without a pixel diff. visualChangeObservedDuringWait records any change across valid comparisons, or null if none could be compared. Only an omitted field uses 0.01. Invalid types or values outside 0.0001..=1.0 are rejected before capture, wake or native-session admission. Other conditions do not use this threshold, but an explicitly invalid value is still rejected." },
+                        "channelThreshold": { "type": "integer", "minimum": 1, "maximum": 255, "default": 16, "description": "A pixel counts as changed when any RGB channel differs by at least this value. Alpha is ignored. For comparable frames, evidence.diff reports both thresholds and the measured changedRatio." }
+                    }),
+                    &["condition"],
+                );
+                schema.insert(
+                    "if".to_string(),
+                    json!({
+                        "properties": { "condition": { "const": "uia_toggle_state" } },
+                        "required": ["condition"]
+                    }),
+                );
+                schema.insert(
+                    "then".to_string(),
+                    json!({ "required": ["expectedToggleState"] }),
+                );
+                schema.insert(
+                    "else".to_string(),
+                    json!({ "not": { "required": ["expectedToggleState"] } }),
+                );
+                schema
+            },
         },
         ToolDefinition {
             name: "automation.step",
@@ -1315,6 +1334,66 @@ mod tests {
                 "{name}",
             );
         }
+    }
+
+    #[test]
+    fn wait_for_schema_advertises_toggle_state_condition_and_values() {
+        let tool = tool_by_name("observe.waitFor").unwrap();
+        let schema = Value::Object(tool.input_schema);
+        let conditions = schema["properties"]["condition"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(conditions.contains(&json!("uia_toggle_state")));
+        let expected = &schema["properties"]["expectedToggleState"];
+        assert_eq!(expected["type"], json!("string"));
+        assert_eq!(expected["enum"], json!(["off", "on", "indeterminate"]));
+        assert!(expected.get("default").is_none());
+        assert!(schema["properties"]["sessionId"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("uia_toggle_state")));
+        assert_eq!(tool.risk, ToolRisk::Observe);
+    }
+
+    #[test]
+    fn wait_for_schema_requires_toggle_expectation_only_for_toggle_condition() {
+        let schema = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
+        assert_eq!(schema["required"], json!(["condition"]));
+        assert_eq!(
+            schema["if"],
+            json!({
+                "properties": { "condition": { "const": "uia_toggle_state" } },
+                "required": ["condition"]
+            }),
+        );
+        assert_eq!(
+            schema["then"],
+            json!({ "required": ["expectedToggleState"] }),
+        );
+        assert_eq!(
+            schema["else"],
+            json!({ "not": { "required": ["expectedToggleState"] } }),
+        );
+    }
+
+    #[test]
+    fn mcp_catalog_preserves_toggle_state_wait_contract() {
+        let raw = Value::Object(tool_by_name("observe.waitFor").unwrap().input_schema);
+        let exported = list_mcp_tool_definitions(&RuntimeEnv::new())
+            .into_iter()
+            .find(|tool| tool.name == "observe.waitFor")
+            .unwrap();
+        let exported = Value::Object(exported.input_schema);
+        for path in [
+            "/properties/condition",
+            "/properties/expectedToggleState",
+            "/properties/sessionId",
+            "/if",
+            "/then",
+            "/else",
+        ] {
+            assert_eq!(exported.pointer(path), raw.pointer(path), "{path}");
+        }
+        assert_eq!(exported["additionalProperties"], json!(false));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Real UIA server-to-client acceptance on a test-owned, non-activating window.
 //! The full simple provider exposes WM_GETOBJECT; the host provider is not an event source.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,12 +11,15 @@ use windows::Win32::Foundation::{E_NOTIMPL, HINSTANCE, HWND, LPARAM, LRESULT, WP
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, IRawElementProviderSimple_Impl, IValueProvider, IValueProvider_Impl,
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl,
+    IValueProvider, IValueProvider_Impl,
     ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
-    StructureChangeType_ChildrenInvalidated, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    StructureChangeType_ChildrenInvalidated, ToggleState, ToggleState_Off, ToggleState_On,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_ValuePatternId,
+    UIA_NativeWindowHandlePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationPropertyChangedEvent,
     UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
@@ -36,6 +39,11 @@ use crate::providers::window::{SessionSnapshot, hash_handle_from_hwnd};
 use crate::runtime::Runtime;
 use crate::types::{JsonObject, RuntimeEnv};
 
+struct ToggleReadGate {
+    entered: mpsc::Sender<Instant>,
+    release: mpsc::Receiver<()>,
+}
+
 struct ProviderState {
     hwnd: AtomicIsize,
     name: Mutex<String>,
@@ -43,9 +51,13 @@ struct ProviderState {
     value: Mutex<String>,
     value_writes: AtomicUsize,
     ignore_write: AtomicBool,
+    toggle_state: AtomicI32,
+    toggle_reads: AtomicUsize,
+    toggle_calls: AtomicUsize,
+    toggle_read_gate: Mutex<Option<ToggleReadGate>>,
 }
 
-#[implement(IRawElementProviderSimple, IValueProvider)]
+#[implement(IRawElementProviderSimple, IValueProvider, IToggleProvider)]
 struct FixtureProvider {
     state: Arc<ProviderState>,
 }
@@ -58,6 +70,9 @@ impl IRawElementProviderSimple_Impl for FixtureProvider_Impl {
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
         if pattern == UIA_ValuePatternId {
             return self.to_interface::<IValueProvider>().cast();
+        }
+        if pattern == UIA_TogglePatternId {
+            return self.to_interface::<IToggleProvider>().cast();
         }
         Err(Error::from_hresult(E_NOTIMPL))
     }
@@ -123,6 +138,30 @@ impl IValueProvider_Impl for FixtureProvider_Impl {
     }
 }
 
+impl IToggleProvider_Impl for FixtureProvider_Impl {
+    fn Toggle(&self) -> windows::core::Result<()> {
+        self.state.toggle_calls.fetch_add(1, Ordering::Release);
+        let _ = self.state.toggle_state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            Some(if state == ToggleState_Off.0 { ToggleState_On.0 } else { ToggleState_Off.0 })
+        });
+        Ok(())
+    }
+
+    fn ToggleState(&self) -> windows::core::Result<ToggleState> {
+        let current = ToggleState(self.state.toggle_state.load(Ordering::Acquire));
+        let gate = self.state.toggle_read_gate.lock()
+            .map_err(|_| Error::from_hresult(E_NOTIMPL))?.take();
+        // The mutation helper runs only after the negative sample has been copied.
+        self.state.toggle_reads.fetch_add(1, Ordering::Release);
+        if let Some(gate) = gate {
+            gate.entered.send(Instant::now()).map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+            gate.release.recv_timeout(Duration::from_secs(3))
+                .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+        }
+        Ok(current)
+    }
+}
+
 struct WindowContext {
     provider: IRawElementProviderSimple,
 }
@@ -175,6 +214,7 @@ impl Drop for WindowResources {
 
 enum FixtureCommand {
     ChangeName(String, bool, mpsc::Sender<Result<(), String>>),
+    ChangeToggle(ToggleState, bool, mpsc::Sender<Result<(), String>>),
 }
 
 fn run_fixture(
@@ -266,39 +306,59 @@ fn run_fixture(
             let _ = unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
-        if let Ok(FixtureCommand::ChangeName(name, raise_events, reply)) = commands.try_recv() {
-            let old = {
-                let mut current = state
-                    .name
-                    .lock()
-                    .map_err(|_| "fixture name mutex poisoned")?;
-                std::mem::replace(&mut *current, name.clone())
-            };
-            let result = (|| {
-                if !raise_events {
-                    return Ok(());
+        if let Ok(command) = commands.try_recv() {
+            match command {
+                FixtureCommand::ChangeName(name, raise_events, reply) => {
+                    let old = {
+                        let mut current = state
+                            .name
+                            .lock()
+                            .map_err(|_| "fixture name mutex poisoned")?;
+                        std::mem::replace(&mut *current, name.clone())
+                    };
+                    let result = (|| {
+                        if !raise_events {
+                            return Ok(());
+                        }
+                        unsafe {
+                            UiaRaiseAutomationPropertyChangedEvent(
+                                &resources.context.provider,
+                                UIA_NamePropertyId,
+                                &VARIANT::from(old.as_str()),
+                                &VARIANT::from(name.as_str()),
+                            )
+                        }
+                        .map_err(|error| format!("raise fixture property event: {error}"))?;
+                        // This is an invalidation signal, not a verified child-state change.
+                        unsafe {
+                            UiaRaiseStructureChangedEvent(
+                                &resources.context.provider,
+                                StructureChangeType_ChildrenInvalidated,
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                        }
+                        .map_err(|error| format!("raise fixture structure signal: {error}"))
+                    })();
+                    let _ = reply.send(result);
                 }
-                unsafe {
-                    UiaRaiseAutomationPropertyChangedEvent(
-                        &resources.context.provider,
-                        UIA_NamePropertyId,
-                        &VARIANT::from(old.as_str()),
-                        &VARIANT::from(name.as_str()),
-                    )
+                FixtureCommand::ChangeToggle(current, raise_events, reply) => {
+                    let old = state.toggle_state.swap(current.0, Ordering::AcqRel);
+                    let result = if raise_events {
+                        unsafe {
+                            UiaRaiseAutomationPropertyChangedEvent(
+                                &resources.context.provider,
+                                UIA_ToggleToggleStatePropertyId,
+                                &VARIANT::from(old),
+                                &VARIANT::from(current.0),
+                            )
+                        }.map_err(|error| format!("raise fixture toggle event: {error}"))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
                 }
-                .map_err(|error| format!("raise fixture property event: {error}"))?;
-                // This is an invalidation signal, not a verified child-state change.
-                unsafe {
-                    UiaRaiseStructureChangedEvent(
-                        &resources.context.provider,
-                        StructureChangeType_ChildrenInvalidated,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                }
-                .map_err(|error| format!("raise fixture structure signal: {error}"))
-            })();
-            let _ = reply.send(result);
+            }
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -324,6 +384,10 @@ impl Fixture {
             value: Mutex::new("initial".to_string()),
             value_writes: AtomicUsize::new(0),
             ignore_write: AtomicBool::new(false),
+            toggle_state: AtomicI32::new(ToggleState_Off.0),
+            toggle_reads: AtomicUsize::new(0),
+            toggle_calls: AtomicUsize::new(0),
+            toggle_read_gate: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receive_commands) = mpsc::channel();
@@ -362,6 +426,56 @@ impl Fixture {
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
+    }
+
+    fn change_toggle(&self, current: ToggleState, raise_events: bool) {
+        let (reply, receive) = mpsc::channel();
+        self.commands.send(FixtureCommand::ChangeToggle(current, raise_events, reply)).unwrap();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    }
+
+    fn change_toggle_after_next_read(
+        &self, current: ToggleState, raise_events: bool,
+    ) -> thread::JoinHandle<Result<(), String>> {
+        let state = Arc::clone(&self.state);
+        let reads = state.toggle_reads.load(Ordering::Acquire);
+        let commands = self.commands.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.toggle_reads.load(Ordering::Acquire) == reads && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if state.toggle_reads.load(Ordering::Acquire) == reads {
+                return Err("UIA waiter did not perform the expected initial ToggleState read".into());
+            }
+            let (reply, receive) = mpsc::channel();
+            commands.send(FixtureCommand::ChangeToggle(current, raise_events, reply))
+                .map_err(|error| error.to_string())?;
+            receive.recv_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?
+        })
+    }
+
+    fn delay_next_toggle_read(&self, hold_for: Duration) -> thread::JoinHandle<Result<Duration, String>> {
+        let (entered, receive_entered) = mpsc::channel();
+        let (release, receive_release) = mpsc::channel();
+        let mut gate = self.state.toggle_read_gate.lock().unwrap();
+        assert!(gate.is_none(), "a ToggleState read gate is already armed");
+        *gate = Some(ToggleReadGate { entered, release: receive_release });
+        thread::spawn(move || {
+            let started = receive_entered.recv_timeout(Duration::from_secs(2))
+                .map_err(|error| format!("ToggleState read gate was not entered: {error}"))?;
+            let release_at = started + hold_for;
+            loop {
+                let remaining = release_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // The provider has entered its synchronous read; this enforces its minimum duration.
+                thread::park_timeout(remaining);
+            }
+            release.send(()).map_err(|error| error.to_string())?;
+            Ok(started.elapsed())
+        })
     }
 
     fn after_next_name_read<T: Send + 'static>(
@@ -468,16 +582,41 @@ fn last_input_tick() -> Option<u32> {
 }
 
 fn quiet_session_before_fixture() -> (SessionSnapshot, u32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let mut attempt = 0;
     while Instant::now() < deadline {
+        attempt += 1;
         let first = SessionSnapshot::capture();
-        let tick = last_input_tick().expect("missing input sample before UIA fixture");
+        let input_before = last_input_tick();
+        let tick = input_before.unwrap_or_else(|| {
+            eprintln!("UIA fixture quiet preflight={}", json!({
+                "attempt":attempt,"elapsedMs":started.elapsed().as_millis() as u64,
+                "foregroundBefore":first.foreground,"cursorBefore":first.cursor,
+                "lastInputTickBefore":input_before,"fixtureCreated":false,
+                "systemInputDispatched":false,"error":"missing_input_sample",
+            }));
+            panic!("missing input sample before UIA fixture");
+        });
         thread::sleep(Duration::from_millis(500));
-        if first.foreground.is_some()
+        let input_after = last_input_tick();
+        let after = SessionSnapshot::capture();
+        let stable = first.foreground.is_some()
             && first.cursor.is_some()
-            && last_input_tick() == Some(tick)
-            && SessionSnapshot::capture() == first
-        {
+            && input_after == Some(tick)
+            && after == first;
+        eprintln!("UIA fixture quiet preflight={}", json!({
+            "attempt":attempt,"elapsedMs":started.elapsed().as_millis() as u64,
+            "foregroundBefore":first.foreground,"foregroundAfter":after.foreground,
+            "cursorBefore":first.cursor,"cursorAfter":after.cursor,
+            "lastInputTickBefore":input_before,"lastInputTickAfter":input_after,
+            "foregroundSampleAvailable":first.foreground.is_some(),
+            "cursorSampleAvailable":first.cursor.is_some(),
+            "sessionEndpointsMatched":first == after,
+            "inputTickMatched":input_after == Some(tick),
+            "stable":stable,"fixtureCreated":false,"systemInputDispatched":false,
+        }));
+        if stable {
             return (first, tick);
         }
     }
@@ -571,6 +710,229 @@ fn native_value_pattern_distinguishes_acknowledgement_change_and_exact_readback(
     fixture.finish();
     assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
     check_session("closed", &fixture);
+}
+
+#[test]
+fn native_toggle_wait_reads_expected_state_without_dispatch_and_rejects_late_matches() {
+    let (before, input_before) = quiet_session_before_fixture();
+    let mut fixture = Fixture::start();
+    let hash = hash_handle_from_hwnd(fixture.hwnd);
+    let check_session = |stage: &str, fixture: &Fixture| {
+        let checkpoint = SessionSnapshot::capture();
+        let observation = checkpoint.observation_since(before);
+        let input = last_input_tick();
+        let toggle_calls = fixture.state.toggle_calls.load(Ordering::Acquire);
+        let value_writes = fixture.state.value_writes.load(Ordering::Acquire);
+        let target_foreground = checkpoint.foreground == Some(fixture.hwnd.0 as isize);
+        eprintln!(
+            "UIA toggle wait {stage}: toggleCalls={toggle_calls} valueWrites={value_writes} {observation:?} inputTicks={input_before}->{input:?} targetForeground={target_foreground}"
+        );
+        assert_eq!(observation.foreground_preserved, Some(true), "{stage}");
+        assert_eq!(observation.cursor_preserved, Some(true), "{stage}");
+        assert_eq!(input, Some(input_before), "{stage}");
+        assert!(!target_foreground, "{stage}");
+        assert_eq!(toggle_calls, 0, "{stage}");
+        assert_eq!(value_writes, 0, "{stage}");
+    };
+    let check_read = |observation: &Value, expected: &str, raw_state: i32| {
+        assert_eq!(observation["observationCompleted"], true, "{observation}");
+        assert_eq!(observation["observationStatus"], "state_read", "{observation}");
+        assert_eq!(observation["toggleState"], expected, "{observation}");
+        assert_eq!(observation["toggleStateObservation"]["readAttempted"], true);
+        assert_eq!(observation["toggleStateObservation"]["readCompleted"], true);
+        assert_eq!(observation["toggleStateObservation"]["rawState"], raw_state);
+        assert_eq!(observation["toggleStateObservation"]["hresult"], Value::Null);
+    };
+    let check_wait = |payload: &Value, expected: &str, observed: &str, matched: bool| {
+        assert_eq!(payload["expectedToggleState"], expected, "{payload}");
+        assert_eq!(payload["toggleState"], observed, "{payload}");
+        assert_eq!(payload["conditionVerified"], matched, "{payload}");
+        assert_eq!(payload["matched"], matched, "{payload}");
+        assert_eq!(payload["verified"], false, "{payload}");
+        assert_eq!(payload["dispatched"], false, "{payload}");
+        assert_eq!(payload["nativeEventsConsumed"], false, "{payload}");
+        assert_eq!(
+            payload["waitRoute"],
+            "uia-native-events-with-periodic-recheck",
+            "{payload}"
+        );
+        assert_eq!(
+            payload["toggleStateObservation"]["method"],
+            "IUIAutomationTogglePattern.CurrentToggleState"
+        );
+        for key in ["foregroundPreserved", "cursorPreserved"] {
+            assert_eq!(payload[key], true, "{key}: {payload}");
+        }
+        for key in [
+            "minimizedWakeAttempted",
+            "windowMinimizedBefore",
+            "windowMinimizedAfter",
+            "captureAttempted",
+            "captureProduced",
+            "captureFrameReadbackCompleted",
+            "captureOutputDelivered",
+            "printWindowFallbackAttempted",
+            "captureReliable",
+        ] {
+            assert_eq!(payload[key], false, "{key}: {payload}");
+        }
+        assert_eq!(payload["captureRoute"], "none");
+        assert_eq!(payload["visualChangeObserved"], Value::Null);
+    };
+    assert_eq!(
+        fixture.state.toggle_state.load(Ordering::Acquire),
+        ToggleState_Off.0
+    );
+    check_session("created with default off", &fixture);
+    let runtime = Runtime::new(RuntimeEnv::new());
+    let start = runtime.run_tool(
+        "observe.start",
+        &json!({
+            "includeUiaEvents": true, "includeWindowSummary": false,
+            "windowHandleHash": hash, "ttlMs": 20000,
+        }),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    assert_eq!(
+        start["data"]["nativeUiaEvents"]["registrationAcknowledgements"],
+        2
+    );
+    let session_id = start["data"]["sessionId"].as_str().unwrap();
+    check_session("subscribed", &fixture);
+
+    // The fixture copies off before the helper sends on and raises its property event.
+    let mutation = fixture.change_toggle_after_next_read(ToggleState_On, true);
+    let matched = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_toggle_state",
+            "expectedToggleState": "on", "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 1000,
+        }),
+    );
+    mutation.join().unwrap().unwrap();
+    assert_eq!(matched["ok"], true, "{matched:?}");
+    assert!(matched["data"]["attempts"].as_u64().unwrap() >= 2, "{matched:?}");
+    assert!(
+        matched["data"]["nativeEventWakeups"].as_u64().unwrap() >= 1,
+        "{matched:?}"
+    );
+    for payload in [&matched["data"], &matched["evidence"]] {
+        check_wait(payload, "on", "on", true);
+    }
+    check_read(&matched["data"]["lastObservation"], "on", ToggleState_On.0);
+    assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_On.0);
+    check_session("event matched on", &fixture);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let toggle_signal = loop {
+        let page = runtime.run_tool(
+            "observe.events",
+            &json!({"sessionId": session_id, "refresh": false, "limit": 100}),
+        );
+        assert_eq!(page["ok"], true, "{page:?}");
+        if let Some(signal) = page["data"]["events"].as_array().unwrap().iter()
+            .find(|event| event["property"] == "toggleState")
+        {
+            break signal.clone();
+        }
+        assert!(Instant::now() < deadline, "toggle signal lost or consumed: {page:?}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(toggle_signal["seq"].is_u64(), "{toggle_signal}");
+    assert_eq!(toggle_signal["eventSource"], "uia-native");
+    assert_eq!(toggle_signal["verified"], false);
+
+    // No event is raised for off; the periodic state read must discover this change.
+    let mutation = fixture.change_toggle_after_next_read(ToggleState_Off, false);
+    let periodic = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_toggle_state",
+            "expectedToggleState": "off", "timeoutMs": 3000,
+            "intervalMs": 50, "eventFallbackMs": 150,
+        }),
+    );
+    mutation.join().unwrap().unwrap();
+    assert_eq!(periodic["ok"], true, "{periodic:?}");
+    assert!(periodic["data"]["periodicRechecks"].as_u64().unwrap() >= 1, "{periodic:?}");
+    assert_eq!(periodic["data"]["nativeEventWakeups"], 0, "{periodic:?}");
+    for payload in [&periodic["data"], &periodic["evidence"]] {
+        check_wait(payload, "off", "off", true);
+    }
+    check_read(&periodic["data"]["lastObservation"], "off", ToggleState_Off.0);
+    assert_eq!(fixture.state.toggle_state.load(Ordering::Acquire), ToggleState_Off.0);
+    check_session("periodic matched off", &fixture);
+
+    // A completed off read remains a valid negative observation when on times out.
+    let mismatch = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_toggle_state",
+            "expectedToggleState": "on", "timeoutMs": 500,
+            "intervalMs": 50, "eventFallbackMs": 150,
+        }),
+    );
+    assert_eq!(mismatch["ok"], false, "{mismatch:?}");
+    assert_eq!(mismatch["error"]["code"], "timeout", "{mismatch:?}");
+    check_wait(&mismatch["evidence"], "on", "off", false);
+    check_read(&mismatch["evidence"]["lastObservation"], "off", ToggleState_Off.0);
+    assert!(mismatch["evidence"]["periodicRechecks"].as_u64().unwrap() >= 1);
+    check_session("valid off timed out", &fixture);
+
+    // Hold a synchronous matching read past the deadline; a late on cannot fulfill the wait.
+    fixture.change_toggle(ToggleState_On, false);
+    let late_hold = Duration::from_millis(1200);
+    let release = fixture.delay_next_toggle_read(late_hold);
+    let late = runtime.run_tool(
+        "observe.waitFor",
+        &json!({
+            "sessionId": session_id, "condition": "uia_toggle_state",
+            "expectedToggleState": "on", "timeoutMs": 800,
+            "intervalMs": 50, "eventFallbackMs": 150,
+        }),
+    );
+    let held = release.join().unwrap().unwrap();
+    assert!(held >= late_hold, "read gate released early: {held:?}");
+    assert_eq!(late["ok"], false, "{late:?}");
+    assert_eq!(late["error"]["code"], "timeout", "{late:?}");
+    assert_eq!(late["evidence"]["attempts"], 1, "{late:?}");
+    check_wait(&late["evidence"], "on", "on", false);
+    check_read(&late["evidence"]["lastObservation"], "on", ToggleState_On.0);
+    assert!(
+        late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"]
+            .as_u64().unwrap() >= 1200,
+        "{late:?}"
+    );
+    check_session("late on timed out", &fixture);
+
+    let retained = runtime.run_tool(
+        "observe.events",
+        &json!({"sessionId": session_id, "cursor": 0, "refresh": false, "limit": 100}),
+    );
+    assert_eq!(retained["ok"], true, "{retained:?}");
+    assert!(
+        retained["data"]["events"].as_array().unwrap().contains(&toggle_signal),
+        "waits removed or altered the native signal: {retained:?}"
+    );
+    let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
+    assert_eq!(stopped["ok"], true, "{stopped:?}");
+    assert_eq!(stopped["data"]["nativeHandlerRemovalAcknowledged"], true);
+    assert_eq!(stopped["data"]["nativeUiaEvents"]["pendingHandlerCount"], 0);
+    assert_eq!(super::registry_status()["retainedRegistrationTargets"], 0);
+    check_session("handlers removed", &fixture);
+    fixture.finish();
+    assert_eq!(fixture.state.hwnd.load(Ordering::Acquire), 0);
+    check_session("closed", &fixture);
+    eprintln!(
+        "Native toggle wait acceptance: target={hash}; eventWakeups={}; periodicRechecks={}; mismatchStatus={}; lateStatus={} lateReadMs={} held={held:?}; signalSeq={}; no dispatch, activation, cursor movement or input tick change observed; handlers and fixture closed.",
+        matched["data"]["nativeEventWakeups"],
+        periodic["data"]["periodicRechecks"],
+        mismatch["evidence"]["status"],
+        late["evidence"]["status"],
+        late["evidence"]["lastObservation"]["toggleStateObservation"]["elapsedMs"],
+        toggle_signal["seq"],
+    );
 }
 
 #[test]
