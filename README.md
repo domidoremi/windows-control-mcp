@@ -299,6 +299,8 @@ The owned fixture emits `owned-invoke-receipt`, `owned-invoke-title`, `owned-inv
 
 After a verified list selection, `owned-selection-preflight-frame-comparison` compares two consecutive captures before the missing-item search. Both this pair and the pair spanning the search require pixel equality. `beforeListPixels` and `afterListPixels` report color counts in the projected list client area. The fixture verifies selection by reading the native index. A frame difference alone cannot identify its cause.
 
+After scrolling, the fixture requests a redraw of the list only (`postScrollRedrawTarget` = `listWindow`). `owned-read-only-preflight-frame-comparison` reports the label separately under `fixtureRegions.regions.listLabel` and requires both full frames to match before the read-only check.
+
 The fixture checks the foreground window and cursor at both ends of each screenshot, UIA lookup and click. Each `.session` step requires `foregroundPreserved`, `cursorPreserved` and `backgroundSafe` to be true in `data`, `evidence` and any `providerObservation`. A failed check before the click skips input. A later failure fails the suite and preserves the independent button and image results. These samples cannot rule out brief changes between checks (`strictSessionAcceptancePerformed=false`).
 
 `win32.failure` identifies the failed step in `failureStage`. Before any click request, `clickRequestAttempted=false` and `dispatched=false`. Once a request starts, `dispatched` stays `null` unless both receipt sections agree on a boolean. A missing reply does not justify retrying the click. `visualChangeObserved` stays `null` until two frames can be compared. A changed image alone leaves `expectedResultVerified=false`.

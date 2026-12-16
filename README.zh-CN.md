@@ -299,6 +299,8 @@ MCP 服务和隔离工作进程在请求循环返回时释放缓存的 D3D 引�
 
 隔离夹具核实列表选中项后，在搜索缺失项前用 `owned-selection-preflight-frame-comparison` 比较连续两帧。这两帧及跨搜索的帧对均须逐像素一致。`beforeListPixels` 和 `afterListPixels` 记录投影到帧内的列表客户区颜色计数。选中项通过原生索引读回验证。单凭帧差无法确定原因。
 
+滚动后，夹具仅请求重绘列表（`postScrollRedrawTarget` 为 `listWindow`）。`owned-read-only-preflight-frame-comparison` 在 `fixtureRegions.regions.listLabel` 单独记录标签区域的差异。只读检查前的两帧必须整帧一致。
+
 夹具在每次截图、UIA 查找和点击前后检查前台窗口和光标。每个 `.session` 步骤都要求 `data`、`evidence` 和存在的 `providerObservation` 中的 `foregroundPreserved`、`cursorPreserved`、`backgroundSafe` 全为 `true`。点击前检查失败会跳过输入。点击后检查失败会让整体验收失败，并保留按钮和画面的独立验证结果。采样间隔内的短暂变化可能漏检（`strictSessionAcceptancePerformed=false`）。
 
 `win32.failure` 用 `failureStage` 标明失败步骤。尚未请求点击时，`clickRequestAttempted` 和 `dispatched` 均为 `false`。请求开始后，只有两处回执给出相同的布尔值，才能确定 `dispatched`，其余情况为 `null`。缺少回执时不要直接重试。两帧无法比较时，`visualChangeObserved` 为 `null`。仅画面变化时，`expectedResultVerified` 仍为 `false`。
