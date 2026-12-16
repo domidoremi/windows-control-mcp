@@ -1644,8 +1644,15 @@ fn dom_input_dispatch_inner(
     input_evidence: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
     let plan = DomInputPlan::parse(target, action, args)?;
-    if let DomInputPlan::Mouse { button, .. } = &plan {
-        input_evidence.insert("button".to_string(), json!(button));
+    match &plan {
+        DomInputPlan::Mouse { button, .. } => {
+            input_evidence.insert("button".to_string(), json!(button));
+        }
+        DomInputPlan::Scroll { dx, dy, .. } => {
+            input_evidence.insert("deltaX".to_string(), json!(dx));
+            input_evidence.insert("deltaY".to_string(), json!(dy));
+        }
+        _ => {}
     }
     let ws_url = target
         .get("wsUrl")
@@ -1692,8 +1699,6 @@ fn dom_input_dispatch_inner(
                     }),
                 )?;
             }
-            out.insert("deltaX".to_string(), json!(dx));
-            out.insert("deltaY".to_string(), json!(dy));
         }
         DomInputPlan::TypeText { text } => {
             focus_dom_keyboard_target(target, ws_url, dispatch, focus)?;
@@ -3751,6 +3756,41 @@ mod tests {
         assert_eq!(error.payload["cleanupErrors"], json!([]));
         assert_eq!(error.payload["inputStateVerified"], json!(false));
         assert_eq!(error.payload["verified"], json!(false));
+    }
+
+    #[test]
+    fn cdp_scroll_missing_endpoint_retains_default_deltas_before_dispatch() {
+        let missing = dom_input_dispatch(&JsonObject::new(), "scroll",
+            json!({"x": 4, "y": 5}).as_object().unwrap()).unwrap_err();
+        assert_eq!(missing.payload["dispatched"], false);
+        assert_eq!(missing.payload["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(missing.payload["deltaX"], 0);
+        assert_eq!(missing.payload["deltaY"], -120);
+    }
+
+    #[test]
+    fn cdp_scroll_missing_reply_preserves_tool_direction_and_session_observations() {
+        let mock = MockCdp::start(vec![None]);
+        let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+        runtime.set_target("wheel", mock.target.clone());
+        let result = runtime.run_tool("action.interact", &json!({
+            "targetId": "wheel", "action": "scroll", "deltaX": -15, "deltaY": 120,
+        }));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["params"]["deltaX"], json!(-15.0));
+        assert_eq!(requests[0]["params"]["deltaY"], json!(-120.0));
+        assert_eq!(result["ok"], false);
+        let ev = &result["evidence"];
+        assert_eq!(ev.get("dispatched"), Some(&Value::Null));
+        assert_eq!(ev["dispatchPrimitiveAttempts"], 1);
+        assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(ev["verified"], false);
+        assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+        assert!(ev.get("foregroundPreserved").is_some());
+        assert!(ev.get("cursorPreserved").is_some());
+        assert_eq!(ev["deltaX"], -15);
+        assert_eq!(ev["deltaY"], 120);
     }
 
     #[test]
