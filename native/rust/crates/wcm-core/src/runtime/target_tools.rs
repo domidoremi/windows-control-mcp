@@ -2246,13 +2246,13 @@ impl<'a> BackgroundAction<'a> {
     }
 
     fn dispatch(
-        self, top: Option<windows::Win32::Foundation::HWND>, hash: &str, space: bg_input::CoordSpace,
+        self, top: Option<VisualTarget>, hash: &str, space: bg_input::CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
         // Keep provider lookup and its diagnostics for requests without a wake or visual baseline.
         macro_rules! dispatch {
             ($lookup:ident, $bound:ident, $($arg:expr),+) => {
                 match top {
-                    Some(hwnd) => bg_input::$bound(hwnd, hash, $($arg),+),
+                    Some(owner) => bg_input::$bound(owner, hash, $($arg),+),
                     None => bg_input::$lookup(hash, $($arg),+),
                 }
             };
@@ -2263,15 +2263,15 @@ impl<'a> BackgroundAction<'a> {
             _ => None,
         };
         let mut result = match self {
-            Self::Click(x, y, button, false) => dispatch!(bg_click, bg_click_hwnd, x, y, space, button),
-            Self::Click(x, y, button, true) => dispatch!(bg_double_click, bg_double_click_hwnd, x, y, space, button),
-            Self::LongPress(x, y, button, ms) => dispatch!(bg_long_press, bg_long_press_hwnd, x, y, space, button, ms),
-            Self::Hover(x, y) => dispatch!(bg_hover, bg_hover_hwnd, x, y, space),
-            Self::Drag((x, y), (tx, ty), button, ms, steps) => dispatch!(bg_drag, bg_drag_hwnd, x, y, tx, ty, space, button, ms, steps),
-            Self::Scroll(x, y, dx, dy) => dispatch!(bg_scroll, bg_scroll_hwnd, x, y, space, dx, dy),
-            Self::TypeText(text) => dispatch!(bg_type_text, bg_type_text_hwnd, text),
-            Self::PressKey(key, ms) => dispatch!(bg_press_key, bg_press_key_hwnd, key, ms),
-            Self::Hotkey(keys) => dispatch!(bg_hotkey, bg_hotkey_hwnd, &keys),
+            Self::Click(x, y, button, false) => dispatch!(bg_click, bg_click_bound, x, y, space, button),
+            Self::Click(x, y, button, true) => dispatch!(bg_double_click, bg_double_click_bound, x, y, space, button),
+            Self::LongPress(x, y, button, ms) => dispatch!(bg_long_press, bg_long_press_bound, x, y, space, button, ms),
+            Self::Hover(x, y) => dispatch!(bg_hover, bg_hover_bound, x, y, space),
+            Self::Drag((x, y), (tx, ty), button, ms, steps) => dispatch!(bg_drag, bg_drag_bound, x, y, tx, ty, space, button, ms, steps),
+            Self::Scroll(x, y, dx, dy) => dispatch!(bg_scroll, bg_scroll_bound, x, y, space, dx, dy),
+            Self::TypeText(text) => dispatch!(bg_type_text, bg_type_text_bound, text),
+            Self::PressKey(key, ms) => dispatch!(bg_press_key, bg_press_key_bound, key, ms),
+            Self::Hotkey(keys) => dispatch!(bg_hotkey, bg_hotkey_bound, &keys),
         };
         if let (Err(error), Some(button)) = (&mut result, planned_button) {
             error.payload.insert("button".to_string(), json!(button));
@@ -2287,9 +2287,17 @@ fn interaction_window_hash(source: &JsonObject) -> Option<&str> {
 fn attach_interaction_window_state(
     payload: &mut JsonObject, before: Option<bool>, after: Option<bool>, wake: Option<&window::BackgroundWakeOutcome>,
 ) {
+    let top_identity_lost = |receipt: &JsonObject| {
+        receipt.get("targetIdentityScope").and_then(Value::as_str) == Some("top_level_thread_process")
+            && receipt.get("targetIdentityMatched") == Some(&Value::Bool(false))
+    };
     let identity_lost = payload.get("visualTargetIdentityMatched")
         .or_else(|| payload.get("verification")?.get("visualTargetIdentityMatched"))
-        .is_some_and(|value| value.as_bool() != Some(true));
+        .is_some_and(|value| value.as_bool() != Some(true))
+        || top_identity_lost(payload)
+        || payload.get("cleanupErrors").and_then(Value::as_array).is_some_and(|errors| {
+            errors.iter().filter_map(Value::as_object).any(top_identity_lost)
+        });
     let after = after.filter(|_| !identity_lost);
     if identity_lost {
         payload.insert("backgroundSafe".to_string(), json!(false));
@@ -2369,7 +2377,7 @@ fn visual_target_loss(phase: &str, matched: Option<bool>, sample: Option<&Intera
 }
 
 #[cfg(windows)]
-type InteractionPreflight = (Option<windows::Win32::Foundation::HWND>, Option<(VisualTarget, InteractionFrame)>);
+type InteractionPreflight = (Option<VisualTarget>, Option<(VisualTarget, InteractionFrame)>);
 
 #[cfg(windows)]
 fn interaction_sample_match(sample: &InteractionFrame, current: impl FnOnce() -> Option<bool>) -> Option<bool> {
@@ -2426,7 +2434,7 @@ fn interaction_preflight(
             return Err(ProviderError::new("provider_unavailable", message, evidence));
         }
         if !verify_visual {
-            return Ok((Some(owner.0), None));
+            return Ok((Some(owner), None));
         }
         let sample = capture(owner);
         let minimized_at_recheck = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(owner.0) }.as_bool();
@@ -2441,7 +2449,7 @@ fn interaction_preflight(
             if minimized || minimized_at_recheck {
                 return Err(minimized_baseline_error(&sample, minimized_at_recheck));
             }
-            return Ok((Some(owner.0), Some((owner, sample))));
+            return Ok((Some(owner), Some((owner, sample))));
         }
         ("after_baseline", matched, Some(sample))
     } else {
@@ -3306,6 +3314,39 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn interaction_window_state_masks_top_identity_loss_and_keeps_child_only_state() {
+        for (scope, cleanup, expected_after) in [
+            ("top_level_thread_process", false, None),
+            ("top_level_thread_process", true, None),
+            ("thread_process", false, Some(false)),
+            ("thread_process", true, Some(false)),
+        ] {
+            let failure = json!({"targetIdentityScope":scope, "targetIdentityMatched":false});
+            let mut payload = json!({
+                "dispatched":null, "dispatchPrimitiveAcknowledgements":1, "verified":false,
+                "backgroundSafe":false, "pendingReleaseCount":1,
+            }).as_object().unwrap().clone();
+            if cleanup {
+                payload.insert("targetIdentityScope".into(), json!("thread_process"));
+                payload.insert("targetIdentityMatched".into(), json!(true));
+                payload.insert("cleanupErrors".into(), json!([failure]));
+            } else {
+                payload.extend(failure.as_object().unwrap().clone());
+            }
+            attach_interaction_window_state(&mut payload, Some(true), Some(false), None);
+            assert_eq!(payload["windowMinimizedBefore"], true);
+            assert_eq!(payload["windowMinimizedAfter"], json!(expected_after));
+            assert_eq!(payload["windowStateChanged"], json!(expected_after.map(|after| !after)));
+            assert_eq!(payload["dispatched"], Value::Null);
+            assert_eq!(payload["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(payload["pendingReleaseCount"], 1);
+            assert_eq!(payload["backgroundSafe"], false);
+            assert_eq!(payload["verified"], false);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn minimized_action_blocks_preserve_wake_outcome_without_capture_or_dispatch() {
         let tool = crate::catalog::tool_by_name("action.interact").unwrap();
         let unsafe_wake = window::BackgroundWakeOutcome {
@@ -3439,7 +3480,7 @@ mod tests {
                 assert!(verify);
                 Ok(frame(1, 1, [1, 2, 3, 255]))
             }, Some(false)).unwrap();
-            assert_eq!(top, Some(owner.0));
+            assert!(top == Some(owner));
             assert_eq!(baseline.is_some(), verify);
         }
         let (top, baseline) = interaction_preflight(None, false, || unreachable!(), |_| unreachable!(), None).unwrap();

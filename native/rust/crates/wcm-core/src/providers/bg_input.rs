@@ -333,7 +333,7 @@ mod imp {
     use crate::providers::ProviderError;
     use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::dpi;
-    use crate::providers::window::{TargetIdentity, find_window_by_hash, hash_handle_from_hwnd};
+    use crate::providers::window::{TargetIdentity, VisualTarget, find_window_by_hash, hash_handle_from_hwnd};
     use crate::types::JsonObject;
 
     const MK_LBUTTON: usize = 0x0001;
@@ -662,18 +662,59 @@ mod imp {
         })
     }
 
+    fn check_background_identity(
+        expected: Option<TargetIdentity>, observed: Option<TargetIdentity>, phase: &str,
+    ) -> Result<TargetIdentity, ProviderError> {
+        match observed {
+            Some(identity) if expected.is_none_or(|expected| expected == identity) => Ok(identity),
+            _ => {
+                let mut error = identity_failure(phase, None);
+                error.payload.insert("targetIdentityScope".into(), json!("top_level_thread_process"));
+                error.payload.insert("degradedReason".into(), json!(if observed.is_none() {
+                    "message_target_identity_unavailable"
+                } else {
+                    "message_target_identity_changed"
+                }));
+                Err(error)
+            }
+        }
+    }
+
+    fn post_with_background_identity(
+        top: Option<(TargetIdentity, Option<TargetIdentity>)>, expected: TargetIdentity,
+        observed: Option<TargetIdentity>, message: QueuedMessage, cleanup: bool,
+        post: impl FnOnce() -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
+        if let Some((expected, observed)) = top {
+            check_background_identity(Some(expected), observed, if cleanup { "cleanup_top" } else { "dispatch_top" })
+                .map_err(|mut error| {
+                    error.payload.insert("win32Message".into(), json!(message_name(message.kind)));
+                    error
+                })?;
+        }
+        post_with_identity(expected, observed, message, cleanup, post)
+    }
+
     /// Borrows a receiver and samples its thread/process before each original or cleanup post.
     /// This is not an atomic check-and-post or a proof of HWND generation.
     pub(crate) struct WindowMessageTarget {
         target: HWND,
         identity: TargetIdentity,
+        top: Option<VisualTarget>,
     }
 
     impl WindowMessageTarget {
         pub(crate) fn new(target: HWND) -> Result<Self, ProviderError> {
             let identity = TargetIdentity::capture(target)
                 .ok_or_else(|| identity_failure("prepare", None))?;
-            Ok(Self { target, identity })
+            Ok(Self { target, identity, top: None })
+        }
+
+        fn for_background(target: HWND, top: VisualTarget) -> Result<Self, ProviderError> {
+            check_background_identity(Some(top.1), TargetIdentity::capture(top.0), "prepare_top")?;
+            let mut receiver = Self::new(target)?;
+            receiver.top = Some(top);
+            Ok(receiver)
         }
 
         fn sequence(
@@ -682,7 +723,8 @@ mod imp {
             operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
         ) -> Result<ReleaseReport, ProviderError> {
             let mut sender = |message: QueuedMessage, cleanup: bool| {
-                post_with_identity(
+                post_with_background_identity(
+                    self.top.map(|(hwnd, expected)| (expected, TargetIdentity::capture(hwnd))),
                     self.identity, TargetIdentity::capture(self.target), message, cleanup,
                     || post_msg(self.target, message.kind, message.wparam, message.lparam),
                 )
@@ -728,6 +770,7 @@ mod imp {
 
     struct BackgroundContext<'a> {
         top: HWND,
+        top_identity: TargetIdentity,
         hash: &'a str,
         progress: &'a mut DispatchProgress,
     }
@@ -738,13 +781,20 @@ mod imp {
             target: HWND,
             operation: impl FnOnce(&mut MessageSequence<'_, '_>) -> Result<(), ProviderError>,
         ) -> Result<ReleaseReport, ProviderError> {
-            WindowMessageTarget::new(target)?.sequence(self.progress, operation)
+            WindowMessageTarget::for_background(target, (self.top, self.top_identity))?
+                .sequence(self.progress, operation)
         }
+    }
+
+    enum BackgroundWindow {
+        Lookup,
+        Handle(HWND),
+        Bound(VisualTarget),
     }
 
     fn observe_background(
         hash: &str,
-        top: Option<HWND>,
+        top: BackgroundWindow,
         action: &str,
         operation: impl FnOnce(&mut BackgroundContext<'_>) -> Result<JsonObject, ProviderError>,
     ) -> Result<JsonObject, ProviderError> {
@@ -752,15 +802,20 @@ mod imp {
         target.insert("windowHandleHash".to_string(), json!(hash));
         let mut result = observe_action(
             &target, "win32-bg-message", "postmessage_queue_ack_only", |progress| {
-                let top = match top { Some(top) => top, None => resolve_top_window(hash)? };
-                if !unsafe { IsWindow(Some(top)) }.as_bool() {
+                let (top, expected) = match top {
+                    BackgroundWindow::Lookup => (resolve_top_window(hash)?, None),
+                    BackgroundWindow::Handle(top) => (top, None),
+                    BackgroundWindow::Bound((top, expected)) => (top, Some(expected)),
+                };
+                if expected.is_none() && !unsafe { IsWindow(Some(top)) }.as_bool() {
                     return Err(ProviderError::new(
                         "target_not_found",
                         "Background input requires a current target window.",
                         JsonObject::new(),
                     ));
                 }
-                operation(&mut BackgroundContext { top, hash, progress })
+                let top_identity = check_background_identity(expected, TargetIdentity::capture(top), "prepare_top")?;
+                operation(&mut BackgroundContext { top, top_identity, hash, progress })
             },
         );
         let payload = match &mut result { Ok(payload) => payload, Err(err) => &mut err.payload };
@@ -886,7 +941,7 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "click", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "click", |ctx| {
             click_dispatch(ctx, x, y, coord_space, button)
         })
     }
@@ -899,7 +954,20 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "click", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "click", |ctx| {
+            click_dispatch(ctx, x, y, coord_space, button)
+        })
+    }
+
+    pub(crate) fn bg_click_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "click", |ctx| {
             click_dispatch(ctx, x, y, coord_space, button)
         })
     }
@@ -936,7 +1004,7 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "doubleClick", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "doubleClick", |ctx| {
             double_click_dispatch(ctx, x, y, coord_space, button)
         })
     }
@@ -949,7 +1017,20 @@ mod imp {
         coord_space: CoordSpace,
         button: MouseButton,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "doubleClick", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "doubleClick", |ctx| {
+            double_click_dispatch(ctx, x, y, coord_space, button)
+        })
+    }
+
+    pub(crate) fn bg_double_click_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "doubleClick", |ctx| {
             double_click_dispatch(ctx, x, y, coord_space, button)
         })
     }
@@ -989,7 +1070,7 @@ mod imp {
         button: MouseButton,
         duration_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "longPress", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "longPress", |ctx| {
             long_press_dispatch(ctx, x, y, coord_space, button, duration_ms)
         })
     }
@@ -1003,7 +1084,21 @@ mod imp {
         button: MouseButton,
         duration_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "longPress", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "longPress", |ctx| {
+            long_press_dispatch(ctx, x, y, coord_space, button, duration_ms)
+        })
+    }
+
+    pub(crate) fn bg_long_press_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "longPress", |ctx| {
             long_press_dispatch(ctx, x, y, coord_space, button, duration_ms)
         })
     }
@@ -1043,7 +1138,7 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "hover", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "hover", |ctx| {
             hover_dispatch(ctx, x, y, coord_space)
         })
     }
@@ -1055,7 +1150,19 @@ mod imp {
         y: i32,
         coord_space: CoordSpace,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "hover", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "hover", |ctx| {
+            hover_dispatch(ctx, x, y, coord_space)
+        })
+    }
+
+    pub(crate) fn bg_hover_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "hover", |ctx| {
             hover_dispatch(ctx, x, y, coord_space)
         })
     }
@@ -1093,7 +1200,7 @@ mod imp {
         duration_ms: u64,
         steps: usize,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "drag", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "drag", |ctx| {
             drag_dispatch(ctx, from_x, from_y, to_x, to_y, coord_space, button, duration_ms, steps)
         })
     }
@@ -1111,7 +1218,25 @@ mod imp {
         duration_ms: u64,
         steps: usize,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "drag", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "drag", |ctx| {
+            drag_dispatch(ctx, from_x, from_y, to_x, to_y, coord_space, button, duration_ms, steps)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bg_drag_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        coord_space: CoordSpace,
+        button: MouseButton,
+        duration_ms: u64,
+        steps: usize,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "drag", |ctx| {
             drag_dispatch(ctx, from_x, from_y, to_x, to_y, coord_space, button, duration_ms, steps)
         })
     }
@@ -1180,7 +1305,7 @@ mod imp {
         delta_x: i32,
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "scroll", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "scroll", |ctx| {
             scroll_dispatch(ctx, x, y, coord_space, delta_x, delta_y)
         })
     }
@@ -1194,7 +1319,21 @@ mod imp {
         delta_x: i32,
         delta_y: i32,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(top), "scroll", |ctx| {
+        observe_background(window_handle_hash, BackgroundWindow::Handle(top), "scroll", |ctx| {
+            scroll_dispatch(ctx, x, y, coord_space, delta_x, delta_y)
+        })
+    }
+
+    pub(crate) fn bg_scroll_bound(
+        top: VisualTarget,
+        window_handle_hash: &str,
+        x: i32,
+        y: i32,
+        coord_space: CoordSpace,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(top), "scroll", |ctx| {
             scroll_dispatch(ctx, x, y, coord_space, delta_x, delta_y)
         })
     }
@@ -1243,7 +1382,7 @@ mod imp {
 
     /// Background Unicode text input to `window_handle_hash` (supports ASCII, CJK, newlines).
     pub fn bg_type_text(window_handle_hash: &str, text: &str) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "typeText", |ctx| type_text_dispatch(ctx, text))
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "typeText", |ctx| type_text_dispatch(ctx, text))
     }
 
     pub fn bg_type_text_hwnd(
@@ -1251,7 +1390,15 @@ mod imp {
         window_handle_hash: &str,
         text: &str,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(target), "typeText", |ctx| type_text_dispatch(ctx, text))
+        observe_background(window_handle_hash, BackgroundWindow::Handle(target), "typeText", |ctx| type_text_dispatch(ctx, text))
+    }
+
+    pub(crate) fn bg_type_text_bound(
+        target: VisualTarget,
+        window_handle_hash: &str,
+        text: &str,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(target), "typeText", |ctx| type_text_dispatch(ctx, text))
     }
 
     fn type_text_dispatch(ctx: &mut BackgroundContext<'_>, text: &str) -> Result<JsonObject, ProviderError> {
@@ -1302,7 +1449,7 @@ mod imp {
         key: &str,
         hold_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
     }
 
     pub fn bg_press_key_hwnd(
@@ -1311,7 +1458,16 @@ mod imp {
         key: &str,
         hold_ms: u64,
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(target), "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
+        observe_background(window_handle_hash, BackgroundWindow::Handle(target), "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
+    }
+
+    pub(crate) fn bg_press_key_bound(
+        target: VisualTarget,
+        window_handle_hash: &str,
+        key: &str,
+        hold_ms: u64,
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(target), "pressKey", |ctx| press_key_dispatch(ctx, key, hold_ms))
     }
 
     fn press_key_dispatch(
@@ -1364,7 +1520,7 @@ mod imp {
         window_handle_hash: &str,
         keys: &[String],
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, None, "hotkey", |ctx| hotkey_dispatch(ctx, keys))
+        observe_background(window_handle_hash, BackgroundWindow::Lookup, "hotkey", |ctx| hotkey_dispatch(ctx, keys))
     }
 
     pub fn bg_hotkey_hwnd(
@@ -1372,7 +1528,15 @@ mod imp {
         window_handle_hash: &str,
         keys: &[String],
     ) -> Result<JsonObject, ProviderError> {
-        observe_background(window_handle_hash, Some(target), "hotkey", |ctx| hotkey_dispatch(ctx, keys))
+        observe_background(window_handle_hash, BackgroundWindow::Handle(target), "hotkey", |ctx| hotkey_dispatch(ctx, keys))
+    }
+
+    pub(crate) fn bg_hotkey_bound(
+        target: VisualTarget,
+        window_handle_hash: &str,
+        keys: &[String],
+    ) -> Result<JsonObject, ProviderError> {
+        observe_background(window_handle_hash, BackgroundWindow::Bound(target), "hotkey", |ctx| hotkey_dispatch(ctx, keys))
     }
 
     fn hotkey_dispatch(
@@ -1500,6 +1664,163 @@ mod imp {
             );
             assert!(observations.next().is_none(), "each planned identity sample must be consumed");
             result
+        }
+
+        fn run_with_background_identity(
+            sender: &mut Sender, expected: TargetIdentity, prepared: Option<TargetIdentity>,
+            receiver: TargetIdentity, observations: &[(Option<TargetIdentity>, Option<TargetIdentity>)],
+        ) -> Result<JsonObject, ProviderError> {
+            let mut observations = observations.iter().copied();
+            let result = observe_action(
+                &JsonObject::new(), "win32-bg-message", "postmessage_queue_ack_only", |progress| {
+                    let top = check_background_identity(Some(expected), prepared, "prepare_top")?;
+                    let mut send = |message, cleanup| {
+                        let (observed_top, observed_receiver) = observations.next().unwrap();
+                        post_with_background_identity(
+                            Some((top, observed_top)), receiver, observed_receiver, message, cleanup,
+                            || sender.send(message, cleanup),
+                        )
+                    };
+                    let report = run_message_sequence(progress, &mut send, |sequence| {
+                        sequence.post(WM_LBUTTONDOWN, MK_LBUTTON, pack_lparam_xy(4, 5))?;
+                        sequence.post(WM_LBUTTONUP, 0, pack_lparam_xy(4, 5))
+                    })?;
+                    let mut payload = JsonObject::new();
+                    report.attach(&mut payload);
+                    Ok(payload)
+                },
+            );
+            assert!(observations.next().is_none(), "each planned identity sample must be consumed");
+            result
+        }
+
+        #[test]
+        fn background_preparation_preserves_the_preflight_owner_without_dispatch() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            let child = TargetIdentity { thread: 55, process: 22 };
+            for observed in [
+                None, Some(TargetIdentity { thread: 33, ..expected }),
+                Some(TargetIdentity { process: 44, ..expected }),
+            ] {
+                let mut sender = Sender::default();
+                let error = run_with_background_identity(&mut sender, expected, observed, child, &[]).unwrap_err();
+                assert!(sender.calls.is_empty());
+                assert_eq!(error.code, "target_not_found");
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 0);
+                assert_eq!(error.payload["dispatched"], false);
+                assert_eq!(error.payload["partialDispatchPossible"], false);
+                assert_eq!(error.payload["targetIdentityMatched"], false);
+                assert_eq!(error.payload["targetIdentityCheckPhase"], "prepare_top");
+                assert_eq!(error.payload["targetIdentityScope"], "top_level_thread_process");
+                assert_eq!(error.payload["degradedReason"], if observed.is_none() {
+                    "message_target_identity_unavailable"
+                } else {
+                    "message_target_identity_changed"
+                });
+                assert_eq!(error.payload["failedPrimitivePostAttempted"], false);
+                assert_eq!(error.payload["backgroundSafe"], false);
+                assert_eq!(error.payload["verified"], false);
+            }
+        }
+
+        #[test]
+        fn background_bound_missing_window_retains_preparation_identity_failure() {
+            let owner = (HWND::default(), TargetIdentity { thread: 11, process: 22 });
+            let error = bg_type_text_bound(owner, "missing-bound-window", "unused").unwrap_err();
+            assert_eq!(error.code, "target_not_found");
+            assert_eq!(error.payload["targetIdentityMatched"], false);
+            assert_eq!(error.payload["targetIdentityScope"], "top_level_thread_process");
+            assert_eq!(error.payload["targetIdentityCheckPhase"], "prepare_top");
+            assert_eq!(error.payload["degradedReason"], "message_target_identity_unavailable");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(error.payload["failedPrimitivePostAttempted"], false);
+            assert_eq!(error.payload["dispatched"], false);
+            assert_eq!(error.payload["cleanupAttempted"], false);
+            assert_eq!(error.payload["verified"], false);
+        }
+
+        #[test]
+        fn background_cleanup_top_identity_failure_preserves_original_queue_rejection() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            let child = TargetIdentity { thread: 55, process: 22 };
+            let mut sender = Sender { rejected: vec![2], ..Default::default() };
+            let error = run_with_background_identity(
+                &mut sender, expected, Some(expected), child,
+                &[(Some(expected), Some(child)), (Some(expected), Some(child)), (None, Some(child))],
+            ).unwrap_err();
+            assert_eq!(sender.calls.len(), 2);
+            assert_eq!(error.message, "queue rejected at attempt 2");
+            assert_eq!(error.payload["targetIdentityMatched"], true);
+            assert_eq!(error.payload["targetIdentityScope"], "thread_process");
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 2);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(error.payload["dispatched"], json!(null));
+            assert_eq!(error.payload["partialDispatchPossible"], true);
+            assert_eq!(error.payload["cleanupPrimitiveAttempts"], 1);
+            assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], 0);
+            assert_eq!(error.payload["pendingReleaseCount"], 1);
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityScope"], "top_level_thread_process");
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityMatched"], false);
+            assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityCheckPhase"], "cleanup_top");
+            assert_eq!(error.payload["cleanupErrors"][0]["failedPrimitivePostAttempted"], false);
+            assert_eq!(error.payload["backgroundSafe"], false);
+            assert_eq!(error.payload["verified"], false);
+        }
+
+        #[test]
+        fn background_top_identity_blocks_original_and_cleanup_posts_to_an_unchanged_child() {
+            let expected = TargetIdentity { thread: 11, process: 22 };
+            let child = TargetIdentity { thread: 55, process: 22 };
+            for changed in [
+                None, Some(TargetIdentity { thread: 33, ..expected }),
+                Some(TargetIdentity { process: 44, ..expected }),
+            ] {
+                for after_down in [false, true] {
+                    let observations = if after_down {
+                        vec![(Some(expected), Some(child)), (changed, Some(child)), (changed, Some(child))]
+                    } else {
+                        vec![(changed, Some(child))]
+                    };
+                    let mut sender = Sender::default();
+                    let error = run_with_background_identity(
+                        &mut sender, expected, Some(expected), child, &observations,
+                    ).unwrap_err();
+                    assert_eq!(sender.calls.len(), usize::from(after_down));
+                    assert_eq!(error.payload["dispatchPrimitiveAttempts"], if after_down { 2 } else { 1 });
+                    assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], usize::from(after_down));
+                    assert_eq!(error.payload["dispatched"], if after_down { json!(null) } else { json!(false) });
+                    assert_eq!(error.payload["partialDispatchPossible"], after_down);
+                    assert_eq!(error.payload["targetIdentityCheckPhase"], "dispatch_top");
+                    assert_eq!(error.payload["targetIdentityScope"], "top_level_thread_process");
+                    assert_eq!(error.payload["failedPrimitivePostAttempted"], false);
+                    assert_eq!(error.payload["pendingReleaseCount"], usize::from(after_down));
+                    assert_eq!(error.payload["cleanupPrimitiveAttempts"], usize::from(after_down));
+                    assert_eq!(error.payload["cleanupPrimitiveAcknowledgements"], 0);
+                    assert_eq!(error.payload["backgroundSafe"], false);
+                    assert_eq!(error.payload["verified"], false);
+                    if after_down {
+                        assert_eq!(sender.calls[0].0.kind, WM_LBUTTONDOWN);
+                        assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityCheckPhase"], "cleanup_top");
+                        assert_eq!(error.payload["cleanupErrors"][0]["targetIdentityScope"], "top_level_thread_process");
+                        assert_eq!(error.payload["cleanupErrors"][0]["failedPrimitivePostAttempted"], false);
+                    }
+                }
+            }
+            let mut sender = Sender::default();
+            let completed = run_with_background_identity(
+                &mut sender, expected, Some(expected), child,
+                &[(Some(expected), Some(child)), (Some(expected), Some(child))],
+            ).unwrap();
+            assert_eq!(sender.calls.len(), 2);
+            assert_eq!(sender.calls[0].0.kind, WM_LBUTTONDOWN);
+            assert_eq!(sender.calls[1].0.kind, WM_LBUTTONUP);
+            assert_eq!(completed["dispatched"], true);
+            assert_eq!(completed["dispatchPrimitiveAcknowledgements"], 2);
+            assert_eq!(completed["cleanupAttempted"], false);
+            assert_eq!(completed["pendingReleaseCount"], 0);
+            assert_eq!(completed["verified"], false);
         }
 
         #[test]
@@ -1859,7 +2180,11 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::{WindowMessageTarget, attach_message_cleanup_defaults};
+pub(crate) use imp::{
+    WindowMessageTarget, attach_message_cleanup_defaults,
+    bg_click_bound, bg_double_click_bound, bg_long_press_bound, bg_hover_bound, bg_drag_bound,
+    bg_scroll_bound, bg_type_text_bound, bg_press_key_bound, bg_hotkey_bound,
+};
 
 #[cfg(all(windows, test))]
 #[path = "bg_input_dpi_tests.rs"]
