@@ -163,7 +163,7 @@ Win32 のバックグラウンドポインター操作で UIA、OCR、画像テ�
 | `lastCompletedVisualObservation` | 文字や画像の確認で古いフレームを除外した場合や、確認に失敗した場合に、直近の完了した確認の要約があれば表示します。対象 ID、座標、認識した本文は含みません。待機の成功判定には使いません。その確認で取得した `printWindowSourceDimensions`、`printWindowResampled`、`wgcCleanup` も要約に含めます。 |
 | `visualChangeObservedDuringWait` | `frame_changed` の待機中に一度でも有効な比較で変化を検出すると、画面が元に戻った場合やタイムアウト時も `true` です。有効な比較で変化が一度もなければ `false`、比較できなければ `null` です。期限内に条件を満たしたかは `conditionVerified` で確認します。 |
 | `evidence.diff` | `frame_changed` は同じ経路・同じサイズのフレームで、いずれかの RGB チャンネルの差が `channelThreshold` 以上の画素を数えます。`changedRatio` が正なら変化を記録し、`minChangeRatio` 以上で比率条件を満たします。サイズ変更も条件を満たし、`resized=true`、`diff=null` を返します。 |
-| `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。 |
+| `visualTargetIdentityPhase=after_wake` | `action.interact` は視覚確認が無効でも復元後、送信前にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。対象を確認できない場合は復元記録を残して `target_not_found` を返し、最終状態を不明として画像取得と送信を中止します。対象が一致しても、再び最小化された場合（`true`）または状態が不明な場合（`null`）は、`windowMinimizedAtWakeRecheck` を最終状態と分けて記録し、`minimized_wake_failed` を返して画像取得と送信を中止します。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | `verifyVisualChange` では各画像の取得前後にトップレベルウィンドウのハンドル、スレッド、プロセスを照合します。どちらの画像も確認済みのハンドルから直接取得します。取得中に対象を見失った場合は読み取りの進捗を残し、破棄した画像に `captureOutputDelivered=false` と `captureReliable=false` を記録します。基準画像の取得時に不一致や取得不能があれば送信を中止し、画像取得の診断を `evidence` に残します。送信後に対象を見失った場合は送信結果を保持し、`verification` に理由を記録して `visualChangeObserved=null` とします。同一スレッドでのハンドル再利用や確認後の変化は検出できません。 |
 | `target_minimized_during_baseline`、`windowMinimizedAtBaselineRecheck` | `verifyVisualChange` が有効な場合、基準画像の取得で `minimized_no_frame` が返るか、取得終了時または対象ハンドルの再確認時に最小化を検出すると、Win32 バックグラウンドメッセージの送信を中止します。`verification` に基準画像の取得記録を残し、再度の復元は試みません。再確認後の状態変化は防げません。 |
 | `message_coordinate_out_of_range` | 画面座標を使ったバックグラウンドスクロールでは、移動量がゼロでない場合、x と y はともに −32768 から 32767 の範囲に収めます。事前確認で範囲外と判定すると、復元、画像取得、メッセージ送信を行わず、`visualChangeObserved=null` と `verified=false` を返します。 |
@@ -203,7 +203,7 @@ UIA、画面変化、指定ウィンドウの OCR・テンプレートの待機�
 
 `observe.waitFor` で文字、テンプレート、UIA 要素、ウィンドウに関する条件を待ちます。継続的な観測では `observe.start` でセッションを開始し、`observe.snapshot` で更新、`observe.events` で差分を取得し、最後に `observe.stop` を呼びます。`includeUiaEvents=true` で対象を購読した場合も通知後に状態を読み取ります。
 
-`observe.events` は現在のページに含まれる過去のフレーム観測値を `evidence.frameReceipts` に返します。最上位の前面ウィンドウとカーソルの観測値は今回の読み取りに対応します。WGC の解放処理が失敗した場合、`summary` は `wgcCleanup` に `errorsCount` を保持し、`standard` は各リソース名と HRESULT を保持します。
+`observe.events` は現在のページに含まれる過去のフレーム観測値を `evidence.frameReceipts` に返します。最上位の前面ウィンドウとカーソルの観測値は今回の読み取りに対応します。WGC の解放処理が失敗した場合、`summary` は `wgcCleanup` に `errorsCount` を保持し、`standard` は各リソース名と HRESULT を保持します。取得に失敗した場合も、入れ子の `frameObservation`、フレームイベントとその記録に `dispatched=false` と `verified=false` を記載します。明示的に要求した復元は別途記録します。
 
 <details>
 <summary>待機条件、タイムアウト、後処理</summary>

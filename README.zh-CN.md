@@ -163,7 +163,7 @@ Win32 后台指针操作使用 UIA、OCR 或模板目标的中心点时，坐标
 | `lastCompletedVisualObservation` | 文字或模板检查跳过旧帧或失败时，这里会显示上一次完整检查的摘要。没有完整记录时省略。摘要不含目标 ID、坐标或正文，不能用来判定等待成功。摘要保留该次检查已有的 `printWindowSourceDimensions`、`printWindowResampled` 和 `wgcCleanup`。 |
 | `visualChangeObservedDuringWait` | `frame_changed` 等待期间，任一次有效比较发现变化即为 `true`，即使画面随后恢复或等待超时。有效比较均未发现变化时为 `false`，没有有效比较时为 `null`。是否按时满足条件见 `conditionVerified`。 |
 | `evidence.diff` | `frame_changed` 比较同路径、同尺寸的帧。任一 RGB 通道差值达到 `channelThreshold` 就计为一个变化像素。`changedRatio` 大于零即记录变化，达到 `minChangeRatio` 才满足比例条件。尺寸变化也满足条件，此时 `resized=true`、`diff=null`。 |
-| `visualTargetIdentityPhase=after_wake` | `action.interact` 在后台唤醒与消息派发之间复查顶层窗口句柄、线程和进程，即使未开启视觉验证也会检查。此时目标失效会保留唤醒记录，返回 `target_not_found`，最终窗口状态未知，跳过截图和派发。 |
+| `visualTargetIdentityPhase=after_wake` | `action.interact` 在后台唤醒与消息派发之间复查顶层窗口句柄、线程和进程，即使未开启视觉验证也会检查。此时目标失效会保留唤醒记录，返回 `target_not_found`，最终窗口状态未知，跳过截图和派发。身份匹配时，若复查发现窗口再次最小化（`true`）或状态未知（`null`），`windowMinimizedAtWakeRecheck` 与最终状态分别记录，返回 `minimized_wake_failed`，跳过截图和派发。 |
 | `visualTargetIdentityMatched`、`visualTargetIdentityPhase` | 开启 `verifyVisualChange` 时，基线截图前后核对顶层窗口句柄、线程和进程。两次截图都直接使用已核对的句柄。截图期间目标失效时，保留像素读回进度，丢弃的帧标记为 `captureOutputDelivered=false` 和 `captureReliable=false`。目标不匹配或无法读取时停止派发，`evidence` 保留已有截图诊断。后续截图前后也会复查。若目标失效，系统保留已记录的派发结果，`verification` 记录原因，`visualChangeObserved=null`。采样无法排除同线程句柄复用或检查后的变化。 |
 | `target_minimized_during_baseline`、`windowMinimizedAtBaselineRecheck` | 开启 `verifyVisualChange` 后，若基线返回 `minimized_no_frame`、截图结束时目标已最小化，或复查时绑定窗口已最小化，工具将阻止派发 Win32 后台消息，保留 `verification` 中的基线记录，不再唤醒窗口。复查后窗口仍可能变化。 |
 | `message_coordinate_out_of_range` | 后台滚动使用屏幕坐标时，非零滚动请求的 x 和 y 都须在 −32768 到 32767 之间。预检发现越界时，不唤醒、不截图、不发送消息。`visualChangeObserved=null`，`verified=false`。 |
@@ -203,7 +203,7 @@ UIA 等待、画面变化等待和指定窗口的 OCR、模板等待还会分别
 
 用 `observe.waitFor` 等待文本、模板、UIA 控件或窗口满足条件。需要持续观察时，调用 `observe.start` 创建会话，用 `observe.snapshot` 更新快照、`observe.events` 读取增量，结束时调用 `observe.stop`。可用 `includeUiaEvents=true` 订阅指定窗口，收到信号后仍需读取状态。
 
-`observe.events` 在 `evidence.frameReceipts` 中返回当前页的历史帧观测。顶层前台和光标采样对应本次读取。WGC 清理失败时，`summary` 在 `wgcCleanup` 中保留 `errorsCount`，`standard` 保留每项资源名和 HRESULT。
+`observe.events` 在 `evidence.frameReceipts` 中返回当前页的历史帧观测。顶层前台和光标采样对应本次读取。WGC 清理失败时，`summary` 在 `wgcCleanup` 中保留 `errorsCount`，`standard` 保留每项资源名和 HRESULT。嵌套的 `frameObservation`、帧事件和对应回执即使采集失败也会记录 `dispatched=false` 和 `verified=false`。显式请求的唤醒单独记录。
 
 <details>
 <summary>查看等待条件、超时和资源释放规则</summary>
