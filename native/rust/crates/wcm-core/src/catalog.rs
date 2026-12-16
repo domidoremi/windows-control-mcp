@@ -598,7 +598,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "screenshot.capture",
             title: "Capture Screenshot",
-            description: "Capture an explicitly selected window or DOM page with reliability, wake and session observations. DOM capture validates the first PNG frame and stream end, retaining CDP and file-output stages without replay. Win32 PrintWindow fallback normalizes complete target-native frames to physical outer bounds, reports source dimensions/resampling, and rejects oversized bounds instead of clipping. Rejected worker reply identities report the first mismatched field in printWindowWorker.replyIdentityMismatch. Produced pixels do not verify intended actions. Does not fall back to the active foreground window.",
+            description: "Capture an explicitly selected window or DOM page with reliability, wake and session observations. DOM capture validates the first PNG frame and stream end, retaining CDP and file-output stages without replay. Win32 PrintWindow fallback normalizes complete target-native frames to physical outer bounds, reports source dimensions/resampling, and rejects oversized bounds instead of clipping. Rejected worker reply identities report the first mismatched field in printWindowWorker.replyIdentityMismatch. printWindowWorker.workerReportedError retains the validated worker-reported code/message/payload alongside later IPC/exit failures; it does not verify delivery or actions. Produced pixels do not verify intended actions. Does not fall back to the active foreground window.",
             capability: "screenshot.capture",
             provider: "capture-router",
             risk: ToolRisk::Observe,

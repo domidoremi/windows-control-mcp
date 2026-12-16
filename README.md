@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.240](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.241](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -17,7 +17,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 Requires Git, a Rust 2024 toolchain with Cargo, MSVC build tools and a stdio MCP client. Run in PowerShell:
 
 ```powershell
-git clone --branch v0.10.240 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.241 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -103,7 +103,7 @@ Tool arguments, provider gates and failure behavior are defined in the [catalog]
 | `visualChangeObserved` | Records a comparable frame difference; animation can also change pixels. |
 | Expected result verification | Requires an independent application-state read, such as the saved status or control value. |
 
-A frame difference alone leaves the background action's `verified=false`. Preserve failures and session changes even when an independent result matches. Foreground and physical cursor endpoint samples do not establish continuous preservation.
+A frame difference alone leaves the background action's `verified=false`. Preserve failures and session changes even when an independent result matches. `printWindowWorker.workerReportedError` retains the worker's original error alongside later lifecycle failures; it does not verify capture delivery or actions. Foreground and physical cursor endpoint samples do not establish continuous preservation.
 
 Background message preparation and posting retain the selected top-level HWND, thread and process identity. Failed identity checks block the affected post and preserve earlier dispatch. Checks are sampled and cannot exclude same-thread handle reuse or later changes.
 

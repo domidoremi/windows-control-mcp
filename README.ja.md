@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.240](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.241](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -17,7 +17,7 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 Git、Rust 2024 に対応した Cargo、MSVC ビルドツール、stdio 対応の MCP クライアントが必要です。PowerShell で実行します。
 
 ```powershell
-git clone --branch v0.10.240 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.241 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -103,7 +103,7 @@ Claude Desktop などの `mcpServers` JSON クライアントは次の設定を�
 | `visualChangeObserved` | 比較可能なフレームの差分を記録します。アニメーションでも画素は変化します。 |
 | 期待結果の検証 | 保存状態やコントロール値など、アプリ状態の独立した読み取りを必要とします。 |
 
-画像の変化だけではバックグラウンド操作の `verified=false` を維持します。独立した結果が一致しても失敗とセッションの変化は保持します。前面ウィンドウと物理カーソルの開始・終了時のサンプルでは、連続した維持は確認できません。
+画像の変化だけではバックグラウンド操作の `verified=false` を維持します。独立した結果が一致しても失敗とセッションの変化は保持します。`printWindowWorker.workerReportedError` は後続のライフサイクル失敗とともにワーカーの元のエラーを保持し、画像の受け渡しや操作の完了を検証しません。前面ウィンドウと物理カーソルの開始・終了時のサンプルでは、連続した維持は確認できません。
 
 バックグラウンドメッセージの準備と送信は、選択したトップレベル HWND、スレッド、プロセスの識別情報を保持します。照合に失敗したメッセージは送信せず、以前の送信結果は保持します。サンプル検査では、同一スレッド内のハンドル再利用や確認後の変化を除外できません。
 

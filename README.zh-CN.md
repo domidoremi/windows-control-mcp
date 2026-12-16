@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.240](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.241](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -17,7 +17,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 需要 Git、支持 Rust 2024 的 Cargo、MSVC 构建工具和支持 stdio 的 MCP 客户端。在 PowerShell 中运行：
 
 ```powershell
-git clone --branch v0.10.240 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.241 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -103,7 +103,7 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 | `visualChangeObserved` | 记录可比较帧的差异；动画也会造成像素变化。 |
 | 预期结果验证 | 需要独立读回应用状态，例如保存状态或控件值。 |
 
-仅凭画面变化，后台动作仍保持 `verified=false`。即使独立结果匹配，也须保留失败和会话变化。前台与物理光标的端点采样不能证明连续保持不变。
+仅凭画面变化，后台动作仍保持 `verified=false`。即使独立结果匹配，也须保留失败和会话变化。`printWindowWorker.workerReportedError` 在后续生命周期失败时保留工作进程的原始错误，不证明捕获交付或动作完成。前台与物理光标的端点采样不能证明连续保持不变。
 
 后台消息准备与发送保留选定顶层窗口的 HWND、线程和进程身份。身份检查失败会阻止对应消息，并保留此前的派发结果。检查采用采样，无法排除同线程句柄复用或检查后的变化。
 
