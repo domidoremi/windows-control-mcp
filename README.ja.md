@@ -285,6 +285,18 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 実機では内容を識別できるテストウィンドウを用意し、遮蔽と最小化を別々に検証します。取得対象、復元後の新しい描画、期待したコントロールの状態、前面ウィンドウ、物理カーソルを確認します。アプリと操作ごとに失敗や未検証の項目を記録します。静的検査だけでは互換性を判断できません。
 
+`charmap` 検証スイートは明示的な実行とビルド済みサーバーを必要とします。システムの「文字コード表」を新しいプロセスで起動し、そのプロセス識別情報を保持して、そのインスタンスだけを操作します。起動時は元の合計 5 秒の期限内で読み取り専用の `BM_GETCHECK` だけを再試行し、読み取り失敗を保持して入力を再送しません。既定のテストでは実行しません。
+
+```powershell
+.\native\rust\target\debug\windows-control-smoke.exe charmap --root . --server-bin .\native\rust\target\debug\windows-control-mcp-native.exe
+```
+
+- アプリの操作は UIA automation ID `119` で詳細表示のチェックボックスを特定し、セマンティックなクリックに `TogglePattern` を要求します。明示的なバックグラウンドクリックは独立して取得した物理画面座標を使い、`resolvedChildHash` がそのチェックボックスと一致することを要求します。どちらもシステム入力の送信やクリップボード操作は行いません。
+- 遮蔽の検証はアクティブ化しない専用ウィンドウを作成し、矩形の包含と Z オーダーの隣接を確認してから、対象の画像を基準画像と比較します。取得経路と寸法の一致を要求し、内容の確認で空白の基準画像とマゼンタの遮蔽画像を除外します。`applicationRedrawVerified=false` を保持します。内容の一致だけではアプリの新しい再描画を確認できません。
+- 最小化は別の段階で検証します。`report_only` はネイティブウィンドウの最小化を維持し、復元の試行や信頼できるフレームの生成を行わないことを要求します。明示的な `background_wake` では復元の応答と独立して観測した復元状態を確認し、対象画像を最小化の直前に取得した基準画像と比較します。初期の基準画像との差分は `observationOnly=true`、`causeEstablished=false` として別に記録し、未確認の原因には帰属させません。後続の操作は復元後だけに行い、`interactionWhileMinimizedVerified=false` を保持します。
+- UIA の即時 Toggle 読み戻しはアプリの更新より前になる場合があります。スイートは `BM_GETCHECK` と `IsWindowVisible` を最大 3 秒間独立してポーリングし、期待したチェック状態とレイアウトを確認します。送信、`visualChangeObserved`、プロバイダーの `verified`/`providerVerified`、`expectedResultVerified` は個別に記録します。操作要求の失敗やセッションの観測値の変化後も、読み取り専用でネイティブの結果を確認し、失敗を保持して、そのクリックを再送しません。
+- 操作の前後とネイティブの読み戻し中に前面ウィンドウと物理カーソルを採取します。端点の採取では連続したセッションの安全性を確認できません（`strictSessionAcceptancePerformed=false`）。終了処理は MCP コンシューマーの停止、遮蔽ウィンドウの終了、アプリのチェック状態の初期値への復元とプロセス終了の確認の順に実行し、成功後だけ実行時の出力を削除します。互換性の範囲は記録したアプリのバージョン、コントロール、操作に限定し、任意のアプリとの互換性は未検証のままです。
+
 `win32-fixture` では、特定したボタンへの UIA `Invoke` が 1 回だけ成功し、フォールバックを試みていないことを確認します。RGB の変化を `visualChangeObserved`、元のマーカー位置での期待どおりの色変化を `markerTransitionVerified` に記録します。取得経路または画像サイズが変わった場合はそれぞれ `null` と `false` を返します。`comparisonSkippedReason` には `capture_route_changed` または `frame_dimensions_changed` を記録します。マーカーの色変化、ボタンのイベント処理の応答、独立して再取得したボタン名がすべて期待どおりの場合にのみ `expectedResultVerified=true` を返します。
 
 UIA 検索の既定値は 1 回につき 50 ミリ秒です。比較用の別実行では `--uia-search-ms` に 50 から 5000 までの整数を指定できます。`data` と `evidence` の `timeoutMs` はどちらも要求値と一致する必要があります。検索は幅優先順を保ち、次の兄弟要素を取得する前に現在の候補を調べます。`query.index` は一致した要素を 0 から数えます。構造化された失敗応答を受け取ると、検索の詳細と独立した `.session` チェックを記録します。`win32.failure` は確認済みの送信状態を保持し、`expectedResultVerified=false` を返します。クリックは再送しません。

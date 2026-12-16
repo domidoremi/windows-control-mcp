@@ -285,6 +285,18 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 实测时用内容可识别的测试窗口，分别覆盖遮挡和最小化场景。核对截图身份、唤醒后新内容、预期控件状态、前台和物理光标。按应用与动作记录失败和未验证项。静态检查无法证明具体应用兼容。
 
+`charmap` 验收套件必须显式运行，并指定已构建的服务程序。套件新建系统“字符映射表”进程，保留其进程身份，仅控制该实例。启动时仅在原有 5 秒总期限内重试只读 `BM_GETCHECK`，保留读取失败，不重放输入；默认测试不会运行该套件。
+
+```powershell
+.\native\rust\target\debug\windows-control-smoke.exe charmap --root . --server-bin .\native\rust\target\debug\windows-control-mcp-native.exe
+```
+
+- 应用交互按 UIA automation ID `119` 定位“高级查看”复选框，语义点击要求 `TogglePattern`。显式后台点击使用独立读回的物理屏幕坐标，要求 `resolvedChildHash` 与该复选框一致。两条路径均不发送系统输入、不操作剪贴板。
+- 遮挡验收创建专用非激活遮挡窗口，检查矩形包含和 Z 序邻接，再将目标截图与基线比较。路径和尺寸必须相同；内容检查排除空白基线和品红遮挡画面。`applicationRedrawVerified=false` 保持不变：内容一致不能证明应用已重新绘制。
+- 最小化单独验收。`report_only` 必须保持原生窗口最小化，不尝试唤醒、不生成可靠帧。显式 `background_wake` 必须核对唤醒回执、独立观察到的恢复状态，并将目标内容与最小化前紧邻采集的基线比较。与初始基线的差异另存为 `observationOnly=true`、`causeEstablished=false`，原因未确认时不作归因。后续交互仅在恢复后执行。`interactionWhileMinimizedVerified=false` 保持不变。
+- UIA 即时 Toggle 读回可能早于应用更新。套件最多用 3 秒独立轮询 `BM_GETCHECK` 和 `IsWindowVisible`，验证预期复选框和布局状态。派发、`visualChangeObserved`、提供程序的 `verified`/`providerVerified` 与 `expectedResultVerified` 分别记录。交互请求失败或会话观测变化后，套件仍只读核对原生结果，保留失败，不重放该次点击。
+- 操作前后及原生读回期间必须采样前台窗口和物理光标。端点采样不等于连续会话安全（`strictSessionAcceptancePerformed=false`）。清理依次停止 MCP 消费者、关闭遮挡窗口、恢复应用复选框初值并确认进程退出；仅在清理成功后删除运行时输出。兼容结论限定到记录的应用版本、控件和操作，任意应用兼容仍未验证。
+
 `win32-fixture` 要求已定位的按钮收到一次 UIA `Invoke` 调用确认，且未尝试回退。`visualChangeObserved` 记录 RGB 是否变化，`markerTransitionVerified` 记录原标记位置是否按预期变色。两次截图路径或尺寸不同时，这两个字段分别返回 `null` 和 `false`。`comparisonSkippedReason` 用 `capture_route_changed` 表示路径变化，用 `frame_dimensions_changed` 表示尺寸变化。只有标记变色、按钮处理回执和独立读回的新按钮名称都符合预期，才返回 `expectedResultVerified=true`。
 
 每次 UIA 查找默认使用 50 毫秒。独立对照运行可用 `--uia-search-ms` 指定 50 到 5000 之间的整数。`data` 和 `evidence` 中的 `timeoutMs` 都必须与请求一致。搜索按广度优先顺序检查候选，先检查当前候选再读取下一兄弟节点。`query.index` 从零开始选择匹配项。收到结构化失败回执时，报告保留搜索详情和独立的 `.session` 检查。`win32.failure` 保留已确认的派发状态，返回 `expectedResultVerified=false`。夹具不会重放点击。
