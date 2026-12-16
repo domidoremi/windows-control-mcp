@@ -291,6 +291,8 @@ cargo test --manifest-path native/rust/Cargo.toml --workspace --locked -j 1 -- -
 
 For live acceptance, use a test window with recognizable content. Test occlusion and minimization separately. Check target identity, new content after waking, the expected control state, foreground and physical cursor. Record failures and unverified cases per app and action. Static checks cannot establish app compatibility.
 
+The native Toggle state wait fixture logs each complete wait receipt, foreground, physical cursor, last-input tick and state write counts before its assertions. After an assertion fails, it still explicitly stops the created observation session, joins the fixture thread and independently checks that the window no longer exists. The UIA toggle wait cleanup record keeps handler removal, thread release, window state and session samples around cleanup separately. Cleanup then resumes the original assertion; a cleanup failure must not replace that failure or turn the acceptance into a pass. Endpoint samples do not establish continuous session safety.
+
 The `charmap` suite requires explicit execution and an already built server. It creates a new instance of the system Character Map executable, retains its process identity, and controls only that instance. Startup retries only the read-only `BM_GETCHECK` within the original 5-second startup deadline, retains read failures, and never replays input. It does not run in the default tests.
 
 ```powershell
