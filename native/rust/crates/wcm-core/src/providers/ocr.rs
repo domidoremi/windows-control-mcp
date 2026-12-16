@@ -404,6 +404,20 @@ mod imp {
         })
     }
 
+    fn enclose_word_rect(rect: windows::Foundation::Rect) -> OcrRect {
+        let left = rect.X.floor() as i32;
+        let top = rect.Y.floor() as i32;
+        // Add in f64 so f32 addition cannot round a fractional edge inward.
+        let right = (f64::from(rect.X) + f64::from(rect.Width)).ceil() as i32;
+        let bottom = (f64::from(rect.Y) + f64::from(rect.Height)).ceil() as i32;
+        OcrRect {
+            left,
+            top,
+            width: right.saturating_sub(left).max(1),
+            height: bottom.saturating_sub(top).max(1),
+        }
+    }
+
     fn recognize_bitmap(
         engine: &OcrEngine, bitmap: &SoftwareBitmap, lang_name: String,
     ) -> Result<OcrFrameResult, ProviderError> {
@@ -445,22 +459,14 @@ mod imp {
                             .map_err(|error| ProviderError::unavailable(format!("OCR word {i}:{j} text read failed: {error}")))?;
                         let rect = word.BoundingRect()
                             .map_err(|error| ProviderError::unavailable(format!("OCR word {i}:{j} bounds read failed: {error}")))?;
-                        let left = rect.X.floor() as i32;
-                        let top = rect.Y.floor() as i32;
-                        let w = rect.Width.ceil().max(1.0) as i32;
-                        let h = rect.Height.ceil().max(1.0) as i32;
-                        min_x = min_x.min(left);
-                        min_y = min_y.min(top);
-                        max_x = max_x.max(left.saturating_add(w));
-                        max_y = max_y.max(top.saturating_add(h));
+                        let rect = enclose_word_rect(rect);
+                        min_x = min_x.min(rect.left);
+                        min_y = min_y.min(rect.top);
+                        max_x = max_x.max(rect.left.saturating_add(rect.width));
+                        max_y = max_y.max(rect.top.saturating_add(rect.height));
                         words.push(OcrWordBox {
                             text: wtext,
-                            rect: OcrRect {
-                                left,
-                                top,
-                                width: w,
-                                height: h,
-                            },
+                            rect,
                         });
                     }
                 }
@@ -753,6 +759,39 @@ mod imp {
     #[cfg(test)]
     mod cleanup_tests {
         use super::*;
+
+        #[test]
+        fn ocr_word_bounds_round_outward_at_each_edge() {
+            for ((x, y, width, height), (left, top, w, h)) in [
+                ((10.0, 20.0, 2.0, 3.0), (10, 20, 2, 3)),
+                ((10.75, 20.75, 2.5, 2.5), (10, 20, 4, 4)),
+                ((10.75, 20.75, 2.25, 2.25), (10, 20, 3, 3)),
+                ((10.875, 20.25, 0.25, 0.125), (10, 20, 2, 1)),
+                ((-10.25, -20.75, 2.5, 2.5), (-11, -21, 4, 3)),
+                ((1023.75, 1023.75, 0.250_030_52, 0.250_030_52), (1023, 1023, 2, 2)),
+                ((10.0, 20.0, 0.0, 0.0), (10, 20, 1, 1)),
+            ] {
+                let rect = windows::Foundation::Rect { X: x, Y: y, Width: width, Height: height };
+                assert_eq!(
+                    enclose_word_rect(rect),
+                    OcrRect { left, top, width: w, height: h },
+                    "{rect:?}",
+                );
+            }
+        }
+
+        #[test]
+        fn ocr_word_bounds_enclose_fractional_edges_before_screen_offset() {
+            let rect = enclose_word_rect(windows::Foundation::Rect {
+                X: 10.75, Y: 20.75, Width: 2.5, Height: 2.5,
+            });
+            assert_eq!(rect, OcrRect { left: 10, top: 20, width: 4, height: 4 });
+            let screen = rect.offset(-100, 200).to_bounds_object();
+            assert_eq!(screen["left"], -90);
+            assert_eq!(screen["top"], 220);
+            assert_eq!(screen["width"], 4);
+            assert_eq!(screen["height"], 4);
+        }
 
         fn acknowledge_close(_: &()) -> windows::core::Result<()> {
             Ok(())
@@ -1379,9 +1418,39 @@ mod tests {
         let mut q = JsonObject::new();
         q.insert("windowHandleHash".to_string(), serde_json::json!(hash));
         q.insert("text".to_string(), serde_json::json!("HELLO"));
-        let found = ocr_find_in_window(&q).unwrap();
+        let before = crate::providers::window::SessionSnapshot::capture();
+        let result = ocr_find_in_window(&q);
+        let after = crate::providers::window::SessionSnapshot::capture();
+        let (payload, error) = match &result {
+            Ok(found) => (found, None),
+            Err(error) => (&error.payload, Some(error.code.as_str())),
+        };
+        println!("live-ocr-bounds-evidence={}", serde_json::json!({
+            "errorCode": error,
+            "frameBounds": payload.get("target").and_then(|target| target.get("frameBounds")),
+            "bounds": payload.get("target").and_then(|target| target.get("bounds")),
+            "ocrRecognitionCompleted": payload.get("ocrRecognitionCompleted"),
+            "ocrResultDelivered": payload.get("ocrResultDelivered"),
+            "captureRoute": payload.get("captureRoute"),
+            "windowMinimizedBefore": payload.get("windowMinimizedBefore"),
+            "windowMinimizedAfter": payload.get("windowMinimizedAfter"),
+            "windowStateChanged": payload.get("windowStateChanged"),
+            "dispatched": payload.get("dispatched"),
+            "visualChangeObserved": payload.get("visualChangeObserved"),
+            "verified": payload.get("verified"),
+            "foregroundPreserved": payload.get("foregroundPreserved"),
+            "cursorPreserved": payload.get("cursorPreserved"),
+            "backgroundSafe": payload.get("backgroundSafe"),
+            "foregroundBefore": before.foreground, "foregroundAfter": after.foreground,
+            "cursorBefore": before.cursor, "cursorAfter": after.cursor,
+            "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
+        }));
+        let found = result.unwrap();
         assert_eq!(found.get("ok"), Some(&serde_json::json!(true)));
         assert_eq!(found.get("route"), Some(&serde_json::json!("winrt-ocr")));
+        assert_eq!(found["dispatched"], false);
+        assert_eq!(found["visualChangeObserved"], serde_json::Value::Null);
+        assert_eq!(found["verified"], false);
         assert_eq!(found.get("backgroundSafe"), Some(&serde_json::json!(true)), "{found:?}");
         let bounds = found["target"]["bounds"].as_object().unwrap();
         assert!(bounds["width"].as_i64().unwrap_or(0) > 10);
