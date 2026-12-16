@@ -443,6 +443,15 @@ impl NativeSubscription {
         self.lease.buffer.record(kind, JsonObject::new());
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) fn test_only_poison_event_queue(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(_queue) = self.lease.buffer.queue.lock() {
+                std::panic::resume_unwind(Box::new("controlled event queue poison"));
+            }
+        }));
+    }
+
     pub(crate) fn drain(&self) -> Result<NativeEventBatch, ProviderError> {
         #[cfg(windows)]
         {

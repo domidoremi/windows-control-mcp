@@ -919,6 +919,7 @@ impl Runtime {
         let native = match self.drain_native_events(session, window_refresh_applied) {
             Ok(native) => native,
             Err(mut error) => {
+                attach_window_event_receipts(&mut error.payload, delta_events.iter());
                 if let Some(report) = frame_report {
                     retain_snapshot_frame(&mut error.payload, report);
                 }
@@ -1119,17 +1120,29 @@ impl Runtime {
             session
         };
 
+        let retained_page = session.native_uia.as_ref().map(|_| {
+            let (cursor, events) = observation_event_page(&session, requested_cursor, limit);
+            let mut payload = JsonObject::new();
+            payload.insert("cursor".to_string(), json!(cursor));
+            payload.insert("nextCursor".to_string(), json!(cursor + events.len()));
+            payload.insert("totalEvents".to_string(), json!(session.cursor));
+            payload.insert("droppedEvents".to_string(), json!(session.dropped_events));
+            attach_window_event_receipts(&mut payload, events.iter());
+            payload
+        });
         let native = match self.drain_native_events(session, refresh_applied) {
             Ok(native) => native,
-            Err(error) => return self.windows_provider_failure(
-                tool, started_at, &error, "Inspect native UIA diagnostics. Call observe.start if the session is unavailable.",
-            ),
+            Err(mut error) => {
+                if let Some(payload) = retained_page {
+                    error.payload.extend(payload);
+                }
+                return self.windows_provider_failure(
+                    tool, started_at, &error, "Inspect native UIA diagnostics. Call observe.start if the session is unavailable.",
+                );
+            }
         };
         let session = native.session;
-        let effective_cursor = requested_cursor.max(session.dropped_events).min(session.cursor);
-        let start_idx = effective_cursor.saturating_sub(session.dropped_events);
-        let end_idx = start_idx.saturating_add(limit).min(session.events.len());
-        let events = &session.events[start_idx..end_idx];
+        let (effective_cursor, events) = observation_event_page(&session, requested_cursor, limit);
         let next_cursor = effective_cursor + events.len();
 
         let mut data = JsonObject::new();
@@ -1144,6 +1157,7 @@ impl Runtime {
         attach_active_window_observation(&mut data, session.active_window_hash.as_deref());
 
         let mut evidence = JsonObject::new();
+        attach_window_event_receipts(&mut evidence, events.iter());
         let receipts: JsonObject = events.iter().filter_map(frame_event_receipt).collect();
         if !receipts.is_empty() {
             evidence.insert("frameReceipts".to_string(), Value::Object(receipts));
@@ -2473,6 +2487,8 @@ fn finish_snapshot(
     tool: &ToolDefinition, started_at: i64, mut data: JsonObject, mut evidence: JsonObject,
     frame_report: Option<JsonObject>, frame_error: Option<crate::providers::ProviderError>,
 ) -> JsonObject {
+    attach_window_event_receipts(&mut evidence, data.get("deltaEvents").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_object));
     if let Some(report) = frame_report {
         copy_observation_evidence(&report, &mut data);
         copy_observation_evidence(&report, &mut evidence);
@@ -2657,7 +2673,33 @@ fn apply_frame_observation(
     (report, event)
 }
 
+fn observation_event_page(
+    session: &ObservationSession, requested_cursor: usize, limit: usize,
+) -> (usize, &[JsonObject]) {
+    let cursor = requested_cursor.max(session.dropped_events).min(session.cursor);
+    let start = cursor.saturating_sub(session.dropped_events);
+    let end = start.saturating_add(limit).min(session.events.len());
+    (cursor, &session.events[start..end])
+}
+
 // Object keys preserve the original event sequence when summary mode drops arrays.
+fn attach_window_event_receipts<'a>(payload: &mut JsonObject, events: impl Iterator<Item = &'a JsonObject>) {
+    let receipts: JsonObject = events.filter_map(|event| {
+        match event.get("type")?.as_str()? {
+            "active_window_changed" | "active_window_observed" | "active_window_unavailable"
+            | "window_opened" | "window_observed" | "window_closed" | "window_title_changed"
+            | "window_minimized_changed" | "window_bounds_changed" | "window_bounds_observed"
+            | "window_bounds_unavailable" | "window_observation_discarded" => {}
+            _ => return None,
+        }
+        let seq = event.get("seq")?.as_u64()?;
+        Some((seq.to_string(), Value::Object(event.clone())))
+    }).collect();
+    if !receipts.is_empty() {
+        payload.insert("windowReceipts".to_string(), Value::Object(receipts));
+    }
+}
+
 fn frame_event_receipt(event: &JsonObject) -> Option<(String, Value)> {
     match event.get("type")?.as_str()? {
         "frame_baseline_established" | "frame_changed" | "frame_capture_failed" | "frame_observation_discarded" => {}
@@ -4228,6 +4270,201 @@ mod tests {
         assert_eq!(page["data"]["events"].as_array().unwrap().len(), 2);
         let retained = runtime.live_session("test").unwrap();
         assert_eq!((retained.cursor, retained.dropped_events, retained.events.len()), (3, 1, 2));
+    }
+
+    #[test]
+    fn window_receipts_preserve_changes_only_on_the_requested_event_page() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let mut observed = session();
+        observed.push_event(json!({"type":"window_opened", "title":"dropped"}).as_object().unwrap().clone());
+        observed.push_event(json!({"type":"frame_capture_failed"}).as_object().unwrap().clone());
+        for event in diff_window_summaries(
+            &[win("shared", "Before", false, 10), win("closed", "Closed", false, 20)],
+            &[win("shared", "After", true, 30), win("opened", "Opened", false, 40)],
+            true, true, Some("closed"), Some("opened"), 12345,
+        ) {
+            observed.push_event(event);
+        }
+        observed.push_event(json!({"type":"uia_property_changed"}).as_object().unwrap().clone());
+        observed.events.remove(0);
+        observed.dropped_events = 1;
+        runtime.store_session(observed).unwrap();
+        let read = |cursor, limit, level| crate::result::apply_evidence_level(
+            runtime.run_tool("observe.events", &json!({"sessionId":"test", "cursor":cursor, "limit":limit})),
+            Some(level), None,
+        );
+        let raw = read(0, 100, "standard");
+        let summary = read(0, 100, "summary");
+        assert!(summary.get("data").is_none());
+        assert_eq!(summary["summary"]["eventsCount"], 8);
+        let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
+        assert_eq!(receipts.len(), 6);
+        let by_type = |kind| receipts.values().find(|receipt| receipt["type"] == kind).unwrap();
+        assert_eq!(by_type("active_window_changed")["previousWindowHandleHash"], "closed");
+        assert_eq!(by_type("active_window_changed")["windowHandleHash"], "opened");
+        assert_eq!(by_type("window_opened")["title"], "Opened");
+        assert_eq!(by_type("window_closed")["windowHandleHash"], "closed");
+        assert_eq!(by_type("window_title_changed")["previousTitle"], "Before");
+        assert_eq!(by_type("window_title_changed")["title"], "After");
+        assert_eq!(by_type("window_minimized_changed")["minimized"], true);
+        assert_eq!(by_type("window_bounds_changed")["bounds"]["left"], 30);
+        for receipt in receipts.values() {
+            assert_eq!(receipt["timestampMs"], 12345);
+            assert_eq!(receipt["verified"], false);
+            assert_eq!(receipt["changeBasis"], "window_summary_comparison");
+            assert_eq!(receipt["enumerationScope"], "visible_titled_top_level");
+        }
+        let mut seen = HashSet::new();
+        let mut cursor = 0;
+        loop {
+            let page = read(cursor, 2, "summary");
+            let current = page["summary"]["cursor"].as_u64().unwrap() as usize;
+            let next = page["summary"]["nextCursor"].as_u64().unwrap() as usize;
+            if let Some(page_receipts) = page["evidence"]["windowReceipts"].as_object() {
+                for (key, receipt) in page_receipts {
+                    let seq: usize = key.parse().unwrap();
+                    assert!((current..next).contains(&seq));
+                    assert!(seen.insert(seq));
+                    let original = raw["data"]["events"].as_array().unwrap().iter()
+                        .find(|event| event["seq"] == seq).unwrap();
+                    assert_eq!(receipt["type"], original["type"]);
+                    assert_eq!(receipt["windowHandleHash"], original["windowHandleHash"]);
+                }
+            }
+            if next == current { break; }
+            cursor = next;
+        }
+        assert_eq!(seen.len(), 6);
+        for (cursor, limit) in [(0, 1), (8, 1), (99, 1)] {
+            assert!(read(cursor, limit, "summary")["evidence"].get("windowReceipts").is_none());
+        }
+        let retained = runtime.live_session("test").unwrap();
+        assert_eq!((retained.cursor, retained.dropped_events, retained.events.len()), (9, 1, 8));
+    }
+
+    #[test]
+    fn window_receipts_survive_snapshot_capture_failure_and_preserve_unavailable_state() {
+        let known = win("one", "One", false, 10);
+        let mut missing = known.clone();
+        missing.remove("bounds");
+        missing.insert("geometryComplete".into(), json!(false));
+        missing.insert("geometryErrors".into(), json!(["window_rect_unavailable"]));
+        missing.insert("geometryCoordinateSpace".into(), json!("physical_screen"));
+        let mut observed = session();
+        for event in diff_window_summaries(
+            std::slice::from_ref(&known), std::slice::from_ref(&missing), true, false, Some("one"), None, 1,
+        ).into_iter().chain(diff_window_summaries(
+            &[missing], std::slice::from_ref(&known), false, true, None, Some("one"), 2,
+        )) {
+            observed.push_event(event);
+        }
+        observed.window_summary = vec![known];
+        let latest = Instant::now();
+        observed.last_window_observed_at = Some(latest);
+        let (discarded, applied) = refresh_window_summary(
+            &mut observed, WindowSummary {windows:Vec::new(), complete:false}, None, 0,
+            latest - Duration::from_millis(1),
+        );
+        assert!(!applied);
+        for event in discarded { observed.push_event(event); }
+        let data = json!({"deltaEvents":observed.events, "deltaEventCount":observed.events.len()})
+            .as_object().unwrap().clone();
+        let tool = crate::catalog::tool_by_name("observe.snapshot").unwrap();
+        for failed in [false, true] {
+            let result = finish_snapshot(
+                &tool, now_ms(), data.clone(), JsonObject::new(), None,
+                failed.then(|| crate::providers::ProviderError::unavailable("Controlled capture failure")),
+            );
+            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(summary["ok"], !failed);
+            let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
+            assert_eq!(receipts.len(), 5);
+            let by_type = |kind| receipts.values().find(|receipt| receipt["type"] == kind).unwrap();
+            assert_eq!(by_type("active_window_unavailable")["windowHandleHash"], Value::Null);
+            assert_eq!(by_type("active_window_observed")["windowHandleHash"], "one");
+            assert_eq!(by_type("window_bounds_unavailable")["bounds"], Value::Null);
+            assert_eq!(by_type("window_bounds_unavailable")["geometryComplete"], false);
+            assert_eq!(by_type("window_bounds_unavailable")["geometryErrorsCount"], 1);
+            assert_eq!(by_type("window_bounds_unavailable")["geometryCoordinateSpace"], "physical_screen");
+            assert_eq!(by_type("window_bounds_observed")["bounds"]["left"], 10);
+            assert_eq!(by_type("window_observation_discarded")["windowSummaryComplete"], false);
+            assert_eq!(by_type("window_observation_discarded")["discardedReason"], "newer_window_summary_already_applied");
+            assert!(receipts.values().all(|receipt| receipt["verified"] == false));
+            assert!(receipts.values().all(|receipt| receipt["type"] != "window_closed"));
+            let standard = finish_snapshot(&tool, now_ms(), data.clone(), JsonObject::new(), None, None);
+            let standard_receipts = &standard["evidence"]["windowReceipts"];
+            let unavailable = standard_receipts.as_object().unwrap().values()
+                .find(|receipt| receipt["type"] == "window_bounds_unavailable").unwrap();
+            assert_eq!(unavailable["geometryErrors"], json!(["window_rect_unavailable"]));
+        }
+        let empty = finish_snapshot(&tool, now_ms(), JsonObject::new(), JsonObject::new(), None, None);
+        assert!(empty["evidence"].get("windowReceipts").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_receipts_survive_native_drain_failure_on_bounded_event_pages() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let native = uia_events::NativeSubscription::test_only_lease();
+        native.test_only_poison_event_queue();
+        let mut observed = session();
+        observed.native_uia = Some(native);
+        observed.push_event(json!({"type":"window_opened", "title":"dropped"}).as_object().unwrap().clone());
+        observed.push_event(json!({"type":"uia_property_changed"}).as_object().unwrap().clone());
+        for event in diff_window_summaries(
+            &[win("one", "Before", false, 10)], &[win("one", "After", true, 30)],
+            true, true, Some("previous"), Some("one"), 12345,
+        ) {
+            observed.push_event(event);
+        }
+        observed.events.remove(0);
+        observed.dropped_events = 1;
+        runtime.store_session(observed).unwrap();
+        for (cursor, limit, expected_sequences) in [
+            (0, 1, vec![]), (0, 3, vec![2, 3]), (4, 2, vec![4, 5]), (9999, 2, vec![]),
+        ] {
+            let failed = runtime.run_tool("observe.events", &json!({
+                "sessionId":"test", "refresh":true, "cursor":cursor, "limit":limit,
+            }));
+            let summary = crate::result::apply_evidence_level(failed, Some("summary"), None);
+            assert_eq!(summary["ok"], false);
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["windowRefreshApplied"], true);
+            assert_eq!(evidence["nativeEventBufferDrained"], false);
+            assert_eq!(evidence["nativeUiaEvents"]["eventBufferAvailable"], false);
+            assert_eq!(evidence["verified"], false);
+            let retained = runtime.live_session("test").unwrap();
+            let effective_cursor = cursor.max(retained.dropped_events).min(retained.cursor);
+            let next_cursor = effective_cursor.saturating_add(limit).min(retained.cursor);
+            assert_eq!(evidence["cursor"], effective_cursor);
+            assert_eq!(evidence["nextCursor"], next_cursor);
+            assert_eq!(evidence["droppedEvents"], 1);
+            let receipts = evidence.get("windowReceipts").and_then(Value::as_object);
+            if expected_sequences.is_empty() {
+                assert!(receipts.is_none());
+            } else {
+                let receipts = receipts.unwrap();
+                assert_eq!(receipts.len(), expected_sequences.len());
+                for seq in expected_sequences {
+                    let receipt = &receipts[&seq.to_string()];
+                    assert_eq!(receipt["seq"], seq);
+                    assert_eq!(receipt["verified"], false);
+                    let original = retained.events.iter().find(|event| event["seq"] == seq).unwrap();
+                    assert_eq!(receipt, &Value::Object(original.clone()));
+                }
+            }
+        }
+        runtime.update_session("test", |live| {
+            live.active_window_hash = Some("controlled-previous-foreground".to_string());
+        }).unwrap();
+        let failed = runtime.run_tool("observe.snapshot", &json!({"sessionId":"test", "refresh":true}));
+        let summary = crate::result::apply_evidence_level(failed, Some("summary"), None);
+        assert_eq!(summary["ok"], false);
+        assert_eq!(summary["evidence"]["windowRefreshApplied"], true);
+        assert_eq!(summary["evidence"]["nativeEventBufferDrained"], false);
+        assert!(summary["evidence"]["windowReceipts"].as_object().unwrap().values()
+            .any(|event| event["previousWindowHandleHash"] == "controlled-previous-foreground"
+                && event["verified"] == false));
     }
 
     #[test]
