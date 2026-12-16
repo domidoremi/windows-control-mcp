@@ -119,6 +119,8 @@ Win32 后台指针操作使用 UIA、OCR 或模板目标的中心点时，坐标
 
 `action.interact` 通过 UIA 滚动时只接受一个非零轴。`deltaX` 或 `deltaY` 的正负决定方向，`amount` 表示计划执行 3 个小步。提供程序失败时保留原始增量、`direction`、`amount` 和 `timeoutMs`。已确认的调用次数见 `dispatchPrimitiveAcknowledgements`。仅凭百分比变化无法确认全部步骤完成或精确滚动距离。
 
+CDP 滚动参数解析成功后，失败回执也保留计划的 `deltaX` 和 `deltaY`。`deltaY` 为正表示向上，仅发送给 CDP 的值会反转符号。若应答丢失，`dispatched=null` 表示无法确认派发结果。重试前先读回页面位置。
+
 可选的旧接口 `action.scroll` 在 UIA 提供程序失败时也保留请求的 `direction`、`amount` 和 `timeoutMs`。计划步数与已确认次数 `dispatchPrimitiveAcknowledgements` 分开记录。
 
 `SendInput` 会影响当前会话。系统输入需要明确授权的 `intrusive` 路径。遇到 `intrusiveFallbackRequired` 时先检查失败原因，不自动升级权限或重放操作。
