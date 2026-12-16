@@ -667,7 +667,11 @@ fn ws_cdp_call_inner(
                 return Err(ProviderError::unavailable(format!("CDP error: {err}")));
             }
             deadline.remaining().map_err(|e| ProviderError::unavailable(e.to_string()))?;
-            return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
+            return parsed
+                .get("result")
+                .filter(|result| result.is_object())
+                .cloned()
+                .ok_or_else(|| ProviderError::unavailable("CDP response missing object result"));
         }
     }
     Err(ProviderError::unavailable("Timed out waiting for CDP response"))
@@ -2413,6 +2417,12 @@ mod tests {
 
     impl MockCdp {
         fn start(responses: Vec<Option<Value>>) -> Self {
+            Self::start_raw(responses.into_iter().map(|response| {
+                response.map(|result| json!({ "id": 1, "result": result }))
+            }).collect())
+        }
+
+        fn start_raw(responses: Vec<Option<Value>>) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -2458,7 +2468,7 @@ mod tests {
                     let request = ws_read_raw_frame(&mut reader, 65536).unwrap();
                     requests.push(serde_json::from_slice(&request.payload).unwrap());
                     if let Some(response) = response {
-                        let bytes = serde_json::to_vec(&json!({ "id": 1, "result": response })).unwrap();
+                        let bytes = serde_json::to_vec(&response).unwrap();
                         stream.write_all(&build_server_frame(true, WS_OPCODE_TEXT, &bytes)).unwrap();
                     }
                 }
@@ -3769,8 +3779,14 @@ mod tests {
     }
 
     #[test]
-    fn cdp_scroll_missing_reply_preserves_tool_direction_and_session_observations() {
-        let mock = MockCdp::start(vec![None]);
+    fn cdp_scroll_unconfirmed_reply_preserves_tool_direction_and_session_observations() {
+        for reply in [None, Some(json!({"id":1})), Some(json!({"id":1,"result":null})),
+            Some(json!({"id":1,"result":[]})), Some(json!({"id":1,"error":{"code":-1},"result":{}}))] {
+            assert_unconfirmed_scroll(MockCdp::start_raw(vec![reply]));
+        }
+    }
+
+    fn assert_unconfirmed_scroll(mock: MockCdp) {
         let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
         runtime.set_target("wheel", mock.target.clone());
         let result = runtime.run_tool("action.interact", &json!({
@@ -3783,6 +3799,8 @@ mod tests {
         assert_eq!(result["ok"], false);
         let ev = &result["evidence"];
         assert_eq!(ev.get("dispatched"), Some(&Value::Null));
+        assert_eq!(ev["cdpRequestWriteAttempted"], true);
+        assert_eq!(ev["partialDispatchPossible"], true);
         assert_eq!(ev["dispatchPrimitiveAttempts"], 1);
         assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
         assert_eq!(ev["verified"], false);
@@ -3829,6 +3847,43 @@ mod tests {
                 assert!(result[section].get("cursorPreserved").is_some());
             }
         }
+    }
+
+    #[test]
+    fn cdp_pointer_unconfirmed_cleanup_keeps_release_pending() {
+        let mock = MockCdp::start_raw(vec![
+            Some(json!({ "id": 1, "result": {} })),
+            Some(json!({ "id": 1, "result": {} })),
+            Some(json!({ "id": 1, "result": null })),
+            Some(json!({ "id": 1 })),
+        ]);
+        let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+        runtime.set_target("fixture", mock.target.clone());
+        let result = runtime.run_tool("action.interact", &json!({
+            "targetId": "fixture", "action": "click", "button": "right",
+            "x": 10, "y": 20, "executionMode": "background",
+        }));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests[2]["params"]["type"], "mouseReleased");
+        assert_eq!(requests[3]["params"]["type"], "mouseReleased");
+        assert_eq!(result["ok"], false, "{result:?}");
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["cleanupAttempted"], true);
+        assert_eq!(evidence["cleanupPrimitiveAttempts"], 1);
+        assert_eq!(evidence["cleanupPrimitiveAcknowledgements"], 0);
+        assert_eq!(evidence["cleanupDispatchAcknowledged"], false);
+        assert_eq!(evidence["pendingReleaseCount"], 1);
+        assert_eq!(evidence["cleanupErrors"][0]["cdpRequestWriteAttempted"], true);
+        assert_eq!(evidence["dispatchPrimitiveAttempts"], 3);
+        assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 2);
+        assert_eq!(evidence["dispatched"], Value::Null);
+        assert_eq!(evidence["partialDispatchPossible"], true);
+        assert_eq!(evidence["backgroundSafe"], false);
+        assert_eq!(evidence["inputStateVerified"], false);
+        assert_eq!(evidence["verified"], false);
+        assert!(evidence.get("foregroundPreserved").is_some());
+        assert!(evidence.get("cursorPreserved").is_some());
     }
 
     #[test]
