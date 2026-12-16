@@ -3051,6 +3051,33 @@ mod tests {
         assert_eq!(blocked_min_click["evidence"]["dispatched"], json!(false));
         assert_live_session_preserved(before_blocked, blocked_min_click["evidence"].as_object().unwrap());
 
+        let before_blocked_scroll = crate::providers::window::SessionSnapshot::capture();
+        let blocked_scroll = runtime.run_tool("action.interact", &json!({
+            "action": "scroll", "executionMode": "background", "windowHandleHash": target_hash,
+            "coordSpace": "client", "x": 120, "y": 100, "deltaX": -15, "deltaY": 120,
+            "minimizedStrategy": "report_only", "verifyVisualChange": true,
+        }));
+        eprintln!("owned-minimized-scroll-rejection={}", json!({
+            "error": blocked_scroll["error"], "evidence": blocked_scroll["evidence"],
+        }));
+        assert_eq!(blocked_scroll["ok"], false);
+        let blocked = &blocked_scroll["evidence"];
+        assert_eq!(blocked["degradedReason"], "minimized_no_frame");
+        assert_eq!(blocked["deltaX"], -15);
+        assert_eq!(blocked["deltaY"], 120);
+        for key in ["windowMinimizedBefore", "windowMinimizedAfter"] {
+            assert_eq!(blocked[key], true);
+        }
+        for key in ["dispatched", "partialDispatchPossible", "minimizedWakeAttempted",
+            "windowStateChanged", "captureAttempted", "verified"] {
+            assert_eq!(blocked[key], false, "{key}: {blocked:?}");
+        }
+        assert_eq!(blocked["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(blocked["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(blocked["visualChangeObserved"], serde_json::Value::Null);
+        assert_live_session_preserved(before_blocked_scroll, blocked.as_object().unwrap());
+        assert!(unsafe { IsIconic(target_hwnd) }.as_bool(), "rejected scroll must leave the target minimized");
+
         let invalid_min_click = runtime.run_tool(
             "action.interact",
             &json!({

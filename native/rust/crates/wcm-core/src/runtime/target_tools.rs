@@ -1469,12 +1469,26 @@ impl Runtime {
                     );
                 }
             };
-            let coord_space = match args.get("coordSpace") {
-                None => bg_input::CoordSpace::Screen,
-                Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-                    "screen" => bg_input::CoordSpace::Screen,
-                    "client" => bg_input::CoordSpace::Client,
-                    _ => {
+            let scroll_deltas = match &prepared {
+                BackgroundAction::Scroll(_, _, dx, dy) => Some((*dx, *dy)),
+                _ => None,
+            };
+            let mut result = (|| {
+                let coord_space = match args.get("coordSpace") {
+                    None => bg_input::CoordSpace::Screen,
+                    Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "screen" => bg_input::CoordSpace::Screen,
+                        "client" => bg_input::CoordSpace::Client,
+                        _ => {
+                            return self.action_interact_validation_failure(
+                                tool,
+                                started_at,
+                                Some("$.coordSpace"),
+                                "action.interact.coordSpace must be screen or client.",
+                            );
+                        }
+                    },
+                    Some(_) => {
                         return self.action_interact_validation_failure(
                             tool,
                             started_at,
@@ -1482,30 +1496,30 @@ impl Runtime {
                             "action.interact.coordSpace must be screen or client.",
                         );
                     }
-                },
-                Some(_) => {
-                    return self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.coordSpace"),
-                        "action.interact.coordSpace must be screen or client.",
+                };
+                if let Err(mut err) = prepared.validate_before_wake(coord_space) {
+                    screenshot::mark_capture_not_attempted(&mut err.payload);
+                    return self.interaction_provider_failure(
+                        tool, started_at, &err, "win32-bg-message",
+                        "Use Win32 wheel deltas and screen coordinates in the signed 16-bit range or select a semantic route.",
                     );
                 }
-            };
-            if let Err(mut err) = prepared.validate_before_wake(coord_space) {
-                screenshot::mark_capture_not_attempted(&mut err.payload);
-                return self.interaction_provider_failure(
-                    tool, started_at, &err, "win32-bg-message",
-                    "Use Win32 wheel deltas and screen coordinates in the signed 16-bit range or select a semantic route.",
-                );
-            }
-            let no_op = prepared.is_no_op();
-            let minimized_strategy = match args.get("minimizedStrategy") {
-                None => "report_only",
-                Some(Value::String(raw)) => match raw.trim() {
-                    "report_only" => "report_only",
-                    "background_wake" => "background_wake",
-                    _ => {
+                let no_op = prepared.is_no_op();
+                let minimized_strategy = match args.get("minimizedStrategy") {
+                    None => "report_only",
+                    Some(Value::String(raw)) => match raw.trim() {
+                        "report_only" => "report_only",
+                        "background_wake" => "background_wake",
+                        _ => {
+                            return self.action_interact_validation_failure(
+                                tool,
+                                started_at,
+                                Some("$.minimizedStrategy"),
+                                "action.interact.minimizedStrategy must be report_only or background_wake.",
+                            );
+                        }
+                    },
+                    Some(_) => {
                         return self.action_interact_validation_failure(
                             tool,
                             started_at,
@@ -1513,116 +1527,117 @@ impl Runtime {
                             "action.interact.minimizedStrategy must be report_only or background_wake.",
                         );
                     }
-                },
-                Some(_) => {
-                    return self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.minimizedStrategy"),
-                        "action.interact.minimizedStrategy must be report_only or background_wake.",
-                    );
-                }
-            };
-
-            let mut wake_target = None;
-            if !no_op && window::is_window_minimized(window_hash) == Some(true) {
-                if minimized_strategy != "background_wake" {
-                    return minimized_action_blocked(tool, started_at, minimized_strategy);
-                }
-                let Some((target, outcome)) = window::wake_interaction_target(window_hash) else {
-                    return minimized_action_blocked(tool, started_at, minimized_strategy);
                 };
-                let wake = wake_outcome.insert(outcome);
-                if !wake.safe_to_continue() || target.is_none() {
-                    return minimized_action_blocked(tool, started_at, minimized_strategy);
-                }
-                wake_target = target;
-            }
 
-            let minimized_after_wake = wake_target.and_then(|_| window::is_window_minimized(window_hash));
-            let visual_target = || window::visual_target_by_hash(window_hash);
-            let capture = |target| screenshot::capture_interaction_frame(window_hash, target);
-            let (top, baseline_frame) = match interaction_preflight(
-                wake_target, verify_visual && !no_op, visual_target, capture, minimized_after_wake,
-            ) {
-                Ok(preflight) => preflight,
-                Err(mut err) => {
-                    err.payload.insert("minimizedStrategy".into(), json!(minimized_strategy));
-                    return self.interaction_provider_failure(
-                        tool, started_at, &err, "none",
-                        "Check window state and resolve the target again. No message was sent.",
-                    );
+                let mut wake_target = None;
+                if !no_op && window::is_window_minimized(window_hash) == Some(true) {
+                    if minimized_strategy != "background_wake" {
+                        return minimized_action_blocked(tool, started_at, minimized_strategy);
+                    }
+                    let Some((target, outcome)) = window::wake_interaction_target(window_hash) else {
+                        return minimized_action_blocked(tool, started_at, minimized_strategy);
+                    };
+                    let wake = wake_outcome.insert(outcome);
+                    if !wake.safe_to_continue() || target.is_none() {
+                        return minimized_action_blocked(tool, started_at, minimized_strategy);
+                    }
+                    wake_target = target;
                 }
-            };
-            let bg_result = prepared.dispatch(top, window_hash, coord_space);
 
-            match bg_result {
-                Ok(mut payload) => {
-                    let mut verification_method = "none";
-                    let dispatched = payload.get("dispatched") == Some(&json!(true));
-                    if dispatched && let Some((owner, baseline)) = baseline_frame {
-                        let visual_observation = match baseline {
-                            Err(err) => failed_visual_observation("before", &err),
-                            Ok(baseline) => {
-                                std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
-                                observe_interaction_after(&baseline, owner, visual_target, capture, verify_min_ratio)
+                let minimized_after_wake = wake_target.and_then(|_| window::is_window_minimized(window_hash));
+                let visual_target = || window::visual_target_by_hash(window_hash);
+                let capture = |target| screenshot::capture_interaction_frame(window_hash, target);
+                let (top, baseline_frame) = match interaction_preflight(
+                    wake_target, verify_visual && !no_op, visual_target, capture, minimized_after_wake,
+                ) {
+                    Ok(preflight) => preflight,
+                    Err(mut err) => {
+                        err.payload.insert("minimizedStrategy".into(), json!(minimized_strategy));
+                        return self.interaction_provider_failure(
+                            tool, started_at, &err, "none",
+                            "Check window state and resolve the target again. No message was sent.",
+                        );
+                    }
+                };
+                let bg_result = prepared.dispatch(top, window_hash, coord_space);
+
+                match bg_result {
+                    Ok(mut payload) => {
+                        let mut verification_method = "none";
+                        let dispatched = payload.get("dispatched") == Some(&json!(true));
+                        if dispatched && let Some((owner, baseline)) = baseline_frame {
+                            let visual_observation = match baseline {
+                                Err(err) => failed_visual_observation("before", &err),
+                                Ok(baseline) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(verify_delay_ms));
+                                    observe_interaction_after(&baseline, owner, visual_target, capture, verify_min_ratio)
+                                }
+                            };
+                            verification_method = "frame-diff-observation";
+                            payload.insert("captureReliable".to_string(), visual_observation["captureReliable"].clone());
+                            payload.insert("visualChangeObserved".to_string(), visual_observation["visualChangeObserved"].clone());
+                            if visual_observation.get("status").and_then(Value::as_str) == Some("unavailable") {
+                                payload.insert("degradedReason".to_string(), json!("visual_observation_unavailable"));
                             }
-                        };
-                        verification_method = "frame-diff-observation";
-                        payload.insert("captureReliable".to_string(), visual_observation["captureReliable"].clone());
-                        payload.insert("visualChangeObserved".to_string(), visual_observation["visualChangeObserved"].clone());
-                        if visual_observation.get("status").and_then(Value::as_str) == Some("unavailable") {
-                            payload.insert("degradedReason".to_string(), json!("visual_observation_unavailable"));
+                            payload.insert("verification".to_string(), json!(visual_observation));
+                        } else if verify_visual && !dispatched {
+                            payload.insert("verification".to_string(), json!({
+                                "method": "frame-diff-observation", "status": "not_performed",
+                                "observationCompleted": false, "verified": false, "visualChangeObserved": null,
+                                "reason": "action_not_dispatched"
+                            }));
                         }
-                        payload.insert("verification".to_string(), json!(visual_observation));
-                    } else if verify_visual && !dispatched {
-                        payload.insert("verification".to_string(), json!({
-                            "method": "frame-diff-observation", "status": "not_performed",
-                            "observationCompleted": false, "verified": false, "visualChangeObserved": null,
-                            "reason": "action_not_dispatched"
-                        }));
-                    }
 
-                    payload.insert("verified".to_string(), json!(false));
-                    payload.insert("verificationMethod".to_string(), json!(verification_method));
-                    if dispatched {
-                        payload.entry("degradedReason".to_string()).or_insert(json!("background_message_acceptance_unverified"));
-                    }
-
-                    let mut ev = JsonObject::new();
-                    ev.insert("provider".to_string(), json!("windows-rust"));
-                    ev.insert("executionMode".to_string(), json!(execution_mode));
-                    ev.insert("nativeRuntime".to_string(), json!("rust"));
-                    copy_action_evidence(&payload, &mut ev);
-                    for key in [
-                        "captureReliable",
-                        "verification",
-                    ] {
-                        if let Some(v) = payload.get(key) {
-                            ev.insert(key.to_string(), v.clone());
+                        payload.insert("verified".to_string(), json!(false));
+                        payload.insert("verificationMethod".to_string(), json!(verification_method));
+                        if dispatched {
+                            payload.entry("degradedReason".to_string()).or_insert(json!("background_message_acceptance_unverified"));
                         }
+
+                        let mut ev = JsonObject::new();
+                        ev.insert("provider".to_string(), json!("windows-rust"));
+                        ev.insert("executionMode".to_string(), json!(execution_mode));
+                        ev.insert("nativeRuntime".to_string(), json!("rust"));
+                        copy_action_evidence(&payload, &mut ev);
+                        for key in [
+                            "captureReliable",
+                            "verification",
+                        ] {
+                            if let Some(v) = payload.get(key) {
+                                ev.insert(key.to_string(), v.clone());
+                            }
+                        }
+                        success(tool, started_at, payload, ev)
                     }
-                    success(tool, started_at, payload, ev)
+                    Err(err) => {
+                        let mut result = self.interaction_provider_failure(
+                            tool, started_at, &err, "win32-bg-message",
+                            "Inspect target state before retrying: some messages may already be queued. Use an application-specific API or an isolated session if this route is incompatible.",
+                        );
+                        if let Some((_, baseline)) = baseline_frame
+                            && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+                        {
+                            let verification = match baseline {
+                                Err(err) => failed_visual_observation("before", &err),
+                                Ok(baseline) => skipped_visual_observation(
+                                    &baseline, err.payload.get("dispatched").and_then(Value::as_bool),
+                                ),
+                            };
+                            evidence.insert("verification".to_string(), json!(verification));
+                        }
+                        result
+                    },
                 }
-                Err(err) => {
-                    let mut result = self.interaction_provider_failure(
-                        tool, started_at, &err, "win32-bg-message",
-                        "Inspect target state before retrying: some messages may already be queued. Use an application-specific API or an isolated session if this route is incompatible.",
-                    );
-                    if let Some((_, baseline)) = baseline_frame
-                        && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
-                    {
-                        let verification = match baseline {
-                            Err(err) => failed_visual_observation("before", &err),
-                            Ok(baseline) => skipped_visual_observation(
-                                &baseline, err.payload.get("dispatched").and_then(Value::as_bool),
-                            ),
-                        };
-                        evidence.insert("verification".to_string(), json!(verification));
+            })();
+            if let Some((dx, dy)) = scroll_deltas {
+                for key in ["data", "evidence"] {
+                    if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
+                        payload.insert("deltaX".into(), json!(dx));
+                        payload.insert("deltaY".into(), json!(dy));
                     }
-                    result
-                },
+                }
             }
+            result
         }
 
         #[cfg(not(windows))]
@@ -4014,6 +4029,43 @@ mod tests {
             assert_eq!(evidence["visualChangeObserved"], Value::Null);
             assert_eq!(evidence["verified"], json!(false));
             assert!(evidence["verification"].get("beforeCapture").is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_scroll_target_failures_keep_parsed_deltas() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for (deltas, dx, dy) in [
+            (json!({}), 0, -120),
+            (json!({ "deltaX": -15, "deltaY": 120 }), -15, 120),
+            (json!({ "deltaX": 15 }), 15, 0),
+        ] {
+            for verify in [false, true] {
+                for level in ["summary", "standard"] {
+                    let mut args = json!({
+                        "action": "scroll", "executionMode": "background",
+                        "windowHandleHash": "not-a-window", "x": 10, "y": 20,
+                        "coordSpace": "client", "verifyVisualChange": verify,
+                        "evidenceLevel": level,
+                    }).as_object().cloned().unwrap();
+                    args.extend(deltas.as_object().unwrap().clone());
+                    let result = runtime.run_tool("action.interact", &Value::Object(args));
+                    let result = crate::result::apply_evidence_level(result, Some(level), None);
+                    assert_eq!(result["error"]["code"], "target_not_found", "{result:?}");
+                    let ev = &result["evidence"];
+                    assert_eq!(ev["deltaX"], dx, "{result:?}");
+                    assert_eq!(ev["deltaY"], dy, "{result:?}");
+                    assert_eq!(ev["dispatched"], false);
+                    assert_eq!(ev["partialDispatchPossible"], false);
+                    assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+                    assert_eq!(ev["visualChangeObserved"], Value::Null);
+                    assert_eq!(ev["verified"], false);
+                    assert!(ev.get("foregroundPreserved").is_some());
+                    assert!(ev.get("cursorPreserved").is_some());
+                }
+            }
         }
     }
 
