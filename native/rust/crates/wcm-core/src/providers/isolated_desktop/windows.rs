@@ -739,7 +739,7 @@ fn last_operation(payload: &JsonObject, error_code: Option<&str>) -> JsonObject 
         "windowStateChanged", "minimizedStrategy", "minimizedWakeAttempted",
         "minimizedWakeApplied", "wokeFromMinimized", "zOrderLowered", "wakeZOrderAtBottom",
         "wakeZOrderAboveShell", "wakeZOrderBoundary", "wakeZOrderObservationScope", "wakeSettledZOrder",
-        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeSettledMinimized", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched", "postWakeWindowIdentityVerified",
         "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
     ] {

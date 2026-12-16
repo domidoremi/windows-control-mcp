@@ -752,7 +752,8 @@ fn finish_worker_reply(
         "windowMinimizedBefore", "windowMinimizedAfter", "windowStateChanged", "minimizedStrategy",
         "minimizedWakeAttempted", "minimizedWakeApplied", "wokeFromMinimized",
         "zOrderLowered", "wakeZOrderAtBottom", "wakeZOrderAboveShell", "wakeZOrderBoundary",
-        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
+        "wakeZOrderObservationScope", "wakeSettledZOrder", "wakeSettledMinimized",
+        "wakeForegroundPreserved", "wakeCursorPreserved", "wakeError",
         "wakeTargetIdentityScope", "wakeTargetIdentityPhase", "wakeTargetIdentityMatched",
         "postWakeWindowIdentityVerified", "wakeCapturePolicy", "wakeCaptureAdmitted",
         "ownedWakeDesktopChecks",
@@ -1962,6 +1963,7 @@ mod tests {
                 "visualChangeObserved": null, "verified": true, "pngBase64": "worker-only",
             }).as_object().unwrap().clone();
             native.extend(json!({
+                "wakeSettledMinimized": false,
                 "wakeCapturePolicy": "owned_non_input_desktop", "wakeCaptureAdmitted": true,
                 "ownedWakeDesktopChecks": {
                     "beforeWake": {"checkPassed":true,"desktopIsInput":false},
@@ -2001,7 +2003,7 @@ mod tests {
                 "printWindowResampled", "wgcError", "wgcRuntimeLifetime", "wgcCleanup", "wgcCleanupFailed", "wgcFrameTiming",
                 "printWindowWorker",
                 "degradedReason", "intrusiveFallbackRequired", "windowStateChanged",
-                "minimizedWakeApplied", "visualChangeObserved", "wakeSettledZOrder",
+                "minimizedWakeApplied", "visualChangeObserved", "wakeSettledZOrder", "wakeSettledMinimized",
                 "wakeCapturePolicy", "wakeCaptureAdmitted", "ownedWakeDesktopChecks",
             ] {
                 assert_eq!(data.get(key), native.get(key), "{key}: {code:?}");
@@ -2311,6 +2313,7 @@ mod tests {
             for data in [&failed.payload, &last] {
                 assert_eq!(data["wakeZOrderBoundary"], "absolute_bottom");
                 assert_eq!(data["wakeSettledZOrder"]["atBottom"], json!(bottom));
+                assert_eq!(data["wakeSettledMinimized"], minimized);
                 assert_eq!(data["minimizedWakeApplied"], true);
                 assert_eq!(data["windowStateChanged"], !minimized);
                 assert_eq!(data["captureAttempted"], false);
