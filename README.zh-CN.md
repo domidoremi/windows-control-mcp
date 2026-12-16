@@ -229,6 +229,8 @@ OCR 通过 `ocrRecognitionAttempted` 标明是否调用 `RecognizeAsync`，通�
 
 进程会保留经过路径校验的系统 OCR 模块，直到进程退出。每次调用单独关闭位图和数据写入器。若宽或高超过 `ocrMaxImageDimension`，OCR 在像素转换前返回 `ocr_image_dimension_exceeded` 和实际尺寸 `ocrImageDimensions`，不自动缩放或裁剪。
 
+OCR 单词框对原生浮点矩形向外取整：左、上边缘向下取整，右、下边缘向上取整，再计算宽高。行框包围各单词框。`frameBounds` 使用帧像素；`bounds` 加上捕获原点，使用屏幕像素。这些边界不验证输入操作的结果。
+
 OCR 按匹配程度排列候选，`query.occurrence` 从 `0` 开始，默认选择第一项。同一位置的词与内容、边界相同的单词行只计一次，范围更大的整行可独立匹配。`text_absent` 检查指定序号。即使 `matchCount=1`，第二项（`occurrence=1`）也已缺失。检查全部候选均未匹配时使用 `0`。
 
 `target.resolve` 找到文字或模板时，`data` 和 `evidence` 都返回解析与截图路由，以及 `dispatched=false`、`visualChangeObserved=null` 和 `verified=false`。若缺少目标 ID，返回 `visual_target_id_missing`，不缓存目标。

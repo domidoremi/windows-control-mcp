@@ -229,6 +229,8 @@ OCR の `ocrRecognitionAttempted` は `RecognizeAsync` の呼び出し、`ocrRec
 
 パスを確認したシステム OCR モジュールはプロセス終了まで保持します。ビットマップとデータライターは呼び出しごとに閉じます。幅または高さが `ocrMaxImageDimension` を超えると、画素変換前に `ocr_image_dimension_exceeded` と実寸 `ocrImageDimensions` を返します。自動縮小や切り抜きは行いません。
 
+OCR の単語範囲は元の小数矩形を外側に丸めます。左・上の端を切り下げ、右・下の端を切り上げてから幅と高さを求めます。行範囲は各単語範囲を囲みます。`frameBounds` はフレーム画素、`bounds` はキャプチャ原点を加えた画面画素です。この範囲は入力操作の結果を検証しません。
+
 OCR は候補を一致度順に並べ、`query.occurrence` で選択します。既定値 `0` は先頭です。単語と、その単語だけを含む同じ文字列・同じ範囲の行は 1 件として数えます。より広い行は別の候補になります。`text_absent` は指定した順位を調べます。`matchCount=1` でも 2 件目（`occurrence=1`）は存在しません。一致が 0 件であることを確認する場合は `0` を指定します。
 
 `target.resolve` が文字または画像を見つけると、`data` と `evidence` に検索・キャプチャ経路、`dispatched=false`、`visualChangeObserved=null`、`verified=false` を返します。対象 ID がない場合は `visual_target_id_missing` を返し、対象を保存しません。

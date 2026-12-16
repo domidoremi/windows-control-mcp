@@ -229,6 +229,8 @@ For OCR, `ocrRecognitionAttempted` records a call to `RecognizeAsync`, `ocrRecog
 
 Windows keeps the validated system OCR DLL loaded until process exit. Each call closes its own bitmap and data writer. If either side exceeds `ocrMaxImageDimension`, OCR reports `ocr_image_dimension_exceeded` and `ocrImageDimensions` before pixel conversion. No resizing or cropping is applied.
 
+OCR word bounds round the native fractional rectangle outward: left/top down, right/bottom up, then derive width/height. Line bounds enclose the word boxes. `frameBounds` uses frame pixels; `bounds` adds the capture origin to give screen pixels. These bounds do not verify an input action.
+
 OCR ranks matching candidates and selects `query.occurrence` (default `0`, the first result). A word and an identical single-word line at the same position count once. A wider line can match separately. For `text_absent`, a missing second candidate (`occurrence=1`) can satisfy the condition even if `matchCount=1`. Use `0` to check for no matches.
 
 When `target.resolve` finds an OCR or image target, `data` and `evidence` report the resolver and capture routes, `dispatched=false`, `visualChangeObserved=null` and `verified=false`. A missing target ID prevents caching and returns `visual_target_id_missing`.
