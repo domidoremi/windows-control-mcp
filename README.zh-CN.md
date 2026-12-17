@@ -23,7 +23,7 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
 ```
 
-最后一条命令输出可执行文件路径。下方 `C:\src` 为通用示例，须替换为该输出。服务不需要 HTTP 监听。
+最后一条命令输出可执行文件路径。下方示例路径须替换为该输出。服务不需要 HTTP 监听。
 
 ## MCP 配置
 
@@ -31,7 +31,7 @@ Codex 使用 `config.toml`：
 
 ```toml
 [mcp_servers.windows-control-mcp]
-command = 'C:\src\windows-control-mcp\native\rust\target\debug\windows-control-mcp-native.exe'
+command = 'C:\path\to\windows-control-mcp\native\rust\target\debug\windows-control-mcp-native.exe'
 args = []
 env = { WINDOWS_CONTROL_MCP_PROFILE = "manual" }
 ```
@@ -42,7 +42,7 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 {
   "mcpServers": {
     "windows-control-mcp": {
-      "command": "C:\\src\\windows-control-mcp\\native\\rust\\target\\debug\\windows-control-mcp-native.exe",
+      "command": "C:\\path\\to\\windows-control-mcp\\native\\rust\\target\\debug\\windows-control-mcp-native.exe",
       "args": [],
       "env": { "WINDOWS_CONTROL_MCP_PROFILE": "manual" }
     }
@@ -90,8 +90,3 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 - 系统输入需要明确授权的 `intrusive` 路径。失败不得自动触发升级或动作重放。
 - `window.isolation` 检查或更改虚拟桌面归属。显式 `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1` 启用 `isolation.session`，在独立的非输入桌面提供有限捕获与 UIA 操作。
 - 虚拟桌面归属和隔离执行不是安全边界。隔离系统输入与消息回退不可用。使用结束后须停止观察会话并关闭自有隔离会话。
-
-## 参考
-
-- [工具定义、默认值与限制](./native/rust/crates/wcm-core/src/catalog.rs)
-- [历史更新](./CHANGELOG.md)

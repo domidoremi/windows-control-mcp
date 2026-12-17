@@ -23,7 +23,7 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
 ```
 
-The final command prints the executable path. Replace the generic `C:\src` path below with that output. The server requires no HTTP service.
+The final command prints the executable path. Replace the example path below with that output. The server requires no HTTP service.
 
 ## MCP configuration
 
@@ -31,7 +31,7 @@ Codex uses `config.toml`:
 
 ```toml
 [mcp_servers.windows-control-mcp]
-command = 'C:\src\windows-control-mcp\native\rust\target\debug\windows-control-mcp-native.exe'
+command = 'C:\path\to\windows-control-mcp\native\rust\target\debug\windows-control-mcp-native.exe'
 args = []
 env = { WINDOWS_CONTROL_MCP_PROFILE = "manual" }
 ```
@@ -42,7 +42,7 @@ Claude Desktop and other `mcpServers` JSON clients use:
 {
   "mcpServers": {
     "windows-control-mcp": {
-      "command": "C:\\src\\windows-control-mcp\\native\\rust\\target\\debug\\windows-control-mcp-native.exe",
+      "command": "C:\\path\\to\\windows-control-mcp\\native\\rust\\target\\debug\\windows-control-mcp-native.exe",
       "args": [],
       "env": { "WINDOWS_CONTROL_MCP_PROFILE": "manual" }
     }
@@ -90,8 +90,3 @@ A visual change alone does not verify an action; read the application's state ba
 - System input requires explicit authorization for the `intrusive` route. Failures must not trigger automatic escalation or action replay.
 - `window.isolation` inspects or changes virtual desktop placement. Explicit `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1` enables `isolation.session` for a separate non-input desktop with limited capture and UIA operations.
 - Virtual desktop placement and isolated execution are not security boundaries. Isolated system input and message fallback are unavailable. Stop observation sessions and close owned isolation sessions when finished.
-
-## Reference
-
-- [Tool definitions, defaults and limits](./native/rust/crates/wcm-core/src/catalog.rs)
-- [Change history](./CHANGELOG.md)
