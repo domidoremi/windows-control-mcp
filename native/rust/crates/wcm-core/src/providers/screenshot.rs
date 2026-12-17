@@ -122,9 +122,11 @@ pub(crate) fn copy_native_capture_evidence(
 
 #[cfg(windows)]
 mod imp {
-    use std::fs::{self, File};
+    use std::cell::RefCell;
+    use std::fs::{self, File, OpenOptions};
     use std::io::{BufWriter, Write};
-    use std::path::Path;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -133,6 +135,9 @@ mod imp {
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
         SelectObject,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
@@ -290,6 +295,7 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
     fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -297,6 +303,10 @@ mod imp {
         }
         let file = File::create(path)
             .map_err(|e| ProviderError::unavailable(format!("create PNG failed: {e}")))?;
+        write_rgba_png_to_file(file, width, height, rgba)
+    }
+
+    fn write_rgba_png_to_file(file: File, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
         let mut output = PngWriter { file, digest: Sha256::new() };
         let writer = BufWriter::new(&mut output);
         let mut encoder = png::Encoder::new(writer, width, height);
@@ -1190,6 +1200,8 @@ mod imp {
     struct FileCaptureOutput<'a> {
         path: &'a Path,
         target_matches: &'a dyn Fn() -> Option<bool>,
+        defer_commit: bool,
+        pending_path: RefCell<Option<PathBuf>>,
     }
 
     impl FileCaptureOutput<'_> {
@@ -1207,12 +1219,97 @@ mod imp {
 
         fn write(&self, width: u32, height: u32, rgba: &[u8]) -> Result<String, ProviderError> {
             self.check("before_output")?;
-            write_rgba_png(self.path, width, height, rgba).map_err(|mut error| {
+            self.discard_pending().map_err(|error| {
+                ProviderError::unavailable(format!("cleanup previous temporary PNG failed: {error}"))
+            })?;
+            let (path, file) = create_capture_temp(self.path).map_err(|mut error| {
                 error.payload.insert("captureStage".into(), json!("output_write"));
                 error.payload.insert("degradedReason".into(), json!("capture_output_write_failed"));
                 error
-            })
+            })?;
+            *self.pending_path.borrow_mut() = Some(path);
+            let digest = write_rgba_png_to_file(file, width, height, rgba).map_err(|mut error| {
+                if let Err(cleanup_error) = self.discard_pending() {
+                    error.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+                }
+                error.payload.insert("captureStage".into(), json!("output_write"));
+                error.payload.insert("degradedReason".into(), json!("capture_output_write_failed"));
+                error
+            })?;
+            if !self.defer_commit {
+                self.commit()?;
+            }
+            Ok(digest)
         }
+
+        fn staged_path(&self) -> Option<PathBuf> {
+            self.pending_path.borrow().clone()
+        }
+
+        fn commit(&self) -> Result<(), ProviderError> {
+            let Some(path) = self.staged_path() else { return Ok(()); };
+            let source: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let target: Vec<u16> = self.path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // Both paths share a directory. A failed same-volume replacement leaves the old target in place.
+            let replaced = unsafe {
+                MoveFileExW(
+                    windows::core::PCWSTR(source.as_ptr()),
+                    windows::core::PCWSTR(target.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if let Err(error) = replaced {
+                let cleanup_error = self.discard_pending().err();
+                let mut failure = ProviderError::unavailable(format!("replace capture output failed: {error}"));
+                failure.payload.insert("captureStage".into(), json!("output_commit"));
+                failure.payload.insert("captureOutputCompleted".into(), json!(true));
+                failure.payload.insert("captureOutputDelivered".into(), json!(false));
+                failure.payload.insert("degradedReason".into(), json!("capture_output_commit_failed"));
+                if let Some(cleanup_error) = cleanup_error {
+                    failure.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+                }
+                return Err(failure);
+            }
+            self.pending_path.borrow_mut().take();
+            Ok(())
+        }
+
+        fn discard_pending(&self) -> Result<(), std::io::Error> {
+            let Some(path) = self.staged_path() else { return Ok(()); };
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+            self.pending_path.borrow_mut().take();
+            Ok(())
+        }
+    }
+
+    impl Drop for FileCaptureOutput<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.pending_path.get_mut().take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    fn create_capture_temp(target: &Path) -> Result<(PathBuf, File), ProviderError> {
+        if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| ProviderError::unavailable(format!("create_dir_all failed: {e}")))?;
+        }
+        let parent = target.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let trace = crate::result::trace_id();
+        for attempt in 0..16 {
+            let path = parent.join(format!(".wcm-capture-{trace}.{attempt}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(ProviderError::unavailable(format!("create temporary PNG failed: {error}"))),
+            }
+        }
+        Err(ProviderError::unavailable("Could not allocate a unique temporary PNG path"))
     }
 
     fn capture_window_background(
@@ -1403,23 +1500,75 @@ mod imp {
         let output = FileCaptureOutput {
             path: output_path,
             target_matches: &|| visual_target_by_hash(window_handle_hash).map(|current| Some(current) == target),
+            defer_commit: true,
+            pending_path: RefCell::new(None),
         };
         let result = screenshot_capture_impl(window_handle_hash, target, &output, options, &mut wake);
-        let (result, minimized_after) = check_file_sample(result, minimized(), output.target_matches);
+        let (result, minimized_after) = check_file_sample(result, minimized(), &output);
         let observation = SessionSnapshot::capture().observation_since(before);
         finish_file_capture(result, options, minimized_before, minimized_after, observation, wake)
     }
 
     fn check_file_sample(
-        result: Result<JsonObject, ProviderError>, minimized: Option<bool>, matches: &dyn Fn() -> Option<bool>,
+        mut result: Result<JsonObject, ProviderError>, minimized: Option<bool>, output: &FileCaptureOutput<'_>,
     ) -> (Result<JsonObject, ProviderError>, Option<bool>) {
-        if minimized.is_none() || lost_frame_target(&result) {
+        let minimized_unavailable = minimized.is_none();
+        if minimized_unavailable || lost_frame_target(&result) {
+            let cleanup_error = output.discard_pending().err();
+            if minimized_unavailable {
+                let payload = match result {
+                    Ok(mut payload) => {
+                        payload.remove("pngSha256");
+                        payload
+                    }
+                    Err(mut error) => {
+                        error.payload.insert(
+                            "captureError".into(),
+                            json!({"code": error.code, "message": error.message}),
+                        );
+                        error.payload
+                    }
+                };
+                let mut error = frame_identity_error(payload, "after_capture", None);
+                if let Some(cleanup_error) = cleanup_error {
+                    error.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+                }
+                return (Err(error), None);
+            }
+            if let Some(cleanup_error) = cleanup_error
+                && let Err(error) = &mut result
+            {
+                error.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+            }
             return (result, None);
         }
-        let matched = matches();
+        let matched = (output.target_matches)();
         if matched == Some(true) {
-            return (result, minimized);
+            return match result {
+                Ok(mut payload) => match output.commit() {
+                    Ok(()) => (Ok(payload), minimized),
+                    Err(mut error) => {
+                        payload.remove("pngSha256");
+                        error.payload.extend(payload);
+                        error.payload.insert("ok".into(), json!(false));
+                        error.payload.insert("code".into(), json!(error.code));
+                        error.payload.insert("message".into(), json!(error.message));
+                        error.payload.insert("captureStage".into(), json!("output_commit"));
+                        error.payload.insert("captureOutputCompleted".into(), json!(true));
+                        error.payload.insert("captureOutputDelivered".into(), json!(false));
+                        error.payload.insert("degradedReason".into(), json!("capture_output_commit_failed"));
+                        (Err(error), minimized)
+                    }
+                },
+                Err(mut error) => {
+                    if let Err(cleanup_error) = output.discard_pending() {
+                        error.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+                    }
+                    (Err(error), minimized)
+                }
+            };
         }
+        let cleanup_error = output.discard_pending().err();
         let payload = match result {
             Ok(mut payload) => {
                 payload.remove("pngSha256");
@@ -1430,7 +1579,11 @@ mod imp {
                 error.payload
             }
         };
-        (Err(frame_identity_error(payload, "after_capture", matched)), None)
+        let mut error = frame_identity_error(payload, "after_capture", matched);
+        if let Some(cleanup_error) = cleanup_error {
+            error.payload.insert("captureTempCleanupError".into(), json!(cleanup_error.to_string()));
+        }
+        (Err(error), None)
     }
 
     fn finish_file_capture(
@@ -1688,7 +1841,8 @@ mod imp {
         if let Some(reason) = degraded_reason {
             capture_progress.insert("degradedReason".to_string(), json!(reason));
         }
-        let mut out = read_png_metadata(output.path, capture_progress)?;
+        let metadata_path = output.staged_path().unwrap_or_else(|| output.path.to_path_buf());
+        let mut out = read_png_metadata(&metadata_path, capture_progress)?;
         out.insert("ok".to_string(), json!(true));
         out.insert("provider".to_string(), json!("windows-rust"));
         out.insert("mode".to_string(), json!("rust-win32"));
@@ -1734,7 +1888,7 @@ mod imp {
         include!("screenshot_win32_tests.rs");
 
         fn stable_output(path: &Path) -> FileCaptureOutput<'_> {
-            FileCaptureOutput { path, target_matches: &|| Some(true) }
+            FileCaptureOutput { path, target_matches: &|| Some(true), defer_commit: false, pending_path: RefCell::new(None) }
         }
 
         // The observer runs only after real capture and its metadata have completed.

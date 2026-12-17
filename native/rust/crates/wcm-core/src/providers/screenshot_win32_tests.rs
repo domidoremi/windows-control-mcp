@@ -1617,7 +1617,9 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
     let bounds = normalize_capture_bounds(0, 0, 2, 2);
     let budget = FrameByteBudget::default();
     for matched in [Some(false), None] {
-        let output = FileCaptureOutput { path: &file.0, target_matches: &|| matched };
+        let output = FileCaptureOutput {
+            path: &file.0, target_matches: &|| matched, defer_commit: false, pending_path: RefCell::new(None),
+        };
         let early = capture_window_background(synthetic_target(), bounds, false, &output).err().unwrap();
         assert_eq!(early.payload["visualTargetIdentityPhase"], "before_capture");
         assert_eq!(early.payload["captureAttempted"], false);
@@ -1643,7 +1645,7 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
         let placeholder = write_placeholder_png(&output, &mut progress, "minimized_no_frame").unwrap_err();
         assert_eq!(placeholder.payload["pngPlaceholderReason"], "minimized_no_frame");
         for (error, route) in [(wgc, "wgc-d3d11"), (print, "print-window"), (placeholder, "none")] {
-            let (result, state) = check_file_sample(Err(error), Some(false), &|| unreachable!());
+            let (result, state) = check_file_sample(Err(error), Some(false), &output);
             let error = result.unwrap_err();
             assert_eq!(state, None);
             assert_eq!(error.code, "target_not_found");
@@ -1666,14 +1668,24 @@ fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
         "route":"wgc-d3d11", "captureOutputCompleted":true, "captureOutputDelivered":true,
         "path":"controlled.png", "captureReliable":true, "backgroundSafe":true, "pngSha256":"internal",
     }).as_object().unwrap().clone();
-    let (ok, state) = check_file_sample(Ok(captured.clone()), Some(false), &|| Some(true));
+    let always_matches = || Some(true);
+    let output = FileCaptureOutput {
+        path: Path::new("controlled.png"), target_matches: &always_matches, defer_commit: true,
+        pending_path: RefCell::new(None),
+    };
+    let (ok, state) = check_file_sample(Ok(captured.clone()), Some(false), &output);
     assert_eq!(ok.unwrap(), captured);
     assert_eq!(state, Some(false));
     for failed in [false, true] {
         let sample = if failed {
             Err(capture_preflight_error("window_geometry_unavailable", "no bounds"))
         } else { Ok(captured.clone()) };
-        let (result, state) = check_file_sample(sample, Some(false), &|| Some(false));
+        let never_matches = || Some(false);
+        let output = FileCaptureOutput {
+            path: Path::new("controlled.png"), target_matches: &never_matches, defer_commit: true,
+            pending_path: RefCell::new(None),
+        };
+        let (result, state) = check_file_sample(sample, Some(false), &output);
         let receipt = finish_file_capture(
             result, CaptureOptions { minimized_strategy: MinimizedStrategy::BackgroundWake, capture_cursor: false },
             Some(true), state, SessionObservation { foreground_preserved: Some(true), cursor_preserved: None },
@@ -1698,6 +1710,143 @@ fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
             assert_eq!(receipt["captureOutputCompleted"], true);
         }
     }
+}
+
+#[test]
+fn deferred_file_output_preserves_original_until_final_identity_check() {
+    use std::cell::Cell;
+
+    let file = deferred_output_fixture("wcm-deferred-output");
+    fs::write(&file.0, b"original").unwrap();
+    let matched = Cell::new(Some(true));
+    let matches = || matched.get();
+    let output = FileCaptureOutput {
+        path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
+    };
+
+    let digest = output.write(2, 2, &[255; 16]).unwrap();
+    let staged = output.staged_path().unwrap();
+    assert_ne!(staged, file.0);
+    assert!(staged.exists());
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    let mut receipt = JsonObject::new();
+    receipt.insert("pngSha256".into(), json!(digest));
+    let (failed, state) = {
+        matched.set(Some(false));
+        check_file_sample(Ok(receipt), Some(false), &output)
+    };
+    assert!(failed.is_err());
+    assert_eq!(state, None);
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    assert!(!staged.exists());
+}
+
+#[test]
+fn deferred_file_output_rejects_unavailable_final_minimized_state() {
+    let file = deferred_output_fixture("wcm-deferred-minimized-unavailable");
+    fs::write(&file.0, b"original").unwrap();
+    let matches = || Some(true);
+    let output = FileCaptureOutput {
+        path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
+    };
+
+    let digest = output.write(2, 2, &[255; 16]).unwrap();
+    let staged = output.staged_path().unwrap();
+    let mut receipt = JsonObject::new();
+    receipt.insert("captureOutputCompleted".into(), json!(true));
+    receipt.insert("captureOutputDelivered".into(), json!(true));
+    receipt.insert("pngSha256".into(), json!(digest));
+    let (result, state) = check_file_sample(Ok(receipt), None, &output);
+    let error = result.unwrap_err();
+
+    assert_eq!(state, None);
+    assert_eq!(error.code, "target_not_found");
+    assert_eq!(error.payload["visualTargetIdentityMatched"], json!(null));
+    assert_eq!(error.payload["visualTargetIdentityPhase"], "after_capture");
+    assert_eq!(error.payload["degradedReason"], "visual_target_identity_unavailable");
+    assert_eq!(error.payload["captureOutputDelivered"], false);
+    assert!(!error.payload.contains_key("pngSha256"));
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    assert!(!staged.exists());
+}
+
+#[test]
+fn deferred_file_output_replaces_target_only_after_final_identity_check() {
+    let file = deferred_output_fixture("wcm-deferred-commit");
+    fs::write(&file.0, b"original").unwrap();
+    let matches = || Some(true);
+    let output = FileCaptureOutput {
+        path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
+    };
+
+    let digest = output.write(2, 2, &[255; 16]).unwrap();
+    let staged = output.staged_path().unwrap();
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    let mut receipt = JsonObject::new();
+    receipt.insert("pngSha256".into(), json!(digest));
+    let (saved, state) = check_file_sample(Ok(receipt), Some(false), &output);
+
+    assert!(saved.is_ok());
+    assert_eq!(state, Some(false));
+    assert_eq!(&fs::read(&file.0).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(!staged.exists());
+}
+
+#[test]
+fn deferred_file_output_preserves_target_when_metadata_or_encoding_fails() {
+    let file = deferred_output_fixture("wcm-deferred-failure");
+    fs::write(&file.0, b"original").unwrap();
+    let matches = || Some(true);
+    let output = FileCaptureOutput {
+        path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
+    };
+
+    assert!(output.write(2, 2, &[255; 4]).is_err());
+    assert!(output.staged_path().is_none());
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+
+    output.write(2, 2, &[255; 16]).unwrap();
+    let staged = output.staged_path().unwrap();
+    fs::remove_file(&staged).unwrap();
+    let metadata_error = read_png_metadata(&staged, JsonObject::new()).unwrap_err();
+    let (result, _) = check_file_sample(Err(metadata_error), Some(false), &output);
+    assert!(result.is_err());
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    assert!(!staged.exists());
+}
+
+#[test]
+fn deferred_file_output_preserves_locked_target_when_commit_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let file = deferred_output_fixture("wcm-deferred-locked");
+    fs::write(&file.0, b"original").unwrap();
+    let matches = || Some(true);
+    let output = FileCaptureOutput {
+        path: &file.0, target_matches: &matches, defer_commit: true, pending_path: RefCell::new(None),
+    };
+    let digest = output.write(2, 2, &[255; 16]).unwrap();
+    let staged = output.staged_path().unwrap();
+    let locked = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&file.0).unwrap();
+    let receipt = json!({
+        "ok":true, "captureOutputCompleted":true, "captureOutputDelivered":true, "pngSha256":digest,
+    }).as_object().unwrap().clone();
+    let (result, state) = check_file_sample(Ok(receipt), Some(false), &output);
+    let error = result.unwrap_err();
+    assert_eq!(state, Some(false));
+    assert_eq!(error.payload["ok"], false);
+    assert_eq!(error.payload["captureStage"], "output_commit");
+    assert_eq!(error.payload["captureOutputDelivered"], false);
+    assert!(!error.payload.contains_key("pngSha256"));
+    assert_eq!(fs::read(&file.0).unwrap(), b"original");
+    assert!(!staged.exists());
+    drop(locked);
+}
+
+fn deferred_output_fixture(prefix: &str) -> PrintFixturePng {
+    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    PrintFixturePng(target_dir.join(format!("{prefix}-{}.png", crate::result::trace_id())))
 }
 
 #[test]
