@@ -2,43 +2,41 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.243](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.244](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
-## Platform and capability boundary
+## Capability boundary
 
-- Native execution requires Windows 10 or 11. Windows virtual desktop placement uses Windows 11 APIs.
+- Native execution requires Windows 10 or 11; virtual desktop placement uses Windows 11 APIs.
 - Covered-window capture, semantic actions and compatible background messages require validation for each application, version and action.
 - Arbitrary applications and foreground-equivalent interaction while a window remains minimized are not guaranteed.
 
-## Build from source
+## Build and configure
 
 Requires Git, a Rust 2024 toolchain with Cargo, MSVC build tools and a stdio MCP client. Run in PowerShell:
 
-```powershell
-git clone --branch v0.10.243 https://github.com/domidoremi/windows-control-mcp.git
+~~~powershell
+git clone --branch v0.10.244 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
-```
+~~~
 
-The final command prints the executable path. Replace the example path below with that output. The server requires no HTTP service.
+Use the printed executable path in the client configuration. The server does not require an HTTP service.
 
-## MCP configuration
+Codex (config.toml):
 
-Codex uses `config.toml`:
-
-```toml
+~~~toml
 [mcp_servers.windows-control-mcp]
 command = 'C:\path\to\windows-control-mcp\native\rust\target\debug\windows-control-mcp-native.exe'
 args = []
 env = { WINDOWS_CONTROL_MCP_PROFILE = "manual" }
-```
+~~~
 
-Claude Desktop and other `mcpServers` JSON clients use:
+Claude Desktop and other mcpServers clients use the same executable path in JSON:
 
-```json
+~~~json
 {
   "mcpServers": {
     "windows-control-mcp": {
@@ -48,45 +46,25 @@ Claude Desktop and other `mcpServers` JSON clients use:
     }
   }
 }
-```
+~~~
 
-Restart the client after changing its configuration. JSON paths must escape backslashes.
+Restart the client after configuration changes.
 
-## First window capture
+## Capture and observe
 
-1. Call `window.list` with `{"evidenceLevel":"standard"}` and select the target's `windowHandleHash`. Resolve it again if the application recreates the window.
-2. Call `screenshot.capture` with the selected hash:
-
-```json
-{
-  "windowHandleHash": "WINDOW_HASH",
-  "minimizedStrategy": "report_only",
-  "captureCursor": false,
-  "includePixels": false,
-  "evidenceLevel": "standard"
-}
-```
-
-Check `ok`, `error` and frame reliability before using the capture. Window titles, screenshots and recognized text can contain private data.
-
-## Capability routes
+1. Call window.list with {"evidenceLevel":"standard"} and keep the target windowHandleHash. Resolve it again if the application recreates the window.
+2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result.
 
 | Task | Route and default behavior |
 | --- | --- |
-| Capture a covered window | `screenshot.capture` uses WGC/D3D11, with app-dependent `PrintWindow` in a separate worker as fallback. It does not substitute the active window or a screen region. |
-| Handle a minimized window | `report_only` leaves it minimized. Explicit `background_wake` attempts restoration without activation and lowering in Z order; inspect restore, capture and session observations separately. |
-| Operate a native control | `target.resolve` with UIA, then `action.interact` in `auto` or `semantic`. Unsupported semantic actions do not automatically fall back to window messages or system input. |
-| Send compatible background input | Explicit `executionMode="background"` uses Win32 messages for tested app/action combinations. Message acceptance does not verify application completion. |
-| Operate a browser page | DOM targets use a configured loopback CDP endpoint. Check page identity and read back the expected page state. |
-| Locate visual content | WinRT OCR and PNG template matching resolve targets from captured frames; capture freshness and application redraw require separate evaluation. |
-| Observe changes | `observe.waitFor` checks conditions. Incremental sessions use `observe.start`, `observe.snapshot`, `observe.events` and `observe.stop`. |
+| Covered or minimized capture | screenshot.capture uses WGC/D3D11 and an app-dependent PrintWindow worker fallback. report_only keeps a minimized window minimized; explicit background_wake reports restore, capture and session observations separately. |
+| Native, browser or compatible background interaction | UIA targets use target.resolve and action.interact; unsupported semantic actions do not switch routes automatically. Browser targets use a configured loopback CDP endpoint. executionMode="background" is limited to tested app/action combinations, and message acceptance does not verify completion. |
+| Visual lookup and change observation | WinRT OCR and PNG templates use captured frames. observe.waitFor checks a condition; incremental sessions use observe.start, observe.snapshot, observe.events and observe.stop. |
 
-A visual change alone does not verify an action; read the application's state back. Tool arguments, provider gates and failure behavior are defined in the [catalog](./native/rust/crates/wcm-core/src/catalog.rs).
+The active window or a screen region is never substituted for a requested target. Read application state back after an action; a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
 
-## Permissions and isolation
+## Runtime controls
 
-- `WINDOWS_CONTROL_MCP_PROFILE` defaults to `manual`. `capabilities.list` with `includeHidden=true` reports additional groups and gates.
-- DOM uses `WINDOWS_CONTROL_MCP_DOM_CDP_URL` for its loopback endpoint; optional `dom.find` also requires its catalog gate.
-- System input requires explicit authorization for the `intrusive` route. Failures must not trigger automatic escalation or action replay.
-- `window.isolation` inspects or changes virtual desktop placement. Explicit `WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1` enables `isolation.session` for a separate non-input desktop with limited capture and UIA operations.
-- Virtual desktop placement and isolated execution are not security boundaries. Isolated system input and message fallback are unavailable. Stop observation sessions and close owned isolation sessions when finished.
+- WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
+- Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
+- window.isolation manages virtual desktop placement. WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 enables limited capture and UIA work on a separate non-input desktop. This is not a security boundary; stop observation sessions and close owned isolation sessions when finished.
