@@ -398,10 +398,25 @@ mod imp {
                 }
             })();
             if let Err(error) = initialized {
+                // Cleanup can restore the foreground and destroy the discovered window.
+                // Retain the failed startup's identity and read result before it runs.
+                let state_before_cleanup = owned.read_state();
+                let startup_failure = json!({
+                    "pid": owned.pid, "processCreationTime100ns": owned.created,
+                    "discoveredWindowHandleHash": (!owned.window.0.is_null())
+                        .then(|| wcm_core::providers::hash_handle(owned.window_handle())),
+                    "discoveredWindowThreadId": (owned.thread != 0).then_some(owned.thread),
+                    "applicationPath": owned.application_path, "fileVersion": owned.file_version,
+                    "startupObservations": owned.startup_observations,
+                    "nativeStateBeforeCleanup": state_before_cleanup,
+                    "sessionBeforeCleanup": session_snapshot(),
+                    "observationScope": "owned_charmap_startup_before_cleanup",
+                });
                 let cleanup = owned.finish();
                 return Err(format!(
                     "{error}; owned spawn cleanup: {}",
-                    json!({"result": cleanup, "sessionBefore": before, "sessionAfter": session_snapshot()})
+                    json!({"startupFailureObservation": startup_failure,
+                        "result": cleanup, "sessionBefore": before, "sessionAfter": session_snapshot()})
                 ));
             }
             Ok(owned)
