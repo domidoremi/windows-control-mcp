@@ -79,7 +79,7 @@ mod windows_test {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, COLOR_WINDOW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-        GdiFlush, GetSysColorBrush, GetUpdateRect, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
+        GdiFlush, GdiGetBatchLimit, GdiSetBatchLimit, GetSysColorBrush, GetUpdateRect, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
         RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     };
     use windows::Win32::System::StationsAndDesktops::{
@@ -88,6 +88,7 @@ mod windows_test {
         HDESK, OpenDesktopW, UOI_IO,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         DPI_AWARENESS_CONTEXT_UNAWARE,
@@ -101,7 +102,7 @@ mod windows_test {
         SMTO_BLOCK, SW_MINIMIZE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
         TranslateMessage, WINDOW_STYLE, WM_COMMAND, WM_GETTEXT,
-        WM_APP, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_WINDOWPOSCHANGING, WINDOWINFO, WINDOWPOS, WNDCLASSW, WS_BORDER,
+        WM_APP, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_WINDOWPOSCHANGING, WINDOWINFO, WINDOWPOS, WNDCLASSW, WS_BORDER,
         WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
     };
     use windows::core::{BOOL, PCWSTR};
@@ -126,6 +127,8 @@ mod windows_test {
     struct FixturePaintProgress {
         // WM_PAINT, WM_PRINT, WM_PRINTCLIENT; callback entries and returns.
         callbacks: [[usize; 2]; 3],
+        label_callbacks: [[usize; 2]; 3],
+        original_gdi_batch_limit: u32,
         explicit_flush_attempts: usize,
         explicit_flush_acknowledgements: usize,
     }
@@ -674,7 +677,7 @@ mod windows_test {
                     "before":before,"after":after,
                 }))
         }).flatten();
-        json!({
+        let mut record = json!({
             "beforeHash":before["data"]["workerResult"]["frameHash"],
             "afterHash":after["data"]["workerResult"]["frameHash"],
             "beforeDecodedDimensions":{"width":before_frame.width,"height":before_frame.height},
@@ -692,7 +695,18 @@ mod windows_test {
             "beforeCapture":capture_observation(&before["data"]),"afterCapture":capture_observation(&after["data"]),
             "comparisonScope":"same-ipc-capture-original-png",
             "strictSessionAcceptancePerformed":false,"realApplicationAcceptancePerformed":false,
-        })
+        });
+        if dimensions_changed || raw_pixels_changed {
+            let before_png = before["data"]["workerResult"]["pngBase64"].as_str();
+            let after_png = after["data"]["workerResult"]["pngBase64"].as_str();
+            record["originalPngFrames"] = json!({
+                "retained":before_png.is_some() && after_png.is_some(),
+                "beforePngBase64":before_png,"afterPngBase64":after_png,
+                "observationScope":"original_ipc_pngs_used_for_this_comparison",
+                "captureReplayAttempted":false,
+            });
+        }
+        record
     }
 
     #[derive(Clone, Copy, Default)]
@@ -1030,6 +1044,7 @@ mod windows_test {
         assert_eq!(unchanged["changedPixels"], json!(0));
         assert_eq!(unchanged["alphaChangedPixels"], json!(0));
         assert_eq!(unchanged["firstChangedPixel"], Value::Null);
+        assert!(unchanged.get("originalPngFrames").is_none());
         assert_eq!(unchanged["beforeCapture"]["workerForegroundPreserved"], Value::Null);
         assert_eq!(unchanged["beforeCapture"]["workerBackgroundSafe"], json!(false));
         assert_eq!(unchanged["afterCapture"]["providerVerified"], json!(false));
@@ -1066,6 +1081,31 @@ mod windows_test {
         assert_eq!(rgb_change["firstChangedPixel"]["y"], json!(0));
         assert_eq!(rgb_change["reportedFrameChangeObserved"], json!(false));
         assert_eq!(rgb_change["beforeHash"], rgb_change["afterHash"]);
+        assert_eq!(rgb_change["originalPngFrames"]["retained"], false);
+
+        let encode = |frame: &DecodedRgba| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header().unwrap().write_image_data(&frame.rgba).unwrap();
+            }
+            STANDARD.encode(bytes)
+        };
+        let mut before_result = result.clone();
+        let mut after_result = result.clone();
+        before_result["data"]["workerResult"]["pngBase64"] = json!(encode(&before));
+        after_result["data"]["workerResult"]["pngBase64"] = json!(encode(&rgb));
+        let retained = capture_frame_comparison(&before_result, &before, &after_result, &rgb);
+        assert_eq!(retained["originalPngFrames"]["retained"], true);
+        for (key, expected) in [("beforePngBase64", &before), ("afterPngBase64", &rgb)] {
+            let bytes = STANDARD.decode(retained["originalPngFrames"][key].as_str().unwrap()).unwrap();
+            let decoded = wcm_core::providers::vision::decode_png_bytes(&bytes).unwrap();
+            assert_eq!((decoded.width, decoded.height), (expected.width, expected.height));
+            assert_eq!(decoded.rgba, expected.rgba);
+        }
+        assert_eq!(retained["afterCapture"]["providerVerified"], false);
 
         let alpha = DecodedRgba {
             width: 2, height: 1, rgba: vec![0, 255, 0, 127, 0, 255, 0, 255],
@@ -1085,7 +1125,8 @@ mod windows_test {
         assert_eq!(size_change["alphaChangedPixels"], Value::Null);
         assert_eq!(size_change["firstChangedPixel"], Value::Null);
         println!("owned-frame-comparison-fixture={}", json!({
-            "ok":true,"caseCount":4,"comparisonScope":"synthetic-decoded-frames",
+            "ok":true,"caseCount":5,"originalPngRetentionVerified":true,
+            "comparisonScope":"synthetic-decoded-frames",
             "nativeCapturePerformed":false,"realApplicationAcceptancePerformed":false,
             "strictSessionAcceptancePerformed":false,
         }));
@@ -1585,11 +1626,17 @@ mod windows_test {
         }
 
         fn paint_progress_after_pair(&self, parent: HWND, expected_pid: u32) -> Value {
+            self.paint_progress_snapshot(
+                parent, expected_pid, "sequential_owner_requests_after_both_original_ipc_frames",
+            )
+        }
+
+        fn paint_progress_snapshot(&self, parent: HWND, expected_pid: u32, scope: &str) -> Value {
             let mut pid = 0;
             let owner_thread = unsafe { GetWindowThreadProcessId(parent, Some(&mut pid)) };
             assert_ne!(owner_thread, 0);
             assert_eq!(pid, expected_pid, "Paint observations must stay in the owned fixture.");
-            let reads: Vec<_> = (1..=9)
+            let reads: Vec<_> = (1..=17)
                 .map(|selector| read_message(
                     parent, READ_PAINT_PROGRESS_MESSAGE, WPARAM(selector), LPARAM(0),
                 ))
@@ -1607,14 +1654,20 @@ mod windows_test {
                 "updateRegionNonempty":unsafe { GetUpdateRect(hwnd, None, false) }.as_bool(),
             })).collect();
             json!({
-                "observationScope":"sequential_owner_requests_after_both_original_ipc_frames",
-                "callbackCountScope":"fixture_parent_callbacks_not_print_window_api_calls",
+                "observationScope":scope,
+                "callbackCountScope":"fixture_parent_and_label_callbacks_not_print_window_api_calls",
                 "ownerProcessId":pid,"ownerThreadId":owner_thread,
                 "observingProcessId":std::process::id(),
                 "observingThreadId":unsafe { GetCurrentThreadId() },
                 "paintCallbackEntries":reads[0],"paintCallbackReturns":reads[1],
                 "printCallbackEntries":reads[2],"printCallbackReturns":reads[3],
                 "printClientCallbackEntries":reads[4],"printClientCallbackReturns":reads[5],
+                "labelPaintCallbackEntries":reads[9],"labelPaintCallbackReturns":reads[10],
+                "labelPrintCallbackEntries":reads[11],"labelPrintCallbackReturns":reads[12],
+                "labelPrintClientCallbackEntries":reads[13],"labelPrintClientCallbackReturns":reads[14],
+                "ownerGdiBatchLimit":reads[15],
+                "ownerOriginalGdiBatchLimit":reads[16],
+                "ownerGdiBatchPolicyScope":"fixture_drawing_thread_only_not_capture_thread_or_arbitrary_apps",
                 "explicitOwnerGdiFlushAttempts":reads[7],
                 "explicitOwnerGdiFlushAcknowledgements":reads[8],
                 "explicitOwnerGdiFlushScope":"cooperative_prepare_frame_callback",
@@ -1736,7 +1789,11 @@ mod windows_test {
     }
 
     fn start_owned_fixture() -> OwnedFixture {
-        start_owned_fixture_with_args(&["--owned-control-fixture"])
+        let mut args = vec!["--owned-control-fixture"];
+        if std::env::args().any(|arg| arg == "--batched-fixture-draws") {
+            args.push("--batched-fixture-draws");
+        }
+        start_owned_fixture_with_args(&args)
     }
 
     fn start_owned_worker() -> (Runtime, Value, Value, String) {
@@ -2951,12 +3008,19 @@ mod windows_test {
         desktop.prepare_frame(hwnd);
         let preflight_started = Instant::now();
         let preflight_before = SessionEndpoint::capture();
+        let selection_label_before = desktop.text(hwnd, fixture_pid, LIST_LABEL_ID);
+        let selection_paint_before = desktop.paint_progress_snapshot(
+            hwnd, fixture_pid, "sequential_owner_requests_before_first_original_ipc_frame",
+        );
         let selection_frame = good(
             &runtime,
             json!({"action":"capture","sessionId":id,"windowHandleHash":hash,"includePixels":true}),
         );
         assert_eq!(selection_frame["data"]["visualChangeObserved"], json!(true));
         let selection_geometry = desktop.frame_geometry(hwnd, fixture_pid);
+        let selection_paint_after_first = desktop.paint_progress_snapshot(
+            hwnd, fixture_pid, "sequential_owner_requests_after_first_original_ipc_frame",
+        );
         // Keep the first frame. A mismatch here predates the missing-item search.
         let selection_baseline = good(
             &runtime,
@@ -2981,6 +3045,10 @@ mod windows_test {
         selection_preflight["selectionStateBefore"] = json!(selection_after);
         selection_preflight["selectionStateAfter"] = json!(baseline_state);
         selection_preflight["missingSelectionAttempted"] = json!(false);
+        selection_preflight["labelTextBefore"] = json!(selection_label_before);
+        selection_preflight["labelTextAfter"] = json!(desktop.text(hwnd, fixture_pid, LIST_LABEL_ID));
+        selection_preflight["fixturePaintBeforePair"] = selection_paint_before;
+        selection_preflight["fixturePaintAfterFirstCapture"] = selection_paint_after_first;
         selection_preflight["fixturePaintAfterPair"] = desktop.paint_progress_after_pair(hwnd, fixture_pid);
         println!("owned-selection-preflight-frame-comparison={selection_preflight}");
         assert_eq!(baseline_state, selection_after);
@@ -3165,32 +3233,16 @@ mod windows_test {
         let failed_semantic_geometry = desktop.frame_geometry(hwnd, fixture_pid);
         let read_only_baseline_pixels = decode_frame(&read_only_baseline);
         let failed_semantic_pixels = decode_frame(&failed_semantic_stable);
-        assert_eq!(
-            (read_only_baseline_pixels.width, read_only_baseline_pixels.height),
-            (failed_semantic_pixels.width, failed_semantic_pixels.height),
-            "Owned read-only rejection must not resize its fixture frame.",
-        );
-        let frame_comparison = capture_frame_comparison(
+        let mut read_only_frame_comparison = capture_frame_comparison(
             &read_only_baseline, &read_only_baseline_pixels,
             &failed_semantic_stable, &failed_semantic_pixels,
         );
         let read_only_scroll_after = desktop.list_state(hwnd, fixture_pid);
-        let read_only_frame_comparison = json!({
-            "beforeHash":read_only_baseline["data"]["workerResult"]["frameHash"],
-            "afterHash":failed_semantic_stable["data"]["workerResult"]["frameHash"],
+        let read_only_details = json!({
             "beforeRoute":read_only_baseline["data"]["captureRoute"],
             "afterRoute":failed_semantic_stable["data"]["captureRoute"],
             "decodedDimensions":{"width":read_only_baseline_pixels.width,"height":read_only_baseline_pixels.height},
             "decodedRgbaByteCount":read_only_baseline_pixels.rgba.len(),
-            "rawPixelsChanged":read_only_baseline_pixels.rgba != failed_semantic_pixels.rgba,
-            "rgbChannelThreshold":1,
-            "changedPixels":frame_comparison["changedPixels"],
-            "changedBounds":frame_comparison["changedBounds"],
-            "meanAbsoluteChannelDifference":frame_comparison["meanAbsoluteChannelDifference"],
-            "alphaChangedPixels":frame_comparison["alphaChangedPixels"],
-            "firstChangedPixel":frame_comparison["firstChangedPixel"],
-            "beforeCapture":frame_comparison["beforeCapture"],
-            "afterCapture":frame_comparison["afterCapture"],
             "fixtureRegions":fixture_region_comparison(
                 &read_only_baseline, &read_only_baseline_pixels, read_only_baseline_geometry,
                 &failed_semantic_stable, &failed_semantic_pixels, failed_semantic_geometry,
@@ -3203,7 +3255,15 @@ mod windows_test {
             "strictSessionAcceptancePerformed":false,
             "realApplicationAcceptancePerformed":false,
         });
+        read_only_frame_comparison.as_object_mut().unwrap().extend(
+            read_only_details.as_object().unwrap().clone(),
+        );
         println!("owned-read-only-frame-comparison={read_only_frame_comparison}");
+        assert_eq!(
+            (read_only_baseline_pixels.width, read_only_baseline_pixels.height),
+            (failed_semantic_pixels.width, failed_semantic_pixels.height),
+            "Owned read-only rejection must not resize its fixture frame: {read_only_frame_comparison}",
+        );
         assert_eq!(
             failed_semantic_stable["data"]["visualChangeObserved"],
             read_only_frame_comparison["rawPixelsChanged"],
@@ -3539,6 +3599,21 @@ mod windows_test {
         }
         .unwrap();
         assert!(!input.as_bool());
+        // This cooperative fixture owns its drawing thread. A pre-capture flush
+        // does not cover later paints initiated while PrintWindow is running.
+        // Keep those draws unbatched for the strict original-frame comparisons.
+        let original_batch_limit = unsafe { GdiGetBatchLimit() };
+        assert_ne!(original_batch_limit, 0);
+        let batch_limit = if std::env::args().any(|arg| arg == "--batched-fixture-draws") {
+            original_batch_limit
+        } else {
+            1
+        };
+        assert_ne!(unsafe { GdiSetBatchLimit(batch_limit) }, 0);
+        assert_eq!(unsafe { GdiGetBatchLimit() }, batch_limit);
+        FIXTURE_PAINT_PROGRESS.with(|progress| {
+            progress.borrow_mut().original_gdi_batch_limit = original_batch_limit;
+        });
         static CLICKED_STATE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         static REJECT_BOTTOM: std::sync::atomic::AtomicBool =
@@ -3557,6 +3632,9 @@ mod windows_test {
                         7 => (unsafe { GetCurrentThreadId() }) as isize,
                         8 => progress.explicit_flush_attempts as isize,
                         9 => progress.explicit_flush_acknowledgements as isize,
+                        10..=15 => progress.label_callbacks[(wp.0 - 10) / 2][(wp.0 - 10) % 2] as isize,
+                        16 => (unsafe { GdiGetBatchLimit() }) as isize,
+                        17 => progress.original_gdi_batch_limit as isize,
                         _ => -1,
                     }
                 }));
@@ -3753,7 +3831,7 @@ mod windows_test {
         }
         let label_class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
         let list_name: Vec<u16> = LIST_NAME.encode_utf16().chain(Some(0)).collect();
-        unsafe {
+        let label = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 PCWSTR(label_class.as_ptr()),
@@ -3770,6 +3848,34 @@ mod windows_test {
             )
         }
         .unwrap();
+        unsafe extern "system" fn label_proc(
+            hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, subclass_id: usize, _data: usize,
+        ) -> LRESULT {
+            let index = match message {
+                WM_PAINT => Some(0),
+                WM_PRINT => Some(1),
+                WM_PRINTCLIENT => Some(2),
+                _ => None,
+            };
+            if let Some(index) = index {
+                FIXTURE_PAINT_PROGRESS.with(|progress| {
+                    let mut progress = progress.borrow_mut();
+                    progress.label_callbacks[index][0] = progress.label_callbacks[index][0].saturating_add(1);
+                });
+            }
+            let result = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
+            if let Some(index) = index {
+                FIXTURE_PAINT_PROGRESS.with(|progress| {
+                    let mut progress = progress.borrow_mut();
+                    progress.label_callbacks[index][1] = progress.label_callbacks[index][1].saturating_add(1);
+                });
+            }
+            if message == WM_NCDESTROY {
+                let _ = unsafe { RemoveWindowSubclass(hwnd, Some(label_proc), subclass_id) };
+            }
+            result
+        }
+        assert!(unsafe { SetWindowSubclass(label, Some(label_proc), LIST_LABEL_ID as usize, 0) }.as_bool());
         let list_class: Vec<u16> = "LISTBOX".encode_utf16().chain(Some(0)).collect();
         let list = unsafe {
             CreateWindowExW(
