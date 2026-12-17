@@ -52,20 +52,10 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 
 修改配置后须重启客户端。JSON 路径中的反斜杠须转义。
 
-对于默认 Claude Desktop JSON 配置，已构建的辅助程序先预览安装；`--apply` 才写入：
-
-```powershell
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual --apply
-```
-
-辅助程序仅写入 JSON。Codex TOML 须手动配置；辅助程序的 `client-config-check --client codex` 命令提供只读检查。
-
 ## 首次窗口捕获
 
-1. 调用 `health` 和 `capabilities.list`，检查运行版本、配置及可用工具。
-2. 调用 `window.list`，传入 `{"evidenceLevel":"standard"}`，选择目标的 `windowHandleHash`。应用重建窗口后须重新定位。
-3. 将选定标识传给 `screenshot.capture`：
+1. 调用 `window.list`，传入 `{"evidenceLevel":"standard"}`，选择目标的 `windowHandleHash`。应用重建窗口后须重新定位。
+2. 将选定标识传给 `screenshot.capture`：
 
 ```json
 {
@@ -77,9 +67,7 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 }
 ```
 
-使用结果前须检查 `structuredContent.ok`、`error` 和 `evidence`。`standard` 保留 `data`，`summary` 省略。`includePixels=false` 仍可生成本地 PNG；`true` 请求返回 `data.pngBase64`。
-
-视觉判断前须检查帧可靠性与占位图状态。窗口标题、截图和识别文本可能含有隐私数据。
+使用截图前须检查 `ok`、`error` 和帧可靠性。窗口标题、截图和识别文本可能含有隐私数据。
 
 ## 能力路由
 
@@ -93,21 +81,7 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 | 定位视觉内容 | WinRT OCR 和 PNG 模板匹配从捕获帧定位目标；画面新鲜度与应用重绘须另行判断。 |
 | 观察变化 | `observe.waitFor` 检查条件；增量会话使用 `observe.start`、`observe.snapshot`、`observe.events` 和 `observe.stop`。 |
 
-工具参数、提供程序开关与失败行为见[目录](./native/rust/crates/wcm-core/src/catalog.rs)。
-
-## 结果契约
-
-| 结果 | 范围 |
-| --- | --- |
-| 派发／API 确认 | 记录已提交或获确认的内容；部分派发与未知结果须保留。 |
-| `visualChangeObserved` | 记录可比较帧的差异；动画也会造成像素变化。 |
-| 预期结果验证 | 需要独立读回应用状态，例如保存状态或控件值。 |
-
-仅凭画面变化，后台动作仍保持 `verified=false`。即使独立结果匹配，也须保留失败和会话变化。`printWindowWorker.workerReportedError` 在后续生命周期失败时保留工作进程的原始错误，不证明捕获交付或动作完成。前台与物理光标的端点采样不能证明连续保持不变。
-
-后台消息准备与发送保留选定顶层窗口的 HWND、线程和进程身份。身份检查失败会阻止对应消息，并保留此前的派发结果。检查采用采样，无法排除同线程句柄复用或检查后的变化。
-
-原生事件读取失败时，事件分页保留所请求缓存页的历史帧／窗口回执及游标边界，不声称获得新事件。当前读取观测不重新验证历史动作。详细契约见[目录](./native/rust/crates/wcm-core/src/catalog.rs)。
+画面变化本身不能证明操作成功；应读回应用状态。工具参数、提供程序开关与失败行为见[目录](./native/rust/crates/wcm-core/src/catalog.rs)。
 
 ## 权限与隔离
 
@@ -119,7 +93,5 @@ Claude Desktop 和其他使用 `mcpServers` JSON 的客户端配置如下：
 
 ## 参考
 
-- [版本与工作区](./native/rust/Cargo.toml)
 - [工具定义、默认值与限制](./native/rust/crates/wcm-core/src/catalog.rs)
-- [开发辅助命令](./native/rust/crates/wcm-dev/src/main.rs)
 - [历史更新](./CHANGELOG.md)

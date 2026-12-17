@@ -52,20 +52,10 @@ Claude Desktop などの `mcpServers` JSON クライアントは次の設定を�
 
 設定変更後はクライアントを再起動します。JSON のパスではバックスラッシュのエスケープが必要です。
 
-既定の Claude Desktop JSON 設定では、ビルド済みの補助ツールが変更をプレビューし、`--apply` の指定時に書き込みます。
-
-```powershell
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual --apply
-```
-
-補助ツールは JSON のみ書き込みます。Codex TOML は手動で設定し、補助ツールの `client-config-check --client codex` で読み取り専用の確認ができます。
-
 ## 最初のウィンドウ画像取得
 
-1. `health` と `capabilities.list` で実行中のバージョン、プロファイル、利用可能なツールを確認します。
-2. `window.list` に `{"evidenceLevel":"standard"}` を渡し、対象の `windowHandleHash` を選びます。アプリがウィンドウを作り直した場合は再取得します。
-3. 選んだ識別子を `screenshot.capture` に渡します。
+1. `window.list` に `{"evidenceLevel":"standard"}` を渡し、対象の `windowHandleHash` を選びます。アプリがウィンドウを作り直した場合は再取得します。
+2. 選んだ識別子を `screenshot.capture` に渡します。
 
 ```json
 {
@@ -77,9 +67,7 @@ Claude Desktop などの `mcpServers` JSON クライアントは次の設定を�
 }
 ```
 
-結果を使用する前に `structuredContent.ok`、`error`、`evidence` を確認します。`standard` は `data` を保持し、`summary` は省略します。`includePixels=false` でもローカル PNG を生成でき、`true` は `data.pngBase64` を要求します。
-
-画像で判定する前にフレームの信頼性とプレースホルダーの有無を確認します。ウィンドウ名、画像、認識した文字には個人情報が含まれる場合があります。
+画像を使用する前に `ok`、`error`、フレームの信頼性を確認します。ウィンドウ名、画像、認識した文字には個人情報が含まれる場合があります。
 
 ## 機能の経路
 
@@ -93,21 +81,7 @@ Claude Desktop などの `mcpServers` JSON クライアントは次の設定を�
 | 画像内の対象特定 | WinRT OCR と PNG テンプレート照合を使用します。画像の新しさとアプリの再描画は別途評価します。 |
 | 変化の観測 | `observe.waitFor` は条件を確認します。差分セッションは `observe.start`、`observe.snapshot`、`observe.events`、`observe.stop` を使用します。 |
 
-引数、プロバイダーの有効化条件、失敗時の動作は[カタログ](./native/rust/crates/wcm-core/src/catalog.rs)に定義します。
-
-## 結果の契約
-
-| 結果 | 範囲 |
-| --- | --- |
-| 送信／API の応答 | 提出または応答を確認した内容を記録します。部分的な送信や不明な結果も保持します。 |
-| `visualChangeObserved` | 比較可能なフレームの差分を記録します。アニメーションでも画素は変化します。 |
-| 期待結果の検証 | 保存状態やコントロール値など、アプリ状態の独立した読み取りを必要とします。 |
-
-画像の変化だけではバックグラウンド操作の `verified=false` を維持します。独立した結果が一致しても失敗とセッションの変化は保持します。`printWindowWorker.workerReportedError` は後続のライフサイクル失敗とともにワーカーの元のエラーを保持し、画像の受け渡しや操作の完了を検証しません。前面ウィンドウと物理カーソルの開始・終了時のサンプルでは、連続した維持は確認できません。
-
-バックグラウンドメッセージの準備と送信は、選択したトップレベル HWND、スレッド、プロセスの識別情報を保持します。照合に失敗したメッセージは送信せず、以前の送信結果は保持します。サンプル検査では、同一スレッド内のハンドル再利用や確認後の変化を除外できません。
-
-ネイティブイベントの読み取りが失敗した場合、要求したキャッシュページの過去のフレーム／ウィンドウ記録とカーソル境界を保持し、新しいイベントの取得とは扱いません。今回の読み取り結果は過去の操作を再検証しません。詳細は[カタログ](./native/rust/crates/wcm-core/src/catalog.rs)に定義します。
+画面の変化だけでは操作の成功を証明できません。アプリ状態を読み取って確認してください。引数、プロバイダーの有効化条件、失敗時の動作は[カタログ](./native/rust/crates/wcm-core/src/catalog.rs)に定義します。
 
 ## 権限と分離
 
@@ -119,7 +93,5 @@ Claude Desktop などの `mcpServers` JSON クライアントは次の設定を�
 
 ## 参照
 
-- [バージョンとワークスペース](./native/rust/Cargo.toml)
 - [ツール定義、既定値、制限](./native/rust/crates/wcm-core/src/catalog.rs)
-- [開発補助コマンド](./native/rust/crates/wcm-dev/src/main.rs)
 - [変更履歴](./CHANGELOG.md)

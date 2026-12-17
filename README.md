@@ -52,20 +52,10 @@ Claude Desktop and other `mcpServers` JSON clients use:
 
 Restart the client after changing its configuration. JSON paths must escape backslashes.
 
-For the default Claude Desktop JSON configuration, the built helper previews installation first; `--apply` writes it:
-
-```powershell
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual
-.\native\rust\target\debug\windows-control-dev.exe install-client --root . --profile manual --apply
-```
-
-The helper writes JSON only. Configure Codex TOML manually; the built helper's `client-config-check --client codex` command provides a read-only check.
-
 ## First window capture
 
-1. Call `health` and `capabilities.list` to inspect the running version, profile and available tools.
-2. Call `window.list` with `{"evidenceLevel":"standard"}` and select the target's `windowHandleHash`. Resolve it again if the application recreates the window.
-3. Call `screenshot.capture` with the selected hash:
+1. Call `window.list` with `{"evidenceLevel":"standard"}` and select the target's `windowHandleHash`. Resolve it again if the application recreates the window.
+2. Call `screenshot.capture` with the selected hash:
 
 ```json
 {
@@ -77,9 +67,7 @@ The helper writes JSON only. Configure Codex TOML manually; the built helper's `
 }
 ```
 
-Check `structuredContent.ok`, `error` and `evidence` before using the result. `standard` retains `data`; `summary` omits it. `includePixels=false` can still produce a local PNG; `true` requests `data.pngBase64`.
-
-Check frame reliability and placeholder status before visual evaluation. Window titles, screenshots and recognized text can contain private data.
+Check `ok`, `error` and frame reliability before using the capture. Window titles, screenshots and recognized text can contain private data.
 
 ## Capability routes
 
@@ -93,21 +81,7 @@ Check frame reliability and placeholder status before visual evaluation. Window 
 | Locate visual content | WinRT OCR and PNG template matching resolve targets from captured frames; capture freshness and application redraw require separate evaluation. |
 | Observe changes | `observe.waitFor` checks conditions. Incremental sessions use `observe.start`, `observe.snapshot`, `observe.events` and `observe.stop`. |
 
-Tool arguments, provider gates and failure behavior are defined in the [catalog](./native/rust/crates/wcm-core/src/catalog.rs).
-
-## Result contract
-
-| Result | Scope |
-| --- | --- |
-| Dispatch / API acknowledgment | Records what was submitted or acknowledged; partial or unknown delivery must remain visible. |
-| `visualChangeObserved` | Records a comparable frame difference; animation can also change pixels. |
-| Expected result verification | Requires an independent application-state read, such as the saved status or control value. |
-
-A frame difference alone leaves the background action's `verified=false`. Preserve failures and session changes even when an independent result matches. `printWindowWorker.workerReportedError` retains the worker's original error alongside later lifecycle failures; it does not verify capture delivery or actions. Foreground and physical cursor endpoint samples do not establish continuous preservation.
-
-Background message preparation and posting retain the selected top-level HWND, thread and process identity. Failed identity checks block the affected post and preserve earlier dispatch. Checks are sampled and cannot exclude same-thread handle reuse or later changes.
-
-If native event draining fails, event pages retain the requested cached page's historical frame/window receipts and cursor bounds without claiming new events. Current read observations do not reverify historical actions. The [catalog](./native/rust/crates/wcm-core/src/catalog.rs) defines these contracts.
+A visual change alone does not verify an action; read the application's state back. Tool arguments, provider gates and failure behavior are defined in the [catalog](./native/rust/crates/wcm-core/src/catalog.rs).
 
 ## Permissions and isolation
 
@@ -119,7 +93,5 @@ If native event draining fails, event pages retain the requested cached page's h
 
 ## Reference
 
-- [Version and workspace](./native/rust/Cargo.toml)
 - [Tool definitions, defaults and limits](./native/rust/crates/wcm-core/src/catalog.rs)
-- [Development helper commands](./native/rust/crates/wcm-dev/src/main.rs)
 - [Change history](./CHANGELOG.md)
