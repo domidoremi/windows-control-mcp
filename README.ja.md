@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.244](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.245](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -17,7 +17,7 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 Git、Rust 2024 対応 Cargo、MSVC ビルドツール、stdio 対応 MCP クライアントが必要です。PowerShell で実行します。
 
 ~~~powershell
-git clone --branch v0.10.244 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.245 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -67,4 +67,4 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
-- window.isolation は仮想デスクトップの所属を管理します。WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 は別の非入力デスクトップで限定的な画像取得と UIA 操作を有効にします。これはセキュリティ境界ではありません。終了時には観測セッションを停止し、自分で作成した分離セッションを閉じます。
+- window.isolation は仮想デスクトップの所属を管理します。WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 は別の非入力デスクトップで限定的な画像取得と UIA 操作を有効にします。これはセキュリティ境界ではありません。終了時には観測セッションを停止し、自分で作成した分離セッションを閉じます。ネイティブ後処理が未確認の場合は、有効期限後も同じ sessionId で observe.stop を再試行できます。

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.244](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.245](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -17,7 +17,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 Requires Git, a Rust 2024 toolchain with Cargo, MSVC build tools and a stdio MCP client. Run in PowerShell:
 
 ~~~powershell
-git clone --branch v0.10.244 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.245 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -67,4 +67,4 @@ The active window or a screen region is never substituted for a requested target
 
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
-- window.isolation manages virtual desktop placement. WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 enables limited capture and UIA work on a separate non-input desktop. This is not a security boundary; stop observation sessions and close owned isolation sessions when finished.
+- window.isolation manages virtual desktop placement. WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 enables limited capture and UIA work on a separate non-input desktop. This is not a security boundary; stop observation sessions and close owned isolation sessions when finished. Retry unacknowledged native cleanup with observe.stop and the same sessionId, including after expiry.

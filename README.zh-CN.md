@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.244](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.245](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -17,7 +17,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 需要 Git、支持 Rust 2024 的 Cargo、MSVC 构建工具和 stdio MCP 客户端。在 PowerShell 中运行：
 
 ~~~powershell
-git clone --branch v0.10.244 https://github.com/domidoremi/windows-control-mcp.git
+git clone --branch v0.10.245 https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -67,4 +67,4 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
-- window.isolation 管理虚拟桌面归属；WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 在独立的非输入桌面提供有限捕获与 UIA 操作。它不是安全边界；结束时须停止观察会话并关闭自有隔离会话。
+- window.isolation 管理虚拟桌面归属；WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 在独立的非输入桌面提供有限捕获与 UIA 操作。它不是安全边界；结束时须停止观察会话并关闭自有隔离会话。原生清理未确认时，使用同一 sessionId 重试 observe.stop，会话过期后仍可重试。
