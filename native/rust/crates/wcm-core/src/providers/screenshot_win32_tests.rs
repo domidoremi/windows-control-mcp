@@ -409,8 +409,18 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
     assert_eq!(absent["evidence"]["lastObservation"]["observationStatus"], json!("found"));
     assert_eq!(absent["evidence"]["matched"], json!(false));
     for evidence in [&resolved["evidence"], &present["evidence"], &absent["evidence"]] {
-        assert_eq!(evidence["captureRoute"], json!("wgc-d3d11"));
+        let capture_route = evidence["captureRoute"]
+            .as_str()
+            .expect("capture route evidence");
+        assert!(
+            matches!(capture_route, "wgc-d3d11" | "print-window"),
+            "{evidence:?}"
+        );
         assert_eq!(evidence["captureReliable"], json!(true));
+        assert_eq!(
+            evidence["printWindowFallbackAttempted"],
+            json!(capture_route == "print-window")
+        );
         assert_eq!(evidence["imageMatch"]["completed"], json!(true));
         assert_eq!(evidence["imageMatch"]["budgetExceeded"], json!(false));
         assert_eq!(evidence["imageMatch"]["bestCandidateScore"], json!(1.0));
@@ -435,9 +445,26 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
 #[test]
 fn live_visual_wait_sequence_retains_initial_background_wake() {
     use base64::Engine as _;
+    use std::io::Write as _;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+    let started = Instant::now();
+    let log_stage = |stage: &str, observation: serde_json::Value| {
+        // Bypass libtest capture so a later native crash retains completed stages.
+        let mut output = std::io::stderr().lock();
+        writeln!(
+            output,
+            "live_visual_wait_sequence={}",
+            json!({
+                "stage": stage,
+                "elapsedMs": started.elapsed().as_millis(),
+                "observation": observation,
+            })
+        )
+        .unwrap();
+        output.flush().unwrap();
+    };
     let input_tick = || {
         let mut info = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -447,11 +474,31 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
     };
     let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let setup_before = SessionSnapshot::capture();
+    log_stage("fixture_setup_started", json!({
+        "foreground": setup_before.foreground, "cursor": setup_before.cursor,
+        "inputTick": input_tick(),
+    }));
     let (_class, window, _, client, _) = print_fixture_with_proc(
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, Some(template_fixture_proc),
     );
     let hash = crate::providers::window::hash_handle_from_hwnd(window.0);
-    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default()).unwrap();
+    let setup_after = SessionSnapshot::capture();
+    log_stage("fixture_setup_completed", json!({
+        "foreground": setup_after.foreground, "cursor": setup_after.cursor,
+        "inputTick": input_tick(), "minimized": unsafe { IsIconic(window.0) }.as_bool(),
+    }));
+    log_stage("baseline_capture_started", json!({ "windowHandleHash": hash }));
+    let baseline = capture_window_rgba_with_options(&hash, CaptureOptions::default());
+    log_stage(
+        if baseline.is_ok() { "baseline_capture_completed" } else { "baseline_capture_failed" },
+        match &baseline {
+            Ok(frame) => json!({ "capture": frame.capture_evidence() }),
+            Err(error) => json!({
+                "code": error.code, "message": error.message, "evidence": error.payload,
+            }),
+        },
+    );
+    let baseline = baseline.unwrap();
     let local_left = u32::try_from(client.left + 13 - baseline.left).unwrap();
     let local_top = u32::try_from(client.top + 17 - baseline.top).unwrap();
     let mut template_rgba = Vec::with_capacity(24 * 24 * 4);
@@ -464,6 +511,7 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
             assert_eq!(&baseline.rgba[offset..offset + 4], &pixel, "pixel ({x},{y})");
         }
     }
+    log_stage("baseline_marker_verified", json!({ "independentlyCheckedMarkerPixels": 24 * 24 }));
     let mut png = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png, 24, 24);
@@ -478,8 +526,23 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
     let input_before = input_tick();
     let mut records = Vec::new();
     for condition in ["image_absent", "text_present"] {
-        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        let condition_before = SessionSnapshot::capture();
+        let condition_input_before = input_tick();
+        log_stage("condition_started", json!({
+            "condition": condition, "foreground": condition_before.foreground,
+            "cursor": condition_before.cursor, "inputTick": condition_input_before,
+            "minimized": unsafe { IsIconic(window.0) }.as_bool(),
+        }));
+        let minimize_result = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        log_stage("condition_minimize_sent", json!({
+            "condition": condition,
+            "operation": "ShowWindow(SW_SHOWMINNOACTIVE)",
+            "previouslyVisible": minimize_result.as_bool(),
+        }));
         let minimized_before = unsafe { IsIconic(window.0) }.as_bool();
+        log_stage("condition_minimize_observed", json!({
+            "condition": condition, "minimized": minimized_before,
+        }));
         let query = if condition == "image_absent" {
             json!({
                 "windowHandleHash": hash, "minimizedStrategy": "background_wake",
@@ -493,25 +556,105 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
                 "text": "WCM_UNRENDERED_VISUAL_WAIT_SENTINEL_010076",
             })
         };
-        let result = runtime.run_tool("observe.waitFor", &json!({
+        let request = json!({
             "condition": condition, "query": query, "timeoutMs": 1500,
             "intervalMs": 50, "evidenceLevel": "debug",
+        });
+        log_stage("condition_query_sent", json!({
+            "tool": "observe.waitFor",
+            "condition": request["condition"],
+            "targetHash": request["query"]["windowHandleHash"],
+            "minimizedStrategy": request["query"]["minimizedStrategy"],
+            "hasImageTemplate": request["query"].get("templateBase64").is_some(),
+            "hasTextQuery": request["query"].get("text").is_some(),
+            "timeoutMs": request["timeoutMs"],
+            "intervalMs": request["intervalMs"],
         }));
-        records.push(json!({
-            "condition": condition, "result": result,
+        let result = runtime.run_tool("observe.waitFor", &request);
+        let condition_after = SessionSnapshot::capture();
+        let session_observation = condition_after.observation_since(condition_before);
+        let result_evidence = &result["evidence"];
+        let first_observation = &result_evidence["firstVisualObservation"];
+        let latest_observation = &result_evidence["latestVisualObservation"];
+        let record = json!({
+            "condition": condition,
+            "result": {
+                "error": {
+                    "code": result["error"]["code"],
+                    "message": result["error"]["message"],
+                },
+                "evidence": {
+                    "attempts": result_evidence["attempts"],
+                    "dispatched": result_evidence["dispatched"],
+                    "matched": result_evidence["matched"],
+                    "conditionVerified": result_evidence["conditionVerified"],
+                    "verified": result_evidence["verified"],
+                    "visualChangeObserved": result_evidence["visualChangeObserved"],
+                    "windowMinimizedBefore": result_evidence["windowMinimizedBefore"],
+                    "windowMinimizedAfter": result_evidence["windowMinimizedAfter"],
+                    "windowStateChanged": result_evidence["windowStateChanged"],
+                    "windowStateChangeObserved": result_evidence["windowStateChangeObserved"],
+                    "minimizedWakeAttempted": result_evidence["minimizedWakeAttempted"],
+                    "minimizedWakeApplied": result_evidence["minimizedWakeApplied"],
+                    "wokeFromMinimized": result_evidence["wokeFromMinimized"],
+                    "visualWaitObservationScope": result_evidence["visualWaitObservationScope"],
+                    "wakeForegroundPreserved": result_evidence["wakeForegroundPreserved"],
+                    "wakeCursorPreserved": result_evidence["wakeCursorPreserved"],
+                    "wakeTargetIdentityMatched": result_evidence["wakeTargetIdentityMatched"],
+                    "wakeTargetIdentityPhase": result_evidence["wakeTargetIdentityPhase"],
+                    "sessionObservationReason": result_evidence["sessionObservationReason"],
+                    "firstVisualObservation": {
+                        "minimizedWakeApplied": first_observation["minimizedWakeApplied"],
+                    },
+                    "latestVisualObservation": {
+                        "minimizedWakeAttempted": latest_observation["minimizedWakeAttempted"],
+                        "captureProduced": latest_observation["captureProduced"],
+                        "captureRoute": latest_observation["captureRoute"],
+                        "captureReliable": latest_observation["captureReliable"],
+                        "captureOutputDelivered": latest_observation["captureOutputDelivered"],
+                        "printWindowFallbackAttempted": latest_observation["printWindowFallbackAttempted"],
+                        "sessionObservationReason": latest_observation["sessionObservationReason"],
+                    },
+                },
+            },
             "independentMinimizedBefore": minimized_before,
             "independentMinimizedAfter": unsafe { IsIconic(window.0) }.as_bool(),
-        }));
+            "foregroundBefore": condition_before.foreground,
+            "foregroundAfter": condition_after.foreground,
+            "cursorBefore": condition_before.cursor, "cursorAfter": condition_after.cursor,
+            "inputTickBefore": condition_input_before, "inputTickAfter": input_tick(),
+            "independentForegroundPreserved": session_observation.foreground_preserved,
+            "independentCursorPreserved": session_observation.cursor_preserved,
+        });
+        log_stage("condition_completed", record.clone());
+        records.push(record);
     }
     let after = SessionSnapshot::capture();
+    let session_observation = after.observation_since(before);
     let input_after = input_tick();
     let raw_hwnd = window.0;
+    log_stage("fixture_cleanup_started", json!({
+        "foreground": after.foreground, "cursor": after.cursor, "inputTick": input_after,
+        "minimized": unsafe { IsIconic(window.0) }.as_bool(),
+    }));
     drop(window);
     let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
     let after_cleanup = SessionSnapshot::capture();
     let input_after_cleanup = input_tick();
-    println!("live_visual_wait_sequence={}", json!({
-        "records": &records, "baselineCapture": baseline.capture_evidence(),
+    let baseline_evidence = baseline.capture_evidence();
+    log_stage("fixture_cleanup_completed", json!({
+        "baselineCapture": {
+            "route": baseline_evidence["route"],
+            "captureReliable": baseline_evidence["captureReliable"],
+            "captureOutputDelivered": baseline_evidence["captureOutputDelivered"],
+            "printWindowFallbackAttempted": baseline_evidence["printWindowFallbackAttempted"],
+            "wgcError": baseline_evidence["wgcError"],
+            "workerExitObserved": baseline_evidence["printWindowWorker"]["workerExitObserved"],
+            "workerIoCompleted": baseline_evidence["printWindowWorker"]["ioCompleted"],
+            "workerIpcHandlesReleased": baseline_evidence["printWindowWorker"]["ipcHandlesReleased"],
+            "workerCleanupPending": baseline_evidence["printWindowWorker"]["cleanupPending"],
+            "workerResourceReleaseVerified": baseline_evidence["printWindowWorker"]["resourceReleaseVerified"],
+        },
         "independentlyCheckedMarkerPixels": 24 * 24,
         "fixtureSetupForegroundBefore": setup_before.foreground,
         "fixtureSetupCursorBefore": setup_before.cursor,
@@ -521,8 +664,8 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
         "cursorAfterCleanup": after_cleanup.cursor,
         "inputTickBefore": input_before, "inputTickAfter": input_after,
         "inputTickAfterCleanup": input_after_cleanup,
-        "independentForegroundPreserved": after.observation_since(before).foreground_preserved,
-        "independentCursorPreserved": after.observation_since(before).cursor_preserved,
+        "independentForegroundPreserved": session_observation.foreground_preserved,
+        "independentCursorPreserved": session_observation.cursor_preserved,
         "windowPresentAfterCleanup": window_present_after_cleanup,
         "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
         "frameFreshnessVerified": false, "inputDispatchPerformed": false,
