@@ -2,14 +2,14 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.245](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.246](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
 ## 能力边界
 
 - 原生执行需要 Windows 10 或 11；虚拟桌面归属管理使用 Windows 11 API。
-- 遮挡窗口捕获、语义操作和兼容后台消息均须按应用、版本和动作验证。
+- 遮挡窗口捕获、语义操作和兼容后台消息均须按应用、版本和动作验证。不支持的语义操作会在分发前停止，不会回退到窗口消息或系统输入。
 - 不保证任意应用兼容，也不保证窗口仍最小化时具备前台等价交互。
 
 ## 构建与配置
@@ -17,7 +17,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 需要 Git、支持 Rust 2024 的 Cargo、MSVC 构建工具和 stdio MCP 客户端。在 PowerShell 中运行：
 
 ~~~powershell
-git clone --branch v0.10.245 https://github.com/domidoremi/windows-control-mcp.git
+git clone https://github.com/domidoremi/windows-control-mcp.git
 cd windows-control-mcp
 cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 (Resolve-Path .\native\rust\target\debug\windows-control-mcp-native.exe).Path
@@ -57,14 +57,14 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 
 | 任务 | 路径与默认行为 |
 | --- | --- |
-| 捕获遮挡或最小化窗口 | screenshot.capture 使用 WGC/D3D11，并按应用能力回退到独立 PrintWindow 工作进程。report_only 保持最小化；显式 background_wake 分别报告恢复、捕获和会话观测。 |
-| 原生、浏览器或兼容后台交互 | UIA 目标使用 target.resolve 和 action.interact；不支持的语义动作不会自动切换路径。浏览器目标使用已配置的本机回环 CDP。executionMode="background" 仅适用于已验证的应用与动作，消息被接收不证明操作完成。 |
-| 视觉定位与变化观察 | WinRT OCR 和 PNG 模板使用捕获帧。observe.waitFor 检查条件；增量会话使用 observe.start、observe.snapshot、observe.events 和 observe.stop。 |
+| 捕获遮挡或最小化窗口 | screenshot.capture 使用 WGC/D3D11，并按应用能力回退到独立 PrintWindow 工作进程。report_only 不唤醒最小化目标。Win32 捕获及基于帧的文字/OCR/图像读取仅在显式 background_wake 下尝试无激活恢复；这会改变窗口状态，且不保证获得新帧。UIA/DOM 读取不唤醒。检查目标身份、前台/光标、唤醒和捕获证据。 |
+| 原生、浏览器或兼容后台交互 | UIA 目标使用 target.resolve 和 action.interact；浏览器目标使用已配置的本机回环 CDP。兼容 Win32 消息须显式指定 executionMode="background"，并按应用和动作验证。background_wake 可能先恢复目标；只有身份与前台/光标检查通过后才会继续分发。分别检查分发、观察到的变化和验证证据；消息被接收或画面变化均不能证明预期结果。 |
+| 视觉定位与变化观察 | WinRT OCR 和 PNG 模板匹配使用捕获帧；图像匹配不会分发输入。observe.waitFor 检查条件。observe.start 创建有时限的会话，不进行初始截图、OCR 或完整 UIA 扫描；原生 UIA 信号需显式启用，未经验证，也不能证明状态未变。observe.snapshot 读取或刷新有界的窗口/帧观察，observe.events 按页读取增量事件。须停止会话；原生回调清理未确认时，使用同一 sessionId 重试 observe.stop，会话过期后也可重试。 |
 
-不会以当前前台窗口或屏幕区域代替请求的目标。操作后应读回应用状态；画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
+不会以当前前台窗口或屏幕区域代替请求的目标。分发、观察到的变化和已验证结果是独立证据；操作后应读回应用状态，因为画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
 
 ## 运行时控制
 
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
-- window.isolation 管理虚拟桌面归属；WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 在独立的非输入桌面提供有限捕获与 UIA 操作。它不是安全边界；结束时须停止观察会话并关闭自有隔离会话。原生清理未确认时，使用同一 sessionId 重试 observe.stop，会话过期后仍可重试。
+- window.isolation 管理虚拟桌面归属，不会创建隔离执行平面。隐藏工具 isolation.session 需要 WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1；显式 startWorker 还需要 exec 确认和 reason。它在自有非输入桌面和关闭时终止的 Job 中执行有限且依赖应用兼容性的捕获与 UIA 操作。它不会切换桌面、提供系统输入或消息回退，不保证兼容任意应用，也不是安全边界。关闭自有隔离会话并停止观察会话；原生回调移除未确认时，检查清理证据并用同一 sessionId 重试 observe.stop，会话过期后也可重试。
