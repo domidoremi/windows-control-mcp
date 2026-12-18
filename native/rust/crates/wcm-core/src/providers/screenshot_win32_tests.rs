@@ -1663,6 +1663,31 @@ fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting
 }
 
 #[test]
+fn file_final_check_preserves_original_identity_failure_when_state_unavailable() {
+    let output = FileCaptureOutput {
+        path: Path::new("controlled.png"),
+        target_matches: &|| panic!("A failed target identity must not be sampled again"),
+        defer_commit: true, pending_path: RefCell::new(None),
+    };
+    for phase in ["before_capture", "before_fallback", "before_output"] {
+        for minimized in [Some(false), None] {
+            let mut payload = JsonObject::new();
+            mark_capture_not_attempted(&mut payload);
+            payload.insert("captureOutputCompleted".into(), json!(false));
+            let original = frame_identity_error(payload, phase, None);
+            let expected = original.clone();
+            let (result, state) = check_file_sample(Err(original), minimized, &output);
+            let error = result.unwrap_err();
+            assert_eq!(state, None);
+            assert_eq!(error.code, expected.code);
+            assert_eq!(error.message, expected.message);
+            assert_eq!(error.payload, expected.payload);
+            assert!(output.staged_path().is_none());
+        }
+    }
+}
+
+#[test]
 fn bound_file_final_check_preserves_written_png_or_original_failure_and_wake() {
     let captured = json!({
         "route":"wgc-d3d11", "captureOutputCompleted":true, "captureOutputDelivered":true,
@@ -1735,8 +1760,12 @@ fn deferred_file_output_preserves_original_until_final_identity_check() {
         matched.set(Some(false));
         check_file_sample(Ok(receipt), Some(false), &output)
     };
-    assert!(failed.is_err());
+    let error = failed.unwrap_err();
     assert_eq!(state, None);
+    assert_eq!(error.payload["visualTargetIdentityPhase"], "after_capture");
+    assert_eq!(error.payload["degradedReason"], "visual_target_identity_changed");
+    assert_eq!(error.payload["captureOutputDelivered"], false);
+    assert!(!error.payload.contains_key("pngSha256"));
     assert_eq!(fs::read(&file.0).unwrap(), b"original");
     assert!(!staged.exists());
 }

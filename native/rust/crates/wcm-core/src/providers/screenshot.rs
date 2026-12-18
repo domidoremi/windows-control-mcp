@@ -1504,7 +1504,11 @@ mod imp {
             pending_path: RefCell::new(None),
         };
         let result = screenshot_capture_impl(window_handle_hash, target, &output, options, &mut wake);
-        let (result, minimized_after) = check_file_sample(result, minimized(), &output);
+        let (result, minimized_after) = if target.is_some() {
+            check_file_sample(result, minimized(), &output)
+        } else {
+            (result, None)
+        };
         let observation = SessionSnapshot::capture().observation_since(before);
         finish_file_capture(result, options, minimized_before, minimized_after, observation, wake)
     }
@@ -1513,9 +1517,10 @@ mod imp {
         mut result: Result<JsonObject, ProviderError>, minimized: Option<bool>, output: &FileCaptureOutput<'_>,
     ) -> (Result<JsonObject, ProviderError>, Option<bool>) {
         let minimized_unavailable = minimized.is_none();
-        if minimized_unavailable || lost_frame_target(&result) {
+        let identity_failed = lost_frame_target(&result);
+        if minimized_unavailable || identity_failed {
             let cleanup_error = output.discard_pending().err();
-            if minimized_unavailable {
+            if minimized_unavailable && !identity_failed {
                 let payload = match result {
                     Ok(mut payload) => {
                         payload.remove("pngSha256");
@@ -2178,12 +2183,19 @@ mod imp {
 
         #[test]
         fn screenshot_capture_returns_target_not_found_for_unknown_hash() {
-            let tmp = std::env::temp_dir().join("wcm-shot-missing.png");
-            let err = screenshot_capture("nonexistent-window-hash", &tmp).unwrap_err();
+            let file = deferred_output_fixture("wcm-shot-missing");
+            fs::write(&file.0, b"original").unwrap();
+            let err = screenshot_capture("nonexistent-window-hash", &file.0).unwrap_err();
             assert_eq!(err.code, "target_not_found");
             assert!(!err.payload.contains_key("windowState"));
-            for key in ["dispatched", "verified", "observationCompleted", "captureAttempted"] {
+            for key in [
+                "dispatched", "verified", "observationCompleted", "captureAttempted", "captureProduced",
+                "captureFrameReadbackCompleted", "captureOutputDelivered", "printWindowFallbackAttempted",
+            ] {
                 assert_eq!(err.payload.get(key), Some(&json!(false)), "{key}");
+            }
+            for key in ["visualTargetIdentityPhase", "visualTargetIdentityMatched", "captureError", "captureDegradedReason"] {
+                assert!(!err.payload.contains_key(key), "{key}");
             }
             assert_eq!(err.payload.get("visualChangeObserved"), Some(&serde_json::Value::Null));
             assert_eq!(err.payload["observationStatus"], json!("unavailable"));
@@ -2202,6 +2214,7 @@ mod imp {
                 Some(&json!("target_not_found"))
             );
             assert_eq!(err.payload.get("fallbackRequired"), Some(&json!(true)));
+            assert_eq!(fs::read(&file.0).unwrap(), b"original");
         }
 
         fn applied_file_wake() -> BackgroundWakeOutcome {
