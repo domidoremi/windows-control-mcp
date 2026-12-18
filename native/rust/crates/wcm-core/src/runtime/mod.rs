@@ -72,12 +72,6 @@ impl ObservationSession {
             self.dropped_events = self.dropped_events.saturating_add(overflow);
         }
     }
-
-    fn cancel_native_subscription(&self) {
-        if let Some(subscription) = &self.native_uia {
-            subscription.cancel();
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,10 +86,38 @@ struct RuntimeState {
     targets: HashMap<String, JsonObject>,
     target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
+    pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
     in_flight_plans: HashMap<String, String>,
     completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
     completed_idempotency_order: Vec<String>,
     last_screenshot_at: i64,
+}
+
+struct PendingNativeCleanup {
+    expires_at: i64,
+    subscription: crate::providers::uia_events::NativeSubscription,
+}
+
+impl RuntimeState {
+    fn retain_native_cleanup(
+        &mut self, session_id: String, expires_at: i64,
+        subscription: crate::providers::uia_events::NativeSubscription,
+    ) -> bool {
+        self.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
+        subscription.cancel();
+        if !subscription.cleanup_complete() {
+            self.pending_native_cleanup.insert(session_id, PendingNativeCleanup { expires_at, subscription });
+            return true;
+        }
+        false
+    }
+
+    fn retire_session(&mut self, session: ObservationSession) {
+        if let Some(subscription) = session.native_uia {
+            // Release observation buffers; retain only the cancelled lease until handler removal.
+            self.retain_native_cleanup(session.id, session.expires_at, subscription);
+        }
+    }
 }
 
 pub struct Runtime {
@@ -222,13 +244,15 @@ impl Runtime {
             return Err(SessionStoreFailure::Unavailable(Box::new(session)));
         };
         let now = now_ms();
-        guard.sessions.retain(|_, session| {
-            let live = session.expires_at > now;
-            if !live {
-                session.cancel_native_subscription();
+        let expired_ids: Vec<_> = guard.sessions.values()
+            .filter(|session| session.expires_at <= now)
+            .map(|session| session.id.clone()).collect();
+        for id in expired_ids {
+            if let Some(expired) = guard.sessions.remove(&id) {
+                guard.retire_session(expired);
             }
-            live
-        });
+        }
+        guard.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
         // Enumeration, registration and waiting for the lock consume the new session's TTL.
         if session.expires_at <= now_ms() {
             return Err(SessionStoreFailure::Expired(Box::new(session)));
@@ -246,20 +270,27 @@ impl Runtime {
                 break;
             };
             if let Some(evicted) = guard.sessions.remove(&id) {
-                evicted.cancel_native_subscription();
+                guard.retire_session(evicted);
             }
         }
         Ok(())
     }
 
-    // Return the TTL state of the entry removed by this call, if any.
+    // Return the TTL state of the released session or acknowledged cleanup entry.
     fn delete_session(&self, session_id: &str) -> Result<Option<bool>, ()> {
-        let removed = self.state.write().map_err(|_| ())?.sessions.remove(session_id);
-        Ok(removed.map(|session| {
+        let mut guard = self.state.write().map_err(|_| ())?;
+        if let Some(session) = guard.sessions.remove(session_id) {
             let expired = now_ms() >= session.expires_at;
-            session.cancel_native_subscription();
-            expired
-        }))
+            guard.retire_session(session);
+            return Ok(Some(expired));
+        }
+        if guard.pending_native_cleanup.get(session_id)
+            .is_some_and(|pending| pending.subscription.cleanup_complete())
+        {
+            return Ok(guard.pending_native_cleanup.remove(session_id)
+                .map(|pending| now_ms() >= pending.expires_at));
+        }
+        Ok(None)
     }
 
     fn live_session(&self, session_id: &str) -> Option<ObservationSession> {
@@ -284,7 +315,7 @@ impl Runtime {
             .is_some_and(|s| now_ms() >= s.expires_at);
         if expired {
             if let Some(expired) = guard.sessions.remove(session_id) {
-                expired.cancel_native_subscription();
+                guard.retire_session(expired);
             }
             return None;
         }

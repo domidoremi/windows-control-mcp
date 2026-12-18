@@ -539,7 +539,8 @@ impl Runtime {
                 let remaining_ttl = expires_at.saturating_sub(now_ms()).max(0) as u64;
                 match uia_events::subscribe(&session_id, hash, Duration::from_millis(remaining_ttl)) {
                     Ok(subscription) => Some(subscription),
-                    Err(mut error) => {
+                    Err(failure) => {
+                        let mut error = self.failed_observation_subscription(failure, &session_id, expires_at);
                         crate::providers::action_evidence::attach_session(
                             &mut error.payload, before_session, window::SessionSnapshot::capture(),
                             minimized_before, crate::providers::action_evidence::minimized_state(Some(hash)),
@@ -555,7 +556,9 @@ impl Runtime {
                         error.payload.insert("verified".to_string(), json!(false));
                         return self.windows_provider_failure(
                             tool, started_at, &error,
-                            if error.code == "timeout" {
+                            if error.payload.get("nativeCleanupRetryAvailable") == Some(&json!(true)) {
+                                "Retry observe.stop with this sessionId to acknowledge native handler removal."
+                            } else if error.code == "timeout" {
                                 "Inspect any native cleanup diagnostics and retry observe.start with a longer ttlMs."
                             } else {
                                 "Inspect native UIA diagnostics or explicitly retry request-driven observation; no session was created."
@@ -660,12 +663,32 @@ impl Runtime {
         success(tool, started_at, data, evidence)
     }
 
+    fn retain_observation_cleanup(
+        &self, session_id: &str, expires_at: i64, subscription: uia_events::NativeSubscription,
+    ) -> bool {
+        if let Ok(mut state) = self.state.write() {
+            state.retain_native_cleanup(session_id.to_string(), expires_at, subscription)
+        } else { false }
+    }
+
+    fn failed_observation_subscription(
+        &self, failure: uia_events::SubscriptionFailure, session_id: &str, expires_at: i64,
+    ) -> crate::providers::ProviderError {
+        let mut error = failure.error;
+        let retry_available = failure.cleanup.is_some_and(|subscription| {
+            self.retain_observation_cleanup(session_id, expires_at, subscription)
+        });
+        error.payload.insert("sessionId".to_string(), json!(session_id));
+        error.payload.insert("nativeCleanupRetryAvailable".to_string(), json!(retry_available));
+        error
+    }
+
     fn observation_store_failure(
         &self, tool: &ToolDefinition, started_at: i64, failure: SessionStoreFailure,
         before: window::SessionSnapshot, minimized_before: Option<bool>,
     ) -> JsonObject {
         use crate::providers::ProviderError;
-        let (session, mut error, next_action) = match failure {
+        let (session, mut error, mut next_action) = match failure {
             SessionStoreFailure::Unavailable(session) => (
                 session, ProviderError::unavailable("Observation session storage is unavailable."),
                 "Inspect storage and native handler cleanup diagnostics before restarting the runtime.",
@@ -691,6 +714,13 @@ impl Runtime {
                 error.payload.insert("nativeUiaCleanupError".to_string(), json!({
                     "code": cleanup.code, "message": cleanup.message, "evidence": cleanup.payload,
                 }));
+                let retry_available = self.retain_observation_cleanup(
+                    &session.id, session.expires_at, subscription.clone(),
+                );
+                error.payload.insert("nativeCleanupRetryAvailable".to_string(), json!(retry_available));
+                if retry_available {
+                    next_action = "Retry observe.stop with this sessionId to acknowledge native handler removal before starting another session.";
+                }
             }
             let status = subscription.status();
             minimized_after = crate::providers::action_evidence::minimized_state(
@@ -1232,15 +1262,17 @@ impl Runtime {
             }
         };
         let before = window::SessionSnapshot::capture();
-        // A live-session lookup prunes expired entries before stop can account for them.
         // Clone only the lease and release the lock before waiting on the UIA worker.
         let native = self.state.read().ok().and_then(|state| {
-            state.sessions.get(session_id).and_then(|session| session.native_uia.clone())
+            state.sessions.get(session_id)
+                .and_then(|session| session.native_uia.clone().map(|native| (native, session.expires_at)))
+                .or_else(|| state.pending_native_cleanup.get(session_id)
+                    .map(|pending| (pending.subscription.clone(), pending.expires_at)))
         });
-        let native_before = native.as_ref().map(uia_events::NativeSubscription::status);
+        let native_before = native.as_ref().map(|(subscription, _)| subscription.status());
         let hash = native_before.as_ref().and_then(|status| status.get("windowHandleHash")).and_then(Value::as_str);
         let minimized_before = crate::providers::action_evidence::minimized_state(hash);
-        let native_status = if let Some(subscription) = native {
+        let native_status = if let Some((subscription, expires_at)) = native {
             match subscription.close() {
                 Ok(status) => Some(status),
                 Err(mut error) => {
@@ -1249,13 +1281,15 @@ impl Runtime {
                         minimized_before, crate::providers::action_evidence::minimized_state(hash),
                     );
                     error.payload.insert("route".to_string(), json!("uia-native-events"));
+                    error.payload.insert("sessionId".to_string(), json!(session_id));
+                    error.payload.insert("sessionExpired".to_string(), json!(now_ms() >= expires_at));
                     error.payload.insert("releasedBuffers".to_string(), json!(false));
                     error.payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(false));
                     error.payload.insert("dispatched".to_string(), json!(false));
                     error.payload.insert("verified".to_string(), json!(false));
                     return self.windows_provider_failure(
                         tool, started_at, &error,
-                        "Native handler removal was not acknowledged. Retry observe.stop if the session is still available.",
+                        "Native handler removal was not acknowledged. Retry observe.stop with this sessionId.",
                     );
                 }
             }
@@ -3852,7 +3886,13 @@ mod tests {
         for key in ["sessionStored", "nativeHandlerRemovalAcknowledged", "dispatched", "verified"] {
             assert_eq!(evidence[key], false);
         }
+        assert_eq!(evidence["nativeCleanupRetryAvailable"], true);
         assert!(runtime.state.read().unwrap().sessions.is_empty());
+        let retry = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+        assert_eq!(retry["ok"], false);
+        assert_eq!(retry["evidence"]["nativeHandlerRemovalAcknowledged"], false);
+        assert_eq!(retry["evidence"]["sessionExpired"], true);
+        assert!(runtime.state.read().unwrap().pending_native_cleanup.contains_key("test"));
     }
 
     fn store_then_expire(runtime: &Runtime, observed: ObservationSession) {
@@ -3893,6 +3933,86 @@ mod tests {
         assert_eq!(evidence["releasedBuffers"], false);
         assert_eq!(evidence["dispatched"], false);
         assert!(runtime.state.read().unwrap().sessions.contains_key("test"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observation_stop_retries_native_cleanup_after_expired_reads() {
+        for reader in ["observe.snapshot", "observe.events"] {
+            let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+            let (native, worker) = uia_events::NativeSubscription::test_only_cleanup_retry();
+            let mut observed = session();
+            observed.native_uia = Some(native.clone());
+            store_then_expire(&runtime, observed);
+            let failed = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+            assert_eq!(failed["ok"], false);
+            assert_eq!(failed["evidence"]["nativeHandlerRemovalAcknowledged"], false);
+            assert_eq!(failed["evidence"]["releasedBuffers"], false);
+            assert_eq!(failed["evidence"]["sessionExpired"], true);
+            assert_eq!(runtime.run_tool(reader, &json!({"sessionId": "test"}))["ok"], false);
+            assert!(runtime.state.read().unwrap().sessions.is_empty());
+            assert!(runtime.state.read().unwrap().pending_native_cleanup.contains_key("test"));
+            native.test_only_record("uia_structure_changed");
+            assert_eq!(native.status()["eventsQueued"], 0);
+            let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
+            assert_eq!(stopped["ok"], true, "{stopped:?}");
+            assert_eq!(stopped["data"]["stopped"], true);
+            let summary = crate::result::apply_evidence_level(stopped, Some("summary"), None);
+            let evidence = &summary["evidence"];
+            assert_eq!(evidence["nativeHandlerRemovalAcknowledged"], true);
+            assert_eq!(evidence["releasedBuffers"], true);
+            assert_eq!(evidence["sessionExpired"], true);
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["verified"], false);
+            assert!(evidence.as_object().unwrap().contains_key("foregroundPreserved"));
+            assert!(evidence.as_object().unwrap().contains_key("cursorPreserved"));
+            assert!(runtime.state.read().unwrap().pending_native_cleanup.is_empty());
+            assert_eq!(runtime.run_tool("observe.stop", &json!({"sessionId": "test"}))["data"]["stopped"], false);
+            assert_eq!(worker.join().unwrap(), 2);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_native_registration_retains_cleanup_without_an_observation_session() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let (failure, worker) = uia_events::test_only_failed_subscription();
+        let error = runtime.failed_observation_subscription(failure, "failed-start", 0);
+        assert_eq!(error.message, "controlled partial registration failure");
+        assert_eq!(error.payload["sessionId"], "failed-start");
+        assert_eq!(error.payload["nativeCleanupRetryAvailable"], true);
+        assert!(runtime.live_session("failed-start").is_none());
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        runtime.store_session(session()).unwrap();
+        let failed = runtime.run_tool("observe.stop", &json!({"sessionId": "failed-start"}));
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["evidence"]["nativeHandlerRemovalAcknowledged"], false);
+        assert_eq!(failed["evidence"]["sessionExpired"], true);
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": "failed-start"}));
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
+        assert_eq!(stopped["data"]["stopped"], true);
+        assert_eq!(stopped["evidence"]["nativeHandlerRemovalAcknowledged"], true);
+        assert_eq!(stopped["evidence"]["releasedBuffers"], true);
+        assert_eq!(stopped["evidence"]["verified"], false);
+        assert_eq!(worker.join().unwrap(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completed_native_cleanup_does_not_advertise_a_retry_handle() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let (native, worker) = uia_events::NativeSubscription::test_only_cleanup_retry();
+        assert!(native.close().is_err());
+        assert!(runtime.retain_observation_cleanup("finished-start", 0, native.clone()));
+        assert!(native.close().is_ok());
+        let error = runtime.failed_observation_subscription(uia_events::SubscriptionFailure {
+            error: crate::providers::ProviderError::unavailable("controlled registration failure"),
+            cleanup: Some(native),
+        }, "finished-start", 0);
+        assert_eq!(error.payload["nativeCleanupRetryAvailable"], false);
+        assert!(runtime.state.read().unwrap().pending_native_cleanup.is_empty());
+        assert_eq!(runtime.run_tool("observe.stop", &json!({"sessionId": "finished-start"}))["data"]["stopped"], false);
+        assert_eq!(worker.join().unwrap(), 2);
     }
 
     #[test]
@@ -4013,6 +4133,11 @@ mod tests {
             assert_eq!(held.native_uia.unwrap().status()["callbacksCancelled"], json!(true));
             assert_eq!(native.status()["registrationAttempts"], json!(0));
             assert_eq!(native.status()["cleanupAcknowledgements"], json!(0));
+            assert!(runtime.state.read().unwrap().pending_native_cleanup.contains_key("native-lifecycle"), "{removal}");
+            let retry = runtime.run_tool("observe.stop", &json!({"sessionId": "native-lifecycle"}));
+            assert_eq!(retry["ok"], false, "{removal}");
+            assert_eq!(retry["evidence"]["nativeHandlerRemovalAcknowledged"], false);
+            assert_eq!(retry["evidence"]["releasedBuffers"], false);
         }
     }
 

@@ -1324,7 +1324,8 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     let direct = subscribe(&direct_id, &hash, Duration::from_secs(10)).unwrap();
     // A failed duplicate request must not clean up the first registration's handlers.
     let duplicate = subscribe(&direct_id, &hash, Duration::from_secs(10)).unwrap_err();
-    assert_eq!(duplicate.code, "validation_failed");
+    assert_eq!(duplicate.error.code, "validation_failed");
+    assert!(duplicate.cleanup.is_none());
     fixture.change_name("uia-event-expected");
     let signals = collect_signals(&direct);
     assert!(

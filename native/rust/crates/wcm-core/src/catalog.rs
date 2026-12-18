@@ -220,7 +220,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.start",
             title: "Start Observation",
-            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back. Initial enumeration failure reports sessionStored=false and nativeUiaSubscriptionAttempted=false.",
+            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back. If nativeCleanupRetryAvailable=true after failure, use its sessionId with observe.stop to retry pending handler removal. Initial enumeration failure reports sessionStored=false and nativeUiaSubscriptionAttempted=false.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -285,7 +285,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.stop",
             title: "Stop Observation",
-            description: "Cancel native callbacks and wait for individual handler removals before releasing the session buffers. Unacknowledged cleanup returns diagnostics. Retry while the session is available. A retry reuses completed removal only for a closed subscription with no pending handlers. TTL and eviction cancel callbacks.",
+            description: "Cancel native callbacks and wait for individual handler removals before reporting releasedBuffers=true. Unacknowledged cleanup returns diagnostics; retry observe.stop with the same sessionId. TTL, expired reads and eviction end observation and retain pending native cleanup for stop retries. A retry reuses completed removal only for a closed subscription with no pending handlers. If observe.start fails during registration or storage, nativeCleanupRetryAvailable reports whether its sessionId can be used for stop retries.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,

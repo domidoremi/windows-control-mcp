@@ -412,6 +412,18 @@ pub(crate) struct NativeEventBatch {
     pub status: JsonObject,
 }
 
+#[derive(Debug)]
+pub(crate) struct SubscriptionFailure {
+    pub(crate) error: ProviderError,
+    pub(crate) cleanup: Option<NativeSubscription>,
+}
+
+impl From<ProviderError> for SubscriptionFailure {
+    fn from(error: ProviderError) -> Self {
+        Self { error, cleanup: None }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeSubscription {
     #[cfg(windows)]
@@ -428,6 +440,17 @@ impl fmt::Debug for NativeSubscription {
 }
 
 impl NativeSubscription {
+    pub(crate) fn cleanup_complete(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.lease.cleanup_complete()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         #[cfg(windows)]
         self.lease.cancel();
@@ -436,6 +459,11 @@ impl NativeSubscription {
     #[cfg(all(windows, test))]
     pub(crate) fn test_only_lease() -> Self {
         imp::test_only_lease()
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn test_only_cleanup_retry() -> (Self, std::thread::JoinHandle<usize>) {
+        imp::test_only_cleanup_retry()
     }
 
     #[cfg(all(windows, test))]
@@ -526,7 +554,7 @@ pub(crate) fn subscribe(
     session_id: &str,
     hash: &str,
     ttl: Duration,
-) -> Result<NativeSubscription, ProviderError> {
+) -> Result<NativeSubscription, SubscriptionFailure> {
     #[cfg(windows)]
     {
         imp::subscribe(session_id, hash, ttl)
@@ -534,8 +562,13 @@ pub(crate) fn subscribe(
     #[cfg(not(windows))]
     {
         let _ = (session_id, hash, ttl);
-        Err(unavailable())
+        Err(unavailable().into())
     }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn test_only_failed_subscription() -> (SubscriptionFailure, std::thread::JoinHandle<usize>) {
+    imp::test_only_failed_subscription()
 }
 
 pub(crate) fn registry_status() -> JsonObject {
@@ -1113,7 +1146,7 @@ mod imp {
     }
 
     impl Lease {
-        fn cleanup_complete(&self) -> bool {
+        pub(super) fn cleanup_complete(&self) -> bool {
             // A failed registration with no handlers has nothing to remove.
             // A redundant Close could replace FAILED before the caller samples it.
             matches!(self.buffer.phase.load(Ordering::Acquire), CLOSED | FAILED)
@@ -1185,29 +1218,75 @@ mod imp {
         }
     }
 
-    fn acknowledged_subscription(lease: Arc<Lease>) -> Result<NativeSubscription, ProviderError> {
+    #[cfg(test)]
+    pub(super) fn test_only_cleanup_retry() -> (NativeSubscription, thread::JoinHandle<usize>) {
+        // Controlled command acknowledgements; no COM object or native handler is created.
+        let (commands, receive) = mpsc::sync_channel(8);
+        let buffer = Arc::new(EventBuffer::new(
+            "controlled-session".to_string(), "controlled-window".to_string(),
+            Instant::now() + Duration::from_secs(30),
+        ));
+        buffer.phase.store(ACTIVE, Ordering::Release);
+        buffer.pending_handlers.store(2, Ordering::Relaxed);
+        let subscription = NativeSubscription { lease: Arc::new(Lease { buffer, commands }) };
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            while let Ok(command) = receive.recv_timeout(COMMAND_TIMEOUT) {
+                let Command::Close { buffer, reply: Some(reply) } = command else { continue };
+                attempts += 1;
+                buffer.cleanup_attempts.fetch_add(2, Ordering::Relaxed);
+                if attempts == 1 {
+                    buffer.phase.store(CLEANUP_FAILED, Ordering::Release);
+                    reply.send(Err(ProviderError::unavailable("controlled removal failure"))).unwrap();
+                } else {
+                    buffer.pending_handlers.store(0, Ordering::Relaxed);
+                    buffer.cleanup_acknowledgements.store(2, Ordering::Relaxed);
+                    buffer.phase.store(CLOSED, Ordering::Release);
+                    reply.send(Ok(buffer.snapshot())).unwrap();
+                    return attempts;
+                }
+            }
+            attempts
+        });
+        (subscription, worker)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_only_failed_subscription() -> (SubscriptionFailure, thread::JoinHandle<usize>) {
+        let (subscription, worker) = test_only_cleanup_retry();
+        let buffer = &subscription.lease.buffer;
+        buffer.phase.store(CLEANUP_FAILED, Ordering::Release);
+        buffer.registration_attempts.store(2, Ordering::Relaxed);
+        buffer.registration_acknowledgements.store(1, Ordering::Relaxed);
+        buffer.cancel(CancellationReason::RegistrationFailed);
+        let error = ProviderError::unavailable("controlled partial registration failure");
+        (failed_subscription(subscription.lease, error), worker)
+    }
+
+    fn acknowledged_subscription(lease: Arc<Lease>) -> Result<NativeSubscription, SubscriptionFailure> {
         if let Err(error) = lease.buffer.check_registration("registration_reply") {
             return Err(failed_subscription(lease, error));
         }
         Ok(NativeSubscription { lease })
     }
 
-    fn failed_subscription(lease: Arc<Lease>, mut error: ProviderError) -> ProviderError {
+    fn failed_subscription(lease: Arc<Lease>, mut error: ProviderError) -> SubscriptionFailure {
         let buffer = Arc::clone(&lease.buffer);
-        // Release the final lease before sampling so cleanup scheduling failures
-        // are retained; a queued close still does not acknowledge handler removal.
-        drop(lease);
+        // Cancel callbacks and record scheduling failures before sampling. Keep the
+        // lease until handler removal is acknowledged so callers can retry close.
+        lease.cancel_with_reason(CancellationReason::RegistrationFailed);
+        let cleanup = if lease.cleanup_complete() { None } else { Some(NativeSubscription { lease }) };
         error
             .payload
             .insert("nativeUiaEvents".to_string(), json!(buffer.snapshot()));
-        error
+        SubscriptionFailure { error, cleanup }
     }
 
     pub(super) fn subscribe(
         session_id: &str,
         hash: &str,
         ttl: Duration,
-    ) -> Result<NativeSubscription, ProviderError> {
+    ) -> Result<NativeSubscription, SubscriptionFailure> {
         let expires_at = Instant::now() + ttl;
         let buffer = Arc::new(EventBuffer::new(
             session_id.to_string(),
@@ -1216,7 +1295,7 @@ mod imp {
         ));
         if let Err(mut error) = buffer.check_registration("before_worker") {
             error.payload.insert("nativeUiaSubscriptionAttempted".into(), json!(false));
-            return Err(error);
+            return Err(error.into());
         }
         register(buffer, &worker()?.commands)
     }
@@ -1224,7 +1303,7 @@ mod imp {
     fn register(
         buffer: Arc<EventBuffer>,
         commands: &mpsc::SyncSender<Command>,
-    ) -> Result<NativeSubscription, ProviderError> {
+    ) -> Result<NativeSubscription, SubscriptionFailure> {
         // Initializing the shared MTA can consume the rest of this session's TTL.
         buffer.check_registration("before_registration_queue")?;
         let lease = Arc::new(Lease {
@@ -1477,7 +1556,9 @@ mod imp {
         #[test]
         fn expired_setup_skips_worker_start_and_registration_queue() {
             let before = registry_status();
-            let error = subscribe("expired", "target", Duration::ZERO).unwrap_err();
+            let failure = subscribe("expired", "target", Duration::ZERO).unwrap_err();
+            assert!(failure.cleanup.is_none());
+            let error = failure.error;
             assert_eq!(error.code, "timeout");
             assert_eq!(error.payload["eventStage"], "before_worker");
             assert_eq!(error.payload["nativeUiaSubscriptionAttempted"], false);
@@ -1485,7 +1566,9 @@ mod imp {
 
             let expired = Arc::new(EventBuffer::new("expired".into(), "target".into(), Instant::now()));
             let (commands, receive) = mpsc::sync_channel(1);
-            let error = register(expired, &commands).unwrap_err();
+            let failure = register(expired, &commands).unwrap_err();
+            assert!(failure.cleanup.is_none());
+            let error = failure.error;
             assert_eq!(error.code, "timeout");
             assert_eq!(error.payload["eventStage"], "before_registration_queue");
             assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -1499,7 +1582,9 @@ mod imp {
             // Keep the registration in the queue without a worker to acknowledge it.
             let (commands, receive) = mpsc::sync_channel(2);
             let started = Instant::now();
-            let error = register(buffer, &commands).unwrap_err();
+            let failure = register(buffer, &commands).unwrap_err();
+            assert!(failure.cleanup.is_some());
+            let error = &failure.error;
             assert!(started.elapsed() < COMMAND_TIMEOUT);
             assert_eq!(error.code, "timeout");
             assert_eq!(error.payload["eventStage"], "registration_wait");
@@ -1531,9 +1616,10 @@ mod imp {
                 commands,
             }))
             .unwrap_err();
-            assert_eq!(failure.code, "timeout");
-            assert_eq!(failure.payload["eventStage"], json!("registration_reply"));
-            let status = &failure.payload["nativeUiaEvents"];
+            assert!(failure.cleanup.is_some());
+            assert_eq!(failure.error.code, "timeout");
+            assert_eq!(failure.error.payload["eventStage"], json!("registration_reply"));
+            let status = &failure.error.payload["nativeUiaEvents"];
             assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
             assert_eq!(status["ttlExpired"], json!(true));
             assert_eq!(status["callbacksCancelled"], json!(true));
@@ -1546,7 +1632,7 @@ mod imp {
                 reply: None,
             } = receive.try_recv().unwrap()
             else {
-                panic!("the final lease must schedule cleanup without claiming acknowledgement");
+                panic!("the failed subscription must schedule cleanup without claiming acknowledgement");
             };
             assert!(Arc::ptr_eq(&scheduled, &buffer));
             assert_eq!(buffer.snapshot()["pendingHandlerCount"], json!(2));
@@ -1572,9 +1658,10 @@ mod imp {
                 commands,
             }))
             .unwrap_err();
-            assert_eq!(failure.code, "timeout");
-            assert_eq!(failure.payload["degradedReason"], "native_subscription_ttl_expired");
-            let status = &failure.payload["nativeUiaEvents"];
+            assert!(failure.cleanup.is_some());
+            assert_eq!(failure.error.code, "timeout");
+            assert_eq!(failure.error.payload["degradedReason"], "native_subscription_ttl_expired");
+            let status = &failure.error.payload["nativeUiaEvents"];
             assert_eq!(status["cancellationReason"], json!("session_ttl_expired"));
             assert_eq!(status["callbacksCancelled"], json!(true));
             assert_eq!(status["pendingHandlerCount"], json!(2));
@@ -1624,7 +1711,9 @@ mod imp {
                 let (commands, receive) = mpsc::sync_channel(1);
                 let lease = Arc::new(Lease { buffer: Arc::clone(&buffer), commands });
                 let failure = failed_subscription(lease, ProviderError::unavailable("registration failed"));
-                let status = &failure.payload["nativeUiaEvents"];
+                assert_eq!(failure.cleanup.is_some(), should_close);
+                assert_eq!(failure.error.message, "registration failed");
+                let status = &failure.error.payload["nativeUiaEvents"];
                 assert_eq!(status["pendingHandlerCount"], pending);
                 if phase == FAILED {
                     assert_eq!(status["registrationState"], "failed");
@@ -1635,6 +1724,35 @@ mod imp {
                     assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
                 }
             }
+        }
+
+        #[test]
+        fn partial_registration_failure_retains_lease_for_explicit_cleanup_retries() {
+            let (failure, worker) = test_only_failed_subscription();
+            let SubscriptionFailure { error, cleanup } = failure;
+            assert_eq!(error.code, "provider_unavailable");
+            assert_eq!(error.message, "controlled partial registration failure");
+            let original_status = &error.payload["nativeUiaEvents"];
+            assert_eq!(original_status["registrationAcknowledgements"], 1);
+            assert_eq!(original_status["callbacksCancelled"], true);
+            assert_eq!(original_status["cancellationReason"], "registration_failed");
+            assert_eq!(original_status["pendingHandlerCount"], 2);
+            assert_eq!(original_status["cleanupAcknowledgements"], 0);
+            let subscription = cleanup.expect("unacknowledged handlers require a retry lease");
+            assert!(!subscription.cleanup_complete());
+            let first = subscription.close().unwrap_err();
+            assert_eq!(first.message, "controlled removal failure");
+            assert_eq!(first.payload["nativeUiaEvents"]["pendingHandlerCount"], 2);
+            assert_eq!(first.payload["nativeUiaEvents"]["cleanupAcknowledgements"], 0);
+            assert!(!subscription.cleanup_complete());
+            let closed = subscription.close().unwrap();
+            assert!(subscription.cleanup_complete());
+            assert_eq!(closed["registrationState"], "closed");
+            assert_eq!(closed["pendingHandlerCount"], 0);
+            assert_eq!(closed["cleanupAcknowledgements"], 2);
+            assert_eq!(closed["cancellationReason"], "registration_failed");
+            assert_eq!(original_status["pendingHandlerCount"], 2);
+            assert_eq!(worker.join().unwrap(), 2);
         }
 
         #[test]
