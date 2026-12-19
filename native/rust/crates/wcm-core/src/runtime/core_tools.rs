@@ -2628,8 +2628,8 @@ fn apply_frame_observation(
     let same_identity = prepared.identity.is_some() && session.last_frame_identity == prepared.identity;
     #[cfg(not(windows))]
     let same_identity = true;
-    let earlier_composition = same_window && same_identity && session.last_frame_route == Some("wgc-d3d11")
-        && matches!(&prepared.outcome, Ok(("wgc-d3d11", _)))
+    let same_target = same_window && same_identity;
+    let earlier_composition = same_target && matches!(&prepared.outcome, Ok(("wgc-d3d11", _)))
         && prepared.composed_100ns.zip(session.last_frame_composed_100ns).is_some_and(|(new, prior)| new < prior);
     // A failed sample cannot invalidate a baseline established for another identity while it ran.
     let mismatched_failure = same_window && !same_identity && session.last_frame_hash.is_some()
@@ -2674,12 +2674,12 @@ fn apply_frame_observation(
                 report.insert("baselineResetReason".to_string(), json!(reason));
                 report.insert("previousCaptureRoute".to_string(), json!(session.last_frame_route));
             }
-            let has_baseline = same_window && same_identity && same_route && session.last_frame_hash.is_some();
+            let has_baseline = same_target && same_route && session.last_frame_hash.is_some();
             let changed = has_baseline && session.last_frame_hash.as_ref() != Some(hash);
             session.last_frame_window_hash = Some(prepared.window_hash.clone());
             session.last_frame_route = Some(*route);
-            // An untimed frame can update the pixel baseline without erasing the ordering bound.
-            if !has_baseline || prepared.composed_100ns.is_some() {
+            // Fallback and untimed frames change pixels, not the target's WGC ordering bound.
+            if !same_target || prepared.composed_100ns.is_some() {
                 session.last_frame_composed_100ns = prepared.composed_100ns;
             }
             #[cfg(windows)]
@@ -5236,11 +5236,48 @@ mod tests {
     }
 
     #[test]
-    fn incremental_frame_composition_order_is_local_to_a_timed_wgc_baseline() {
+    fn incremental_frame_keeps_wgc_order_across_fallback() {
+        let mut session = session();
+        for (route, stamp, hash, expected) in [
+            ("wgc-d3d11", Some(200), "original", "baseline_established"),
+            ("print-window", None, "fallback", "baseline_established"),
+            ("wgc-d3d11", Some(100), "late", "stale_observation"),
+            ("print-window", None, "fallback", "no_change_observed"),
+            ("wgc-d3d11", None, "untimed", "baseline_established"),
+            ("wgc-d3d11", Some(199), "late", "stale_observation"),
+            ("wgc-d3d11", Some(201), "untimed", "no_change_observed"),
+        ] {
+            let mut sample = frame_on_route("a", hash, route);
+            sample.composed_100ns = stamp;
+            let (report, event) = apply_frame_observation(&mut session, &sample);
+            assert_eq!(report["observationStatus"], expected, "{report:?}");
+            if expected == "stale_observation" {
+                assert_eq!(event.unwrap()["type"], "frame_observation_discarded");
+                assert_eq!(report["discardedReason"], "older_wgc_composition");
+                assert_eq!(report["baselineUnchanged"], true);
+                assert_eq!(report["visualChangeObserved"], Value::Null);
+                assert_eq!(report["verified"], false);
+                assert!(!report.contains_key("baselineReset"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut replacement = frame_on_route("a", "new-process", "wgc-d3d11");
+            replacement.identity = Some((windows::Win32::Foundation::HWND::default(),
+                window::TargetIdentity { thread: 7, process: 12 }).into());
+            replacement.composed_100ns = Some(1);
+            let (report, _) = apply_frame_observation(&mut session, &replacement);
+            assert_eq!(report["baselineResetReason"], "visual_target_identity_changed");
+            assert_eq!(report["observationStatus"], "baseline_established");
+        }
+    }
+
+    #[test]
+    fn incremental_frame_wgc_order_is_local_to_the_target_until_reset() {
         for (window, route, stamp, status, bound) in [
             ("b", "wgc-d3d11", Some(1), "baseline_established", Some(1)),
             ("b", "wgc-d3d11", None, "baseline_established", None),
-            ("a", "print-window", None, "baseline_established", None),
+            ("a", "print-window", None, "baseline_established", Some(2)),
             ("a", "wgc-d3d11", None, "no_change_observed", Some(2)),
             ("a", "wgc-d3d11", Some(2), "no_change_observed", Some(2)),
         ] {

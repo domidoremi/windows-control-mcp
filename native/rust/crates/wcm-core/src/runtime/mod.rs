@@ -50,6 +50,7 @@ pub struct ObservationSession {
     pub(crate) last_frame_route: Option<&'static str>,
     #[cfg(windows)]
     pub(crate) last_frame_identity: Option<crate::providers::window::FrameIdentity>,
+    // WGC ordering belongs to the target identity, not the current pixel route.
     pub(crate) last_frame_composed_100ns: Option<i64>,
     pub last_frame_observed_at: Option<std::time::Instant>,
     pub screenshots_started: u64,

@@ -1195,12 +1195,6 @@ fn apply_owned_frame_observation(
     };
     let changed = match previous.iter().find(|(previous, _)| previous == &key) {
         None => None,
-        Some((_, previous)) if previous.route != baseline.route => {
-            data.insert("baselineReset".to_string(), json!(true));
-            data.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
-            data.insert("previousCaptureRoute".to_string(), json!(previous.route));
-            None
-        }
         Some((_, previous)) => {
             if baseline.composed_100ns.zip(previous.composed_100ns)
                 .is_some_and(|(current, prior)| current < prior)
@@ -1212,9 +1206,16 @@ fn apply_owned_frame_observation(
                 data.insert("observationStatus".to_string(), json!("stale_observation"));
                 return;
             }
-            // The pixel baseline advances even when WGC omits this frame's time.
+            // Preserve WGC order for this owned identity even across PrintWindow fallback.
             baseline.composed_100ns = baseline.composed_100ns.or(previous.composed_100ns);
-            Some(previous.hash != baseline.hash)
+            if previous.route != baseline.route {
+                data.insert("baselineReset".to_string(), json!(true));
+                data.insert("baselineResetReason".to_string(), json!("capture_route_changed"));
+                data.insert("previousCaptureRoute".to_string(), json!(previous.route));
+                None
+            } else {
+                Some(previous.hash != baseline.hash)
+            }
         }
     };
     previous.retain(|(previous, _)| previous != &key);
@@ -3537,6 +3538,35 @@ mod tests {
             let result = completed_frame(&target, &mut history, frame.clone(), false, Ok(HWND::default())).unwrap();
             assert_eq!(result["observationStatus"], expected);
             assert!(!result.contains_key(FRAME_ORDER_STAMP));
+        }
+    }
+
+    #[test]
+    fn owned_frame_keeps_wgc_order_across_fallback() {
+        let mut history = VecDeque::new();
+        let mut frame = frame_fixture(1, 1, vec![255, 0, 0, 255]);
+        for (id, route, stamp, expected) in [
+            (1, "wgc-d3d11", Some(200), "baseline_established"),
+            (1, "print-window", Some(500), "baseline_established"),
+            (2, "wgc-d3d11", Some(100), "baseline_established"),
+            (1, "wgc-d3d11", Some(100), "stale_observation"),
+            (1, "print-window", None, "no_change_observed"),
+            (1, "wgc-d3d11", None, "baseline_established"),
+            (1, "wgc-d3d11", Some(199), "stale_observation"),
+            (1, "wgc-d3d11", Some(201), "no_change_observed"),
+        ] {
+            frame.route = route;
+            frame.wgc_observation.composed_100ns = stamp;
+            let before = history.clone();
+            let data = completed_frame(&frame_target(id), &mut history, frame.clone(), true, Ok(HWND::default())).unwrap();
+            assert_eq!(data["observationStatus"], expected);
+            assert!(!data.contains_key(FRAME_ORDER_STAMP));
+            if expected == "stale_observation" {
+                assert_eq!(history, before);
+                assert_eq!(data["discardedReason"], "older_wgc_composition");
+                assert_eq!(data["visualChangeObserved"], Value::Null);
+                assert!(data.contains_key("pngBase64"));
+            }
         }
     }
 
