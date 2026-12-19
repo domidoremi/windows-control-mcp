@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.246](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.247](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -60,6 +60,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 | 捕获遮挡或最小化窗口 | screenshot.capture 使用 WGC/D3D11，并按应用能力回退到独立 PrintWindow 工作进程。report_only 不唤醒最小化目标。Win32 捕获及基于帧的文字/OCR/图像读取仅在显式 background_wake 下尝试无激活恢复；这会改变窗口状态，且不保证获得新帧。UIA/DOM 读取不唤醒。检查目标身份、前台/光标、唤醒和捕获证据。 |
 | 原生、浏览器或兼容后台交互 | UIA 目标使用 target.resolve 和 action.interact；浏览器目标使用已配置的本机回环 CDP。兼容 Win32 消息须显式指定 executionMode="background"，并按应用和动作验证。background_wake 可能先恢复目标；只有身份与前台/光标检查通过后才会继续分发。分别检查分发、观察到的变化和验证证据；消息被接收或画面变化均不能证明预期结果。 |
 | 视觉定位与变化观察 | WinRT OCR 和 PNG 模板匹配使用捕获帧；图像匹配不会分发输入。observe.waitFor 检查条件。observe.start 创建有时限的会话，不进行初始截图、OCR 或完整 UIA 扫描；原生 UIA 信号需显式启用，未经验证，也不能证明状态未变。observe.snapshot 读取或刷新有界的窗口/帧观察，observe.events 按页读取增量事件。须停止会话；原生回调清理未确认时，使用同一 sessionId 重试 observe.stop，会话过期后也可重试。 |
+
+observe.snapshot 启用 includeFrameDiff 时及隔离桌面捕获时，切换捕获路径会重建像素基线。对同一目标，PrintWindow 和无时间戳的 WGC 帧保留最近有效的 WGC 合成时间。更早的 WGC 帧返回 stale_observation 和 visualChangeObserved=null，不覆盖基线。隔离捕获仍可交付该图像。
 
 不会以当前前台窗口或屏幕区域代替请求的目标。分发、观察到的变化和已验证结果是独立证据；操作后应读回应用状态，因为画面变化本身不能证明成功。工具参数、提供程序开关与失败行为见目录 native/rust/crates/wcm-core/src/catalog.rs。窗口标题、截图和识别文本可能含有隐私数据。
 

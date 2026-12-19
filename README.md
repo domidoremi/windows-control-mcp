@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.246](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.247](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -60,6 +60,8 @@ Restart the client after configuration changes.
 | Covered or minimized capture | screenshot.capture uses WGC/D3D11 and an app-dependent PrintWindow worker fallback. report_only does not wake minimized targets. For Win32 capture and frame-based text/OCR/image reads, explicit background_wake may restore without activation; this changes window state and does not guarantee a fresh frame. UIA/DOM reads do not wake. Check target identity, foreground/cursor, wake and capture evidence. |
 | Native, browser or compatible background interaction | UIA targets use target.resolve and action.interact; browser targets use a configured loopback CDP endpoint. Compatible Win32 messages require explicit executionMode="background" and validation for the application/action. background_wake may restore the target first and dispatch proceeds only after the required identity and foreground/cursor checks. Read dispatch, observed change and verification evidence separately; message acceptance or a visual change does not prove the intended outcome. |
 | Visual lookup and change observation | WinRT OCR and PNG template matching use captured frames; image matching does not dispatch input. observe.waitFor evaluates a condition. observe.start creates a bounded session without an initial screenshot, OCR or full UIA scan; native UIA signals are opt-in, unverified and do not prove unchanged state. observe.snapshot reads or refreshes bounded window/frame observations, while observe.events pages incremental events. Stop sessions; if native callback cleanup is unacknowledged, retry observe.stop with the same sessionId, including after expiry. |
+
+For observe.snapshot with includeFrameDiff and isolated desktop capture, a route switch starts a new pixel baseline. For the same target, PrintWindow and untimed WGC frames retain the latest valid WGC composition time. An older WGC frame returns stale_observation with visualChangeObserved=null and leaves the baseline unchanged. Isolated capture can still deliver the image.
 
 The active window or a screen region is never substituted for a requested target. Dispatch, observed changes and verified outcomes are separate evidence; read application state back after an action, because a visual change alone is not proof of success. Tool arguments, provider gates and failure behavior are defined in the catalog at native/rust/crates/wcm-core/src/catalog.rs. Window titles, screenshots and recognized text may contain private data.
 

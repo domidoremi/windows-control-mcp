@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.246](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.247](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -60,6 +60,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 | 遮蔽または最小化ウィンドウの画像取得 | screenshot.capture は WGC/D3D11 を使用し、アプリ依存の PrintWindow ワーカーにフォールバックします。report_only は最小化対象を起こしません。Win32 画像取得とフレームベースのテキスト/OCR/画像読み取りは、明示的な background_wake の場合に限り、非アクティブでの復元を試みます。ウィンドウ状態が変わる場合があり、新しいフレームは保証されません。UIA/DOM 読み取りは起こしません。対象ID、前景/カーソル、復元、画像取得の証拠を確認してください。 |
 | ネイティブ、ブラウザー、互換バックグラウンド操作 | UIA 目標には target.resolve と action.interact、ブラウザー目標には設定済みのループバック CDP を使用します。互換 Win32 メッセージには executionMode="background" の明示と、アプリ/操作ごとの検証が必要です。background_wake は先に対象を復元する場合があります。必要な対象IDと前景/カーソルの確認後にのみ送信します。送信、観測された変化、検証結果を個別に確認してください。メッセージ受理や画面変化だけでは意図した結果を証明できません。 |
 | 視覚検索と変化の観測 | WinRT OCR と PNG テンプレート照合は取得フレームを使用します。画像照合は入力を送信しません。observe.waitFor は条件を評価します。observe.start は初期スクリーンショット、OCR、完全な UIA スキャンを行わず、有効期間付きセッションを作成します。ネイティブ UIA シグナルは任意で有効化し、未検証で、変化がないことも証明しません。observe.snapshot は有効範囲内のウィンドウ/フレーム観測を読み取りまたは更新し、observe.events は差分イベントをページ単位で読み取ります。セッションを停止してください。ネイティブコールバックの終了が未確認の場合、有効期限後も同じ sessionId で observe.stop を再試行できます。 |
+
+includeFrameDiff を有効にした observe.snapshot と隔離デスクトップの画像取得では、経路の切り替え時に画素の比較基準を再設定します。同一対象の PrintWindow と時刻情報のない WGC フレームは、直近の有効な WGC 合成時刻を保持します。それより古い WGC フレームは stale_observation と visualChangeObserved=null を返し、比較基準を変更しません。隔離環境では画像自体を返すことがあります。
 
 要求された対象を前面ウィンドウや画面領域で代用しません。送信、観測された変化、検証済みの結果は別々の証拠です。操作後はアプリ状態を読み取ってください。画面の変化だけでは成功を証明できません。引数、プロバイダーの有効化条件、失敗時の動作はカタログ native/rust/crates/wcm-core/src/catalog.rs に定義されています。ウィンドウ名、画像、認識文字列には個人情報が含まれる場合があります。
 
