@@ -560,7 +560,7 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
             "condition": condition, "query": query, "timeoutMs": 1500,
             "intervalMs": 50, "evidenceLevel": "debug",
         });
-        log_stage("condition_query_sent", json!({
+        log_stage("condition_query_started", json!({
             "tool": "observe.waitFor",
             "condition": request["condition"],
             "targetHash": request["query"]["windowHandleHash"],
@@ -570,8 +570,9 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
             "timeoutMs": request["timeoutMs"],
             "intervalMs": request["intervalMs"],
         }));
-        let result = runtime.run_tool("observe.waitFor", &request);
+        let result = serde_json::Value::Object(runtime.run_tool("observe.waitFor", &request));
         let condition_after = SessionSnapshot::capture();
+        let minimized_after = unsafe { IsIconic(window.0) }.as_bool();
         let session_observation = condition_after.observation_since(condition_before);
         let result_evidence = &result["evidence"];
         let first_observation = &result_evidence["firstVisualObservation"];
@@ -602,6 +603,8 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
                     "wakeCursorPreserved": result_evidence["wakeCursorPreserved"],
                     "wakeTargetIdentityMatched": result_evidence["wakeTargetIdentityMatched"],
                     "wakeTargetIdentityPhase": result_evidence["wakeTargetIdentityPhase"],
+                    "wakeError": result_evidence["wakeError"],
+                    "degradedReason": result_evidence["degradedReason"],
                     "sessionObservationReason": result_evidence["sessionObservationReason"],
                     "firstVisualObservation": {
                         "minimizedWakeApplied": first_observation["minimizedWakeApplied"],
@@ -618,7 +621,7 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
                 },
             },
             "independentMinimizedBefore": minimized_before,
-            "independentMinimizedAfter": unsafe { IsIconic(window.0) }.as_bool(),
+            "independentMinimizedAfter": minimized_after,
             "foregroundBefore": condition_before.foreground,
             "foregroundAfter": condition_after.foreground,
             "cursorBefore": condition_before.cursor, "cursorAfter": condition_after.cursor,
@@ -626,8 +629,9 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
             "independentForegroundPreserved": session_observation.foreground_preserved,
             "independentCursorPreserved": session_observation.cursor_preserved,
         });
-        log_stage("condition_completed", record.clone());
-        records.push(record);
+        log_stage("condition_completed", record);
+        // Assert the actual response after cleanup, never the abbreviated log projection.
+        records.push((result, minimized_before, minimized_after));
     }
     let after = SessionSnapshot::capture();
     let session_observation = after.observation_since(before);
@@ -641,20 +645,8 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
     let window_present_after_cleanup = unsafe { IsWindow(Some(raw_hwnd)) }.as_bool();
     let after_cleanup = SessionSnapshot::capture();
     let input_after_cleanup = input_tick();
-    let baseline_evidence = baseline.capture_evidence();
     log_stage("fixture_cleanup_completed", json!({
-        "baselineCapture": {
-            "route": baseline_evidence["route"],
-            "captureReliable": baseline_evidence["captureReliable"],
-            "captureOutputDelivered": baseline_evidence["captureOutputDelivered"],
-            "printWindowFallbackAttempted": baseline_evidence["printWindowFallbackAttempted"],
-            "wgcError": baseline_evidence["wgcError"],
-            "workerExitObserved": baseline_evidence["printWindowWorker"]["workerExitObserved"],
-            "workerIoCompleted": baseline_evidence["printWindowWorker"]["ioCompleted"],
-            "workerIpcHandlesReleased": baseline_evidence["printWindowWorker"]["ipcHandlesReleased"],
-            "workerCleanupPending": baseline_evidence["printWindowWorker"]["cleanupPending"],
-            "workerResourceReleaseVerified": baseline_evidence["printWindowWorker"]["resourceReleaseVerified"],
-        },
+        "baselineRoute": baseline.route,
         "independentlyCheckedMarkerPixels": 24 * 24,
         "fixtureSetupForegroundBefore": setup_before.foreground,
         "fixtureSetupCursorBefore": setup_before.cursor,
@@ -670,13 +662,12 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
         "strictSessionAcceptancePerformed": false, "realApplicationAcceptancePerformed": false,
         "frameFreshnessVerified": false, "inputDispatchPerformed": false,
     }));
-    for record in records {
-        let result = &record["result"];
+    for (result, minimized_before, minimized_after) in records {
         let evidence = &result["evidence"];
         assert_eq!(result["error"]["code"], json!("timeout"), "{result}");
         assert!(evidence["attempts"].as_u64().is_some_and(|attempts| attempts > 1), "{result}");
-        assert_eq!(record["independentMinimizedBefore"], json!(true));
-        assert_eq!(record["independentMinimizedAfter"], json!(false));
+        assert!(minimized_before);
+        assert!(!minimized_after);
         assert_eq!(evidence["windowMinimizedBefore"], json!(true), "{result}");
         assert_eq!(evidence["windowMinimizedAfter"], json!(false));
         assert_eq!(evidence["windowStateChanged"], json!(true));
@@ -691,7 +682,7 @@ fn live_visual_wait_sequence_retains_initial_background_wake() {
         for key in ["dispatched", "matched", "conditionVerified", "verified"] {
             assert_eq!(evidence[key], json!(false), "{key}");
         }
-        assert_eq!(evidence["visualChangeObserved"], serde_json::Value::Null);
+        assert_eq!(evidence.get("visualChangeObserved"), Some(&serde_json::Value::Null));
         assert!(evidence.get("frameWaitObservationScope").is_none());
     }
     assert!(!window_present_after_cleanup);

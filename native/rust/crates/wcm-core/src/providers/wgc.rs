@@ -794,18 +794,6 @@ mod imp {
                 }
             }
 
-            match is_wgc_supported() {
-                Ok(true) => {}
-                Ok(false) => {
-                    eprintln!("wgc_frame_teardown... skipped: Graphics Capture is not supported");
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("wgc_frame_teardown... skipped: capability probe failed: {error}");
-                    return;
-                }
-            }
-
             let window = TestWindow(unsafe {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE, w!("STATIC"), w!("WCM runtime lifetime test"),
