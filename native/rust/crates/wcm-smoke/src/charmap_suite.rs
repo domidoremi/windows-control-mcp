@@ -106,6 +106,86 @@ fn compare_occluded_frame(
         "applicationRedrawVerified":false})
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn native_session_preserved(before: &Value, after: &Value) -> bool {
+    // Compare every field from session_snapshot, including the last-input tick.
+    before == after
+        && before["threadDpiRestored"] == true
+        && before["errors"].as_array().is_some_and(Vec::is_empty)
+        && before["foregroundRaw"]
+            .as_i64()
+            .is_some_and(|hwnd| hwnd != 0)
+        && before["foregroundHandleHash"]
+            .as_str()
+            .is_some_and(|hash| !hash.is_empty())
+        && before["cursor"]["x"].is_i64()
+        && before["cursor"]["y"].is_i64()
+        && before["lastInputTick"].is_u64()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn startup_session_preserved(
+    before: &Value,
+    observations: &[Value],
+    after: &Value,
+) -> bool {
+    !observations.is_empty()
+        && native_session_preserved(before, after)
+        && observations
+            .iter()
+            .all(|read| native_session_preserved(before, &read["session"]))
+}
+
+#[cfg(any(windows, test))]
+fn quiet_window(samples: &[Value], required_ms: u64, budget_ms: u64) -> Result<bool, &'static str> {
+    let last = samples.last().ok_or("missing session sample")?;
+    let elapsed = last["elapsedMs"].as_u64().ok_or("missing sample time")?;
+    let current = &last["session"];
+    if !native_session_preserved(current, current) {
+        return Err("incomplete session sample");
+    }
+    let since = samples
+        .iter()
+        .rev()
+        .take_while(|sample| native_session_preserved(current, &sample["session"]))
+        .last()
+        .and_then(|sample| sample["elapsedMs"].as_u64())
+        .ok_or("missing initial sample time")?;
+    if elapsed <= budget_ms && elapsed.saturating_sub(since) >= required_ms {
+        Ok(true)
+    } else if elapsed >= budget_ms {
+        Err("session did not settle before deadline")
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn operation_session_preserved(before: &Value, after: &Value, result: &Value) -> bool {
+    let endpoints_match = |report: &Value| {
+        native_session_preserved(before, &report["sessionBefore"])
+            && native_session_preserved(before, &report["sessionAfter"])
+    };
+    if !native_session_preserved(before, after) {
+        return false;
+    }
+    // Compare hidden startup against the outer launch endpoints too. Later reads
+    // repeat those samples as history, not observations of the current operation.
+    match result["operation"].as_str() {
+        Some("show_noactivate") => {
+            endpoints_match(result)
+                && result["before"]["startupObservations"]
+                    .as_array()
+                    .is_some_and(|samples| startup_session_preserved(before, samples, after))
+        }
+        Some("minimize_noactivate") => endpoints_match(result),
+        _ if result.get("restoreAdvancedView").is_some() => {
+            endpoints_match(result) && endpoints_match(&result["restoreAdvancedView"]["Ok"])
+        }
+        _ => true,
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::thread;
@@ -134,10 +214,40 @@ mod imp {
         });
     }
 
-    fn native_session_preserved(before: &Value, after: &Value) -> bool {
-        ["foregroundHandleHash", "cursor"]
-            .iter()
-            .all(|key| !before[key].is_null() && before[key] == after[key])
+    fn wait_for_quiet(
+        steps: &mut Vec<SmokeStep>,
+        stage: &str,
+        required_ms: u64,
+        startup: bool,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let mut samples = Vec::new();
+        let result = loop {
+            let session = session_snapshot();
+            samples.push(json!({"elapsedMs":started.elapsed().as_millis(),"session":session}));
+            // Only the pre-launch check can wait out activity. Once the application
+            // starts, a changed sample ends acceptance instead of moving the baseline.
+            if !startup && !native_session_preserved(&samples[0]["session"], &session) {
+                break Err("session changed or incomplete during acceptance");
+            }
+            match quiet_window(&samples, required_ms, 5000) {
+                Ok(false) => thread::sleep(Duration::from_millis(50)),
+                Ok(true) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        step(
+            steps,
+            &format!("{stage}.quiet"),
+            result.is_ok(),
+            started,
+            json!({
+                "requiredQuietMs":required_ms,"deadlineMs":5000,"sessionSamples":samples,
+                "error":result.err(),"dispatched":false,"verified":false,
+                "strictSessionAcceptancePerformed":false,
+            }),
+        );
+        result.map_err(|error| format!("{stage}: {error}"))
     }
 
     fn native_operation(
@@ -149,7 +259,8 @@ mod imp {
         let before = session_snapshot();
         let result = operation();
         let after = session_snapshot();
-        let preserved = native_session_preserved(&before, &after);
+        let preserved =
+            operation_session_preserved(&before, &after, result.as_ref().unwrap_or(&Value::Null));
         step(
             steps,
             name,
@@ -161,7 +272,9 @@ mod imp {
         );
         let value = result?;
         if !preserved {
-            return Err(format!("session endpoints changed during {name}"));
+            return Err(format!(
+                "session samples changed or incomplete during {name}"
+            ));
         }
         Ok(value)
     }
@@ -190,24 +303,28 @@ mod imp {
             }
         }
         let ok = content.as_ref().is_ok_and(|content| content["ok"] == true);
+        let preserved = native_session_preserved(&before, &after);
         step(
             steps,
             stage,
-            ok,
+            ok && preserved,
             started,
             json!({"providerReceipt":retained,"transportError":content.as_ref().err(),
             "sessionBefore":before,"sessionAfter":after,
-            "endpointChecksPassed":native_session_preserved(&before,&after),"strictSessionAcceptancePerformed":false}),
+            "endpointChecksPassed":preserved,"strictSessionAcceptancePerformed":false}),
         );
         let content = content?;
         let session = fixture_session_step(stage, &content);
-        let safe = session.ok && native_session_preserved(&before, &after);
+        let safe = session.ok && preserved;
         steps.push(session);
+        if !ok {
+            return Err(format!(
+                "{stage} provider failure: {}; degradedReason={}; sessionConfirmed={safe}",
+                content["error"], content["evidence"]["degradedReason"]
+            ));
+        }
         if !safe {
             return Err(format!("session preservation unconfirmed during {stage}"));
-        }
-        if !ok {
-            return Err(format!("{stage} returned a failed provider receipt"));
         }
         Ok(content)
     }
@@ -351,6 +468,7 @@ mod imp {
         mode: &str,
         stage: &str,
     ) -> Result<(), String> {
+        wait_for_quiet(steps, stage, 500, false)?;
         let state = app.read_state()?;
         let before = state["checkboxCheckState"]
             .as_i64()
@@ -540,6 +658,7 @@ mod imp {
                 initialized_server_info(&response)?,
             );
             stage = "application.ready";
+            wait_for_quiet(&mut steps, stage, 500, true)?;
             native_operation(&mut steps, stage, || {
                 app.insert(CharmapProcess::spawn()?).show_noactivate()
             })?;
@@ -568,8 +687,8 @@ mod imp {
                 return Err("application occlusion was not independently confirmed".into());
             }
             // The screenshot limiter measures completed captures.
-            thread::sleep(Duration::from_secs(1));
             stage = "application.capture.occluded";
+            wait_for_quiet(&mut steps, stage, 1000, false)?;
             let (after, after_route) = capture(server, &mut steps, stage, hash, "report_only")?;
             let result = compare_occluded_frame(&before, &after, &before_route, &after_route);
             let verified = result["expectedResultVerified"] == true;
@@ -596,8 +715,8 @@ mod imp {
             if scenario.includes_wake() {
                 // The clicks may change focus rendering even when they restore the checkbox value.
                 // Wake compares with the immediately preceding application state, at the same threshold.
-                thread::sleep(Duration::from_secs(1));
                 stage = "application.capture.before-minimize";
+                wait_for_quiet(&mut steps, stage, 1000, false)?;
                 let (before_minimize, before_minimize_route) =
                     capture(server, &mut steps, stage, hash, "report_only")?;
                 step(
@@ -616,8 +735,8 @@ mod imp {
                 if minimized["windowMinimized"] != true {
                     return Err("application did not become minimized".into());
                 }
-                thread::sleep(Duration::from_secs(1));
                 stage = "application.minimized.report-only";
+                wait_for_quiet(&mut steps, stage, 1000, false)?;
                 let report = call(
                     server,
                     &mut steps,
@@ -649,8 +768,8 @@ mod imp {
                         "report_only did not preserve the minimized application boundary".into(),
                     );
                 }
-                thread::sleep(Duration::from_secs(1));
                 stage = "application.minimized.background-wake";
+                wait_for_quiet(&mut steps, stage, 1000, false)?;
                 let restored = capture(server, &mut steps, stage, hash, "background_wake");
                 let state = native_operation(&mut steps, "application.restored.native-state", || {
                     application.read_state()
@@ -753,12 +872,18 @@ mod imp {
             let report = application.finish();
             let after = session_snapshot();
             windows_closed &= report.is_ok();
+            let preserved = operation_session_preserved(
+                &before,
+                &after,
+                report.as_ref().unwrap_or(&Value::Null),
+            );
             step(
                 &mut steps,
                 "application.shutdown",
-                report.is_ok() && native_session_preserved(&before, &after),
+                report.is_ok() && preserved,
                 t0,
-                json!({"result":report.as_ref().ok(),"error":report.as_ref().err(),"sessionBefore":before,"sessionAfter":after}),
+                json!({"result":report.as_ref().ok(),"error":report.as_ref().err(),"sessionBefore":before,"sessionAfter":after,
+                    "endpointChecksPassed":preserved,"strictSessionAcceptancePerformed":false}),
             );
         }
         let t0 = Instant::now();
@@ -805,6 +930,80 @@ pub fn run_charmap_smoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session() -> Value {
+        json!({"foregroundRaw":12,"foregroundHandleHash":"fixture","cursor":{"x":-100,"y":30},
+            "lastInputTick":300,"threadDpiRestored":true,"errors":[]})
+    }
+
+    #[test]
+    fn application_rejects_incomplete_samples_and_input_between_identical_endpoints() {
+        let sample = session();
+        assert!(native_session_preserved(&sample, &sample));
+        for key in [
+            "foregroundRaw",
+            "foregroundHandleHash",
+            "cursor",
+            "lastInputTick",
+            "threadDpiRestored",
+        ] {
+            let mut missing = sample.clone();
+            missing[key] = Value::Null;
+            assert!(!native_session_preserved(&missing, &missing), "{key}");
+        }
+        let mut changed = sample.clone();
+        changed["lastInputTick"] = json!(301);
+        assert!(!native_session_preserved(&sample, &changed));
+    }
+
+    #[test]
+    fn application_preflight_requires_a_complete_quiet_interval_before_the_deadline() {
+        let sample = session();
+        let mut changed = sample.clone();
+        changed["lastInputTick"] = json!(301);
+        let mut samples = vec![
+            json!({"elapsedMs":0,"session":sample}),
+            json!({"elapsedMs":490,"session":changed}),
+            json!({"elapsedMs":500,"session":sample}),
+        ];
+        assert_eq!(quiet_window(&samples, 500, 5000), Ok(false));
+        samples.push(json!({"elapsedMs":1000,"session":sample}));
+        assert_eq!(quiet_window(&samples, 500, 5000), Ok(true));
+        samples.push(json!({"elapsedMs":5000,"session":changed}));
+        assert!(quiet_window(&samples, 500, 5000).is_err());
+        samples.push(json!({"elapsedMs":5500,"session":changed}));
+        assert!(quiet_window(&samples, 500, 5000).is_err());
+        assert!(quiet_window(&[json!({"elapsedMs":0})], 500, 5000).is_err());
+    }
+
+    #[test]
+    fn application_rejects_transient_changes_in_startup_and_cleanup_but_not_old_history() {
+        let sample = session();
+        let mut other = sample.clone();
+        other["cursor"]["y"] = json!(35);
+        let mut observations = vec![json!({"session":sample}), json!({"session":sample})];
+        assert!(startup_session_preserved(&sample, &observations, &sample));
+        assert!(!startup_session_preserved(&sample, &[], &sample));
+        observations[0]["session"] = other.clone();
+        assert!(!startup_session_preserved(&sample, &observations, &sample));
+        let mut operation = json!({"operation":"minimize_noactivate",
+            "before":{"startupObservations":observations},"sessionBefore":sample,"sessionAfter":sample});
+        assert!(operation_session_preserved(&sample, &sample, &operation));
+        let mut show = operation.clone();
+        show["operation"] = json!("show_noactivate");
+        assert!(!operation_session_preserved(&sample, &sample, &show));
+        show["before"]["startupObservations"][0]["session"] = sample.clone();
+        assert!(operation_session_preserved(&sample, &sample, &show));
+        show["before"]["startupObservations"] = Value::Null;
+        assert!(!operation_session_preserved(&sample, &sample, &show));
+        operation["sessionAfter"] = other.clone();
+        assert!(!operation_session_preserved(&sample, &sample, &operation));
+        let mut cleanup = json!({"sessionBefore":sample,"sessionAfter":sample,
+            "restoreAdvancedView":{"Ok":{"sessionBefore":sample,"sessionAfter":other}}});
+        assert!(!operation_session_preserved(&sample, &sample, &cleanup));
+        cleanup["restoreAdvancedView"]["Ok"]["sessionAfter"] = sample.clone();
+        assert!(operation_session_preserved(&sample, &sample, &cleanup));
+    }
 
     #[test]
     fn focused_application_acceptance_cannot_select_the_full_interaction_sequence() {

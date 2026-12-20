@@ -383,9 +383,13 @@ mod imp {
                             );
                         }
                         let after = session_snapshot();
-                        if before["foregroundHandleHash"] != after["foregroundHandleHash"] {
+                        if !crate::charmap_suite::startup_session_preserved(
+                            &before,
+                            &owned.startup_observations,
+                            &after,
+                        ) {
                             return Err(format!(
-                                "hidden startup foreground changed: {}",
+                                "hidden startup session changed or incomplete: {}",
                                 json!({"before": before, "after": after})
                             ));
                         }
