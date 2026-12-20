@@ -2388,21 +2388,39 @@ fn interaction_sample_match(sample: &InteractionFrame, current: impl FnOnce() ->
 }
 
 #[cfg(windows)]
-fn minimized_baseline_error(sample: &InteractionFrame, minimized_at_recheck: bool) -> ProviderError {
-    const REASON: &str = "target_minimized_during_baseline";
+fn blocked_baseline_error(
+    sample: &InteractionFrame, minimized_at_recheck: bool, reason: &str, message: &str,
+) -> ProviderError {
     let verification = match sample {
         Err(err) => failed_visual_observation("before", err),
-        Ok(frame) => skipped_visual_report(frame, REASON),
+        Ok(frame) => skipped_visual_report(frame, reason),
     };
     let mut evidence = json!({
         "visualTargetIdentityMatched": true, "visualTargetIdentityPhase": "after_baseline",
         "visualTargetIdentityScope": "top_level_hwnd_thread_process",
         "windowMinimizedAtBaselineRecheck": minimized_at_recheck,
-        "degradedReason": REASON, "verification": verification,
+        "degradedReason": reason, "verification": verification,
         "verificationMethod": "frame-diff-observation", "observationCompleted": false,
     }).as_object().cloned().unwrap_or_default();
     mark_action_blocked_before_dispatch(&mut evidence);
-    ProviderError::new("provider_unavailable", "Target was minimized during baseline capture.", evidence)
+    ProviderError::new("provider_unavailable", message, evidence)
+}
+
+#[cfg(windows)]
+fn baseline_session_confirmed(sample: &InteractionFrame) -> bool {
+    match sample {
+        Ok(frame) => frame.session_observation.foreground_preserved == Some(true)
+            && frame.session_observation.cursor_preserved == Some(true),
+        Err(err) => {
+            // An unavailable optional check with no capture or samples is not a
+            // session observation. Checked captures include samples even on error.
+            match (err.payload.get("foregroundPreserved"), err.payload.get("cursorPreserved")) {
+                (None, None) => err.payload.get("captureAttempted") != Some(&Value::Bool(true)),
+                (Some(Value::Bool(true)), Some(Value::Bool(true))) => true,
+                _ => false,
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2447,7 +2465,18 @@ fn interaction_preflight(
                     || err.payload.get("degradedReason").and_then(Value::as_str) == Some("minimized_no_frame"),
             };
             if minimized || minimized_at_recheck {
-                return Err(minimized_baseline_error(&sample, minimized_at_recheck));
+                return Err(blocked_baseline_error(
+                    &sample, minimized_at_recheck, "target_minimized_during_baseline",
+                    "Target was minimized during baseline capture.",
+                ));
+            }
+            if !baseline_session_confirmed(&sample) {
+                let mut error = blocked_baseline_error(
+                    &sample, minimized_at_recheck, "baseline_session_unconfirmed",
+                    "Baseline capture could not confirm unchanged foreground and cursor. No message was sent.",
+                );
+                error.payload.insert("backgroundSafe".into(), json!(false));
+                return Err(error);
             }
             return Ok((Some(owner), Some((owner, sample))));
         }
@@ -3478,7 +3507,9 @@ mod tests {
             let (top, baseline) = interaction_preflight(Some(owner), verify, || Some(owner), |target| {
                 assert!(target == owner);
                 assert!(verify);
-                Ok(frame(1, 1, [1, 2, 3, 255]))
+                let mut sample = frame(1, 1, [1, 2, 3, 255]);
+                sample.session_observation = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+                Ok(sample)
             }, Some(false)).unwrap();
             assert!(top == Some(owner));
             assert_eq!(baseline.is_some(), verify);
@@ -3587,6 +3618,88 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn visual_baseline_session_loss_blocks_messages_even_if_capture_failed() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        for wake in [None, Some(owner)] {
+            for (foreground, cursor) in [(Some(false), Some(true)), (Some(true), Some(false)), (None, Some(true)), (Some(true), None)] {
+                let session = window::SessionObservation { foreground_preserved: foreground, cursor_preserved: cursor };
+                let mut baseline = frame(1, 1, [1, 2, 3, 255]);
+                baseline.session_observation = session;
+                let mut failure = ProviderError::unavailable("baseline timeout");
+                failure.payload.insert("captureAttempted".into(), json!(true));
+                session.attach(&mut failure.payload, true);
+                for sample in [Ok(baseline), Err(failure)] {
+                    let failed = sample.is_err();
+                    let error = interaction_preflight(wake, true, || Some(owner), |_| sample, Some(false))
+                        .err().expect("unsafe baseline permitted dispatch");
+                    let mut ev = error.payload;
+                    attach_interaction_session(&mut ev, outer, false);
+                    assert_eq!(ev["degradedReason"], "baseline_session_unconfirmed");
+                    assert_eq!(ev["dispatchStage"], "before_dispatch");
+                    assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(ev["dispatchPrimitiveAcknowledgements"], 0);
+                    for key in ["dispatched", "verified", "backgroundSafe", "fallbackAttempted", "observationCompleted"] {
+                        assert_eq!(ev[key], false, "{key}");
+                    }
+                    assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
+                    let check = &ev["verification"];
+                    let read = if failed {
+                        assert_eq!(check["error"]["message"], "baseline timeout");
+                        &check["error"]["evidence"]
+                    } else {
+                        assert_eq!(check["beforeCapture"]["captureProduced"], true);
+                        &check["beforeCapture"]
+                    };
+                    assert_eq!(read["captureAttempted"], true);
+                    assert_eq!(read["foregroundPreserved"], json!(foreground));
+                    assert_eq!(read["cursorPreserved"], json!(cursor));
+                }
+            }
+            let mut error = ProviderError::unavailable("capture failed with preserved session");
+            outer.attach(&mut error.payload, true);
+            error.payload.insert("captureAttempted".into(), json!(true));
+            for missing in ["foregroundPreserved", "cursorPreserved", "both"] {
+                let mut incomplete = error.clone();
+                for key in ["foregroundPreserved", "cursorPreserved"] {
+                    if missing == key || missing == "both" {
+                        incomplete.payload.remove(key);
+                    }
+                }
+                let blocked = interaction_preflight(wake, true, || Some(owner), |_| Err(incomplete), Some(false))
+                    .err().expect("incomplete samples permitted dispatch");
+                assert_eq!(blocked.payload["backgroundSafe"], false);
+                assert_eq!(blocked.payload["dispatched"], false);
+            }
+            let (_, baseline) = interaction_preflight(wake, true, || Some(owner), |_| Err(error), Some(false)).unwrap();
+            assert!(baseline.unwrap().1.is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_visual_followup_preserves_baseline_and_does_not_erase_dispatch() {
+        let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
+        let outer = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        let mut before = frame(1, 1, [1, 2, 3, 255]);
+        before.session_observation = outer;
+        let mut error = ProviderError::unavailable("followup timeout");
+        window::SessionObservation { cursor_preserved: Some(false), ..outer }.attach(&mut error.payload, true);
+        let report = observe_interaction_after(&before, owner, || Some(owner), |_| Err(error), 0.01);
+        assert_eq!(report["beforeCapture"], json!(before.capture_evidence()));
+        assert_eq!(report["stage"], "after");
+        assert_eq!(report["error"]["message"], "followup timeout");
+        assert_eq!(report["error"]["evidence"]["cursorPreserved"], false);
+        assert_eq!(report["visualChangeObserved"], Value::Null);
+        assert_eq!(report["verified"], false);
+        let mut payload = json!({"verification":report,"dispatched":true}).as_object().unwrap().clone();
+        attach_interaction_session(&mut payload, outer, false);
+        assert_eq!(payload["dispatched"], true);
+        assert_eq!(payload["backgroundSafe"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn fallback_target_loss_blocks_dispatch_even_if_later_samples_match() {
         let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
         for matched in [None, Some(false)] {
@@ -3661,7 +3774,9 @@ mod tests {
     fn visual_followup_loss_prevents_difference_without_erasing_dispatch() {
         let owner = (windows::Win32::Foundation::HWND::default(), window::TargetIdentity { thread: 11, process: 22 });
         let other = (owner.0, window::TargetIdentity { thread: 33, process: 22 });
-        let (_, baseline) = interaction_preflight(None, true, || Some(owner), |_| Ok(frame(1, 1, [1, 2, 3, 255])), None).unwrap();
+        let mut sample = frame(1, 1, [1, 2, 3, 255]);
+        sample.session_observation = window::SessionObservation { foreground_preserved: Some(true), cursor_preserved: Some(true) };
+        let (_, baseline) = interaction_preflight(None, true, || Some(owner), |_| Ok(sample), None).unwrap();
         let (_, before) = baseline.unwrap();
         let before = before.unwrap();
         let capture = |target| { assert!(target == owner); Ok(frame(1, 1, [200, 2, 3, 255])) };
