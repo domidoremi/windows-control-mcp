@@ -1022,6 +1022,9 @@ fn retained_desktop_content(content: &Value) -> Value {
     ];
     let mut retained = json!({"ok":content.get("ok"),"provider":content.get("provider"),"error":content.get("error")});
     for section in ["data", "evidence"] {
+        if content.get(section).is_none() {
+            continue;
+        }
         let mut selected = serde_json::Map::new();
         if let Some(source) = content.get(section).and_then(Value::as_object) {
             for field in fields {
@@ -1079,6 +1082,11 @@ fn fixture_dispatch_status(requested: bool, click: Option<&Value>) -> Option<boo
         return Some(false);
     }
     let receipt = click?;
+    // Provider failures have evidence but no data. This is a dispatch observation,
+    // never an acknowledgement, session acceptance or verification of the action.
+    if receipt["ok"] == false && receipt.get("data").is_none() {
+        return receipt["evidence"]["dispatched"].as_bool();
+    }
     let dispatched = receipt["data"]["dispatched"].as_bool()?;
     (receipt["evidence"]["dispatched"] == dispatched).then_some(dispatched)
 }
@@ -1558,6 +1566,29 @@ mod tests {
                 receipt["evidence"]["dispatched"] = other;
                 assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
             }
+        }
+    }
+
+    #[test]
+    fn fixture_failure_retains_evidence_only_dispatch_without_confirming_session() {
+        for dispatched in [true, false] {
+            let mut failure = json!({"ok":false,"error":{"code":"provider_unavailable"},
+                "evidence":{"dispatched":dispatched,"verified":false}});
+            let receipt = retained_desktop_content(&failure);
+            assert_eq!(
+                fixture_dispatch_status(true, Some(&receipt)),
+                Some(dispatched)
+            );
+            assert!(!fixture_session_step("click", &receipt).ok);
+            for data in [json!({"dispatched":!dispatched}), json!({}), Value::Null] {
+                failure["data"] = data;
+                let receipt = retained_desktop_content(&failure);
+                assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
+            }
+            failure.as_object_mut().unwrap().remove("data");
+            failure["ok"] = json!(true);
+            let receipt = retained_desktop_content(&failure);
+            assert_eq!(fixture_dispatch_status(true, Some(&receipt)), None);
         }
     }
 
