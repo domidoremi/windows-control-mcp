@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.248](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.249](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -62,6 +62,8 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 | 视觉定位与变化观察 | WinRT OCR 和 PNG 模板匹配使用捕获帧；图像匹配不会分发输入。observe.waitFor 检查条件。observe.start 创建有时限的会话，不进行初始截图、OCR 或完整 UIA 扫描；原生 UIA 信号需显式启用，未经验证，也不能证明状态未变。observe.snapshot 读取或刷新有界的窗口/帧观察，observe.events 按页读取增量事件。须停止会话；原生回调清理未确认时，使用同一 sessionId 重试 observe.stop，会话过期后也可重试。 |
 
 observe.snapshot 启用 includeFrameDiff 时及隔离桌面捕获时，切换捕获路径会重建像素基线。对同一目标，PrintWindow 和无时间戳的 WGC 帧保留最近有效的 WGC 合成时间。更早的 WGC 帧返回 stale_observation 和 visualChangeObserved=null，不覆盖基线。隔离捕获仍可交付该图像。
+
+action.interact 指定 executionMode=background 和 verifyVisualChange=true 时，基线捕获必须确认前台和光标均未变化。采样变化或不完整会阻止消息发送，返回 baseline_session_unconfirmed、dispatchStage=before_dispatch 和 dispatched=false。仅捕获失败不阻止发送。发送后复查失败仍保留发送证据，返回 visualChangeObserved=null 和 verified=false。
 
 显式运行字符映射表验收时，启动前最多等待 5 秒，要求连续 500 毫秒的采样稳定。启动、操作和清理期间核对前台窗口、物理光标与最近输入时间。即使勾选状态和布局符合预期，采样变化或缺失也可导致验收失败。应用可能自行取得前台。采样不能证明全程未受干扰，也不能判定变化原因；结果仅适用于所选场景。
 

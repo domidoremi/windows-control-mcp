@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.248](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.249](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -62,6 +62,8 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 | 視覚検索と変化の観測 | WinRT OCR と PNG テンプレート照合は取得フレームを使用します。画像照合は入力を送信しません。observe.waitFor は条件を評価します。observe.start は初期スクリーンショット、OCR、完全な UIA スキャンを行わず、有効期間付きセッションを作成します。ネイティブ UIA シグナルは任意で有効化し、未検証で、変化がないことも証明しません。observe.snapshot は有効範囲内のウィンドウ/フレーム観測を読み取りまたは更新し、observe.events は差分イベントをページ単位で読み取ります。セッションを停止してください。ネイティブコールバックの終了が未確認の場合、有効期限後も同じ sessionId で observe.stop を再試行できます。 |
 
 includeFrameDiff を有効にした observe.snapshot と隔離デスクトップの画像取得では、経路の切り替え時に画素の比較基準を再設定します。同一対象の PrintWindow と時刻情報のない WGC フレームは、直近の有効な WGC 合成時刻を保持します。それより古い WGC フレームは stale_observation と visualChangeObserved=null を返し、比較基準を変更しません。隔離環境では画像自体を返すことがあります。
+
+action.interact で executionMode=background と verifyVisualChange=true を指定した場合、基準画像の取得時に前面ウィンドウとカーソルの両方が変わっていないことを確認します。変化がある場合や観測値が不完全な場合は送信せず、baseline_session_unconfirmed、dispatchStage=before_dispatch、dispatched=false を返します。画像取得の失敗だけでは送信を阻止しません。送信後の再確認に失敗した場合は送信記録を保持し、visualChangeObserved=null と verified=false を返します。
 
 明示的に実行する文字コード表のスモークテストは、起動前に最大 5 秒間、500 ミリ秒にわたるサンプルの安定を待ちます。起動、操作、終了処理中に前面ウィンドウ、物理カーソル、最終入力時刻を確認します。チェック状態とレイアウトが一致しても、サンプルの変化や欠落でテストが失敗することがあります。アプリが前面に出る場合があります。サンプルは全期間の状態維持や変化の原因を証明せず、結果は選択したシナリオに限られます。
 
