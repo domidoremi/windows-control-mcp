@@ -974,6 +974,41 @@ fn owned_desktop_ttl_closes_without_another_request() {
     assert_eq!(receipt["cleanupReason"], json!("ttl_expired"));
     assert_eq!(receipt["cleanupPending"], json!(false));
     assert_eq!(receipt["verified"], json!(false));
+    assert_eq!(receipt["lastOperation"]["action"], "launch");
+    let ttl = &receipt["ttlCleanup"];
+    assert_eq!(ttl["cleanupReason"], "ttl_expired");
+    assert_eq!(ttl["cleanupAttempted"], true);
+    assert_eq!(ttl["dispatched"], true);
+    let dispatch_attempts = ttl["dispatchPrimitiveAttempts"].as_u64().unwrap();
+    assert!(dispatch_attempts >= 1);
+    assert_eq!(
+        ttl["dispatchPrimitiveAcknowledgements"].as_u64(),
+        Some(dispatch_attempts)
+    );
+    assert_eq!(ttl["activeJobProcessesBeforeTermination"], 1);
+    assert_eq!(ttl["activeJobProcesses"], 0);
+    assert_eq!(ttl["retainedProcessAlive"], false);
+    assert_eq!(ttl["processCleanupVerified"], true);
+    assert_eq!(ttl["desktopHandleClosed"], true);
+    assert_eq!(ttl["closed"], true);
+    assert_eq!(ttl["verified"], false);
+    assert_eq!(ttl.get("visualChangeObserved"), Some(&Value::Null));
+    assert_eq!(ttl["continuousSessionSafetyVerified"], false);
+    for key in ["foregroundPreserved", "cursorPreserved"] {
+        assert!(matches!(ttl.get(key), Some(Value::Bool(_) | Value::Null)));
+    }
+    for key in ["requestId", "lastOperation", "ttlCleanup"] {
+        assert!(ttl.get(key).is_none());
+    }
+    let repeated = run(&sessions, json!({"action":"close","sessionId":id})).unwrap();
+    let inspected = run(&sessions, json!({"sessionId":id})).unwrap();
+    for current in [&receipt, &repeated, &inspected] {
+        assert_eq!(current["dispatched"], false);
+        assert_eq!(current["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(current["cleanupAttempted"], false);
+        assert_eq!(&current["ttlCleanup"], ttl);
+    }
+    println!("owned-desktop-ttl={ttl}");
 }
 
 #[test]
@@ -1064,13 +1099,9 @@ fn owned_desktop_resume_lease_detects_shutdown_or_expiry_after_prior_admission()
     );
 }
 
-#[test]
-fn owned_desktop_close_retains_busy_desktop_failure_for_explicit_retry() {
+fn with_busy_desktop<T>(desktop: HDESK, attempt: impl FnOnce() -> T) -> T {
     use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
-    let mut native =
-        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
-    native.verify_desktop().unwrap();
-    let raw = native.desktop.unwrap().0 as isize;
+    let raw = desktop.0 as isize;
     let (ready, received) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);
     let helper = thread::spawn(move || {
@@ -1084,7 +1115,64 @@ fn owned_desktop_close_retains_busy_desktop_failure_for_explicit_retry() {
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
         .unwrap();
-    let failed = native.close("explicit_close").unwrap_err();
+    let result = attempt();
+    release.send(()).unwrap();
+    helper.join().unwrap();
+    result
+}
+
+#[test]
+fn owned_desktop_ttl_failure_survives_explicit_retry() {
+    let mut registry = Registry::default();
+    let id = format!("isolated:{}", crate::trace_id());
+    let mut native = NativeSession::create(&id, 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    let desktop = native.desktop.unwrap();
+    native.expires = Instant::now();
+    registry.sessions.insert(id.clone(), native);
+    with_busy_desktop(desktop, || registry.expire());
+    registry.expire(); // A failed automatic close must not run again.
+    let inspect = || Request::Inspect {
+        id: Some(id.clone()),
+    };
+    let pending = registry.handle_request(inspect(), "pending");
+    let retried = registry
+        .handle_request(Request::Close { id: id.clone() }, "retry")
+        .unwrap();
+    let archived = registry.handle_request(inspect(), "after").unwrap();
+    let pending = pending.unwrap();
+    assert_eq!(pending["cleanupPending"], true);
+    assert_eq!(pending["cleanupAttempted"], false);
+    assert_eq!(pending["dispatched"], false);
+    let ttl = &pending["ttlCleanup"];
+    assert_eq!(ttl["closed"], false);
+    assert_eq!(ttl["cleanupPending"], true);
+    assert_eq!(ttl["cleanupAttempted"], true);
+    assert_eq!(ttl["desktopHandleClosed"], false);
+    assert_eq!(ttl["processCleanupVerified"], true);
+    assert_eq!(ttl["dispatched"], false);
+    assert_eq!(ttl["verified"], false);
+    assert_eq!(ttl["api"], "CloseDesktop(owned)");
+    assert_eq!(ttl["errorCode"], "provider_unavailable");
+    assert_eq!(ttl["hresult"], "0x800700AA");
+    assert!(ttl.get("foregroundPreserved").is_some());
+    assert!(ttl.get("cursorPreserved").is_some());
+    assert_eq!(retried["cleanupReason"], "explicit_close");
+    assert_eq!(retried["cleanupAttempted"], true);
+    assert_eq!(retried["closed"], true);
+    assert_eq!(retried["cleanupErrors"].as_array().unwrap().len(), 1);
+    assert_eq!(&retried["ttlCleanup"], ttl);
+    assert_eq!(&archived["ttlCleanup"], ttl);
+    println!("owned-desktop-ttl-failure={ttl}");
+}
+
+#[test]
+fn owned_desktop_close_retains_busy_desktop_failure_for_explicit_retry() {
+    let mut native =
+        NativeSession::create(&format!("isolated:{}", crate::trace_id()), 60_000, 512).unwrap();
+    native.verify_desktop().unwrap();
+    let failed = with_busy_desktop(native.desktop.unwrap(), || native.close("explicit_close"))
+        .unwrap_err();
     assert_eq!(failed.payload["closed"], json!(false));
     assert_eq!(failed.payload["cleanupPending"], json!(true));
     assert_eq!(failed.payload["processCleanupVerified"], json!(true));
@@ -1096,8 +1184,6 @@ fn owned_desktop_close_retains_busy_desktop_failure_for_explicit_retry() {
             .unwrap()
             .is_empty()
     );
-    release.send(()).unwrap();
-    helper.join().unwrap();
     let retried = native.close("explicit_close").unwrap();
     assert_eq!(retried["closed"], json!(true));
     assert_eq!(retried["cleanupPending"], json!(false));

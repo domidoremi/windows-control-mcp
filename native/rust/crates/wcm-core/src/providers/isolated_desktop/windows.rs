@@ -694,7 +694,7 @@ impl Registry {
             .collect();
         for id in expired {
             if let Some(session) = self.sessions.get_mut(&id) {
-                let result = session.close("ttl_expired");
+                let result = session.expire();
                 self.archive_if_closed(&id, &result);
             }
         }
@@ -895,6 +895,7 @@ struct NativeSession {
     sealed: bool,
     cleanup_reason: Option<String>,
     cleanup_errors: Vec<JsonObject>,
+    ttl_cleanup: Option<JsonObject>,
     last_operation: Option<JsonObject>,
     process_cleanup_verified: bool,
     shutdown: Arc<AtomicBool>,
@@ -1033,6 +1034,7 @@ impl NativeSession {
             sealed: false,
             cleanup_reason: None,
             cleanup_errors: Vec::new(),
+            ttl_cleanup: None,
             last_operation: None,
             process_cleanup_verified: false,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1122,6 +1124,9 @@ impl NativeSession {
             json!(indexed_errors(&self.cleanup_errors)),
         );
         data.insert("lastOperation".to_string(), json!(self.last_operation));
+        if let Some(ttl) = &self.ttl_cleanup {
+            data.insert("ttlCleanup".into(), json!(ttl));
+        }
         data.insert(
             "state".to_string(),
             json!(if self.sealed {
@@ -1440,6 +1445,7 @@ impl NativeSession {
     fn inspect(&self) -> Result<JsonObject, ProviderError> {
         let mut data = self.summary("inspect");
         if self.sealed {
+            data.insert("cleanupAttempted".into(), json!(false));
             return Ok(data);
         }
         let result: Result<(), ProviderError> = (|| {
@@ -1660,6 +1666,60 @@ impl NativeSession {
             enumeration_succeeded,
             truncated: enumeration.truncated,
         })
+    }
+
+    fn expire(&mut self) -> Result<JsonObject, ProviderError> {
+        // This close has no caller. Keep its observations separate from the last
+        // request and from any later inspection or explicit cleanup retry.
+        let before = SessionSnapshot::capture();
+        let mut result = self.close("ttl_expired");
+        let observation = SessionSnapshot::capture().observation_since(before);
+        let (data, code) = match &mut result {
+            Ok(data) => (data, None),
+            Err(err) => (&mut err.payload, Some(err.code.as_str())),
+        };
+        let mut ttl = JsonObject::new();
+        crate::providers::action_evidence::copy_dispatch_and_readback(data, &mut ttl);
+        for key in [
+            "action",
+            "route",
+            "state",
+            "closed",
+            "cleanupAttempted",
+            "cleanupReason",
+            "cleanupPending",
+            "processCleanupVerified",
+            "activeJobProcessesBeforeClose",
+            "activeJobProcessesBeforeTermination",
+            "activeJobProcesses",
+            "retainedProcessAlive",
+            "workerProcessHandleRetained",
+            "workerProcessAlive",
+            "workerCleanup",
+            "workerCleanupFailure",
+            "desktopHandleClosed",
+            "desktopObjectDestroyed",
+            "api",
+            "hresult",
+            "verified",
+            "visualChangeObserved",
+            "continuousSessionSafetyVerified",
+        ] {
+            if let Some(value) = data.get(key) {
+                ttl.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(code) = code {
+            ttl.insert("errorCode".into(), json!(code));
+        }
+        observation.attach(&mut ttl, true);
+        // The registry archives only successful closes.
+        if let Ok(data) = &mut result {
+            data.insert("ttlCleanup".into(), Value::Object(ttl));
+        } else {
+            self.ttl_cleanup = Some(ttl);
+        }
+        result
     }
 
     fn close(&mut self, reason: &str) -> Result<JsonObject, ProviderError> {
