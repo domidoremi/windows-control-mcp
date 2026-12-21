@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.249](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.250](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -73,4 +73,4 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
-- window.isolation 管理虚拟桌面归属，不会创建隔离执行平面。隐藏工具 isolation.session 需要 WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1；显式 startWorker 还需要 exec 确认和 reason。它在自有非输入桌面和关闭时终止的 Job 中执行有限且依赖应用兼容性的捕获与 UIA 操作。它不会切换桌面、提供系统输入或消息回退，不保证兼容任意应用，也不是安全边界。关闭自有隔离会话并停止观察会话；原生回调移除未确认时，检查清理证据并用同一 sessionId 重试 observe.stop，会话过期后也可重试。
+- window.isolation 管理虚拟桌面归属，不会创建隔离执行平面。隐藏工具 isolation.session 需要 WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1；显式 startWorker 还需要 exec 确认和 reason。它在自有非输入桌面和关闭时终止的 Job 中执行有限且依赖应用兼容性的捕获与 UIA 操作。它不会切换桌面、提供系统输入或消息回退，不保证兼容任意应用，也不是安全边界。关闭自有隔离会话并停止观察会话；原生回调移除未确认时，检查清理证据并用同一 sessionId 重试 observe.stop，会话过期后也可重试。TTL 清理回执单独保存在 ttlCleanup 中，包含派发确认及可用的前台/光标观测；它不会替换 lastOperation，也不会伪造调用方请求。后续 inspect 会报告 cleanupAttempted=false；TTL 清理成功后的重复 close 也会报告该值。TTL 清理失败仍可检查，并可由显式 close 重试。

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.249](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.250](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -73,4 +73,4 @@ The active window or a screen region is never substituted for a requested target
 
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
-- window.isolation manages virtual desktop placement and does not create an isolated execution plane. The hidden isolation.session tool requires WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1; explicit startWorker also requires the exec acknowledgement and a reason. It uses an owned non-input desktop and kill-on-close Job for limited, app-dependent capture and UIA work. It does not switch desktops, provide system input or message fallback, guarantee arbitrary-app support, or form a security boundary. Close owned isolation sessions and stop observation sessions; inspect cleanup evidence and retry observe.stop with the same sessionId when native callback removal is unacknowledged, including after expiry.
+- window.isolation manages virtual desktop placement and does not create an isolated execution plane. The hidden isolation.session tool requires WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1; explicit startWorker also requires the exec acknowledgement and a reason. It uses an owned non-input desktop and kill-on-close Job for limited, app-dependent capture and UIA work. It does not switch desktops, provide system input or message fallback, guarantee arbitrary-app support, or form a security boundary. Close owned isolation sessions and stop observation sessions; inspect cleanup evidence and retry observe.stop with the same sessionId when native callback removal is unacknowledged, including after expiry. TTL cleanup is retained separately as ttlCleanup with dispatch acknowledgements and available foreground/cursor observations; it does not replace lastOperation or fabricate a caller request. Subsequent inspect reports cleanupAttempted=false; repeated close does too after successful TTL cleanup. Failed TTL cleanup remains inspectable and explicit close can retry it.

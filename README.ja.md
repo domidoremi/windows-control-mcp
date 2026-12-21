@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.249](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.250](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -73,4 +73,4 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
-- window.isolation は仮想デスクトップの所属を管理し、分離実行環境は作成しません。非表示の isolation.session ツールには WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 が必要です。明示的な startWorker には exec の確認と理由も必要です。自分が所有する非入力デスクトップと終了時にプロセスを終了する Job で、アプリ依存の限定的な画像取得と UIA 操作を行います。デスクトップ切り替え、システム入力、メッセージフォールバック、任意アプリへの対応は提供せず、セキュリティ境界でもありません。自分の分離セッションを閉じ、観測セッションを停止してください。ネイティブコールバックの削除が未確認の場合は、清掃状況を確認し、同じ sessionId で observe.stop を再試行できます。有効期限後も再試行できます。
+- window.isolation は仮想デスクトップの所属を管理し、分離実行環境は作成しません。非表示の isolation.session ツールには WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 が必要です。明示的な startWorker には exec の確認と理由も必要です。自分が所有する非入力デスクトップと終了時にプロセスを終了する Job で、アプリ依存の限定的な画像取得と UIA 操作を行います。デスクトップ切り替え、システム入力、メッセージフォールバック、任意アプリへの対応は提供せず、セキュリティ境界でもありません。自分の分離セッションを閉じ、観測セッションを停止してください。ネイティブコールバックの削除が未確認の場合は、清掃状況を確認し、同じ sessionId で observe.stop を再試行できます。有効期限後も再試行できます。TTL クリーンアップは ttlCleanup に分けて記録し、ディスパッチ確認と取得可能なフォアグラウンド/カーソル観測を保持します。lastOperation を置き換えず、呼び出し元のリクエストも作成しません。後続の inspect は cleanupAttempted=false を返し、TTL クリーンアップ成功後の重複 close も同じ値を返します。TTL クリーンアップの失敗は確認でき、明示的な close で再試行できます。
