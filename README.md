@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.250](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.251](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -24,6 +24,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 ~~~
 
 Use the printed executable path in the client configuration. The server does not require an HTTP service.
+
+Before core-only native capture tests, rebuild wcm-mcp in the same CARGO_TARGET_DIR; testing wcm-core alone does not rebuild windows-control-mcp-native.exe. Parsed PrintWindow headers retain replyVersionExpected and replyVersionReported under printWindowWorker, including rejected versions. These diagnostics do not accept a mismatched frame or verify an action.
 
 Codex (config.toml):
 

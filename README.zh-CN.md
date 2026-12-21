@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.250](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.251](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -24,6 +24,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 ~~~
 
 将输出的可执行文件路径填入客户端配置；服务不需要 HTTP 监听。
+
+仅运行核心包原生捕获测试前，必须在同一 CARGO_TARGET_DIR 重建 wcm-mcp；单独测试 wcm-core 不会重建 windows-control-mcp-native.exe。PrintWindow 回包头解析完成后，在 printWindowWorker 中保留 replyVersionExpected 和 replyVersionReported，包括被拒绝的版本；这些诊断不会接纳版本不匹配的帧，也不会验证动作结果。
 
 Codex（config.toml）：
 

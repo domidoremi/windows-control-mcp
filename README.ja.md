@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.250](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.251](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -24,6 +24,8 @@ cargo build --manifest-path native/rust/Cargo.toml --workspace --locked -j 1
 ~~~
 
 表示された実行ファイルのパスをクライアント設定に入れます。HTTP サービスは不要です。
+
+コア単体のネイティブ画像取得テスト前には、同じ CARGO_TARGET_DIR で wcm-mcp を再ビルドする必要があります。wcm-core 単体のテストは windows-control-mcp-native.exe を再ビルドしません。解析済み PrintWindow ヘッダーは、拒否されたバージョンを含め、printWindowWorker に replyVersionExpected と replyVersionReported を保持します。この診断は不一致のフレームを受け入れず、操作結果も検証しません。
 
 Codex（config.toml）：
 
