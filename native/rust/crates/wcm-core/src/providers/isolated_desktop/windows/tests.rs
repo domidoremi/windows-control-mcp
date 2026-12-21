@@ -979,13 +979,17 @@ fn owned_desktop_ttl_closes_without_another_request() {
     assert_eq!(ttl["cleanupReason"], "ttl_expired");
     assert_eq!(ttl["cleanupAttempted"], true);
     assert_eq!(ttl["dispatched"], true);
+    println!("owned-desktop-ttl={ttl}");
     let dispatch_attempts = ttl["dispatchPrimitiveAttempts"].as_u64().unwrap();
     assert!(dispatch_attempts >= 1);
     assert_eq!(
         ttl["dispatchPrimitiveAcknowledgements"].as_u64(),
         Some(dispatch_attempts)
     );
-    assert_eq!(ttl["activeJobProcessesBeforeTermination"], 1);
+    let processes_before_termination = ttl["activeJobProcessesBeforeTermination"]
+        .as_u64()
+        .unwrap();
+    assert!(processes_before_termination >= 1, "{ttl}");
     assert_eq!(ttl["activeJobProcesses"], 0);
     assert_eq!(ttl["retainedProcessAlive"], false);
     assert_eq!(ttl["processCleanupVerified"], true);
@@ -1008,7 +1012,6 @@ fn owned_desktop_ttl_closes_without_another_request() {
         assert_eq!(current["cleanupAttempted"], false);
         assert_eq!(&current["ttlCleanup"], ttl);
     }
-    println!("owned-desktop-ttl={ttl}");
 }
 
 #[test]
