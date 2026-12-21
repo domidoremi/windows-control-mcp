@@ -199,6 +199,7 @@ struct ReplyReader {
     header: Vec<u8>,
     envelope: Option<Envelope>,
     identity_mismatch: Option<&'static str>,
+    reported_version: Option<String>,
     progress: Option<Progress>,
     pixels: Vec<u8>,
     expected_bytes: usize,
@@ -219,6 +220,7 @@ impl ReplyReader {
             header: Vec::new(),
             envelope: None,
             identity_mismatch: None,
+            reported_version: None,
             progress: None,
             pixels: Vec::new(),
             expected_bytes: 0,
@@ -251,6 +253,7 @@ impl ReplyReader {
             })?;
             self.header.clear();
             bytes = &bytes[end + 1..];
+            self.reported_version = Some(envelope.version.clone());
             let mismatch = if envelope.version != crate::SERVER_VERSION {
                 Some("version")
             } else if envelope.worker_process != self.worker_process {
@@ -771,6 +774,14 @@ impl CaptureChild {
             }
             let pushed = reader.push(&self.io.buffer[..completed.bytes]);
             attach_progress(&mut self.evidence, reader.progress.as_ref());
+            if let Some(version) = &reader.reported_version {
+                self.evidence.insert(
+                    "replyVersionExpected".to_string(),
+                    json!(crate::SERVER_VERSION),
+                );
+                self.evidence
+                    .insert("replyVersionReported".to_string(), json!(version));
+            }
             if let Some(field) = reader.identity_mismatch {
                 self.evidence.insert("replyIdentityMismatch".to_string(), json!(field));
             }
@@ -1906,6 +1917,7 @@ mod tests {
         assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
         assert!(reader.progress.is_none());
         assert_eq!(reader.produced(), Some(true));
+        assert_eq!(reader.reported_version.as_deref(), Some(crate::SERVER_VERSION));
     }
 
     #[test]
@@ -1993,6 +2005,7 @@ mod tests {
                 json!("print_window_worker_identity_mismatch")
             );
             assert_eq!(reader.identity_mismatch, Some(field));
+            assert_eq!(reader.reported_version.as_deref(), Some(reply.version.as_str()));
             assert_eq!(reader.produced(), None);
         }
     }
@@ -2614,15 +2627,24 @@ mod tests {
     #[test]
     fn worker_progress_version_mismatch_reports_first_field_without_accepting_a_frame() {
         let error = capture_using(
-            target(), FrameByteBudget::default(),
-            |pipe, target, _, desktop| transport_command(pipe, target, "progress_version_mismatch", desktop),
-        ).unwrap_err();
-        assert_eq!(error.payload["degradedReason"], "print_window_worker_identity_mismatch");
+            target(),
+            FrameByteBudget::default(),
+            |pipe, target, _, desktop| {
+                transport_command(pipe, target, "progress_version_mismatch", desktop)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.payload["degradedReason"],
+            "print_window_worker_identity_mismatch"
+        );
         assert_eq!(error.payload["captureOutputDelivered"], false);
         assert_eq!(error.payload["dispatched"], false);
         assert_eq!(error.payload["verified"], false);
         let worker = &error.payload["printWindowWorker"];
         assert_eq!(worker["replyIdentityMismatch"], "version");
+        assert_eq!(worker["replyVersionExpected"], crate::SERVER_VERSION);
+        assert_eq!(worker["replyVersionReported"], "0.0.0");
         assert_eq!(worker["workerProgressCount"], 0);
         assert_eq!(worker["workerRequestSubmitted"], true);
         assert_eq!(worker["workerReplyReceived"], false);
@@ -2665,6 +2687,12 @@ mod tests {
                 assert_eq!(evidence["workerProgressCount"], json!(1));
                 assert_eq!(evidence["workerLastStage"], json!("native_geometry_query"));
             } else {
+                assert!(
+                    !evidence
+                        .as_object()
+                        .unwrap()
+                        .contains_key("replyVersionReported")
+                );
                 assert_eq!(evidence["workerProgressCount"], json!(0));
                 assert_eq!(evidence["workerLastStage"], serde_json::Value::Null);
             }
