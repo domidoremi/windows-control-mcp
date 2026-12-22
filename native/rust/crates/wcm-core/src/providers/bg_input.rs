@@ -2277,6 +2277,69 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn assert_live_capture_route(evidence: &crate::types::JsonObject, output_delivered: bool) {
+        let route = evidence
+            .get("route")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("missing capture route: {evidence:?}"));
+        assert!(
+            matches!(route, "wgc-d3d11" | "print-window"),
+            "unsupported capture route: {route:?}; evidence={evidence:?}"
+        );
+        assert_eq!(evidence.get("captureProduced"), Some(&json!(true)), "{evidence:?}");
+        assert_eq!(
+            evidence.get("captureFrameReadbackCompleted"),
+            Some(&json!(true)),
+            "{evidence:?}"
+        );
+        assert_eq!(
+            evidence.get("captureOutputDelivered"),
+            Some(&json!(output_delivered)),
+            "{evidence:?}"
+        );
+        if route == "print-window" {
+            assert_eq!(
+                evidence.get("printWindowFallbackAttempted"),
+                Some(&json!(true)),
+                "{evidence:?}"
+            );
+            if output_delivered {
+                assert!(
+                    matches!(
+                        evidence.get("degradedReason").and_then(serde_json::Value::as_str),
+                        Some("wgc_unavailable_used_print_window" | "wgc_black_frame_used_print_window")
+                    ),
+                    "PrintWindow fallback reason missing: {evidence:?}"
+                );
+            }
+            assert!(
+                evidence
+                    .get("wgcError")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|error| !error.is_empty()),
+                "PrintWindow fallback must retain the WGC error: {evidence:?}"
+            );
+            for key in [
+                "frameProduced",
+                "frameReadbackCompleted",
+                "workerExitObserved",
+                "ipcHandlesReleased",
+            ] {
+                assert_eq!(
+                    evidence["printWindowWorker"][key],
+                    json!(true),
+                    "{key}: {evidence:?}"
+                );
+            }
+            assert_eq!(
+                evidence["printWindowWorker"]["pendingProcessRetained"],
+                json!(false),
+                "{evidence:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
     fn last_input_tick() -> Option<u32> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
         let mut info = LASTINPUTINFO {
@@ -3150,7 +3213,7 @@ mod tests {
         assert_eq!(cap1.get("backgroundSafe"), Some(&json!(true)), "cap1={cap1:?}");
         assert_eq!(cap1.get("windowStateChanged"), Some(&json!(false)), "cap1={cap1:?}");
         assert_live_session_preserved(before_capture, &cap1);
-        assert_eq!(cap1.get("route"), Some(&json!("wgc-d3d11")));
+        assert_live_capture_route(&cap1, true);
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
 
         let img1 = img1_result.expect("decode original occluded PNG");
@@ -3438,7 +3501,7 @@ mod tests {
         assert_eq!(woken_cap.get("backgroundSafe"), Some(&json!(true)));
         assert_observed_wake_boundary(&woken_cap);
         assert_live_session_preserved(before_wake, &woken_cap);
-        assert_eq!(woken_cap.get("route"), Some(&json!("wgc-d3d11")));
+        assert_live_capture_route(&woken_cap, true);
         assert_ne!(unsafe { GetForegroundWindow() }, target_hwnd);
         let img3 = img3_result.expect("decode original background-wake PNG");
         let c3 = (((img3.height / 2) * img3.width + (img3.width / 2)) * 4) as usize;
@@ -3498,7 +3561,7 @@ mod tests {
         eprintln!("[live-capture-evidence] phase=minimized-output-failure {}",
             capture_record(&failed_result, &failed_image, before_failed_capture, after_failed_capture, (input_before_failed, input_after_failed)));
         let failed_capture = failed_result.unwrap_err();
-        assert_eq!(failed_capture.payload["route"], json!("wgc-d3d11"));
+        assert_live_capture_route(&failed_capture.payload, false);
         assert_eq!(failed_capture.payload["captureReliable"], json!(false));
         assert_eq!(failed_capture.payload["windowStateChanged"], json!(true));
         assert_eq!(failed_capture.payload["wokeFromMinimized"], json!(true));
