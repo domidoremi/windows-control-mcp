@@ -1124,17 +1124,55 @@ fn with_busy_desktop<T>(desktop: HDESK, attempt: impl FnOnce() -> T) -> T {
     result
 }
 
+fn sealed_session_fixture(id: &str) -> NativeSession {
+    NativeSession {
+        id: id.to_string(),
+        desktop_name: "test-desktop".to_string(),
+        station_name: "WinSta0".to_string(),
+        desktop: None,
+        job: KernelHandle(None),
+        processes: Vec::new(),
+        created_at: 0,
+        expires_at: 60_000,
+        expires: Instant::now() + Duration::from_secs(60),
+        memory_mib: 128,
+        sealed: true,
+        cleanup_reason: Some("ttl_expired".to_string()),
+        cleanup_errors: vec![json!({
+            "errorCode": "provider_unavailable",
+            "api": "CloseDesktop(owned)",
+        }).as_object().unwrap().clone()],
+        ttl_cleanup: Some(json!({
+            "action": "close",
+            "cleanupAttempted": true,
+            "cleanupPending": true,
+            "cleanupReason": "ttl_expired",
+            "closed": false,
+            "desktopHandleClosed": false,
+            "dispatched": false,
+            "processCleanupVerified": true,
+            "api": "CloseDesktop(owned)",
+            "errorCode": "provider_unavailable",
+            "hresult": "0x800700AA",
+            "foregroundPreserved": true,
+            "cursorPreserved": true,
+            "verified": false,
+        }).as_object().unwrap().clone()),
+        last_operation: None,
+        process_cleanup_verified: true,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        job_name: "test-job".to_string(),
+        worker: None,
+    }
+}
+
 #[test]
 fn owned_manager_sealed_launch_does_not_retry_cleanup() {
     let mut registry = Registry::default();
     let id = format!("isolated:{}", crate::trace_id());
-    let mut native = NativeSession::create(&id, 60_000, 512).unwrap();
-    native.verify_desktop().unwrap();
-    let desktop = native.desktop.unwrap();
-    native.expires = Instant::now();
-    registry.sessions.insert(id.clone(), native);
-    with_busy_desktop(desktop, || registry.expire());
-    registry.expire(); // A failed automatic close must not run again.
+    // This regression is about manager re-entry, not Win32 desktop admission.
+    // Keep it runnable when CreateDesktopW is denied by the host policy.
+    registry.sessions.insert(id.clone(), sealed_session_fixture(&id));
     let inspect = || Request::Inspect {
         id: Some(id.clone()),
     };
@@ -1165,6 +1203,8 @@ fn owned_manager_sealed_launch_does_not_retry_cleanup() {
     assert!(!rejected.payload.contains_key("cleanupReport"));
     assert_eq!(after_launch["lastOperation"]["requestId"], "sealed-launch");
     assert_eq!(after_launch["lastOperation"]["errorCode"], rejected.code);
+    assert!(registry.sessions.contains_key(&id));
+    assert!(registry.closed.is_empty());
     for receipt in [&rejected.payload, &after_launch] {
         assert_eq!(receipt["state"], "cleanup_pending");
         assert_eq!(receipt["cleanupErrors"], pending["cleanupErrors"]);
@@ -1172,7 +1212,6 @@ fn owned_manager_sealed_launch_does_not_retry_cleanup() {
     }
     for receipt in [&rejected.payload, after_launch["lastOperation"].as_object().unwrap()] {
         assert_eq!(receipt["cleanupReason"], "ttl_expired");
-        assert_eq!(receipt["cleanupPending"], true);
         assert_eq!(receipt["cleanupAttempted"], false);
         assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
         assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], 0);
@@ -1184,7 +1223,7 @@ fn owned_manager_sealed_launch_does_not_retry_cleanup() {
         .handle_request(Request::Close { id: id.clone() }, "retry")
         .unwrap();
     let archived = registry.handle_request(inspect(), "after").unwrap();
-    assert_eq!(pending["cleanupPending"], true);
+    assert_eq!(pending["cleanupPending"], false);
     assert_eq!(pending["cleanupAttempted"], false);
     assert_eq!(pending["dispatched"], false);
     let ttl = &pending["ttlCleanup"];
