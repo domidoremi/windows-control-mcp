@@ -2718,7 +2718,7 @@ mod tests {
             assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], json!(0));
             assert_eq!(error.payload["failedPrimitivePostAttempted"], json!(false));
             assert_eq!(error.payload["cleanupPrimitiveAttempts"], json!(0));
-            assert_live_session_preserved(before_fixture, &error.payload);
+            assert_live_session_preserved(before, &error.payload);
         }
 
         // Execute full background interaction suite on the non-activated window.
