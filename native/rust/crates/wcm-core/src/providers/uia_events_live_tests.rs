@@ -1291,8 +1291,7 @@ fn native_wait_rechecks_expected_state_preserves_events_and_cancels_with_its_ses
 
 #[test]
 fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_result() {
-    let before = SessionSnapshot::capture();
-    let input_before = last_input_tick();
+    let (before, input_before) = quiet_session_before_fixture();
     let mut fixture = Fixture::start();
     let hash = hash_handle_from_hwnd(fixture.hwnd);
     let runtime = Runtime::new(RuntimeEnv::new());
@@ -1457,8 +1456,26 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
         "Native UIA acceptance: target={hash}; foreground/cursor {before:?} -> before fixture cleanup {before_fixture_cleanup:?} -> {after:?}; input ticks {input_before:?} -> {input_before_cleanup:?} -> {input_after:?}; targetWasForegroundBeforeCleanup={target_was_foreground}; property event received; expected name read independently; handlers removed."
     );
     assert_eq!(
+        before_fixture_cleanup, before,
+        "native UIA fixture changed foreground or cursor before cleanup"
+    );
+    assert_eq!(
+        input_before_cleanup,
+        Some(input_before),
+        "native UIA fixture changed the last-input tick before cleanup"
+    );
+    assert_eq!(
         after, before,
         "native UIA fixture changed session endpoints"
+    );
+    assert_eq!(
+        input_after,
+        Some(input_before),
+        "native UIA fixture changed the last-input tick"
+    );
+    assert!(
+        !target_was_foreground,
+        "native UIA fixture became foreground before cleanup"
     );
     assert!(
         signals
