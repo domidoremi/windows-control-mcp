@@ -565,6 +565,59 @@ fn baseline_failure_report(condition: &str, error: &ProviderError) -> serde_json
     report
 }
 
+fn assert_transition_capture_route<'a>(
+    evidence: &'a serde_json::Value,
+    route_field: &str,
+) -> &'a str {
+    let route = evidence[route_field]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing transition capture route: {evidence:?}"));
+    assert!(
+        matches!(route, "wgc-d3d11" | "print-window"),
+        "unsupported transition capture route: {route:?}"
+    );
+    for key in [
+        "captureProduced",
+        "captureFrameReadbackCompleted",
+        "captureOutputDelivered",
+        "captureReliable",
+    ] {
+        assert_eq!(evidence[key], json!(true), "{key}: {evidence:?}");
+    }
+    if route == "print-window" {
+        assert!(
+            matches!(
+                evidence["degradedReason"].as_str(),
+                Some("wgc_unavailable_used_print_window" | "wgc_black_frame_used_print_window")
+            ),
+            "PrintWindow must retain the WGC fallback reason: {evidence:?}"
+        );
+        assert!(
+            evidence["wgcError"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        assert_eq!(evidence["printWindowFallbackAttempted"], json!(true));
+        for key in [
+            "frameProduced",
+            "frameReadbackCompleted",
+            "workerExitObserved",
+            "ipcHandlesReleased",
+        ] {
+            assert_eq!(
+                evidence["printWindowWorker"][key],
+                json!(true),
+                "{key}: {evidence:?}"
+            );
+        }
+        assert_eq!(
+            evidence["printWindowWorker"]["pendingProcessRetained"],
+            json!(false)
+        );
+    }
+    route
+}
+
 fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     use base64::Engine as _;
 
@@ -801,11 +854,7 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
     }
     assert_eq!(first["windowMinimizedBefore"], json!(true));
     assert_eq!(first["windowMinimizedAfter"], json!(false));
-    assert_eq!(
-        first[if frame_wait { "route" } else { "captureRoute" }],
-        json!("wgc-d3d11")
-    );
-    assert_eq!(first["captureProduced"], json!(true));
+    assert_transition_capture_route(first, if frame_wait { "route" } else { "captureRoute" });
     if !frame_wait {
         assert_eq!(first["observationCompleted"], json!(true));
     }
@@ -821,7 +870,7 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         })
     );
     for sample in samples.captures.iter().take(2) {
-        assert_eq!(sample["capture"]["route"], json!("wgc-d3d11"));
+        assert_transition_capture_route(&sample["capture"], "route");
         assert_eq!(
             sample["independentlyCheckedMatchingMarkerPixels"],
             json!(if disappearance { 576 } else { 288 })
@@ -880,6 +929,7 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
         assert_eq!(result["ok"], json!(true), "{result:?}");
         if frame_wait {
             assert_eq!(latest, &samples.captures.last().unwrap()["capture"]);
+            assert_transition_capture_route(latest, "route");
             let comparison = &samples.captures.last().unwrap()["independentPixelComparison"];
             assert_eq!(comparison["dimensionsMatch"], json!(true));
             assert_eq!(comparison["byteCountsMatch"], json!(true));
@@ -900,7 +950,7 @@ fn run_visual_wait_transition(condition: &str, mutation: FixtureMutation) {
             assert_eq!(first["observationStatus"], json!("not_found"));
             assert_eq!(first["error"]["code"], json!("target_not_found"));
             assert_eq!(latest["observationStatus"], json!("found"));
-            assert_eq!(latest["captureRoute"], json!("wgc-d3d11"));
+            assert_transition_capture_route(latest, "captureRoute");
         }
         assert_eq!(
             samples.captures.last().unwrap()["independentlyCheckedMatchingMarkerPixels"],
