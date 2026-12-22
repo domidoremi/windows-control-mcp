@@ -2009,8 +2009,7 @@ fn deferred_file_output_preserves_locked_target_when_commit_fails() {
 }
 
 fn deferred_output_fixture(prefix: &str) -> PrintFixturePng {
-    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    PrintFixturePng(target_dir.join(format!("{prefix}-{}.png", crate::result::trace_id())))
+    PrintFixturePng(std::env::temp_dir().join(format!("{prefix}-{}.png", crate::result::trace_id())))
 }
 
 #[test]
