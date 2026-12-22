@@ -1319,7 +1319,8 @@ fn print_native_geometry(hwnd: HWND) -> serde_json::Value {
 fn assert_print_worker_completed(evidence: &JsonObject) {
     let worker = &evidence["printWindowWorker"];
     for key in [
-        "workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+        "workerRequestSubmitted", "workerReplyHeaderParsed",
+        "workerReplyReceived", "workerReplyCompleted",
         "workerIpcEofObserved",
         "workerExitObserved", "ioCompleted", "ipcHandlesReleased",
     ] {

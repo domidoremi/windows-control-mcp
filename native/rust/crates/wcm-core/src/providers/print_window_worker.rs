@@ -774,6 +774,10 @@ impl CaptureChild {
             }
             let pushed = reader.push(&self.io.buffer[..completed.bytes]);
             attach_progress(&mut self.evidence, reader.progress.as_ref());
+            self.evidence.insert(
+                "workerReplyHeaderParsed".to_string(),
+                json!(reader.reported_version.is_some()),
+            );
             if let Some(version) = &reader.reported_version {
                 self.evidence.insert(
                     "replyVersionExpected".to_string(),
@@ -1270,7 +1274,8 @@ fn worker_not_created(mut error: ProviderError) -> ProviderError {
         "executionPolicy":"isolated_process_bounded_wait",
         "workerObservationScope":"current_request",
         "workerProcessCreationAttempted":false,"workerProcessCreationSucceeded":false,
-        "workerRequestSubmitted":false,"workerReplyReceived":false,"workerReplyCompleted":false,
+        "workerRequestSubmitted":false,"workerReplyHeaderParsed":false,
+        "workerReplyReceived":false,"workerReplyCompleted":false,
         "workerIpcEofObserved":false,
         "frameProduced":false,"frameReadbackCompleted":false,
         "cleanupPending":false,"pendingProcessRetained":false,
@@ -1356,7 +1361,8 @@ fn capture_using(
         "workerProcessCreationAttempted":true,"workerProcessCreationSucceeded":true,
         "workerProcessId":child.id(),"workerWaitTimeoutMs":WAIT_TIMEOUT.as_millis(),
         "workerCleanupTimeoutMs":CLEANUP_TIMEOUT.as_millis(),
-        "workerRequestSubmitted":false,"workerReplyReceived":false,"workerReplyCompleted":false,
+        "workerRequestSubmitted":false,"workerReplyHeaderParsed":false,
+        "workerReplyReceived":false,"workerReplyCompleted":false,
         "workerIpcEofObserved":false,
         "workerTerminationAttempted":false,"workerTerminationAcknowledged":null,
         "ioCancellationAttempted":false,"ioCancellationAcknowledged":null,
@@ -2247,7 +2253,8 @@ mod tests {
     fn pending_cleanup_keeps_previous_frame_out_of_current_request_progress() {
         let previous = json!({
             "workerProcessId": 99, "workerObservationScope": "current_request",
-            "workerRequestSubmitted": true, "workerReplyReceived": true,
+            "workerRequestSubmitted": true, "workerReplyHeaderParsed": true,
+            "workerReplyReceived": true,
             "frameProduced": true, "frameReadbackCompleted": null,
             "workerProgressCount": 3, "workerLastStage": "native_geometry_query",
             "workerLastStageSequence": 3, "workerLastStageElapsedMs": 7,
@@ -2270,6 +2277,7 @@ mod tests {
             "workerProcessCreationAttempted",
             "workerProcessCreationSucceeded",
             "workerRequestSubmitted",
+            "workerReplyHeaderParsed",
             "workerReplyReceived",
             "workerReplyCompleted",
             "workerIpcEofObserved",
@@ -2305,6 +2313,7 @@ mod tests {
         let worker = &error.payload["printWindowWorker"];
         assert_eq!(worker["workerProcessCreationAttempted"], json!(false));
         assert_eq!(worker["workerRequestSubmitted"], json!(false));
+        assert_eq!(worker["workerReplyHeaderParsed"], json!(false));
         assert_eq!(worker["workerStateObserved"], json!(false));
         assert_eq!(worker["cleanupPending"], serde_json::Value::Null);
         assert_eq!(worker["pendingProcessRetained"], serde_json::Value::Null);
@@ -2467,6 +2476,7 @@ mod tests {
         );
         assert_eq!(evidence["frameProduced"], expected_produced);
         assert_eq!(evidence["workerRequestSubmitted"], json!(true));
+        assert_eq!(evidence["workerReplyHeaderParsed"], json!(mode != "no_reply"));
         assert_eq!(evidence["workerExitObserved"], json!(true));
         assert_eq!(evidence["ioCompleted"], json!(true));
         assert_eq!(evidence["ipcHandlesReleased"], json!(true));
@@ -2517,7 +2527,8 @@ mod tests {
         assert_eq!(error.message, "original reported progress write failure");
         assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_failed"));
         let worker = &error.payload["printWindowWorker"];
-        for key in ["workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+        for key in ["workerRequestSubmitted", "workerReplyHeaderParsed",
+            "workerReplyReceived", "workerReplyCompleted",
             "workerIpcEofObserved", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
             assert_eq!(worker[key], json!(true), "{key}");
         }
@@ -2554,7 +2565,8 @@ mod tests {
         assert_eq!(error.payload["dispatched"], false);
         assert_eq!(error.payload["verified"], false);
         let worker = &error.payload["printWindowWorker"];
-        for key in ["workerRequestSubmitted", "workerReplyReceived", "workerReplyCompleted",
+        for key in ["workerRequestSubmitted", "workerReplyHeaderParsed",
+            "workerReplyReceived", "workerReplyCompleted",
             "workerIpcEofObserved", "workerExitObserved", "ioCompleted", "ipcHandlesReleased"] {
             assert_eq!(worker[key], true, "{key}");
         }
@@ -2609,7 +2621,8 @@ mod tests {
         ).unwrap_err();
         let worker = &error.payload["printWindowWorker"];
         assert_eq!(error.payload["degradedReason"], json!("print_window_worker_reply_invalid"));
-        for key in ["workerReplyReceived", "workerIpcEofObserved", "workerExitObserved",
+        for key in ["workerReplyHeaderParsed", "workerReplyReceived",
+            "workerIpcEofObserved", "workerExitObserved",
             "ioCompleted", "ipcHandlesReleased", "frameProduced"] {
             assert_eq!(worker[key], json!(true), "{key}");
         }
@@ -2645,6 +2658,7 @@ mod tests {
         assert_eq!(worker["replyIdentityMismatch"], "version");
         assert_eq!(worker["replyVersionExpected"], crate::SERVER_VERSION);
         assert_eq!(worker["replyVersionReported"], "0.0.0");
+        assert_eq!(worker["workerReplyHeaderParsed"], true);
         assert_eq!(worker["workerProgressCount"], 0);
         assert_eq!(worker["workerRequestSubmitted"], true);
         assert_eq!(worker["workerReplyReceived"], false);
@@ -2680,6 +2694,10 @@ mod tests {
             assert_eq!(evidence["frameProduced"], serde_json::Value::Null);
             assert_eq!(evidence["workerWaitMechanism"], json!("native_event_and_process"));
             assert_eq!(evidence["workerReplyReceived"], json!(false));
+            assert_eq!(
+                evidence["workerReplyHeaderParsed"],
+                json!(mode != "exit_without_reply"),
+            );
             assert_eq!(evidence["workerReplyCompleted"], json!(false));
             assert_eq!(evidence["workerIpcEofObserved"], json!(true));
             assert_eq!(evidence["frameReadbackCompleted"], serde_json::Value::Null);
