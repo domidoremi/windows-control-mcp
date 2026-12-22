@@ -1125,7 +1125,7 @@ fn with_busy_desktop<T>(desktop: HDESK, attempt: impl FnOnce() -> T) -> T {
 }
 
 #[test]
-fn owned_desktop_ttl_failure_survives_explicit_retry() {
+fn owned_manager_sealed_launch_does_not_retry_cleanup() {
     let mut registry = Registry::default();
     let id = format!("isolated:{}", crate::trace_id());
     let mut native = NativeSession::create(&id, 60_000, 512).unwrap();
@@ -1138,12 +1138,52 @@ fn owned_desktop_ttl_failure_survives_explicit_retry() {
     let inspect = || Request::Inspect {
         id: Some(id.clone()),
     };
-    let pending = registry.handle_request(inspect(), "pending");
+    let pending = registry.handle_request(inspect(), "pending").unwrap();
+    // The busy thread has exited. An unintended retry here would now close
+    // and archive the session, despite the launch being rejected.
+    let rejected = run_queued(
+        &mut registry,
+        Request::Launch {
+            id: id.clone(),
+            executable: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            arguments: vec!["--exact".into(), FIXTURE_TEST.into()],
+            cwd: None,
+        },
+        "sealed-launch",
+        Instant::now() + REQUEST_TIMEOUT,
+    )
+    .unwrap_err();
+    let after_launch = registry.handle_request(inspect(), "after-launch").unwrap();
+    println!("owned-desktop-sealed-launch={}", json!(rejected.payload));
+    assert_eq!(rejected.code, "observation_cancelled");
+    assert_eq!(rejected.payload["requestSubmitted"], true);
+    assert_eq!(rejected.payload["requestCompleted"], true);
+    assert_eq!(rejected.payload["requestExecutionStarted"], true);
+    assert!(!rejected.payload.contains_key("cleanupReport"));
+    assert_eq!(after_launch["lastOperation"]["requestId"], "sealed-launch");
+    assert_eq!(after_launch["lastOperation"]["errorCode"], rejected.code);
+    for receipt in [&rejected.payload, &after_launch] {
+        assert_eq!(receipt["state"], "cleanup_pending");
+        assert_eq!(receipt["cleanupErrors"], pending["cleanupErrors"]);
+        assert_eq!(receipt["ttlCleanup"], pending["ttlCleanup"]);
+    }
+    for receipt in [&rejected.payload, after_launch["lastOperation"].as_object().unwrap()] {
+        assert_eq!(receipt["cleanupReason"], "ttl_expired");
+        assert_eq!(receipt["cleanupPending"], true);
+        assert_eq!(receipt["cleanupAttempted"], false);
+        assert_eq!(receipt["dispatchPrimitiveAttempts"], 0);
+        assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], 0);
+        assert_eq!(receipt["dispatched"], false);
+        assert_eq!(receipt["verified"], false);
+        assert_eq!(receipt.get("visualChangeObserved"), Some(&Value::Null));
+    }
     let retried = registry
         .handle_request(Request::Close { id: id.clone() }, "retry")
         .unwrap();
     let archived = registry.handle_request(inspect(), "after").unwrap();
-    let pending = pending.unwrap();
     assert_eq!(pending["cleanupPending"], true);
     assert_eq!(pending["cleanupAttempted"], false);
     assert_eq!(pending["dispatched"], false);

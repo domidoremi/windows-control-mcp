@@ -558,8 +558,12 @@ impl Registry {
                 let Some(session) = self.sessions.get_mut(&id) else {
                     return Err(missing(&id));
                 };
+                let was_sealed = session.sealed;
                 let result = session.launch(&executable, &arguments, cwd.as_deref());
-                if session.sealed && result.is_err() {
+                // A previously sealed session has already recorded its failed
+                // cleanup. Its explicit launch rejection must not retry close,
+                // overwrite the original reason, or archive the session.
+                if !was_sealed && session.sealed && result.is_err() {
                     let reason = match &result {
                         Err(err) if err.payload.get("runtimeStopping") == Some(&json!(true)) => {
                             "runtime_stopping_during_admission"
@@ -1250,10 +1254,12 @@ impl NativeSession {
         cwd: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
         if self.sealed {
+            let mut data = self.summary("launch");
+            data.insert("cleanupAttempted".to_string(), json!(false));
             return Err(ProviderError::new(
                 "observation_cancelled",
                 "This session is sealed; close it explicitly.",
-                self.summary("launch"),
+                data,
             ));
         }
         self.ensure_launch_lease()?;
