@@ -331,12 +331,11 @@ pub fn tool_result_output_schema() -> Value {
     })
 }
 
-fn protocol_version(params: &Value) -> &str {
-    params
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("2025-06-18")
+fn protocol_version(params: &Value) -> &'static str {
+    match params.get("protocolVersion").and_then(Value::as_str) {
+        Some("2025-03-26") => "2025-03-26",
+        _ => "2025-06-18",
+    }
 }
 
 fn success_response(id: Value, result: Value) -> Value {
