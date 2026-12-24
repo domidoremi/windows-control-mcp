@@ -229,8 +229,9 @@ fn query_audit_records_filtered(
     let mut scanned = 0usize;
 
     if let Ok(file) = fs::File::open(&path) {
-        let mut ring: VecDeque<String> = VecDeque::with_capacity(max_scan);
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        // Decode only the tail so malformed UTF-8 consumes one scan slot, not the rest of the log.
+        let mut ring = VecDeque::with_capacity(max_scan);
+        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
             if ring.len() == max_scan {
                 ring.pop_front();
             }
@@ -241,7 +242,7 @@ fn query_audit_records_filtered(
                 break;
             }
             scanned += 1;
-            let Ok(Value::Object(mut rec)) = serde_json::from_str::<Value>(&line) else {
+            let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
             if let Some(id) = filter_audit_id
@@ -343,6 +344,32 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_audit_records_counts_invalid_utf8_without_losing_newer_records() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-encoding-{}", trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let path = audit_log_path(&env);
+        fs::write(&path, b"{\"action\":\"old\"}\r\n\xff\n{\"action\":\"new\"}\r\n").unwrap();
+        let mut args = JsonObject::new();
+        args.insert("maxScan".to_string(), json!(2));
+        let tail = query_audit_records_checked(&env, &args).unwrap();
+        args.insert("maxScan".to_string(), json!(3));
+        let all = query_audit_records(&env, &args);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(tail["scanned"], 2);
+        assert_eq!(tail["count"], 1);
+        assert_eq!(tail["records"], json!([{"action": "new"}]));
+        assert_eq!(all["scanned"], 3);
+        assert_eq!(all["records"], json!([{"action": "new"}, {"action": "old"}]));
     }
 
     #[test]
