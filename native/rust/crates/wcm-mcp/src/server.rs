@@ -69,22 +69,49 @@ impl<'a> Server<'a> {
                     continue;
                 }
             };
-            let Some(id) = request.get("id").cloned() else {
-                // JSON-RPC notification; no response required.
-                continue;
-            };
-            let method = request
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let params = request
-                .get("params")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let response = self.handle(id, method, &params);
-            write_json_line(&mut writer, &response)?;
+            if let Some(response) = self.handle_message(&request) {
+                write_json_line(&mut writer, &response)?;
+            }
         }
         Ok(())
+    }
+
+    fn handle_message(&self, request: &Value) -> Option<Value> {
+        // A reply must never start another request/response exchange.
+        let has_reply_fields = request.get("result").is_some() || request.get("error").is_some();
+        if request.get("method").is_none() && has_reply_fields {
+            return None;
+        }
+        let id = request.get("id");
+        let valid_id = id.filter(|v| v.is_string() || v.is_i64() || v.is_u64());
+        let method = request.get("method").and_then(Value::as_str);
+        if has_reply_fields
+            || request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || method.is_none()
+            || (id.is_some() && valid_id.is_none())
+        {
+            return Some(error_response(
+                valid_id.cloned().unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request",
+                json!("Expected JSON-RPC 2.0, a string method and an optional string or integer id."),
+            ));
+        }
+        // Notifications have no id and require no response.
+        let id = valid_id?.clone();
+        let params = match request.get("params") {
+            None => &json!({}),
+            Some(value @ Value::Object(_)) => value,
+            Some(_) => {
+                return Some(error_response(
+                    id,
+                    -32602,
+                    "Invalid params",
+                    json!("MCP params must be an object."),
+                ));
+            }
+        };
+        Some(self.handle(id, method?, params))
     }
 
     pub fn handle(&self, id: Value, method: &str, params: &Value) -> Value {
