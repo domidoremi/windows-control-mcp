@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::result::{now_ms, trace_id};
 use crate::types::{JsonObject, RuntimeEnv};
@@ -105,6 +106,23 @@ fn parse_optional_audit_string<'a>(
     }
 }
 
+fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, (&'static str, String)> {
+    let Some(since) = parse_optional_audit_string(args, "since", "$.since")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    OffsetDateTime::parse(since, &Rfc3339)
+        .map(|date| Some(date.unix_timestamp_nanos()))
+        .map_err(|_| {
+            (
+                "$.since",
+                "audit.query.since must be an RFC 3339 timestamp with a UTC offset.".to_string(),
+            )
+        })
+}
+
 pub(crate) fn query_audit_records_checked(
     env: &RuntimeEnv,
     args: &JsonObject,
@@ -153,7 +171,7 @@ pub(crate) fn query_audit_records_checked(
         "$.recoveryPatchSourceAuditId",
     )?;
     let filter_action = parse_optional_audit_string(args, "action", "$.action")?;
-    let _filter_since = parse_optional_audit_string(args, "since", "$.since")?;
+    let since_ns = parse_audit_since(args)?;
     let filter_outcome = match args.get("outcome") {
         None => None,
         Some(Value::String(s)) if matches!(s.as_str(), "success" | "failure") => Some(s.as_str()),
@@ -176,10 +194,15 @@ pub(crate) fn query_audit_records_checked(
         filter_patch_source,
         filter_action,
         filter_outcome,
+        since_ns,
     ))
 }
 
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
+    // This infallible entry point must not broaden a malformed time filter to all records.
+    let Ok(since_ns) = parse_audit_since(args) else {
+        return audit_query_result(Vec::new(), 0);
+    };
     let limit = args
         .get("limit")
         .and_then(|v| crate::plan::integral_json_i64(v, 1..=50))
@@ -206,6 +229,7 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
         args.get("recoveryPatchSourceAuditId").and_then(Value::as_str),
         args.get("action").and_then(Value::as_str),
         args.get("outcome").and_then(Value::as_str),
+        since_ns,
     )
 }
 
@@ -222,6 +246,7 @@ fn query_audit_records_filtered(
     filter_patch_source: Option<&str>,
     filter_action: Option<&str>,
     filter_outcome: Option<&str>,
+    since_ns: Option<i128>,
 ) -> JsonObject {
     let path = audit_log_path(env);
 
@@ -245,6 +270,14 @@ fn query_audit_records_filtered(
             let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
+            if let Some(since) = since_ns {
+                let Some(ms) = rec.get("timestampMs").and_then(Value::as_i64) else {
+                    continue;
+                };
+                if i128::from(ms) * 1_000_000 < since {
+                    continue;
+                }
+            }
             if let Some(id) = filter_audit_id
                 && rec.get("auditId").and_then(Value::as_str) != Some(id)
             {
@@ -287,6 +320,10 @@ fn query_audit_records_filtered(
         }
     }
 
+    audit_query_result(matched, scanned)
+}
+
+fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
     let mut data = JsonObject::new();
     data.insert("count".to_string(), json!(matched.len()));
     data.insert("scanned".to_string(), json!(scanned));
@@ -344,6 +381,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_since_is_inclusive_and_preserves_submillisecond_cutoffs() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-since-{}", trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let path = audit_log_path(&env);
+        fs::write(
+            &path,
+            concat!(
+                "{\"timestampMs\":999}\n",
+                "{\"timestampMs\":1000}\n",
+                "{\"timestampMs\":1001}\n",
+                "{\"action\":\"undated\"}\n",
+            ),
+        )
+        .unwrap();
+        let mut args = JsonObject::new();
+        args.insert("since".to_string(), json!("1970-01-01T08:00:01+08:00"));
+        let inclusive = query_audit_records_checked(&env, &args).unwrap();
+        args.insert("since".to_string(), json!("1970-01-01T00:00:01.000000001Z"));
+        let later = query_audit_records(&env, &args);
+        args.insert("since".to_string(), json!(" "));
+        let unfiltered = query_audit_records_checked(&env, &args).unwrap();
+        args.insert("since".to_string(), json!("not-a-date"));
+        let invalid = query_audit_records(&env, &args);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(inclusive["scanned"], 4);
+        assert_eq!(
+            inclusive["records"],
+            json!([{"timestampMs": 1001}, {"timestampMs": 1000}])
+        );
+        assert_eq!(later["records"], json!([{"timestampMs": 1001}]));
+        assert_eq!(unfiltered["count"], 4);
+        assert_eq!(invalid["scanned"], 0);
+        assert_eq!(invalid["count"], 0);
     }
 
     #[test]
