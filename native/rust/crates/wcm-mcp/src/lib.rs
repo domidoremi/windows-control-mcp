@@ -173,6 +173,22 @@ mod tests {
     }
 
     #[test]
+    fn initialize_negotiates_only_supported_protocol_versions() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for (params, expected) in [
+            (json!({"protocolVersion":"2025-03-26"}), "2025-03-26"),
+            (json!({"protocolVersion":"2025-06-18"}), "2025-06-18"),
+            (json!({"protocolVersion":"2099-01-01"}), "2025-06-18"),
+            (json!({"protocolVersion":" "}), "2025-06-18"),
+            (json!({}), "2025-06-18"),
+        ] {
+            let response = server.handle(json!(1), "initialize", &params);
+            assert_eq!(response["result"]["protocolVersion"], expected, "{params}");
+        }
+    }
+
+    #[test]
     fn stdio_initialize_ping_tools_list_and_call() {
         let mut env = RuntimeEnv::new();
         env.insert(
