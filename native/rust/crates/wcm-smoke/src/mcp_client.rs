@@ -16,7 +16,12 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_RECHECK: Duration = Duration::from_secs(1);
 const EXIT_GRACE: Duration = Duration::from_millis(250);
 
-struct IoCommand {
+enum IoCommand {
+    Request(IoRequest),
+    Initialized(mpsc::SyncSender<Result<(), String>>),
+}
+
+struct IoRequest {
     serialized: String,
     method: String,
     id: u64,
@@ -126,13 +131,13 @@ impl McpStdioClient {
         let written = Arc::new(AtomicBool::new(false));
         let (reply, receive) = mpsc::sync_channel(1);
         let deadline = Instant::now() + self.response_timeout;
-        if let Err(error) = sender.try_send(IoCommand {
+        if let Err(error) = sender.try_send(IoCommand::Request(IoRequest {
             serialized,
             method: method.to_string(),
             id,
             written: Arc::clone(&written),
             reply,
-        }) {
+        })) {
             return Err(self.request_failure(
                 method,
                 id,
@@ -221,7 +226,7 @@ impl McpStdioClient {
     }
 
     pub fn initialize(&mut self) -> Result<Value, String> {
-        self.request(
+        let response = self.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-03-26",
@@ -231,7 +236,33 @@ impl McpStdioClient {
                     "version": wcm_core::SERVER_VERSION,
                 }
             }),
-        )
+        )?;
+        if let Some(result) = response.get("result") {
+            if !matches!(
+                result["protocolVersion"].as_str(),
+                Some("2025-03-26" | "2025-06-18")
+            ) {
+                let cleanup = self.shutdown(true);
+                return Err(format!("unsupported initialize protocolVersion; cleanup={cleanup}"));
+            }
+            if let Err(error) = self.notify_initialized() {
+                let cleanup = self.shutdown(true);
+                return Err(format!("send notifications/initialized: {error}; cleanup={cleanup}"));
+            }
+        }
+        Ok(response)
+    }
+
+    fn notify_initialized(&self) -> Result<(), String> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.sender
+            .as_ref()
+            .ok_or("MCP server transport is stopped")?
+            .try_send(IoCommand::Initialized(reply))
+            .map_err(|error| format!("queue notification: {error}"))?;
+        receive
+            .recv_timeout(self.response_timeout)
+            .map_err(|error| format!("wait for notification write: {error}"))?
     }
 
     pub fn ping(&mut self) -> Result<Value, String> {
@@ -476,6 +507,21 @@ fn validate_response(response: &Value, method: &str, id: u64) -> Result<(), Stri
 fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<IoCommand>) {
     let mut stdout = BufReader::new(stdout);
     while let Ok(command) = receive.recv() {
+        let command = match command {
+            IoCommand::Request(request) => request,
+            IoCommand::Initialized(reply) => {
+                // A notification completes on flush and has no response on stdout.
+                let result = stdin
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                    .and_then(|_| stdin.flush())
+                    .map_err(|error| error.to_string());
+                let failed = result.is_err();
+                if reply.send(result).is_err() || failed {
+                    break;
+                }
+                continue;
+            }
+        };
         let result = stdin
             .write_all(command.serialized.as_bytes())
             .and_then(|_| stdin.write_all(b"\n"))

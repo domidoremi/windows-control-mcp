@@ -24,7 +24,7 @@ fn main() {
     }
 }
 
-fn read_ping(input: &mut impl BufRead, expected_id: u64) -> Value {
+fn read_message(input: &mut impl BufRead, method: &str) -> Value {
     let mut line = String::new();
     assert_ne!(
         input.read_line(&mut line).expect("read fixture request"),
@@ -33,7 +33,12 @@ fn read_ping(input: &mut impl BufRead, expected_id: u64) -> Value {
     );
     let request: Value = serde_json::from_str(&line).expect("parse fixture request");
     assert_eq!(request["jsonrpc"], json!("2.0"), "{request}");
-    assert_eq!(request["method"], json!("ping"), "{request}");
+    assert_eq!(request["method"], json!(method), "{request}");
+    request
+}
+
+fn read_ping(input: &mut impl BufRead, expected_id: u64) -> Value {
+    let request = read_message(input, "ping");
     assert_eq!(request["id"], json!(expected_id), "{request}");
     request
 }
@@ -57,6 +62,32 @@ fn fixture(mode: &str) {
     let mut input = stdin.lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
+    if mode.starts_with("initialize-") {
+        let first = read_message(&mut input, "initialize");
+        assert_eq!(first["id"], 1);
+        let response = if mode == "initialize-error" {
+            json!({"jsonrpc":"2.0", "id":1, "error":{"code":-32602, "message":"rejected"}})
+        } else {
+            json!({"jsonrpc":"2.0", "id":1, "result":{
+                "protocolVersion":mode.trim_start_matches("initialize-"), "capabilities":{},
+                "serverInfo":{"name":"windows-control-mcp-native-rust", "version":"fixture"}
+            }})
+        };
+        writeln!(output, "{response}").expect("write initialize response");
+        output.flush().expect("flush initialize response");
+        if mode == "initialize-unknown" {
+            thread::sleep(FIXTURE_LIFETIME);
+            return;
+        }
+        if mode != "initialize-error" {
+            let notification = read_message(&mut input, "notifications/initialized");
+            assert!(notification.get("id").is_none(), "{notification}");
+        }
+        // No notification response: the next request must still have id 2.
+        let ping = read_ping(&mut input, 2);
+        write_response(&mut output, ping["id"].clone());
+        return;
+    }
     let first = read_ping(&mut input, 1);
 
     match mode {
@@ -166,6 +197,28 @@ fn successful_case() {
     assert_not_queued(stopped);
 }
 
+fn initialize_case(mode: &str) {
+    let mut client = spawn_fixture(mode);
+    let start = Instant::now();
+    let response = client.initialize();
+    let ping = client.ping();
+    let cleanup = client.finish().expect("finish initialize fixture");
+    assert_cleanup(&cleanup);
+    assert_elapsed(mode, start.elapsed(), 3);
+    if mode == "initialize-unknown" {
+        assert!(response.unwrap_err().contains("protocolVersion"));
+        assert_not_queued(ping);
+        return;
+    }
+    let response = response.expect("initialize response");
+    if mode == "initialize-error" {
+        assert_eq!(response["error"]["code"], -32602);
+    } else {
+        assert_eq!(response["result"]["protocolVersion"], mode.trim_start_matches("initialize-"));
+    }
+    assert_eq!(ping.expect("ping after initialize")["result"]["requestId"], 2);
+}
+
 fn failed_case(mode: &str) {
     let mut client = spawn_fixture(mode);
     let start = Instant::now();
@@ -244,11 +297,18 @@ fn failed_case(mode: &str) {
 
 fn acceptance() {
     successful_case();
+    let handshakes = [
+        "initialize-2025-03-26", "initialize-2025-06-18", "initialize-error", "initialize-unknown",
+    ];
+    for mode in handshakes {
+        initialize_case(mode);
+    }
     let failures = [
         "silent", "partial-json", "eof", "invalid-json", "wrong-id", "ambiguous-response",
     ];
     for mode in failures {
         failed_case(mode);
     }
-    eprintln!("MCP stdio lifecycle acceptance passed ({} cases).", failures.len() + 1);
+    let cases = failures.len() + handshakes.len() + 1;
+    eprintln!("MCP stdio lifecycle acceptance passed ({cases} cases).");
 }
