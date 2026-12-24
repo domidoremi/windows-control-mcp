@@ -1076,6 +1076,46 @@ mod tests {
     }
 
     #[test]
+    fn stdio_rejects_invalid_envelopes_and_recovers_without_answering_notifications_or_replies() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let input = [
+            json!(null),
+            json!({}),
+            json!({"id": 1, "method": "ping"}),
+            json!({"jsonrpc": "1.0", "id": 2, "method": "tools/call", "params": {"name": "health"}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": false}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping", "result": {}}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": {}, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 4, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32601, "message": "Unknown"}}),
+            json!({"jsonrpc": "2.0", "id": "bad", "method": "tools/call", "params": []}),
+            json!({"jsonrpc": "2.0", "id": "ok", "method": "ping"}),
+        ];
+        let mut output = Vec::new();
+        let lines = input.map(|request| request.to_string()).join("\n");
+        Server::new(&runtime).serve(Cursor::new(lines), &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected_ids = [None, None, Some(1), Some(2), Some(3), Some(4), None, None, None];
+        assert_eq!(replies.len(), expected_ids.len() + 2);
+        for (reply, id) in replies.iter().zip(expected_ids) {
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+            assert_eq!(reply.get("id"), Some(&json!(id)));
+            assert!(reply.get("result").is_none());
+        }
+        let tail = &replies[expected_ids.len()..];
+        assert_eq!(tail[0]["id"], "bad");
+        assert_eq!(tail[0]["error"]["code"], -32602);
+        assert_eq!(tail[1], json!({"jsonrpc": "2.0", "id": "ok", "result": {}}));
+    }
+
+    #[test]
     fn stdio_handles_notifications_invalid_json_oversized_lines_and_non_object_args() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime).with_max_line_bytes(160);
