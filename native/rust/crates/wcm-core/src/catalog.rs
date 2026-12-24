@@ -974,7 +974,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "action": { "type": "string" },
                     "outcome": { "type": "string", "enum": ["success", "failure"] },
-                    "since": { "type": "string" },
+                    "since": { "type": "string", "description": "Inclusive RFC 3339 timestamp with UTC offset (e.g. 2026-05-30T00:00:00Z). Blank disables the time filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "maxScan": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
                     "includeSummary": { "type": "boolean", "default": false }

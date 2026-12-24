@@ -1550,6 +1550,8 @@ mod tests {
             (json!({ "maxScan": 10.5 }), "$.maxScan"),
             (json!({ "includeSummary": "true" }), "$.includeSummary"),
             (json!({ "outcome": "pending" }), "$.outcome"),
+            (json!({ "since": "2026-02-30T00:00:00Z" }), "$.since"),
+            (json!({ "since": "2026-05-30T00:00:00" }), "$.since"),
             (json!({ "planId": 42 }), "$.planId"),
         ] {
             let res = runtime.run_tool("audit.query", &args);
