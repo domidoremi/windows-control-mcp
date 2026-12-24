@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -94,19 +94,28 @@ pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<Js
     Ok(sanitized)
 }
 
+#[derive(Debug)]
+pub(crate) enum AuditQueryError {
+    InvalidInput(&'static str, String),
+    Read(io::ErrorKind),
+}
+
 fn parse_optional_audit_string<'a>(
     args: &'a JsonObject,
     key: &str,
     input_path: &'static str,
-) -> Result<Option<&'a str>, (&'static str, String)> {
+) -> Result<Option<&'a str>, AuditQueryError> {
     match args.get(key) {
         None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err((input_path, format!("audit.query.{key} must be a string."))),
+        Some(_) => Err(AuditQueryError::InvalidInput(
+            input_path,
+            format!("audit.query.{key} must be a string."),
+        )),
     }
 }
 
-fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, (&'static str, String)> {
+fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, AuditQueryError> {
     let Some(since) = parse_optional_audit_string(args, "since", "$.since")?
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -116,7 +125,7 @@ fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, (&'static str, S
     OffsetDateTime::parse(since, &Rfc3339)
         .map(|date| Some(date.unix_timestamp_nanos()))
         .map_err(|_| {
-            (
+            AuditQueryError::InvalidInput(
                 "$.since",
                 "audit.query.since must be an RFC 3339 timestamp with a UTC offset.".to_string(),
             )
@@ -126,12 +135,12 @@ fn parse_audit_since(args: &JsonObject) -> Result<Option<i128>, (&'static str, S
 pub(crate) fn query_audit_records_checked(
     env: &RuntimeEnv,
     args: &JsonObject,
-) -> Result<JsonObject, (&'static str, String)> {
+) -> Result<JsonObject, AuditQueryError> {
     let limit = match args.get("limit") {
         None => 10usize,
         Some(val) => {
             let Some(parsed) = crate::plan::integral_json_i64(val, 1..=50) else {
-                return Err((
+                return Err(AuditQueryError::InvalidInput(
                     "$.limit",
                     "audit.query.limit must be an integer between 1 and 50.".to_string(),
                 ));
@@ -143,7 +152,7 @@ pub(crate) fn query_audit_records_checked(
         None => 200usize,
         Some(val) => {
             let Some(parsed) = crate::plan::integral_json_i64(val, 1..=1000) else {
-                return Err((
+                return Err(AuditQueryError::InvalidInput(
                     "$.maxScan",
                     "audit.query.maxScan must be an integer between 1 and 1000.".to_string(),
                 ));
@@ -155,7 +164,7 @@ pub(crate) fn query_audit_records_checked(
         None => false,
         Some(Value::Bool(flag)) => *flag,
         Some(_) => {
-            return Err((
+            return Err(AuditQueryError::InvalidInput(
                 "$.includeSummary",
                 "audit.query.includeSummary must be a boolean.".to_string(),
             ));
@@ -176,13 +185,13 @@ pub(crate) fn query_audit_records_checked(
         None => None,
         Some(Value::String(s)) if matches!(s.as_str(), "success" | "failure") => Some(s.as_str()),
         Some(_) => {
-            return Err((
+            return Err(AuditQueryError::InvalidInput(
                 "$.outcome",
                 "audit.query.outcome must be success or failure.".to_string(),
             ));
         }
     };
-    Ok(query_audit_records_filtered(
+    query_audit_records_filtered(
         env,
         limit,
         max_scan,
@@ -195,7 +204,8 @@ pub(crate) fn query_audit_records_checked(
         filter_action,
         filter_outcome,
         since_ns,
-    ))
+    )
+    .map_err(|err| AuditQueryError::Read(err.kind()))
 }
 
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
@@ -231,6 +241,20 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
         args.get("outcome").and_then(Value::as_str),
         since_ns,
     )
+    .unwrap_or_else(|_| audit_query_result(Vec::new(), 0))
+}
+
+fn read_audit_tail(reader: impl BufRead, max_scan: usize) -> io::Result<VecDeque<Vec<u8>>> {
+    // Decode only the tail so malformed UTF-8 consumes one scan slot, not the rest of the log.
+    let mut ring = VecDeque::with_capacity(max_scan);
+    for line in reader.split(b'\n') {
+        let line = line?;
+        if ring.len() == max_scan {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+    Ok(ring)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,80 +271,75 @@ fn query_audit_records_filtered(
     filter_action: Option<&str>,
     filter_outcome: Option<&str>,
     since_ns: Option<i128>,
-) -> JsonObject {
-    let path = audit_log_path(env);
-
+) -> io::Result<JsonObject> {
+    let file = match fs::File::open(audit_log_path(env)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(audit_query_result(Vec::new(), 0));
+        }
+        Err(err) => return Err(err),
+    };
     let mut matched: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
-
-    if let Ok(file) = fs::File::open(&path) {
-        // Decode only the tail so malformed UTF-8 consumes one scan slot, not the rest of the log.
-        let mut ring = VecDeque::with_capacity(max_scan);
-        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-            if ring.len() == max_scan {
-                ring.pop_front();
-            }
-            ring.push_back(line);
+    let ring = read_audit_tail(BufReader::new(file), max_scan)?;
+    for line in ring.into_iter().rev() {
+        if scanned >= max_scan || matched.len() >= limit {
+            break;
         }
-        for line in ring.into_iter().rev() {
-            if scanned >= max_scan || matched.len() >= limit {
-                break;
-            }
-            scanned += 1;
-            let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
+        scanned += 1;
+        let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if let Some(since) = since_ns {
+            let Some(ms) = rec.get("timestampMs").and_then(Value::as_i64) else {
                 continue;
             };
-            if let Some(since) = since_ns {
-                let Some(ms) = rec.get("timestampMs").and_then(Value::as_i64) else {
-                    continue;
-                };
-                if i128::from(ms) * 1_000_000 < since {
-                    continue;
-                }
-            }
-            if let Some(id) = filter_audit_id
-                && rec.get("auditId").and_then(Value::as_str) != Some(id)
-            {
+            if i128::from(ms) * 1_000_000 < since {
                 continue;
             }
-            if let Some(pid) = filter_plan_id
-                && rec.get("planId").and_then(Value::as_str) != Some(pid)
-            {
-                continue;
-            }
-            if let Some(ik) = filter_idemp
-                && rec.get("idempotencyKey").and_then(Value::as_str) != Some(ik)
-            {
-                continue;
-            }
-            if let Some(src) = filter_source
-                && rec.get("sourceAuditId").and_then(Value::as_str) != Some(src)
-            {
-                continue;
-            }
-            if let Some(psrc) = filter_patch_source
-                && rec.get("recoveryPatchSourceAuditId").and_then(Value::as_str) != Some(psrc)
-            {
-                continue;
-            }
-            if let Some(act) = filter_action
-                && rec.get("action").and_then(Value::as_str) != Some(act)
-            {
-                continue;
-            }
-            if let Some(out) = filter_outcome
-                && rec.get("outcome").and_then(Value::as_str) != Some(out)
-            {
-                continue;
-            }
-            if !include_summary {
-                rec.remove("summary");
-            }
-            matched.push(Value::Object(rec));
         }
+        if let Some(id) = filter_audit_id
+            && rec.get("auditId").and_then(Value::as_str) != Some(id)
+        {
+            continue;
+        }
+        if let Some(pid) = filter_plan_id
+            && rec.get("planId").and_then(Value::as_str) != Some(pid)
+        {
+            continue;
+        }
+        if let Some(ik) = filter_idemp
+            && rec.get("idempotencyKey").and_then(Value::as_str) != Some(ik)
+        {
+            continue;
+        }
+        if let Some(src) = filter_source
+            && rec.get("sourceAuditId").and_then(Value::as_str) != Some(src)
+        {
+            continue;
+        }
+        if let Some(psrc) = filter_patch_source
+            && rec.get("recoveryPatchSourceAuditId").and_then(Value::as_str) != Some(psrc)
+        {
+            continue;
+        }
+        if let Some(act) = filter_action
+            && rec.get("action").and_then(Value::as_str) != Some(act)
+        {
+            continue;
+        }
+        if let Some(out) = filter_outcome
+            && rec.get("outcome").and_then(Value::as_str) != Some(out)
+        {
+            continue;
+        }
+        if !include_summary {
+            rec.remove("summary");
+        }
+        matched.push(Value::Object(rec));
     }
 
-    audit_query_result(matched, scanned)
+    Ok(audit_query_result(matched, scanned))
 }
 
 fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
@@ -334,6 +353,20 @@ fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_tail_does_not_return_partial_records_on_read_error() {
+        struct FailedRead;
+        impl io::Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let reader = io::Read::chain(&b"{}\n"[..], FailedRead);
+        let err = read_audit_tail(BufReader::new(reader), 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn write_and_query_audit_redacts_secrets_and_filters_records() {

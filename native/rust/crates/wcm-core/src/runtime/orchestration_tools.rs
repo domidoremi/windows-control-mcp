@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::admin::{create_admin_request, validate_admin_request_args};
 use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
-use crate::audit::{query_audit_records_checked, write_audit_record};
+use crate::audit::{AuditQueryError, query_audit_records_checked, write_audit_record};
 use crate::exec::{run_argv_command, validate_exec_run_args};
 use crate::plan::{
     AutomationPlan, WorkflowPlan, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
@@ -424,9 +424,25 @@ impl Runtime {
     }
 
     pub(super) fn audit_query(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        let data = match query_audit_records_checked(&self.env, args) {
-            Ok(records) => records,
-            Err((input_path, msg)) => {
+        let mut ev = JsonObject::new();
+        ev.insert("provider".to_string(), json!("audit"));
+        ev.insert("auditScanAttempted".to_string(), json!(true));
+        ev.insert("nativeRuntime".to_string(), json!("rust"));
+        match query_audit_records_checked(&self.env, args) {
+            Ok(records) => success(tool, started_at, records, ev),
+            Err(AuditQueryError::Read(kind)) => {
+                ev.insert("verified".to_string(), json!(false));
+                failure(
+                    tool,
+                    started_at,
+                    "provider_unavailable",
+                    format!("audit.query could not read the audit log: {kind}."),
+                    "Check that audit.jsonl is a readable file in WINDOWS_CONTROL_MCP_RUNTIME_DIR.",
+                    ev,
+                    true,
+                )
+            }
+            Err(AuditQueryError::InvalidInput(input_path, msg)) => {
                 let mut res = self.validation_failure(tool, started_at, &msg);
                 if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
                     ev.insert("inputPath".to_string(), json!(input_path));
@@ -434,14 +450,9 @@ impl Runtime {
                     ev.insert("dispatched".to_string(), json!(false));
                     ev.insert("verified".to_string(), json!(false));
                 }
-                return res;
+                res
             }
-        };
-        let mut ev = JsonObject::new();
-        ev.insert("provider".to_string(), json!("audit"));
-        ev.insert("auditScanAttempted".to_string(), json!(true));
-        ev.insert("nativeRuntime".to_string(), json!("rust"));
-        success(tool, started_at, data, ev)
+        }
     }
 
     pub(super) fn automation_step(
@@ -1510,6 +1521,33 @@ mod tests {
             assert!(runtime.state.read().unwrap().targets.is_empty());
             assert!(runtime.state.read().unwrap().completed_idempotency_keys.is_empty());
         }
+    }
+
+    #[test]
+    fn audit_query_distinguishes_missing_log_from_read_failure() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-io-{}", crate::result::trace_id()));
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(), "1".to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let log = crate::audit::audit_log_path(&env);
+        let runtime = Runtime::new(env);
+        std::fs::create_dir(&dir).unwrap();
+        let missing = runtime.run_tool("audit.query", &json!({}));
+        std::fs::create_dir(&log).unwrap();
+        let unreadable = runtime.run_tool("audit.query", &json!({}));
+        std::fs::remove_dir(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(missing["ok"], true);
+        assert_eq!(missing["data"]["count"], 0);
+        assert_eq!(unreadable["ok"], false);
+        assert_eq!(unreadable["error"]["code"], "provider_unavailable");
+        assert_eq!(unreadable["evidence"]["auditScanAttempted"], true);
+        assert!(unreadable["evidence"].get("inputPath").is_none());
+        assert!(unreadable.get("data").is_none());
     }
 
     #[test]
