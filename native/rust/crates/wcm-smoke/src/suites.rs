@@ -522,6 +522,15 @@ pub fn run_install_rollback_smoke(root: Option<&Path>) -> Result<SmokeReport, St
     outcome
 }
 
+fn verify_baseline(text: &str, seed: &Value, stage: &str) -> Result<(), String> {
+    let actual: Value = serde_json::from_str(text)
+        .map_err(|error| format!("invalid config after {stage}: {error}"))?;
+    if &actual != seed {
+        return Err(format!("config after {stage} differs from original baseline"));
+    }
+    Ok(())
+}
+
 fn run_install_rollback_inner(
     root: Option<&Path>,
     temp: &Path,
@@ -594,6 +603,8 @@ fn run_install_rollback_inner(
     if !removed.ok || !removed.changed {
         return Err("uninstall_client did not remove windows-control-mcp".to_owned());
     }
+    let uninstalled = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+    verify_baseline(&uninstalled, &seed, "uninstall")?;
     steps.push(SmokeStep {
         name: "uninstall-client".to_owned(),
         ok: true,
@@ -601,12 +612,12 @@ fn run_install_rollback_inner(
         detail: None,
     });
 
+    // Uninstall already restored the baseline. A no-op rollback must not pass.
+    fs::write(&config_path, "{}").map_err(|e| format!("prepare rollback fixture: {e}"))?;
     let t0 = Instant::now();
     let rolled_back = rollback_client(Path::new(&backup_path), &config_path)?;
     let restored_text = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
-    if !restored_text.contains("baseline-cmd") || restored_text.contains("windows-control-mcp") {
-        return Err("rollback did not restore original baseline config".to_owned());
-    }
+    verify_baseline(&restored_text, &seed, "rollback")?;
     steps.push(SmokeStep {
         name: "rollback-client".to_owned(),
         ok: rolled_back.ok,
@@ -615,7 +626,7 @@ fn run_install_rollback_inner(
     });
 
     Ok(SmokeReport {
-        ok: true,
+        ok: steps.iter().all(|step| step.ok),
         suite: "install-rollback".to_owned(),
         server: "local-devinstall".to_owned(),
         duration_ms: started.elapsed().as_millis(),
@@ -1532,6 +1543,22 @@ pub(crate) fn structured_content<'a>(response: &'a Value, label: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_rollback_requires_the_complete_original_config() {
+        let seed = json!({"mcpServers":{"baseline":{"command":"baseline-cmd"}}});
+        let pretty = serde_json::to_string_pretty(&seed).unwrap();
+        verify_baseline(&pretty, &seed, "rollback").unwrap();
+        for invalid in [
+            "{}",
+            "baseline-cmd",
+            r#"{"mcpServers":{"renamed":{"command":"baseline-cmd"}}}"#,
+            r#"{"mcpServers":{"baseline":{"command":"baseline-cmd"}},"extra":true}"#,
+        ] {
+            let error = verify_baseline(invalid, &seed, "rollback").unwrap_err();
+            assert!(error.contains("rollback"), "{error}");
+        }
+    }
 
     #[test]
     fn fixture_recheck_allows_runtime_cleanup_but_keeps_the_first_shutdown_failure() {
