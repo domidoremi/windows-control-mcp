@@ -79,6 +79,14 @@ fn fixture(mode: &str) {
             output.flush().expect("flush invalid fixture JSON");
         }
         "wrong-id" => write_response(&mut output, json!(2)),
+        "ambiguous-response" => {
+            let response = json!({
+                "jsonrpc": "2.0", "id": first["id"], "result": {},
+                "error": {"code": -32603, "message": "fixture error"},
+            });
+            writeln!(output, "{response}").expect("write ambiguous response");
+            output.flush().expect("flush ambiguous response");
+        }
         _ => panic!("unknown fixture mode: {mode}"),
     }
 
@@ -226,14 +234,21 @@ fn failed_case(mode: &str) {
             );
             assert!(error.contains(&expected), "{error}");
         }
+        "ambiguous-response" => {
+            assert!(error.contains("invalid JSON-RPC response for ping"), "{error}");
+            assert!(error.contains("responseReceived=true"), "{error}");
+        }
         _ => panic!("unknown failure case: {mode}"),
     }
 }
 
 fn acceptance() {
     successful_case();
-    for mode in ["silent", "partial-json", "eof", "invalid-json", "wrong-id"] {
+    let failures = [
+        "silent", "partial-json", "eof", "invalid-json", "wrong-id", "ambiguous-response",
+    ];
+    for mode in failures {
         failed_case(mode);
     }
-    eprintln!("MCP stdio lifecycle acceptance passed (6 cases).");
+    eprintln!("MCP stdio lifecycle acceptance passed ({} cases).", failures.len() + 1);
 }

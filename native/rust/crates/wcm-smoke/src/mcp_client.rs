@@ -195,18 +195,8 @@ impl McpStdioClient {
                 ));
             }
         };
-        if response.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(self.request_failure(
-                method,
-                id,
-                &written,
-                true,
-                true,
-                format!(
-                    "mismatched JSON-RPC response id for {method}: expected {id}, got {:?}",
-                    response.get("id")
-                ),
-            ));
+        if let Err(error) = validate_response(&response, method, id) {
+            return Err(self.request_failure(method, id, &written, true, true, error));
         }
         Ok(response)
     }
@@ -454,6 +444,35 @@ fn join_finished_io(io_thread: &mut Option<thread::JoinHandle<()>>, deadline: In
     false
 }
 
+fn validate_response(response: &Value, method: &str, id: u64) -> Result<(), String> {
+    if response.get("id").and_then(Value::as_u64) != Some(id) {
+        return Err(format!(
+            "mismatched JSON-RPC response id for {method}: expected {id}, got {:?}",
+            response.get("id")
+        ));
+    }
+    let invalid = |reason: &str| format!("invalid JSON-RPC response for {method}: {reason}");
+    if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(invalid("expected jsonrpc 2.0"));
+    }
+    if response.get("method").is_some() {
+        return Err(invalid("unexpected method field"));
+    }
+    match (response.get("result"), response.get("error")) {
+        (Some(Value::Object(_)), None) => Ok(()),
+        (None, Some(error)) => {
+            if error.get("code").is_some_and(|v| v.is_i64() || v.is_u64())
+                && error.get("message").is_some_and(Value::is_string)
+            {
+                Ok(())
+            } else {
+                Err(invalid("expected integer error code and string message"))
+            }
+        }
+        _ => Err(invalid("expected exactly one result or error object")),
+    }
+}
+
 fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<IoCommand>) {
     let mut stdout = BufReader::new(stdout);
     while let Ok(command) = receive.recv() {
@@ -601,6 +620,25 @@ mod tests {
             .unwrap();
         assert!(child.wait().unwrap().success());
         child
+    }
+
+    #[test]
+    fn response_validation_keeps_rpc_errors_distinct_from_transport_failures() {
+        let error = json!({"code": -32601, "message": "Method not found", "data": {}});
+        let valid = json!({"jsonrpc": "2.0", "id": 1, "error": error});
+        assert!(validate_response(&valid, "ping", 1).is_ok());
+
+        for response in [
+            json!({"id": 1, "result": {}}),
+            json!({"jsonrpc": "1.0", "id": 1, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 1}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 1.5, "message": "invalid"}}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}),
+        ] {
+            assert!(validate_response(&response, "ping", 1).is_err(), "{response}");
+        }
     }
 
     #[test]
