@@ -209,15 +209,15 @@ mod tests {
         let manifest = temp.join("native").join("rust").join("Cargo.toml");
         let toml_path = temp.join("config.toml");
         let toml_body = format!(
-            "[mcp_servers.windows-control-mcp]\ncommand = 'cargo'\nargs = ['run', '--quiet', '--manifest-path', '{}', '--bin', 'windows-control-mcp-native']\n\n[mcp_servers.windows-control-mcp.env]\nWINDOWS_CONTROL_MCP_PROFILE = 'desktop-auto'\n",
+            "[mcp_servers.windows-control-mcp]\ncommand = 'cargo'\nargs = ['run', '--quiet', '--manifest-path', '{}', '--bin', 'windows-control-mcp-native']\nenv = {{ WINDOWS_CONTROL_MCP_PROFILE = 'desktop-auto' }}\n",
             manifest.display()
         );
-        fs::write(&toml_path, toml_body).map_err(|e| e.to_string())?;
+        fs::write(&toml_path, &toml_body).map_err(|e| e.to_string())?;
 
         let checked = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
             client: "codex".to_owned(),
-            config_path: Some(toml_path),
+            config_path: Some(toml_path.clone()),
             entrypoint_path: None,
             expected_profile: Some("desktop-auto".to_owned()),
             strict: true,
@@ -225,6 +225,7 @@ mod tests {
         assert!(checked.ok, "unexpected issues: {:?}", checked.issues);
         assert_eq!(checked.client_target.config_format, "codex-toml");
         assert_eq!(checked.automation_profile.as_deref(), Some("desktop-auto"));
+        assert_eq!(fs::read_to_string(&toml_path).map_err(|e| e.to_string())?, toml_body);
 
         let _ = fs::remove_dir_all(&temp);
         Ok(())
