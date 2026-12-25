@@ -16,7 +16,7 @@ use wcm_core::{RuntimeEnv, trace_id};
 pub const DEFAULT_AGENT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_AGENT_PORT: u16 = 43127;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
     pub pid: u32,
     pub host: String,
@@ -44,29 +44,27 @@ pub fn write_session(env: &RuntimeEnv, session: &AgentSession) -> std::io::Resul
 }
 
 pub fn status(env: &RuntimeEnv) -> (bool, Option<AgentSession>) {
-    match read_session(env) {
-        Some(session) if process::is_process_alive(session.pid) => (true, Some(session)),
-        Some(session) => (false, Some(session)),
-        None => (false, None),
-    }
+    let session = read_session(env);
+    let running = session.as_ref().is_some_and(|s| process::session_running(s).unwrap_or(false));
+    (running, session)
 }
 
 pub fn stop(env: &RuntimeEnv) -> bool {
+    stop_with(env, process::stop_session)
+}
+
+fn stop_with(env: &RuntimeEnv, stop_process: impl FnOnce(&AgentSession) -> io::Result<()>) -> bool {
     let Some(session) = read_session(env) else {
         return false;
     };
-    let killed = if process::is_process_alive(session.pid) {
-        process::terminate_process(session.pid)
-    } else {
-        true
-    };
-    let _ = fs::remove_file(session_file_path(env));
-    killed
+    // Keep the record for a retry on failure, and leave a replacement session alone.
+    stop_process(&session).is_ok()
+        && read_session(env).as_ref() == Some(&session)
+        && fs::remove_file(session_file_path(env)).is_ok()
 }
 
 pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSession> {
-    let (alive, existing) = status(env);
-    if alive && let Some(s) = existing {
+    if let Some(s) = read_session(env) && process::session_running(&s)? {
         return Ok(s);
     }
     let token = trace_id();
@@ -202,6 +200,83 @@ mod tests {
         assert!(process::is_process_alive(std::process::id()));
         assert!(!process::is_process_alive(0));
         assert!(!process::is_process_alive(u32::MAX - 1));
+    }
+
+    fn stop_fixture() -> (RuntimeEnv, AgentSession) {
+        let dir = std::env::temp_dir().join(format!("wcm-agent-stop-{}", trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let session = AgentSession {
+            pid: u32::MAX - 1,
+            host: DEFAULT_AGENT_HOST.into(),
+            port: DEFAULT_AGENT_PORT,
+            token: "test-agent".into(),
+            started_at_ms: wcm_core::now_ms(),
+        };
+        write_session(&env, &session).unwrap();
+        (env, session)
+    }
+
+    #[test]
+    fn failed_or_unconfirmed_stop_keeps_session_for_retry() {
+        let (env, _) = stop_fixture();
+        let path = session_file_path(&env);
+        let original = fs::read(&path).unwrap();
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
+            assert!(!stop_with(&env, |_| Err(kind.into())));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert!(stop_with(&env, |_| Ok(())));
+        assert!(!path.exists());
+        assert!(!stop(&env));
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stop_preserves_session_replaced_during_exit_wait() {
+        let (env, mut replacement) = stop_fixture();
+        replacement.token = "next-agent".into();
+        assert!(!stop_with(&env, |_| write_session(&env, &replacement)));
+        assert!(read_session(&env).as_ref() == Some(&replacement));
+        fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
+    }
+
+    #[test]
+    fn stop_clears_an_already_exited_session_but_not_an_invalid_pid() {
+        let (env, session) = stop_fixture();
+        assert!(stop(&env));
+        assert!(!session_file_path(&env).exists());
+        write_session(&env, &AgentSession { pid: 0, ..session }).unwrap();
+        assert!(!stop(&env));
+        assert!(session_file_path(&env).exists());
+        fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_reports_session_removal_failure_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let (env, _) = stop_fixture();
+        let path = session_file_path(&env);
+        let reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+            .open(&path).unwrap();
+        assert!(!stop_with(&env, |_| Ok(())));
+        drop(reader);
+        assert!(stop_with(&env, |_| Ok(())));
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_predating_a_live_process_does_not_report_it_as_the_agent() {
+        let (env, session) = stop_fixture();
+        let stale = AgentSession { pid: std::process::id(), started_at_ms: 1, ..session };
+        write_session(&env, &stale).unwrap();
+        assert!(!status(&env).0);
+        fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
     }
 
     #[test]
