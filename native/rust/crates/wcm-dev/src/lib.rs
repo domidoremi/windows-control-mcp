@@ -52,6 +52,43 @@ mod tests {
     }
 
     #[test]
+    fn install_preserves_non_object_server_lists() -> Result<(), String> {
+        let temp = make_temp_dir("install-invalid-servers")?;
+        seed_rust_repo(&temp)?;
+        let config_path = temp.join("claude_desktop_config.json");
+        let backup_dir = temp.join("backups");
+        let options = InstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            config_path: Some(config_path.clone()),
+            backup_dir: Some(backup_dir.clone()),
+            ..Default::default()
+        };
+        let created = install_client(options.clone())?;
+        assert!(created.backup_path.is_none());
+        let config = crate::install::read_json_object(&config_path)?;
+        assert!(config["mcpServers"]["windows-control-mcp"].is_object());
+
+        for servers in [json!([{"command": "other"}]), json!("other"), json!(null)] {
+            let original = json!({"mcpServers": servers, "other": true}).to_string();
+            fs::write(&config_path, &original).map_err(|e| e.to_string())?;
+            let error = install_client(options.clone()).unwrap_err();
+            assert!(error.contains("mcpServers"), "{error}");
+            let unchanged = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+            assert_eq!(unchanged, original);
+            assert!(!backup_dir.exists());
+        }
+
+        fs::write(&config_path, r#"{"other":true}"#).map_err(|e| e.to_string())?;
+        let installed = install_client(options)?;
+        assert!(installed.backup_path.is_some());
+        let config = crate::install::read_json_object(&config_path)?;
+        assert_eq!(config["other"], true);
+        assert!(config["mcpServers"]["windows-control-mcp"].is_object());
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn install_uninstall_rollback_roundtrip_and_rejects_toml() -> Result<(), String> {
         let temp = make_temp_dir("install-roundtrip")?;
         seed_rust_repo(&temp)?;
