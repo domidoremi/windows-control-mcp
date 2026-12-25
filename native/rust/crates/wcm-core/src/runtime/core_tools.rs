@@ -1559,6 +1559,14 @@ impl Runtime {
         &self, tool: &ToolDefinition, started_at: i64, args: &JsonObject,
         condition: &str, query: &mut JsonObject, interval_ms: u64,
     ) -> Result<WaitPacer, JsonObject> {
+        let fallback_ms = self.wait_integer_argument(
+            tool,
+            started_at,
+            args,
+            "eventFallbackMs",
+            2000,
+            50..=10000,
+        )?;
         let mut pacer = WaitPacer::polling(interval_ms);
         let Some(session_argument) = args.get("sessionId") else {
             return Ok(pacer);
@@ -1581,9 +1589,6 @@ impl Runtime {
                 "sessionId selects native UIA waiting and supports only uia_present/uia_absent/uia_toggle_state.",
             ));
         }
-        let fallback_ms = self.wait_integer_argument(
-            tool, started_at, args, "eventFallbackMs", 2000, 50..=10000,
-        )?;
         if fallback_ms < interval_ms {
             return Err(self.wait_validation_failure(
                 tool,
@@ -3420,6 +3425,50 @@ mod tests {
             &tool, now_ms(), args.as_object().unwrap(), "uia_present", &mut query, 50,
         ).unwrap();
         assert_eq!(pacer.native.unwrap().fallback_ms, 100);
+    }
+
+    #[test]
+    fn wait_validates_event_fallback_even_in_polling_mode() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
+        let pace = |args: Value| {
+            runtime.wait_pacer(
+                &tool,
+                now_ms(),
+                args.as_object().unwrap(),
+                "uia_present",
+                &mut JsonObject::new(),
+                200,
+            )
+        };
+
+        for value in [Value::Null, json!(49), json!(100.5), json!(10001)] {
+            let Err(failure) = pace(json!({"eventFallbackMs": value})) else {
+                panic!("unexpected polling for eventFallbackMs={value}");
+            };
+            assert_eq!(failure["error"]["code"], "validation_failed");
+            let evidence = &failure["evidence"];
+            assert_eq!(evidence["inputPath"], "$.eventFallbackMs");
+            assert_eq!(evidence["attempts"], 0);
+            assert_eq!(evidence["captureAttempted"], false);
+            assert_eq!(evidence["dispatched"], false);
+        }
+        for args in [
+            json!({}),
+            json!({"eventFallbackMs": 50}),
+            json!({"eventFallbackMs": 100.0}),
+            json!({"eventFallbackMs": 10000}),
+        ] {
+            let pacer = pace(args).unwrap();
+            assert!(pacer.native.is_none());
+            assert_eq!(pacer.interval_ms, 200);
+        }
+        let native = pace(json!({"sessionId": "missing", "eventFallbackMs": 100}));
+        let failure = native.err().unwrap();
+        assert_eq!(
+            failure["evidence"]["degradedReason"],
+            "wait_event_fallback_below_interval"
+        );
     }
 
     #[test]
