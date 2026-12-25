@@ -5,19 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use wcm_core::AUTOMATION_PROFILE_NAMES;
 
 use crate::client_entry::{
     EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
     normalize_path_text, resolve_paths,
 };
-
-const ALLOWED_PROFILES: [&str; 5] = [
-    "manual",
-    "desktop-auto",
-    "input-auto",
-    "system-auto",
-    "dev-auto",
-];
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
@@ -161,7 +154,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         .profile
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "desktop-auto".to_owned());
-    if !ALLOWED_PROFILES.contains(&profile.as_str()) {
+    if !AUTOMATION_PROFILE_NAMES.contains(&profile.as_str()) {
         return Err(format!("unsupported automation profile {profile:?}"));
     }
 

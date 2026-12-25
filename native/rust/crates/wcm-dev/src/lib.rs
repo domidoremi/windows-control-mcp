@@ -14,9 +14,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use crate::checks::{ClientConfigOptions, check_client_config, check_workspace};
+    use crate::checks::{
+        ClientConfigCheckResult, ClientConfigOptions, check_client_config, check_workspace,
+    };
     use crate::install::{
         InstallOptions, UninstallOptions, install_client, rollback_client, uninstall_client,
     };
@@ -202,40 +204,80 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn client_config_check_rejects_malformed_binary_args() -> Result<(), String> {
-        let temp = make_temp_dir("client-binary-args")?;
+    fn check_binary_entry(mut entry: Value) -> Result<ClientConfigCheckResult, String> {
+        let temp = make_temp_dir("client-binary")?;
         let binary = temp.join("server.exe");
         fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
         let config = temp.join("client.json");
-        let options = ClientConfigOptions {
+        entry["command"] = json!(binary);
+        let body = json!({ "mcpServers": { "windows-control-mcp": entry } });
+        fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
+        let result = check_client_config(ClientConfigOptions {
             root: Some(temp.clone()),
-            config_path: Some(config.clone()),
-            entrypoint_path: Some(binary.clone()),
+            config_path: Some(config),
+            entrypoint_path: Some(binary),
             ..Default::default()
-        };
-        let check = |args| -> Result<_, String> {
-            let mut entry = json!({ "command": binary });
-            if let Some(value) = args {
-                entry["args"] = value;
-            }
-            let body = json!({ "mcpServers": { "windows-control-mcp": entry } });
-            fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
-            Ok(check_client_config(options.clone()))
-        };
-        let missing = check(None)?;
-        let empty = check(Some(json!([])))?;
-        let malformed = [json!(null), json!("--stdio"), json!([1]), json!([{}])]
-            .map(|value| check(Some(value)));
+        });
         fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        Ok(result)
+    }
 
-        assert!(missing.ok && empty.ok);
-        for result in malformed {
-            let checked = result?;
+    #[test]
+    fn client_config_check_rejects_malformed_binary_args() -> Result<(), String> {
+        assert!(check_binary_entry(json!({}))?.ok);
+        assert!(check_binary_entry(json!({"args": []}))?.ok);
+        for args in [json!(null), json!("--stdio"), json!([1]), json!([{}])] {
+            let checked = check_binary_entry(json!({"args": args}))?;
             assert!(!checked.ok && !checked.has_windows_control_mcp);
             assert_eq!(checked.config_status, "entry-invalid");
             assert_eq!(checked.issues[0].code, "server_path_mismatch");
             assert!(checked.observed_entry.unwrap()["args"].is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_profile_diagnostics_match_runtime_settings() -> Result<(), String> {
+        for (profile, flag, effective, trusted) in [
+            ("manual", "0", "manual", false),
+            ("desktop-auto", "0", "desktop-auto", true),
+            ("INPUT-AUTO", "0", "input-auto", true),
+            ("system-auto", "0", "system-auto", true),
+            ("dev-auto", "0", "dev-auto", true),
+            ("full-auto", "0", "dev-auto", true),
+            ("manual", "1", "dev-auto", true),
+        ] {
+            let checked = check_binary_entry(json!({"env": {
+                "WINDOWS_CONTROL_MCP_PROFILE": profile,
+                "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO": flag,
+            }}))?;
+            assert!(checked.ok, "{:?}", checked.issues);
+            assert_eq!(checked.automation_profile.as_deref(), Some(effective));
+            let observed = checked.observed_entry.unwrap();
+            assert_eq!(observed["automationProfile"], effective);
+            assert_eq!(observed["trustedFullAuto"], trusted, "{profile}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_profile_diagnostics_keep_invalid_input_separate_from_fallback() -> Result<(), String> {
+        for profile in ["", "Unknown-Profile"] {
+            let checked = check_binary_entry(json!({"env": {"WINDOWS_CONTROL_MCP_PROFILE": profile}}))?;
+            assert_eq!(checked.config_status, "entry-invalid");
+            assert_eq!(checked.issues[0].code, "profile_invalid");
+            assert_eq!(checked.issues[0].details.as_ref().unwrap()["actual"], profile);
+            assert_eq!(checked.automation_profile.as_deref(), Some("manual"));
+            assert_eq!(checked.observed_entry.unwrap()["trustedFullAuto"], false);
+        }
+        for env in [
+            json!([]),
+            json!({"WINDOWS_CONTROL_MCP_PROFILE": 1}),
+            json!({"WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO": true}),
+        ] {
+            let checked = check_binary_entry(json!({"env": env}))?;
+            assert!(!checked.ok);
+            assert_eq!(checked.issues[0].code, "profile_invalid");
         }
         Ok(())
     }
@@ -263,6 +305,7 @@ mod tests {
         assert!(checked.ok, "unexpected issues: {:?}", checked.issues);
         assert_eq!(checked.client_target.config_format, "codex-toml");
         assert_eq!(checked.automation_profile.as_deref(), Some("desktop-auto"));
+        assert_eq!(checked.observed_entry.unwrap()["trustedFullAuto"], true);
         assert_eq!(fs::read_to_string(&toml_path).map_err(|e| e.to_string())?, toml_body);
 
         let _ = fs::remove_dir_all(&temp);
