@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -1312,16 +1312,8 @@ pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, Str
         .unwrap_or(0);
     let temp_runtime =
         env::temp_dir().join(format!("wcm-smoke-agent-{}-{nanos}", std::process::id()));
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("pick ephemeral localhost port: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("read ephemeral port: {e}"))?
-        .port();
-    drop(listener);
-
     fs::create_dir(&temp_runtime).map_err(|e| format!("create temp runtime dir: {e}"))?;
-    let outcome = run_agent_through_stop(&agent_bin, &temp_runtime, port);
+    let outcome = run_agent_through_stop(&agent_bin, &temp_runtime);
     let steps = finish_agent_smoke(
         &temp_runtime,
         outcome,
@@ -1389,26 +1381,39 @@ fn stop_agent(agent_bin: &Path, runtime_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_agent_through_stop(
-    agent_bin: &Path,
-    runtime_dir: &Path,
-    port: u16,
-) -> Result<Vec<SmokeStep>, String> {
-    let mut steps = Vec::new();
-    let port_str = port.to_string();
+fn agent_endpoint(start: &Value) -> Result<(u32, u16, &str), String> {
+    let session = &start["session"];
+    if start["ok"] != true || session["host"] != "127.0.0.1" {
+        return Err("agent start expected a successful loopback session".into());
+    }
+    let pid = session["pid"].as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v != 0)
+        .ok_or_else(|| "agent start invalid session.pid".to_owned())?;
+    let port = session["port"].as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v != 0)
+        .ok_or_else(|| "agent start invalid session.port".to_owned())?;
+    let token = session["token"].as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "agent start missing session.token".to_owned())?;
+    Ok((pid, port, token))
+}
 
-    // 1. start
+fn verify_running_session(start: &Value, status: &Value) -> Result<(), String> {
+    if status["ok"] != true || status["running"] != true || status["session"] != start["session"] {
+        return Err("agent status expected the running session returned by start".into());
+    }
+    Ok(())
+}
+
+fn run_agent_through_stop(agent_bin: &Path, runtime_dir: &Path) -> Result<Vec<SmokeStep>, String> {
+    let mut steps = Vec::new();
+
+    // 1. Let the agent acquire the port without a bind/drop/rebind race.
     let t0 = Instant::now();
-    let start_out = run_agent_cli(agent_bin, runtime_dir, &["start", "--port", &port_str])?;
-    let pid = start_out
-        .pointer("/session/pid")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "agent start missing session.pid".to_owned())?;
-    let token = start_out
-        .pointer("/session/token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "agent start missing session.token".to_owned())?
-        .to_owned();
+    let start_out = run_agent_cli(agent_bin, runtime_dir, &["start", "--port", "0"])?;
+    let (pid, port, token) = agent_endpoint(&start_out)?;
     steps.push(SmokeStep {
         name: "agent.start".to_owned(),
         ok: true,
@@ -1419,9 +1424,7 @@ fn run_agent_through_stop(
     // 2. status (running)
     let t0 = Instant::now();
     let status_out = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
-    if status_out.get("running").and_then(Value::as_bool) != Some(true) {
-        return Err("agent status expected running=true".to_owned());
-    }
+    verify_running_session(&start_out, &status_out)?;
     steps.push(SmokeStep {
         name: "agent.status.running".to_owned(),
         ok: true,
@@ -1435,18 +1438,14 @@ fn run_agent_through_stop(
         port,
         &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     )?;
-    if !health_resp.starts_with("HTTP/1.1 200") || !health_resp.contains("\"ok\":true") {
-        return Err(format!("agent /health failed: {health_resp}"));
-    }
-    let body = r#"{"name":"health","arguments":{}}"#;
+    verify_agent_health(&health_resp, pid, "/health")?;
+    let body = r#"{"name":"health","arguments":{"evidenceLevel":"standard"}}"#;
     let call_req = format!(
         "POST /call HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let call_resp = http_exchange(port, &call_req)?;
-    if !call_resp.starts_with("HTTP/1.1 200") || !call_resp.contains("\"ok\":true") {
-        return Err(format!("agent /call failed: {call_resp}"));
-    }
+    verify_agent_health(&call_resp, pid, "/call")?;
     steps.push(SmokeStep {
         name: "agent.http.health+call".to_owned(),
         ok: true,
@@ -1549,6 +1548,26 @@ fn run_agent_cli(agent_bin: &Path, runtime_dir: &Path, args: &[&str]) -> Result<
     serde_json::from_str(stdout.trim()).map_err(|e| format!("parse agent output {args:?}: {e}"))
 }
 
+fn verify_agent_health(response: &str, pid: u32, endpoint: &str) -> Result<(), String> {
+    let (headers, body) = response.split_once("\r\n\r\n")
+        .ok_or_else(|| format!("agent {endpoint} missing HTTP body"))?;
+    let status = headers.lines().next().unwrap_or_default();
+    if !status.split_ascii_whitespace().take(2).eq(["HTTP/1.1", "200"]) {
+        return Err(format!("agent {endpoint} expected HTTP 200"));
+    }
+    let result: Value = serde_json::from_str(body)
+        .map_err(|_| format!("agent {endpoint} returned invalid JSON"))?;
+    let data = match endpoint {
+        "/health" if result["service"] == "windows-control-agent" => &result,
+        "/call" if result["data"]["name"] == "windows-control-mcp" => &result["data"],
+        _ => return Err(format!("agent {endpoint} returned unexpected service")),
+    };
+    if result["ok"] != true || data["nativeRuntime"] != "rust" || data["pid"] != pid {
+        return Err(format!("agent {endpoint} expected successful health for PID {pid}"));
+    }
+    Ok(())
+}
+
 fn http_exchange(port: u16, request: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
@@ -1590,6 +1609,50 @@ pub(crate) fn structured_content<'a>(response: &'a Value, label: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_smoke_requires_the_bound_endpoint_and_same_running_session() {
+        let session = json!({"pid":42,"port":65432,"host":"127.0.0.1","token":"fixture"});
+        let mut start = json!({"ok":true,"session":session});
+        let mut status = json!({"ok":true,"running":true,"session":session});
+        let (pid, port, _) = agent_endpoint(&start).unwrap();
+        assert_eq!((pid, port), (42, 65432));
+        verify_running_session(&start, &status).unwrap();
+        status["session"]["token"] = json!("next");
+        let error = verify_running_session(&start, &status).unwrap_err();
+        assert!(!error.contains("fixture") && !error.contains("next"));
+        for (field, value) in [
+            ("port", json!(0)), ("port", json!(65536)), ("pid", json!(0)),
+            ("host", json!("")), ("token", json!("")),
+        ] {
+            start["session"] = session.clone();
+            start["session"][field] = value;
+            assert!(agent_endpoint(&start).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn agent_health_requires_top_level_success_and_the_started_pid() {
+        let health = json!({"ok":true,"service":"windows-control-agent","nativeRuntime":"rust","pid":42});
+        let mut call = json!({"ok":true,"data":{"name":"windows-control-mcp","nativeRuntime":"rust","pid":42}});
+        let reply = |body: &Value| format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+        verify_agent_health(&reply(&health), 42, "/health").unwrap();
+        verify_agent_health(&reply(&call), 42, "/call").unwrap();
+        assert!(verify_agent_health(&reply(&health), 43, "/health").is_err());
+        assert!(verify_agent_health(&reply(&call), 43, "/call").is_err());
+        assert!(verify_agent_health(&reply(&health), 42, "/call").is_err());
+        call["ok"] = json!(false);
+        call["data"]["ok"] = json!(true);
+        call["data"]["detail"] = json!("private fixture output");
+        let error = verify_agent_health(&reply(&call), 42, "/call").unwrap_err();
+        assert!(!error.contains("private fixture output"));
+        for raw in [
+            format!("HTTP/1.1 2000 OK\r\n\r\n{health}"),
+            format!("HTTP/1.1 200 OK\r\n\r\n{health} trailing"),
+        ] {
+            assert!(verify_agent_health(&raw, 42, "/health").is_err());
+        }
+    }
 
     #[test]
     fn agent_cli_wait_observes_normal_exit() {
