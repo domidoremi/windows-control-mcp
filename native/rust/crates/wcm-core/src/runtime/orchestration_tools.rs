@@ -5,7 +5,7 @@ use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
 use crate::audit::{AuditQueryError, query_audit_records_checked, write_audit_record};
 use crate::exec::{run_argv_command, validate_exec_run_args};
 use crate::plan::{
-    AutomationPlan, WorkflowPlan, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
+    AutomationPlan, WorkflowStep, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
 };
 use crate::providers::{dom, maa, screenshot};
 use crate::result::{failure, success};
@@ -848,8 +848,9 @@ impl Runtime {
             return success(tool, started_at, data, skipped_plan_evidence(&plan.current_plan_id));
         }
 
-        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, || {
-            self.execute_workflow_plan(tool, started_at, &plan, idempotency_key, patch_source_audit_id)
+        let plan_id = &plan.current_plan_id;
+        self.run_idempotent_plan(tool, started_at, idempotency_key, plan_id, || {
+            self.execute_workflow_plan(tool, started_at, plan_id, plan.steps, idempotency_key, patch_source_audit_id)
         })
     }
 
@@ -857,14 +858,15 @@ impl Runtime {
         &self,
         tool: &ToolDefinition,
         started_at: i64,
-        plan: &WorkflowPlan,
+        plan_id: &str,
+        steps: Vec<WorkflowStep>,
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
-        let mut step_results: Vec<Value> = Vec::with_capacity(plan.steps.len());
+        let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
-        for (idx, step) in plan.steps.iter().enumerate() {
-            let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments.clone()));
+        for (idx, step) in steps.into_iter().enumerate() {
+            let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
             step_receipts.insert(
                 idx.to_string(),
@@ -889,7 +891,7 @@ impl Runtime {
                     json!(resolve_automation_profile(&self.env)),
                 );
                 audit_rec.insert("outcome".to_string(), json!("failure"));
-                audit_rec.insert("planId".to_string(), json!(plan.current_plan_id));
+                audit_rec.insert("planId".to_string(), json!(plan_id));
                 if !idempotency_key.is_empty() {
                     audit_rec.insert("idempotencyKey".to_string(), json!(idempotency_key));
                 }
@@ -900,7 +902,7 @@ impl Runtime {
                     );
                 }
                 let _ = write_audit_record(&self.env, audit_rec);
-                let mut ev = workflow_run_evidence(&plan.current_plan_id, step_receipts);
+                let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
                 return failure(
@@ -923,7 +925,7 @@ impl Runtime {
             json!(resolve_automation_profile(&self.env)),
         );
         audit_rec.insert("outcome".to_string(), json!("success"));
-        audit_rec.insert("planId".to_string(), json!(plan.current_plan_id));
+        audit_rec.insert("planId".to_string(), json!(plan_id));
         if !idempotency_key.is_empty() {
             audit_rec.insert("idempotencyKey".to_string(), json!(idempotency_key));
         }
@@ -939,13 +941,13 @@ impl Runtime {
             .unwrap_or_default();
 
         let mut data = JsonObject::new();
-        data.insert("planId".to_string(), json!(plan.current_plan_id));
+        data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
         data.insert("replayed".to_string(), json!(false));
         data.insert("auditId".to_string(), json!(audit_id));
 
-        let mut ev = workflow_run_evidence(&plan.current_plan_id, step_receipts);
+        let mut ev = workflow_run_evidence(plan_id, step_receipts);
         ev.insert("auditId".to_string(), json!(audit_id));
         success(tool, started_at, data, ev)
     }
@@ -1067,7 +1069,7 @@ mod tests {
             assert!(!audit.exists());
             // The same key in a nested tool must not conflict with the outer workflow.
             assert_eq!(runtime.run_tool("automation.step", &point_plan())["ok"], true);
-            runtime.execute_workflow_plan(&tool, start, &plan, "shared", "")
+            runtime.execute_workflow_plan(&tool, start, &plan.current_plan_id, plan.steps, "shared", "")
         });
         assert_eq!(original["ok"], true);
         let replay = runtime.run_tool(tool.name, &args);
