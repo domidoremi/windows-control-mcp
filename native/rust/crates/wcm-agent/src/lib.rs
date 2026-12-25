@@ -4,14 +4,14 @@ pub mod process;
 pub mod server;
 
 use std::fs;
-use std::net::TcpStream;
+use std::io;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use wcm_core::{RuntimeEnv, now_ms, trace_id};
+use wcm_core::{RuntimeEnv, trace_id};
 
 pub const DEFAULT_AGENT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_AGENT_PORT: u16 = 43127;
@@ -39,7 +39,7 @@ pub fn write_session(env: &RuntimeEnv, session: &AgentSession) -> std::io::Resul
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let encoded = serde_json::to_string_pretty(session).unwrap_or_default();
+    let encoded = serde_json::to_string_pretty(session)?;
     fs::write(path, encoded)
 }
 
@@ -73,6 +73,7 @@ pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSes
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(["serve", "--port", &port.to_string(), "--token", &token])
+        .env("WINDOWS_CONTROL_MCP_RUNTIME_DIR", wcm_core::audit::runtime_dir(env))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -82,31 +83,67 @@ pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSes
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = cmd.spawn()?;
-    let pid = child.id();
-    let session = AgentSession {
-        pid,
-        host: DEFAULT_AGENT_HOST.to_string(),
-        port,
-        token,
-        started_at_ms: now_ms(),
-    };
-    write_session(env, &session)?;
+    let mut child = cmd.spawn()?;
+    wait_for_startup(env, &mut child, &token, port, Duration::from_secs(3))
+}
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if TcpStream::connect((DEFAULT_AGENT_HOST, port)).is_ok() {
+fn wait_for_startup(
+    env: &RuntimeEnv,
+    child: &mut Child,
+    token: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<AgentSession> {
+    let deadline = Instant::now() + timeout;
+    let pid = child.id();
+    let matches_child = |session: &AgentSession| session.pid == pid && session.token == token;
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break io::Error::other(format!(
+                "windows-control-agent exited before reporting readiness ({status})"
+            )),
+            Ok(None) => {}
+            Err(err) => break err,
+        }
+        // Only the child writes the session, after binding its listener. A TCP
+        // connection alone could succeed against an unrelated process.
+        if let Some(session) = read_session(env).filter(matches_child)
+            && session.host == DEFAULT_AGENT_HOST
+            && session.port != 0
+            && (port == 0 || session.port == port)
+        {
             return Ok(session);
         }
-        if !process::is_process_alive(pid) {
-            let _ = fs::remove_file(session_file_path(env));
-            return Err(std::io::Error::other(
-                "windows-control-agent exited before listening",
-            ));
+        if Instant::now() >= deadline {
+            break io::Error::new(io::ErrorKind::TimedOut, "windows-control-agent startup timed out");
         }
         thread::sleep(Duration::from_millis(30));
+    };
+
+    if let Err(err) = reap_failed_start(child) {
+        return Err(io::Error::new(failure.kind(), format!("{failure}; startup cleanup: {err}")));
     }
-    Ok(session)
+    if read_session(env).is_some_and(|s| matches_child(&s)) {
+        fs::remove_file(session_file_path(env)).map_err(|err| {
+            io::Error::new(failure.kind(), format!("{failure}; remove failed session: {err}"))
+        })?;
+    }
+    Err(failure)
+}
+
+fn reap_failed_start(child: &mut Child) -> io::Result<()> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+    child.kill()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "child exit not confirmed"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -120,6 +157,39 @@ mod tests {
     use wcm_core::{Runtime, RuntimeEnv};
 
     use super::*;
+
+    #[test]
+    fn startup_timeout_reaps_child_without_removing_a_different_session() {
+        const CHILD: &str = "WCM_TEST_DELAYED_AGENT_START";
+        if std::env::var_os(CHILD).is_some() {
+            thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("wcm-agent-timeout-{}", trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::startup_timeout_reaps_child_without_removing_a_different_session"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let other = AgentSession {
+            pid: child.id(),
+            host: DEFAULT_AGENT_HOST.into(),
+            port: DEFAULT_AGENT_PORT,
+            token: "previous".into(),
+            started_at_ms: 0,
+        };
+        write_session(&env, &other).unwrap();
+        let result = wait_for_startup(&env, &mut child, "current", DEFAULT_AGENT_PORT, Duration::ZERO);
+        let saved = read_session(&env);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(saved.is_some_and(|s| s.token == other.token));
+    }
 
     #[test]
     fn default_endpoint_matches_contract() {
