@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,9 +161,26 @@ pub fn output_budget(
     level: EvidenceLevel,
     requested: Option<u64>,
 ) -> JsonObject {
-    let mut payload = result.clone();
-    payload.remove("outputBudget");
-    let payload_bytes = serde_json::to_vec(&payload).map_or(0, |v| v.len());
+    let mut sections = [
+        ("summary", "summaryBytes", 0),
+        ("evidence", "evidenceBytes", 0),
+        ("data", "dataBytes", 0),
+        ("error", "errorBytes", 0),
+        ("warnings", "warningBytes", 0),
+    ];
+    // Count the compact object's braces, separators and colons here. Serde handles
+    // escaping and UTF-8, and each value is measured only once.
+    let fields = result.iter().filter(|(key, _)| *key != "outputBudget");
+    let mut payload_bytes = 2;
+    for (index, (key, value)) in fields.enumerate() {
+        let bytes = json_size(value);
+        payload_bytes += usize::from(index > 0) + json_size(key) + 1 + bytes;
+        if !value.is_null()
+            && let Some((_, _, size)) = sections.iter_mut().find(|(field, _, _)| *field == key)
+        {
+            *size = bytes;
+        }
+    }
     let estimated_tokens = (payload_bytes as u64).div_ceil(4);
 
     let mut status = "not-requested";
@@ -211,11 +229,9 @@ pub fn output_budget(
         "dataIncluded".to_string(),
         Value::Bool(result.get("data").is_some_and(|v| !v.is_null())),
     );
-    budget.insert("summaryBytes".to_string(), json!(json_size(result.get("summary"))));
-    budget.insert("evidenceBytes".to_string(), json!(json_size(result.get("evidence"))));
-    budget.insert("dataBytes".to_string(), json!(json_size(result.get("data"))));
-    budget.insert("errorBytes".to_string(), json!(json_size(result.get("error"))));
-    budget.insert("warningBytes".to_string(), json!(json_size(result.get("warnings"))));
+    for (_, field, bytes) in sections {
+        budget.insert(field.to_string(), json!(bytes));
+    }
     budget.insert("warningCount".to_string(), json!(warning_count));
     budget.insert("status".to_string(), Value::String(status.to_string()));
     budget.insert(
@@ -321,9 +337,75 @@ fn normalize_max_output_tokens(value: Option<&Value>) -> Option<u64> {
     None
 }
 
-fn json_size(value: Option<&Value>) -> usize {
-    match value {
-        None | Some(Value::Null) => 0,
-        Some(v) => serde_json::to_vec(v).map_or(0, |b| b.len()),
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_size(value: &impl serde::Serialize) -> usize {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_or(0, |()| counter.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_budget_matches_compact_json_without_counting_itself() {
+        let mut result = json!({
+            "trace\n\"标识": "a\\b\t🚀",
+            "summary": {"count": 2},
+            "evidence": {"outputBudget": {"nested": true}},
+            "data": ["截图".repeat(8192), null, 0.25, -1],
+            "error": {"code": "timeout", "recoverable": true},
+            "warnings": ["line\nbreak", "\"quoted\""],
+        });
+        let expected = serde_json::to_vec(&result).unwrap().len();
+        let tokens = (expected as u64).div_ceil(4);
+        result["outputBudget"] = json!({"payloadBytes": 999});
+        let result = result.as_object().unwrap();
+        let budget = output_budget(result, EvidenceLevel::Standard, Some(tokens));
+        assert_eq!(budget["payloadBytes"], expected);
+        assert_eq!(budget["estimatedTokens"], tokens);
+        assert_eq!(budget["status"], "within-budget");
+        assert_eq!(budget["warningCount"], 2);
+        for (field, size) in [
+            ("summary", "summaryBytes"),
+            ("evidence", "evidenceBytes"),
+            ("data", "dataBytes"),
+            ("error", "errorBytes"),
+            ("warnings", "warningBytes"),
+        ] {
+            assert_eq!(
+                budget[size],
+                serde_json::to_vec(&result[field]).unwrap().len()
+            );
+        }
+        let smaller = output_budget(result, EvidenceLevel::Standard, Some(tokens - 1));
+        assert_eq!(smaller["status"], "over-budget");
+    }
+
+    #[test]
+    fn output_budget_counts_empty_objects_and_nulls_without_section_bytes() {
+        for (result, expected) in [
+            (json!({}), 2),
+            (json!({"outputBudget": {}}), 2),
+            (json!({"data": null, "outputBudget": {}}), r#"{"data":null}"#.len()),
+        ] {
+            let budget = output_budget(result.as_object().unwrap(), EvidenceLevel::Summary, None);
+            assert_eq!(budget["payloadBytes"], expected);
+            assert_eq!(budget["dataIncluded"], false);
+            assert_eq!(budget["dataBytes"], 0);
+            assert_eq!(budget["summaryBytes"], 0);
+        }
     }
 }
