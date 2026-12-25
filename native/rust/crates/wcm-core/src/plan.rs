@@ -1058,7 +1058,7 @@ pub fn build_workflow_plan_checked(
     let planned_tools: Vec<String> = steps.iter().map(|s| s.tool.clone()).collect();
     let plan_steps: Vec<Value> = steps
         .iter()
-        .map(|s| json!({ "tool": s.tool, "arguments": Value::Object(s.arguments.clone()) }))
+        .map(|s| json!({ "tool": s.tool, "arguments": s.arguments }))
         .collect();
     let mut plan_input = JsonObject::new();
     plan_input.insert("steps".to_string(), Value::Array(plan_steps));

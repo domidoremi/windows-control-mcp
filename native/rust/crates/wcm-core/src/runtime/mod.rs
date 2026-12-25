@@ -4,6 +4,7 @@ mod isolation_tools;
 mod orchestration_tools;
 mod target_tools;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::RwLock;
 
@@ -417,7 +418,7 @@ impl Runtime {
             }
             return res;
         }
-        let args = strip_response_control_args(raw_args);
+        let args = tool_arguments(raw_args);
         if !matches!(
             name,
             "target.resolve"
@@ -828,13 +829,21 @@ pub fn runtime_env_from_os() -> RuntimeEnv {
 }
 
 pub fn strip_response_control_args(raw_args: &Value) -> JsonObject {
-    let mut out = raw_args
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    out.remove("evidenceLevel");
-    out.remove("maxOutputTokens");
-    out
+    tool_arguments(raw_args).into_owned()
+}
+
+fn tool_arguments(raw_args: &Value) -> Cow<'_, JsonObject> {
+    let Some(fields) = raw_args.as_object() else {
+        return Cow::Owned(JsonObject::new());
+    };
+    // Workflow steps already have their response controls stripped during planning.
+    let mut args = Cow::Borrowed(fields);
+    for key in ["evidenceLevel", "maxOutputTokens"] {
+        if fields.contains_key(key) {
+            args.to_mut().remove(key);
+        }
+    }
+    args
 }
 
 pub fn required_intrusive_impact(tool: &ToolDefinition) -> &'static str {
@@ -1060,6 +1069,26 @@ fn extract_xy(args: &JsonObject) -> Result<(i32, i32), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_arguments_borrow_clean_payloads_and_only_strip_top_level_controls() {
+        let payload = json!({"nested": {"evidenceLevel": "debug", "maxOutputTokens": 10}});
+        let args = tool_arguments(&payload);
+        assert!(std::ptr::eq(args.as_ref(), payload.as_object().unwrap()));
+        for controls in [
+            json!({"evidenceLevel": "summary"}),
+            json!({"maxOutputTokens": 512}),
+            json!({"evidenceLevel": "standard", "maxOutputTokens": 256}),
+        ] {
+            let mut request = controls.clone();
+            request["nested"] = payload["nested"].clone();
+            assert_eq!(tool_arguments(&request).as_ref(), args.as_ref());
+            for (key, value) in controls.as_object().unwrap() {
+                assert_eq!(&request[key], value);
+            }
+        }
+        assert!(strip_response_control_args(&Value::Null).is_empty());
+    }
 
     #[test]
     fn set_target_evicts_oldest_entries_beyond_max_targets() {
