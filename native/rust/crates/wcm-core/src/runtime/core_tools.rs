@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -3103,22 +3103,15 @@ pub(crate) fn diff_window_summaries(
         events.push(ev);
     }
 
-    let prev_map: HashMap<&str, &JsonObject> = prev
-        .iter()
-        .filter_map(|w| {
-            w.get("windowHandleHash")
-                .and_then(Value::as_str)
-                .map(|h| (h, w))
-        })
-        .collect();
-    let curr_map: HashMap<&str, &JsonObject> = curr
-        .iter()
-        .filter_map(|w| {
-            w.get("windowHandleHash")
-                .and_then(Value::as_str)
-                .map(|h| (h, w))
-        })
-        .collect();
+    // Batch order determines event sequence numbers and cursor page boundaries.
+    fn by_handle(windows: &[JsonObject]) -> BTreeMap<&str, &JsonObject> {
+        windows
+            .iter()
+            .filter_map(|w| Some((w.get("windowHandleHash")?.as_str()?, w)))
+            .collect()
+    }
+    let prev_map = by_handle(prev);
+    let curr_map = by_handle(curr);
 
     for (hash, curr_w) in &curr_map {
         match prev_map.get(hash) {
@@ -4204,6 +4197,45 @@ mod tests {
         assert!(types.contains("window_minimized_changed"));
         assert!(types.contains("window_bounds_changed"));
         assert!(events.iter().all(|event| event.get("verified") == Some(&json!(false))));
+    }
+
+    #[test]
+    fn window_change_pages_keep_stable_sequences_for_simultaneous_deltas() {
+        let mut prev = [
+            win("d", "Closed D", false, 10),
+            win("a", "Old title", false, 10),
+            win("b", "Closed B", false, 10),
+        ];
+        let mut curr = [
+            win("e", "Opened E", false, 10),
+            win("c", "Opened C", false, 10),
+            win("a", "New title", true, 10),
+        ];
+        let expected = [
+            ("active_window_changed", "c"),
+            ("window_title_changed", "a"),
+            ("window_minimized_changed", "a"),
+            ("window_opened", "c"),
+            ("window_opened", "e"),
+            ("window_closed", "b"),
+            ("window_closed", "d"),
+        ];
+        for _ in 0..2 {
+            let mut observed = session();
+            for event in diff_window_summaries(&prev, &curr, true, true, Some("d"), Some("c"), 42) {
+                observed.push_event(event);
+            }
+            assert_eq!(observed.cursor, expected.len());
+            for (seq, (kind, hash)) in expected.iter().enumerate() {
+                let (cursor, page) = observation_event_page(&observed, seq, 1);
+                assert_eq!(cursor, seq);
+                assert_eq!(page[0]["seq"], seq);
+                assert_eq!(page[0]["type"], *kind);
+                assert_eq!(page[0]["windowHandleHash"], *hash);
+            }
+            prev.reverse();
+            curr.reverse();
+        }
     }
 
     #[test]
