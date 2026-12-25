@@ -266,6 +266,51 @@ mod tests {
             lines[4]["result"]["structuredContent"]["error"]["code"],
             json!("validation_failed")
         );
+
+        for response in &lines[3..=4] {
+            let result = &response["result"];
+            let content = result["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1);
+            assert_eq!(content[0]["type"], "text");
+            assert_eq!(
+                content[0]["text"],
+                serde_json::to_string_pretty(&result["structuredContent"]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_calls_accept_missing_or_null_arguments_and_preserve_runtime_errors() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        for params in [
+            json!({"name": "health"}),
+            json!({"name": "health", "arguments": null}),
+        ] {
+            let response = server.handle(json!("health-id"), "tools/call", &params);
+            assert_eq!(response["id"], "health-id");
+            assert_eq!(response["result"]["isError"], false);
+            assert_eq!(response["result"]["structuredContent"]["ok"], true);
+        }
+        let params = json!({"name": "observe.stop", "arguments": {
+            "sessionId": "  ", "evidenceLevel": "standard", "maxOutputTokens": 1,
+        }});
+        let response = server.handle(json!(7), "tools/call", &params);
+        let result = &response["result"];
+        let failure = &result["structuredContent"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(failure["error"]["code"], "validation_failed");
+        assert_eq!(
+            failure["error"]["message"],
+            "observe.stop requires a non-empty string sessionId."
+        );
+        assert_eq!(failure["evidence"]["inputPath"], "$.sessionId");
+        assert_eq!(failure["evidence"]["releasedBuffers"], false);
+        assert_eq!(failure["outputBudget"]["status"], "over-budget");
+        assert_eq!(
+            result["content"][0]["text"],
+            serde_json::to_string_pretty(failure).unwrap()
+        );
     }
 
     #[test]

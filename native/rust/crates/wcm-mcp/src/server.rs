@@ -135,9 +135,11 @@ impl<'a> Server<'a> {
                     .runtime
                     .list_mcp_tools()
                     .into_iter()
-                    .map(|tool| to_mcp_tool(&tool))
+                    .map(into_mcp_tool)
                     .collect();
-                success_response(id, json!({ "tools": tools }))
+                let mut result = json!({});
+                result["tools"] = Value::Array(tools);
+                success_response(id, result)
             }
             "tools/call" => self.handle_tool_call(id, params),
             _ => error_response(
@@ -152,48 +154,37 @@ impl<'a> Server<'a> {
     fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let arguments = match params.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(val) => val.clone(),
+            None | Some(Value::Null) => &json!({}),
+            Some(val) => val,
         };
         let evidence_level = arguments.get("evidenceLevel").and_then(Value::as_str);
         let max_output_tokens = arguments.get("maxOutputTokens");
 
-        if let Some(visible_tool) = self.visible_tool(name)
-            && let Some(issue) = validate_mcp_tool_arguments(&visible_tool, &arguments)
+        let raw = if let Some(visible_tool) = self.visible_tool(name)
+            && let Some(issue) = validate_mcp_tool_arguments(&visible_tool, arguments)
         {
-            let raw = failure(
+            failure(
                 &visible_tool,
                 now_ms(),
                 "validation_failed",
                 "MCP tool arguments do not match the published input schema.",
                 "Fix the reported input path and retry the tool call.",
-                validation_failure_evidence(&visible_tool, &arguments, &issue),
+                validation_failure_evidence(&visible_tool, arguments, &issue),
                 false,
-            );
-            let result = apply_evidence_level(raw, evidence_level, max_output_tokens);
-            let payload = serde_json::to_string_pretty(&result).unwrap_or_default();
-            return success_response(
-                id,
-                json!({
-                    "isError": true,
-                    "structuredContent": Value::Object(result),
-                    "content": [{ "type": "text", "text": payload }]
-                }),
-            );
-        }
-
-        let raw = self.runtime.run_tool(name, &arguments);
+            )
+        } else {
+            self.runtime.run_tool(name, arguments)
+        };
         let result = apply_evidence_level(raw, evidence_level, max_output_tokens);
         let is_error = result.get("ok") == Some(&Value::Bool(false));
         let payload = serde_json::to_string_pretty(&result).unwrap_or_default();
-        success_response(
-            id,
-            json!({
-                "isError": is_error,
-                "structuredContent": Value::Object(result),
-                "content": [{ "type": "text", "text": payload }]
-            }),
-        )
+        // Move both representations into the reply; json! reserializes interpolated values.
+        let mut text = json!({ "type": "text" });
+        text["text"] = Value::String(payload);
+        let mut reply = json!({ "isError": is_error });
+        reply["structuredContent"] = Value::Object(result);
+        reply["content"] = Value::Array(vec![text]);
+        success_response(id, reply)
     }
 
     fn visible_tool(&self, name: &str) -> Option<ToolDefinition> {
@@ -205,6 +196,10 @@ impl<'a> Server<'a> {
 }
 
 pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
+    into_mcp_tool(tool.clone())
+}
+
+fn into_mcp_tool(tool: ToolDefinition) -> Value {
     let risk_read_only = tool.risk.is_read_only();
     let read_only = risk_read_only
         && !matches!(
@@ -231,20 +226,21 @@ pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
     if let Some(enable_env) = tool.enable_env {
         meta.insert("windows-control-mcp/enableEnv".to_string(), json!(enable_env));
     }
-    json!({
+    let mut definition = json!({
         "name": tool.name,
         "title": tool.title,
         "description": tool.description,
-        "inputSchema": Value::Object(tool.input_schema.clone()),
-        "outputSchema": tool_result_output_schema(),
-        "_meta": Value::Object(meta),
         "annotations": {
             "readOnlyHint": read_only,
             "destructiveHint": !risk_read_only,
             "idempotentHint": read_only,
             "openWorldHint": tool.provider != "core"
         }
-    })
+    });
+    definition["inputSchema"] = Value::Object(tool.input_schema);
+    definition["outputSchema"] = tool_result_output_schema();
+    definition["_meta"] = Value::Object(meta);
+    definition
 }
 
 pub fn tool_result_output_schema() -> Value {
@@ -339,11 +335,10 @@ fn protocol_version(params: &Value) -> &'static str {
 }
 
 fn success_response(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    })
+    let mut response = json!({ "jsonrpc": "2.0" });
+    response["id"] = id;
+    response["result"] = result;
+    response
 }
 
 fn error_response(id: Value, code: i64, message: &str, data: Value) -> Value {
