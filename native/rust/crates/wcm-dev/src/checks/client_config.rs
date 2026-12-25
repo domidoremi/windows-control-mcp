@@ -1,5 +1,6 @@
 use std::fs;
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client_entry::{
@@ -187,16 +188,10 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let entry_args: Vec<String> = entry
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let entry_args = match entry.get("args") {
+            None => Some(Vec::new()),
+            Some(value) => Vec::<String>::deserialize(value).ok(),
+        };
         let env_map = entry.get("env").and_then(Value::as_object);
         let raw_profile = env_map
             .and_then(|env| env.get("WINDOWS_CONTROL_MCP_PROFILE"))
@@ -221,7 +216,9 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             || (!entry_paths.binary_mode
                 && (command.eq_ignore_ascii_case("cargo")
                     || command.eq_ignore_ascii_case("cargo.exe")));
-        let args_matched = args_match(&entry_args, &spec.args);
+        let args_matched = entry_args
+            .as_deref()
+            .is_some_and(|args| args_match(args, &spec.args));
         has_windows_control_mcp = command_matches && args_matched;
 
         observed_entry = Some(json!({
@@ -244,7 +241,11 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         if !args_matched {
             issues.push(Issue::new(
                 "server_path_mismatch",
-                "Client args do not match the expected native Rust stdio entrypoint.",
+                if entry_args.is_none() {
+                    "Client args must be an array of strings."
+                } else {
+                    "Client args do not match the expected native Rust stdio entrypoint."
+                },
                 Some(json!({
                     "expected": spec.args,
                     "actual": entry_args,

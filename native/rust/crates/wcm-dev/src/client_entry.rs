@@ -239,10 +239,12 @@ pub fn args_match(actual: &[String], expected: &[String]) -> bool {
     if actual.len() != expected.len() {
         return false;
     }
-    actual
-        .iter()
-        .zip(expected.iter())
-        .all(|(left, right)| normalize_path_text(left) == normalize_path_text(right))
+    actual.iter().zip(expected).enumerate().all(|(i, (left, right))| {
+        left == right
+            || (i > 0
+                && expected[i - 1] == "--manifest-path"
+                && normalize_path_text(left) == normalize_path_text(right))
+    })
 }
 
 pub fn absolutize(path: &Path) -> PathBuf {
@@ -252,5 +254,35 @@ pub fn absolutize(path: &Path) -> PathBuf {
         env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_match_normalizes_only_the_manifest_path() {
+        let expected = [
+            "run",
+            "--manifest-path",
+            r"C:\repo\Cargo.toml",
+            "--bin",
+            MCP_BIN_NAME,
+        ]
+        .map(str::to_owned);
+        let mut actual = expected.clone();
+        actual[2] = r"\\?\c:\Repo/Cargo.toml".to_owned();
+        assert!(args_match(&actual, &expected));
+        for (index, value) in [
+            (0, "RUN"),
+            (1, "--manifest-path "),
+            (3, "--BIN"),
+            (4, "WINDOWS-CONTROL-MCP-NATIVE"),
+        ] {
+            let mut changed = actual.clone();
+            changed[index] = value.to_owned();
+            assert!(!args_match(&changed, &expected), "accepted {value:?}");
+        }
     }
 }
