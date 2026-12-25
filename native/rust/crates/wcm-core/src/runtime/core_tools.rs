@@ -2886,6 +2886,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     let class_name = query.get("className").and_then(Value::as_str);
     let process_name = query.get("processName").and_then(Value::as_str);
 
+    let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let mut matched = None;
     let mut unreadable = None;
     for item in windows {
@@ -2927,12 +2928,15 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
         }
         if let Some(field) = missing {
             unreadable.get_or_insert(field);
-            continue;
+        } else {
+            matched.get_or_insert(item);
         }
-        matched = Some(obj.clone());
-        break;
+        // A hit establishes presence, but a later unreadable candidate can still
+        // change searchComplete. Stop only when both outcomes are settled.
+        if matched.is_some() && (!enumerated || unreadable.is_some()) {
+            break;
+        }
     }
-    let enumerated = list.get("observationCompleted").and_then(Value::as_bool) == Some(true);
     let complete = enumerated && unreadable.is_none();
     let mut payload = JsonObject::new();
     mark_window_wait_read(&mut payload);
@@ -2945,7 +2949,7 @@ fn match_window_list(query: &JsonObject, list: &JsonObject) -> Result<JsonObject
     payload.insert("searchComplete".to_string(), json!(complete));
     payload.insert("observationCompleted".to_string(), json!(matched.is_some() || complete));
     if let Some(window) = matched {
-        payload.insert("window".to_string(), json!(window));
+        payload.insert("window".to_string(), window.clone());
         payload.insert("observationStatus".to_string(), json!("found"));
         Ok(payload)
     } else {
@@ -5422,10 +5426,12 @@ mod tests {
             assert_eq!(err.payload["searchComplete"], false);
             assert_eq!(err.payload["observationCompleted"], false);
 
-            let hit = observe(json!([candidate, known])).unwrap();
-            assert_eq!(hit["window"], known);
-            assert_eq!(hit["searchComplete"], false);
-            assert_eq!(hit["observationCompleted"], true);
+            for windows in [json!([candidate, known]), json!([known, candidate])] {
+                let hit = observe(windows).unwrap();
+                assert_eq!(hit["window"], known);
+                assert_eq!(hit["searchComplete"], false);
+                assert_eq!(hit["observationCompleted"], true);
+            }
 
             let mut excluded = candidate;
             excluded["processName"] = json!("other");
@@ -5472,17 +5478,25 @@ mod tests {
     #[test]
     fn window_wait_unreadable_process_name_allows_a_later_match_and_independent_exclusions() {
         let query = json!({"className":"Editor", "processName":"editor"});
-        let list = json!({"observationCompleted":true, "windows":[
-            {"className":"Editor", "processName":""},
-            {"className":"Editor", "processName":"EDITOR"},
-        ]});
-        let sample = match_window_list(query.as_object().unwrap(), list.as_object().unwrap());
-        let (matched, found) = evaluate_presence_observation("window_present", sample).unwrap();
-        assert!(matched);
-        assert_eq!(found["window"], list["windows"][1]);
-        assert_eq!(found["observationCompleted"], true);
-        assert_eq!(found["enumerationComplete"], true);
-        assert_eq!(found["searchComplete"], false);
+        let known = json!({"className":"Editor", "processName":"EDITOR"});
+        let unknown = json!({"className":"Editor", "processName":""});
+        let other_match = json!({"className":"Editor", "processName":"editor"});
+        let excluded = json!({"className":"Other", "processName":""});
+        for (windows, enumerated, complete) in [
+            (json!([unknown, known]), true, false),
+            (json!([known, other_match, unknown]), true, false),
+            (json!([known, excluded, other_match]), true, true),
+            (json!([known]), false, false),
+        ] {
+            let list = json!({"observationCompleted":enumerated, "windows":windows});
+            let sample = match_window_list(query.as_object().unwrap(), list.as_object().unwrap());
+            let (matched, found) = evaluate_presence_observation("window_present", sample).unwrap();
+            assert!(matched);
+            assert_eq!(found["window"], known);
+            assert_eq!(found["observationCompleted"], true);
+            assert_eq!(found["enumerationComplete"], enumerated);
+            assert_eq!(found["searchComplete"], complete);
+        }
 
         for candidate in [json!({"className":"Other", "processName":""}),
             json!({"className":"Editor", "processName":"other"})] {
