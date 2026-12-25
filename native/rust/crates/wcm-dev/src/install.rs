@@ -234,25 +234,29 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         });
     }
 
-    let mut config_obj = Map::new();
-    let mut backup_path = None;
-    if config_path.is_file() {
+    let existing = config_path
+        .try_exists()
+        .map_err(|err| format!("inspect client config {}: {err}", config_path.display()))?;
+    let mut config_obj = if existing {
+        read_json_object(&config_path)?
+    } else {
+        Map::new()
+    };
+    let servers = config_obj
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("mcpServers must be a JSON object; client config was not modified")?;
+    servers.insert(SERVER_NAME.to_owned(), entry_value);
+
+    let backup_path = if existing {
         fs::create_dir_all(&backup_dir)
             .map_err(|err| format!("create client config backup directory: {err}"))?;
         let created_backup = backup_config(&config_path, &backup_dir, "claude_desktop_config")?;
-        backup_path = Some(created_backup.to_string_lossy().to_string());
-        config_obj = read_json_object(&config_path)?;
-    }
-
-    let mcp_servers = config_obj
-        .entry("mcpServers".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !mcp_servers.is_object() {
-        *mcp_servers = Value::Object(Map::new());
-    }
-    if let Some(servers_map) = mcp_servers.as_object_mut() {
-        servers_map.insert(SERVER_NAME.to_owned(), entry_value);
-    }
+        Some(created_backup.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
     write_json_object(&config_path, &Value::Object(config_obj))?;
 
