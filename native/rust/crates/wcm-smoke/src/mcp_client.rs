@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -18,13 +18,17 @@ const EXIT_GRACE: Duration = Duration::from_millis(250);
 
 enum IoCommand {
     Request(IoRequest),
-    Initialized(mpsc::SyncSender<Result<(), String>>),
+    Initialized {
+        deadline: Instant,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
 }
 
 struct IoRequest {
     serialized: String,
     method: String,
     id: u64,
+    deadline: Instant,
     written: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<String, String>>,
 }
@@ -126,15 +130,17 @@ impl McpStdioClient {
             "method": method,
             "params": params,
         });
-        let serialized =
+        let mut serialized =
             serde_json::to_string(&payload).map_err(|err| format!("serialize request: {err}"))?;
+        serialized.push('\n');
         let written = Arc::new(AtomicBool::new(false));
         let (reply, receive) = mpsc::sync_channel(1);
-        let deadline = Instant::now() + self.response_timeout;
+        let deadline = response_deadline(self.response_timeout)?;
         if let Err(error) = sender.try_send(IoCommand::Request(IoRequest {
             serialized,
             method: method.to_string(),
             id,
+            deadline,
             written: Arc::clone(&written),
             reply,
         })) {
@@ -255,14 +261,19 @@ impl McpStdioClient {
 
     fn notify_initialized(&self) -> Result<(), String> {
         let (reply, receive) = mpsc::sync_channel(1);
+        let deadline = response_deadline(self.response_timeout)?;
         self.sender
             .as_ref()
             .ok_or("MCP server transport is stopped")?
-            .try_send(IoCommand::Initialized(reply))
+            .try_send(IoCommand::Initialized { deadline, reply })
             .map_err(|error| format!("queue notification: {error}"))?;
-        receive
-            .recv_timeout(self.response_timeout)
-            .map_err(|error| format!("wait for notification write: {error}"))?
+        match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) if Instant::now() >= deadline => {
+                Err("timed out waiting for notification write".to_string())
+            }
+            Ok(result) => result,
+            Err(error) => Err(format!("wait for notification write: {error}")),
+        }
     }
 
     pub fn ping(&mut self) -> Result<Value, String> {
@@ -504,17 +515,35 @@ fn validate_response(response: &Value, method: &str, id: u64) -> Result<(), Stri
     }
 }
 
-fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<IoCommand>) {
+fn response_deadline(timeout: Duration) -> Result<Instant, String> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "MCP timeout exceeds clock range; message not queued".to_string())
+}
+
+fn write_frame(stdin: &mut impl Write, frame: &[u8], deadline: Instant) -> Result<(), String> {
+    // Dropping the sender on timeout does not discard a command already in the queue.
+    if Instant::now() >= deadline {
+        return Err("timed out waiting to write MCP message".to_string());
+    }
+    stdin
+        .write_all(frame)
+        .and_then(|_| stdin.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn run_io(mut stdin: impl Write, stdout: impl Read, receive: mpsc::Receiver<IoCommand>) {
     let mut stdout = BufReader::new(stdout);
     while let Ok(command) = receive.recv() {
         let command = match command {
             IoCommand::Request(request) => request,
-            IoCommand::Initialized(reply) => {
+            IoCommand::Initialized { deadline, reply } => {
                 // A notification completes on flush and has no response on stdout.
-                let result = stdin
-                    .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-                    .and_then(|_| stdin.flush())
-                    .map_err(|error| error.to_string());
+                let result = write_frame(
+                    &mut stdin,
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    deadline,
+                );
                 let failed = result.is_err();
                 if reply.send(result).is_err() || failed {
                     break;
@@ -522,10 +551,7 @@ fn run_io(mut stdin: ChildStdin, stdout: ChildStdout, receive: mpsc::Receiver<Io
                 continue;
             }
         };
-        let result = stdin
-            .write_all(command.serialized.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
+        let result = write_frame(&mut stdin, command.serialized.as_bytes(), command.deadline)
             .map_err(|error| {
                 format!(
                     "write request {} id={}: {error}",
@@ -666,6 +692,54 @@ mod tests {
             .unwrap();
         assert!(child.wait().unwrap().success());
         child
+    }
+
+    #[test]
+    fn expired_queued_request_never_reaches_the_server() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (reply, result) = mpsc::sync_channel(1);
+        let written = Arc::new(AtomicBool::new(false));
+        send.send(IoCommand::Request(IoRequest {
+            serialized: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".into(),
+            method: "ping".into(),
+            id: 1,
+            deadline: Instant::now(),
+            written: Arc::clone(&written),
+            reply,
+        }))
+        .unwrap();
+        drop(send);
+        let mut input = Vec::new();
+        let mut output = Cursor::new(b"unread\n");
+        run_io(&mut input, &mut output, receive);
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(input.is_empty());
+        assert_eq!(output.position(), 0);
+        assert!(!written.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn expired_initialized_notification_is_not_written() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (reply, result) = mpsc::sync_channel(1);
+        send.send(IoCommand::Initialized {
+            deadline: Instant::now(),
+            reply,
+        })
+        .unwrap();
+        drop(send);
+        let mut input = Vec::new();
+        run_io(&mut input, io::empty(), receive);
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn unrepresentable_timeout_returns_an_error_instead_of_panicking() {
+        let error = response_deadline(Duration::MAX).unwrap_err();
+        assert!(error.contains("not queued"), "{error}");
     }
 
     #[test]
