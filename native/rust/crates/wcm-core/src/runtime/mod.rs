@@ -893,7 +893,9 @@ fn unknown_tool() -> ToolDefinition {
     }
 }
 
-fn populate_pre_dispatch_validation_evidence(
+/// Records only failures raised before routing, capture or dispatch starts.
+/// Shared by the runtime argument checks and the MCP schema validator.
+pub fn populate_pre_dispatch_validation_evidence(
     tool: &ToolDefinition,
     raw_args: &Value,
     input_path: &str,
