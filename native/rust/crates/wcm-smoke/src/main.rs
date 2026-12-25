@@ -28,31 +28,60 @@ fn print_json(value: &SmokeReport) -> ExitCode {
     }
 }
 
-fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx += 1;
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
+#[derive(Debug, Default)]
+struct SmokeOptions {
+    core: CoreSmokeOptions,
+    scenario: Option<CharmapScenario>,
+    budget_ms: Option<u64>,
+    title: Option<String>,
 }
 
-fn charmap_options(args: &[String]) -> Result<(CoreSmokeOptions, CharmapScenario), String> {
-    let mut options = CoreSmokeOptions::default();
-    let mut scenario = CharmapScenario::default();
-    let mut idx = 0;
-    while idx < args.len() {
-        let flag = args[idx].as_str();
-        if !matches!(flag, "--root" | "--server-bin" | "--scenario") {
-            return Err(format!("unknown argument for charmap: {flag}"));
+fn parse_options(
+    command: &str,
+    mut args: impl Iterator<Item = String>,
+) -> Result<SmokeOptions, String> {
+    let mut opts = SmokeOptions::default();
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--") && v != "-h")
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match (command, flag.as_str()) {
+            (
+                "core" | "install-rollback" | "win32-fixture" | "charmap" | "agent-lifecycle",
+                "--root",
+            ) if opts.core.root.is_none() => {
+                opts.core.root = Some(PathBuf::from(value()?));
+            }
+            ("core" | "win32-fixture" | "charmap", "--server-bin")
+                if opts.core.server_bin.is_none() =>
+            {
+                opts.core.server_bin = Some(PathBuf::from(value()?));
+            }
+            ("charmap", "--scenario") if opts.scenario.is_none() => {
+                opts.scenario = Some(CharmapScenario::parse(&value()?)?);
+            }
+            ("win32-fixture", "--uia-search-ms") if opts.budget_ms.is_none() => {
+                let ms = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| (50..=5000).contains(ms))
+                    .ok_or("--uia-search-ms requires an integer from 50 to 5000")?;
+                opts.budget_ms = Some(ms);
+            }
+            ("fixture-window", "--title") if opts.title.is_none() => opts.title = Some(value()?),
+            _ => {
+                return Err(format!(
+                    "unknown or duplicate argument for {command}: {flag}"
+                ));
+            }
         }
-        let value = next_arg(args, &mut idx, flag)?;
-        match flag {
-            "--root" => options.root = Some(PathBuf::from(value)),
-            "--server-bin" => options.server_bin = Some(PathBuf::from(value)),
-            _ => scenario = CharmapScenario::parse(&value)?,
-        }
-        idx += 1;
     }
-    Ok((options, scenario))
+    if command == "charmap" && opts.core.server_bin.is_none() {
+        return Err("charmap requires --server-bin pointing to an already built server".into());
+    }
+    Ok(opts)
 }
 
 fn print_usage() {
@@ -70,200 +99,57 @@ fn print_usage() {
 }
 
 fn run() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some(command) = args.first().map(String::as_str) else {
+    let mut args = env::args().skip(1);
+    let Some(command) = args.next() else {
         print_usage();
         return ExitCode::from(2);
     };
-    let rest = &args[1..];
-    match command {
-        "-h" | "--help" | "help" => {
-            print_usage();
-            ExitCode::SUCCESS
+    let command = command.as_str();
+    if matches!(command, "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    let opts = match parse_options(command, args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
         }
-        "core" => {
-            let mut opts = CoreSmokeOptions::default();
-            let mut idx = 0;
-            while idx < rest.len() {
-                match rest[idx].as_str() {
-                    "--root" => match next_arg(rest, &mut idx, "--root") {
-                        Ok(v) => opts.root = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--server-bin" => match next_arg(rest, &mut idx, "--server-bin") {
-                        Ok(v) => opts.server_bin = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown argument for core: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-                idx += 1;
-            }
-            match run_core_smoke(opts) {
-                Ok(report) => print_json(&report),
-                Err(err) => {
-                    eprintln!("smoke core: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        "install-rollback" => {
-            let mut root: Option<PathBuf> = None;
-            let mut idx = 0;
-            while idx < rest.len() {
-                match rest[idx].as_str() {
-                    "--root" => match next_arg(rest, &mut idx, "--root") {
-                        Ok(v) => root = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown argument for install-rollback: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-                idx += 1;
-            }
-            match run_install_rollback_smoke(root.as_deref()) {
-                Ok(report) => print_json(&report),
-                Err(err) => {
-                    eprintln!("smoke install-rollback: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        "win32-fixture" => {
-            let mut opts = CoreSmokeOptions::default();
-            let mut budget = None;
-            let mut idx = 0;
-            while idx < rest.len() {
-                match rest[idx].as_str() {
-                    "--uia-search-ms" => {
-                        let value = next_arg(rest, &mut idx, "--uia-search-ms");
-                        let Some(ms) = value.ok().and_then(|v| v.parse::<u64>().ok()) else {
-                            eprintln!("--uia-search-ms requires an integer from 50 to 5000");
-                            return ExitCode::from(2);
-                        };
-                        budget = Some(ms);
-                    }
-                    "--root" => match next_arg(rest, &mut idx, "--root") {
-                        Ok(v) => opts.root = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    "--server-bin" => match next_arg(rest, &mut idx, "--server-bin") {
-                        Ok(v) => opts.server_bin = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown argument for win32-fixture: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-                idx += 1;
-            }
-            let result = match budget {
-                Some(ms) => run_win32_fixture_with_budget(opts, ms),
-                None => run_win32_fixture_smoke(opts),
-            };
-            match result {
-                Ok(report) => print_json(&report),
-                Err(err) => {
-                    eprintln!("smoke win32-fixture: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        "charmap" => {
-            let (opts, scenario) = match charmap_options(rest) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    eprintln!("{error}");
-                    return ExitCode::from(2);
-                }
-            };
-            match run_charmap_scenario(opts, scenario) {
-                Ok(report) => print_json(&report),
-                Err(error) => {
-                    eprintln!("smoke charmap: {error}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        "agent-lifecycle" => {
-            let mut root: Option<PathBuf> = None;
-            let mut idx = 0;
-            while idx < rest.len() {
-                match rest[idx].as_str() {
-                    "--root" => match next_arg(rest, &mut idx, "--root") {
-                        Ok(v) => root = Some(PathBuf::from(v)),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown argument for agent-lifecycle: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-                idx += 1;
-            }
-            match run_agent_lifecycle_smoke(root.as_deref()) {
-                Ok(report) => print_json(&report),
-                Err(err) => {
-                    eprintln!("smoke agent-lifecycle: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
+    };
+    let result = match command {
+        "core" => run_core_smoke(opts.core),
+        "install-rollback" => run_install_rollback_smoke(opts.core.root.as_deref()),
+        "agent-lifecycle" => run_agent_lifecycle_smoke(opts.core.root.as_deref()),
+        "win32-fixture" => match opts.budget_ms {
+            Some(ms) => run_win32_fixture_with_budget(opts.core, ms),
+            None => run_win32_fixture_smoke(opts.core),
+        },
+        "charmap" => run_charmap_scenario(opts.core, opts.scenario.unwrap_or_default()),
         "fixture-window" => {
-            let mut title = "Windows Control MCP Rust Smoke".to_owned();
-            let mut idx = 0;
-            while idx < rest.len() {
-                match rest[idx].as_str() {
-                    "--title" => match next_arg(rest, &mut idx, "--title") {
-                        Ok(v) => title = v,
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    },
-                    other => {
-                        eprintln!("unknown argument for fixture-window: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-                idx += 1;
-            }
-            match run_fixture_window(&title) {
+            let title = opts
+                .title
+                .as_deref()
+                .unwrap_or("Windows Control MCP Rust Smoke");
+            return match run_fixture_window(title) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     println!("FIXTURE_FAILED:{err}");
                     eprintln!("fixture-window: {err}");
                     ExitCode::from(1)
                 }
-            }
+            };
         }
         other => {
             eprintln!("unknown smoke command: {other}");
             print_usage();
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(report) => print_json(&report),
+        Err(err) => {
+            eprintln!("smoke {command}: {err}");
+            ExitCode::from(1)
         }
     }
 }
@@ -276,30 +162,127 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn parse(command: &str, args: &[&str]) -> Result<SmokeOptions, String> {
+        parse_options(command, args.iter().copied().map(String::from))
+    }
+
     #[test]
     fn charmap_cli_preserves_full_default_and_selects_one_explicit_scenario() {
-        let args = ["--server-bin", "C:/a server/native.exe", "--root", "C:/a root"]
-            .map(String::from);
-        let (options, scenario) = charmap_options(&args).unwrap();
-        assert_eq!(scenario, CharmapScenario::Full);
-        assert_eq!(options.server_bin, Some(PathBuf::from("C:/a server/native.exe")));
-        assert_eq!(options.root, Some(PathBuf::from("C:/a root")));
-        for value in ["capture-wake", "semantic", "background"] {
+        let args = [
+            "--server-bin",
+            "C:/a server/native.exe",
+            "--root",
+            "C:/a root",
+        ];
+        let options = parse("charmap", &args).unwrap();
+        assert_eq!(options.scenario.unwrap_or_default(), CharmapScenario::Full);
+        assert_eq!(
+            options.core.server_bin,
+            Some(PathBuf::from("C:/a server/native.exe"))
+        );
+        assert_eq!(options.core.root, Some(PathBuf::from("C:/a root")));
+        for value in ["full", "capture-wake", "semantic", "background"] {
             let mut selected = args.to_vec();
-            selected.extend(["--scenario".into(), value.into()]);
-            assert_eq!(charmap_options(&selected).unwrap().1.as_str(), value);
+            selected.extend(["--scenario", value]);
+            assert_eq!(
+                parse("charmap", &selected)
+                    .unwrap()
+                    .scenario
+                    .unwrap()
+                    .as_str(),
+                value
+            );
         }
     }
 
     #[test]
+    fn charmap_cli_rejects_a_second_scenario_instead_of_expanding_the_run() {
+        let args = [
+            "--server-bin",
+            "demo.exe",
+            "--scenario",
+            "semantic",
+            "--scenario",
+            "full",
+        ];
+        assert!(parse("charmap", &args).unwrap_err().contains("--scenario"));
+    }
+
+    #[test]
+    fn charmap_cli_does_not_swallow_a_scenario_flag_as_a_root() {
+        let args = ["--server-bin", "demo.exe", "--root", "--scenario"];
+        assert_eq!(
+            parse("charmap", &args).unwrap_err(),
+            "missing value for --root"
+        );
+    }
+
+    #[test]
     fn charmap_cli_rejects_unknown_or_incomplete_selection_before_launch() {
+        assert!(parse("charmap", &[]).unwrap_err().contains("--server-bin"));
         for args in [
             vec!["--scenario"],
             vec!["--scenario", "invalid"],
             vec!["--scenario", ""],
             vec!["--scenario", "background", "--unexpected"],
         ] {
-            assert!(charmap_options(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+            let mut selected = vec!["--server-bin", "demo.exe"];
+            selected.extend(args);
+            assert!(parse("charmap", &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn fixture_budget_requires_one_bounded_integer() {
+        assert!(parse("win32-fixture", &[]).unwrap().budget_ms.is_none());
+        for ms in [50, 500, 5000] {
+            let opts = parse("win32-fixture", &["--uia-search-ms", &ms.to_string()]).unwrap();
+            assert_eq!(opts.budget_ms, Some(ms));
+        }
+        for value in ["49", "5001", "0.5", "-1", "18446744073709551616"] {
+            assert!(parse("win32-fixture", &["--uia-search-ms", value]).is_err());
+        }
+        assert!(parse("win32-fixture", &["--root", "--uia-search-ms"]).is_err());
+    }
+
+    #[test]
+    fn single_value_options_reject_missing_blank_and_duplicate_arguments() {
+        for (command, flag, value) in [
+            ("install-rollback", "--root", "C:/a root"),
+            ("agent-lifecycle", "--root", "C:/a root"),
+            ("core", "--server-bin", "a server.exe"),
+            ("win32-fixture", "--uia-search-ms", "50"),
+            ("fixture-window", "--title", " 标题 "),
+        ] {
+            assert!(parse(command, &[flag, value]).is_ok());
+            assert!(parse(command, &[flag, value, flag, value]).is_err());
+            assert!(parse(command, &[flag]).is_err());
+            for invalid in ["", " \t", "--root", "--", "-h"] {
+                assert_eq!(
+                    parse(command, &[flag, invalid]).unwrap_err(),
+                    format!("missing value for {flag}")
+                );
+            }
+        }
+        assert_eq!(
+            parse("fixture-window", &["--title", " 标题 "])
+                .unwrap()
+                .title
+                .as_deref(),
+            Some(" 标题 ")
+        );
+    }
+
+    #[test]
+    fn options_are_scoped_to_their_commands() {
+        for (command, flag) in [
+            ("core", "--scenario"),
+            ("install-rollback", "--server-bin"),
+            ("agent-lifecycle", "--title"),
+            ("fixture-window", "--root"),
+            ("win32-fixture", "--scenario"),
+        ] {
+            assert!(parse(command, &[flag, "full"]).is_err());
         }
     }
 }
