@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use wcm_dev::install::{
 use crate::fixture_pixels::{FixturePixels, decode_fixture_pixels};
 use crate::fixture_process::{FixtureProcess, FixtureRuntime};
 use crate::fixture_window::{INITIAL_BUTTON_NAME, INVOKED_BUTTON_NAME};
-use crate::mcp_client::{McpStdioClient, cleanup_complete};
+use crate::mcp_client::{McpStdioClient, cleanup_complete, shutdown_stdio_child, wait_for_exit};
 
 #[derive(Debug, Clone, Default)]
 pub struct CoreSmokeOptions {
@@ -1301,6 +1301,8 @@ fn record_fixture_button(
     result.map(|id| (id.to_string(), session_ok))
 }
 
+const AGENT_CLI_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, String> {
     let started = Instant::now();
     let agent_bin = resolve_agent_binary(root)?;
@@ -1310,8 +1312,6 @@ pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, Str
         .unwrap_or(0);
     let temp_runtime =
         env::temp_dir().join(format!("wcm-smoke-agent-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&temp_runtime).map_err(|e| format!("create temp runtime dir: {e}"))?;
-
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("pick ephemeral localhost port: {e}"))?;
     let port = listener
@@ -1320,15 +1320,40 @@ pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, Str
         .port();
     drop(listener);
 
+    fs::create_dir(&temp_runtime).map_err(|e| format!("create temp runtime dir: {e}"))?;
     let outcome = run_agent_lifecycle_inner(&agent_bin, &temp_runtime, port, started);
-    if outcome.is_err() {
-        let _ = Command::new(&agent_bin)
-            .arg("stop")
-            .env("WINDOWS_CONTROL_MCP_RUNTIME_DIR", &temp_runtime)
-            .output();
+    finish_agent_smoke(&temp_runtime, outcome, || stop_agent(&agent_bin, &temp_runtime))
+}
+
+fn finish_agent_smoke(
+    runtime_dir: &Path,
+    outcome: Result<SmokeReport, String>,
+    stop: impl FnOnce() -> Result<(), String>,
+) -> Result<SmokeReport, String> {
+    if let Err(error) = &outcome
+        && let Err(cleanup) = stop()
+    {
+        return Err(format!(
+            "{error}; cleanup stop failed: {cleanup}; runtime retained at {}",
+            runtime_dir.display()
+        ));
     }
-    let _ = fs::remove_dir_all(&temp_runtime);
+    if let Err(err) = fs::remove_dir_all(runtime_dir) {
+        let cleanup = format!("remove agent runtime {}: {err}", runtime_dir.display());
+        return Err(match outcome {
+            Ok(_) => cleanup,
+            Err(error) => format!("{error}; {cleanup}"),
+        });
+    }
     outcome
+}
+
+fn stop_agent(agent_bin: &Path, runtime_dir: &Path) -> Result<(), String> {
+    let result = run_agent_cli(agent_bin, runtime_dir, &["stop"])?;
+    if result["stopped"] != true {
+        return Err("agent stop expected stopped=true".to_owned());
+    }
+    Ok(())
 }
 
 fn run_agent_lifecycle_inner(
@@ -1346,11 +1371,11 @@ fn run_agent_lifecycle_inner(
     let pid = start_out
         .pointer("/session/pid")
         .and_then(Value::as_u64)
-        .ok_or_else(|| format!("agent start missing session.pid: {start_out}"))?;
+        .ok_or_else(|| "agent start missing session.pid".to_owned())?;
     let token = start_out
         .pointer("/session/token")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("agent start missing session.token: {start_out}"))?
+        .ok_or_else(|| "agent start missing session.token".to_owned())?
         .to_owned();
     steps.push(SmokeStep {
         name: "agent.start".to_owned(),
@@ -1363,7 +1388,7 @@ fn run_agent_lifecycle_inner(
     let t0 = Instant::now();
     let status_out = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
     if status_out.get("running").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("agent status expected running=true: {status_out}"));
+        return Err("agent status expected running=true".to_owned());
     }
     steps.push(SmokeStep {
         name: "agent.status.running".to_owned(),
@@ -1399,10 +1424,7 @@ fn run_agent_lifecycle_inner(
 
     // 4. stop
     let t0 = Instant::now();
-    let stop_out = run_agent_cli(agent_bin, runtime_dir, &["stop"])?;
-    if stop_out.get("stopped").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("agent stop expected stopped=true: {stop_out}"));
-    }
+    stop_agent(agent_bin, runtime_dir)?;
     steps.push(SmokeStep {
         name: "agent.stop".to_owned(),
         ok: true,
@@ -1414,9 +1436,7 @@ fn run_agent_lifecycle_inner(
     let t0 = Instant::now();
     let final_status = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
     if final_status.get("running").and_then(Value::as_bool) != Some(false) {
-        return Err(format!(
-            "agent status expected running=false after stop: {final_status}"
-        ));
+        return Err("agent status expected running=false after stop".to_owned());
     }
     steps.push(SmokeStep {
         name: "agent.status.stopped".to_owned(),
@@ -1468,6 +1488,21 @@ fn resolve_agent_binary(root: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+fn wait_agent_cli(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
+    let mut failure = None;
+    if let Some(status) = wait_for_exit(child, Instant::now() + timeout, &mut failure) {
+        return Ok(status);
+    }
+    let reason = failure.unwrap_or_else(|| format!("timed out after {} ms", timeout.as_millis()));
+    // Use a fresh cleanup deadline and the retained handle, never a PID from CLI output.
+    let cleanup = shutdown_stdio_child(child, &mut None, Duration::ZERO);
+    if cleanup_complete(&cleanup) {
+        Err(format!("{reason}; CLI exit confirmed"))
+    } else {
+        Err(format!("{reason}; CLI cleanup incomplete: {cleanup}"))
+    }
+}
+
 fn run_agent_cli(agent_bin: &Path, runtime_dir: &Path, args: &[&str]) -> Result<Value, String> {
     let stdout_path = runtime_dir.join("cli-stdout.json");
     let stderr_path = runtime_dir.join("cli-stderr.log");
@@ -1483,13 +1518,13 @@ fn run_agent_cli(agent_bin: &Path, runtime_dir: &Path, args: &[&str]) -> Result<
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|e| format!("spawn {} {:?}: {e}", agent_bin.display(), args))?;
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait {} {:?}: {e}", agent_bin.display(), args))?;
-    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let status = wait_agent_cli(&mut child, AGENT_CLI_TIMEOUT)
+        .map_err(|e| format!("wait {} {:?}: {e}", agent_bin.display(), args));
+    let stdout = fs::read_to_string(&stdout_path);
     let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = fs::remove_file(&stdout_path);
     let _ = fs::remove_file(&stderr_path);
+    let status = status?;
     if !status.success() {
         return Err(format!(
             "windows-control-agent {:?} exited with {:?}: {}",
@@ -1498,8 +1533,8 @@ fn run_agent_cli(agent_bin: &Path, runtime_dir: &Path, args: &[&str]) -> Result<
             stderr
         ));
     }
-    serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("parse agent output {:?} ({stdout}): {e}", args))
+    let stdout = stdout.map_err(|e| format!("read agent output {args:?}: {e}"))?;
+    serde_json::from_str(stdout.trim()).map_err(|e| format!("parse agent output {args:?}: {e}"))
 }
 
 fn http_exchange(port: u16, request: &str) -> Result<String, String> {
@@ -1543,6 +1578,54 @@ pub(crate) fn structured_content<'a>(response: &'a Value, label: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_cli_wait_observes_normal_exit() {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(wait_agent_cli(&mut child, AGENT_CLI_TIMEOUT).unwrap().success());
+    }
+
+    #[test]
+    fn agent_cli_timeout_reaps_the_stalled_child() {
+        const CHILD: &str = "WCM_SMOKE_TEST_STALLED_CLI";
+        if env::var_os(CHILD).is_some() {
+            thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "suites::tests::agent_cli_timeout_reaps_the_stalled_child"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = wait_agent_cli(&mut child, Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("timed out") && error.contains("CLI exit confirmed"), "{error}");
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn agent_cli_failed_stop_retains_runtime_and_initial_failure() {
+        let dir = env::temp_dir().join(format!("wcm-smoke-cleanup-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let session = dir.join("agent-session.json");
+        fs::write(&session, b"{}").unwrap();
+        let failure = finish_agent_smoke(&dir, Err("status failed".into()), || {
+            Err("stop timed out".into())
+        }).unwrap_err();
+        assert!(failure.contains("status failed") && failure.contains("stop timed out"));
+        assert!(failure.contains(dir.to_string_lossy().as_ref()));
+        assert!(session.is_file());
+
+        let recovered = finish_agent_smoke(&dir, Err("status failed".into()), || Ok(()));
+        assert_eq!(recovered.unwrap_err(), "status failed");
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn install_rollback_requires_the_complete_original_config() {
