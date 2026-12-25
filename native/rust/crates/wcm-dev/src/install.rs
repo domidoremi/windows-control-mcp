@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -409,6 +410,94 @@ fn write_json_object(path: &Path, value: &Value) -> Result<(), String> {
     let mut rendered = serde_json::to_string_pretty(value)
         .map_err(|err| format!("serialize JSON: {err}"))?;
     rendered.push('\n');
-    fs::write(path, rendered)
+    replace_config(path, |file| file.write_all(rendered.as_bytes()))
         .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+fn replace_config(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular config file; specify the target path for links",
+            ));
+        }
+        Ok(meta) if meta.permissions().readonly() => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "config is read-only"));
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let pending = path.with_file_name(format!(".wcm-config-{}.tmp", wcm_core::trace_id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&pending)?;
+    let written = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written.and_then(|()| commit_config(&pending, path, existing)) {
+        if let Err(cleanup) = fs::remove_file(&pending)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("{err}; remove temporary config {}: {cleanup}", pending.display()),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn commit_config(pending: &Path, path: &Path, existing: bool) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    let source = HSTRING::from(pending);
+    let target = HSTRING::from(path);
+    // Both paths are NUL-terminated and live through the call. ReplaceFileW retains
+    // the destination ACL; a new config must not overwrite a concurrently created file.
+    unsafe {
+        if existing {
+            ReplaceFileW(&target, &source, PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None)
+        } else {
+            MoveFileExW(&source, &target, MOVEFILE_WRITE_THROUGH)
+        }
+    }
+    .map_err(io::Error::from)
+}
+
+#[cfg(not(windows))]
+fn commit_config(pending: &Path, path: &Path, _existing: bool) -> io::Result<()> {
+    fs::rename(pending, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_write_preserves_original_and_cleans_up() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-write-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let config = dir.join("client.json");
+        let original = br#"{"current":true}"#;
+        fs::write(&config, original)?;
+        let result = replace_config(&config, |file| {
+            file.write_all(b"{\"partial\":")?;
+            Err(io::Error::other("interrupted config write"))
+        });
+        let after = fs::read(&config)?;
+        let count = fs::read_dir(&dir)?.count();
+        fs::remove_dir_all(&dir)?;
+        assert_eq!(result.unwrap_err().to_string(), "interrupted config write");
+        assert_eq!(after, original);
+        assert_eq!(count, 1);
+        Ok(())
+    }
 }
