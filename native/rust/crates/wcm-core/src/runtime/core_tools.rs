@@ -641,6 +641,8 @@ impl Runtime {
         );
         evidence.insert("windowSummaryComplete".to_string(), json!(initial_summary.complete));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        mark_observation_only(&mut data);
+        mark_observation_only(&mut evidence);
         if let Some(native_status) = native_status {
             data.insert("nativeUiaEvents".to_string(), json!(native_status));
             evidence.insert("nativeUiaEvents".to_string(), json!(native_status));
@@ -651,7 +653,6 @@ impl Runtime {
                     payload, before_session, after_session, minimized_before, minimized_after,
                 );
                 payload.insert("route".to_string(), json!("uia-native-events"));
-                payload.insert("verified".to_string(), json!(false));
             }
         }
         success(tool, started_at, data, evidence)
@@ -1286,8 +1287,8 @@ impl Runtime {
         evidence.insert("releasedBuffers".to_string(), json!(existed));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         evidence.insert("sessionExpired".to_string(), json!(expired));
-        evidence.insert("dispatched".to_string(), json!(false));
-        evidence.insert("verified".to_string(), json!(false));
+        mark_observation_only(&mut data);
+        mark_observation_only(&mut evidence);
         let after = window::SessionSnapshot::capture();
         let minimized_after = crate::providers::action_evidence::minimized_state(hash);
         crate::providers::action_evidence::attach_session(&mut evidence, before, after, minimized_before, minimized_after);
@@ -1298,7 +1299,6 @@ impl Runtime {
             for payload in [&mut data, &mut evidence] {
                 payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(true));
                 payload.insert("route".to_string(), json!("uia-native-events"));
-                payload.insert("verified".to_string(), json!(false));
             }
         } else {
             evidence.insert("route".to_string(), json!("none"));
@@ -1610,7 +1610,7 @@ impl Runtime {
             return Err(self.wait_validation_failure(
                 tool,
                 started_at,
-                "$.query.windowHandleHash",
+                if args.contains_key("windowHandleHash") { "$.windowHandleHash" } else { "$.query.windowHandleHash" },
                 "wait_session_window_mismatch",
                 "The wait query must use the native observation session's target window.",
             ));
@@ -3604,11 +3604,18 @@ mod tests {
             .as_object().cloned().unwrap();
         let _ = runtime.wait_pacer(&tool, now_ms(), args.as_object().unwrap(), "uia_present", &mut uppercase_query, 50).unwrap();
         assert_eq!(uppercase_query["windowHandleHash"], json!("controlled-window"));
-        let mismatched = runtime.run_tool("observe.waitFor", &json!({
-            "sessionId": "native-wait", "condition": "uia_present",
-            "windowHandleHash": "another-window",
-        }));
-        assert_eq!(mismatched["error"]["code"], json!("validation_failed"));
+        for (mut args, path) in [
+            (json!({"windowHandleHash": "another-window"}), "$.windowHandleHash"),
+            (json!({"query": {"windowHandleHash": "another-window"}}), "$.query.windowHandleHash"),
+        ] {
+            args["sessionId"] = json!("native-wait");
+            args["condition"] = json!("uia_present");
+            let mismatched = runtime.run_tool("observe.waitFor", &args);
+            assert_eq!(mismatched["error"]["code"], "validation_failed");
+            assert_eq!(mismatched["evidence"]["degradedReason"], "wait_session_window_mismatch");
+            assert_eq!(mismatched["evidence"]["inputPath"], path);
+            assert_eq!(mismatched["evidence"]["attempts"], 0);
+        }
         let invalid_hash_type = runtime.run_tool("observe.waitFor", &json!({
             "sessionId": "native-wait", "condition": "uia_present",
             "query": {"windowHandleHash": 1},
@@ -3873,11 +3880,13 @@ mod tests {
         }));
         assert_eq!(start["ok"], json!(true));
         assert_eq!(start["data"]["providerState"], json!("lightweight"));
+        assert_observation_only(&start);
         assert!(!start["data"].as_object().unwrap().contains_key("nativeUiaEvents"));
         let session_id = start["data"]["sessionId"].as_str().unwrap();
         assert!(runtime.live_session(session_id).unwrap().native_uia.is_none());
         let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
         assert_eq!(stopped["data"]["stopped"], json!(true));
+        assert_observation_only(&stopped);
         for selector in [json!({}), json!({"windowHandleHash": "  "}), json!({"hints": {"windowHandleHash": ""}})] {
             let mut args = selector.as_object().unwrap().clone();
             args.insert("includeUiaEvents".to_string(), json!(true));
@@ -3954,7 +3963,7 @@ mod tests {
         for first in [true, false] {
             let result = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
             assert_eq!(result["data"]["stopped"], first);
-            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            let summary = assert_observation_only(&result);
             let evidence = &summary["evidence"];
             assert_eq!(evidence["releasedBuffers"], first);
             assert_eq!(evidence.get("sessionExpired"), Some(&json!(first.then_some(true))));
@@ -4004,7 +4013,7 @@ mod tests {
             let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": "test"}));
             assert_eq!(stopped["ok"], true, "{stopped:?}");
             assert_eq!(stopped["data"]["stopped"], true);
-            let summary = crate::result::apply_evidence_level(stopped, Some("summary"), None);
+            let summary = assert_observation_only(&stopped);
             let evidence = &summary["evidence"];
             assert_eq!(evidence["nativeHandlerRemovalAcknowledged"], true);
             assert_eq!(evidence["releasedBuffers"], true);
@@ -4171,17 +4180,18 @@ mod tests {
         }
     }
 
-    fn assert_snapshot_is_observation_only(snapshot: &JsonObject) {
-        let summary = crate::result::apply_evidence_level(snapshot.clone(), Some("summary"), None);
+    fn assert_observation_only(result: &JsonObject) -> JsonObject {
+        let summary = crate::result::apply_evidence_level(result.clone(), Some("summary"), None);
         for view in [
-            &snapshot["data"],
-            &snapshot["evidence"],
+            &result["data"],
+            &result["evidence"],
             &summary["summary"],
             &summary["evidence"],
         ] {
             assert_eq!(view["dispatched"], false);
             assert_eq!(view["verified"], false);
         }
+        summary
     }
 
     #[test]
@@ -4195,7 +4205,7 @@ mod tests {
         assert_eq!(snapshot["ok"], true);
         assert_eq!(snapshot["evidence"]["cacheOnly"], true);
         assert_eq!(snapshot["data"]["budgetUsage"]["screenshotsStarted"], 0);
-        assert_snapshot_is_observation_only(&snapshot);
+        assert_observation_only(&snapshot);
     }
 
     #[cfg(windows)]
@@ -4213,7 +4223,7 @@ mod tests {
         );
         assert_eq!(snapshot["data"]["deltaEvents"][0]["seq"], 0);
         assert_eq!(snapshot["evidence"]["nativeEventBufferDrained"], true);
-        assert_snapshot_is_observation_only(&snapshot);
+        assert_observation_only(&snapshot);
         native.test_only_record("uia_structure_changed");
         let tool = crate::catalog::tool_by_name("observe.events").unwrap();
         for _ in 0..2 {
@@ -4707,8 +4717,7 @@ mod tests {
                 &tool, now_ms(), data.clone(), JsonObject::new(), None,
                 failed.then(|| crate::providers::ProviderError::unavailable("Controlled capture failure")),
             );
-            assert_snapshot_is_observation_only(&result);
-            let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
+            let summary = assert_observation_only(&result);
             assert_eq!(summary["ok"], !failed);
             let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
             assert_eq!(receipts.len(), 5);
