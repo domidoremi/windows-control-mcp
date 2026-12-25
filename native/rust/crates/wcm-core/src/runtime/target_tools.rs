@@ -1202,7 +1202,10 @@ impl Runtime {
             {
                 return invalid;
             }
-            if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+            if let Some(mut blocked) = self.intrusive_action_preflight(tool, started_at, args) {
+                if let Some(evidence) = blocked.get_mut("evidence").and_then(Value::as_object_mut) {
+                    mark_interaction_blocked(evidence);
+                }
                 return blocked;
             }
             return self.action_interact_intrusive(tool, started_at, action, args, target);
@@ -1644,6 +1647,7 @@ impl Runtime {
         {
             let _ = (action, window_hash, wake_outcome);
             let mut ev = JsonObject::new();
+            mark_interaction_blocked(&mut ev);
             ev.insert("nativeRuntime".to_string(), json!("rust"));
             failure(
                 tool,

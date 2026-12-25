@@ -990,14 +990,48 @@ mod tests {
             assert_eq!(evidence["requestedTool"], json!("action.interact"), "{name}");
             assert_eq!(evidence["inputPath"], json!(format!("$.{name}")), "{name}");
             assert_eq!(evidence["validationReason"], json!(reason), "{name}");
-            for key in ["dispatched", "captureAttempted", "captureProduced", "verified"] {
-                assert_eq!(evidence[key], json!(false), "{name}/{key}");
-            }
-            for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements"] {
-                assert_eq!(evidence[key], json!(0), "{name}/{key}");
-            }
-            assert_eq!(evidence["visualChangeObserved"], Value::Null, "{name}");
+            assert_interaction_not_started(evidence, name);
         }
+    }
+
+    fn assert_interaction_not_started(evidence: &wcm_core::JsonObject, case: &str) {
+        assert_eq!(evidence["route"], "none", "{case}");
+        assert_eq!(evidence["dispatchStage"], "before_dispatch", "{case}");
+        assert_eq!(evidence["captureRoute"], "none", "{case}");
+        for key in [
+            "dispatched", "partialDispatchPossible", "fallbackAttempted", "verified",
+            "captureAttempted", "captureProduced", "captureFrameReadbackCompleted",
+            "captureOutputDelivered", "printWindowFallbackAttempted", "captureReliable",
+        ] {
+            assert_eq!(evidence[key], false, "{case}/{key}");
+        }
+        for key in ["dispatchPrimitiveAttempts", "dispatchPrimitiveAcknowledgements"] {
+            assert_eq!(evidence[key], 0, "{case}/{key}");
+        }
+        assert_eq!(evidence["visualChangeObserved"], Value::Null, "{case}");
+    }
+
+    #[test]
+    fn action_interact_intrusive_preflight_preserves_block_reason_and_dispatch_state() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime);
+        let mut args = json!({"executionMode": "intrusive", "action": "click", "x": 10, "y": 20});
+        let params = json!({"name": "action.interact", "arguments": args});
+        let response = server.handle(json!(1), "tools/call", &params);
+        let blocked = &response["result"]["structuredContent"];
+        assert_eq!(blocked["error"]["code"], "intrusive_ack_required");
+        let evidence = blocked["evidence"].as_object().unwrap();
+        assert_eq!(evidence["planSummary"]["willExecute"], false);
+        assert_eq!(evidence["executionSummary"]["stepsRun"], 0);
+        assert_interaction_not_started(evidence, "missing acknowledgement");
+
+        // Direct runtime callers do not go through the MCP schema validator.
+        args["acknowledgeIntrusive"] = json!("yes");
+        let invalid = runtime.run_tool("action.interact", &args);
+        assert_eq!(invalid["error"]["code"], "validation_failed");
+        let evidence = invalid["evidence"].as_object().unwrap();
+        assert_eq!(evidence["inputPath"], "$.acknowledgeIntrusive");
+        assert_interaction_not_started(evidence, "invalid acknowledgement");
     }
 
     #[cfg(windows)]
