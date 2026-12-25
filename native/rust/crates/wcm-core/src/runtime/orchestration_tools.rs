@@ -1458,6 +1458,41 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_dry_run_compares_normalized_resolve_numbers() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let tool = crate::tool_by_name("automation.step").unwrap();
+        let preview = |args: &Value| {
+            runtime.automation_step(&tool, crate::now_ms(), args.as_object().unwrap())
+        };
+        let mut args = point_plan();
+        args["dryRun"] = json!(true);
+        args["resolve"]["timeoutMs"] = json!(800);
+        args["resolve"]["guardBounds"] = json!({"left":0,"top":0,"width":20,"height":20});
+        let baseline = preview(&args);
+        assert_eq!(baseline["ok"], true);
+        args["expectedPlanId"] = baseline["data"]["planId"].clone();
+        args["resolve"]["timeoutMs"] = json!(800.0);
+        args["resolve"]["bounds"]["left"] = json!(5.0);
+        args["resolve"]["guardBounds"]["width"] = json!(20.0);
+        let matched = preview(&args);
+        assert_eq!(matched["evidence"]["planDiff"]["status"], "matched");
+        assert_eq!(matched["data"]["planId"], args["expectedPlanId"]);
+
+        for (path, value) in [
+            ("/resolve/timeoutMs", json!(801)),
+            ("/resolve/bounds/left", json!(5.25)),
+            ("/resolve/guardBounds/width", json!(21)),
+        ] {
+            let mut changed = args.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            let result = preview(&changed);
+            assert_eq!(result["error"]["code"], "validation_failed", "{path}");
+            assert_eq!(result["evidence"]["planDiff"]["status"], "changed", "{path}");
+        }
+        assert!(runtime.state.read().unwrap().targets.is_empty());
+    }
+
+    #[test]
     fn automation_step_rejects_invalid_action_and_budget_before_resolve_or_idempotency() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         for (args, expected_path) in [
