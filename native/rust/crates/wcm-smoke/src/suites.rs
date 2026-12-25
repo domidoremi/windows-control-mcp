@@ -1321,16 +1321,49 @@ pub fn run_agent_lifecycle_smoke(root: Option<&Path>) -> Result<SmokeReport, Str
     drop(listener);
 
     fs::create_dir(&temp_runtime).map_err(|e| format!("create temp runtime dir: {e}"))?;
-    let outcome = run_agent_lifecycle_inner(&agent_bin, &temp_runtime, port, started);
-    finish_agent_smoke(&temp_runtime, outcome, || stop_agent(&agent_bin, &temp_runtime))
+    let outcome = run_agent_through_stop(&agent_bin, &temp_runtime, port);
+    let steps = finish_agent_smoke(
+        &temp_runtime,
+        outcome,
+        || run_agent_cli(&agent_bin, &temp_runtime, &["status"]),
+        || stop_agent(&agent_bin, &temp_runtime),
+    )?;
+    Ok(SmokeReport {
+        ok: true,
+        suite: "agent-lifecycle".to_owned(),
+        server: agent_bin.to_string_lossy().to_string(),
+        duration_ms: started.elapsed().as_millis(),
+        step_count: steps.len(),
+        steps,
+    })
 }
 
 fn finish_agent_smoke(
     runtime_dir: &Path,
-    outcome: Result<SmokeReport, String>,
+    through_stop: Result<Vec<SmokeStep>, String>,
+    status: impl FnOnce() -> Result<Value, String>,
     stop: impl FnOnce() -> Result<(), String>,
-) -> Result<SmokeReport, String> {
+) -> Result<Vec<SmokeStep>, String> {
+    // A successful stop removes the session. A failed final status read must
+    // not trigger a second stop, which would report a missing session.
+    let mut needs_stop = through_stop.is_err();
+    let outcome = through_stop.and_then(|mut steps| {
+        let t0 = Instant::now();
+        let final_status = status()?;
+        needs_stop = final_status["running"] == true;
+        if final_status["ok"] != true || final_status["running"] != false {
+            return Err("agent status after stop expected running=false and ok=true".to_owned());
+        }
+        steps.push(SmokeStep {
+            name: "agent.status.stopped".to_owned(),
+            ok: true,
+            duration_ms: t0.elapsed().as_millis(),
+            detail: None,
+        });
+        Ok(steps)
+    });
     if let Err(error) = &outcome
+        && needs_stop
         && let Err(cleanup) = stop()
     {
         return Err(format!(
@@ -1350,18 +1383,17 @@ fn finish_agent_smoke(
 
 fn stop_agent(agent_bin: &Path, runtime_dir: &Path) -> Result<(), String> {
     let result = run_agent_cli(agent_bin, runtime_dir, &["stop"])?;
-    if result["stopped"] != true {
-        return Err("agent stop expected stopped=true".to_owned());
+    if result["ok"] != true || result["stopped"] != true {
+        return Err("agent stop expected stopped=true and ok=true".to_owned());
     }
     Ok(())
 }
 
-fn run_agent_lifecycle_inner(
+fn run_agent_through_stop(
     agent_bin: &Path,
     runtime_dir: &Path,
     port: u16,
-    started: Instant,
-) -> Result<SmokeReport, String> {
+) -> Result<Vec<SmokeStep>, String> {
     let mut steps = Vec::new();
     let port_str = port.to_string();
 
@@ -1432,27 +1464,7 @@ fn run_agent_lifecycle_inner(
         detail: None,
     });
 
-    // 5. status (stopped)
-    let t0 = Instant::now();
-    let final_status = run_agent_cli(agent_bin, runtime_dir, &["status"])?;
-    if final_status.get("running").and_then(Value::as_bool) != Some(false) {
-        return Err("agent status expected running=false after stop".to_owned());
-    }
-    steps.push(SmokeStep {
-        name: "agent.status.stopped".to_owned(),
-        ok: true,
-        duration_ms: t0.elapsed().as_millis(),
-        detail: None,
-    });
-
-    Ok(SmokeReport {
-        ok: true,
-        suite: "agent-lifecycle".to_owned(),
-        server: agent_bin.to_string_lossy().to_string(),
-        duration_ms: started.elapsed().as_millis(),
-        step_count: steps.len(),
-        steps,
-    })
+    Ok(steps)
 }
 
 fn resolve_agent_binary(root: Option<&Path>) -> Result<PathBuf, String> {
@@ -1615,16 +1627,63 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let session = dir.join("agent-session.json");
         fs::write(&session, b"{}").unwrap();
-        let failure = finish_agent_smoke(&dir, Err("status failed".into()), || {
-            Err("stop timed out".into())
-        }).unwrap_err();
+        let failure = finish_agent_smoke(
+            &dir,
+            Err("status failed".into()),
+            || panic!("final status requires a successful stop"),
+            || Err("stop timed out".into()),
+        ).unwrap_err();
         assert!(failure.contains("status failed") && failure.contains("stop timed out"));
         assert!(failure.contains(dir.to_string_lossy().as_ref()));
         assert!(session.is_file());
 
-        let recovered = finish_agent_smoke(&dir, Err("status failed".into()), || Ok(()));
+        let recovered = finish_agent_smoke(
+            &dir,
+            Err("status failed".into()),
+            || panic!("final status requires a successful stop"),
+            || Ok(()),
+        );
         assert_eq!(recovered.unwrap_err(), "status failed");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn failed_final_status_does_not_stop_a_confirmed_exit_twice() {
+        let dir = env::temp_dir().join(format!("wcm-smoke-stopped-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let failure = finish_agent_smoke(
+            &dir,
+            Ok(Vec::new()),
+            || Err("read final status failed".into()),
+            || panic!("agent is already stopped"),
+        ).unwrap_err();
+        assert_eq!(failure, "read final status failed");
+        assert!(!dir.exists());
+
+        fs::create_dir(&dir).unwrap();
+        let failure = finish_agent_smoke(
+            &dir,
+            Ok(Vec::new()),
+            || Ok(json!({"ok":false,"running":false})),
+            || panic!("agent is already stopped"),
+        ).unwrap_err();
+        assert!(failure.contains("ok=true"));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn running_after_stop_requires_cleanup_and_remains_a_smoke_failure() {
+        let dir = env::temp_dir().join(format!("wcm-smoke-running-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let failure = finish_agent_smoke(
+            &dir,
+            Ok(Vec::new()),
+            || Ok(json!({"ok":true,"running":true})),
+            || Err("retry failed".into()),
+        ).unwrap_err();
+        assert!(failure.contains("expected running=false") && failure.contains("retry failed"));
+        assert!(dir.is_dir());
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
