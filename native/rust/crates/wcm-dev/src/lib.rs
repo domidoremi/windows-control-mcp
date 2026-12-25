@@ -186,6 +186,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn rollback_preserves_both_files_when_replacement_is_blocked() -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let temp = make_temp_dir("rollback-locked")?;
+        let config = temp.join("client.json");
+        let backup = temp.join("backup.json");
+        let original = br#"{"current":true}"#;
+        let saved = br#"{"backup":true}"#;
+        fs::write(&config, original).map_err(|e| e.to_string())?;
+        fs::write(&backup, saved).map_err(|e| e.to_string())?;
+
+        // Allow reads and writes, but not replacement while a client holds the file.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&config)
+            .map_err(|e| e.to_string())?;
+        let result = rollback_client(&backup, &config);
+        drop(handle);
+        let after = fs::read(&config).map_err(|e| e.to_string())?;
+        let backup_after = fs::read(&backup).map_err(|e| e.to_string())?;
+        let count = fs::read_dir(&temp).map_err(|e| e.to_string())?.count();
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        assert!(result.is_err());
+        assert_eq!(after, original);
+        assert_eq!(backup_after, saved);
+        assert_eq!(count, 2);
+        Ok(())
+    }
+
+    #[test]
     fn workspace_check_enforces_rust_only_boundary() -> Result<(), String> {
         let temp = make_temp_dir("workspace-boundary")?;
         seed_rust_repo(&temp)?;
