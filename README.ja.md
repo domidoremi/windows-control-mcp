@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.303](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.304](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -55,6 +55,7 @@ Claude Desktop などの mcpServers クライアントは JSON で同じ実行�
 ## 画像取得と観測
 
 1. window.list に {"evidenceLevel":"standard"} を渡し、対象の windowHandleHash を保持します。アプリがウィンドウを作り直した場合は再取得します。
+   タイトルの一部が分かる場合は {"titleContains":"報告"} を追加します。部分一致で絞り込んでから limit を適用します（ASCII 英字の大文字・小文字は区別しません）。titleFilterComplete=false の場合、読み取れないタイトルがあるため、空の結果でも対象が存在しないとは判定できません。
 2. 識別子を screenshot.capture に渡し、通常は最初に minimizedStrategy: "report_only" を使用します。使用前に ok、error、フレームの信頼性を確認します。
 
 | タスク | 経路と既定の動作 |
