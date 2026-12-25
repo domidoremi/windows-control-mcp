@@ -391,12 +391,35 @@ fn backup_config(config_path: &Path, backup_dir: &Path, prefix: &str) -> Result<
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let destination = backup_dir.join(format!("{prefix}.{nanos}.json"));
     let data = fs::read(config_path)
         .map_err(|err| format!("read client config backup source: {err}"))?;
-    fs::write(&destination, data)
-        .map_err(|err| format!("write client config backup: {err}"))?;
-    Ok(destination)
+    write_backup(backup_dir, &format!("{prefix}.{nanos}"), |file| file.write_all(&data))
+        .map_err(|err| format!("write client config backup: {err}"))
+}
+
+const BACKUP_NAME_ATTEMPTS: u32 = 32;
+
+fn write_backup(
+    dir: &Path,
+    stem: &str,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    // Multiple clients may share the same backup directory and clock tick.
+    for attempt in 0..BACKUP_NAME_ATTEMPTS {
+        let path = if attempt == 0 {
+            dir.join(format!("{stem}.json"))
+        } else {
+            dir.join(format!("{stem}.{attempt}.json"))
+        };
+        let file = match create_config_file(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        write_and_sync(file, write).map_err(|err| remove_incomplete(&path, err))?;
+        return Ok(path);
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "all backup names are in use"))
 }
 
 pub fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
@@ -443,25 +466,38 @@ fn replace_config(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<(
         Err(err) => return Err(err),
     };
     let pending = path.with_file_name(format!(".wcm-config-{}.tmp", wcm_core::trace_id()));
+    let file = create_config_file(&pending)?;
+    write_and_sync(file, write)
+        .and_then(|()| commit_config(&pending, path, existing))
+        .map_err(|err| remove_incomplete(&pending, err))
+}
+
+fn create_config_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&pending)?;
-    let written = write(&mut file).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = written.and_then(|()| commit_config(&pending, path, existing)) {
-        if let Err(cleanup) = fs::remove_file(&pending)
-            && cleanup.kind() != io::ErrorKind::NotFound
-        {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("{err}; remove temporary config {}: {cleanup}", pending.display()),
-            ));
-        }
-        return Err(err);
+    options.open(path)
+}
+
+fn write_and_sync(
+    mut file: fs::File,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    write(&mut file)?;
+    file.sync_all()
+}
+
+fn remove_incomplete(path: &Path, err: io::Error) -> io::Error {
+    if let Err(cleanup) = fs::remove_file(path)
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        return io::Error::new(
+            err.kind(),
+            format!("{err}; remove incomplete file {}: {cleanup}", path.display()),
+        );
     }
-    Ok(())
+    err
 }
 
 #[cfg(windows)]
@@ -493,6 +529,59 @@ fn commit_config(pending: &Path, path: &Path, _existing: bool) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colliding_backups_can_be_rolled_back_independently() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-backup-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let stem = "claude_desktop_config.123";
+        let first = br#"{"name":"first"}"#;
+        let second = br#"{"name":"second"}"#;
+        let a = write_backup(&dir, stem, |file| file.write_all(first))?;
+        let b = write_backup(&dir, stem, |file| file.write_all(second))?;
+        assert_eq!(a, dir.join("claude_desktop_config.123.json"));
+        assert_ne!(a, b);
+        assert_eq!(fs::read(&a)?, first);
+        assert_eq!(fs::read(&b)?, second);
+        let config = dir.join("client.json");
+        for (path, expected) in [(a, "first"), (b, "second")] {
+            rollback_client(&path, &config).map_err(io::Error::other)?;
+            assert_eq!(read_json_object(&config).map_err(io::Error::other)?["name"], expected);
+        }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn failed_backup_only_removes_its_own_incomplete_file() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-backup-failure-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let existing = dir.join("backup.json");
+        fs::write(&existing, b"original")?;
+        let result = write_backup(&dir, "backup", |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("interrupted backup"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "interrupted backup");
+        assert_eq!(fs::read(&existing)?, b"original");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn exhausted_backup_names_do_not_overwrite_any_file() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-backup-full-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("backup.json"), b"saved")?;
+        for n in 1..BACKUP_NAME_ATTEMPTS {
+            fs::write(dir.join(format!("backup.{n}.json")), b"saved")?;
+        }
+        let result = write_backup(&dir, "backup", |file| file.write_all(b"new"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        for entry in fs::read_dir(&dir)? {
+            assert_eq!(fs::read(entry?.path())?, b"saved");
+        }
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn partial_config_write_preserves_original_and_cleans_up() -> io::Result<()> {
