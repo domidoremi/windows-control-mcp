@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -9,7 +10,8 @@ use crate::client_entry::{
     normalize_path_text, resolve_paths,
 };
 use crate::install::{
-    client_target, default_claude_config_path, default_codex_config_path, read_json_object,
+    client_target, config_file_exists, default_claude_config_path, default_codex_config_path,
+    ensure_json_servers, parse_json_object,
 };
 
 use super::{
@@ -41,6 +43,15 @@ fn client_profile_env(entry: &Map<String, Value>, issues: &mut Vec<Issue>) -> Ru
         }
     }
     settings
+}
+
+fn parse_json_entry(path: &Path, text: &str) -> Result<Option<Map<String, Value>>, String> {
+    let mut config = parse_json_object(path, text)?;
+    match ensure_json_servers(&mut config)?.remove(SERVER_NAME) {
+        None => Ok(None),
+        Some(Value::Object(entry)) => Ok(Some(entry)),
+        Some(_) => Err(format!("mcpServers.{SERVER_NAME} must be a JSON object.")),
+    }
 }
 
 pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckResult {
@@ -124,65 +135,58 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         )
     };
 
-    let config_exists = config_path.is_file();
-    let mut config_parse_error: Option<String> = None;
-    let mut parsed_entry: Option<Map<String, Value>> = None;
-
-    if !config_exists {
-        issues.push(Issue::new(
-            "config_missing",
-            "Client config file is missing.",
-            Some(json!({ "path": config_path.to_string_lossy() })),
-        ));
-        next_actions.push(NextAction {
-            action: "install-client-config".to_owned(),
-            command: install_hint.clone(),
-            reason: "config_missing".to_owned(),
-        });
-    } else if target.config_format == "codex-toml" {
-        match fs::read_to_string(&config_path) {
-            Ok(text) => match parse_codex_toml_entry(&text) {
-                Ok(entry) => parsed_entry = entry,
+    let file = config_file_exists(&config_path);
+    let config_exists = matches!(file, Ok(true));
+    let contents = file.and_then(|exists| {
+        if exists {
+            fs::read_to_string(&config_path).map(Some).map_err(|err| err.to_string())
+        } else {
+            Ok(None)
+        }
+    });
+    let (parsed_entry, config_error) = match contents {
+        Err(err) => {
+            issues.push(Issue::new(
+                "config_read_failed",
+                "Client config could not be read.",
+                Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
+            ));
+            (None, Some("read-error"))
+        }
+        Ok(None) => {
+            issues.push(Issue::new(
+                "config_missing",
+                "Client config file is missing.",
+                Some(json!({ "path": config_path.to_string_lossy() })),
+            ));
+            next_actions.push(NextAction {
+                action: "install-client-config".to_owned(),
+                command: install_hint.clone(),
+                reason: "config_missing".to_owned(),
+            });
+            (None, None)
+        }
+        Ok(Some(text)) => {
+            let parsed = if target.config_format == "codex-toml" {
+                parse_codex_toml_entry(&text)
+            } else {
+                parse_json_entry(&config_path, &text)
+            };
+            match parsed {
+                Ok(entry) => (entry, None),
                 Err(err) => {
-                    config_parse_error = Some(err.clone());
                     issues.push(Issue::new(
                         "config_parse_failed",
-                        "Codex TOML client config could not be parsed.",
+                        "Client config could not be parsed.",
                         Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
                     ));
+                    (None, Some("parse-error"))
                 }
-            },
-            Err(err) => {
-                config_parse_error = Some(err.to_string());
-                issues.push(Issue::new(
-                    "config_parse_failed",
-                    "Client config could not be read.",
-                    Some(json!({ "path": config_path.to_string_lossy(), "error": err.to_string() })),
-                ));
             }
         }
-    } else {
-        match read_json_object(&config_path) {
-            Ok(obj) => {
-                parsed_entry = obj
-                    .get("mcpServers")
-                    .and_then(Value::as_object)
-                    .and_then(|servers| servers.get(SERVER_NAME))
-                    .and_then(Value::as_object)
-                    .cloned();
-            }
-            Err(err) => {
-                config_parse_error = Some(err.clone());
-                issues.push(Issue::new(
-                    "config_parse_failed",
-                    "JSON client config could not be parsed.",
-                    Some(json!({ "path": config_path.to_string_lossy(), "error": err })),
-                ));
-            }
-        }
-    }
+    };
 
-    if config_exists && config_parse_error.is_none() && parsed_entry.is_none() {
+    if config_exists && config_error.is_none() && parsed_entry.is_none() {
         let missing_path = if target.config_format == "codex-toml" {
             "mcp_servers.windows-control-mcp"
         } else {
@@ -297,10 +301,10 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         });
     }
 
-    let config_status = if !config_exists {
+    let config_status = if let Some(error) = config_error {
+        error
+    } else if !config_exists {
         "missing-config"
-    } else if config_parse_error.is_some() {
-        "parse-error"
     } else if parsed_entry.is_none() {
         "missing-entry"
     } else if has_invalid_entry {

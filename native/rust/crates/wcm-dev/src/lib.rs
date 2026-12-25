@@ -91,6 +91,89 @@ mod tests {
     }
 
     #[test]
+    fn client_config_distinguishes_missing_paths_from_directories() -> Result<(), String> {
+        let temp = make_temp_dir("config-path")?;
+        seed_rust_repo(&temp)?;
+        let config = temp.join("config.json");
+        let backup = temp.join("backups");
+        let uninstall = |apply| uninstall_client(UninstallOptions {
+            root: Some(temp.clone()),
+            apply,
+            config_path: Some(config.clone()),
+            backup_dir: Some(backup.clone()),
+        });
+        let check = |path: &Path| check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()),
+            config_path: Some(path.to_owned()),
+            ..Default::default()
+        });
+
+        let missing = check(&config);
+        assert_eq!(missing.config_status, "missing-config");
+        assert_eq!(missing.next_actions[0].reason, "config_missing");
+        let result = uninstall(true)?;
+        assert!(result.ok && !result.changed && !result.would_remove);
+
+        let toml = temp.join("config.toml");
+        for path in [&config, &toml] {
+            fs::create_dir(path).map_err(|e| e.to_string())?;
+        }
+        let checks = [check(&config), check(&toml)];
+        let removals = [uninstall(false), uninstall(true)];
+        assert!(config.is_dir() && toml.is_dir() && !backup.exists());
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        for checked in checks {
+            assert!(!checked.ok && !checked.config_exists);
+            assert_eq!(checked.config_status, "read-error");
+            assert!(checked.issues.iter().any(|i| i.code == "config_read_failed"));
+            assert!(checked.next_actions.is_empty());
+        }
+        for removed in removals {
+            assert!(removed.unwrap_err().contains("regular file"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_config_invalid_contents_do_not_suggest_install() -> Result<(), String> {
+        let temp = make_temp_dir("config-invalid-servers")?;
+        seed_rust_repo(&temp)?;
+        let config = temp.join("config.json");
+        let options = ClientConfigOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            ..Default::default()
+        };
+        for (bytes, status) in [
+            (&[0xff][..], "read-error"),
+            (br#"{"mcpServers":{"windows-control-mcp":false}}"#, "parse-error"),
+        ] {
+            fs::write(&config, bytes).map_err(|e| e.to_string())?;
+            let checked = check_client_config(options.clone());
+            assert!(checked.config_exists && !checked.ok);
+            assert_eq!(checked.config_status, status);
+            assert!(checked.next_actions.is_empty());
+        }
+        let original = br#"{"mcpServers":null}"#;
+        fs::write(&config, original).map_err(|e| e.to_string())?;
+        let checked = check_client_config(options);
+        assert_eq!(checked.config_status, "parse-error");
+        assert!(checked.next_actions.is_empty());
+        let backup = temp.join("backups");
+        let removed = uninstall_client(UninstallOptions {
+            root: Some(temp.clone()),
+            apply: true,
+            config_path: Some(config.clone()),
+            backup_dir: Some(backup.clone()),
+        });
+        assert!(!backup.exists());
+        assert_eq!(fs::read(config).map_err(|e| e.to_string())?, original);
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        assert!(removed.unwrap_err().contains("mcpServers"));
+        Ok(())
+    }
+
+    #[test]
     fn install_uninstall_rollback_roundtrip_and_rejects_toml() -> Result<(), String> {
         let temp = make_temp_dir("install-roundtrip")?;
         seed_rust_repo(&temp)?;

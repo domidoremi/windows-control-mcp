@@ -149,6 +149,30 @@ pub fn client_target(config_path: &Path) -> ClientTargetInfo {
     }
 }
 
+pub(crate) fn config_file_exists(path: &Path) -> Result<bool, String> {
+    let inspect_error = |err: io::Error| format!("inspect client config {}: {err}", path.display());
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => fs::metadata(path).map_err(inspect_error)?,
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(inspect_error(err)),
+    };
+    if !metadata.is_file() {
+        return Err(format!("client config must be a regular file: {}", path.display()));
+    }
+    Ok(true)
+}
+
+pub(crate) fn ensure_json_servers(
+    config: &mut Map<String, Value>,
+) -> Result<&mut Map<String, Value>, String> {
+    config
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "mcpServers must be a JSON object; client config was not modified".to_owned())
+}
+
 pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> {
     let entry_paths = resolve_paths(options.root.as_deref(), options.entrypoint_path.as_deref())?;
     let profile = options
@@ -228,20 +252,13 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         });
     }
 
-    let existing = config_path
-        .try_exists()
-        .map_err(|err| format!("inspect client config {}: {err}", config_path.display()))?;
+    let existing = config_file_exists(&config_path)?;
     let mut config_obj = if existing {
         read_json_object(&config_path)?
     } else {
         Map::new()
     };
-    let servers = config_obj
-        .entry("mcpServers".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or("mcpServers must be a JSON object; client config was not modified")?;
-    servers.insert(SERVER_NAME.to_owned(), entry_value);
+    ensure_json_servers(&mut config_obj)?.insert(SERVER_NAME.to_owned(), entry_value);
 
     let backup_path = if existing {
         fs::create_dir_all(&backup_dir)
@@ -295,7 +312,7 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
             .join("client-config-backups"),
     };
 
-    if !config_path.is_file() {
+    if !config_file_exists(&config_path)? {
         return Ok(UninstallResult {
             ok: true,
             dry_run: !options.apply,
@@ -309,11 +326,8 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
     }
 
     let mut config_obj = read_json_object(&config_path)?;
-    let has_entry = config_obj
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .map(|servers| servers.contains_key(SERVER_NAME))
-        .unwrap_or(false);
+    let servers = ensure_json_servers(&mut config_obj)?;
+    let has_entry = servers.contains_key(SERVER_NAME);
 
     if !options.apply {
         return Ok(UninstallResult {
@@ -338,12 +352,7 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
             "claude_desktop_config.before-uninstall",
         )?;
         backup_path = Some(created.to_string_lossy().to_string());
-        if let Some(servers) = config_obj
-            .get_mut("mcpServers")
-            .and_then(Value::as_object_mut)
-        {
-            servers.remove(SERVER_NAME);
-        }
+        servers.remove(SERVER_NAME);
         write_json_object(&config_path, &Value::Object(config_obj))?;
     }
 
@@ -393,13 +402,17 @@ fn backup_config(config_path: &Path, backup_dir: &Path, prefix: &str) -> Result<
 pub fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("read {}: {err}", path.display()))?;
+    parse_json_object(path, &raw)
+}
+
+pub(crate) fn parse_json_object(path: &Path, raw: &str) -> Result<Map<String, Value>, String> {
     let trimmed = raw.trim_start_matches('\u{feff}');
     let parsed: Value = serde_json::from_str(trimmed)
         .map_err(|err| format!("parse JSON {}: {err}", path.display()))?;
-    parsed
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("JSON root must be an object in {}", path.display()))
+    match parsed {
+        Value::Object(object) => Ok(object),
+        _ => Err(format!("JSON root must be an object in {}", path.display())),
+    }
 }
 
 fn write_json_object(path: &Path, value: &Value) -> Result<(), String> {
