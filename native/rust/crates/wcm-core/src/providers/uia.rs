@@ -803,11 +803,17 @@ mod imp {
         }
     }
 
+    struct ResolvedElement {
+        element: IUIAutomationElement,
+        target: JsonObject,
+        deadline: Instant,
+    }
+
     fn find_element(
         automation: &IUIAutomation,
         query: &UiaQuery<'_>,
         timeout_ms: u64,
-    ) -> Result<(IUIAutomationElement, JsonObject, u64, WalkOutcome), ProviderError> {
+    ) -> Result<(ResolvedElement, u64, WalkOutcome), ProviderError> {
         let started = Instant::now();
         if !query.has_filter() && query.window_handle_hash.is_none() {
             return Err(uia_error(
@@ -884,7 +890,12 @@ mod imp {
             err
         })?;
         let latency_ms = started.elapsed().as_millis() as u64;
-        Ok((found, target, latency_ms, outcome))
+        let resolved = ResolvedElement {
+            element: found,
+            target,
+            deadline,
+        };
+        Ok((resolved, latency_ms, outcome))
     }
 
     fn target_to_action_query(target: &JsonObject) -> JsonObject {
@@ -911,10 +922,10 @@ mod imp {
         target: &JsonObject,
         action: &str,
         timeout_ms: u64,
-    ) -> Result<(IUIAutomationElement, JsonObject), ProviderError> {
+    ) -> Result<ResolvedElement, ProviderError> {
         let query_obj = target_to_action_query(target);
         let query = UiaQuery::from_object(&query_obj)?;
-        let (el, fresh_target, _, _) = match find_element(automation, &query, timeout_ms) {
+        let (resolved, _, _) = match find_element(automation, &query, timeout_ms) {
             Ok(found) => found,
             Err(mut err) if err.code == "target_not_found" && err.payload.get("truncated") != Some(&Value::Bool(true)) => {
                 let stale = uia_error("stale_target", format!("UIA target disappeared before {action}."), action);
@@ -926,7 +937,8 @@ mod imp {
         if let Some(expected_rid) = target.get("runtimeIdHash").and_then(Value::as_str)
             && !expected_rid.is_empty()
         {
-            let actual_rid = fresh_target
+            let actual_rid = resolved
+                .target
                 .get("runtimeIdHash")
                 .and_then(Value::as_str)
                 .unwrap_or("");
@@ -938,7 +950,7 @@ mod imp {
                 ));
             }
         }
-        Ok((el, fresh_target))
+        Ok(resolved)
     }
 
     fn uia_error(code: &str, message: impl Into<String>, action: &str) -> ProviderError {
@@ -991,13 +1003,13 @@ mod imp {
         (|| {
             let _com = ComGuard::init()?;
             let automation = create_automation()?;
-            let (_el, target, latency_ms, outcome) = find_element(&automation, &query, timeout_ms)?;
+            let (resolved, latency_ms, outcome) = find_element(&automation, &query, timeout_ms)?;
             let mut out = JsonObject::new();
             out.insert("ok".to_string(), json!(true));
             out.insert("provider".to_string(), json!("windows-rust"));
             out.insert("mode".to_string(), json!("rust-uia"));
             out.insert("route".to_string(), json!("uia"));
-            out.insert("target".to_string(), Value::Object(target));
+            out.insert("target".to_string(), Value::Object(resolved.target));
             out.insert("latencyMs".to_string(), json!(latency_ms));
             out.insert("requestedIndex".to_string(), json!(query.index));
             out.insert("observationCompleted".to_string(), json!(true));
@@ -1109,13 +1121,16 @@ mod imp {
                 let _com = ComGuard::init()?;
                 let automation = create_automation()?;
                 payload.insert("uiaSearchAttempted".into(), json!(true));
-                let (element, target, latency_ms, outcome) = find_element(&automation, &query, timeout_ms)?;
-                payload.insert("target".into(), Value::Object(target));
+                let (resolved, latency_ms, outcome) =
+                    find_element(&automation, &query, timeout_ms)?;
+                payload.insert("target".into(), Value::Object(resolved.target));
                 payload.insert("targetResolved".into(), json!(true));
                 payload.insert("latencyMs".into(), json!(latency_ms));
                 outcome.insert_evidence(payload);
                 let pattern = unsafe {
-                    element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    resolved
+                        .element
+                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 }.map_err(|error| observation.failed("GetCurrentPatternAs(IUIAutomationTogglePattern)", error))?;
                 observation.read_attempted = true;
                 observation.complete(unsafe { pattern.CurrentToggleState() })
@@ -1301,7 +1316,11 @@ mod imp {
     ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
-        let (el, fresh_target) = refind_or_stale(&automation, target, "invoke", timeout_ms)?;
+        let ResolvedElement {
+            element: el,
+            target: fresh_target,
+            ..
+        } = refind_or_stale(&automation, target, "invoke", timeout_ms)?;
 
         let mut out = JsonObject::new();
         // Native checkboxes can expose both Invoke and Toggle. Prefer a readable
@@ -1446,7 +1465,11 @@ mod imp {
         };
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
-        let (el, fresh_target) = refind_or_stale(&automation, target, "scroll", timeout_ms)?;
+        let ResolvedElement {
+            element: el,
+            target: fresh_target,
+            ..
+        } = refind_or_stale(&automation, target, "scroll", timeout_ms)?;
         let scroll = unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
             .map_err(|_| {
                 uia_error(
@@ -1547,7 +1570,11 @@ mod imp {
     ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
-        let (el, fresh_target) = refind_or_stale(&automation, target, "setValue", timeout_ms)?;
+        let ResolvedElement {
+            element: el,
+            target: fresh_target,
+            ..
+        } = refind_or_stale(&automation, target, "setValue", timeout_ms)?;
         let value_pat = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
         }
@@ -1678,6 +1705,60 @@ mod imp {
         result
     }
 
+    fn check_child_search_time(deadline: Instant, now: Instant) -> Result<(), ProviderError> {
+        if now < deadline {
+            return Ok(());
+        }
+        let mut error = selection_error(
+            "timeout",
+            "UIA search budget expired before child traversal.",
+            "container-exact-name",
+            UiaSearchScope::Descendants.as_str(),
+        );
+        error.payload.insert("visitedNodes".into(), json!(0));
+        error.payload.insert("searchComplete".into(), json!(false));
+        error.payload.insert("truncated".into(), json!(true));
+        error
+            .payload
+            .insert("truncationReason".into(), json!("timeout"));
+        Err(error)
+    }
+
+    fn find_selection_child<T>(
+        deadline: Instant,
+        value: &str,
+        now: impl Fn() -> Instant,
+        search: impl FnOnce(Instant) -> Result<WalkOutcome<T>, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        check_child_search_time(deadline, now())?;
+        let mut outcome = search(deadline)?;
+        outcome.finish_by(deadline, now());
+        if let Some(item) = outcome.found.take() {
+            return Ok(item);
+        }
+        let (code, message) = if let Some(error) = &outcome.read_error {
+            (error.code.as_str(), error.message.clone())
+        } else if outcome.truncated_by_timeout {
+            (
+                "timeout",
+                "UIA child item search exceeded its time budget.".to_string(),
+            )
+        } else {
+            (
+                "target_not_found",
+                format!("No selectable child item exactly matched '{value}'."),
+            )
+        };
+        let mut err = selection_error(
+            code,
+            message,
+            "container-exact-name",
+            UiaSearchScope::Descendants.as_str(),
+        );
+        outcome.insert_evidence(&mut err.payload);
+        Err(err)
+    }
+
     fn uia_select_dispatch(
         target: &JsonObject,
         value: &str,
@@ -1686,19 +1767,26 @@ mod imp {
     ) -> Result<JsonObject, ProviderError> {
         let _com = ComGuard::init()?;
         let automation = create_automation()?;
-        let (el, fresh_target) = refind_or_stale(&automation, target, "select", timeout_ms)?;
+        let ResolvedElement {
+            element: el,
+            target: fresh_target,
+            deadline,
+        } = refind_or_stale(&automation, target, "select", timeout_ms)?;
 
         let (sel, selection_match_mode, selection_search_scope) = if let Ok(sel) = unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         } {
             (sel, "direct-target", "element")
         } else {
+            // Re-finding the container and locating its item share one search budget.
+            check_child_search_time(deadline, Instant::now())?;
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
                 el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 )
             } {
+                check_child_search_time(deadline, Instant::now())?;
                 let state = unsafe { ec.CurrentExpandCollapseState() }.map_err(|e| {
                     uia_error(
                         "provider_unavailable",
@@ -1709,6 +1797,7 @@ mod imp {
                 if state == ExpandCollapseState_Collapsed
                     || state == ExpandCollapseState_PartiallyExpanded
                 {
+                    check_child_search_time(deadline, Instant::now())?;
                     dispatch.call("ExpandCollapsePattern.Expand", true, || unsafe { ec.Expand() }.map_err(|e| {
                         uia_error(
                             "intrusive_fallback_required",
@@ -1718,30 +1807,18 @@ mod imp {
                     }))?;
                 }
             }
-            // Search child items by name for ComboBox/List containers.
-            let walker = unsafe { automation.ControlViewWalker() }
-                .map_err(|e| ProviderError::unavailable(format!("ControlViewWalker failed: {e}")))?;
-            let mut child_query = JsonObject::new();
-            child_query.insert("name".to_string(), json!(value));
-            let mut q = UiaQuery::from_object(&child_query)?;
-            q.name = Some(value);
-            q.exact_name = true;
             let search_scope = UiaSearchScope::Descendants;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(50, 5000));
-            let mut outcome = walk_and_find(&walker, el, &q, search_scope, deadline);
-            outcome.finish_by(deadline, Instant::now());
-            let Some(item_el) = outcome.found.take() else {
-                let (code, message) = if let Some(error) = &outcome.read_error {
-                    (error.code.as_str(), error.message.clone())
-                } else if outcome.truncated_by_timeout {
-                    ("timeout", "UIA child item search exceeded its time budget.".to_string())
-                } else {
-                    ("target_not_found", format!("No selectable child item exactly matched '{value}'."))
-                };
-                let mut err = selection_error(code, message, "container-exact-name", search_scope.as_str());
-                outcome.insert_evidence(&mut err.payload);
-                return Err(err);
-            };
+            let item_el = find_selection_child(deadline, value, Instant::now, |deadline| {
+                let walker = unsafe { automation.ControlViewWalker() }.map_err(|e| {
+                    ProviderError::unavailable(format!("ControlViewWalker failed: {e}"))
+                })?;
+                let mut child_query = JsonObject::new();
+                child_query.insert("name".to_string(), json!(value));
+                let mut q = UiaQuery::from_object(&child_query)?;
+                q.name = Some(value);
+                q.exact_name = true;
+                Ok(walk_and_find(&walker, el, &q, search_scope, deadline))
+            })?;
             let sel = unsafe {
                 item_el
                     .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -2197,6 +2274,71 @@ mod imp {
                 assert_eq!(out["itemSelectedAfter"], json!(after));
                 assert_eq!(out["selectionChangeObserved"], json!(changed));
                 assert_eq!(out["selectionVerified"], json!(verified));
+            }
+        }
+
+        #[test]
+        fn selection_child_search_uses_only_the_remaining_container_budget() {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let deadline = at(50);
+            for finished in [49, 50, 60] {
+                let now = std::cell::Cell::new(at(45));
+                let result = find_selection_child(
+                    deadline,
+                    "A",
+                    || now.get(),
+                    |cutoff| {
+                        let budget = TraversalBudget {
+                            deadline: cutoff,
+                            now: || now.get(),
+                            crossed_by: None,
+                        };
+                        Ok(walk_breadth_first(
+                            0,
+                            UiaSearchScope::Descendants,
+                            0,
+                            budget,
+                            |node, _| {
+                                now.set(at(finished));
+                                Ok(*node == 1)
+                            },
+                            |node, step| match (*node, step) {
+                                (0, WalkStep::FirstChild) => Ok(Some(1)),
+                                _ => panic!("unexpected child navigation"),
+                            },
+                        ))
+                    },
+                );
+                if finished < 50 {
+                    assert_eq!(result.unwrap(), 1);
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, "timeout");
+                    assert_eq!(error.payload["visitedNodes"], 2);
+                    assert_eq!(error.payload["truncationReason"], "timeout");
+                    assert_eq!(error.payload["searchComplete"], false);
+                }
+            }
+        }
+
+        #[test]
+        fn selection_child_search_skips_setup_when_container_consumed_the_budget() {
+            let deadline = Instant::now();
+            for now in [deadline, deadline + Duration::from_millis(1)] {
+                let error = find_selection_child::<()>(
+                    deadline,
+                    "A",
+                    || now,
+                    |_| panic!("started child search after deadline"),
+                )
+                .unwrap_err();
+                assert_eq!(error.code, "timeout");
+                assert_eq!(error.payload["visitedNodes"], 0);
+                assert_eq!(error.payload["selectionMatchMode"], "container-exact-name");
+                assert_eq!(error.payload["selectionSearchScope"], "descendants");
+                assert_eq!(error.payload["searchComplete"], false);
+                assert_eq!(error.payload["truncationReason"], "timeout");
             }
         }
 
