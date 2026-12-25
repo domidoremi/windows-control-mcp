@@ -2,6 +2,7 @@ use std::fs;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use wcm_core::{AUTOMATION_PROFILE_NAMES, RuntimeEnv, is_trusted_full_auto, resolve_automation_profile};
 
 use crate::client_entry::{
     SERVER_NAME, absolutize, args_match, command_spec, default_root, inspect_entrypoint,
@@ -14,13 +15,33 @@ use crate::install::{
 use super::{
     ClientConfigCheckResult, ClientConfigOptions, Issue, NextAction, parse_codex_toml_entry,
 };
-const ALLOWED_CLIENT_PROFILES: [&str; 5] = [
-    "manual",
-    "desktop-auto",
-    "input-auto",
-    "system-auto",
-    "dev-auto",
-];
+
+const PROFILE_KEY: &str = "WINDOWS_CONTROL_MCP_PROFILE";
+const TRUSTED_KEY: &str = "WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO";
+
+fn client_profile_env(entry: &Map<String, Value>, issues: &mut Vec<Issue>) -> RuntimeEnv {
+    let mut settings = RuntimeEnv::new();
+    let Some(env) = entry.get("env") else {
+        return settings;
+    };
+    let Some(env) = env.as_object() else {
+        issues.push(Issue::new("profile_invalid", "Client env must be an object.", None));
+        return settings;
+    };
+    for key in [PROFILE_KEY, TRUSTED_KEY] {
+        let Some(value) = env.get(key) else { continue };
+        if let Some(text) = value.as_str() {
+            settings.insert(key.to_owned(), text.to_owned());
+        } else {
+            issues.push(Issue::new(
+                "profile_invalid",
+                "Client automation settings must be strings.",
+                Some(json!({ "key": key })),
+            ));
+        }
+    }
+    settings
+}
 
 pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckResult {
     let base_root = match options.root.as_deref() {
@@ -192,24 +213,9 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             None => Some(Vec::new()),
             Some(value) => Vec::<String>::deserialize(value).ok(),
         };
-        let env_map = entry.get("env").and_then(Value::as_object);
-        let raw_profile = env_map
-            .and_then(|env| env.get("WINDOWS_CONTROL_MCP_PROFILE"))
-            .and_then(Value::as_str)
-            .unwrap_or("manual")
-            .to_ascii_lowercase();
-        let trusted_full_auto = raw_profile == "full-auto"
-            || env_map
-                .and_then(|env| env.get("WINDOWS_CONTROL_MCP_TRUSTED_FULL_AUTO"))
-                .and_then(Value::as_str)
-                .map(|v| v == "1")
-                .unwrap_or(false);
-        let effective_profile = if trusted_full_auto {
-            "dev-auto".to_owned()
-        } else {
-            raw_profile
-        };
-        automation_profile = Some(effective_profile.clone());
+        let profile_env = client_profile_env(entry, &mut issues);
+        let effective_profile = resolve_automation_profile(&profile_env);
+        automation_profile = Some(effective_profile.to_owned());
 
         let command_matches = !spec.command_resolved_from_path
             || normalize_path_text(command) == normalize_path_text(&spec.command)
@@ -225,7 +231,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
             "command": command,
             "args": entry_args,
             "automationProfile": effective_profile,
-            "trustedFullAuto": trusted_full_auto,
+            "trustedFullAuto": is_trusted_full_auto(&profile_env),
         }));
 
         if !command_matches {
@@ -252,11 +258,14 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
                 })),
             ));
         }
-        if !ALLOWED_CLIENT_PROFILES.contains(&effective_profile.as_str()) {
+        if let Some(raw) = profile_env.get(PROFILE_KEY)
+            && !raw.eq_ignore_ascii_case("full-auto")
+            && !AUTOMATION_PROFILE_NAMES.iter().any(|name| raw.eq_ignore_ascii_case(name))
+        {
             issues.push(Issue::new(
                 "profile_invalid",
-                "Client automation profile is missing or invalid.",
-                Some(json!({ "actual": effective_profile })),
+                "Client automation profile is invalid.",
+                Some(json!({ "actual": raw })),
             ));
         }
         if let Some(expected) = options.expected_profile.as_deref()
