@@ -34,13 +34,52 @@ pub fn read_session(env: &RuntimeEnv) -> Option<AgentSession> {
     serde_json::from_str(&text).ok()
 }
 
-pub fn write_session(env: &RuntimeEnv, session: &AgentSession) -> std::io::Result<()> {
-    let path = session_file_path(env);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn running_session(env: &RuntimeEnv) -> io::Result<Option<AgentSession>> {
+    if let Some(session) = read_session(env) && process::session_running(&session)? {
+        return Ok(Some(session));
     }
-    let encoded = serde_json::to_string_pretty(session)?;
-    fs::write(path, encoded)
+    Ok(None)
+}
+
+fn lock_session(env: &RuntimeEnv) -> io::Result<fs::File> {
+    let dir = wcm_core::audit::runtime_dir(env);
+    fs::create_dir_all(&dir)?;
+    // Keep a stable lock file across restarts. Locking the JSON itself would
+    // prevent Windows clients from reading the running session.
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("agent-session.lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+/// Publish the bound endpoint and retain the returned lock for the server lifetime.
+pub fn claim_session(env: &RuntimeEnv, session: &AgentSession) -> io::Result<fs::File> {
+    let owner = lock_session(env)?;
+    // Also respect a live session written by an older agent without a lock.
+    if running_session(env)?.is_some() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "agent already running"));
+    }
+    fs::write(session_file_path(env), serde_json::to_string_pretty(session)?)?;
+    Ok(owner)
+}
+
+pub fn write_session(env: &RuntimeEnv, session: &AgentSession) -> io::Result<()> {
+    claim_session(env, session).map(drop)
+}
+
+fn remove_session(env: &RuntimeEnv, expected: &AgentSession) -> io::Result<bool> {
+    // Only called after exit. Do not let a replacement publish between the
+    // identity check and removal of the previous session.
+    let _owner = lock_session(env)?;
+    if read_session(env).as_ref() != Some(expected) {
+        return Ok(false);
+    }
+    fs::remove_file(session_file_path(env))?;
+    Ok(true)
 }
 
 pub fn status(env: &RuntimeEnv) -> (bool, Option<AgentSession>) {
@@ -58,13 +97,11 @@ fn stop_with(env: &RuntimeEnv, stop_process: impl FnOnce(&AgentSession) -> io::R
         return false;
     };
     // Keep the record for a retry on failure, and leave a replacement session alone.
-    stop_process(&session).is_ok()
-        && read_session(env).as_ref() == Some(&session)
-        && fs::remove_file(session_file_path(env)).is_ok()
+    stop_process(&session).is_ok() && matches!(remove_session(env, &session), Ok(true))
 }
 
 pub fn start_background(env: &RuntimeEnv, port: u16) -> std::io::Result<AgentSession> {
-    if let Some(s) = read_session(env) && process::session_running(&s)? {
+    if let Some(s) = running_session(env)? {
         return Ok(s);
     }
     let token = trace_id();
@@ -121,8 +158,8 @@ fn wait_for_startup(
     if let Err(err) = reap_failed_start(child) {
         return Err(io::Error::new(failure.kind(), format!("{failure}; startup cleanup: {err}")));
     }
-    if read_session(env).is_some_and(|s| matches_child(&s)) {
-        fs::remove_file(session_file_path(env)).map_err(|err| {
+    if let Some(failed) = read_session(env).filter(matches_child) {
+        remove_session(env, &failed).map_err(|err| {
             io::Error::new(failure.kind(), format!("{failure}; remove failed session: {err}"))
         })?;
     }
@@ -219,6 +256,35 @@ mod tests {
     }
 
     #[test]
+    fn session_owner_blocks_competing_publication_and_cleanup_until_released() {
+        let (env, session) = stop_fixture();
+        let owner = claim_session(&env, &session).unwrap();
+        let mut replacement = session.clone();
+        replacement.token = "next-agent".into();
+        let err = write_session(&env, &replacement).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(!stop_with(&env, |_| Ok(())));
+        assert!(read_session(&env).as_ref() == Some(&session));
+        drop(owner);
+        let next = claim_session(&env, &replacement).unwrap();
+        assert!(read_session(&env).as_ref() == Some(&replacement));
+        drop(next);
+        assert!(stop_with(&env, |_| Ok(())));
+        fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
+    }
+
+    #[test]
+    fn live_session_without_an_owner_lock_is_not_overwritten() {
+        let (env, replacement) = stop_fixture();
+        let live = AgentSession { pid: std::process::id(), ..replacement.clone() };
+        write_session(&env, &live).unwrap();
+        let err = claim_session(&env, &replacement).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(read_session(&env).as_ref() == Some(&live));
+        fs::remove_dir_all(wcm_core::audit::runtime_dir(&env)).unwrap();
+    }
+
+    #[test]
     fn failed_or_unconfirmed_stop_keeps_session_for_retry() {
         let (env, _) = stop_fixture();
         let path = session_file_path(&env);
@@ -230,6 +296,7 @@ mod tests {
         assert!(stop_with(&env, |_| Ok(())));
         assert!(!path.exists());
         assert!(!stop(&env));
+        fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
@@ -266,6 +333,7 @@ mod tests {
         assert!(!stop_with(&env, |_| Ok(())));
         drop(reader);
         assert!(stop_with(&env, |_| Ok(())));
+        fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
