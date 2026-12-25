@@ -8,7 +8,7 @@ use crate::SERVER_VERSION;
 use crate::catalog::{
     DEFAULT_TOOL_NAMES, EXPLICIT_ENV_ONLY_TOOL_NAMES, HIDDEN_TOOL_NAMES, list_capability_states,
     is_trusted_full_auto, list_profile_gate_manifests, profile_gate_manifest,
-    resolve_automation_profile,
+    iter_visible_tools, resolve_automation_profile,
 };
 use crate::providers::{bounds_object, dom, isolation, maa, ocr, screenshot, uia, uia_events, vision, window};
 use crate::result::{failure, now_ms, success, trace_id};
@@ -176,7 +176,7 @@ struct WaitCondition<'a> {
 
 impl Runtime {
     pub(super) fn health(&self, tool: &ToolDefinition, started_at: i64) -> JsonObject {
-        let visible: Vec<&str> = self.list_tools().into_iter().map(|t| t.name).collect();
+        let visible: Vec<&str> = iter_visible_tools(&self.env).map(|t| t.name).collect();
         let profile = resolve_automation_profile(&self.env);
         let mut data = JsonObject::new();
         data.insert("name".to_string(), json!("windows-control-mcp"));
@@ -231,7 +231,7 @@ impl Runtime {
         };
         let mut visible_tools: Vec<&str> = Vec::new();
         let mut enabled_optional_tools: Vec<&str> = Vec::new();
-        for item in self.list_tools() {
+        for item in iter_visible_tools(&self.env) {
             visible_tools.push(item.name);
             if !item.default_visible {
                 enabled_optional_tools.push(item.name);

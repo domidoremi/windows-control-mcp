@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Read, Write};
 use serde_json::{Value, json};
 use wcm_core::{
     Runtime, SERVER_VERSION, TOOL_ERROR_CODES, ToolDefinition, apply_evidence_level, failure,
-    now_ms,
+    is_tool_enabled, now_ms, tool_by_name,
 };
 
 use crate::schema_validation::{validate_mcp_tool_arguments, validation_failure_evidence};
@@ -188,10 +188,7 @@ impl<'a> Server<'a> {
     }
 
     fn visible_tool(&self, name: &str) -> Option<ToolDefinition> {
-        self.runtime
-            .list_tools()
-            .into_iter()
-            .find(|tool| tool.name == name)
+        tool_by_name(name).filter(|tool| is_tool_enabled(tool, self.runtime.env()))
     }
 }
 

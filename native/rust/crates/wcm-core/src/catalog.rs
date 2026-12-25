@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
@@ -157,18 +158,28 @@ fn max_output_tokens_schema() -> Value {
 
 pub fn with_mcp_response_control_properties(schema: &JsonObject) -> JsonObject {
     let mut next = schema.clone();
-    let mut properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    properties.insert("evidenceLevel".to_string(), evidence_level_schema());
-    properties.insert("maxOutputTokens".to_string(), max_output_tokens_schema());
-    next.insert("properties".to_string(), Value::Object(properties));
+    add_mcp_response_control_properties(&mut next);
     next
 }
 
+fn add_mcp_response_control_properties(schema: &mut JsonObject) {
+    let mut properties = match schema.remove("properties") {
+        Some(Value::Object(properties)) => properties,
+        _ => JsonObject::new(),
+    };
+    properties.insert("evidenceLevel".to_string(), evidence_level_schema());
+    properties.insert("maxOutputTokens".to_string(), max_output_tokens_schema());
+    schema.insert("properties".to_string(), Value::Object(properties));
+}
+
+// Only the raw definitions are shared. Visibility always depends on the calling runtime.
+pub(crate) static TOOL_CATALOG: LazyLock<Vec<ToolDefinition>> = LazyLock::new(build_tool_catalog);
+
 pub fn tool_catalog() -> Vec<ToolDefinition> {
+    TOOL_CATALOG.clone()
+}
+
+fn build_tool_catalog() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "health",
@@ -1043,7 +1054,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
 }
 
 pub fn tool_by_name(name: &str) -> Option<ToolDefinition> {
-    tool_catalog().into_iter().find(|t| t.name == name)
+    TOOL_CATALOG.iter().find(|tool| tool.name == name).cloned()
 }
 
 pub fn resolve_automation_profile(env: &RuntimeEnv) -> &'static str {
@@ -1135,21 +1146,22 @@ pub fn is_tool_enabled(tool: &ToolDefinition, env: &RuntimeEnv) -> bool {
     tool.default_visible || is_tool_enabled_by_profile(tool, env) || env_enabled
 }
 
+pub(crate) fn iter_visible_tools(env: &RuntimeEnv) -> impl Iterator<Item = &'static ToolDefinition> {
+    TOOL_CATALOG
+        .iter()
+        .filter(move |tool| is_tool_enabled(tool, env))
+}
+
 pub fn list_visible_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
-    tool_catalog()
-        .into_iter()
-        .filter(|tool| is_tool_enabled(tool, env))
-        .collect()
+    iter_visible_tools(env).cloned().collect()
 }
 
 pub fn list_mcp_tool_definitions(env: &RuntimeEnv) -> Vec<ToolDefinition> {
-    list_visible_tool_definitions(env)
-        .into_iter()
-        .map(|mut tool| {
-            tool.input_schema = with_mcp_response_control_properties(&tool.input_schema);
-            tool
-        })
-        .collect()
+    let mut tools = list_visible_tool_definitions(env);
+    for tool in &mut tools {
+        add_mcp_response_control_properties(&mut tool.input_schema);
+    }
+    tools
 }
 
 pub fn profile_gate_manifest(profile: &str) -> JsonObject {
@@ -1218,8 +1230,8 @@ pub fn list_capability_states(env: &RuntimeEnv) -> Vec<JsonObject> {
     let mut order: Vec<&'static str> = Vec::new();
     let mut entries: BTreeMap<&'static str, CapEntry> = BTreeMap::new();
 
-    for tool in tool_catalog() {
-        let enabled = is_tool_enabled(&tool, env);
+    for tool in TOOL_CATALOG.iter() {
+        let enabled = is_tool_enabled(tool, env);
         if let Some(existing) = entries.get_mut(tool.capability) {
             existing.enabled = existing.enabled || enabled;
             existing.default_visible = existing.default_visible || tool.default_visible;
@@ -1394,6 +1406,22 @@ mod tests {
             assert_eq!(exported.pointer(path), raw.pointer(path), "{path}");
         }
         assert_eq!(exported["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn owned_tool_schemas_and_mcp_controls_do_not_change_raw_definitions() {
+        let mut tool = tool_by_name("health").unwrap();
+        tool.input_schema.clear();
+        let mut exported = list_mcp_tool_definitions(&RuntimeEnv::new());
+        let properties = &mut exported[0].input_schema["properties"];
+        assert_eq!(properties["evidenceLevel"]["default"], "summary");
+        assert_eq!(properties["maxOutputTokens"]["minimum"], 1);
+        properties["extra"] = json!({"type": "boolean"});
+
+        assert_eq!(tool_by_name("health").unwrap().input_schema["properties"], json!({}));
+        let next = list_mcp_tool_definitions(&RuntimeEnv::new());
+        assert!(next[0].input_schema["properties"].get("extra").is_none());
+        assert!(tool_by_name("missing.tool").is_none());
     }
 
     #[test]
