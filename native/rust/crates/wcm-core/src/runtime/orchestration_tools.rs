@@ -1458,6 +1458,75 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_visual_numbers_are_checked_before_preview() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        for (kind, field, invalid) in [
+            (
+                "image",
+                "minScore",
+                vec![json!("0.9"), Value::Null, json!(0.099), json!(1.001)],
+            ),
+            (
+                "ocr",
+                "occurrence",
+                vec![json!("1"), Value::Null, json!(-1), json!(1.5)],
+            ),
+            (
+                "text",
+                "occurrence",
+                vec![json!(true), json!(2.0_f64.powi(usize::BITS as i32))],
+            ),
+        ] {
+            for value in invalid {
+                let args = json!({
+                    "dryRun": true,
+                    "resolve": {"kind": kind, "query": {
+                        "windowHandleHash": "not-a-window", "text": "Save", (field): value,
+                    }},
+                });
+                let result = runtime.run_tool("automation.step", &args);
+                assert_eq!(result["ok"], false, "{args}");
+                assert_eq!(result["error"]["code"], "validation_failed");
+                let evidence = &result["evidence"];
+                assert_eq!(evidence["inputPath"], format!("$.resolve.query.{field}"));
+                assert_eq!(evidence["stepsRun"], 0);
+                assert_eq!(evidence["captureAttempted"], false);
+                assert_eq!(evidence["dispatched"], false);
+                assert!(evidence.get("resolveResult").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn automation_step_visual_plan_matches_equal_numbers_only() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        for (kind, field, different) in [
+            ("image", "minScore", json!(0.1)),
+            ("ocr", "occurrence", json!(0)),
+            ("text", "occurrence", json!(usize::MAX)),
+        ] {
+            let mut args = json!({"dryRun": true, "resolve": {"kind": kind, "query": {}}});
+            assert_eq!(runtime.run_tool("automation.step", &args)["ok"], true);
+            args["resolve"]["query"][field] = json!(1);
+            let baseline = runtime.run_tool("automation.step", &args);
+            assert_eq!(baseline["ok"], true);
+            args["expectedPlanId"] = baseline["data"]["planId"].clone();
+            args["resolve"]["query"][field] = json!(1.0);
+            let matched = runtime.run_tool("automation.step", &args);
+            assert_eq!(
+                matched["evidence"]["planDiff"]["status"], "matched",
+                "{kind}"
+            );
+            args["resolve"]["query"][field] = different;
+            let changed = runtime.run_tool("automation.step", &args);
+            assert_eq!(
+                changed["evidence"]["planDiff"]["status"], "changed",
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn automation_step_dry_run_compares_normalized_resolve_numbers() {
         let runtime = Runtime::new(crate::RuntimeEnv::new());
         let tool = crate::tool_by_name("automation.step").unwrap();
