@@ -62,11 +62,25 @@ pub struct ObservationSession {
 impl ObservationSession {
     pub const MAX_EVENTS: usize = 256;
 
-    pub fn push_event(&mut self, mut event: JsonObject) {
-        let seq = self.cursor;
-        event.insert("seq".to_string(), json!(seq));
-        self.cursor = self.cursor.saturating_add(1);
-        self.events.push(event);
+    pub fn push_event(&mut self, event: JsonObject) {
+        self.push_events([event], None);
+    }
+
+    fn push_events(
+        &mut self,
+        events: impl IntoIterator<Item = JsonObject>,
+        snapshot_delta: Option<&mut Vec<JsonObject>>,
+    ) {
+        let first = self.events.len();
+        for mut event in events {
+            event.insert("seq".to_string(), json!(self.cursor));
+            self.cursor = self.cursor.saturating_add(1);
+            self.events.push(event);
+        }
+        // A snapshot includes the entire batch, even when the cache only keeps its tail.
+        if let Some(delta) = snapshot_delta {
+            delta.extend_from_slice(&self.events[first..]);
+        }
         if self.events.len() > Self::MAX_EVENTS {
             let overflow = self.events.len() - Self::MAX_EVENTS;
             self.events.drain(0..overflow);

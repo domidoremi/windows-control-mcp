@@ -755,7 +755,7 @@ impl Runtime {
         &self,
         session: &mut ObservationSession,
         window_refresh_applied: bool,
-        mut snapshot_delta: Option<&mut Vec<JsonObject>>,
+        snapshot_delta: Option<&mut Vec<JsonObject>>,
     ) -> Result<Option<JsonObject>, crate::providers::ProviderError> {
         let Some(subscription) = &session.native_uia else {
             return Ok(None);
@@ -764,14 +764,7 @@ impl Runtime {
         let result = self
             .with_live_session(&session.id, |live| {
                 let batch = subscription.drain()?;
-                for event in batch.events {
-                    live.push_event(event);
-                    if let Some(delta) = &mut snapshot_delta
-                        && let Some(queued) = live.events.last()
-                    {
-                        delta.push(queued.clone());
-                    }
-                }
+                live.push_events(batch.events, snapshot_delta);
                 Ok((live.clone(), batch.status))
             })
             .unwrap_or_else(|| {
@@ -943,11 +936,7 @@ impl Runtime {
                     }
                 }
 
-                for ev in &mut emitted {
-                    ev.insert("seq".to_string(), json!(s.cursor));
-                    s.push_event(ev.clone());
-                }
-                delta_events = emitted;
+                s.push_events(emitted, Some(&mut delta_events));
             }) else {
                 return self.missing_observation_read(tool, started_at, prepared_frame);
             };
@@ -1147,9 +1136,7 @@ impl Runtime {
             let Some(updated) = self.update_session(session_id, |s| {
                 let (emitted, applied) = refresh_window_summary(s, curr_windows, curr_active, now, observed_at);
                 refresh_applied = applied;
-                for ev in emitted {
-                    s.push_event(ev);
-                }
+                s.push_events(emitted, None);
             }) else {
                 return self.missing_observation_read(tool, started_at, None);
             };
@@ -4469,6 +4456,39 @@ mod tests {
             last_frame_composed_100ns: None,
             last_frame_observed_at: None,
             native_uia: None,
+        }
+    }
+
+    #[test]
+    fn event_batches_keep_complete_snapshot_deltas_and_bound_the_cached_page() {
+        let capacity = ObservationSession::MAX_EVENTS;
+        for count in [0, 1, capacity, capacity + 1] {
+            let mut observed = session();
+            for _ in 0..capacity {
+                observed.push_event(JsonObject::new());
+            }
+            let mut delta = Vec::new();
+            observed.push_events([JsonObject::new()], Some(&mut delta));
+            let events = (0..count).map(|index| {
+                JsonObject::from_iter([("index".into(), json!(index)), ("seq".into(), json!(-1))])
+            });
+            observed.push_events(events, Some(&mut delta));
+
+            assert_eq!(delta.len(), count + 1);
+            assert_eq!(delta[0]["seq"], capacity);
+            for (index, event) in delta[1..].iter().enumerate() {
+                assert_eq!(event["index"], index);
+                assert_eq!(event["seq"], capacity + 1 + index);
+            }
+            assert_eq!(observed.cursor, capacity + 1 + count);
+            assert_eq!(observed.dropped_events, count + 1);
+            let (first, page) = observation_event_page(&observed, 0, capacity);
+            assert_eq!(first, count + 1);
+            assert_eq!(page.len(), capacity);
+            for (offset, event) in page.iter().enumerate() {
+                assert_eq!(event["seq"], first + offset);
+            }
+            assert_eq!(page.last(), delta.last());
         }
     }
 
