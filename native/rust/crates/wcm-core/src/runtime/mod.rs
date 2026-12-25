@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::catalog::{
     is_explicit_env_only_tool_name, is_tool_enabled, is_tool_enabled_by_profile,
     is_trusted_full_auto, list_mcp_tool_definitions, list_profile_gate_profiles, list_visible_tool_definitions,
-    resolve_automation_profile, tool_by_name, tool_catalog,
+    resolve_automation_profile, tool_by_name, TOOL_CATALOG,
 };
 use crate::providers::ProviderError;
 use crate::result::{failure, now_ms};
@@ -876,7 +876,7 @@ pub fn required_intrusive_impact(tool: &ToolDefinition) -> &'static str {
 }
 
 pub fn all_catalog_tool_names() -> Vec<&'static str> {
-    tool_catalog().into_iter().map(|t| t.name).collect()
+    TOOL_CATALOG.iter().map(|t| t.name).collect()
 }
 
 fn unknown_tool() -> ToolDefinition {

@@ -314,6 +314,39 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_use_the_current_runtime_visibility_before_schema_validation() {
+        let mut profile = RuntimeEnv::new();
+        profile.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let automatic = Runtime::new(profile.clone());
+        profile.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
+        let explicit = Runtime::new(profile);
+        let manual = Runtime::new(RuntimeEnv::new());
+
+        for (runtime, focus_visible, audit_visible) in [
+            (&automatic, true, false),
+            (&explicit, true, true),
+            (&manual, false, false),
+            (&automatic, true, false),
+        ] {
+            let server = Server::new(runtime);
+            let health = runtime.run_tool("health", &json!({}));
+            let visible = health["data"]["visibleTools"].as_array().unwrap();
+            for (name, enabled) in [("window.focus", focus_visible), ("audit.query", audit_visible)] {
+                assert_eq!(visible.contains(&json!(name)), enabled, "{name}");
+                let params = json!({"name": name, "arguments": {"unexpected": true, "evidenceLevel": "standard"}});
+                let reply = server.handle(json!(1), "tools/call", &params);
+                let result = &reply["result"]["structuredContent"];
+                if enabled {
+                    assert_eq!(result["error"]["code"], "validation_failed", "{name}");
+                    assert_eq!(result["evidence"]["requestedTool"], name);
+                } else {
+                    assert_eq!(result["error"]["code"], "capability_disabled", "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stdio_owned_desktop_tool_has_exec_metadata_and_explicit_lifecycle_contract() {
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".to_string(), "1".to_string());
