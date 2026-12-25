@@ -445,13 +445,15 @@ pub fn build_automation_plan_checked(
             "automation.step requires non-empty resolve.",
         ));
     }
-    if let Some(timeout_val) = resolve_args.get("timeoutMs")
-        && integral_json_i64(timeout_val, 50..=5000).is_none()
-    {
-        return Err(AutomationPlanError::new(
-            "$.resolve.timeoutMs",
-            "automation.step resolve.timeoutMs must be an integer between 50 and 5000.",
-        ));
+    let mut planned_resolve = resolve_args.clone();
+    if let Some(timeout_val) = planned_resolve.get_mut("timeoutMs") {
+        let Some(timeout_ms) = integral_json_i64(timeout_val, 50..=5000) else {
+            return Err(AutomationPlanError::new(
+                "$.resolve.timeoutMs",
+                "automation.step resolve.timeoutMs must be an integer between 50 and 5000.",
+            ));
+        };
+        *timeout_val = json!(timeout_ms);
     }
     for key in resolve_args.keys() {
         if !matches!(
@@ -506,19 +508,21 @@ pub fn build_automation_plan_checked(
         AutomationPlanError::new(format!("$.resolve.{}", err.field), err.message)
     })?;
     let parsed_bounds = if let Some(bounds_val) = resolve_args.get("bounds") {
-        let (bounds, _) = parse_validated_bounds(
+        let (bounds, normalized) = parse_validated_bounds(
             bounds_val,
             "$.resolve.bounds",
             resolve_kind == "window-region",
         )
         .map_err(|(path, msg)| AutomationPlanError::new(path, msg))?;
+        planned_resolve.insert("bounds".to_string(), Value::Object(normalized));
         Some(bounds)
     } else {
         None
     };
     if let Some(guard_val) = resolve_args.get("guardBounds") {
-        let (guard, _) = parse_validated_bounds(guard_val, "$.resolve.guardBounds", false)
+        let (guard, normalized) = parse_validated_bounds(guard_val, "$.resolve.guardBounds", false)
             .map_err(|(path, msg)| AutomationPlanError::new(path, msg))?;
+        planned_resolve.insert("guardBounds".to_string(), Value::Object(normalized));
         if let Some(bounds) = parsed_bounds
             && !bounds.within(&guard)
         {
@@ -816,7 +820,7 @@ pub fn build_automation_plan_checked(
         .collect();
 
     let mut plan_input = JsonObject::new();
-    plan_input.insert("resolve".to_string(), Value::Object(resolve_args.clone()));
+    plan_input.insert("resolve".to_string(), Value::Object(planned_resolve));
     plan_input.insert("action".to_string(), Value::Object(action_args));
     plan_input.insert("verify".to_string(), Value::Object(verify_args));
     plan_input.insert(
