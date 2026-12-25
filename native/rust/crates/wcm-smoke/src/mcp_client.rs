@@ -439,7 +439,7 @@ pub(crate) fn shutdown_stdio_child(
     })
 }
 
-fn wait_for_exit(
+pub(crate) fn wait_for_exit(
     child: &mut Child,
     deadline: Instant,
     query_failure: &mut Option<String>,
