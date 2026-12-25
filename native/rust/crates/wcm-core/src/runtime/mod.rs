@@ -602,63 +602,40 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> Option<JsonObject> {
+        let invalid = |path: &str, message: &str| {
+            let mut res = self.validation_failure(tool, started_at, message);
+            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                ev.insert("inputPath".to_string(), json!(path));
+                mark_tool_not_dispatched(tool, ev);
+            }
+            Some(res)
+        };
         if let Some(ack_val) = args.get("acknowledgeIntrusive")
             && !ack_val.is_boolean()
         {
-            let mut res = self.validation_failure(
-                tool,
-                started_at,
+            return invalid(
+                "$.acknowledgeIntrusive",
                 &format!("{}.acknowledgeIntrusive must be a boolean.", tool.name),
             );
-            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
-                ev.insert("inputPath".to_string(), json!("$.acknowledgeIntrusive"));
-                ev.insert("dispatched".to_string(), json!(false));
-                ev.insert("verified".to_string(), json!(false));
-            }
-            return Some(res);
         }
         if let Some(reason_val) = args.get("reason")
             && !reason_val.is_string()
         {
-            let mut res = self.validation_failure(
-                tool,
-                started_at,
-                &format!("{}.reason must be a string.", tool.name),
-            );
-            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
-                ev.insert("inputPath".to_string(), json!("$.reason"));
-                ev.insert("dispatched".to_string(), json!(false));
-                ev.insert("verified".to_string(), json!(false));
-            }
-            return Some(res);
+            return invalid("$.reason", &format!("{}.reason must be a string.", tool.name));
         }
         if let Some(impacts_val) = args.get("expectedImpact") {
             let Some(items) = impacts_val.as_array() else {
-                let mut res = self.validation_failure(
-                    tool,
-                    started_at,
+                return invalid(
+                    "$.expectedImpact",
                     &format!("{}.expectedImpact must be an array of strings.", tool.name),
                 );
-                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
-                    ev.insert("inputPath".to_string(), json!("$.expectedImpact"));
-                    ev.insert("dispatched".to_string(), json!(false));
-                    ev.insert("verified".to_string(), json!(false));
-                }
-                return Some(res);
             };
             for (idx, item) in items.iter().enumerate() {
                 if !item.is_string() {
-                    let mut res = self.validation_failure(
-                        tool,
-                        started_at,
+                    return invalid(
+                        &format!("$.expectedImpact[{idx}]"),
                         &format!("{}.expectedImpact items must be strings.", tool.name),
                     );
-                    if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
-                        ev.insert("inputPath".to_string(), json!(format!("$.expectedImpact[{idx}]")));
-                        ev.insert("dispatched".to_string(), json!(false));
-                        ev.insert("verified".to_string(), json!(false));
-                    }
-                    return Some(res);
                 }
             }
         }
@@ -741,6 +718,7 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut evidence = JsonObject::new();
+        mark_tool_not_dispatched(tool, &mut evidence);
         evidence.insert("risk".to_string(), json!(tool.risk.as_str()));
         evidence.insert(
             "automationProfile".to_string(),
@@ -893,6 +871,30 @@ fn unknown_tool() -> ToolDefinition {
     }
 }
 
+// Preflight can already have a provider route, e.g. an owned desktop.
+// Only record effects that cannot have started before dispatch.
+fn mark_tool_not_dispatched(tool: &ToolDefinition, evidence: &mut JsonObject) {
+    let effects: &[&str] = match tool.name {
+        "action.interact" => return target_tools::mark_interaction_blocked(evidence),
+        "action.click" | "action.scroll" | "action.setValue" | "action.select" => {
+            return target_tools::mark_action_blocked_before_dispatch(evidence);
+        }
+        "window.focus" => &["foregroundChanged"],
+        "window.restore" => &["restoreApplied"],
+        "input.type" | "input.key" => &["keyboardInput"],
+        "pointer.move" => &["pointerMoved"],
+        "pointer.click" => &["pointerClicked"],
+        "exec.run" => &["processSpawnAttempted"],
+        "admin.request" => &["requestCreated", "elevated"],
+        _ => &[],
+    };
+    evidence.insert("dispatched".to_string(), json!(false));
+    evidence.insert("verified".to_string(), json!(false));
+    for &field in effects {
+        evidence.insert(field.to_string(), json!(false));
+    }
+}
+
 /// Records only failures raised before routing, capture or dispatch starts.
 /// Shared by the runtime argument checks and the MCP schema validator.
 pub fn populate_pre_dispatch_validation_evidence(
@@ -902,8 +904,7 @@ pub fn populate_pre_dispatch_validation_evidence(
     evidence: &mut JsonObject,
 ) {
     evidence.insert("requestedTool".to_string(), json!(tool.name));
-    evidence.insert("dispatched".to_string(), json!(false));
-    evidence.insert("verified".to_string(), json!(false));
+    mark_tool_not_dispatched(tool, evidence);
     if matches!(
         tool.name,
         "target.resolve" | "observe.snapshot" | "observe.waitFor" | "automation.step" | "screenshot.capture"
@@ -933,14 +934,6 @@ pub fn populate_pre_dispatch_validation_evidence(
             evidence.insert("matched".to_string(), json!(false));
             evidence.insert("conditionVerified".to_string(), json!(false));
         }
-    }
-    if tool.name == "action.interact" {
-        target_tools::mark_interaction_blocked(evidence);
-    } else if matches!(
-        tool.name,
-        "action.click" | "action.scroll" | "action.setValue" | "action.select"
-    ) {
-        target_tools::mark_action_blocked_before_dispatch(evidence);
     }
     if tool.name == "observe.start" {
         evidence.insert("sessionStored".to_string(), json!(false));
@@ -983,30 +976,6 @@ pub fn populate_pre_dispatch_validation_evidence(
     }
     if tool.name == "clipboard.set" {
         evidence.insert("wroteText".to_string(), json!(false));
-    }
-    if tool.name == "window.focus" {
-        evidence.insert("foregroundChanged".to_string(), json!(false));
-    }
-    if tool.name == "window.restore" {
-        evidence.insert("restoreApplied".to_string(), json!(false));
-    }
-    if matches!(tool.name, "input.type" | "input.key") {
-        evidence.insert("keyboardInput".to_string(), json!(false));
-    }
-    if matches!(tool.name, "pointer.move" | "pointer.click") {
-        let pointer_flag = if tool.name == "pointer.move" {
-            "pointerMoved"
-        } else {
-            "pointerClicked"
-        };
-        evidence.insert(pointer_flag.to_string(), json!(false));
-    }
-    if tool.name == "exec.run" {
-        evidence.insert("processSpawnAttempted".to_string(), json!(false));
-    }
-    if tool.name == "admin.request" {
-        evidence.insert("requestCreated".to_string(), json!(false));
-        evidence.insert("elevated".to_string(), json!(false));
     }
     if tool.name == "maa.run" {
         evidence.insert("pipelineExecuted".to_string(), json!(false));
@@ -1178,6 +1147,51 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_preflight_reports_unexecuted_effects_and_the_missing_input() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        for (name, effect, impact) in [
+            ("window.focus", "foregroundChanged", "foregroundMayChange"),
+            ("window.restore", "restoreApplied", "windowMayRestore"),
+            ("pointer.move", "pointerMoved", "pointerMoved"),
+            ("pointer.click", "pointerClicked", "pointerClicked"),
+            ("input.type", "keyboardInput", "keyboardInput"),
+            ("input.key", "keyboardInput", "keyboardInput"),
+        ] {
+            let tool = tool_by_name(name).unwrap();
+            for (args, missing) in [
+                (json!({}), "acknowledgeIntrusive"),
+                (json!({"acknowledgeIntrusive": true, "reason": " "}), "reason"),
+                (json!({"acknowledgeIntrusive": true, "reason": "test"}), "expectedImpact"),
+            ] {
+                let res = rt
+                    .intrusive_action_preflight(&tool, now_ms(), args.as_object().unwrap())
+                    .unwrap();
+                assert_eq!(res["error"]["code"], "intrusive_ack_required", "{name}");
+                let ev = &res["evidence"];
+                assert_eq!(ev["recoverySummary"]["nextInputPath"], missing, "{name}");
+                assert_eq!(ev["executionSummary"]["stepsRun"], 0, "{name}");
+                if missing == "expectedImpact" {
+                    assert_eq!(ev["requiredImpact"], impact, "{name}");
+                }
+                for key in ["dispatched", "verified", effect] {
+                    assert_eq!(ev[key], false, "{name}/{missing}/{key}");
+                }
+            }
+        }
+        for (name, effects) in [
+            ("exec.run", &["processSpawnAttempted"][..]),
+            ("admin.request", &["requestCreated", "elevated"][..]),
+        ] {
+            let tool = tool_by_name(name).unwrap();
+            let res = rt.intrusive_action_preflight(&tool, now_ms(), &JsonObject::new()).unwrap();
+            assert_eq!(res["error"]["code"], "intrusive_ack_required");
+            for &key in effects {
+                assert_eq!(res["evidence"][key], false, "{name}/{key}");
+            }
+        }
+    }
+
+    #[test]
     fn run_tool_rejects_non_object_arguments_and_validates_intrusive_envelope_types_in_auto_profiles() {
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
@@ -1217,6 +1231,7 @@ mod tests {
             assert_eq!(res["ok"], json!(false), "{args}");
             assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
             assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
+            assert_eq!(res["evidence"]["foregroundChanged"], false, "{args}");
             assert_eq!(res["evidence"]["dispatched"], json!(false));
             assert_eq!(res["evidence"]["verified"], json!(false));
         }
