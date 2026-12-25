@@ -102,10 +102,10 @@ fn main() {
                 token,
                 started_at_ms: wcm_core::now_ms(),
             };
-            if let Err(err) = wcm_agent::write_session(&env, &session) {
-                eprintln!("windows-control-agent cannot record session: {err}");
+            let _owner = wcm_agent::claim_session(&env, &session).unwrap_or_else(|err| {
+                eprintln!("windows-control-agent cannot claim session: {err}");
                 std::process::exit(1);
-            }
+            });
             if let Err(err) = srv.serve() {
                 eprintln!("windows-control-agent serve error: {err}");
                 std::process::exit(1);

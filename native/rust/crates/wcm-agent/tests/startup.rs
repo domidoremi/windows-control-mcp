@@ -48,6 +48,14 @@ fn failed_session_write_prevents_startup() -> io::Result<()> {
 fn dynamic_port_returns_the_bound_session_before_stop() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("wcm-agent-port-{}", wcm_core::trace_id()));
     fs::create_dir(&dir)?;
+    let try_session_lock = || -> io::Result<()> {
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join("agent-session.lock"))?;
+        lock.try_lock()?;
+        Ok(())
+    };
     let (send, recv) = mpsc::channel();
     let runtime = dir.clone();
     let reader = thread::spawn(move || {
@@ -56,13 +64,17 @@ fn dynamic_port_returns_the_bound_session_before_stop() -> io::Result<()> {
     // A background service holding the CLI output pipes must not block the test's stop command.
     let result = recv.recv_timeout(Duration::from_secs(10));
     let recorded = fs::read(dir.join("agent-session.json"));
+    let while_running = try_session_lock();
     let stopped = agent(&dir, &["stop"])?;
     assert!(stopped.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&stopped.stdout)?["stopped"], true);
+    let after_stop = try_session_lock();
     fs::remove_dir_all(&dir)?;
 
     let result = result.map_err(io::Error::other)??;
     assert!(reader.join().is_ok());
+    assert!(while_running.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock));
+    after_stop?;
     assert!(result.status.success());
     let response: Value = serde_json::from_slice(&result.stdout)?;
     let session: Value = serde_json::from_slice(&recorded?)?;
