@@ -1010,8 +1010,6 @@ impl Runtime {
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
         if let Some(status) = native_status {
             attach_native_drain_status(&mut data, &mut evidence, status);
-            data.insert("verified".to_string(), json!(false));
-            evidence.insert("verified".to_string(), json!(false));
         }
         let frame_error = prepared_frame.and_then(|frame| frame.outcome.err());
         finish_snapshot(tool, started_at, data, evidence, frame_report, frame_error)
@@ -1077,8 +1075,7 @@ impl Runtime {
         for key in ["data", "evidence"] {
             if let Some(payload) = result.get_mut(key).and_then(Value::as_object_mut) {
                 observation.attach(payload, true);
-                payload.insert("dispatched".to_string(), json!(false));
-                payload.insert("verified".to_string(), json!(false));
+                mark_observation_only(payload);
             }
         }
         result
@@ -2499,10 +2496,14 @@ fn mark_summary_failure(evidence: &mut JsonObject) {
     evidence.entry("degradedReason".to_string()).or_insert_with(|| json!("window_enumeration_failed"));
 }
 
-fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
-    payload.insert("frameObservation".to_string(), Value::Object(report));
+fn mark_observation_only(payload: &mut JsonObject) {
     payload.insert("dispatched".to_string(), json!(false));
     payload.insert("verified".to_string(), json!(false));
+}
+
+fn retain_snapshot_frame(payload: &mut JsonObject, report: JsonObject) {
+    payload.insert("frameObservation".to_string(), Value::Object(report));
+    mark_observation_only(payload);
 }
 
 fn finish_snapshot(
@@ -2516,6 +2517,9 @@ fn finish_snapshot(
         copy_observation_evidence(&report, &mut evidence);
         retain_snapshot_frame(&mut data, report.clone());
         retain_snapshot_frame(&mut evidence, report);
+    } else {
+        mark_observation_only(&mut data);
+        mark_observation_only(&mut evidence);
     }
     let Some(error) = frame_error else {
         return success(tool, started_at, data, evidence);
@@ -4167,6 +4171,33 @@ mod tests {
         }
     }
 
+    fn assert_snapshot_is_observation_only(snapshot: &JsonObject) {
+        let summary = crate::result::apply_evidence_level(snapshot.clone(), Some("summary"), None);
+        for view in [
+            &snapshot["data"],
+            &snapshot["evidence"],
+            &summary["summary"],
+            &summary["evidence"],
+        ] {
+            assert_eq!(view["dispatched"], false);
+            assert_eq!(view["verified"], false);
+        }
+    }
+
+    #[test]
+    fn cached_snapshot_reports_observation_only_without_refresh_or_capture() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        runtime.store_session(session()).unwrap();
+        let tool = crate::catalog::tool_by_name("observe.snapshot").unwrap();
+        let args = json!({"sessionId": "test"});
+        let snapshot =
+            runtime.observe_snapshot_dispatch(&tool, now_ms(), args.as_object().unwrap());
+        assert_eq!(snapshot["ok"], true);
+        assert_eq!(snapshot["evidence"]["cacheOnly"], true);
+        assert_eq!(snapshot["data"]["budgetUsage"]["screenshotsStarted"], 0);
+        assert_snapshot_is_observation_only(&snapshot);
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_snapshot_and_events_assign_each_signal_once_in_queue_order() {
@@ -4182,6 +4213,7 @@ mod tests {
         );
         assert_eq!(snapshot["data"]["deltaEvents"][0]["seq"], 0);
         assert_eq!(snapshot["evidence"]["nativeEventBufferDrained"], true);
+        assert_snapshot_is_observation_only(&snapshot);
         native.test_only_record("uia_structure_changed");
         let tool = crate::catalog::tool_by_name("observe.events").unwrap();
         for _ in 0..2 {
@@ -4675,6 +4707,7 @@ mod tests {
                 &tool, now_ms(), data.clone(), JsonObject::new(), None,
                 failed.then(|| crate::providers::ProviderError::unavailable("Controlled capture failure")),
             );
+            assert_snapshot_is_observation_only(&result);
             let summary = crate::result::apply_evidence_level(result, Some("summary"), None);
             assert_eq!(summary["ok"], !failed);
             let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
