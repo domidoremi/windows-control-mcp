@@ -28,6 +28,7 @@ fn print_json<T: Serialize>(value: &T) -> ExitCode {
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     *idx += 1;
     args.get(*idx)
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
         .cloned()
         .ok_or_else(|| format!("missing value for {flag}"))
 }
@@ -371,4 +372,41 @@ fn run() -> ExitCode {
 
 fn main() -> ExitCode {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_config_path_requires_a_value_before_the_next_option() {
+        for value in [
+            None,
+            Some(""),
+            Some(" \t"),
+            Some("--apply"),
+            Some("--ConfigPath"),
+            Some("--"),
+        ] {
+            let mut args = vec!["--config-path".to_owned()];
+            if let Some(value) = value {
+                args.push(value.to_owned());
+            }
+            let mut idx = 0;
+            assert_eq!(
+                next_arg(&args, &mut idx, "--config-path").unwrap_err(),
+                "missing value for --config-path"
+            );
+        }
+    }
+
+    #[test]
+    fn paths_are_preserved_and_following_flags_remain_separate() {
+        for path in [r"C:\User Data\client.json", r".\--config.json", "  client.json"] {
+            let args = ["--ConfigPath", path, "--Apply"].map(str::to_owned);
+            let mut idx = 0;
+            assert_eq!(next_arg(&args, &mut idx, "--config-path").unwrap(), path);
+            assert_eq!(args[idx + 1], "--Apply");
+        }
+    }
 }
