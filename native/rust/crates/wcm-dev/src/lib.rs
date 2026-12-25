@@ -203,6 +203,44 @@ mod tests {
     }
 
     #[test]
+    fn client_config_check_rejects_malformed_binary_args() -> Result<(), String> {
+        let temp = make_temp_dir("client-binary-args")?;
+        let binary = temp.join("server.exe");
+        fs::write(&binary, b"fixture").map_err(|e| e.to_string())?;
+        let config = temp.join("client.json");
+        let options = ClientConfigOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            entrypoint_path: Some(binary.clone()),
+            ..Default::default()
+        };
+        let check = |args| -> Result<_, String> {
+            let mut entry = json!({ "command": binary });
+            if let Some(value) = args {
+                entry["args"] = value;
+            }
+            let body = json!({ "mcpServers": { "windows-control-mcp": entry } });
+            fs::write(&config, body.to_string()).map_err(|e| e.to_string())?;
+            Ok(check_client_config(options.clone()))
+        };
+        let missing = check(None)?;
+        let empty = check(Some(json!([])))?;
+        let malformed = [json!(null), json!("--stdio"), json!([1]), json!([{}])]
+            .map(|value| check(Some(value)));
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        assert!(missing.ok && empty.ok);
+        for result in malformed {
+            let checked = result?;
+            assert!(!checked.ok && !checked.has_windows_control_mcp);
+            assert_eq!(checked.config_status, "entry-invalid");
+            assert_eq!(checked.issues[0].code, "server_path_mismatch");
+            assert!(checked.observed_entry.unwrap()["args"].is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn client_config_check_parses_codex_toml_readonly() -> Result<(), String> {
         let temp = make_temp_dir("codex-toml")?;
         seed_rust_repo(&temp)?;
