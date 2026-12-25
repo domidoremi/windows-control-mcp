@@ -384,9 +384,12 @@ mod imp {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return None;
         }
+        Some(window_info_with_title(hwnd, observed_window_title(hwnd)))
+    }
+
+    fn window_info_with_title(hwnd: HWND, title: Option<String>) -> JsonObject {
         let mut process_id: u32 = 0;
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-        let title = observed_window_title(hwnd);
         let rect = window_rect(hwnd);
         let dwm_rect = dpi::dwm_extended_frame_bounds(hwnd)
             .or_else(|| rect.map(|rect| {
@@ -446,7 +449,7 @@ mod imp {
         obj.insert("minimized".to_string(), json!(minimized));
         obj.insert("maximized".to_string(), json!(maximized));
         obj.insert("integrityHint".to_string(), json!("unknown"));
-        Some(obj)
+        obj
     }
 
     fn non_topmost_bottom_snapshot(hwnd: HWND) -> (Option<bool>, Option<bool>) {
@@ -725,42 +728,83 @@ mod imp {
     }
 
     pub fn window_list(limit: usize, include_untitled: bool) -> Result<JsonObject, ProviderError> {
-        window_list_with_hash_filter(limit, include_untitled, None)
+        window_list_filtered(limit, include_untitled, None)
+    }
+
+    pub(crate) fn window_list_filtered(
+        limit: usize, include_untitled: bool, title_contains: Option<&str>,
+    ) -> Result<JsonObject, ProviderError> {
+        window_list_selected(limit, include_untitled, title_contains, None)
     }
 
     pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
-        window_list_with_hash_filter(200, true, Some(window_handle_hash))
+        window_list_selected(200, true, None, Some(window_handle_hash))
     }
 
-    fn window_list_with_hash_filter(
-        limit: usize, include_untitled: bool, window_handle_hash: Option<&str>,
+    struct WindowListPage {
+        limit: usize,
+        include_untitled: bool,
+        title_contains: Option<String>,
+        windows: Vec<Value>,
+        truncated: bool,
+        title_filter_complete: bool,
+    }
+
+    impl WindowListPage {
+        fn new(limit: usize, include_untitled: bool, title_contains: Option<&str>) -> Self {
+            Self {
+                limit: limit.clamp(1, 200),
+                include_untitled,
+                title_contains: title_contains.map(str::to_ascii_lowercase),
+                windows: Vec::new(),
+                truncated: false,
+                title_filter_complete: true,
+            }
+        }
+
+        // EnumWindows continues until one extra match proves the page is truncated.
+        fn visit(&mut self, title: Option<String>, describe: impl FnOnce(Option<String>) -> JsonObject) -> bool {
+            if !self.include_untitled || self.title_contains.is_some() {
+                let Some(text) = title.as_deref() else {
+                    self.title_filter_complete = false;
+                    return true;
+                };
+                if text.trim().is_empty()
+                    || self.title_contains.as_ref().is_some_and(|needle| !text.to_ascii_lowercase().contains(needle))
+                {
+                    return true;
+                }
+            }
+            if self.windows.len() >= self.limit {
+                self.truncated = true;
+                return false;
+            }
+            self.windows.push(Value::Object(describe(title)));
+            true
+        }
+    }
+
+    fn window_list_selected(
+        limit: usize, include_untitled: bool, title_contains: Option<&str>, window_handle_hash: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
         let selected_hash = window_handle_hash.map(|hash| hash.trim().to_ascii_lowercase());
         let route = if selected_hash.is_some() { "win32-window-query" } else { "win32-window-list" };
-        let enumeration_scope = if include_untitled { "visible_top_level" } else { "visible_titled_top_level" };
-        let safe_limit = limit.clamp(1, 200);
-        let mut windows: Vec<Value> = Vec::new();
-        let mut truncated = false;
-        let mut title_filter_complete = true;
+        let enumeration_scope = if title_contains.is_some() {
+            "visible_title_matches"
+        } else if include_untitled {
+            "visible_top_level"
+        } else {
+            "visible_titled_top_level"
+        };
+        let mut page = WindowListPage::new(limit, include_untitled, title_contains);
         enum_top_windows(|hwnd| {
-            // Hash selection needs no process, DPI, DWM or virtual-desktop metadata
-            // from unrelated windows; hydrate only matching candidates.
-            if selected_hash.as_ref().is_some_and(|hash| hash_handle(hwnd_raw(hwnd)) != *hash) {
+            if selected_hash.as_ref().is_some_and(|hash| hash_handle(hwnd_raw(hwnd)) != *hash)
+                || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
                 return true;
             }
-            if let Some(info) = window_info(hwnd) {
-                let title = info.get("title").and_then(Value::as_str).unwrap_or("");
-                if !include_untitled && title.trim().is_empty() {
-                    title_filter_complete &= info.get("titleReadComplete") == Some(&Value::Bool(true));
-                    return true;
-                }
-                if windows.len() >= safe_limit {
-                    truncated = true;
-                    return false;
-                }
-                windows.push(Value::Object(info));
-            }
-            true
+            // Reuse the title that matched; only returned rows need process, DWM and desktop metadata.
+            page.visit(observed_window_title(hwnd), |title| window_info_with_title(hwnd, title))
         }).map_err(|mut error| {
             error.payload.insert("route".to_string(), json!(route));
             error.payload.insert("observationCompleted".to_string(), json!(false));
@@ -771,6 +815,7 @@ mod imp {
             }
             error
         })?;
+        let WindowListPage { windows, truncated, title_filter_complete, .. } = page;
         let count = windows.len();
         let mut out = JsonObject::new();
         out.insert("ok".to_string(), json!(true));
@@ -1202,6 +1247,47 @@ mod imp {
         use super::*;
 
         #[test]
+        fn window_list_filters_before_limit_and_reads_metadata_only_for_returned_matches() {
+            let mut page = WindowListPage::new(1, true, Some("文档 KEY"));
+            for title in ["", "unrelated", "文档key", "key"] {
+                assert!(page.visit(Some(title.into()), |_| panic!("unmatched window")));
+            }
+            assert!(page.visit(Some("A 文档 Key - Editor".into()), |title| {
+                JsonObject::from_iter([("title".into(), json!(title))])
+            }));
+            assert!(page.visit(Some("other".into()), |_| panic!("unmatched window")));
+            assert_eq!(page.windows, [json!({"title": "A 文档 Key - Editor"})]);
+            assert!(page.title_filter_complete);
+            assert!(!page.truncated);
+            assert!(!page.visit(Some("文档 KEY".into()), |_| panic!("over limit")));
+            assert!(page.truncated);
+            assert_eq!(page.windows.len(), 1);
+        }
+
+        #[test]
+        fn window_list_unknown_title_is_not_a_negative_match_or_a_truncation() {
+            for include_untitled in [true, false] {
+                let mut page = WindowListPage::new(1, include_untitled, Some("key"));
+                assert!(page.visit(None, |_| panic!("unknown title")));
+                assert!(page.windows.is_empty());
+                assert!(!page.title_filter_complete);
+                assert!(page.visit(Some("KEY".into()), |_| JsonObject::new()));
+                assert_eq!(page.windows.len(), 1);
+                assert!(!page.title_filter_complete);
+                assert!(!page.truncated);
+            }
+            let mut all = WindowListPage::new(1, true, None);
+            assert!(all.visit(None, |_| JsonObject::new()));
+            assert_eq!(all.windows.len(), 1);
+            assert!(all.title_filter_complete);
+            let mut titled = WindowListPage::new(1, false, None);
+            assert!(titled.visit(Some(" ".into()), |_| panic!("blank title")));
+            assert!(titled.title_filter_complete);
+            assert!(titled.visit(None, |_| panic!("unknown title")));
+            assert!(!titled.title_filter_complete);
+        }
+
+        #[test]
         fn window_title_retries_a_full_buffer_without_accepting_a_truncated_prefix() {
             let mut calls = 0;
             let title = read_title(|buffer| {
@@ -1268,6 +1354,9 @@ pub(crate) use imp::{
 };
 
 #[cfg(windows)]
+pub(crate) use imp::window_list_filtered;
+
+#[cfg(windows)]
 pub use imp::{
     cursor_pos, find_window_by_hash, foreground_hwnd_raw,
     hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
@@ -1284,6 +1373,13 @@ pub fn window_list(
     Err(crate::providers::ProviderError::unavailable(
         "Win32 window provider is only available on Windows.",
     ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_list_filtered(
+    limit: usize, include_untitled: bool, _title_contains: Option<&str>,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    window_list(limit, include_untitled)
 }
 
 #[cfg(not(windows))]
