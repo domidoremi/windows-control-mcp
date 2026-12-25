@@ -1244,6 +1244,26 @@ mod tests {
     }
 
     #[test]
+    fn stdio_only_skips_json_whitespace_and_recovers_after_invalid_padding() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let valid = json!({"jsonrpc": "2.0", "id": "\u{a0}", "method": "ping"});
+        let input = format!("\u{a0}{ping}\n{ping}\u{3000}\n\u{a0}\n\t \r\n \t{valid} \r\n");
+        let mut output = Vec::new();
+        Server::new(&runtime).serve(Cursor::new(input), &mut output).unwrap();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 4);
+        for reply in &replies[..3] {
+            assert_eq!(reply.get("id"), Some(&Value::Null));
+            assert_eq!(reply["error"]["code"], -32700);
+        }
+        assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": "\u{a0}", "result": {}}));
+    }
+
+    #[test]
     fn stdio_maximum_line_limit_still_reads_requests() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";

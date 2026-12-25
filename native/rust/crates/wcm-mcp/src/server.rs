@@ -57,7 +57,7 @@ impl<'a> Server<'a> {
                 }
                 StdioLine::Line(line) => line,
             };
-            let trimmed = line.trim();
+            let trimmed = line.trim_matches([' ', '\t', '\r', '\n']);
             if trimmed.is_empty() {
                 continue;
             }
