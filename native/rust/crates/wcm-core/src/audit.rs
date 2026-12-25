@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -244,17 +243,38 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
     .unwrap_or_else(|_| audit_query_result(Vec::new(), 0))
 }
 
-fn read_audit_tail(reader: impl BufRead, max_scan: usize) -> io::Result<VecDeque<Vec<u8>>> {
-    // Decode only the tail so malformed UTF-8 consumes one scan slot, not the rest of the log.
-    let mut ring = VecDeque::with_capacity(max_scan);
-    for line in reader.split(b'\n') {
-        let line = line?;
-        if ring.len() == max_scan {
-            ring.pop_front();
+const AUDIT_BLOCK_BYTES: usize = 8192;
+
+fn read_audit_tail(mut reader: impl Read + Seek, max_scan: usize) -> io::Result<Vec<Vec<u8>>> {
+    // Fix the end offset once so concurrent appends belong to the next query.
+    let end = reader.seek(SeekFrom::End(0))?;
+    let mut offset = end;
+    let mut block = [0; AUDIT_BLOCK_BYTES];
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    while offset > 0 {
+        let len = offset.min(block.len() as u64) as usize;
+        offset -= len as u64;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut block[..len])?;
+        for (i, &byte) in block[..len].iter().enumerate().rev() {
+            if byte != b'\n' {
+                line.push(byte);
+            } else if offset + i as u64 + 1 != end {
+                // A final LF terminates the last record; other empty lines count as scan slots.
+                line.reverse();
+                lines.push(std::mem::take(&mut line));
+                if lines.len() == max_scan {
+                    return Ok(lines);
+                }
+            }
         }
-        ring.push_back(line);
     }
-    Ok(ring)
+    if end > 0 {
+        line.reverse();
+        lines.push(line);
+    }
+    Ok(lines)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,9 +301,8 @@ fn query_audit_records_filtered(
     };
     let mut matched: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
-    let ring = read_audit_tail(BufReader::new(file), max_scan)?;
-    for line in ring.into_iter().rev() {
-        if scanned >= max_scan || matched.len() >= limit {
+    for line in read_audit_tail(file, max_scan)? {
+        if matched.len() >= limit {
             break;
         }
         scanned += 1;
@@ -354,18 +373,48 @@ fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
 mod tests {
     use super::*;
 
+    struct TailOnly(io::Cursor<Vec<u8>>);
+
+    impl Seek for TailOnly {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    impl Read for TailOnly {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() < AUDIT_BLOCK_BYTES as u64 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.read(buf)
+        }
+    }
+
     #[test]
-    fn audit_tail_does_not_return_partial_records_on_read_error() {
-        struct FailedRead;
-        impl io::Read for FailedRead {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::BrokenPipe.into())
+    fn audit_tail_skips_old_blocks_and_propagates_errors_in_required_blocks() {
+        let mut log = vec![b'x'; 2 * AUDIT_BLOCK_BYTES - 4];
+        log.extend_from_slice(b"\n{}\n");
+        let mut reader = TailOnly(io::Cursor::new(log));
+        assert_eq!(read_audit_tail(&mut reader, 1).unwrap(), [b"{}".to_vec()]);
+        let err = read_audit_tail(reader, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn audit_tail_preserves_line_boundaries_across_blocks() {
+        use std::io::BufRead;
+
+        let long = format!("before\n{}\nafter", "日志".repeat(AUDIT_BLOCK_BYTES));
+        for log in ["", "\n", "\n\n", "one\n\nlast", "one\r\ntwo\r\n", &long] {
+            let mut expected = BufRead::split(log.as_bytes(), b'\n')
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            expected.reverse();
+            for max_scan in 1..=4 {
+                let tail = read_audit_tail(io::Cursor::new(log), max_scan).unwrap();
+                assert_eq!(tail, expected[..max_scan.min(expected.len())]);
             }
         }
-
-        let reader = io::Read::chain(&b"{}\n"[..], FailedRead);
-        let err = read_audit_tail(BufReader::new(reader), 1).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
