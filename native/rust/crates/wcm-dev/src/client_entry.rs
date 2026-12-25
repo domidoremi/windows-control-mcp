@@ -61,11 +61,16 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn strip_extended_prefix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
+    let Some(tail) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return path.to_owned();
+    };
+    if tail.get(..4).is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\")) {
+        return PathBuf::from(format!(r"\\{}", &tail[4..]));
+    }
+    match tail.as_bytes() {
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..] => PathBuf::from(tail),
+        // Other device paths may only be absolute with their verbatim prefix.
+        _ => path.to_owned(),
     }
 }
 
@@ -228,10 +233,10 @@ pub fn inspect_entrypoint(paths: &EntryPaths) -> EntrypointInspection {
 }
 
 pub fn normalize_path_text(input: &str) -> String {
-    input
-        .trim()
+    let windows_path = input.trim().replace('/', "\\");
+    strip_extended_prefix(Path::new(&windows_path))
+        .to_string_lossy()
         .replace('\\', "/")
-        .trim_start_matches("//?/")
         .to_ascii_lowercase()
 }
 
@@ -260,6 +265,32 @@ pub fn absolutize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_paths_keep_their_drive_or_share_root() {
+        for (input, expected) in [
+            (r"\\?\UNC\server\share\项目", r"\\server\share\项目"),
+            (r"\\server\share\项目", r"\\server\share\项目"),
+            (r"\\?\C:\repo", r"C:\repo"),
+            (r"\\?\Volume{example}\repo", r"\\?\Volume{example}\repo"),
+        ] {
+            let path = strip_extended_prefix(Path::new(input));
+            assert_eq!(path.as_os_str(), expected);
+            #[cfg(windows)]
+            assert!(path.is_absolute(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_paths_distinguish_network_shares_from_relative_paths() {
+        let expected = ["--manifest-path", r"\\server\share\Cargo.toml"].map(str::to_owned);
+        let extended = ["--manifest-path", r"\\?\UNC\SERVER\share\Cargo.toml"].map(str::to_owned);
+        let relative = ["--manifest-path", "UNC/server/share/Cargo.toml"].map(str::to_owned);
+        let other = ["--manifest-path", "//?/unc/server/other/Cargo.toml"].map(str::to_owned);
+        assert!(args_match(&extended, &expected));
+        assert!(!args_match(&extended, &relative));
+        assert!(!args_match(&other, &expected));
+    }
 
     #[test]
     fn args_match_normalizes_only_the_manifest_path() {
