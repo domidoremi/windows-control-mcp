@@ -488,13 +488,26 @@ pub fn build_automation_plan_checked(
             ));
         }
     };
-    if let Some(query_val) = resolve_args.get("query")
-        && !query_val.is_object()
-    {
-        return Err(AutomationPlanError::new(
-            "$.resolve.query",
-            "automation.step resolve.query must be an object.",
-        ));
+    if let Some(query_val) = planned_resolve.get_mut("query") {
+        let query = query_val.as_object_mut().ok_or_else(|| {
+            AutomationPlanError::new(
+                "$.resolve.query",
+                "automation.step resolve.query must be an object.",
+            )
+        })?;
+        if resolve_kind == "image"
+            && let Some(value) = query.get_mut("minScore")
+        {
+            let score = crate::providers::vision::parse_min_score_value(value)
+                .map_err(|msg| AutomationPlanError::new("$.resolve.query.minScore", msg))?;
+            *value = json!(score);
+        } else if matches!(resolve_kind, "text" | "ocr")
+            && let Some(value) = query.get_mut("occurrence")
+        {
+            let index = crate::providers::ocr::parse_occurrence(value)
+                .map_err(|msg| AutomationPlanError::new("$.resolve.query.occurrence", msg))?;
+            *value = json!(index);
+        }
     }
     if let Some(session_val) = resolve_args.get("sessionId")
         && !session_val.is_string()

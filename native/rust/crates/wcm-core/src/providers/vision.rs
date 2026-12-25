@@ -880,18 +880,26 @@ pub fn compute_frame_diff(
     }
 }
 
+pub(crate) fn parse_min_score_value(value: &Value) -> Result<f64, &'static str> {
+    value
+        .as_f64()
+        .filter(|score| (0.1..=1.0).contains(score))
+        .ok_or("query.minScore must be a number between 0.1 and 1.0; omit it to use 0.9.")
+}
+
 fn parse_min_score(query: &JsonObject) -> Result<f64, ProviderError> {
     let Some(value) = query.get("minScore") else {
         return Ok(0.9);
     };
-    value.as_f64().filter(|score| (0.1..=1.0).contains(score)).ok_or_else(|| {
-        let mut error = image_query_validation_error(
-            "$.query.minScore",
-            "image_min_score_invalid",
-            "query.minScore must be a number between 0.1 and 1.0; omit it to use 0.9.",
-        );
-        error.payload.insert("minScoreValidationAttempted".to_string(), json!(true));
-        error.payload.insert("minScoreValidated".to_string(), json!(false));
+    parse_min_score_value(value).map_err(|message| {
+        let mut error =
+            image_query_validation_error("$.query.minScore", "image_min_score_invalid", message);
+        error
+            .payload
+            .insert("minScoreValidationAttempted".to_string(), json!(true));
+        error
+            .payload
+            .insert("minScoreValidated".to_string(), json!(false));
         error
     })
 }

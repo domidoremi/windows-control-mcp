@@ -199,6 +199,20 @@ pub fn find_ocr_matches(
     matches
 }
 
+pub(crate) fn parse_occurrence(value: &serde_json::Value) -> Result<usize, &'static str> {
+    value
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| {
+            let number = value.as_f64()?;
+            (number.is_finite()
+                && number.fract() == 0.0
+                && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
+            .then_some(number as usize)
+        })
+        .ok_or("OCR query.occurrence must be a non-negative integer representable as usize.")
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::OnceLock;
@@ -661,26 +675,13 @@ mod imp {
         };
         let occurrence = match query.get("occurrence") {
             None => 0usize,
-            Some(value) => {
-                let parsed = value
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .or_else(|| {
-                        let number = value.as_f64()?;
-                        (number.is_finite()
-                            && number.fract() == 0.0
-                            && (0.0..2.0_f64.powi(usize::BITS as i32)).contains(&number))
-                        .then_some(number as usize)
-                    });
-                let Some(occurrence) = parsed else {
-                    return Err(ocr_validation_error(
-                        "$.query.occurrence",
-                        "ocr_query_occurrence_invalid",
-                        "OCR query.occurrence must be a non-negative integer representable as usize.",
-                    ));
-                };
-                occurrence
-            }
+            Some(value) => super::parse_occurrence(value).map_err(|message| {
+                ocr_validation_error(
+                    "$.query.occurrence",
+                    "ocr_query_occurrence_invalid",
+                    message,
+                )
+            })?,
         };
 
         let frame = target.capture(window_hash, capture_options)?;
