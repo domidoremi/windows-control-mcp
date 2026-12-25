@@ -361,26 +361,15 @@ fn read_bounded_stdio_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::
     let mut buf = Vec::new();
     let n = reader
         .by_ref()
-        .take((max_bytes + 1) as u64)
+        .take((max_bytes as u64).saturating_add(1))
         .read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(StdioLine::Eof);
     }
     if buf.len() > max_bytes {
         if !buf.ends_with(b"\n") {
-            // Drain remaining bytes of the oversized line without growing memory.
-            loop {
-                let available = reader.fill_buf()?;
-                if available.is_empty() {
-                    break;
-                }
-                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                    reader.consume(pos + 1);
-                    break;
-                }
-                let len = available.len();
-                reader.consume(len);
-            }
+            // Discard the tail without growing the buffer; skip_until retries Interrupted.
+            reader.skip_until(b'\n')?;
         }
         return Ok(StdioLine::TooLong);
     }

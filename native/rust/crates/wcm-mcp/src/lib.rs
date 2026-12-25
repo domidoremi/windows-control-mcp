@@ -1210,6 +1210,64 @@ mod tests {
     }
 
     #[test]
+    fn stdio_maximum_line_limit_still_reads_requests() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let mut output = Vec::new();
+        Server::new(&runtime)
+            .with_max_line_bytes(usize::MAX)
+            .serve(Cursor::new(input), &mut output)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+        );
+    }
+
+    #[test]
+    fn stdio_oversized_line_drain_retries_only_interrupted_reads() {
+        use std::io::{self, BufReader, ErrorKind, Read};
+
+        struct Tail {
+            error: Option<ErrorKind>,
+            bytes: &'static [u8],
+        }
+        impl Read for Tail {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(kind) = self.error.take() {
+                    return Err(kind.into());
+                }
+                self.bytes.read(buf)
+            }
+        }
+
+        // The first read exceeds the limit by one byte. The next read starts the drain.
+        let input = |kind| {
+            BufReader::new(Cursor::new([b'x'; 129]).chain(Tail {
+                error: Some(kind),
+                bytes: b"tail\n\xff\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            }))
+        };
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let server = Server::new(&runtime).with_max_line_bytes(128);
+        let mut output = Vec::new();
+        server.serve(input(ErrorKind::Interrupted), &mut output).unwrap();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert_eq!(replies[1]["error"]["code"], -32700);
+        assert_eq!(replies[2], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+        output.clear();
+        let error = server.serve(input(ErrorKind::BrokenPipe), &mut output).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        assert!(output.is_empty());
+    }
+
+    #[test]
     fn stdio_handles_notifications_invalid_json_oversized_lines_and_non_object_args() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime).with_max_line_bytes(160);
