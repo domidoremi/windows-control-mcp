@@ -92,6 +92,7 @@ struct RuntimeState {
     completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
     completed_idempotency_order: Vec<String>,
     last_screenshot_at: i64,
+    screenshot_in_flight: bool,
 }
 
 struct PendingNativeCleanup {

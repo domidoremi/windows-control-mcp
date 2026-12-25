@@ -160,6 +160,16 @@ fn populate_non_capture_evidence(evidence: &mut JsonObject) {
     }
 }
 
+struct ScreenshotReservation<'a>(&'a Runtime);
+
+impl Drop for ScreenshotReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.write() {
+            state.screenshot_in_flight = false;
+        }
+    }
+}
+
 fn screenshot_validation_failure(
     runtime: &Runtime,
     tool: &ToolDefinition,
@@ -652,6 +662,63 @@ impl Runtime {
         }
     }
 
+    fn reserve_screenshot(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        now: i64,
+    ) -> Result<Option<ScreenshotReservation<'_>>, JsonObject> {
+        if self
+            .env
+            .get("WINDOWS_CONTROL_MCP_DISABLE_SCREENSHOT_THROTTLE")
+            .is_some_and(|v| v == "1")
+        {
+            return Ok(None);
+        }
+        // Agent connections share this runtime. Do not hold the state lock during provider I/O.
+        let Ok(mut state) = self.state.write() else {
+            let mut ev = JsonObject::new();
+            populate_non_capture_evidence(&mut ev);
+            ev.insert(
+                "degradedReason".into(),
+                json!("screenshot_state_unavailable"),
+            );
+            return Err(failure(
+                tool,
+                started_at,
+                "internal_error",
+                "Screenshot throttle state is unavailable.",
+                "Restart the runtime before retrying the capture.",
+                ev,
+                false,
+            ));
+        };
+        let last = state.last_screenshot_at;
+        let in_flight = state.screenshot_in_flight;
+        if in_flight || (last > 0 && now.saturating_sub(last) < SCREENSHOT_MIN_INTERVAL_MS) {
+            drop(state);
+            let mut ev = JsonObject::new();
+            ev.insert("provider".to_string(), json!("windows-rust"));
+            ev.insert("minIntervalMs".to_string(), json!(SCREENSHOT_MIN_INTERVAL_MS));
+            ev.insert("nativeRuntime".to_string(), json!("rust"));
+            if in_flight {
+                ev.insert("degradedReason".into(), json!("screenshot_in_progress"));
+            }
+            populate_non_capture_evidence(&mut ev);
+            return Err(failure(
+                tool,
+                started_at,
+                "budget_exceeded",
+                "screenshot.capture is throttled to at most once per second.",
+                "Wait briefly before requesting another screenshot.",
+                ev,
+                true,
+            ));
+        }
+        state.screenshot_in_flight = true;
+        Ok(Some(ScreenshotReservation(self)))
+    }
+
     pub(super) fn screenshot_capture(
         &self,
         tool: &ToolDefinition,
@@ -838,28 +905,10 @@ impl Runtime {
             );
         }
 
-        let now = now_ms();
-        let last = self.last_screenshot_timestamp();
-        let bypass_throttle = self
-            .env
-            .get("WINDOWS_CONTROL_MCP_DISABLE_SCREENSHOT_THROTTLE")
-            .is_some_and(|v| v == "1");
-        if !bypass_throttle && last > 0 && now.saturating_sub(last) < SCREENSHOT_MIN_INTERVAL_MS {
-            let mut ev = JsonObject::new();
-            ev.insert("provider".to_string(), json!("windows-rust"));
-            ev.insert("minIntervalMs".to_string(), json!(SCREENSHOT_MIN_INTERVAL_MS));
-            ev.insert("nativeRuntime".to_string(), json!("rust"));
-            populate_non_capture_evidence(&mut ev);
-            return failure(
-                tool,
-                started_at,
-                "budget_exceeded",
-                "screenshot.capture is throttled to at most once per second.",
-                "Wait briefly before requesting another screenshot.",
-                ev,
-                true,
-            );
-        }
+        let reservation = match self.reserve_screenshot(tool, started_at, now_ms()) {
+            Ok(reservation) => reservation,
+            Err(failure) => return failure,
+        };
 
         if let Some(target) = dom_target {
                 let runtime_dir = crate::audit::runtime_dir(&self.env);
@@ -879,6 +928,7 @@ impl Runtime {
                         payload.insert("minimizedWakeAttempted".to_string(), json!(false));
                         payload.insert("minimizedWakeApplied".to_string(), json!(false));
                         self.set_last_screenshot_timestamp(now_ms());
+                        drop(reservation);
                         let payload = match prepare_screenshot_output(
                             payload, include_pixels.then_some(before_session), || File::open(&out_path),
                             window::SessionSnapshot::capture,
@@ -933,6 +983,7 @@ impl Runtime {
         ) {
             Ok(payload) => {
                 self.set_last_screenshot_timestamp(now_ms());
+                drop(reservation);
                 let payload = match prepare_screenshot_output(
                     payload, before_inline_capture, || File::open(&out_path), window::SessionSnapshot::capture,
                 ) {
@@ -1547,9 +1598,92 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_reservation_blocks_both_routes_until_capture_finishes() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        let reserve = |now| runtime.reserve_screenshot(&tool, now_ms(), now);
+        runtime.set_target(
+            "dom-node",
+            JsonObject::from_iter([("route".into(), json!("dom"))]),
+        );
+        let held = reserve(1_000).unwrap().unwrap();
+        assert!(runtime.state.try_read().is_ok());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for args in [
+                    json!({"windowHandleHash":"fixture"}),
+                    json!({"targetId":"dom-node"}),
+                ] {
+                    let res = runtime.run_tool("screenshot.capture", &args);
+                    assert_eq!(res["error"]["code"], "budget_exceeded");
+                    let ev = &res["evidence"];
+                    assert_eq!(ev["degradedReason"], "screenshot_in_progress");
+                    assert_eq!(ev["minIntervalMs"], 1_000);
+                    for key in ["captureAttempted", "minimizedWakeAttempted", "dispatched"] {
+                        assert_eq!(ev[key], false, "{args}/{key}");
+                    }
+                }
+            });
+        });
+        drop(held);
+        assert_eq!(runtime.last_screenshot_timestamp(), 0);
+
+        // A failed capture can retry immediately. Only completion starts the cooldown.
+        let retry = reserve(1_000).unwrap().unwrap();
+        runtime.set_last_screenshot_timestamp(10_000);
+        drop(retry);
+        let cooldown = reserve(10_999).err().unwrap();
+        assert_eq!(cooldown["error"]["code"], "budget_exceeded");
+        assert!(reserve(11_000).unwrap().is_some());
+    }
+
+    #[test]
+    fn screenshot_reservation_releases_on_unwind_and_rejects_unavailable_state() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        let reserve = || runtime.reserve_screenshot(&tool, now_ms(), 1_000);
+        let held = reserve().unwrap().unwrap();
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let _held = held;
+            resume_unwind(Box::new("controlled capture failure"));
+        }));
+        assert!(reserve().unwrap().is_some());
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _state = runtime.state.write().unwrap();
+            resume_unwind(Box::new("controlled state failure"));
+        }));
+        let res = reserve().err().unwrap();
+        assert_eq!(res["error"]["code"], "internal_error");
+        assert_eq!(res["evidence"]["captureAttempted"], false);
+        assert_eq!(
+            res["evidence"]["degradedReason"],
+            "screenshot_state_unavailable"
+        );
+    }
+
+    #[test]
+    fn screenshot_throttle_override_skips_cooldown_and_reservation() {
+        let mut env = crate::types::RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_DISABLE_SCREENSHOT_THROTTLE".into(),
+            "1".into(),
+        );
+        let runtime = Runtime::new(env);
+        let tool = crate::catalog::tool_by_name("screenshot.capture").unwrap();
+        runtime.set_last_screenshot_timestamp(1_000);
+        let result = runtime.reserve_screenshot(&tool, now_ms(), 1_001);
+        assert!(result.unwrap().is_none());
+        assert!(!runtime.state.read().unwrap().screenshot_in_flight);
+    }
+
+    #[test]
     fn screenshot_capture_validates_inputs_before_throttle_and_preserves_non_capture_evidence() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
-        let initial_ts = now_ms();
+        // Keep the throttle active even if the test process is suspended before dispatch.
+        let initial_ts = i64::MAX;
         runtime.set_last_screenshot_timestamp(initial_ts);
 
         for (args, expected_path, expected_reason) in [
