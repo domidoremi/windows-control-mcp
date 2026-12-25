@@ -515,10 +515,27 @@ pub fn run_install_rollback_smoke(root: Option<&Path>) -> Result<SmokeReport, St
         .unwrap_or(0);
     let temp =
         std::env::temp_dir().join(format!("wcm-smoke-install-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&temp).map_err(|e| format!("create temp dir: {e}"))?;
+    with_install_temp(&temp, |dir| run_install_rollback_inner(root, dir, started))
+}
 
-    let outcome = run_install_rollback_inner(root, &temp, started);
-    let _ = fs::remove_dir_all(&temp);
+fn with_install_temp<T>(
+    dir: &Path,
+    run: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    fs::create_dir(dir)
+        .map_err(|err| format!("create install temp dir {}: {err}", dir.display()))?;
+    let outcome = run(dir);
+    remove_smoke_dir(dir, "install temp dir", outcome)
+}
+
+fn remove_smoke_dir<T>(dir: &Path, label: &str, outcome: Result<T, String>) -> Result<T, String> {
+    if let Err(err) = fs::remove_dir_all(dir) {
+        let cleanup = format!("remove {label} {}: {err}", dir.display());
+        return Err(match outcome {
+            Ok(_) => cleanup,
+            Err(error) => format!("{error}; {cleanup}"),
+        });
+    }
     outcome
 }
 
@@ -1363,14 +1380,7 @@ fn finish_agent_smoke(
             runtime_dir.display()
         ));
     }
-    if let Err(err) = fs::remove_dir_all(runtime_dir) {
-        let cleanup = format!("remove agent runtime {}: {err}", runtime_dir.display());
-        return Err(match outcome {
-            Ok(_) => cleanup,
-            Err(error) => format!("{error}; {cleanup}"),
-        });
-    }
-    outcome
+    remove_smoke_dir(runtime_dir, "agent runtime", outcome)
 }
 
 fn stop_agent(agent_bin: &Path, runtime_dir: &Path) -> Result<(), String> {
@@ -1747,6 +1757,64 @@ mod tests {
         assert!(failure.contains("expected running=false") && failure.contains("retry failed"));
         assert!(dir.is_dir());
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_temp_rejects_an_existing_directory_without_running_or_removing_it() {
+        let dir = env::temp_dir().join(format!("wcm-smoke-install-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut ran = false;
+        let result = with_install_temp(&dir, |_| {
+            ran = true;
+            Ok(())
+        });
+        let retained = dir.is_dir();
+        if retained {
+            fs::remove_dir(&dir).unwrap();
+        }
+        assert!(!ran && retained);
+        assert!(result.unwrap_err().contains(dir.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn install_temp_removes_outputs_on_failure_and_keeps_the_error() {
+        let dir = env::temp_dir().join(format!("wcm-smoke-install-{}", wcm_core::trace_id()));
+        let result = with_install_temp(&dir, |temp| {
+            fs::write(temp.join("config.json"), b"{}").unwrap();
+            Err::<(), _>("install failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "install failed");
+        assert!(!dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_temp_reports_locked_output_even_after_success() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for outcome in [Ok(()), Err("rollback failed".to_string())] {
+            let dir = env::temp_dir().join(format!("wcm-smoke-install-{}", wcm_core::trace_id()));
+            let mut locked = None;
+            let result = with_install_temp(&dir, |temp| {
+                locked = Some(
+                    fs::File::options()
+                        .write(true)
+                        .create_new(true)
+                        .share_mode(0)
+                        .open(temp.join("config.json"))
+                        .unwrap(),
+                );
+                outcome.clone()
+            });
+            drop(locked);
+            fs::remove_file(dir.join("config.json")).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            let error = result.unwrap_err();
+            assert!(error.contains(dir.to_string_lossy().as_ref()), "{error}");
+            if let Err(original) = outcome {
+                assert!(error.contains(&original), "{error}");
+            }
+        }
     }
 
     #[test]
