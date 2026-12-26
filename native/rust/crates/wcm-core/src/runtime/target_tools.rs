@@ -1829,7 +1829,6 @@ impl Runtime {
                 };
                 match input::pointer_click(x, y) {
                     Ok(mut payload) => {
-                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
                         payload.insert("backgroundSafe".to_string(), json!(false));
                         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
                         success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
@@ -1849,7 +1848,6 @@ impl Runtime {
                 }
                 match input::keyboard_type(text) {
                     Ok(mut payload) => {
-                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
                         payload.insert("backgroundSafe".to_string(), json!(false));
                         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
                         success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
@@ -1869,7 +1867,6 @@ impl Runtime {
                 }
                 match input::keyboard_key(key) {
                     Ok(mut payload) => {
-                        payload.insert("route".to_string(), json!("win32-intrusive-sendinput"));
                         payload.insert("backgroundSafe".to_string(), json!(false));
                         payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
                         success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))

@@ -1,6 +1,6 @@
 #[cfg(windows)]
 mod imp {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -12,6 +12,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
     use crate::providers::ProviderError;
+    use crate::providers::action_evidence::DispatchProgress;
     use crate::types::JsonObject;
 
     fn cursor_pos() -> Option<POINT> {
@@ -19,110 +20,142 @@ mod imp {
         unsafe { GetCursorPos(&mut pt) }.ok().map(|()| pt)
     }
 
-    fn pointer_payload(
-        action: &str,
-        x: i32,
-        y: i32,
-        before: POINT,
-        after: POINT,
-        clicked: bool,
-    ) -> JsonObject {
-        let mut out = JsonObject::new();
-        out.insert("ok".to_string(), json!(true));
-        out.insert("provider".to_string(), json!("windows-rust"));
-        out.insert("mode".to_string(), json!("rust-win32"));
-        out.insert("action".to_string(), json!(action));
-        out.insert("x".to_string(), json!(x));
-        out.insert("y".to_string(), json!(y));
-        out.insert("from".to_string(), json!({ "x": before.x, "y": before.y }));
-        out.insert("position".to_string(), json!({ "x": after.x, "y": after.y }));
-        out.insert(
-            "pointerMoved".to_string(),
-            json!(before.x != after.x || before.y != after.y),
-        );
-        out.insert("pointerClicked".to_string(), json!(clicked));
-        out.insert("foregroundChanged".to_string(), json!(false));
-        out.insert("keyboardInput".to_string(), json!(false));
-        out
+    fn set_cursor(x: i32, y: i32) -> bool {
+        unsafe { SetCursorPos(x, y) }.is_ok()
     }
 
-    fn pointer_error(code: &str, message: &str, action: &str, x: i32, y: i32) -> ProviderError {
-        let mut payload = JsonObject::new();
-        payload.insert("ok".to_string(), json!(false));
-        payload.insert("provider".to_string(), json!("windows-rust"));
-        payload.insert("mode".to_string(), json!("rust-win32"));
-        payload.insert("code".to_string(), json!(code));
-        payload.insert("message".to_string(), json!(message));
-        payload.insert("action".to_string(), json!(action));
-        payload.insert("x".to_string(), json!(x));
-        payload.insert("y".to_string(), json!(y));
-        payload.insert("pointerMoved".to_string(), json!(false));
-        payload.insert("pointerClicked".to_string(), json!(false));
-        payload.insert("foregroundChanged".to_string(), json!(false));
-        payload.insert("keyboardInput".to_string(), json!(false));
-        ProviderError::new(code, message, payload)
+    fn send_inputs(inputs: &[INPUT]) -> usize {
+        unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize }
+    }
+
+    fn input_action(
+        route: &str,
+        mut payload: JsonObject,
+        operation: impl FnOnce(&mut DispatchProgress, &mut JsonObject) -> Result<(), ProviderError>,
+    ) -> Result<JsonObject, ProviderError> {
+        let mut progress = DispatchProgress::default();
+        let result = operation(&mut progress, &mut payload);
+        progress.attach(&mut payload, result.is_ok(), "none");
+        payload.insert("ok".into(), json!(result.is_ok()));
+        payload.insert("provider".into(), json!("windows-rust"));
+        payload.insert("mode".into(), json!("rust-win32"));
+        payload.insert("route".into(), json!(route));
+        payload.insert("foregroundChanged".into(), Value::Null);
+        if let Err(mut error) = result {
+            payload.insert("code".into(), json!(error.code));
+            payload.insert("message".into(), json!(error.message));
+            error.payload.extend(payload);
+            return Err(error);
+        }
+        Ok(payload)
+    }
+
+    // One SendInput call is one primitive. Its count measures events, not characters or clicks.
+    fn dispatch_batch(
+        progress: &mut DispatchProgress,
+        payload: &mut JsonObject,
+        inputs: &[INPUT],
+        send: impl FnOnce(&[INPUT]) -> usize,
+    ) -> Result<(), ProviderError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        progress.call("SendInput", true, || {
+            let sent = send(inputs);
+            payload.insert("inputEventsRequested".into(), json!(inputs.len()));
+            payload.insert("inputEventsInserted".into(), json!(sent));
+            if inputs[0].r#type == INPUT_MOUSE {
+                payload.insert("pointerClicked".into(), match sent {
+                    0 => json!(false),
+                    n if n == inputs.len() => json!(true),
+                    _ => Value::Null,
+                });
+            } else {
+                payload.insert("keyboardInput".into(), json!(sent > 0));
+            }
+            if sent == inputs.len() {
+                return Ok(());
+            }
+            let mut evidence = JsonObject::new();
+            if sent == 0 {
+                evidence.insert("dispatched".into(), json!(false));
+            }
+            Err(ProviderError::new(
+                "permission_boundary",
+                format!("Windows inserted {sent} of {} requested input events.", inputs.len()),
+                evidence,
+            ))
+        })
+    }
+
+    fn pointer_action(
+        x: i32,
+        y: i32,
+        click: bool,
+        mut read: impl FnMut() -> Option<POINT>,
+        set: impl FnOnce(i32, i32) -> bool,
+        send: impl FnOnce(&[INPUT]) -> usize,
+    ) -> Result<JsonObject, ProviderError> {
+        let before = read();
+        let point = |pt: POINT| json!({"x": pt.x, "y": pt.y});
+        let route = if click { "win32-intrusive-sendinput" } else { "win32-intrusive-setcursorpos" };
+        let mut data = JsonObject::new();
+        data.insert("action".into(), json!(if click { "click" } else { "move" }));
+        data.insert("x".into(), json!(x));
+        data.insert("y".into(), json!(y));
+        data.insert("from".into(), json!(before.map(point)));
+        data.insert("pointerClicked".into(), json!(false));
+        data.insert("pointerMoved".into(), json!(false));
+        data.insert("keyboardInput".into(), json!(false));
+        input_action(route, data, |progress, payload| {
+            progress.call("SetCursorPos", false, || {
+                if set(x, y) {
+                    Ok(())
+                } else {
+                    Err(ProviderError::new("permission_boundary", "Windows rejected pointer movement.", JsonObject::new()))
+                }
+            })?;
+            if !click {
+                progress.mark_message_sequence_completed();
+            }
+            let mut sample = |payload: &mut JsonObject| {
+                let after = read();
+                payload.insert("position".into(), json!(after.map(point)));
+                let moved = before.zip(after).map(|(a, b)| a.x != b.x || a.y != b.y);
+                payload.insert("pointerMoved".into(), json!(moved));
+                after
+            };
+            // SetCursorPos can succeed with a clipped position. Never click that other point.
+            let position = sample(payload)
+                .ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after SetCursorPos"))?;
+            if position.x != x || position.y != y {
+                return Err(ProviderError::new(
+                    "verification_failed", "Cursor position did not match the requested screen point.", JsonObject::new(),
+                ));
+            }
+            if !click {
+                return Ok(());
+            }
+            let inputs = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dw_flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dwFlags: dw_flags, ..Default::default() },
+                },
+            });
+            dispatch_batch(progress, payload, &inputs, send)?;
+            // A failed readback does not undo the two accepted events.
+            progress.mark_message_sequence_completed();
+            sample(payload).ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after pointer click"))?;
+            Ok(())
+        })
     }
 
     pub fn pointer_move(x: i32, y: i32) -> Result<JsonObject, ProviderError> {
-        let before = cursor_pos();
-        if unsafe { SetCursorPos(x, y) }.is_err() {
-            return Err(pointer_error(
-                "permission_boundary",
-                "Windows rejected pointer movement.",
-                "move",
-                x,
-                y,
-            ));
-        }
-        let after = cursor_pos()
-            .ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after SetCursorPos"))?;
-        Ok(pointer_payload("move", x, y, before.unwrap_or(after), after, false))
+        pointer_action(x, y, false, cursor_pos, set_cursor, send_inputs)
     }
 
     pub fn pointer_click(x: i32, y: i32) -> Result<JsonObject, ProviderError> {
-        let before = cursor_pos().unwrap_or(POINT { x, y });
-        if unsafe { SetCursorPos(x, y) }.is_err() {
-            return Err(pointer_error(
-                "permission_boundary",
-                "Windows rejected pointer movement.",
-                "click",
-                x,
-                y,
-            ));
-        }
-        let inputs = [
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dwFlags: MOUSEEVENTF_LEFTDOWN,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dwFlags: MOUSEEVENTF_LEFTUP,
-                        ..Default::default()
-                    },
-                },
-            },
-        ];
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent as usize != inputs.len() {
-            return Err(pointer_error(
-                "permission_boundary",
-                "Windows rejected pointer click input.",
-                "click",
-                x,
-                y,
-            ));
-        }
-        let after = cursor_pos()
-            .ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after pointer click"))?;
-        Ok(pointer_payload("click", x, y, before, after, true))
+        pointer_action(x, y, true, cursor_pos, set_cursor, send_inputs)
     }
 
     fn key_spec(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
@@ -197,118 +230,169 @@ mod imp {
         });
     }
 
-    fn send_inputs(inputs: &[INPUT]) -> bool {
-        if inputs.is_empty() {
-            return true;
-        }
-        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-        sent as usize == inputs.len()
+    enum KeyboardAction<'a> {
+        Type(&'a str),
+        Key(&'a str),
     }
 
-    fn keyboard_payload(action: &str, text_len: Option<usize>, key: Option<&str>) -> JsonObject {
-        let mut out = JsonObject::new();
-        out.insert("ok".to_string(), json!(true));
-        out.insert("provider".to_string(), json!("windows-rust"));
-        out.insert("mode".to_string(), json!("rust-win32"));
-        out.insert("action".to_string(), json!(action));
-        out.insert("keyboardInput".to_string(), json!(true));
-        out.insert("pointerMoved".to_string(), json!(false));
-        out.insert("foregroundChanged".to_string(), json!(false));
-        if let Some(len) = text_len {
-            out.insert("textLength".to_string(), json!(len));
-        }
-        if let Some(k) = key {
-            out.insert("key".to_string(), json!(k));
-        }
-        out
-    }
-
-    fn keyboard_error(
-        code: &str,
-        message: &str,
-        action: &str,
-        text_len: Option<usize>,
-        key: Option<&str>,
-    ) -> ProviderError {
-        let mut payload = JsonObject::new();
-        payload.insert("ok".to_string(), json!(false));
-        payload.insert("provider".to_string(), json!("windows-rust"));
-        payload.insert("mode".to_string(), json!("rust-win32"));
-        payload.insert("code".to_string(), json!(code));
-        payload.insert("message".to_string(), json!(message));
-        payload.insert("action".to_string(), json!(action));
-        payload.insert("keyboardInput".to_string(), json!(false));
-        payload.insert("pointerMoved".to_string(), json!(false));
-        payload.insert("foregroundChanged".to_string(), json!(false));
-        if let Some(len) = text_len {
-            payload.insert("textLength".to_string(), json!(len));
-        }
-        if let Some(k) = key {
-            payload.insert("key".to_string(), json!(k));
-        }
-        ProviderError::new(code, message, payload)
+    fn keyboard_action(
+        action: KeyboardAction<'_>,
+        send: impl FnOnce(&[INPUT]) -> usize,
+    ) -> Result<JsonObject, ProviderError> {
+        let mut data = JsonObject::new();
+        data.insert("keyboardInput".into(), json!(false));
+        data.insert("pointerMoved".into(), json!(false));
+        input_action("win32-intrusive-sendinput", data, |progress, payload| {
+            let mut inputs = Vec::new();
+            match action {
+                KeyboardAction::Type(text) => {
+                    payload.insert("action".into(), json!("type"));
+                    payload.insert("textLength".into(), json!(text.len()));
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    for unit in normalized.encode_utf16() {
+                        if unit == b'\n' as u16 {
+                            push_vk(&mut inputs, VK_RETURN, false);
+                        } else {
+                            push_unicode(&mut inputs, unit);
+                        }
+                    }
+                }
+                KeyboardAction::Key(key) => {
+                    payload.insert("action".into(), json!("key"));
+                    payload.insert("key".into(), json!(key));
+                    if let Some((vk, extended)) = key_spec(key) {
+                        push_vk(&mut inputs, vk, extended);
+                    } else if key.chars().count() == 1 {
+                        for unit in key.encode_utf16() {
+                            push_unicode(&mut inputs, unit);
+                        }
+                    } else {
+                        return Err(ProviderError::new(
+                            "validation_failed", "input.key received an unsupported key.", JsonObject::new(),
+                        ));
+                    }
+                }
+            }
+            dispatch_batch(progress, payload, &inputs, send)
+        })
     }
 
     pub fn keyboard_type(text: &str) -> Result<JsonObject, ProviderError> {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut inputs = Vec::new();
-        for unit in normalized.encode_utf16() {
-            if unit == b'\n' as u16 {
-                push_vk(&mut inputs, VK_RETURN, false);
-            } else {
-                push_unicode(&mut inputs, unit);
-            }
-        }
-        if !send_inputs(&inputs) {
-            return Err(keyboard_error(
-                "permission_boundary",
-                "Windows rejected keyboard input.",
-                "type",
-                Some(text.len()),
-                None,
-            ));
-        }
-        Ok(keyboard_payload("type", Some(text.len()), None))
+        keyboard_action(KeyboardAction::Type(text), send_inputs)
     }
 
     pub fn keyboard_key(key: &str) -> Result<JsonObject, ProviderError> {
-        if let Some((vk, extended)) = key_spec(key) {
-            let mut inputs = Vec::new();
-            push_vk(&mut inputs, vk, extended);
-            if !send_inputs(&inputs) {
-                return Err(keyboard_error(
-                    "permission_boundary",
-                    "Windows rejected keyboard key input.",
-                    "key",
-                    None,
-                    Some(key),
-                ));
+        keyboard_action(KeyboardAction::Key(key), send_inputs)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keyboard_counts_inserted_events_without_confirming_text_or_replaying() {
+            for (sent, dispatched, stage) in [
+                (0, json!(false), "not_dispatched"),
+                (3, Value::Null, "partial_or_unconfirmed"),
+                (8, json!(true), "acknowledged"),
+            ] {
+                let result = keyboard_action(KeyboardAction::Type("A\r\n😀"), |inputs| {
+                    // One character, a normalized Return, and a UTF-16 surrogate pair.
+                    assert_eq!(inputs.len(), 8);
+                    sent
+                });
+                assert_eq!(result.is_ok(), sent == 8);
+                let receipt = result.unwrap_or_else(|e| e.payload);
+                assert_eq!(receipt["dispatched"], dispatched);
+                assert_eq!(receipt["dispatchStage"], stage);
+                assert_eq!(receipt["inputEventsRequested"], 8);
+                assert_eq!(receipt["inputEventsInserted"], sent);
+                assert_eq!(receipt["keyboardInput"], sent > 0);
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], 1);
+                assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], usize::from(sent == 8));
+                assert_eq!(receipt["verified"], false);
+                assert!(!serde_json::to_string(&receipt).unwrap().contains('😀'));
             }
-            return Ok(keyboard_payload("key", None, Some(key)));
+            let key = keyboard_action(KeyboardAction::Key("Enter"), |_| 1).unwrap_err();
+            assert_eq!(key.payload["inputEventsRequested"], 2);
+            assert_eq!(key.payload["keyboardInput"], true);
+            assert_eq!(key.payload["partialDispatchPossible"], true);
+            let invalid = keyboard_action(KeyboardAction::Key("invalid"), |_| panic!("unexpected SendInput")).unwrap_err();
+            assert_eq!(invalid.code, "validation_failed");
+            assert_eq!(invalid.payload["dispatchStage"], "before_dispatch");
         }
-        if key.chars().count() == 1 {
-            let mut inputs = Vec::new();
-            for unit in key.encode_utf16() {
-                push_unicode(&mut inputs, unit);
+
+        const TARGET: POINT = POINT { x: -40, y: 10 };
+
+        #[test]
+        fn click_requires_a_matching_cursor_sample_before_the_button_batch() {
+            for (set, position, code) in [
+                (false, None, "permission_boundary"),
+                (true, None, "provider_unavailable"),
+                (true, Some(POINT { x: 0, y: 10 }), "verification_failed"),
+            ] {
+                let mut readings = [Some(POINT::default()), position].into_iter();
+                let error = pointer_action(
+                    TARGET.x, TARGET.y, true,
+                    || readings.next().unwrap(),
+                    |x, y| { assert_eq!((x, y), (TARGET.x, TARGET.y)); set },
+                    |_| panic!("unexpected button batch"),
+                ).unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(error.payload["pointerClicked"], false);
+                assert_eq!(error.payload["lastDispatchPrimitive"], "SetCursorPos");
+                assert_eq!(error.payload["partialDispatchPossible"], set);
+                assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], usize::from(set));
+                assert!(!error.payload.contains_key("inputEventsInserted"));
             }
-            if !send_inputs(&inputs) {
-                return Err(keyboard_error(
-                    "permission_boundary",
-                    "Windows rejected keyboard key input.",
-                    "key",
-                    None,
-                    Some(key),
-                ));
-            }
-            return Ok(keyboard_payload("key", None, Some(key)));
         }
-        Err(keyboard_error(
-            "validation_failed",
-            "input.key received an unsupported key.",
-            "key",
-            None,
-            Some(key),
-        ))
+
+        #[test]
+        fn click_counts_partial_events_and_preserves_dispatch_on_readback_failure() {
+            for (sent, after, clicked) in [
+                (0, None, json!(false)),
+                (1, None, Value::Null),
+                (2, None, json!(true)),
+                (2, Some(TARGET), json!(true)),
+            ] {
+                let mut readings = [Some(POINT::default()), Some(TARGET), after].into_iter();
+                let result = pointer_action(
+                    TARGET.x, TARGET.y, true, || readings.next().unwrap(), |_, _| true,
+                    |inputs| { assert_eq!(inputs.len(), 2); sent },
+                );
+                assert_eq!(result.is_ok(), sent == 2 && after.is_some());
+                let receipt = result.unwrap_or_else(|e| e.payload);
+                assert_eq!(receipt["dispatchPrimitiveAttempts"], 2);
+                assert_eq!(receipt["inputEventsInserted"], sent);
+                assert_eq!(receipt["pointerClicked"], clicked);
+                assert_eq!(receipt["partialDispatchPossible"], sent < 2);
+                assert_eq!(receipt["verified"], false);
+                if sent == 2 {
+                    assert_eq!(receipt["dispatched"], true);
+                    assert_eq!(receipt["position"].is_null(), after.is_none());
+                } else {
+                    assert_eq!(receipt["dispatched"], Value::Null);
+                    assert_eq!(receipt["pointerMoved"], true);
+                }
+            }
+        }
+
+        #[test]
+        fn movement_acknowledgement_survives_missing_or_clipped_readback() {
+            for position in [None, Some(POINT::default()), Some(TARGET)] {
+                let mut readings = [None, position].into_iter();
+                let result = pointer_action(
+                    TARGET.x, TARGET.y, false, || readings.next().unwrap(), |_, _| true,
+                    |_| panic!("unexpected click"),
+                );
+                assert_eq!(result.is_ok(), position == Some(TARGET));
+                let receipt = result.unwrap_or_else(|e| e.payload);
+                assert_eq!(receipt["dispatched"], true);
+                assert_eq!(receipt["verified"], false);
+                assert_eq!(receipt["pointerMoved"], Value::Null);
+                assert_eq!(receipt["from"], Value::Null);
+            }
+        }
     }
 }
 
