@@ -6,6 +6,7 @@ use wcm_core::{
     is_tool_enabled, now_ms, tool_by_name,
 };
 
+use crate::incoming::Incoming;
 use crate::schema_validation::{validate_mcp_tool_arguments, validation_failure_evidence};
 
 pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -61,7 +62,7 @@ impl<'a> Server<'a> {
             if trimmed.is_empty() {
                 continue;
             }
-            let request: Value = match serde_json::from_str(trimmed) {
+            let request: Incoming = match serde_json::from_str(trimmed) {
                 Ok(val) => val,
                 Err(err) => {
                     let resp = error_response(Value::Null, -32700, "Parse error", json!(err.to_string()));
@@ -76,7 +77,8 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
-    fn handle_message(&self, request: &Value) -> Option<Value> {
+    fn handle_message(&self, incoming: &Incoming) -> Option<Value> {
+        let request = &incoming.value;
         // A reply must never start another request/response exchange.
         let has_reply_fields = request.get("result").is_some() || request.get("error").is_some();
         if request.get("method").is_none() && has_reply_fields {
@@ -85,6 +87,18 @@ impl<'a> Server<'a> {
         let id = request.get("id");
         let valid_id = id.filter(|v| v.is_string() || v.is_i64() || v.is_u64());
         let method = request.get("method").and_then(Value::as_str);
+        if incoming.duplicate {
+            // Do not reply to notifications or include client-provided keys in diagnostics.
+            if id.is_none() && request.get("method").is_some() {
+                return None;
+            }
+            return Some(error_response(
+                valid_id.cloned().unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request",
+                json!("JSON object field names must be unique within each object."),
+            ));
+        }
         if has_reply_fields
             || request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || method.is_none()
