@@ -260,7 +260,9 @@ impl Runtime {
                 } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_query_script_exception") {
                     "Inspect providerScriptError and fix the CSS selector or page query expression."
                 } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_page_not_found") {
-                    "Verify pageId, pageUrl, or pageTitle against /json/list page targets."
+                    "Check the selected page and all filters. A direct WebSocket only matches its attached page."
+                } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_page_info_unavailable") {
+                    "Use a page WebSocket supporting Target.getTargetInfo or a loopback HTTP endpoint with /json/list."
                 } else {
                     "Configure WINDOWS_CONTROL_MCP_DOM_CDP_URL on loopback and verify the target selector, text, or role."
                 };
@@ -726,10 +728,14 @@ impl Runtime {
         let mut action_call = plan.action_call_args.clone();
         action_call.insert("targetId".to_string(), json!(target_id));
         let action_res = self.run_tool(&plan.action_tool_name, &Value::Object(action_call));
+        // An observation's own dispatched=false says nothing about the preceding action.
+        let action_not_dispatched = action_res.get("evidence").and_then(|e| e.get("dispatched"))
+            == Some(&Value::Bool(false));
         if action_res.get("ok") != Some(&json!(true)) {
-            let code = action_res
-                .get("error")
-                .and_then(|e| e.get("code"))
+            let action_error = action_res.get("error");
+            let recoverable = action_not_dispatched
+                && action_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+            let code = action_error.and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("internal_error");
             let mut ev = automation_step_stage_evidence(
@@ -743,12 +749,21 @@ impl Runtime {
                 started_at,
                 code,
                 format!("automation.step {} failed.", plan.action_tool_name),
-                "Inspect actionResult.error and both stage receipts; check recorded dispatch before retrying.",
+                if recoverable {
+                    "Inspect actionResult.error and both stage receipts before retrying."
+                } else {
+                    "Do not repeat this step. Inspect the target and actionResult.error.nextAction before continuing."
+                },
                 ev,
-                true,
+                recoverable,
             );
         }
 
+        let observation_guidance = if action_not_dispatched {
+            "Inspect the failed observation and actionResult.evidence.dispatched before retrying."
+        } else {
+            "Do not repeat this step. Inspect actionResult.evidence.dispatched and the target state. Retry only the failed observation."
+        };
         let mut preview_res: Option<JsonObject> = None;
         if plan.verify_preview {
             let res = self.run_tool("target.preview", &json!({ "targetId": target_id }));
@@ -771,9 +786,9 @@ impl Runtime {
                     started_at,
                     code,
                     "automation.step verify target.preview failed.",
-                    "Inspect previewResult.error and actionResult.evidence.dispatched before retrying. Check the target state if dispatch is confirmed or unknown.",
+                    observation_guidance,
                     ev,
-                    true,
+                    action_not_dispatched,
                 );
             }
             preview_res = Some(res);
@@ -807,9 +822,9 @@ impl Runtime {
                     started_at,
                     code,
                     "automation.step verify screenshot.capture failed.",
-                    "Inspect screenshotResult.error and actionResult.evidence.dispatched before retrying. Check the target state if dispatch is confirmed or unknown.",
+                    observation_guidance,
                     ev,
-                    true,
+                    action_not_dispatched,
                 );
             }
             screenshot_res = Some(res);
@@ -2399,6 +2414,7 @@ mod tests {
         );
         assert_eq!(verify_cap_fail["ok"], json!(false));
         assert_eq!(verify_cap_fail["error"]["code"], json!("target_not_found"));
+        assert_eq!(verify_cap_fail["error"]["recoverable"], true);
         let ev = &verify_cap_fail["evidence"];
         assert_eq!(ev["failedStep"], json!("screenshot.capture"));
         assert_eq!(ev["resolveResult"]["ok"], json!(true));

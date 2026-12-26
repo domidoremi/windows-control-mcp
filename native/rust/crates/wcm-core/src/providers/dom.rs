@@ -858,7 +858,30 @@ fn ws_read_text_message<R: Read, W: Write>(
     ))
 }
 
-fn select_page(env: &RuntimeEnv, query: &JsonObject) -> Result<Value, ProviderError> {
+fn direct_page_info(endpoint: &str) -> Result<Value, ProviderError> {
+    // Ask about the attached target, never a caller-supplied ID on another tab.
+    let reply = ws_cdp_call(endpoint, "Target.getTargetInfo", json!({}))?;
+    let info = &reply["targetInfo"];
+    let field = |key: &str| {
+        info[key].as_str()
+            .filter(|s| !matches!(key, "targetId" | "type") || !s.trim().is_empty())
+            .ok_or_else(|| ProviderError::unavailable("CDP returned incomplete page information."))
+    };
+    Ok(json!({
+        "id": field("targetId")?,
+        "type": field("type")?,
+        "url": field("url")?,
+        "title": field("title")?,
+        "webSocketDebuggerUrl": endpoint
+    }))
+}
+
+fn select_page(
+    env: &RuntimeEnv,
+    page_id: &str,
+    page_url: &str,
+    page_title: &str,
+) -> Result<Value, ProviderError> {
     let Some(endpoint) = cdp_endpoint(env) else {
         let mut ev = json_err(
             "provider_unavailable",
@@ -871,22 +894,29 @@ fn select_page(env: &RuntimeEnv, query: &JsonObject) -> Result<Value, ProviderEr
             ev,
         ));
     };
-    if endpoint.starts_with("ws://") {
-        return Ok(json!({
-            "id": "direct",
-            "url": endpoint,
-            "title": "CDP Direct",
-            "webSocketDebuggerUrl": endpoint
-        }));
-    }
-    let list_url = format!("{}/json/list", endpoint.trim_end_matches('/'));
-    let pages = http_get_json(&list_url)?;
+    let pages = if endpoint.starts_with("ws://") {
+        // Unfiltered direct connections also work with Runtime-only providers.
+        if page_id.is_empty() && page_url.is_empty() && page_title.is_empty() {
+            return Ok(json!({
+                "id": "direct",
+                "url": endpoint,
+                "title": "CDP Direct",
+                "webSocketDebuggerUrl": endpoint
+            }));
+        }
+        let page = direct_page_info(&endpoint).map_err(|mut err| {
+            if err.code == "provider_unavailable" {
+                err.payload.insert("degradedReason".into(), json!("dom_page_info_unavailable"));
+            }
+            err
+        })?;
+        Value::Array(vec![page])
+    } else {
+        http_get_json(&format!("{}/json/list", endpoint.trim_end_matches('/')))?
+    };
     let arr = pages
         .as_array()
         .ok_or_else(|| ProviderError::unavailable("CDP /json/list did not return an array"))?;
-    let page_id = query.get("pageId").and_then(Value::as_str).unwrap_or("");
-    let page_url = query.get("pageUrl").and_then(Value::as_str).unwrap_or("");
-    let page_title = query.get("pageTitle").and_then(Value::as_str).unwrap_or("");
 
     for page in arr {
         if page.get("type").and_then(Value::as_str) != Some("page") {
@@ -1020,9 +1050,9 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
     let selector = dom_query_optional_string(query, "selector")?;
     let text = dom_query_optional_string(query, "text")?;
     let role = dom_query_optional_string(query, "role")?;
-    let _page_id = dom_query_optional_string(query, "pageId")?;
-    let _page_url = dom_query_optional_string(query, "pageUrl")?;
-    let _page_title = dom_query_optional_string(query, "pageTitle")?;
+    let page_id = dom_query_optional_string(query, "pageId")?;
+    let page_url = dom_query_optional_string(query, "pageUrl")?;
+    let page_title = dom_query_optional_string(query, "pageTitle")?;
     if selector.trim().is_empty() && text.trim().is_empty() && role.trim().is_empty() {
         return Err(dom_find_validation_error(
             "$",
@@ -1030,7 +1060,7 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
             "dom.find requires selector, text, or role.",
         ));
     }
-    let page = select_page(env, query)?;
+    let page = select_page(env, page_id, page_url, page_title)?;
     let ws_url = page
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
@@ -1667,7 +1697,7 @@ fn dom_input_dispatch_inner(
     focus: &mut JsonObject,
     input_evidence: &mut JsonObject,
 ) -> Result<JsonObject, ProviderError> {
-    let plan = DomInputPlan::parse(target, action, args)?;
+    let plan = DomInputPlan::parse(action, args)?;
     match &plan {
         DomInputPlan::Mouse { button, .. } => {
             input_evidence.insert("button".to_string(), json!(button));
@@ -1694,16 +1724,17 @@ fn dom_input_dispatch_inner(
             button,
             op,
         } => {
-            dispatch_cdp_mouse_action(ws_url, point, button, op, dispatch, input_evidence)?;
+            dispatch_cdp_mouse_action(ws_url, target, point, button, op, dispatch, input_evidence)?;
         }
-        DomInputPlan::Hover { point: (cx, cy) } => {
+        DomInputPlan::Hover { point } => {
+            let (cx, cy) = checked_dom_point(ws_url, target, point, "before_input", input_evidence)?;
             send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": cx, "y": cy }),
             )?;
         }
         DomInputPlan::Scroll {
-            point: (cx, cy),
+            point,
             dx,
             dy,
         } => {
@@ -1711,6 +1742,7 @@ fn dom_input_dispatch_inner(
                 out.insert("noOp".to_string(), json!(true));
                 out.insert("noOpReason".to_string(), json!("zero_scroll_delta"));
             } else {
+                let (cx, cy) = checked_dom_point(ws_url, target, point, "before_input", input_evidence)?;
                 let cdp_dy = (-i64::from(dy)) as f64;
                 send(
                     "Input.dispatchMouseEvent",
@@ -1761,15 +1793,15 @@ enum DomMouseOperation {
 
 enum DomInputPlan {
     Mouse {
-        point: (f64, f64),
+        point: Option<(f64, f64)>,
         button: &'static str,
         op: DomMouseOperation,
     },
     Hover {
-        point: (f64, f64),
+        point: Option<(f64, f64)>,
     },
     Scroll {
-        point: (f64, f64),
+        point: Option<(f64, f64)>,
         dx: i32,
         dy: i32,
     },
@@ -1786,25 +1818,25 @@ enum DomInputPlan {
 }
 
 impl DomInputPlan {
-    fn parse(target: &JsonObject, action: &str, args: &JsonObject) -> Result<Self, ProviderError> {
+    fn parse(action: &str, args: &JsonObject) -> Result<Self, ProviderError> {
         let button = parse_dom_button(action, args)?;
         match action {
             "click" | "rightClick" | "doubleClick" => Ok(Self::Mouse {
-                point: extract_dom_point(target, args)?,
+                point: explicit_dom_point(args)?,
                 button,
                 op: DomMouseOperation::Click {
                     double: action == "doubleClick",
                 },
             }),
             "longPress" => Ok(Self::Mouse {
-                point: extract_dom_point(target, args)?,
+                point: explicit_dom_point(args)?,
                 button,
                 op: DomMouseOperation::LongPress {
                     duration_ms: dom_integer_arg(args, "durationMs", 500, 0..=10_000)? as u64,
                 },
             }),
             "drag" => {
-                let point = extract_dom_point(target, args)?;
+                let point = explicit_dom_point(args)?;
                 let to_x = dom_required_i32_coord(
                     args,
                     "toX",
@@ -1828,10 +1860,10 @@ impl DomInputPlan {
                 })
             }
             "hover" => Ok(Self::Hover {
-                point: extract_dom_point(target, args)?,
+                point: explicit_dom_point(args)?,
             }),
             "scroll" => Ok(Self::Scroll {
-                point: extract_dom_point(target, args)?,
+                point: explicit_dom_point(args)?,
                 dx: dom_integer_arg(
                     args,
                     "deltaX",
@@ -1998,12 +2030,14 @@ struct CdpMouseRelease {
 /// Cleanup releases this action's button only, without repairing the original error.
 fn dispatch_cdp_mouse_action(
     ws_url: &str,
-    (cx, cy): (f64, f64),
+    target: &JsonObject,
+    point: Option<(f64, f64)>,
     button: &str,
     op: DomMouseOperation,
     dispatch: &mut DispatchProgress,
     cleanup: &mut JsonObject,
 ) -> Result<(), ProviderError> {
+    let (cx, cy) = checked_dom_point(ws_url, target, point, "before_input", cleanup)?;
     let button_mask = match button {
         "right" => 2,
         "middle" => 4,
@@ -2055,6 +2089,9 @@ fn dispatch_cdp_mouse_action(
                 _ => 1,
             };
             for count in 1..=click_count {
+                // Hover or the first click can replace the element under the pointer.
+                let phase = if count == 1 { "before_press" } else { "before_second_press" };
+                checked_dom_point(ws_url, target, point, phase, cleanup)?;
                 send("mousePressed", cx, cy, count)?;
                 let (to_x, to_y) = match op {
                     DomMouseOperation::Drag {
@@ -2219,22 +2256,72 @@ fn dispatch_cdp_keyboard_keys(
     result
 }
 
-fn extract_dom_point(target: &JsonObject, args: &JsonObject) -> Result<(f64, f64), ProviderError> {
+fn explicit_dom_point(args: &JsonObject) -> Result<Option<(f64, f64)>, ProviderError> {
     if args.contains_key("x") || args.contains_key("y") {
         let message =
             "DOM input pointer action requires integer x and y within i32 bounds when coordinates are provided.";
         let x = dom_required_i32_coord(args, "x", message)?;
         let y = dom_required_i32_coord(args, "y", message)?;
-        return Ok((f64::from(x), f64::from(y)));
+        return Ok(Some((f64::from(x), f64::from(y))));
     }
-    if let Some(bounds) = target.get("bounds").and_then(Value::as_object) {
-        let left = bounds.get("left").and_then(Value::as_f64).unwrap_or(0.0);
-        let top = bounds.get("top").and_then(Value::as_f64).unwrap_or(0.0);
-        let w = bounds.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-        let h = bounds.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-        return Ok((left + w / 2.0, top + h / 2.0));
+    Ok(None)
+}
+
+fn dom_bounds_center(target: &JsonObject) -> Option<(f64, f64)> {
+    let bounds = target.get("bounds")?.as_object()?;
+    let axis = |start: &str, size: &str| {
+        let length = bounds.get(size)?.as_f64()?;
+        let coord = bounds.get(start)?.as_f64()? + length / 2.0;
+        (length > 0.0 && (0.0..=f64::from(i32::MAX)).contains(&coord)).then_some(coord)
+    };
+    Some((axis("left", "width")?, axis("top", "height")?))
+}
+
+// Read-only probes never count as attempted or acknowledged input primitives.
+fn checked_dom_point(
+    ws_url: &str,
+    target: &JsonObject,
+    explicit: Option<(f64, f64)>,
+    phase: &str,
+    evidence: &mut JsonObject,
+) -> Result<(f64, f64), ProviderError> {
+    if let Some(point) = explicit {
+        return Ok(point);
     }
-    Ok((0.0, 0.0))
+    let (x, y) = dom_bounds_center(target).ok_or_else(|| {
+        let mut payload = JsonObject::new();
+        payload.insert("degradedReason".into(), json!("dom_bounds_unavailable"));
+        ProviderError::new("stale_target", "DOM target has no usable viewport center.", payload)
+    })?;
+    let field = |key: &str| target.get(key).and_then(Value::as_str).unwrap_or("");
+    let (selector, text, role) = (field("selector"), field("text"), field("role"));
+    if selector.is_empty() && text.is_empty() && role.is_empty() {
+        return Err(ProviderError::new("stale_target", "DOM target query is missing.", JsonObject::new()));
+    }
+    let preamble = dom_match_js_preamble(selector, text, role, "el");
+    let expression = format!(r#"(() => {{
+{preamble}
+  if (!el || !el.isConnected) return false;
+  const rect = el.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return false;
+  const hit = document.elementFromPoint({x}, {y});
+  return hit !== null && el.contains(hit);
+}})()"#);
+    evidence.insert("domHitTestPhase".into(), json!(phase));
+    evidence.insert("domHitTestMatched".into(), Value::Null);
+    let res = ws_cdp_call(ws_url, "Runtime.evaluate", json!({
+        "expression": expression, "returnByValue": true
+    }))?;
+    let matched = res.pointer("/result/value").and_then(Value::as_bool)
+        .filter(|_| res.get("exceptionDetails").is_none())
+        .ok_or_else(|| ProviderError::unavailable("DOM hit test did not return a boolean."))?;
+    evidence.insert("domHitTestMatched".into(), json!(matched));
+    if !matched {
+        return Err(ProviderError::new(
+            "stale_target", "DOM viewport point no longer hits the resolved target.", JsonObject::new(),
+        ));
+    }
+    Ok((x, y))
 }
 
 struct CdpKeySpec {
@@ -2844,7 +2931,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let target = json!({ "wsUrl": format!("ws://{address}/page/fixture") }).as_object().cloned().unwrap();
-        let err = dom_input_dispatch(&target, "hover", &JsonObject::new()).unwrap_err();
+        let err = dom_input_dispatch(&target, "hover", json!({"x":0,"y":0}).as_object().unwrap()).unwrap_err();
         assert_eq!(err.payload["cdpRequestWriteAttempted"], json!(false));
         assert_eq!(err.payload["dispatched"], json!(false));
         assert_eq!(err.payload["partialDispatchPossible"], json!(false));
@@ -3553,6 +3640,96 @@ mod tests {
     }
 
     #[test]
+    fn cdp_implicit_pointer_never_uses_missing_or_empty_geometry_as_the_origin() {
+        for bounds in [
+            Value::Null,
+            json!({"left":0,"top":0,"width":0,"height":0}),
+            json!({"left":10,"top":20,"width":15,"height":-1}),
+            json!({"top":0,"width":2,"height":3}),
+            json!({"left":0,"top":"0","width":2,"height":3}),
+        ] {
+            let mut mock = MockCdp::start(vec![Some(json!({}))]);
+            if !bounds.is_null() {
+                mock.target.insert("bounds".into(), bounds);
+            }
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("fixture", mock.target.clone());
+            for action in ["click", "doubleClick", "rightClick", "longPress", "drag", "hover", "scroll"] {
+                let mut args = json!({"targetId":"fixture", "action":action});
+                if action == "drag" {
+                    args["toX"] = json!(10);
+                    args["toY"] = json!(12);
+                }
+                let result = runtime.run_tool("action.interact", &args);
+                assert_eq!(result["error"]["code"], "stale_target", "{action}");
+                let ev = &result["evidence"];
+                assert_eq!(ev["degradedReason"], "dom_bounds_unavailable");
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["fallbackAttempted"], false);
+            }
+            assert!(mock.finish().is_empty());
+        }
+        // Explicit viewport origin remains an intentional coordinate, not a fallback.
+        let mock = MockCdp::start(vec![Some(json!({}))]);
+        let result = dom_input_dispatch(&mock.target, "hover", json!({"x":0,"y":0}).as_object().unwrap());
+        assert_eq!(result.unwrap()["dispatched"], true);
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["params"]["x"], 0.0);
+        assert_eq!(requests[0]["params"]["y"], 0.0);
+    }
+
+    #[test]
+    fn cdp_implicit_pointer_requires_a_live_hit_before_moving_and_before_each_press() {
+        let hit = Some(json!({"result":{"value":true}}));
+        let miss = Some(json!({"result":{"value":false}}));
+        let ack = Some(json!({}));
+        for (action, replies, attempts, phase, matched, ok) in [
+            ("hover", vec![miss.clone()], 0, "before_input", json!(false), false),
+            ("scroll", vec![None], 0, "before_input", Value::Null, false),
+            ("click", vec![Some(json!({"result":{"value":1}}))], 0, "before_input", Value::Null, false),
+            ("click", vec![Some(json!({"exceptionDetails":{}, "result":{"value":true}}))], 0, "before_input", Value::Null, false),
+            ("click", vec![hit.clone(), ack.clone(), miss.clone()], 1, "before_press", json!(false), false),
+            ("doubleClick", vec![hit.clone(), ack.clone(), hit.clone(), ack.clone(), ack.clone(), miss], 3, "before_second_press", json!(false), false),
+            ("click", vec![hit.clone(), ack.clone(), hit.clone(), ack.clone(), ack.clone()], 3, "before_press", json!(true), true),
+            ("scroll", vec![hit, ack], 1, "before_input", json!(true), true),
+        ] {
+            let mut mock = MockCdp::start(replies);
+            mock.target.insert("bounds".into(), json!({"left":10,"top":5,"width":21,"height":14}));
+            let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
+            runtime.set_target("fixture", mock.target.clone());
+            let result = runtime.run_tool("action.interact", &json!({"targetId":"fixture","action":action}));
+            let requests = mock.finish();
+            let ev = &result["evidence"];
+            assert_eq!(result["ok"], ok, "{action}/{phase}: {result:?}");
+            assert_eq!(requests[0]["method"], "Runtime.evaluate");
+            assert_eq!(ev["domHitTestPhase"], phase);
+            assert_eq!(ev.get("domHitTestMatched"), Some(&matched));
+            assert_eq!(ev["dispatchPrimitiveAttempts"], attempts);
+            assert_eq!(ev["dispatchPrimitiveAcknowledgements"], attempts);
+            assert_eq!(ev["partialDispatchPossible"], !ok && attempts > 0);
+            assert_eq!(ev["verified"], false);
+            let events: Vec<_> = requests.iter().filter(|r| r["method"] == "Input.dispatchMouseEvent").collect();
+            assert_eq!(events.len(), attempts);
+            for event in events {
+                assert_eq!(event["params"]["x"], 20.5);
+                assert_eq!(event["params"]["y"], 12.0);
+            }
+            if ok {
+                assert_eq!(ev["dispatched"], true);
+            } else if attempts == 0 {
+                assert_eq!(ev["dispatched"], false);
+                assert!(!result["error"]["nextAction"].as_str().unwrap().contains("no CDP command"));
+            } else {
+                assert_eq!(ev.get("dispatched"), Some(&Value::Null));
+                assert_eq!(ev["pendingReleaseCount"], 0);
+                assert_eq!(result["error"]["recoverable"], false);
+            }
+        }
+    }
+
+    #[test]
     fn cdp_input_tracks_complete_and_partial_sequences_without_outcome_claims() {
         for complete in [true, false] {
             let responses = if complete {
@@ -3561,7 +3738,7 @@ mod tests {
                 vec![Some(json!({})), None]
             };
             let mock = MockCdp::start(responses);
-            let result = dom_input_dispatch(&mock.target, "click", &JsonObject::new());
+            let result = dom_input_dispatch(&mock.target, "click", json!({"x":0,"y":0}).as_object().unwrap());
             let requests = mock.finish();
             assert_eq!(requests[0]["params"]["type"], json!("mouseMoved"));
             assert_eq!(requests[1]["params"]["type"], json!("mousePressed"));
@@ -3635,7 +3812,7 @@ mod tests {
             }
         }
         let mock = MockCdp::start(vec![Some(json!({})); 3]);
-        let payload = dom_input_dispatch(&mock.target, "rightClick", &JsonObject::new()).unwrap();
+        let payload = dom_input_dispatch(&mock.target, "rightClick", json!({"x":0,"y":0}).as_object().unwrap()).unwrap();
         let requests = mock.finish();
         assert_eq!(requests[1]["params"]["button"], json!("right"));
         assert_eq!(requests[1]["params"]["buttons"], json!(2));
@@ -3771,7 +3948,7 @@ mod tests {
     #[test]
     fn cdp_pointer_pre_write_failure_does_not_release_unattempted_button() {
         let mock = MockCdp::start(vec![Some(json!({}))]);
-        let result = dom_input_dispatch(&mock.target, "click", &JsonObject::new());
+        let result = dom_input_dispatch(&mock.target, "click", json!({"x":0,"y":0}).as_object().unwrap());
         let requests = mock.finish();
         let error = result.unwrap_err();
         assert_eq!(requests.len(), 1, "{requests:?}");
@@ -3814,7 +3991,7 @@ mod tests {
         let runtime = crate::runtime::Runtime::new(RuntimeEnv::new());
         runtime.set_target("wheel", mock.target.clone());
         let result = runtime.run_tool("action.interact", &json!({
-            "targetId": "wheel", "action": "scroll", "deltaX": -15, "deltaY": 120,
+            "targetId": "wheel", "action": "scroll", "x":0, "y":0, "deltaX": -15, "deltaY": 120,
         }));
         let requests = mock.finish();
         assert_eq!(requests.len(), 1);
@@ -3833,6 +4010,7 @@ mod tests {
         assert!(ev.get("cursorPreserved").is_some());
         assert_eq!(ev["deltaX"], -15);
         assert_eq!(ev["deltaY"], 120);
+        assert_eq!(result["error"]["recoverable"], false);
     }
 
     #[test]
@@ -5083,6 +5261,133 @@ mod tests {
         }
     }
 
+    fn direct_page_runtime(mock: &MockCdp) -> crate::runtime::Runtime {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), mock.target["wsUrl"].as_str().unwrap().into());
+        crate::runtime::Runtime::new(env)
+    }
+
+    #[test]
+    fn dom_script_failure_guidance_follows_dispatch_through_automation() {
+        let hit = json!({"result":{"value":{"tagName":"BUTTON"}}});
+        let rejected = json!({"result":{"value":{"ok":false, "reason":"stale_target", "dispatched":false}}});
+        let exception = json!({"exceptionDetails":{"text":"fixture after click"}});
+        for (response, recoverable) in [(Some(rejected), true), (Some(exception), false), (None, false)] {
+            let mock = MockCdp::start(vec![Some(hit.clone()), response]);
+            let result = direct_page_runtime(&mock).run_tool("automation.step", &json!({
+                "resolve":{"kind":"dom", "query":{"selector":"#fixture"}},
+                "action":{"type":"click"}, "verify":{"screenshot":true}
+            }));
+            assert_eq!(mock.finish().len(), 2);
+            let view = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(view["evidence"]["failedStep"], "action.click");
+            let action = &view["evidence"]["actionResult"];
+            assert_eq!(action["evidence"].get("dispatched"), Some(&json!(recoverable.then_some(false))));
+            assert_eq!(action["evidence"]["partialDispatchPossible"], !recoverable);
+            for error in [&action["error"], &view["error"]] {
+                assert_eq!(error["recoverable"], recoverable);
+                assert_eq!(error["nextAction"].as_str().unwrap().contains("Do not repeat"), !recoverable);
+            }
+        }
+    }
+
+    #[test]
+    fn automation_failed_observation_after_dom_click_does_not_suggest_repeating_it() {
+        let mock = MockCdp::start(vec![
+            Some(json!({"result":{"value":{"tagName":"BUTTON"}}})),
+            Some(json!({"result":{"value":{"ok":true, "dispatched":true}}})),
+            None,
+        ]);
+        let result = direct_page_runtime(&mock).run_tool("automation.step", &json!({
+            "resolve":{"kind":"dom", "query":{"selector":"#fixture"}},
+            "action":{"type":"click"}, "verify":{"preview":true, "screenshot":true}
+        }));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2]["method"], "Page.captureScreenshot");
+        assert_eq!(result["evidence"]["failedStep"], "screenshot.capture");
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], true);
+        assert_eq!(result["evidence"]["previewResult"]["evidence"]["dispatched"], false);
+        assert_eq!(result["error"]["recoverable"], false);
+        assert!(result["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
+    }
+
+    #[test]
+    fn dom_find_direct_page_filters_match_before_querying_the_element() {
+        let page = json!({"targetInfo": {
+            "type":"page", "targetId":"ABC", "url":"about:blank", "title":"Demo Alpha"
+        }});
+        let hit = json!({"result":{"value":{"tagName":"BUTTON"}}});
+        let query = json!({"selector":"#test", "pageId":"ABC", "pageUrl":"out:bl", "pageTitle":"Alpha"});
+        for (field, value) in [("pageId", "AB"), ("pageUrl", "Blank"), ("pageTitle", "alpha")] {
+            let mut wrong = query.clone();
+            wrong[field] = json!(value);
+            let mock = MockCdp::start(vec![Some(page.clone()), Some(hit.clone())]);
+            let result = direct_page_runtime(&mock).run_tool("dom.find", &wrong);
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1, "{field}");
+            assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+            assert_eq!(requests[0]["params"], json!({}));
+            assert_eq!(result["error"]["code"], "target_not_found");
+            assert_eq!(result["evidence"]["degradedReason"], "dom_page_not_found");
+            for key in ["domPageMatched", "domEvaluateAttempted", "observationCompleted", "dispatched"] {
+                assert_eq!(result["evidence"][key], false, "{field} {key}");
+            }
+            assert_eq!(result["ok"], false);
+            assert!(!result.contains_key("data"));
+        }
+        let mock = MockCdp::start(vec![Some(page), Some(hit)]);
+        let runtime = direct_page_runtime(&mock);
+        let result = runtime.run_tool("target.resolve", &json!({"kind":"dom", "query":query}));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+        assert_eq!(requests[1]["method"], "Runtime.evaluate");
+        assert_eq!(result["ok"], true);
+        let target = runtime.get_target(result["data"]["targetId"].as_str().unwrap()).unwrap();
+        assert_eq!(target["pageId"], "ABC");
+        assert_eq!(target["pageUrl"], "about:blank");
+        assert_eq!(target["pageTitle"], "Demo Alpha");
+    }
+
+    #[test]
+    fn dom_find_direct_page_unavailable_is_not_a_completed_miss_or_a_fallback() {
+        let page = json!({"type":"page", "targetId":"a", "url":"about:blank", "title":"Title"});
+        let mut replies = vec![None, Some(json!({})), Some(json!({"targetInfo":null}))];
+        for (field, value) in [("targetId", json!("")), ("title", json!(3)), ("url", Value::Null), ("type", json!(false))] {
+            let mut invalid = page.clone();
+            invalid[field] = value;
+            replies.push(Some(json!({"targetInfo":invalid})));
+        }
+        for reply in replies {
+            let disconnected = reply.is_none();
+            let mock = MockCdp::start(vec![reply, Some(json!({"result":{"value":{}}}))]);
+            let result = direct_page_runtime(&mock).run_tool("target.resolve", &json!({
+                "kind":"dom", "query":{"selector":"#test", "pageTitle":"Title"}
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            let ev = &result["evidence"];
+            assert_eq!(ev["degradedReason"], "dom_page_info_unavailable");
+            assert_eq!(ev["domEvaluateAttempted"], false);
+            assert_eq!(ev["observationCompleted"], false);
+            assert_eq!(ev["dispatched"], false);
+            if disconnected {
+                assert_eq!(ev["cdpRequestWriteAttempted"], true);
+            }
+        }
+        let mut worker = page;
+        worker["type"] = json!("worker");
+        let mock = MockCdp::start(vec![Some(json!({"targetInfo":worker}))]);
+        let result = direct_page_runtime(&mock).run_tool("dom.find", &json!({"selector":"#test", "pageId":"a"}));
+        assert_eq!(result["error"]["code"], "target_not_found");
+        assert_eq!(result["evidence"]["domEvaluateAttempted"], false);
+        assert_eq!(mock.finish().len(), 1);
+    }
+
     #[test]
     fn dom_find_validates_before_network_and_separates_script_exception_from_not_found() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -5429,11 +5734,13 @@ mod tests {
         assert_eq!(wheel["deltaY"], json!(120));
         assert_eq!(wheel["verified"], json!(false));
 
-        for (args, dx, dy) in [
+        for (mut args, dx, dy) in [
             (json!({"deltaX":-15.0}), -15., 0.), (json!({}), 0., 120.),
             (json!({"deltaX":40000, "deltaY":-40000}), 40000., 40000.),
         ] {
             let mock = MockCdp::start(vec![Some(json!({}))]);
+            args["x"] = json!(0);
+            args["y"] = json!(0);
             let wheel = dom_input_dispatch(&mock.target, "scroll", args.as_object().unwrap()).unwrap();
             let requests = mock.finish();
             assert_eq!(requests.len(), 1);

@@ -7,6 +7,26 @@ fn run(sessions: &IsolationSessions, value: Value) -> Result<JsonObject, Provide
     sessions.execute(value.as_object().unwrap())
 }
 
+impl IsolationSessions {
+    // Exercise the real submit/receive path without creating a desktop or starting a worker.
+    pub(crate) fn drop_then_expire_for_test() -> Self {
+        let (sender, receive) = mpsc::sync_channel::<Envelope>(1);
+        let manager_thread = thread::spawn(move || {
+            let first = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+            drop(first.reply);
+            let next = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+            let result = Registry::default().handle(next.request, &next.request_id, Instant::now());
+            next.reply.send(result).unwrap();
+        });
+        Self {
+            manager: Mutex::new(Some(Manager {
+                sender, shutdown: Arc::new(AtomicBool::new(false)), thread: Some(manager_thread),
+            })),
+            worker_executable: None,
+        }
+    }
+}
+
 fn run_queued(
     registry: &mut Registry, request: Request, request_id: &str, deadline: Instant,
 ) -> Result<JsonObject, ProviderError> {

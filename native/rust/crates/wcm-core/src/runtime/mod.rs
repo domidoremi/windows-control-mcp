@@ -579,7 +579,10 @@ impl Runtime {
             "boundsChanged",
             "pointerMoved",
             "pointerClicked",
+            "pointerWindowMatched",
+            "pointerWindowCheckPhase",
             "keyboardInput",
+            "keyboardForegroundMatched",
             "route",
             "verified",
             "inputEventsRequested",
@@ -607,10 +610,23 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut ev = err.payload.clone();
-        let input_may_have_taken_effect = matches!(
-            ev.get("route").and_then(Value::as_str),
-            Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos")
-        ) && ev.get("dispatched") != Some(&Value::Bool(false));
+        let replay_warning = if tool.name == "isolation.session" {
+            isolation_tools::replay_warning(&ev)
+        } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
+            None
+        } else {
+            match ev.get("route").and_then(Value::as_str) {
+                Some("dom-script" | "uia-semantic") =>
+                    Some("Do not repeat the action. Inspect the current control state and any application changes before continuing."),
+                Some("win32-bg-message") =>
+                    Some("Do not repeat the input. Messages may already be queued. Check the target and pendingReleaseCount before continuing."),
+                Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input") =>
+                    Some("Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."),
+                _ => None,
+            }
+        };
+        let window_unconfirmed = ["keyboardForegroundMatched", "pointerWindowMatched"].iter()
+            .any(|key| ev.get(*key).is_some_and(|matched| matched != &Value::Bool(true)));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -620,13 +636,9 @@ impl Runtime {
             started_at,
             &err.code,
             err.message.clone(),
-            if input_may_have_taken_effect {
-                "Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."
-            } else {
-                next_action
-            },
+            replay_warning.unwrap_or(next_action),
             ev,
-            !input_may_have_taken_effect,
+            replay_warning.is_none() && !window_unconfirmed,
         )
     }
 
@@ -1212,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn intrusive_input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
+    fn input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, route, dispatched, recoverable) in [
             ("input.key", "win32-intrusive-sendinput", Value::Null, false),
@@ -1220,6 +1232,11 @@ mod tests {
             ("pointer.click", "win32-intrusive-sendinput", json!(true), false),
             ("pointer.move", "win32-intrusive-setcursorpos", json!(true), false),
             ("action.interact", "win32-intrusive-sendinput", Value::Null, false),
+            ("action.interact", "win32-bg-message", json!(false), true),
+            ("action.interact", "win32-bg-message", Value::Null, false),
+            ("action.click", "win32-bg-message", json!(true), false),
+            ("action.select", "uia-semantic", Value::Null, false),
+            ("action.setValue", "dom-script", Value::Null, false),
         ] {
             let tool = tool_by_name(name).unwrap();
             let payload = json!({"route":route, "dispatched":dispatched, "verified":false});
@@ -1235,11 +1252,51 @@ mod tests {
             "route":"win32-intrusive-sendinput", "dispatched":true, "verified":false,
             "dispatchStage":"acknowledged", "dispatchPrimitiveAttempts":1,
             "dispatchPrimitiveAcknowledgements":1, "partialDispatchPossible":false,
-            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true
+            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true,
+            "keyboardForegroundMatched":true, "windowHandleHash":"fixture"
         });
         let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
         for (key, value) in receipt.as_object().unwrap() {
             assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for matched in [Value::Null, json!(false)] {
+            let payload = json!({"route":"win32-intrusive-sendinput", "dispatched":false, "keyboardForegroundMatched":matched});
+            let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+            let tool = tool_by_name("action.interact").unwrap();
+            let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Check the foreground window.");
+            assert_eq!(response["error"]["recoverable"], false);
+            assert_eq!(response["evidence"].get("keyboardForegroundMatched"), Some(&matched));
+        }
+    }
+
+    #[test]
+    fn intrusive_click_receipts_keep_the_window_check_and_block_blind_retries() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        let tool = tool_by_name("action.interact").unwrap();
+        let clicked = json!({
+            "windowHandleHash":"fixture", "pointerWindowMatched":true,
+            "pointerWindowCheckPhase":"before_click", "pointerClicked":true, "verified":false
+        });
+        let evidence = rt.intrusive_action_evidence(clicked.as_object().unwrap());
+        for (key, value) in clicked.as_object().unwrap() {
+            assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for (phase, dispatched) in [("before_move", json!(false)), ("before_click", Value::Null)] {
+            for matched in [json!(false), Value::Null] {
+                let payload = json!({
+                    "route":"win32-intrusive-sendinput", "pointerWindowMatched":matched,
+                    "pointerWindowCheckPhase":phase, "dispatched":dispatched, "pointerClicked":false
+                });
+                let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+                let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Inspect the screen point.");
+                let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+                assert_eq!(response["error"]["recoverable"], false);
+                let ev = &response["evidence"];
+                assert_eq!(ev.get("pointerWindowMatched"), Some(&matched));
+                assert_eq!(ev["pointerWindowCheckPhase"], phase);
+                assert_eq!(ev.get("dispatched"), Some(&dispatched));
+                assert_eq!(ev["pointerClicked"], false);
+            }
         }
     }
 

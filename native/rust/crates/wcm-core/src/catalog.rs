@@ -89,7 +89,7 @@ fn bounds_schema() -> Value {
 fn resolve_window_hash_schema() -> Value {
     json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
-        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. For DOM, omit both and select a page using query.pageId, query.pageUrl or query.pageTitle. Conflicts stop planning and resolution before provider lookup."
+        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. Conflicts stop planning and resolution before provider lookup. For DOM, omit both and select a page using query.pageId (exact), query.pageUrl or query.pageTitle (case-sensitive substrings). All non-empty filters must match, including on a direct page WebSocket."
     })
 }
 
@@ -369,7 +369,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Check actionResult.evidence.dispatched before retrying after an observation failure. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
@@ -566,9 +566,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": {
                         "type": "string",
-                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
+                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText and pressKey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. For intrusive click, the supplied or target-bound hash must match the top-level window at the screen point before movement and before button input. Inspect pointerWindowMatched and pointerWindowCheckPhase. A match does not verify the recipient or outcome. No automatic activation or fallback."
                     },
-                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming." },
+                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming. Intrusive typeText and pressKey reject targetId because system keyboard input cannot address a specific element." },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "toX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
@@ -577,7 +577,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["screen", "client"],
                         "default": "screen",
-                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP explicit x and y are viewport coordinates, not checked against the element. Otherwise the cached center must hit the current DOM query match or a descendant before input and before each press. Inspect domHitTestMatched and domHitTestPhase. A match does not verify the action. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
                     },
                     "button": {
                         "type": "string",
@@ -708,7 +708,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"),
             input_schema: object_schema(json!({
-                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations. Check workerExitObserved separately from workerRequestThreadReleased and workerStderrThreadReleased. workerIoReleased does not rule out workerRequestThreadPanicked or workerStderrThreadPanicked. A panic status is null until the thread has been joined." },
+                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "Missing replies, confirmed or possible dispatch, or an applied wake on failure return recoverable=false. Do not replay automatically. Match requestId to lastOperation or expiredRequestReceipts; requestExpiredBeforeExecution=true confirms no execution. After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations. Check workerExitObserved separately from workerRequestThreadReleased and workerStderrThreadReleased. workerIoReleased does not rule out workerRequestThreadPanicked or workerStderrThreadPanicked. A panic status is null until the thread has been joined." },
                 "sessionId": { "type": "string" },
                 "windowHandleHash": { "type": "string", "description": "Owned window hash returned by this session's inspect; not imported into ordinary desktop tools." },
                 "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 60000 },
@@ -1017,9 +1017,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "role": { "type": "string" },
-                    "pageId": { "type": "string" },
-                    "pageUrl": { "type": "string" },
-                    "pageTitle": { "type": "string" }
+                    "pageId": { "type": "string", "description": "Exact CDP page ID. All non-empty page filters must match. A direct WebSocket checks only its attached page using Target.getTargetInfo." },
+                    "pageUrl": { "type": "string", "description": "Case-sensitive substring of the page URL, not the WebSocket endpoint." },
+                    "pageTitle": { "type": "string", "description": "Case-sensitive substring of the page title." }
                 }),
                 &[],
             ),
