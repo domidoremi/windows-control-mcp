@@ -100,6 +100,7 @@ pub struct CompletedIdempotencyRecord {
 enum CachedPlan {
     Completed(CompletedIdempotencyRecord),
     FailedAfterExec { plan_id: String, prior_failure: JsonObject },
+    FailedWorkflow { plan_id: String, prior_failure: JsonObject },
 }
 
 impl CachedPlan {
@@ -107,6 +108,7 @@ impl CachedPlan {
         match self {
             Self::Completed(record) => &record.plan_id,
             Self::FailedAfterExec { plan_id, .. } => plan_id,
+            Self::FailedWorkflow { plan_id, .. } => plan_id,
         }
     }
 }
@@ -228,7 +230,7 @@ impl Runtime {
         let guard = self.state.read().ok()?;
         match guard.cached_plans.get(replay_key)? {
             CachedPlan::Completed(record) => Some(record.clone()),
-            CachedPlan::FailedAfterExec { .. } => None,
+            CachedPlan::FailedAfterExec { .. } | CachedPlan::FailedWorkflow { .. } => None,
         }
     }
 
