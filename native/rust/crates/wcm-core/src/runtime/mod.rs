@@ -577,6 +577,8 @@ impl Runtime {
             "boundsChanged",
             "pointerMoved",
             "pointerClicked",
+            "pointerWindowMatched",
+            "pointerWindowCheckPhase",
             "keyboardInput",
             "keyboardForegroundMatched",
             "route",
@@ -610,8 +612,8 @@ impl Runtime {
             ev.get("route").and_then(Value::as_str),
             Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input")
         ) && ev.get("dispatched") != Some(&Value::Bool(false));
-        let foreground_unconfirmed = ev.get("keyboardForegroundMatched")
-            .is_some_and(|matched| matched != &Value::Bool(true));
+        let window_unconfirmed = ["keyboardForegroundMatched", "pointerWindowMatched"].iter()
+            .any(|key| ev.get(*key).is_some_and(|matched| matched != &Value::Bool(true)));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -627,7 +629,7 @@ impl Runtime {
                 next_action
             },
             ev,
-            !input_may_have_taken_effect && !foreground_unconfirmed,
+            !input_may_have_taken_effect && !window_unconfirmed,
         )
     }
 
@@ -1250,6 +1252,37 @@ mod tests {
             let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Check the foreground window.");
             assert_eq!(response["error"]["recoverable"], false);
             assert_eq!(response["evidence"].get("keyboardForegroundMatched"), Some(&matched));
+        }
+    }
+
+    #[test]
+    fn intrusive_click_receipts_keep_the_window_check_and_block_blind_retries() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        let tool = tool_by_name("action.interact").unwrap();
+        let clicked = json!({
+            "windowHandleHash":"fixture", "pointerWindowMatched":true,
+            "pointerWindowCheckPhase":"before_click", "pointerClicked":true, "verified":false
+        });
+        let evidence = rt.intrusive_action_evidence(clicked.as_object().unwrap());
+        for (key, value) in clicked.as_object().unwrap() {
+            assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for (phase, dispatched) in [("before_move", json!(false)), ("before_click", Value::Null)] {
+            for matched in [json!(false), Value::Null] {
+                let payload = json!({
+                    "route":"win32-intrusive-sendinput", "pointerWindowMatched":matched,
+                    "pointerWindowCheckPhase":phase, "dispatched":dispatched, "pointerClicked":false
+                });
+                let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+                let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Inspect the screen point.");
+                let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+                assert_eq!(response["error"]["recoverable"], false);
+                let ev = &response["evidence"];
+                assert_eq!(ev.get("pointerWindowMatched"), Some(&matched));
+                assert_eq!(ev["pointerWindowCheckPhase"], phase);
+                assert_eq!(ev.get("dispatched"), Some(&dispatched));
+                assert_eq!(ev["pointerClicked"], false);
+            }
         }
     }
 

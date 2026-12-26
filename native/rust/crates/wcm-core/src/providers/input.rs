@@ -14,7 +14,9 @@ mod imp {
         VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
         VK_SPACE, VK_TAB, VK_UP,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetCursorPos, SetCursorPos, SetPhysicalCursorPos, WindowFromPhysicalPoint,
+    };
 
     use super::KeyboardAction;
     use crate::providers::{ProviderError, hash_handle, window};
@@ -94,15 +96,33 @@ mod imp {
         })
     }
 
+    fn top_level_at(point: POINT) -> isize {
+        let hit = unsafe { WindowFromPhysicalPoint(point) };
+        if hit.0.is_null() {
+            return 0;
+        }
+        // Include child controls, but not a separate popup owned by the requested window.
+        window::hwnd_raw(unsafe { GetAncestor(hit, GA_ROOT) })
+    }
+
+    enum PointerAction<'a> {
+        Move,
+        Click,
+        WindowClick(&'a str),
+    }
+
     fn pointer_action(
         x: i32,
         y: i32,
-        click: bool,
+        action: PointerAction<'_>,
         mut read: impl FnMut() -> Option<POINT>,
         set: impl FnOnce(i32, i32) -> bool,
         send: impl FnOnce(&[INPUT]) -> usize,
+        mut window_at: impl FnMut(POINT) -> isize,
     ) -> Result<JsonObject, ProviderError> {
         let before = read();
+        let click = !matches!(action, PointerAction::Move);
+        let move_primitive = if matches!(action, PointerAction::WindowClick(_)) { "SetPhysicalCursorPos" } else { "SetCursorPos" };
         let point = |pt: POINT| json!({"x": pt.x, "y": pt.y});
         let route = if click { "win32-intrusive-sendinput" } else { "win32-intrusive-setcursorpos" };
         let mut data = JsonObject::new();
@@ -114,7 +134,28 @@ mod imp {
         data.insert("pointerMoved".into(), json!(false));
         data.insert("keyboardInput".into(), json!(false));
         input_action(route, data, |progress, payload| {
-            progress.call("SetCursorPos", false, || {
+            let mut check_window = |payload: &mut JsonObject, phase: &str| {
+                let PointerAction::WindowClick(expected) = action else { return Ok(()) };
+                let hwnd = window_at(POINT { x, y });
+                let matched = (hwnd != 0).then(|| hash_handle(hwnd).eq_ignore_ascii_case(expected));
+                payload.insert("pointerWindowCheckPhase".into(), json!(phase));
+                payload.insert("pointerWindowMatched".into(), json!(matched));
+                if matched == Some(true) {
+                    payload.insert("windowHandleHash".into(), json!(expected));
+                    return Ok(());
+                }
+                let (code, reason) = if matched.is_none() {
+                    ("provider_unavailable", "pointer_window_unavailable")
+                } else {
+                    ("stale_target", "pointer_window_mismatch")
+                };
+                payload.insert("degradedReason".into(), json!(reason));
+                Err(ProviderError::new(
+                    code, "Cannot confirm the requested window at the screen point. No click was sent.", JsonObject::new(),
+                ))
+            };
+            check_window(payload, "before_move")?;
+            progress.call(move_primitive, false, || {
                 if set(x, y) {
                     Ok(())
                 } else {
@@ -131,9 +172,9 @@ mod imp {
                 payload.insert("pointerMoved".into(), json!(moved));
                 after
             };
-            // SetCursorPos can succeed with a clipped position. Never click that other point.
+            // Movement can succeed with a clipped position. Never click that other point.
             let position = sample(payload)
-                .ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after SetCursorPos"))?;
+                .ok_or_else(|| ProviderError::unavailable("Could not read the cursor position after movement."))?;
             if position.x != x || position.y != y {
                 return Err(ProviderError::new(
                     "verification_failed", "Cursor position did not match the requested screen point.", JsonObject::new(),
@@ -148,20 +189,32 @@ mod imp {
                     mi: MOUSEINPUT { dwFlags: dw_flags, ..Default::default() },
                 },
             });
+            // Hover can expose another window even when the cursor position matches.
+            check_window(payload, "before_click")?;
             dispatch_batch(progress, payload, &inputs, send)?;
             // A failed readback does not undo the two accepted events.
             progress.mark_message_sequence_completed();
-            sample(payload).ok_or_else(|| ProviderError::unavailable("GetCursorPos failed after pointer click"))?;
+            sample(payload).ok_or_else(|| ProviderError::unavailable("Could not read the cursor position after the click."))?;
             Ok(())
         })
     }
 
     pub fn pointer_move(x: i32, y: i32) -> Result<JsonObject, ProviderError> {
-        pointer_action(x, y, false, cursor_pos, set_cursor, send_inputs)
+        pointer_action(x, y, PointerAction::Move, cursor_pos, set_cursor, send_inputs, top_level_at)
     }
 
     pub fn pointer_click(x: i32, y: i32) -> Result<JsonObject, ProviderError> {
-        pointer_action(x, y, true, cursor_pos, set_cursor, send_inputs)
+        pointer_action(x, y, PointerAction::Click, cursor_pos, set_cursor, send_inputs, top_level_at)
+    }
+
+    pub(crate) fn pointer_click_bound(x: i32, y: i32, expected: &str) -> Result<JsonObject, ProviderError> {
+        // Use the same physical pixel space for hit testing, movement and readback in embedded hosts.
+        pointer_action(
+            x, y, PointerAction::WindowClick(expected),
+            || window::cursor_pos().map(|(x, y)| POINT { x, y }),
+            |x, y| unsafe { SetPhysicalCursorPos(x, y) }.is_ok(),
+            send_inputs, top_level_at,
+        )
     }
 
     fn key_spec(key: &str) -> Option<(VIRTUAL_KEY, bool)> {
@@ -391,6 +444,83 @@ mod imp {
         const TARGET: POINT = POINT { x: -40, y: 10 };
 
         #[test]
+        fn window_click_checks_the_point_before_movement_and_again_before_send() {
+            let expected = hash_handle(42).to_ascii_uppercase();
+            for (hits, code, matched) in [
+                (vec![0], "provider_unavailable", Value::Null),
+                (vec![43], "stale_target", json!(false)),
+                (vec![42, 0], "provider_unavailable", Value::Null),
+                (vec![42, 43], "stale_target", json!(false)),
+                (vec![42, 42], "", json!(true)),
+            ] {
+                let moved = hits.len() == 2;
+                let mut hits = hits.into_iter();
+                let mut readings = [Some(POINT::default()), Some(TARGET), Some(TARGET)].into_iter();
+                let calls = std::cell::RefCell::new(Vec::new());
+                let result = pointer_action(
+                    TARGET.x, TARGET.y, PointerAction::WindowClick(&expected),
+                    || readings.next().unwrap(),
+                    |x, y| {
+                        assert_eq!((x, y), (TARGET.x, TARGET.y));
+                        calls.borrow_mut().push("move");
+                        true
+                    },
+                    |inputs| {
+                        calls.borrow_mut().push("click");
+                        assert_eq!(inputs.len(), 2);
+                        2
+                    },
+                    |point| {
+                        assert_eq!(point, TARGET);
+                        calls.borrow_mut().push("hit");
+                        hits.next().unwrap()
+                    },
+                );
+                let clicked = code.is_empty();
+                let ev = if clicked {
+                    let ev = result.unwrap();
+                    assert_eq!(calls.into_inner(), ["hit", "move", "hit", "click"]);
+                    assert_eq!(ev["windowHandleHash"], expected);
+                    assert_eq!(ev["inputEventsInserted"], 2);
+                    assert_eq!(ev["dispatched"], true);
+                    ev
+                } else {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code, code);
+                    assert!(!err.payload.contains_key("inputEventsInserted"));
+                    if moved {
+                        assert_eq!(calls.into_inner(), ["hit", "move", "hit"]);
+                        assert_eq!(err.payload["lastDispatchPrimitive"], "SetPhysicalCursorPos");
+                        assert_eq!(err.payload["dispatched"], Value::Null);
+                    } else {
+                        assert_eq!(calls.into_inner(), ["hit"]);
+                        assert_eq!(err.payload["dispatched"], false);
+                    }
+                    err.payload
+                };
+                assert_eq!(ev.get("pointerWindowMatched"), Some(&matched));
+                assert_eq!(ev["pointerWindowCheckPhase"], if moved { "before_click" } else { "before_move" });
+                assert_eq!(ev["pointerMoved"], moved);
+                assert_eq!(ev["pointerClicked"], clicked);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], usize::from(moved) + usize::from(clicked));
+                assert_eq!(ev["partialDispatchPossible"], moved && !clicked);
+                assert_eq!(ev["verified"], false);
+            }
+        }
+
+        #[test]
+        fn real_hit_test_rejects_an_unbound_point_without_moving_or_clicking() {
+            // Read-only Win32 hit test; both input primitives are test doubles.
+            let err = pointer_action(
+                i32::MIN, i32::MIN, PointerAction::WindowClick("fixture-window"),
+                || None, |_, _| panic!("unexpected move"), |_| panic!("unexpected click"), top_level_at,
+            ).unwrap_err();
+            assert_eq!(err.payload["pointerWindowCheckPhase"], "before_move");
+            assert_eq!(err.payload["dispatchPrimitiveAttempts"], 0);
+            assert_eq!(err.payload["pointerClicked"], false);
+        }
+
+        #[test]
         fn click_requires_a_matching_cursor_sample_before_the_button_batch() {
             for (set, position, code) in [
                 (false, None, "permission_boundary"),
@@ -399,10 +529,11 @@ mod imp {
             ] {
                 let mut readings = [Some(POINT::default()), position].into_iter();
                 let error = pointer_action(
-                    TARGET.x, TARGET.y, true,
+                    TARGET.x, TARGET.y, PointerAction::Click,
                     || readings.next().unwrap(),
                     |x, y| { assert_eq!((x, y), (TARGET.x, TARGET.y)); set },
                     |_| panic!("unexpected button batch"),
+                    |_| unreachable!(),
                 ).unwrap_err();
                 assert_eq!(error.code, code);
                 assert_eq!(error.payload["pointerClicked"], false);
@@ -423,8 +554,9 @@ mod imp {
             ] {
                 let mut readings = [Some(POINT::default()), Some(TARGET), after].into_iter();
                 let result = pointer_action(
-                    TARGET.x, TARGET.y, true, || readings.next().unwrap(), |_, _| true,
+                    TARGET.x, TARGET.y, PointerAction::Click, || readings.next().unwrap(), |_, _| true,
                     |inputs| { assert_eq!(inputs.len(), 2); sent },
+                    |_| unreachable!(),
                 );
                 assert_eq!(result.is_ok(), sent == 2 && after.is_some());
                 let receipt = result.unwrap_or_else(|e| e.payload);
@@ -448,8 +580,9 @@ mod imp {
             for position in [None, Some(POINT::default()), Some(TARGET)] {
                 let mut readings = [None, position].into_iter();
                 let result = pointer_action(
-                    TARGET.x, TARGET.y, false, || readings.next().unwrap(), |_, _| true,
+                    TARGET.x, TARGET.y, PointerAction::Move, || readings.next().unwrap(), |_, _| true,
                     |_| panic!("unexpected click"),
+                    |_| unreachable!(),
                 );
                 assert_eq!(result.is_ok(), position == Some(TARGET));
                 let receipt = result.unwrap_or_else(|e| e.payload);
@@ -466,7 +599,16 @@ mod imp {
 pub use imp::{keyboard_key, keyboard_type, pointer_click, pointer_move};
 
 #[cfg(windows)]
-pub(crate) use imp::keyboard_input;
+pub(crate) use imp::{keyboard_input, pointer_click_bound};
+
+#[cfg(not(windows))]
+pub(crate) fn pointer_click_bound(
+    x: i32,
+    y: i32,
+    _expected: &str,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    pointer_click(x, y)
+}
 
 #[cfg(not(windows))]
 pub(crate) fn keyboard_input(
