@@ -956,7 +956,7 @@ impl Runtime {
         ) {
             Ok(status) => status,
             Err(mut error) => {
-                attach_window_event_receipts(&mut error.payload, delta_events.iter());
+                attach_observation_receipts(&mut error.payload, delta_events.iter());
                 if let Some(report) = frame_report {
                     retain_snapshot_frame(&mut error.payload, report);
                 }
@@ -1156,7 +1156,7 @@ impl Runtime {
         data.insert("totalEvents".to_string(), json!(session.cursor));
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
         let mut evidence = JsonObject::new();
-        attach_window_event_receipts(&mut evidence, events.iter());
+        attach_observation_receipts(&mut evidence, events.iter());
         attach_frame_event_receipts(&mut evidence, events.iter());
         let native_status = match native {
             Ok(status) => status,
@@ -2510,7 +2510,7 @@ fn finish_snapshot(
     tool: &ToolDefinition, started_at: i64, mut data: JsonObject, mut evidence: JsonObject,
     frame_report: Option<JsonObject>, frame_error: Option<crate::providers::ProviderError>,
 ) -> JsonObject {
-    attach_window_event_receipts(&mut evidence, data.get("deltaEvents").and_then(Value::as_array)
+    attach_observation_receipts(&mut evidence, data.get("deltaEvents").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_object));
     if let Some(report) = frame_report {
         copy_observation_evidence(&report, &mut data);
@@ -2721,20 +2721,27 @@ fn observation_event_page(
 }
 
 // Object keys preserve the original event sequence when summary mode drops arrays.
-fn attach_window_event_receipts<'a>(payload: &mut JsonObject, events: impl Iterator<Item = &'a JsonObject>) {
-    let receipts: JsonObject = events.filter_map(|event| {
-        match event.get("type")?.as_str()? {
+fn attach_observation_receipts<'a>(payload: &mut JsonObject, events: impl Iterator<Item = &'a JsonObject>) {
+    let mut windows = JsonObject::new();
+    let mut signals = JsonObject::new();
+    for event in events {
+        let Some(seq) = event.get("seq").and_then(Value::as_u64) else { continue };
+        let Some(kind) = event.get("type").and_then(Value::as_str) else { continue };
+        let receipts = match kind {
+            "uia_property_changed" | "uia_structure_changed" => &mut signals,
             "active_window_changed" | "active_window_observed" | "active_window_unavailable"
             | "window_opened" | "window_observed" | "window_closed" | "window_title_changed"
             | "window_minimized_changed" | "window_bounds_changed" | "window_bounds_observed"
-            | "window_bounds_unavailable" | "window_observation_discarded" => {}
-            _ => return None,
-        }
-        let seq = event.get("seq")?.as_u64()?;
-        Some((seq.to_string(), Value::Object(event.clone())))
-    }).collect();
-    if !receipts.is_empty() {
-        payload.insert("windowReceipts".to_string(), Value::Object(receipts));
+            | "window_bounds_unavailable" | "window_observation_discarded" => &mut windows,
+            _ => continue,
+        };
+        receipts.insert(seq.to_string(), Value::Object(event.clone()));
+    }
+    if !windows.is_empty() {
+        payload.insert("windowReceipts".to_string(), Value::Object(windows));
+    }
+    if !signals.is_empty() {
+        payload.insert("nativeUiaReceipts".to_string(), Value::Object(signals));
     }
 }
 
@@ -4223,7 +4230,8 @@ mod tests {
         );
         assert_eq!(snapshot["data"]["deltaEvents"][0]["seq"], 0);
         assert_eq!(snapshot["evidence"]["nativeEventBufferDrained"], true);
-        assert_observation_only(&snapshot);
+        let summary = assert_observation_only(&snapshot);
+        assert_eq!(summary["evidence"]["nativeUiaReceipts"]["0"], snapshot["data"]["deltaEvents"][0]);
         native.test_only_record("uia_structure_changed");
         let tool = crate::catalog::tool_by_name("observe.events").unwrap();
         for _ in 0..2 {
@@ -4235,6 +4243,19 @@ mod tests {
             assert_eq!(page["data"]["events"][1]["verified"], false);
             assert_eq!(page["evidence"]["nativeUiaEvents"]["eventsQueued"], 0);
             assert_eq!(page["evidence"]["windowRefreshApplied"], false);
+        }
+        for cursor in 0..=2 {
+            let page = runtime.run_tool("observe.events", &json!({"sessionId":"test","cursor":cursor,"limit":1}));
+            let summary = crate::result::apply_evidence_level(page.clone(), None, None);
+            assert!(summary.get("data").is_none());
+            let evidence = &summary["evidence"];
+            if cursor == 2 {
+                assert!(evidence.get("nativeUiaReceipts").is_none());
+            } else {
+                let receipts = evidence["nativeUiaReceipts"].as_object().unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[&cursor.to_string()], page["data"]["events"][0]);
+            }
         }
     }
 
@@ -4752,7 +4773,9 @@ mod tests {
         let mut observed = session();
         observed.native_uia = Some(native);
         observed.push_event(json!({"type":"window_opened", "title":"dropped"}).as_object().unwrap().clone());
-        observed.push_event(json!({"type":"uia_property_changed"}).as_object().unwrap().clone());
+        observed.push_event(json!({
+            "type":"uia_property_changed", "eventSource":"uia-native", "property":"enabled", "verified":false,
+        }).as_object().unwrap().clone());
         for event in diff_window_summaries(
             &[win("one", "Before", false, 10)], &[win("one", "After", true, 30)],
             true, true, Some("previous"), Some("one"), 12345,
@@ -4781,6 +4804,13 @@ mod tests {
             assert_eq!(evidence["cursor"], effective_cursor);
             assert_eq!(evidence["nextCursor"], next_cursor);
             assert_eq!(evidence["droppedEvents"], 1);
+            if (effective_cursor..next_cursor).contains(&1) {
+                let cached = &evidence["nativeUiaReceipts"]["1"];
+                assert_eq!(cached["property"], "enabled");
+                assert_eq!(cached["verified"], false);
+            } else {
+                assert!(evidence.get("nativeUiaReceipts").is_none());
+            }
             let receipts = evidence.get("windowReceipts").and_then(Value::as_object);
             if expected_sequences.is_empty() {
                 assert!(receipts.is_none());
