@@ -1718,6 +1718,35 @@ impl Runtime {
     ) -> Option<JsonObject> {
         match action {
             "click" => {
+                // The system click provider only emits a left click at a screen point.
+                if !matches!(parse_interact_button(action, args), Ok(bg_input::MouseButton::Left)) {
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.button"),
+                        "Intrusive click supports only the left mouse button.",
+                    ));
+                }
+                if let Some(space) = args.get("coordSpace")
+                    && !space.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("screen"))
+                {
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.coordSpace"),
+                        "Intrusive click requires screen coordinates, not client coordinates.",
+                    ));
+                }
+                if !args.contains_key("x") && !args.contains_key("y")
+                    && target.and_then(|t| t.get("route")).and_then(Value::as_str) == Some("dom")
+                {
+                    return Some(self.action_interact_validation_failure(
+                        tool,
+                        started_at,
+                        Some("$.x"),
+                        "DOM bounds are viewport-relative. Provide explicit screen x and y for intrusive click.",
+                    ));
+                }
                 if extract_point_from_args_or_target(args, target).is_none() {
                     let path = if args.contains_key("x") || args.contains_key("y") {
                         let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
@@ -5184,6 +5213,18 @@ mod tests {
             (
                 json!({ "action": "click", "executionMode": "intrusive", "x": 1.5, "y": 20 }),
                 "$.x",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "intrusive", "x": 1, "y": 2, "button": 42 }),
+                "$.button",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "intrusive", "x": 1, "y": 2, "coordSpace": "window" }),
+                "$.coordSpace",
+            ),
+            (
+                json!({ "action": "click", "executionMode": "intrusive", "x": 1, "y": 2, "coordSpace": false }),
+                "$.coordSpace",
             ),
             (
                 json!({ "action": "typeText", "executionMode": "intrusive", "text": 123 }),

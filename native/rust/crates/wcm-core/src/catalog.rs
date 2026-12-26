@@ -571,12 +571,12 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["screen", "client"],
                         "default": "screen",
-                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates."
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
                     },
                     "button": {
                         "type": "string",
                         "enum": ["left", "right", "middle"],
-                        "description": "For Win32 background and CDP mouse button actions, an explicit button overrides the default (right for rightClick, left otherwise). For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback."
+                        "description": "For Win32 background and CDP mouse button actions, an explicit button overrides the default (right for rightClick, left otherwise). For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback. Intrusive click accepts only left (default)."
                     },
                     "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
