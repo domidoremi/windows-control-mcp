@@ -1012,6 +1012,45 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_click_rejects_other_buttons_and_non_screen_points_before_approval() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        for route in ["dom", "uia"] {
+            let target = json!({"route":route, "bounds":{"left":5, "top":7, "width":16, "height":12}});
+            runtime.set_target(route.to_string(), target.as_object().unwrap().clone());
+        }
+        let server = Server::new(&runtime);
+        // No acknowledgement: supported requests must stop at the ordinary approval gate.
+        let call = |mut args: Value| {
+            args["action"] = json!("click");
+            args["executionMode"] = json!("intrusive");
+            let params = json!({"name":"action.interact", "arguments":args});
+            let response = server.handle(json!(1), "tools/call", &params);
+            assert_eq!(response["result"]["isError"], true);
+            let result = &response["result"]["structuredContent"];
+            assert_interaction_not_started(result["evidence"].as_object().unwrap(), "intrusive click");
+            result.clone()
+        };
+        for (args, path) in [
+            (json!({"x":10,"y":20,"button":"right"}), "$.button"),
+            (json!({"targetId":"uia","button":"middle"}), "$.button"),
+            (json!({"x":10,"y":20,"coordSpace":"client"}), "$.coordSpace"),
+            (json!({"targetId":"dom"}), "$.x"),
+            (json!({"targetId":"dom","x":10}), "$.y"),
+        ] {
+            let result = call(args);
+            assert_eq!(result["error"]["code"], "validation_failed", "{path}");
+            assert_eq!(result["evidence"]["inputPath"], path);
+            assert!(result["evidence"].get("recoverySummary").is_none());
+        }
+        for args in [
+            json!({"targetId":"uia"}),
+            json!({"targetId":"dom", "x":-10, "y":15, "button":"left", "coordSpace":"screen"}),
+        ] {
+            assert_eq!(call(args)["error"]["code"], "intrusive_ack_required");
+        }
+    }
+
+    #[test]
     fn action_interact_intrusive_preflight_preserves_block_reason_and_dispatch_state() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
