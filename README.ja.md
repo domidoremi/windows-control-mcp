@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.319](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.320](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -10,6 +10,7 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 
 - ネイティブ実行には Windows 10 または 11 が必要です。仮想デスクトップの所属管理には Windows 11 API を使用します。
 - `maa.run` の既定動作はパイプラインの検査のみです。ネイティブ実行は `provider_unavailable` を返し、模擬実行では `simulated=true` になります。検査と模擬実行では操作を送信しません（`pipelineExecuted=false`）。
+- `exec.run` はタイムアウトせず終了コードが 0 の場合のみ成功します。非ゼロ終了（`process_failed`）とタイムアウト（`timeout`）でワークフローは停止します。プロセス起動後にそのステップまたは後続ステップが失敗すると、同じランタイムのキャッシュ内では同一の `idempotencyKey` による再実行を拒否します。再起動やキャッシュからの削除でこの保護は失われます。再試行前に実行済みの処理の影響を確認してください。
 - 他のウィンドウに遮られたウィンドウの画像取得、セマンティック操作、互換バックグラウンドメッセージは、アプリ、バージョン、操作ごとの検証が必要です。未対応のセマンティック操作は送信前に停止し、ウィンドウメッセージやシステム入力へフォールバックしません。
 - 任意のアプリへの対応や、最小化中の前面相当操作は保証しません。
 

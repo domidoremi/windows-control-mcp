@@ -126,7 +126,7 @@ fn idempotency_key_schema() -> Value {
     json!({
         "type": "string",
         "minLength": 1,
-        "description": "Optional non-blank key, trimmed and scoped to this tool and Runtime. Concurrent reuse is rejected. Only completed successes are replayed while cached. Inspect prior dispatch before retrying a failure."
+        "description": "Optional non-blank key, trimmed and scoped to this tool and Runtime. Concurrent reuse is rejected. Only completed successes are replayed while cached. A failed workflow that started a process blocks reuse while cached. Inspect prior dispatch before retrying a failure."
     })
 }
 
@@ -874,7 +874,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "exec.run",
             title: "Run Command",
-            description: "Argv-only local execution plane; hidden by default.",
+            description: "Run a local argv command; hidden by default. Success requires exit code 0 without timeout. Nonzero exit (process_failed) and timeout stop workflows. Check evidence.dispatched before retrying. Standard or debug evidence includes captured output even on nonzero exit or timeout.",
             capability: "exec.run",
             provider: "exec",
             risk: ToolRisk::Exec,

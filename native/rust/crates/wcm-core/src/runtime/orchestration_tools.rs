@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use crate::admin::{create_admin_request, validate_admin_request_args};
 use crate::catalog::{is_trusted_full_auto, resolve_automation_profile};
 use crate::audit::{AuditQueryError, query_audit_records_checked, write_audit_record};
-use crate::exec::{run_argv_command, validate_exec_run_args};
+use crate::exec::{ProcessError, run_validated_command, validate_exec_run_args};
 use crate::plan::{
     AutomationPlan, WorkflowStep, build_automation_plan_checked, build_workflow_plan_checked, plan_diff,
 };
@@ -11,7 +11,7 @@ use crate::providers::{dom, maa, screenshot};
 use crate::result::{failure, success};
 use crate::types::{JsonObject, ToolDefinition};
 
-use super::{CompletedIdempotencyRecord, Runtime};
+use super::{CachedPlan, CompletedIdempotencyRecord, Runtime};
 
 struct PlanReservation<'a> {
     runtime: &'a Runtime,
@@ -64,9 +64,9 @@ impl Runtime {
                     "Inspect the prior execution before restarting the runtime.", ev, false,
                 );
             };
-            let active = state.in_flight_plans.get(&replay_key);
-            let cached = state.completed_idempotency_keys.get(&replay_key);
-            if let Some(recorded) = active.or_else(|| cached.map(|record| &record.plan_id)) {
+            let active = state.in_flight_plans.get(&replay_key).map(String::as_str);
+            let cached = state.cached_plans.get(&replay_key);
+            if let Some(recorded) = active.or_else(|| cached.map(CachedPlan::plan_id)) {
                 let mut ev = skipped_plan_evidence(plan_id);
                 ev.insert("idempotencyInFlight".to_string(), json!(active.is_some()));
                 if recorded != plan_id {
@@ -88,7 +88,20 @@ impl Runtime {
                         ev, true,
                     );
                 }
-                if let Some(record) = cached {
+                if let Some(CachedPlan::FailedAfterExec { prior_failure, .. }) = cached {
+                    ev.insert("degradedReason".into(), json!("prior_exec_dispatched"));
+                    if let Some(id) = prior_failure.get("auditId") {
+                        ev.insert("sourceAuditId".into(), id.clone());
+                    }
+                    ev.insert("priorFailure".into(), Value::Object(prior_failure.clone()));
+                    return failure(
+                        tool, started_at, "observation_cancelled",
+                        "The previous workflow started a process before failing. No steps were repeated.",
+                        "Inspect evidence.priorFailure and the process effects. Do not automatically resubmit the workflow.",
+                        ev, false,
+                    );
+                }
+                if let Some(CachedPlan::Completed(record)) = cached {
                     let mut data = record.data.clone();
                     data.insert("replayed".to_string(), json!(true));
                     ev.insert("replayed".to_string(), json!(true));
@@ -330,51 +343,88 @@ impl Runtime {
     }
 
     pub(super) fn exec_run(&self, tool: &ToolDefinition, started_at: i64, args: &JsonObject) -> JsonObject {
-        if let Err(err) = validate_exec_run_args(args) {
-            let mut res = self.validation_failure(tool, started_at, &err.message);
-            if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
-                ev.insert("inputPath".to_string(), json!(err.input_path));
-                ev.insert("processSpawnAttempted".to_string(), json!(false));
-                ev.insert("dispatched".to_string(), json!(false));
-                ev.insert("verified".to_string(), json!(false));
+        let command = match validate_exec_run_args(args) {
+            Ok(command) => command,
+            Err(err) => {
+                let mut res = self.validation_failure(tool, started_at, &err.message);
+                if let Some(ev) = res.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("inputPath".to_string(), json!(err.input_path));
+                    super::mark_tool_not_dispatched(tool, ev);
+                }
+                return res;
             }
-            return res;
-        }
+        };
         if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
             return blocked;
         }
-        match run_argv_command(args) {
+        self.exec_receipt(tool, started_at, run_validated_command(command))
+    }
+
+    fn exec_receipt(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        result: Result<JsonObject, ProcessError>,
+    ) -> JsonObject {
+        let mut ev = JsonObject::new();
+        ev.insert("processSpawnAttempted".into(), json!(true));
+        ev.insert("verified".into(), json!(false));
+        let (data, error) = match result {
             Ok(data) => {
-                let mut audit_rec = JsonObject::new();
-                audit_rec.insert("action".to_string(), json!(tool.name));
-                audit_rec.insert("capability".to_string(), json!(tool.capability));
-                audit_rec.insert(
-                    "profile".to_string(),
-                    json!(resolve_automation_profile(&self.env)),
-                );
-                audit_rec.insert("summary".to_string(), json!({ "exitCode": data.get("exitCode") }));
-                let audit_id = write_audit_record(&self.env, audit_rec)
-                    .ok()
-                    .and_then(|r| r.get("auditId").and_then(Value::as_str).map(ToString::to_string));
-                let mut ev = JsonObject::new();
-                ev.insert("provider".to_string(), json!("exec"));
-                ev.insert("processSpawnAttempted".to_string(), json!(true));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                if let Some(id) = audit_id {
-                    ev.insert("auditId".to_string(), json!(id));
-                }
-                success(tool, started_at, data, ev)
+                ev.insert("exitCode".into(), data["exitCode"].clone());
+                ev.insert("timedOut".into(), data["timedOut"].clone());
+                // A timeout wins even if the process exited during termination.
+                let error = if data["timedOut"] == true {
+                    Some(ProcessError {
+                        code: "timeout", message: "exec.run timed out.".into(), dispatched: true,
+                    })
+                } else if data["exitCode"] != 0 {
+                    Some(ProcessError {
+                        code: "process_failed",
+                        message: format!("exec.run did not exit successfully (exitCode={}).", data["exitCode"]),
+                        dispatched: true,
+                    })
+                } else {
+                    None
+                };
+                (data, error)
             }
-            Err((code, msg)) => {
-                let mut ev = JsonObject::new();
-                ev.insert("provider".to_string(), json!("exec"));
-                ev.insert("processSpawnAttempted".to_string(), json!(code != "validation_failed"));
-                ev.insert("dispatched".to_string(), json!(false));
-                ev.insert("verified".to_string(), json!(false));
-                ev.insert("nativeRuntime".to_string(), json!("rust"));
-                failure(tool, started_at, &code, msg, "Verify argv and cwd, then retry.", ev, true)
-            }
+            Err(err) => (JsonObject::new(), Some(err)),
+        };
+        let dispatched = error.as_ref().is_none_or(|err| err.dispatched);
+        ev.insert("dispatched".into(), json!(dispatched));
+
+        // Keep argv, output and OS error messages out of the audit log.
+        let mut record = JsonObject::new();
+        record.insert("action".into(), json!(tool.name));
+        record.insert("capability".into(), json!(tool.capability));
+        record.insert("profile".into(), json!(resolve_automation_profile(&self.env)));
+        record.insert("outcome".into(), json!(if error.is_some() { "failure" } else { "success" }));
+        let mut summary = ev.clone();
+        if let Some(err) = &error {
+            summary.insert("errorCode".into(), json!(err.code));
         }
+        record.insert("summary".into(), Value::Object(summary));
+        let audit_id = write_audit_record(&self.env, record).ok().and_then(|mut r| r.remove("auditId"));
+        ev.insert("provider".into(), json!(tool.provider));
+        ev.insert("nativeRuntime".into(), json!("rust"));
+        ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
+        if let Some(id) = audit_id {
+            ev.insert("auditId".into(), id);
+        }
+        let Some(err) = error else {
+            return success(tool, started_at, data, ev);
+        };
+        let next = if dispatched {
+            "The process started. Check its effects before any retry; do not automatically repeat the command."
+        } else {
+            "Verify argv and cwd, then retry."
+        };
+        let mut result = failure(tool, started_at, err.code, err.message, next, ev, !dispatched);
+        if !data.is_empty() {
+            result.insert("data".into(), Value::Object(data));
+        }
+        result
     }
 
     pub(super) fn admin_request(
@@ -912,9 +962,13 @@ impl Runtime {
         let mut step_receipts = JsonObject::new();
         let mut admin_request_ids = JsonObject::new();
         let mut observation_session_ids = JsonObject::new();
+        let mut exec_dispatched = false;
         for (idx, step) in steps.into_iter().enumerate() {
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
+            if step.tool == "exec.run" && step_res["evidence"]["dispatched"] == true {
+                exec_dispatched = true;
+            }
             if step.tool == "admin.request" && ok {
                 admin_request_ids.insert(idx.to_string(), step_res["data"]["requestId"].clone());
             }
@@ -936,7 +990,8 @@ impl Runtime {
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
-                let recoverable = step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                let recoverable = !exec_dispatched
+                    && step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
                 let audit_id = record_audit("failure", &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -951,6 +1006,23 @@ impl Runtime {
                 // A later failure does not stop sessions started by earlier steps.
                 if !observation_session_ids.is_empty() {
                     ev.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
+                }
+                if exec_dispatched && !idempotency_key.is_empty() {
+                    // Keep a bounded refusal, not a success replay or a copy of the step output.
+                    // The workflow reservation is held until after this record is installed.
+                    let mut prior_failure = JsonObject::new();
+                    prior_failure.insert("errorCode".into(), json!(code));
+                    prior_failure.insert("execDispatched".into(), json!(true));
+                    for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded",
+                                  "adminRequestIds", "observationSessionIds"] {
+                        if let Some(value) = ev.get(field) {
+                            prior_failure.insert(field.into(), value.clone());
+                        }
+                    }
+                    self.remember_plan(
+                        format!("{}{idempotency_key}", super::WORKFLOW_RUN_REPLAY_PREFIX),
+                        CachedPlan::FailedAfterExec { plan_id: plan_id.to_string(), prior_failure },
+                    );
                 }
                 return failure(
                     tool,
@@ -1664,7 +1736,7 @@ mod tests {
             assert_eq!(evidence["verified"], json!(false));
             assert!(evidence.get("resolveResult").is_none());
             assert!(runtime.state.read().unwrap().targets.is_empty());
-            assert!(runtime.state.read().unwrap().completed_idempotency_keys.is_empty());
+            assert!(runtime.state.read().unwrap().cached_plans.is_empty());
         }
     }
 
@@ -1693,6 +1765,144 @@ mod tests {
         assert_eq!(unreadable["evidence"]["auditScanAttempted"], true);
         assert!(unreadable["evidence"].get("inputPath").is_none());
         assert!(unreadable.get("data").is_none());
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn exec_nonzero_stops_the_workflow_and_blocks_duplicate_dispatch() {
+        let dir = std::env::temp_dir().join(format!("wcm-exec-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "system-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let log = crate::audit::audit_log_path(&env);
+        let runtime = Runtime::new(env);
+        #[cfg(windows)]
+        let args = json!({"argv": ["cmd.exe", "/D", "/C", "exit", "17"]});
+        #[cfg(unix)]
+        let args = json!({"argv": ["/bin/sh", "-c", "exit 17"]});
+        let direct = runtime.run_tool("exec.run", &args);
+        let mut plan = json!({
+            "idempotencyKey": "exec-failure",
+            "steps": [{"tool":"exec.run", "arguments":args}, {"tool":"health"}]
+        });
+        let first = runtime.run_tool("workflow.run", &plan);
+        let again = runtime.run_tool("workflow.run", &plan);
+        plan["steps"] = json!([{"tool":"health"}]);
+        let changed = runtime.run_tool("workflow.run", &plan);
+        let records = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(direct["data"]["exitCode"], 17);
+        assert_eq!(direct["ok"], false);
+        assert_eq!(direct["error"]["code"], "process_failed");
+        assert_eq!(direct["error"]["recoverable"], false);
+        assert_eq!(direct["evidence"]["dispatched"], true);
+        assert_eq!(direct["evidence"]["auditRecorded"], true);
+        assert_eq!(first["error"]["code"], "process_failed");
+        assert_eq!(first["error"]["recoverable"], false);
+        assert_eq!(first["evidence"]["stepsRun"], 1);
+        let step = &first["evidence"]["stepReceipts"]["0"]["result"];
+        assert_eq!(step["evidence"]["exitCode"], 17);
+        assert_eq!(step["evidence"]["timedOut"], false);
+        assert!(step.get("data").is_none());
+        assert_eq!(again["ok"], false);
+        assert_eq!(again["error"]["recoverable"], false);
+        assert_eq!(again["evidence"]["stepsRun"], 0);
+        assert_eq!(again["evidence"]["dispatched"], false);
+        assert_eq!(again["evidence"]["degradedReason"], "prior_exec_dispatched");
+        assert_eq!(again["evidence"]["sourceAuditId"], first["evidence"]["auditId"]);
+        assert_eq!(changed["error"]["code"], "validation_failed");
+        assert!(runtime.get_completed_idempotency_record("workflow.run:exec-failure").is_none());
+        assert_eq!(records.lines().count(), 3);
+        for line in records.lines() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["outcome"], "failure");
+            if record["action"] == "exec.run" {
+                assert_eq!(record["summary"]["exitCode"], 17);
+                assert_eq!(record["summary"]["dispatched"], true);
+            }
+            assert!(!line.contains("argv"));
+        }
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn exec_retry_depends_on_dispatch_even_when_audit_is_unavailable() {
+        let file = std::env::temp_dir().join(format!("wcm-exec-{}", crate::trace_id()));
+        std::fs::File::create_new(&file).unwrap();
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "system-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), file.display().to_string());
+        let runtime = Runtime::new(env);
+        let missing = json!({"tool":"exec.run", "arguments":{"argv":[file.join("missing.exe")]}});
+        let mut plan = json!({"idempotencyKey":"partial", "steps":[missing]});
+        let spawn_error = runtime.run_tool("workflow.run", &plan);
+        #[cfg(windows)]
+        let argv = json!(["cmd.exe", "/D", "/C", "exit", "0"]);
+        #[cfg(unix)]
+        let argv = json!(["/bin/sh", "-c", "exit 0"]);
+        plan["steps"] = json!([{"tool":"exec.run", "arguments":{"argv":argv}}, missing]);
+        let failed = runtime.run_tool("workflow.run", &plan);
+        let again = runtime.run_tool("workflow.run", &plan);
+        std::fs::remove_file(file).unwrap();
+
+        assert_eq!(spawn_error["error"]["code"], "provider_unavailable");
+        assert_eq!(spawn_error["error"]["recoverable"], true);
+        let spawn = &spawn_error["evidence"]["stepReceipts"]["0"]["result"]["evidence"];
+        assert_eq!(spawn["processSpawnAttempted"], true);
+        assert_eq!(spawn["dispatched"], false);
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(failed["error"]["recoverable"], false);
+        assert_eq!(failed["evidence"]["stepsRun"], 2);
+        let first = &failed["evidence"]["stepReceipts"]["0"]["result"];
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["evidence"]["exitCode"], 0);
+        assert_eq!(first["evidence"]["auditRecorded"], false);
+        assert_eq!(first["evidence"]["dispatched"], true);
+        assert_eq!(first["evidence"]["verified"], false);
+        assert_eq!(again["error"]["code"], "observation_cancelled");
+        assert_eq!(again["evidence"]["stepsRun"], 0);
+        assert_eq!(again["evidence"]["priorFailure"]["failedStepIndex"], 1);
+        assert_eq!(again["evidence"]["priorFailure"]["auditRecorded"], false);
+        assert!(again["evidence"].get("sourceAuditId").is_none());
+    }
+
+    #[test]
+    fn exec_timeout_and_wait_error_report_dispatch_without_recording_command_output() {
+        let dir = std::env::temp_dir().join(format!("wcm-exec-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let log = crate::audit::audit_log_path(&env);
+        let runtime = Runtime::new(env);
+        let tool = crate::tool_by_name("exec.run").unwrap();
+        let data = json!({"exitCode":0, "timedOut":true, "argv":["fixture-arg"],
+                          "stdout":"fixture-out", "stderr":"fixture-err", "stderrTruncated":true});
+        let timeout = runtime.exec_receipt(&tool, crate::now_ms(), Ok(data.as_object().unwrap().clone()));
+        let wait = runtime.exec_receipt(&tool, crate::now_ms(), Err(ProcessError {
+            code: "internal_error", message: "fixture-wait".into(), dispatched: true,
+        }));
+        let records = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(timeout["error"]["code"], "timeout");
+        assert_eq!(timeout["data"], data);
+        assert_eq!(wait["error"]["code"], "internal_error");
+        assert!(wait["evidence"].get("exitCode").is_none());
+        for res in [timeout, wait] {
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"]["recoverable"], false);
+            assert_eq!(res["evidence"]["dispatched"], true);
+            assert_eq!(res["evidence"]["verified"], false);
+        }
+        assert!(!records.contains("fixture-"));
+        assert_eq!(records.lines().count(), 2);
+        for line in records.lines() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["outcome"], "failure");
+            assert_eq!(record["summary"]["dispatched"], true);
+        }
     }
 
     #[test]
