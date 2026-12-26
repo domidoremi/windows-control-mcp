@@ -2,13 +2,14 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.317](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.319](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
 ## Capability boundary
 
 - Native execution requires Windows 10 or 11; virtual desktop placement uses Windows 11 APIs.
+- `maa.run` scans pipelines by default. Native pipeline execution returns `provider_unavailable`; mock execution reports `simulated=true`. Neither a scan nor a simulation dispatches actions (`pipelineExecuted=false`).
 - Covered-window capture, semantic actions and compatible background messages require validation for each application, version and action. Unsupported semantic actions stop before dispatch and do not fall back to window messages or system input.
 - Arbitrary applications and foreground-equivalent interaction while a window remains minimized are not guaranteed.
 

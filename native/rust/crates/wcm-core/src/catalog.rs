@@ -912,8 +912,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "maa.run",
-            title: "Run Maa Pipeline",
-            description: "Run a gated Maa pipeline after dry-run scan; hidden by default.",
+            title: "Scan Maa Pipeline",
+            description: "Scan a gated Maa pipeline without dispatch (dryRun defaults to true). Native execution (dryRun=false and execute=true) returns provider_unavailable. Mock execution reports simulated=true. A successful scan or simulation does not execute the pipeline.",
             capability: "maa.pipeline",
             provider: "maa",
             risk: ToolRisk::Workflow,

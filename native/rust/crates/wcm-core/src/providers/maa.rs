@@ -472,28 +472,35 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
             }
         })
         .collect();
+    let mut out = JsonObject::new();
+    out.insert("mode".to_string(), json!(mode));
+    out.insert("blockedActions".to_string(), json!(blocked_actions));
+    out.insert("pipelineExecuted".to_string(), json!(false));
+    out.insert("dispatched".to_string(), json!(false));
+    out.insert("verified".to_string(), json!(false));
     if !blocked_actions.is_empty() {
-        let mut ev = JsonObject::new();
-        ev.insert("blockedActions".to_string(), json!(blocked_actions));
-        ev.insert("mode".to_string(), json!(mode));
-        ev.insert("pipelineExecuted".to_string(), json!(false));
-        ev.insert("dispatched".to_string(), json!(false));
-        ev.insert("verified".to_string(), json!(false));
         return Err(ProviderError::new(
             "permission_boundary",
             "Maa pipeline contains blocked unsafe actions.",
-            ev,
+            out,
         ));
     }
-    let executed = !dry_run && execute;
-    let mut out = JsonObject::new();
+    // Native click and scroll are separate primitives, not a pipeline executor.
+    let execution_requested = !dry_run && execute;
+    if execution_requested && mode != "mock" {
+        out.insert("degradedReason".into(), json!("maa_pipeline_execution_unavailable"));
+        return Err(ProviderError::new(
+            "provider_unavailable",
+            "This runtime can scan a Maa pipeline but cannot execute it natively.",
+            out,
+        ));
+    }
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("maa"));
-    out.insert("mode".to_string(), json!(mode));
     out.insert("dryRun".to_string(), json!(dry_run));
-    out.insert("execute".to_string(), json!(executed));
+    out.insert("execute".to_string(), json!(execution_requested));
+    out.insert("simulated".to_string(), json!(execution_requested && mode == "mock"));
     out.insert("actionCount".to_string(), json!(pipeline.len()));
-    out.insert("blockedActions".to_string(), json!(blocked_actions));
     Ok(out)
 }
 
@@ -554,6 +561,30 @@ mod tests {
         assert_eq!((lparam & 0xffff) as i32, 320);
         assert_eq!(((lparam >> 16) & 0xffff) as i32, 240);
         assert_ne!(make_wheel_wparam(120), 0);
+    }
+
+    #[test]
+    fn pipeline_scan_and_mock_execution_never_claim_a_real_dispatch() {
+        for (mode, dry_run, execute, simulated) in [
+            ("native", true, true, false),
+            ("native", false, false, false),
+            ("mock", false, true, true),
+            ("mock", true, true, false),
+        ] {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_MAA_MODE".into(), mode.into());
+            let args = json!({
+                "pipeline": {"check": {"action": "DoNothing"}},
+                "dryRun": dry_run, "execute": execute
+            });
+            let result = maa_run_pipeline(args.as_object().unwrap(), &env).unwrap();
+            assert_eq!(result["mode"], mode);
+            assert_eq!(result["actionCount"], 1);
+            assert_eq!(result["simulated"], simulated);
+            for field in ["pipelineExecuted", "dispatched", "verified"] {
+                assert_eq!(result[field], false, "{mode}: {field}");
+            }
+        }
     }
 
     #[test]

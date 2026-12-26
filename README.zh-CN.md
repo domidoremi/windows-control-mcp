@@ -2,13 +2,14 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.317](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.319](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
 ## 能力边界
 
 - 原生执行需要 Windows 10 或 11；虚拟桌面归属管理使用 Windows 11 API。
+- `maa.run` 默认只检查流水线。请求原生执行会返回 `provider_unavailable`，模拟执行会标记 `simulated=true`。检查和模拟都不会派发动作（`pipelineExecuted=false`）。
 - 遮挡窗口捕获、语义操作和兼容后台消息均须按应用、版本和动作验证。不支持的语义操作会在分发前停止，不会回退到窗口消息或系统输入。
 - 不保证任意应用兼容，也不保证窗口仍最小化时具备前台等价交互。
 
