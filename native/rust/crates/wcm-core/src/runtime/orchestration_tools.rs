@@ -877,6 +877,25 @@ impl Runtime {
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
+        let record_audit = |outcome: &str, request_ids: &JsonObject| {
+            let mut record = JsonObject::new();
+            record.insert("action".into(), json!(tool.name));
+            record.insert("capability".into(), json!(tool.capability));
+            record.insert("profile".into(), json!(resolve_automation_profile(&self.env)));
+            record.insert("outcome".into(), json!(outcome));
+            record.insert("planId".into(), json!(plan_id));
+            if !idempotency_key.is_empty() {
+                record.insert("idempotencyKey".into(), json!(idempotency_key));
+            }
+            if !patch_source_audit_id.is_empty() {
+                record.insert("recoveryPatchSourceAuditId".into(), json!(patch_source_audit_id));
+            }
+            // A later failure does not undo published requests. Persist only their IDs.
+            if !request_ids.is_empty() {
+                record.insert("summary".into(), json!({ "adminRequestIds": request_ids }));
+            }
+            write_audit_record(&self.env, record).ok()?.remove("auditId")
+        };
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
         let mut admin_request_ids = JsonObject::new();
@@ -905,26 +924,15 @@ impl Runtime {
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
-                let mut audit_rec = JsonObject::new();
-                audit_rec.insert("action".to_string(), json!(tool.name));
-                audit_rec.insert("capability".to_string(), json!(tool.capability));
-                audit_rec.insert(
-                    "profile".to_string(),
-                    json!(resolve_automation_profile(&self.env)),
-                );
-                audit_rec.insert("outcome".to_string(), json!("failure"));
-                audit_rec.insert("planId".to_string(), json!(plan_id));
-                if !idempotency_key.is_empty() {
-                    audit_rec.insert("idempotencyKey".to_string(), json!(idempotency_key));
-                }
-                if !patch_source_audit_id.is_empty() {
-                    audit_rec.insert(
-                        "recoveryPatchSourceAuditId".to_string(),
-                        json!(patch_source_audit_id),
-                    );
-                }
-                let _ = write_audit_record(&self.env, audit_rec);
+                let audit_id = record_audit("failure", &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
+                ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
+                if let Some(id) = audit_id {
+                    ev.insert("auditId".into(), id);
+                }
+                if !admin_request_ids.is_empty() {
+                    ev.insert("adminRequestIds".into(), Value::Object(admin_request_ids));
+                }
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
                 // A later failure does not stop sessions started by earlier steps.
@@ -943,28 +951,7 @@ impl Runtime {
             }
         }
 
-        let mut audit_rec = JsonObject::new();
-        audit_rec.insert("action".to_string(), json!(tool.name));
-        audit_rec.insert("capability".to_string(), json!(tool.capability));
-        audit_rec.insert(
-            "profile".to_string(),
-            json!(resolve_automation_profile(&self.env)),
-        );
-        audit_rec.insert("outcome".to_string(), json!("success"));
-        audit_rec.insert("planId".to_string(), json!(plan_id));
-        if !idempotency_key.is_empty() {
-            audit_rec.insert("idempotencyKey".to_string(), json!(idempotency_key));
-        }
-        if !patch_source_audit_id.is_empty() {
-            audit_rec.insert(
-                "recoveryPatchSourceAuditId".to_string(),
-                json!(patch_source_audit_id),
-            );
-        }
-        let audit_id = write_audit_record(&self.env, audit_rec)
-            .ok()
-            .and_then(|r| r.get("auditId").and_then(Value::as_str).map(ToString::to_string))
-            .unwrap_or_default();
+        let audit_id = record_audit("success", &admin_request_ids);
 
         let mut data = JsonObject::new();
         data.insert("planId".to_string(), json!(plan_id));
@@ -978,10 +965,12 @@ impl Runtime {
             data.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
         }
         data.insert("replayed".to_string(), json!(false));
-        data.insert("auditId".to_string(), json!(audit_id));
-
         let mut ev = workflow_run_evidence(plan_id, step_receipts);
-        ev.insert("auditId".to_string(), json!(audit_id));
+        ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
+        // Preserve the existing empty-string auditId on an unconfirmed success write.
+        let audit_id = audit_id.unwrap_or_else(|| json!(""));
+        data.insert("auditId".into(), audit_id.clone());
+        ev.insert("auditId".into(), audit_id);
         success(tool, started_at, data, ev)
     }
 }
