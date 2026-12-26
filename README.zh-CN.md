@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.306](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.307](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -56,6 +56,7 @@ Claude Desktop 等 mcpServers 客户端在 JSON 中使用相同的可执行文�
 
 1. 调用 window.list，传入 {"evidenceLevel":"standard"}，保留目标的 windowHandleHash；应用重建窗口后须重新定位。
    已知部分标题时可加上 {"titleContains":"报告"}。先按子串匹配，再应用 limit；仅 ASCII 字母忽略大小写。titleFilterComplete=false 表示有标题无法确认，此时空列表不能证明目标不存在。
+   用 observe.waitFor 等待 window_present 或 window_absent 时，将 titleContains 放在 query 内。未指定句柄时，标题明确不匹配的窗口不占用 200 个候选名额。若标题无法读取且其他条件也无法排除该窗口，则不能确认目标不存在。
 2. 将标识传给 screenshot.capture，通常先使用 minimizedStrategy: "report_only"。使用结果前检查 ok、error 和帧可靠性。
 
 | 任务 | 路径与默认行为 |

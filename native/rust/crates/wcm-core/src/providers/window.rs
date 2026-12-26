@@ -734,28 +734,53 @@ mod imp {
     pub(crate) fn window_list_filtered(
         limit: usize, include_untitled: bool, title_contains: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
-        window_list_selected(limit, include_untitled, title_contains, None)
+        window_list_selected(WindowListPage::new(limit, include_untitled, title_contains), None)
     }
 
     pub fn window_list_by_hash(window_handle_hash: &str) -> Result<JsonObject, ProviderError> {
-        window_list_selected(200, true, None, Some(window_handle_hash))
+        window_list_selected(WindowListPage::new(200, true, None), Some(window_handle_hash))
+    }
+
+    pub(crate) fn window_wait_candidates(title_contains: Option<&str>) -> Result<JsonObject, ProviderError> {
+        match title_contains {
+            Some(needle) => window_list_selected(WindowListPage::for_title_wait(needle), None),
+            None => window_list(200, true),
+        }
+    }
+
+    enum TitleFilter {
+        All,
+        Titled,
+        Contains(String),
+        WaitCandidate(String),
     }
 
     struct WindowListPage {
         limit: usize,
-        include_untitled: bool,
-        title_contains: Option<String>,
+        filter: TitleFilter,
         windows: Vec<Value>,
         truncated: bool,
         title_filter_complete: bool,
     }
 
     impl WindowListPage {
+        fn for_title_wait(title_contains: &str) -> Self {
+            Self::with_filter(200, TitleFilter::WaitCandidate(title_contains.to_ascii_lowercase()))
+        }
+
         fn new(limit: usize, include_untitled: bool, title_contains: Option<&str>) -> Self {
+            let filter = match title_contains {
+                Some(text) => TitleFilter::Contains(text.to_ascii_lowercase()),
+                None if include_untitled => TitleFilter::All,
+                None => TitleFilter::Titled,
+            };
+            Self::with_filter(limit, filter)
+        }
+
+        fn with_filter(limit: usize, filter: TitleFilter) -> Self {
             Self {
                 limit: limit.clamp(1, 200),
-                include_untitled,
-                title_contains: title_contains.map(str::to_ascii_lowercase),
+                filter,
                 windows: Vec::new(),
                 truncated: false,
                 title_filter_complete: true,
@@ -764,16 +789,20 @@ mod imp {
 
         // EnumWindows continues until one extra match proves the page is truncated.
         fn visit(&mut self, title: Option<String>, describe: impl FnOnce(Option<String>) -> JsonObject) -> bool {
-            if !self.include_untitled || self.title_contains.is_some() {
-                let Some(text) = title.as_deref() else {
+            let include = match (&self.filter, title.as_deref()) {
+                // A wait can still rule out an unreadable title by class or process.
+                (TitleFilter::All, _) | (TitleFilter::WaitCandidate(_), None) => true,
+                (_, None) => {
                     self.title_filter_complete = false;
-                    return true;
-                };
-                if text.trim().is_empty()
-                    || self.title_contains.as_ref().is_some_and(|needle| !text.to_ascii_lowercase().contains(needle))
-                {
-                    return true;
+                    false
                 }
+                (TitleFilter::Titled, Some(text)) => !text.trim().is_empty(),
+                (TitleFilter::Contains(needle) | TitleFilter::WaitCandidate(needle), Some(text)) => {
+                    text.to_ascii_lowercase().contains(needle)
+                }
+            };
+            if !include {
+                return true;
             }
             if self.windows.len() >= self.limit {
                 self.truncated = true;
@@ -785,18 +814,16 @@ mod imp {
     }
 
     fn window_list_selected(
-        limit: usize, include_untitled: bool, title_contains: Option<&str>, window_handle_hash: Option<&str>,
+        mut page: WindowListPage, window_handle_hash: Option<&str>,
     ) -> Result<JsonObject, ProviderError> {
         let selected_hash = window_handle_hash.map(|hash| hash.trim().to_ascii_lowercase());
         let route = if selected_hash.is_some() { "win32-window-query" } else { "win32-window-list" };
-        let enumeration_scope = if title_contains.is_some() {
-            "visible_title_matches"
-        } else if include_untitled {
-            "visible_top_level"
-        } else {
-            "visible_titled_top_level"
+        let enumeration_scope = match page.filter {
+            TitleFilter::WaitCandidate(_) => "visible_title_candidates",
+            TitleFilter::Contains(_) => "visible_title_matches",
+            TitleFilter::All => "visible_top_level",
+            TitleFilter::Titled => "visible_titled_top_level",
         };
-        let mut page = WindowListPage::new(limit, include_untitled, title_contains);
         enum_top_windows(|hwnd| {
             if selected_hash.as_ref().is_some_and(|hash| hash_handle(hwnd_raw(hwnd)) != *hash)
                 || !unsafe { IsWindowVisible(hwnd) }.as_bool()
@@ -1247,6 +1274,39 @@ mod imp {
         use super::*;
 
         #[test]
+        fn window_wait_filters_unrelated_titles_before_the_candidate_limit() {
+            let mut page = WindowListPage::for_title_wait("报告 Key");
+            for _ in 0..200 {
+                assert!(page.visit(Some("other".into()), |_| panic!("unrelated window")));
+            }
+            assert!(page.windows.is_empty());
+            assert!(!page.truncated);
+            assert!(page.visit(Some("报告 KEY - Editor".into()), |title| {
+                JsonObject::from_iter([("title".into(), json!(title))])
+            }));
+            assert_eq!(page.windows, [json!({"title": "报告 KEY - Editor"})]);
+            assert!(!page.truncated);
+            assert!(page.title_filter_complete);
+        }
+
+        #[test]
+        fn window_wait_keeps_unreadable_title_candidates_for_other_selectors() {
+            let mut page = WindowListPage::for_title_wait("key");
+            assert!(page.visit(None, |title| {
+                JsonObject::from_iter([("titleReadComplete".into(), json!(title.is_some()))])
+            }));
+            assert_eq!(page.windows, [json!({"titleReadComplete": false})]);
+            assert!(page.title_filter_complete);
+            for _ in 1..200 {
+                assert!(page.visit(Some("key".into()), |_| JsonObject::new()));
+            }
+            assert!(page.visit(Some("other".into()), |_| panic!("unrelated window")));
+            assert!(!page.truncated);
+            assert!(!page.visit(None, |_| panic!("over limit")));
+            assert!(page.truncated);
+        }
+
+        #[test]
         fn window_list_filters_before_limit_and_reads_metadata_only_for_returned_matches() {
             let mut page = WindowListPage::new(1, true, Some("文档 KEY"));
             for title in ["", "unrelated", "文档key", "key"] {
@@ -1354,7 +1414,7 @@ pub(crate) use imp::{
 };
 
 #[cfg(windows)]
-pub(crate) use imp::window_list_filtered;
+pub(crate) use imp::{window_list_filtered, window_wait_candidates};
 
 #[cfg(windows)]
 pub use imp::{
@@ -1380,6 +1440,13 @@ pub(crate) fn window_list_filtered(
     limit: usize, include_untitled: bool, _title_contains: Option<&str>,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
     window_list(limit, include_untitled)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_wait_candidates(
+    _title_contains: Option<&str>,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    window_list(200, true)
 }
 
 #[cfg(not(windows))]
