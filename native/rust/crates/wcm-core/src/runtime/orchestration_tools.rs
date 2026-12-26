@@ -293,6 +293,12 @@ impl Runtime {
                     .ok()
                     .and_then(|r| r.get("auditId").and_then(Value::as_str).map(ToString::to_string));
                 let mut ev = JsonObject::new();
+                // Workflows retain evidence but omit the step's data.
+                for key in [
+                    "mode", "dryRun", "execute", "simulated", "pipelineExecuted", "dispatched", "verified",
+                ] {
+                    ev.insert(key.into(), pipeline[key].clone());
+                }
                 ev.insert("provider".to_string(), json!("maa"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
                 if let Some(id) = audit_id {
@@ -301,17 +307,23 @@ impl Runtime {
                 success(tool, started_at, pipeline, ev)
             }
             Err(err) => {
-                let mut ev = err.payload.clone();
+                let mut ev = err.payload;
                 ev.insert("provider".to_string(), json!("maa"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                let unavailable = err.code == "provider_unavailable";
+                let next_action = if unavailable {
+                    "Use dryRun=true to scan only. Do not retry native pipeline execution in this runtime."
+                } else {
+                    "Use a safe Maa pipeline and provide a valid windowHandleHash when executing."
+                };
                 failure(
                     tool,
                     started_at,
                     &err.code,
                     err.message,
-                    "Use a safe Maa pipeline and provide a valid windowHandleHash when executing.",
+                    next_action,
                     ev,
-                    true,
+                    !unavailable,
                 )
             }
         }
@@ -919,11 +931,12 @@ impl Runtime {
                 "ok": ok,
             }));
             if !ok {
-                let code = step_res
-                    .get("error")
+                let step_error = step_res.get("error");
+                let code = step_error
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
+                let recoverable = step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
                 let audit_id = record_audit("failure", &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -944,9 +957,13 @@ impl Runtime {
                     started_at,
                     code,
                     format!("workflow.run failed at step {idx} ({}).", step.tool),
-                    "Inspect evidence.stepReceipts for prior dispatch and the failed step before retrying or supplying recoveryPatches.",
+                    if recoverable {
+                        "Inspect evidence.stepReceipts for prior dispatch and the failed step before retrying or supplying recoveryPatches."
+                    } else {
+                        "Do not repeat this workflow. Inspect evidence.stepReceipts for prior dispatch and the failed step's nextAction."
+                    },
                     ev,
-                    true,
+                    recoverable,
                 );
             }
         }
@@ -1767,6 +1784,53 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn maa_native_execution_stops_workflows_without_a_success_or_replay() {
+        let dir = std::env::temp_dir().join(format!("wcm-maa-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "system-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        let log = crate::audit::audit_log_path(&env);
+        let runtime = Runtime::new(env);
+        let request = json!({
+            "pipeline": {"check": {"action": "DoNothing"}},
+            "windowHandleHash": "0000000000000000", "dryRun": false, "execute": true
+        });
+        let direct = runtime.run_tool("maa.run", &request);
+        let plan = json!({
+            "idempotencyKey": "maa-run",
+            "steps": [{"tool": "maa.run", "arguments": request}, {"tool": "health"}]
+        });
+        let first = runtime.run_tool("workflow.run", &plan);
+        let again = runtime.run_tool("workflow.run", &plan);
+        let records = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(direct["ok"], false);
+        assert_eq!(direct["error"]["code"], "provider_unavailable");
+        assert_eq!(direct["error"]["recoverable"], false);
+        assert_eq!(direct["evidence"]["mode"], "native");
+        for field in ["pipelineExecuted", "dispatched", "verified"] {
+            assert_eq!(direct["evidence"][field], false, "{field}");
+        }
+        for result in [first, again] {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            assert_eq!(result["error"]["recoverable"], false);
+            assert_eq!(result["evidence"]["stepsRun"], 1);
+            assert_eq!(result["evidence"]["failedStepIndex"], 0);
+            let step = &result["evidence"]["stepReceipts"]["0"]["result"];
+            assert_eq!(step["evidence"]["pipelineExecuted"], false);
+        }
+        assert_eq!(records.lines().count(), 2);
+        for line in records.lines() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["action"], "workflow.run");
+            assert_eq!(record["outcome"], "failure");
+        }
     }
 
     #[test]
