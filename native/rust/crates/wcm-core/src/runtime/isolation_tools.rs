@@ -6,6 +6,22 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::Runtime;
 
+pub(super) fn replay_warning(receipt: &JsonObject) -> Option<&'static str> {
+    // Only this request's progress matters. lastOperation and ttlCleanup may describe other work.
+    // A missing manager or worker reply has dispatched=null, not a negative acknowledgement.
+    let possible_effect = matches!(receipt.get("dispatched"), Some(Value::Bool(true) | Value::Null))
+        || receipt.get("partialDispatchPossible") == Some(&Value::Bool(true))
+        || receipt.get("minimizedWakeApplied") == Some(&Value::Bool(true));
+    if !possible_effect {
+        return None;
+    }
+    Some(if receipt.get("action").and_then(Value::as_str) == Some("close") {
+        "Do not replay automatically. Inspect sessionId and match requestId to lastOperation. Retry close explicitly only if cleanupPending is true."
+    } else {
+        "Do not replay automatically. Match requestId to lastOperation on inspect(sessionId), or to expiredRequestReceipts on inspect without sessionId."
+    })
+}
+
 impl Runtime {
     pub(super) fn isolation_session(
         &self,
@@ -60,7 +76,11 @@ impl Runtime {
             }
             Err(err) => self.windows_provider_failure(
                 tool, started_at, &err,
-                "Inspect this sessionId and its lastOperation before retrying. A timeout may follow process creation or an application action; do not replay launch or interaction automatically. Start the explicitly gated owned worker before capture/find/interact. System input, message fallback, and arbitrary-app support are not provided.",
+                if err.payload.get("requestExpiredBeforeExecution") == Some(&Value::Bool(true)) {
+                    "Request expired before execution. Inspect without sessionId and check expiredRequestReceipts by requestId."
+                } else {
+                    "Check the inputs and inspect the sessionId. Start the explicitly gated owned worker before capture, find or interact."
+                },
             ),
         }
     }
@@ -70,6 +90,65 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::types::RuntimeEnv;
+
+    #[cfg(windows)]
+    #[test]
+    fn isolation_session_distinguishes_a_lost_reply_from_confirmed_queue_expiry() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION".into(), "1".into());
+        let mut runtime = Runtime::new(env);
+        runtime.isolated_sessions = crate::providers::isolated_desktop::IsolationSessions::drop_then_expire_for_test();
+        let args = json!({"action":"interact", "sessionId":"fixture", "windowHandleHash":"0123456789abcdef"});
+        let lost = runtime.run_tool("isolation.session", &args);
+        let expired = runtime.run_tool("isolation.session", &args);
+        assert_eq!(lost["error"]["code"], "provider_unavailable");
+        assert_eq!(expired["error"]["code"], "timeout");
+        assert_ne!(lost["evidence"]["requestId"], expired["evidence"]["requestId"]);
+        for level in ["summary", "standard"] {
+            for (raw, known) in [(&lost, false), (&expired, true)] {
+                let res = crate::result::apply_evidence_level(raw.clone(), Some(level), None);
+                let ev = &res["evidence"];
+                assert_eq!(ev["requestId"], raw["evidence"]["requestId"]);
+                assert_eq!(ev["sessionId"], "fixture");
+                assert_eq!(ev["requestSubmitted"], true);
+                assert_eq!(ev["requestCompleted"], known);
+                assert_eq!(ev["requestExpiredBeforeExecution"], json!(known.then_some(true)));
+                assert_eq!(ev["dispatched"], json!(known.then_some(false)));
+                assert_eq!(res["error"]["recoverable"], known, "{level}");
+                let next = res["error"]["nextAction"].as_str().unwrap();
+                assert!(next.contains("requestId"));
+                if !known {
+                    assert!(next.contains("Do not replay") && next.contains("lastOperation"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_recovery_uses_current_dispatch_not_previous_work_or_timeout_code() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("isolation.session").unwrap();
+        for (payload, recoverable) in [
+            (json!({"action":"launch", "requestSubmitted":true, "requestCompleted":false, "dispatched":null}), false),
+            (json!({"action":"launch", "dispatched":true, "processResumeAcknowledged":true}), false),
+            (json!({"action":"interact", "requestCompleted":true, "workerRequestCompleted":false, "dispatched":null}), false),
+            (json!({"action":"startWorker", "partialDispatchPossible":true}), false),
+            (json!({"action":"capture", "dispatched":false, "minimizedWakeApplied":true}), false),
+            (json!({"action":"close", "dispatched":null, "cleanupPending":true}), false),
+            (json!({"action":"capture", "requestSubmitted":false, "dispatched":false}), true),
+            (json!({"action":"launch", "dispatched":false, "lastOperation":{"dispatched":true},
+                "ttlCleanup":{"dispatched":true}}), true),
+        ] {
+            let err = crate::providers::ProviderError::new("timeout", "fixture", payload.as_object().unwrap().clone());
+            let response = runtime.windows_provider_failure(&tool, crate::result::now_ms(), &err, "Inspect inputs.");
+            let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+            assert_eq!(response["error"]["recoverable"], recoverable, "{payload}");
+            let next = response["error"]["nextAction"].as_str().unwrap();
+            assert_eq!(next.contains("Do not replay"), !recoverable);
+            assert_eq!(next.contains("cleanupPending"), payload["action"] == "close");
+            assert_eq!(response["evidence"].get("dispatched"), payload.get("dispatched"));
+        }
+    }
 
     #[test]
     fn isolated_capture_failure_retains_native_unknowns_in_standard_and_summary_evidence() {

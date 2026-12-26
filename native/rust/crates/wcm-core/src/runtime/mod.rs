@@ -608,10 +608,16 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut ev = err.payload.clone();
-        let input_may_have_taken_effect = matches!(
+        let replay_warning = if tool.name == "isolation.session" {
+            isolation_tools::replay_warning(&ev)
+        } else if matches!(
             ev.get("route").and_then(Value::as_str),
             Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input")
-        ) && ev.get("dispatched") != Some(&Value::Bool(false));
+        ) && ev.get("dispatched") != Some(&Value::Bool(false)) {
+            Some("Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing.")
+        } else {
+            None
+        };
         let window_unconfirmed = ["keyboardForegroundMatched", "pointerWindowMatched"].iter()
             .any(|key| ev.get(*key).is_some_and(|matched| matched != &Value::Bool(true)));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
@@ -623,13 +629,9 @@ impl Runtime {
             started_at,
             &err.code,
             err.message.clone(),
-            if input_may_have_taken_effect {
-                "Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."
-            } else {
-                next_action
-            },
+            replay_warning.unwrap_or(next_action),
             ev,
-            !input_may_have_taken_effect && !window_unconfirmed,
+            replay_warning.is_none() && !window_unconfirmed,
         )
     }
 
