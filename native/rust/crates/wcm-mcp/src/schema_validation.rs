@@ -94,6 +94,47 @@ fn validate_against_schema_depth(
         });
     }
 
+    // The catalog uses JSON Schema conditionals for arguments whose validity
+    // depends on another field (for example, observe.waitFor's
+    // expectedToggleState).  Keep the branch validation in this small
+    // validator rather than relying on the runtime to reject calls after the
+    // published schema has already accepted them.
+    if let Some(if_schema) = schema.get("if").and_then(Value::as_object) {
+        let condition_matches =
+            validate_against_schema_depth(value, if_schema, path, depth + 1).is_none();
+        let branch = if condition_matches {
+            schema.get("then")
+        } else {
+            schema.get("else")
+        };
+        if let Some(branch_schema) = branch.and_then(Value::as_object)
+            && let Some(issue) =
+                validate_against_schema_depth(value, branch_schema, path, depth + 1)
+        {
+            return Some(issue);
+        }
+    }
+
+    if let Some(not_schema) = schema.get("not").and_then(Value::as_object)
+        && validate_against_schema_depth(value, not_schema, path, depth + 1).is_none()
+    {
+        // Required-only `not` schemas are common in the catalog. Point at the
+        // rejected field when possible so clients can repair the request
+        // without having to interpret a schema-level error.
+        let issue_path = not_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .and_then(|required| required.first())
+            .and_then(Value::as_str)
+            .map_or_else(|| path.to_string(), |field| format!("{path}.{field}"));
+        return Some(SchemaValidationIssue {
+            path: issue_path,
+            reason: "not".to_string(),
+            expected: json!("schema must not match"),
+            actual: value_type(value).to_string(),
+        });
+    }
+
     if let Some(num) = value.as_f64() {
         if let Some(min) = schema.get("minimum").and_then(Value::as_f64)
             && num < min
@@ -404,6 +445,67 @@ mod tests {
         let issue = validate_against_schema(&json!({ "k": 42 }), &schema, "$").unwrap();
         assert_eq!(issue.path, "$.k");
         assert_eq!(issue.reason, "type");
+    }
+
+    #[test]
+    fn validates_if_then_else_and_not_conditionals() {
+        let schema = schema_obj(json!({
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string" },
+                "value": { "type": "string" }
+            },
+            "if": {
+                "properties": { "mode": { "const": "strict" } },
+                "required": ["mode"]
+            },
+            "then": { "required": ["value"] },
+            "else": { "not": { "required": ["value"] } }
+        }));
+
+        assert!(
+            validate_against_schema(&json!({"mode": "strict", "value": "ok"}), &schema, "$")
+                .is_none()
+        );
+        let issue = validate_against_schema(&json!({"mode": "strict"}), &schema, "$").unwrap();
+        assert_eq!(issue.path, "$.value");
+        assert_eq!(issue.reason, "required");
+
+        assert!(validate_against_schema(&json!({"mode": "normal"}), &schema, "$").is_none());
+        let issue = validate_against_schema(
+            &json!({"mode": "normal", "value": "unexpected"}),
+            &schema,
+            "$",
+        )
+        .unwrap();
+        assert_eq!(issue.path, "$.value");
+        assert_eq!(issue.reason, "not");
+    }
+
+    #[test]
+    fn observe_wait_for_conditional_schema_rejects_toggle_state_mismatch() {
+        let tool = wcm_core::tool_by_name("observe.waitFor").expect("catalog tool");
+        assert!(
+            validate_mcp_tool_arguments(
+                &tool,
+                &json!({ "condition": "uia_toggle_state", "expectedToggleState": "on" })
+            )
+            .is_none()
+        );
+
+        let missing =
+            validate_mcp_tool_arguments(&tool, &json!({ "condition": "uia_toggle_state" }))
+                .expect("toggle condition requires expected state");
+        assert_eq!(missing.path, "$.expectedToggleState");
+        assert_eq!(missing.reason, "required");
+
+        let unsupported = validate_mcp_tool_arguments(
+            &tool,
+            &json!({ "condition": "text_present", "expectedToggleState": "on" }),
+        )
+        .expect("toggle state is unsupported for text conditions");
+        assert_eq!(unsupported.path, "$.expectedToggleState");
+        assert_eq!(unsupported.reason, "not");
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub const SCREENSHOT_MIN_INTERVAL_MS: i64 = 1000;
 pub const MAX_IDEMPOTENCY_KEYS: usize = 100;
 pub const MAX_TARGETS: usize = 512;
 pub const MAX_SESSIONS: usize = 64;
+// A failed native UIA removal keeps a lease alive so `observe.stop` can retry.
+// Bound those retry leases just like live sessions; otherwise repeated failures
+// can retain an unbounded number of callbacks and native handles.
+pub const MAX_PENDING_NATIVE_CLEANUPS: usize = MAX_SESSIONS;
 pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
 pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 
@@ -116,13 +120,46 @@ struct PendingNativeCleanup {
 }
 
 impl RuntimeState {
+    fn prune_completed_native_cleanup(&mut self) {
+        self.pending_native_cleanup
+            .retain(|_, pending| !pending.subscription.cleanup_complete());
+    }
+
+    fn native_cleanup_capacity_available(&mut self, new_session_has_native_uia: bool) -> bool {
+        self.prune_completed_native_cleanup();
+        if self.pending_native_cleanup.len() < MAX_PENDING_NATIVE_CLEANUPS {
+            return true;
+        }
+        // A native subscription can fail after allocating a callback lease, so
+        // never start one when all retry slots are occupied. Lightweight
+        // observations do not allocate a new native lease; only reject them if
+        // session insertion would evict a session that still owns one.
+        if new_session_has_native_uia {
+            return false;
+        }
+        if self.sessions.len() < MAX_SESSIONS {
+            return true;
+        }
+        !self
+            .sessions
+            .values()
+            .min_by_key(|session| (session.expires_at, session.created_at))
+            .is_some_and(|session| session.native_uia.is_some())
+    }
+
     fn retain_native_cleanup(
         &mut self, session_id: String, expires_at: i64,
         subscription: crate::providers::uia_events::NativeSubscription,
     ) -> bool {
-        self.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
+        self.prune_completed_native_cleanup();
         subscription.cancel();
         if !subscription.cleanup_complete() {
+            if self.pending_native_cleanup.len() >= MAX_PENDING_NATIVE_CLEANUPS {
+                // Do not silently grow the retry lease set. The caller reports
+                // that an explicit retry is unavailable and the dropped lease
+                // still performs its best-effort cancellation.
+                return false;
+            }
             self.pending_native_cleanup.insert(session_id, PendingNativeCleanup { expires_at, subscription });
             return true;
         }
@@ -161,6 +198,15 @@ impl Runtime {
 
     pub fn env(&self) -> &RuntimeEnv {
         &self.env
+    }
+
+    // A new observation may evict an existing session, so reserve capacity
+    // before doing any provider work that could create another native lease.
+    pub(super) fn observation_cleanup_capacity_available(&self, new_session_has_native_uia: bool) -> bool {
+        self.state
+            .write()
+            .map(|mut guard| guard.native_cleanup_capacity_available(new_session_has_native_uia))
+            .unwrap_or(false)
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
@@ -269,7 +315,7 @@ impl Runtime {
                 guard.retire_session(expired);
             }
         }
-        guard.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
+        guard.prune_completed_native_cleanup();
         // Enumeration, registration and waiting for the lock consume the new session's TTL.
         if session.expires_at <= now_ms() {
             return Err(SessionStoreFailure::Expired(Box::new(session)));

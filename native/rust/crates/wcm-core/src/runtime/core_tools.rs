@@ -491,6 +491,29 @@ impl Runtime {
                 "observe.start(includeUiaEvents=true) requires windowHandleHash.",
             );
         }
+        if !self.observation_cleanup_capacity_available(include_uia_events) {
+            let mut error = crate::providers::ProviderError::unavailable(
+                "Native UIA cleanup retry capacity is exhausted.",
+            );
+            error.payload.insert(
+                "degradedReason".to_string(),
+                json!("native_cleanup_retry_capacity_exhausted"),
+            );
+            error.payload.insert(
+                "pendingNativeCleanupLimit".to_string(),
+                json!(super::MAX_PENDING_NATIVE_CLEANUPS),
+            );
+            error.payload.insert("sessionStored".to_string(), json!(false));
+            error.payload.insert("nativeUiaSubscriptionAttempted".to_string(), json!(false));
+            error.payload.insert("dispatched".to_string(), json!(false));
+            error.payload.insert("verified".to_string(), json!(false));
+            return self.windows_provider_failure(
+                tool,
+                started_at,
+                &error,
+                "Retry observe.stop for a pending sessionId before starting another observation.",
+            );
+        }
         if let Some(hash) = &uia_hash {
             hints.insert("windowHandleHash".to_string(), json!(hash));
         }
@@ -4069,6 +4092,64 @@ mod tests {
         assert!(runtime.state.read().unwrap().pending_native_cleanup.is_empty());
         assert_eq!(runtime.run_tool("observe.stop", &json!({"sessionId": "finished-start"}))["data"]["stopped"], false);
         assert_eq!(worker.join().unwrap(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cleanup_retry_leases_reject_new_native_observations() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"),
+                0,
+                uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+        assert!(!runtime.observation_cleanup_capacity_available(true));
+        assert_eq!(
+            runtime.state.read().unwrap().pending_native_cleanup.len(),
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:test",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(
+            rejected["evidence"]["degradedReason"],
+            "native_cleanup_retry_capacity_exhausted",
+        );
+        assert_eq!(rejected["evidence"]["sessionStored"], false);
+        assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_native_cleanup_capacity_still_allows_lightweight_observations() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"),
+                0,
+                uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+        assert!(runtime.observation_cleanup_capacity_available(false));
+
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({"includeWindowSummary": false}),
+        );
+        assert_eq!(started["ok"], true, "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap_or_default();
+        assert!(!session_id.is_empty());
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
     }
 
     #[test]
