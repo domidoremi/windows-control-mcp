@@ -97,6 +97,20 @@ pub struct CompletedIdempotencyRecord {
     pub source_audit_id: String,
 }
 
+enum CachedPlan {
+    Completed(CompletedIdempotencyRecord),
+    FailedAfterExec { plan_id: String, prior_failure: JsonObject },
+}
+
+impl CachedPlan {
+    fn plan_id(&self) -> &str {
+        match self {
+            Self::Completed(record) => &record.plan_id,
+            Self::FailedAfterExec { plan_id, .. } => plan_id,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
     targets: HashMap<String, JsonObject>,
@@ -104,8 +118,8 @@ struct RuntimeState {
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
     in_flight_plans: HashMap<String, String>,
-    completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
-    completed_idempotency_order: Vec<String>,
+    cached_plans: HashMap<String, CachedPlan>,
+    cached_plan_order: Vec<String>,
     last_screenshot_at: i64,
     screenshot_in_flight: bool,
 }
@@ -212,7 +226,10 @@ impl Runtime {
         replay_key: &str,
     ) -> Option<CompletedIdempotencyRecord> {
         let guard = self.state.read().ok()?;
-        guard.completed_idempotency_keys.get(replay_key).cloned()
+        match guard.cached_plans.get(replay_key)? {
+            CachedPlan::Completed(record) => Some(record.clone()),
+            CachedPlan::FailedAfterExec { .. } => None,
+        }
     }
 
     pub fn remember_completed_idempotency_record(
@@ -220,16 +237,17 @@ impl Runtime {
         replay_key: impl Into<String>,
         record: CompletedIdempotencyRecord,
     ) {
-        let replay_key = replay_key.into();
+        self.remember_plan(replay_key.into(), CachedPlan::Completed(record));
+    }
+
+    fn remember_plan(&self, replay_key: String, record: CachedPlan) {
         let Ok(mut guard) = self.state.write() else {
             return;
         };
-        if !guard.completed_idempotency_keys.contains_key(&replay_key) {
-            guard.completed_idempotency_order.push(replay_key.clone());
+        if !guard.cached_plans.contains_key(&replay_key) {
+            guard.cached_plan_order.push(replay_key.clone());
         }
-        guard
-            .completed_idempotency_keys
-            .insert(replay_key.clone(), record);
+        guard.cached_plans.insert(replay_key.clone(), record);
 
         let replay_prefix = replay_key
             .find(':')
@@ -237,21 +255,21 @@ impl Runtime {
             .unwrap_or("");
 
         let mut namespace_count = guard
-            .completed_idempotency_keys
+            .cached_plans
             .keys()
             .filter(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix))
             .count();
 
         while namespace_count > MAX_IDEMPOTENCY_KEYS {
             let oldest_pos = guard
-                .completed_idempotency_order
+                .cached_plan_order
                 .iter()
                 .position(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix));
             let Some(pos) = oldest_pos else {
                 break;
             };
-            let oldest_key = guard.completed_idempotency_order.remove(pos);
-            guard.completed_idempotency_keys.remove(&oldest_key);
+            let oldest_key = guard.cached_plan_order.remove(pos);
+            guard.cached_plans.remove(&oldest_key);
             namespace_count = namespace_count.saturating_sub(1);
         }
     }
