@@ -1158,10 +1158,10 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
     }
 
     let page_id = page.get("id").and_then(Value::as_str).unwrap_or("page");
-    let target_id = format!(
-        "dom:{}",
-        hash_text_16(&format!("{page_id}:{selector}:{text}:{role}"))
-    );
+    // CSS selectors and visible text can both contain ':'. Keep their boundaries
+    // and include the endpoint because some pages only have a placeholder ID.
+    let locator = json!([page_id, ws_url, selector, text, role]);
+    let target_id = format!("dom:{}", hash_text_16(&locator.to_string()));
     let mut target = JsonObject::new();
     target.insert("targetId".to_string(), json!(target_id));
     target.insert("kind".to_string(), json!("dom"));
@@ -5266,6 +5266,50 @@ mod tests {
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
         env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), mock.target["wsUrl"].as_str().unwrap().into());
         crate::runtime::Runtime::new(env)
+    }
+
+    #[test]
+    fn dom_find_keeps_distinct_locators_in_the_same_runtime() {
+        let hit = Some(json!({"result":{"value":{"tagName":"BUTTON"}}}));
+        let mock = MockCdp::start(vec![
+            hit.clone(), hit.clone(), hit,
+            Some(json!({"result":{"value":{"ok":true, "dispatched":true}}})),
+        ]);
+        let runtime = direct_page_runtime(&mock);
+        let primary = json!({"selector":"button:enabled", "text":"Save"});
+        let secondary = json!({"selector":"button", "text":"enabled:Save"});
+        let first = runtime.run_tool("dom.find", &primary);
+        let same = runtime.run_tool("target.resolve", &json!({"kind":"dom", "query":primary}));
+        let other = runtime.run_tool("target.resolve", &json!({"kind":"dom", "query":secondary}));
+        for result in [&first, &same, &other] {
+            assert_eq!(result["ok"], true);
+        }
+        let id = &first["data"]["targetId"];
+        assert_eq!(id, &same["data"]["targetId"]);
+        let args = json!({"targetId":id});
+        let preview = runtime.run_tool("target.preview", &args);
+        let click = runtime.run_tool("action.click", &args);
+        assert_eq!(click["ok"], true);
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 4);
+        assert_ne!(id, &other["data"]["targetId"]);
+        assert_eq!(preview["data"]["target"], first["data"]["target"]);
+        let script = requests[3]["params"]["expression"].as_str().unwrap();
+        assert!(script.contains(r#"const sel = "button:enabled""#));
+        assert!(script.contains(r#"const txt = "Save""#));
+    }
+
+    #[test]
+    fn dom_find_distinguishes_page_endpoints_with_the_same_placeholder_id() {
+        let hit = Some(json!({"result":{"value":{"tagName":"BUTTON"}}}));
+        let first = MockCdp::start(vec![hit.clone()]);
+        let second = MockCdp::start(vec![hit]);
+        let find = |mock: &MockCdp| {
+            let result = direct_page_runtime(mock).run_tool("dom.find", &json!({"selector":"button"}));
+            assert_eq!(result["data"]["target"]["pageId"], "direct");
+            result["data"]["targetId"].clone()
+        };
+        assert_ne!(find(&first), find(&second));
     }
 
     #[test]

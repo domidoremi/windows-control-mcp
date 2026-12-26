@@ -81,6 +81,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
 - dom.find と DOM の target.resolve は解決時に空でないページ条件をすべて確認します。pageId は完全一致、pageUrl と pageTitle は大文字と小文字を区別する部分一致です。ページの WebSocket に直接接続した場合、接続先だけを確認し、タブを切り替えません。不一致なら dom_page_not_found、Target.getTargetInfo で確認できなければ dom_page_info_unavailable を返し、どちらも要素を検索しません。後者の場合は /json/list をサポートするループバック HTTP 接続を使用できます。条件なしの直接接続で返る direct は仮の値で、絞り込み用のページ ID ではありません。
+- DOM の targetId は現在のランタイム内だけで有効です。ページの接続先、ページ ID、セレクター、テキスト、ロールを別々に扱うため、CSS やラベルのコロンで項目の区切りが変わることはありません。DOM スクリプトは固定ノードではなく、その時点で一致する要素を操作します。再起動やページ遷移後は再検索してください。
 - DOM の action.setValue は編集可能なネイティブの input と textarea にのみ書き込みます。単一選択の select には action.select を使います。無効なコントロールは action.click も拒否します。これらの拒否では unsupported_target と dispatched=false を返し、domActionBlockedReason に disabled、read_only または unsupported_control を記録します。
 - DOM スクリプト、UIA 操作、Win32 バックグラウンドメッセージが失敗し、送信済みまたは送信の可能性がある場合は error.recoverable=false を返します。操作を繰り返さず、対象の状態と未解放のキーやボタンを確認してください。automation.step で検証だけが失敗した場合は actionResult.evidence.dispatched を確認し、観測だけを再試行します。スクリーンショットの失敗でクリックが取り消されることはありません。
 - x/y を省略した DOM ポインター操作では、action.interact は入力前と各押下前に、保存した中心点が現在の検索結果またはその子孫に当たるかを確認します。最後の確認は domHitTestPhase と domHitTestMatched に記録され、失敗時は以降の入力を止めます。dispatched=null なら移動や最初のクリックが済んでいる可能性があるため、再送せずページを確認してください。確認と入力は不可分ではなく、同一ノードの保証もありません。明示した x/y はビューポート座標で、この確認は行いません。
