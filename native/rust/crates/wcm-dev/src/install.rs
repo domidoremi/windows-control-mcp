@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use wcm_core::AUTOMATION_PROFILE_NAMES;
+use wcm_core::{AUTOMATION_PROFILE_NAMES, IncomingJson};
 
 use crate::client_entry::{
     EntrypointInspection, SERVER_NAME, absolutize, command_spec, inspect_entrypoint,
@@ -376,9 +376,12 @@ pub fn rollback_client(backup_path: &Path, config_path: &Path) -> Result<Rollbac
             config_path.display()
         ));
     }
-    let validated = read_json_object(backup_path)
+    let raw = fs::read_to_string(backup_path)
         .map_err(|err| format!("read backup JSON {}: {err}", backup_path.display()))?;
-    write_json_object(config_path, &Value::Object(validated))?;
+    let mut validated = parse_json_object(backup_path, &raw)?;
+    ensure_json_servers(&mut validated)?;
+    // Restore the exact snapshot we validated, including the original numeric literals.
+    write_config(config_path, raw.as_bytes())?;
     Ok(RollbackResult {
         ok: true,
         config_path: config_path.to_string_lossy().to_string(),
@@ -430,23 +433,33 @@ pub fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
 
 pub(crate) fn parse_json_object(path: &Path, raw: &str) -> Result<Map<String, Value>, String> {
     let trimmed = raw.trim_start_matches('\u{feff}');
-    let parsed: Value = serde_json::from_str(trimmed)
+    let parsed: IncomingJson = serde_json::from_str(trimmed)
         .map_err(|err| format!("parse JSON {}: {err}", path.display()))?;
-    match parsed {
+    if parsed.duplicate {
+        return Err(format!(
+            "duplicate JSON field in {}; remove duplicate keys before retrying",
+            path.display()
+        ));
+    }
+    match parsed.value {
         Value::Object(object) => Ok(object),
         _ => Err(format!("JSON root must be an object in {}", path.display())),
     }
 }
 
 fn write_json_object(path: &Path, value: &Value) -> Result<(), String> {
+    let mut rendered = serde_json::to_vec_pretty(value)
+        .map_err(|err| format!("serialize JSON: {err}"))?;
+    rendered.push(b'\n');
+    write_config(path, &rendered)
+}
+
+fn write_config(path: &Path, contents: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("create parent directory {}: {err}", parent.display()))?;
     }
-    let mut rendered = serde_json::to_string_pretty(value)
-        .map_err(|err| format!("serialize JSON: {err}"))?;
-    rendered.push('\n');
-    replace_config(path, |file| file.write_all(rendered.as_bytes()))
+    replace_config(path, |file| file.write_all(contents))
         .map_err(|err| format!("write {}: {err}", path.display()))
 }
 

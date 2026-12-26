@@ -3,8 +3,9 @@ use std::fmt;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, map::Entry};
 
-/// Keep the envelope for routing errors, but never dispatch ambiguous JSON.
-pub(super) struct Incoming {
+/// Repeated keys are replaced by null so callers can report errors using
+/// unambiguous fields. Reject the whole input if any object had a duplicate.
+pub struct Incoming {
     pub value: Value,
     pub duplicate: bool,
 }
@@ -43,7 +44,6 @@ impl<'de> Visitor<'de> for IncomingVisitor {
                     entry.insert(child.value);
                 }
                 Entry::Occupied(mut entry) => {
-                    // In particular, never echo either candidate for a repeated request id.
                     entry.insert(Value::Null);
                     duplicate = true;
                 }
