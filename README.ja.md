@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.328](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.329](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -89,3 +89,4 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 - intrusive クリックでは、明示または対象に紐づいた windowHandleHash があれば、移動前とボタン入力直前に物理画面座標の最上位ウィンドウを照合します。pointerWindowMatched が false（不一致）または null（取得不可）ならクリックしません。その場合、pointerWindowCheckPhase が before_move なら移動前、before_click ならカーソルが既に移動した可能性があります。自動再実行はしないでください。照合とクリックの間に状態が変わる可能性があり、一致しても特定のコントロールへの到達は保証されません。
 - Win32 のシステム入力は移動後にカーソル位置を確認し、読み取り失敗時や座標不一致時はクリックを送りません。確認とクリックは原子的ではありません。inputEventsRequested と inputEventsInserted は文字数ではなく SendInput のイベント数です。一部のみ送信した場合は dispatched=null、送信完了後の読み取り失敗では dispatched=true を保持します。どちらもアプリでの結果を証明しません。再送せず、対象とキーやボタンの状態を確認してください。
 - window.isolation は仮想デスクトップの所属を管理し、分離実行環境は作成しません。非表示の isolation.session ツールには WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 が必要です。明示的な startWorker には exec の確認と理由も必要です。自分が所有する非入力デスクトップと終了時にプロセスを終了する Job で、アプリ依存の限定的な画像取得と UIA 操作を行います。デスクトップ切り替え、システム入力、メッセージフォールバック、任意アプリへの対応は提供せず、セキュリティ境界でもありません。自分の分離セッションを閉じ、観測セッションを停止してください。ネイティブコールバックの削除が未確認の場合は、清掃状況を確認し、同じ sessionId で observe.stop を再試行できます。有効期限後も再試行できます。TTL クリーンアップは ttlCleanup に分けて記録し、ディスパッチ確認と取得可能なフォアグラウンド/カーソル観測を保持します。lastOperation を置き換えず、呼び出し元のリクエストも作成しません。後続の inspect は cleanupAttempted=false を返し、TTL クリーンアップ成功後の重複 close も同じ値を返します。TTL クリーンアップの失敗は確認でき、明示的な close で再試行できます。すでに封印されたセッションが launch を拒否した場合は cleanupAttempted=false を返し、元の cleanupReason と ttlCleanup を保持します。再試行できる清掃は明示的な close だけです。
+- isolation.session で応答がない場合、送信済みまたは送信の可能性がある場合、ウィンドウ復元後にキャプチャが失敗した場合は error.recoverable=false を返します。自動再実行はしないでください。sessionId を指定して inspect を実行し、lastOperation.requestId を失敗した requestId と照合します。キューの期限切れは sessionId なしで inspect を実行し、expiredRequestReceipts で確認します。実行前の期限切れを示すのは requestExpiredBeforeExecution=true です。記録がなくても未実行とは限りません。
