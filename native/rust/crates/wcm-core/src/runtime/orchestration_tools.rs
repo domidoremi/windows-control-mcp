@@ -394,13 +394,24 @@ impl Runtime {
                     "profile".to_string(),
                     json!(resolve_automation_profile(&self.env)),
                 );
-                audit_rec.insert("summary".to_string(), Value::Object(data.clone()));
+                // Keep caller-supplied impact descriptions in the request, not the audit log.
+                let summary = data.iter()
+                    .filter(|(key, _)| key.as_str() != "expectedImpact")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                audit_rec.insert("summary".to_string(), Value::Object(summary));
                 let audit_id = write_audit_record(&self.env, audit_rec)
                     .ok()
                     .and_then(|r| r.get("auditId").and_then(Value::as_str).map(ToString::to_string));
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("admin-broker"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                // Workflow receipts omit data. Keep the pending request identifiable there.
+                ev.insert("requestCreated".to_string(), json!(true));
+                for field in ["requestId", "status", "elevated"] {
+                    ev.insert(field.to_string(), data[field].clone());
+                }
+                ev.insert("auditRecorded".to_string(), json!(audit_id.is_some()));
                 if let Some(id) = audit_id {
                     ev.insert("auditId".to_string(), json!(id));
                 }
@@ -410,6 +421,9 @@ impl Runtime {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("admin-broker"));
                 ev.insert("nativeRuntime".to_string(), json!("rust"));
+                ev.insert("requestCreated".to_string(), json!(false));
+                ev.insert("elevated".to_string(), json!(false));
+                ev.insert("auditRecorded".to_string(), json!(false));
                 failure(
                     tool,
                     started_at,
@@ -865,9 +879,13 @@ impl Runtime {
     ) -> JsonObject {
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
+        let mut admin_request_ids = JsonObject::new();
         for (idx, step) in steps.into_iter().enumerate() {
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
+            if step.tool == "admin.request" && ok {
+                admin_request_ids.insert(idx.to_string(), step_res["data"]["requestId"].clone());
+            }
             step_receipts.insert(
                 idx.to_string(),
                 workflow_step_receipt(idx, &step.tool, &step_res),
@@ -944,6 +962,10 @@ impl Runtime {
         data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
+        // Replay carries historical IDs, never fresh receipts or approval state.
+        if !admin_request_ids.is_empty() {
+            data.insert("adminRequestIds".to_string(), Value::Object(admin_request_ids));
+        }
         data.insert("replayed".to_string(), json!(false));
         data.insert("auditId".to_string(), json!(audit_id));
 
