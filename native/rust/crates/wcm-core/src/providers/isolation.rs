@@ -248,18 +248,22 @@ impl VirtualDesktopInfo {
     }
 }
 
-/// Parse a canonical UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into a 16-byte GUID tuple.
-pub fn parse_uuid_parts(raw: &str) -> Option<(u32, u16, u16, [u8; 8])> {
-    let cleaned = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    let parts: Vec<&str> = cleaned.split('-').collect();
-    if parts.len() != 5 {
+pub type DesktopIdParts = (u32, u16, u16, [u8; 8]);
+
+/// Parse 8-4-4-4-12 hexadecimal digits with one optional pair of braces.
+pub fn parse_uuid_parts(raw: &str) -> Option<DesktopIdParts> {
+    let trimmed = raw.trim();
+    let cleaned = match trimmed.strip_prefix('{') {
+        Some(inner) => inner.strip_suffix('}')?,
+        None => trimmed,
+    };
+    if cleaned.len() != 36 {
         return None;
     }
-    if parts[0].len() != 8
-        || parts[1].len() != 4
-        || parts[2].len() != 4
-        || parts[3].len() != 4
-        || parts[4].len() != 12
+    let parts: Vec<&str> = cleaned.split('-').collect();
+    // from_str_radix also accepts a leading '+', which is not part of a GUID.
+    if parts.len() != 5 || parts.iter().zip([8, 4, 4, 4, 12])
+        .any(|(part, len)| part.len() != len || !part.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return None;
     }
@@ -444,23 +448,9 @@ mod win_vd {
 
     pub(crate) fn move_window_to_virtual_desktop(
         hwnd: HWND,
-        desktop_id_str: &str,
+        (d1, d2, d3, d4): DesktopIdParts,
         progress: &mut super::super::action_evidence::DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
-        let Some((d1, d2, d3, d4)) = parse_uuid_parts(desktop_id_str) else {
-            let mut payload = JsonObject::new();
-            payload.insert("ok".to_string(), json!(false));
-            payload.insert("code".to_string(), json!("validation_failed"));
-            payload.insert(
-                "message".to_string(),
-                json!("desktopId must be a valid UUID string (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."),
-            );
-            return Err(ProviderError::new(
-                "validation_failed",
-                "Invalid desktopId UUID format.",
-                payload,
-            ));
-        };
         let guid = GUID::from_values(d1, d2, d3, d4);
         let desktop_id = format_uuid_parts(d1, d2, d3, d4);
         let (_scope, mgr) = create_vdm()?;
@@ -786,5 +776,27 @@ mod tests {
             "12345678-9abc-def0-1234-56789abcdef0"
         );
         assert!(parse_uuid_parts("not-a-uuid").is_none());
+        for valid in [REQUESTED_DESKTOP, "  {12345678-9ABC-DEF0-1234-56789ABCDEF0}  "] {
+            assert_eq!(parse_uuid_parts(valid), Some((d1, d2, d3, d4)));
+        }
+    }
+
+    #[test]
+    fn desktop_move_rejects_malformed_ids_before_window_lookup() {
+        for invalid in [
+            format!("{{{REQUESTED_DESKTOP}"), format!("{REQUESTED_DESKTOP}}}"),
+            format!("{{{{{REQUESTED_DESKTOP}}}}}"),
+            "+2345678-9abc-def0-1234-56789abcdef0".into(),
+            "12345678-9abc-def0-1234-56+89abcdef0".into(),
+            "12345678-9abc-def0-1234-56789abcdeé".into(),
+        ] {
+            assert!(parse_uuid_parts(&invalid).is_none(), "{invalid}");
+            let error = crate::providers::window::window_move_to_virtual_desktop(
+                "fixture-no-such-window", &invalid,
+            ).unwrap_err();
+            assert_eq!(error.code, "validation_failed");
+            assert_eq!(error.payload["inputPath"], "$.desktopId");
+            assert_eq!(error.payload["dispatched"], false);
+        }
     }
 }
