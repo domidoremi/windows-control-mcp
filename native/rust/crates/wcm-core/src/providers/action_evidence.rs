@@ -232,6 +232,7 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "minimizedWakeAttempted", "cdpRequestWriteAttempted", "providerObservation",
         "domFocusRequestAttempted", "domFocusResultReceived", "domFocusCallAttempted",
         "domTargetFocused", "domFocusChanged",
+        "domHitTestPhase", "domHitTestMatched",
         "cleanupAttempted", "cleanupPrimitiveAttempts", "cleanupPrimitiveAcknowledgements",
         "cleanupDispatchAcknowledged", "pendingReleaseCount", "inputStateVerified", "cleanupErrors",
         "inputPath", "noOp", "noOpReason", "button", "deltaX", "deltaY",

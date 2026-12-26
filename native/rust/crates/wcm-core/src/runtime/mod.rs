@@ -607,7 +607,7 @@ impl Runtime {
         let mut ev = err.payload.clone();
         let input_may_have_taken_effect = matches!(
             ev.get("route").and_then(Value::as_str),
-            Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos")
+            Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input")
         ) && ev.get("dispatched") != Some(&Value::Bool(false));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
