@@ -138,6 +138,12 @@ fn expected_impact_schema() -> Value {
     })
 }
 
+fn interaction_impact_schema() -> Value {
+    let mut schema = expected_impact_schema();
+    schema["description"] = json!("For intrusive mode, review and include pointerClicked for click or keyboardInput for typeText and pressKey. Also provide acknowledgeIntrusive=true and a reason.");
+    schema
+}
+
 fn evidence_level_schema() -> Value {
     json!({
         "type": "string",
@@ -600,7 +606,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
                     "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001, "description": "With verifyVisualChange, verification.changeRatioMet compares the changed pixel fraction to this threshold. Smaller changes still set visualChangeObserved=true. A resize or incomparable frames yield no pixel ratio. Meeting the threshold does not verify the action." },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
-                    "expectedImpact": expected_impact_schema(),
+                    "expectedImpact": interaction_impact_schema(),
                     "reason": { "type": "string" }
                 }),
                 &["action"],

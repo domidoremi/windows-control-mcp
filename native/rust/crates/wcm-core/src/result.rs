@@ -265,6 +265,14 @@ pub fn summarize_data(value: Option<&Value>) -> JsonObject {
             Value::Bool(_) | Value::Number(_) | Value::Null => {
                 summary.insert(key.clone(), field.clone());
             }
+            // Keep the bounded impact suggestion usable as a schema-valid request field,
+            // including inside a workflow's nested step receipt.
+            Value::Array(items) if key == "nextInputValue"
+                && source.get("nextInputPath").and_then(Value::as_str) == Some("expectedImpact")
+                && items.len() == 1 && items[0].as_str().is_some_and(|s| s.len() <= 80) =>
+            {
+                summary.insert(key.clone(), field.clone());
+            }
             Value::Array(items) => {
                 summary.insert(format!("{key}Count"), json!(items.len()));
                 let preview: Vec<Value> = items

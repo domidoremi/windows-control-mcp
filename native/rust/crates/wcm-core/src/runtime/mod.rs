@@ -674,17 +674,32 @@ impl Runtime {
         if is_tool_enabled_by_profile(tool, &self.env) {
             return None;
         }
+        // action.interact is low-impact by default. Only its explicit system-input
+        // route enters this check and must declare the same effect as the direct tool.
+        let required_impact = if tool.name == "action.interact" {
+            match args.get("action").and_then(Value::as_str).map(str::trim) {
+                Some("click") => Some("pointerClicked"),
+                Some("typeText" | "pressKey") => Some("keyboardInput"),
+                _ => return invalid("$.action", "Unsupported intrusive action.interact action."),
+            }
+        } else if tool.risk == ToolRisk::Intrusive {
+            Some(required_intrusive_impact(tool))
+        } else {
+            None
+        };
         if args.get("acknowledgeIntrusive").and_then(Value::as_bool) != Some(true) {
             return Some(self.intrusive_preflight_failure(
                 tool,
                 started_at,
                 "acknowledgeIntrusive",
-                "acknowledgeIntrusive",
-                json!(true),
-                true,
-                None,
+                Value::Null,
+                required_impact,
                 format!("{} requires acknowledgeIntrusive=true.", tool.name),
-                "Provide acknowledgeIntrusive=true, reason, and expectedImpact after reviewing the risk.",
+                if required_impact.is_some() {
+                    "Review the effect before providing acknowledgeIntrusive=true, reason, and expectedImpact."
+                } else {
+                    "Review the operation before providing acknowledgeIntrusive=true and a reason."
+                },
             ));
         }
         let reason = args
@@ -697,37 +712,26 @@ impl Runtime {
                 tool,
                 started_at,
                 "reason",
-                "reason",
                 Value::Null,
-                false,
-                None,
+                required_impact,
                 format!("{} requires a reason.", tool.name),
                 "Provide a concise reason for the intrusive operation.",
             ));
         }
-        if tool.risk == ToolRisk::Intrusive {
-            let required_impact = required_intrusive_impact(tool);
-            let has_impact = args
-                .get("expectedImpact")
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|item| item == required_impact)
-                });
-            if !has_impact {
+        if let Some(impact) = required_impact {
+            let declared = args.get("expectedImpact").and_then(Value::as_array);
+            if !declared.is_some_and(|items| items.iter().any(|item| item == impact)) {
+                // Never suggest overwriting a nonempty set of previously reviewed effects.
+                let empty = declared.is_none_or(Vec::is_empty);
                 return Some(self.intrusive_preflight_failure(
                     tool,
                     started_at,
                     "expectedImpact",
-                    "expectedImpact",
-                    json!(required_impact),
-                    true,
-                    Some(required_impact),
+                    if empty { json!([impact]) } else { Value::Null },
+                    required_impact,
                     format!(
                         "{} requires expectedImpact to include {}.",
-                        tool.name, required_impact
+                        tool.name, impact
                     ),
                     "Add the required expectedImpact after reviewing the visible side effect.",
                 ));
@@ -742,16 +746,15 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         reason: &str,
-        next_input_path: &str,
         next_input_value: Value,
-        next_input_feasible: bool,
         required_impact: Option<&str>,
         message: String,
         next_action: &str,
     ) -> JsonObject {
         let mut evidence = JsonObject::new();
         mark_tool_not_dispatched(tool, &mut evidence);
-        evidence.insert("risk".to_string(), json!(tool.risk.as_str()));
+        let risk = if required_impact.is_some() { ToolRisk::Intrusive } else { tool.risk };
+        evidence.insert("risk".to_string(), json!(risk.as_str()));
         evidence.insert(
             "automationProfile".to_string(),
             json!(resolve_automation_profile(&self.env)),
@@ -767,7 +770,7 @@ impl Runtime {
                 "readyToRun": false,
                 "willExecute": false,
                 "blockedReason": reason,
-                "recommendedAction": "submit-plan",
+                "recommendedAction": "review-input",
             }),
         );
         evidence.insert(
@@ -784,16 +787,16 @@ impl Runtime {
             "recoverySummary".to_string(),
             json!({
                 "status": "recommended",
-                "action": "submit-plan",
-                "recoveryState": "ready-to-submit",
+                "action": "review-input",
+                "recoveryState": "review-required",
                 "nextTool": "same-tool",
                 "nextEvidenceLevel": "summary",
-                "retryable": true,
+                "retryable": false,
                 "reason": reason,
                 "nextPlanRequired": false,
-                "nextInputPath": next_input_path,
+                "nextInputPath": reason,
                 "nextInputValue": next_input_value,
-                "nextInputFeasible": next_input_feasible,
+                "nextInputFeasible": !next_input_value.is_null(),
                 "nextRetryClass": "input-refinement",
             }),
         );
@@ -1239,6 +1242,52 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_interaction_requires_the_effect_of_the_requested_action() {
+        let tool = tool_by_name("action.interact").unwrap();
+        for profile in ["manual", "input-auto", "dev-auto"] {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), profile.into());
+            let rt = Runtime::new(env);
+            // Only call the permission check. No input provider is invoked even on regression.
+            let preflight = |args: &Value| {
+                rt.intrusive_action_preflight(&tool, now_ms(), args.as_object().unwrap())
+            };
+            for (action, required, other) in [
+                ("click", "pointerClicked", "keyboardInput"),
+                ("typeText", "keyboardInput", "pointerClicked"),
+                (" pressKey ", "keyboardInput", "pointerMoved"),
+            ] {
+                let mut args = json!({
+                    "executionMode":"intrusive", "action":action,
+                    "acknowledgeIntrusive":true, "reason":"fixture"
+                });
+                let blocked = preflight(&args).expect("an acknowledgement alone cannot authorize an effect");
+                assert_eq!(blocked["error"]["code"], "intrusive_ack_required");
+                let summary = crate::result::apply_evidence_level(blocked, Some("summary"), None);
+                let ev = &summary["evidence"];
+                assert_eq!(ev["risk"], "intrusive");
+                assert_eq!(ev["requiredImpact"], required);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["recoverySummary"]["nextInputPath"], "expectedImpact");
+                assert_eq!(ev["recoverySummary"]["nextInputValue"], json!([required]));
+                args["expectedImpact"] = json!([other]);
+                let wrong = preflight(&args).unwrap();
+                assert_eq!(wrong["evidence"]["requiredImpact"], required);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["nextInputFeasible"], false);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["nextInputValue"], Value::Null);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["retryable"], false);
+                args["expectedImpact"] = json!([]);
+                assert_eq!(preflight(&args).unwrap()["evidence"]["requiredImpact"], required);
+                args["expectedImpact"] = ev["recoverySummary"]["nextInputValue"].clone();
+                assert!(preflight(&args).is_none());
+                args["expectedImpact"] = json!([other, required]);
+                assert!(preflight(&args).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn intrusive_preflight_reports_unexecuted_effects_and_the_missing_input() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, effect, impact) in [
@@ -1261,9 +1310,16 @@ mod tests {
                 assert_eq!(res["error"]["code"], "intrusive_ack_required", "{name}");
                 let ev = &res["evidence"];
                 assert_eq!(ev["recoverySummary"]["nextInputPath"], missing, "{name}");
+                assert_eq!(ev["recoverySummary"]["recoveryState"], "review-required");
+                assert_eq!(ev["recoverySummary"]["retryable"], false);
                 assert_eq!(ev["executionSummary"]["stepsRun"], 0, "{name}");
                 if missing == "expectedImpact" {
                     assert_eq!(ev["requiredImpact"], impact, "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputValue"], json!([impact]), "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputFeasible"], true, "{name}");
+                } else {
+                    assert_eq!(ev["recoverySummary"]["nextInputValue"], Value::Null, "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputFeasible"], false, "{name}");
                 }
                 for key in ["dispatched", "verified", effect] {
                     assert_eq!(ev[key], false, "{name}/{missing}/{key}");
@@ -1277,6 +1333,9 @@ mod tests {
             let tool = tool_by_name(name).unwrap();
             let res = rt.intrusive_action_preflight(&tool, now_ms(), &JsonObject::new()).unwrap();
             assert_eq!(res["error"]["code"], "intrusive_ack_required");
+            assert_eq!(res["evidence"]["recoverySummary"]["retryable"], false);
+            assert_eq!(res["evidence"]["recoverySummary"]["nextInputFeasible"], false);
+            assert!(!res["evidence"].as_object().unwrap().contains_key("requiredImpact"));
             for &key in effects {
                 assert_eq!(res["evidence"][key], false, "{name}/{key}");
             }

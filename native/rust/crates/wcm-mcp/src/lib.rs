@@ -1051,6 +1051,25 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_impact_suggestion_in_a_step_summary_matches_the_mcp_schema() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = wcm_core::tool_by_name("action.interact").unwrap();
+        let mut args = json!({
+            "action":"typeText", "text":"sample", "executionMode":"intrusive",
+            "acknowledgeIntrusive":true, "reason":"fixture"
+        });
+        // Exercise the permission check and schema only, never the input provider.
+        let blocked = runtime.intrusive_action_preflight(&tool, 0, args.as_object().unwrap()).unwrap();
+        let evidence = json!({"stepReceipts":{"0":{"result":blocked}}});
+        let summary = wcm_core::result::summarize_evidence(Some(&evidence));
+        let recovery = &summary["stepReceipts"]["0"]["result"]["evidence"]["recoverySummary"];
+        assert_eq!(recovery["retryable"], false);
+        args["expectedImpact"] = recovery["nextInputValue"].clone();
+        assert_eq!(args["expectedImpact"], json!(["keyboardInput"]));
+        assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none());
+    }
+
+    #[test]
     fn action_interact_intrusive_preflight_preserves_block_reason_and_dispatch_state() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
@@ -1062,6 +1081,8 @@ mod tests {
         let evidence = blocked["evidence"].as_object().unwrap();
         assert_eq!(evidence["planSummary"]["willExecute"], false);
         assert_eq!(evidence["executionSummary"]["stepsRun"], 0);
+        assert_eq!(evidence["risk"], "intrusive");
+        assert_eq!(evidence["requiredImpact"], "pointerClicked");
         assert_interaction_not_started(evidence, "missing acknowledgement");
 
         // Direct runtime callers do not go through the MCP schema validator.
