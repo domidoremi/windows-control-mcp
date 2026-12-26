@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod incoming;
 pub mod schema_validation;
 pub mod server;
 
@@ -1241,6 +1242,35 @@ mod tests {
         assert_eq!(tail[0]["id"], "bad");
         assert_eq!(tail[0]["error"]["code"], -32602);
         assert_eq!(tail[1], json!({"jsonrpc": "2.0", "id": "ok", "result": {}}));
+    }
+
+    #[test]
+    fn stdio_rejects_duplicate_fields_without_dispatch_and_keeps_reading() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let input = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown","name":"health"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health","arguments":{"evidenceLevel":"full","\u0065videnceLevel":"summary"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{"steps":[{"id":1,"id":2}]}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"id":5,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"result":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":"ok","method":"ping","params":{"steps":[{"id":1},{"id":2}]}}"#,
+        ];
+        let mut output = Vec::new();
+        Server::new(&runtime)
+            .serve(Cursor::new(input.join("\n")), &mut output)
+            .unwrap();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 5);
+        for (reply, id) in replies.iter().zip([json!(1), json!(2), json!(3), Value::Null]) {
+            assert_eq!(reply.get("id"), Some(&id));
+            assert_eq!(reply["error"]["code"], -32600, "id={id}");
+            assert!(reply.get("result").is_none());
+        }
+        assert_eq!(replies[4], json!({"jsonrpc":"2.0","id":"ok","result":{}}));
     }
 
     #[test]
