@@ -5269,6 +5269,51 @@ mod tests {
     }
 
     #[test]
+    fn dom_script_failure_guidance_follows_dispatch_through_automation() {
+        let hit = json!({"result":{"value":{"tagName":"BUTTON"}}});
+        let rejected = json!({"result":{"value":{"ok":false, "reason":"stale_target", "dispatched":false}}});
+        let exception = json!({"exceptionDetails":{"text":"fixture after click"}});
+        for (response, recoverable) in [(Some(rejected), true), (Some(exception), false), (None, false)] {
+            let mock = MockCdp::start(vec![Some(hit.clone()), response]);
+            let result = direct_page_runtime(&mock).run_tool("automation.step", &json!({
+                "resolve":{"kind":"dom", "query":{"selector":"#fixture"}},
+                "action":{"type":"click"}, "verify":{"screenshot":true}
+            }));
+            assert_eq!(mock.finish().len(), 2);
+            let view = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(view["evidence"]["failedStep"], "action.click");
+            let action = &view["evidence"]["actionResult"];
+            assert_eq!(action["evidence"].get("dispatched"), Some(&json!(recoverable.then_some(false))));
+            assert_eq!(action["evidence"]["partialDispatchPossible"], !recoverable);
+            for error in [&action["error"], &view["error"]] {
+                assert_eq!(error["recoverable"], recoverable);
+                assert_eq!(error["nextAction"].as_str().unwrap().contains("Do not repeat"), !recoverable);
+            }
+        }
+    }
+
+    #[test]
+    fn automation_failed_observation_after_dom_click_does_not_suggest_repeating_it() {
+        let mock = MockCdp::start(vec![
+            Some(json!({"result":{"value":{"tagName":"BUTTON"}}})),
+            Some(json!({"result":{"value":{"ok":true, "dispatched":true}}})),
+            None,
+        ]);
+        let result = direct_page_runtime(&mock).run_tool("automation.step", &json!({
+            "resolve":{"kind":"dom", "query":{"selector":"#fixture"}},
+            "action":{"type":"click"}, "verify":{"preview":true, "screenshot":true}
+        }));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2]["method"], "Page.captureScreenshot");
+        assert_eq!(result["evidence"]["failedStep"], "screenshot.capture");
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], true);
+        assert_eq!(result["evidence"]["previewResult"]["evidence"]["dispatched"], false);
+        assert_eq!(result["error"]["recoverable"], false);
+        assert!(result["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
+    }
+
+    #[test]
     fn dom_find_direct_page_filters_match_before_querying_the_element() {
         let page = json!({"targetInfo": {
             "type":"page", "targetId":"ABC", "url":"about:blank", "title":"Demo Alpha"

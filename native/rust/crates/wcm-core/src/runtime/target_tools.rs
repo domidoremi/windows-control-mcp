@@ -1620,7 +1620,7 @@ impl Runtime {
                     Err(err) => {
                         let mut result = self.interaction_provider_failure(
                             tool, started_at, &err, "win32-bg-message",
-                            "Inspect target state before retrying: some messages may already be queued. Use an application-specific API or an isolated session if this route is incompatible.",
+                            "No message was queued. Inspect the target or use an application-specific API if this route is incompatible.",
                         );
                         if let Some((_, baseline)) = baseline_frame
                             && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
@@ -2612,6 +2612,7 @@ mod tests {
                 &tool, crate::result::now_ms(), args.as_object().unwrap(), target.as_object(), &ops,
             );
             assert_eq!(result["error"]["code"], "intrusive_fallback_required");
+            assert_eq!(result["error"]["recoverable"], !partial);
             let ev = &result["evidence"];
             assert_eq!(ev["direction"], "left");
             assert_eq!(ev["amount"], 7);
@@ -4412,6 +4413,8 @@ mod tests {
             &tool, crate::result::now_ms(), args.as_object().unwrap(), &mut None, &ops,
         );
         assert_eq!(result["error"]["code"], "intrusive_fallback_required");
+        assert_eq!(result["error"]["recoverable"], false);
+        assert!(result["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"));
         let ev = &result["evidence"];
         assert_eq!(ev["direction"], "right");
         assert_eq!(ev["amount"], 3);
