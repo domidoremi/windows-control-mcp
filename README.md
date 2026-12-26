@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.325](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.326](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -80,6 +80,7 @@ The active window or a screen region is never substituted for a requested target
 - Do not automatically retry observe.start after a lost reply. Each successful call creates a separate session and can evict another at capacity. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
+- At resolution, dom.find and DOM target.resolve require all non-empty page filters to match. pageId is exact; pageUrl and pageTitle are case-sensitive substrings. A direct page WebSocket checks only the attached page and never switches tabs. A mismatch returns dom_page_not_found. If Target.getTargetInfo cannot confirm the page, dom_page_info_unavailable indicates that a loopback HTTP endpoint with /json/list may be needed. Neither failure runs the element query. Without filters, the direct connection's placeholder ID (direct) is not a CDP page ID for filtering.
 - For DOM targets, action.setValue writes only to editable native inputs and textareas. Use action.select for a single-select. Disabled controls also reject action.click. A rejected form action returns unsupported_target and dispatched=false. Check domActionBlockedReason for disabled, read_only or unsupported_control.
 - For DOM pointer input without x/y, action.interact checks that the saved center hits the current query match or a descendant before input and each press. Check domHitTestPhase and domHitTestMatched. A failed check stops further input. If dispatched=null, inspect the page without replaying: a move or first click may already have occurred. The check is not atomic and does not prove node identity. Explicit x/y are viewport coordinates without this check.
 - For action.interact with executionMode=intrusive, review the effect before providing acknowledgeIntrusive=true, a reason and an expectedImpact array including "pointerClicked" for click or "keyboardInput" for typeText and pressKey. On intrusive_ack_required, do not fill in consent or retry automatically. Review any existing impacts rather than replacing them.

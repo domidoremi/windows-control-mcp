@@ -858,7 +858,30 @@ fn ws_read_text_message<R: Read, W: Write>(
     ))
 }
 
-fn select_page(env: &RuntimeEnv, query: &JsonObject) -> Result<Value, ProviderError> {
+fn direct_page_info(endpoint: &str) -> Result<Value, ProviderError> {
+    // Ask about the attached target, never a caller-supplied ID on another tab.
+    let reply = ws_cdp_call(endpoint, "Target.getTargetInfo", json!({}))?;
+    let info = &reply["targetInfo"];
+    let field = |key: &str| {
+        info[key].as_str()
+            .filter(|s| !matches!(key, "targetId" | "type") || !s.trim().is_empty())
+            .ok_or_else(|| ProviderError::unavailable("CDP returned incomplete page information."))
+    };
+    Ok(json!({
+        "id": field("targetId")?,
+        "type": field("type")?,
+        "url": field("url")?,
+        "title": field("title")?,
+        "webSocketDebuggerUrl": endpoint
+    }))
+}
+
+fn select_page(
+    env: &RuntimeEnv,
+    page_id: &str,
+    page_url: &str,
+    page_title: &str,
+) -> Result<Value, ProviderError> {
     let Some(endpoint) = cdp_endpoint(env) else {
         let mut ev = json_err(
             "provider_unavailable",
@@ -871,22 +894,29 @@ fn select_page(env: &RuntimeEnv, query: &JsonObject) -> Result<Value, ProviderEr
             ev,
         ));
     };
-    if endpoint.starts_with("ws://") {
-        return Ok(json!({
-            "id": "direct",
-            "url": endpoint,
-            "title": "CDP Direct",
-            "webSocketDebuggerUrl": endpoint
-        }));
-    }
-    let list_url = format!("{}/json/list", endpoint.trim_end_matches('/'));
-    let pages = http_get_json(&list_url)?;
+    let pages = if endpoint.starts_with("ws://") {
+        // Unfiltered direct connections also work with Runtime-only providers.
+        if page_id.is_empty() && page_url.is_empty() && page_title.is_empty() {
+            return Ok(json!({
+                "id": "direct",
+                "url": endpoint,
+                "title": "CDP Direct",
+                "webSocketDebuggerUrl": endpoint
+            }));
+        }
+        let page = direct_page_info(&endpoint).map_err(|mut err| {
+            if err.code == "provider_unavailable" {
+                err.payload.insert("degradedReason".into(), json!("dom_page_info_unavailable"));
+            }
+            err
+        })?;
+        Value::Array(vec![page])
+    } else {
+        http_get_json(&format!("{}/json/list", endpoint.trim_end_matches('/')))?
+    };
     let arr = pages
         .as_array()
         .ok_or_else(|| ProviderError::unavailable("CDP /json/list did not return an array"))?;
-    let page_id = query.get("pageId").and_then(Value::as_str).unwrap_or("");
-    let page_url = query.get("pageUrl").and_then(Value::as_str).unwrap_or("");
-    let page_title = query.get("pageTitle").and_then(Value::as_str).unwrap_or("");
 
     for page in arr {
         if page.get("type").and_then(Value::as_str) != Some("page") {
@@ -1020,9 +1050,9 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
     let selector = dom_query_optional_string(query, "selector")?;
     let text = dom_query_optional_string(query, "text")?;
     let role = dom_query_optional_string(query, "role")?;
-    let _page_id = dom_query_optional_string(query, "pageId")?;
-    let _page_url = dom_query_optional_string(query, "pageUrl")?;
-    let _page_title = dom_query_optional_string(query, "pageTitle")?;
+    let page_id = dom_query_optional_string(query, "pageId")?;
+    let page_url = dom_query_optional_string(query, "pageUrl")?;
+    let page_title = dom_query_optional_string(query, "pageTitle")?;
     if selector.trim().is_empty() && text.trim().is_empty() && role.trim().is_empty() {
         return Err(dom_find_validation_error(
             "$",
@@ -1030,7 +1060,7 @@ fn dom_find_dispatch(env: &RuntimeEnv, query: &JsonObject) -> Result<JsonObject,
             "dom.find requires selector, text, or role.",
         ));
     }
-    let page = select_page(env, query)?;
+    let page = select_page(env, page_id, page_url, page_title)?;
     let ws_url = page
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
@@ -5229,6 +5259,88 @@ mod tests {
             assert_eq!(payload["verified"], json!(false));
             assert_eq!(payload["minimizedWakeAttempted"], json!(false));
         }
+    }
+
+    fn direct_page_runtime(mock: &MockCdp) -> crate::runtime::Runtime {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_DOM_PROVIDER".into(), "1".into());
+        env.insert("WINDOWS_CONTROL_MCP_DOM_CDP_URL".into(), mock.target["wsUrl"].as_str().unwrap().into());
+        crate::runtime::Runtime::new(env)
+    }
+
+    #[test]
+    fn dom_find_direct_page_filters_match_before_querying_the_element() {
+        let page = json!({"targetInfo": {
+            "type":"page", "targetId":"ABC", "url":"about:blank", "title":"Demo Alpha"
+        }});
+        let hit = json!({"result":{"value":{"tagName":"BUTTON"}}});
+        let query = json!({"selector":"#test", "pageId":"ABC", "pageUrl":"out:bl", "pageTitle":"Alpha"});
+        for (field, value) in [("pageId", "AB"), ("pageUrl", "Blank"), ("pageTitle", "alpha")] {
+            let mut wrong = query.clone();
+            wrong[field] = json!(value);
+            let mock = MockCdp::start(vec![Some(page.clone()), Some(hit.clone())]);
+            let result = direct_page_runtime(&mock).run_tool("dom.find", &wrong);
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1, "{field}");
+            assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+            assert_eq!(requests[0]["params"], json!({}));
+            assert_eq!(result["error"]["code"], "target_not_found");
+            assert_eq!(result["evidence"]["degradedReason"], "dom_page_not_found");
+            for key in ["domPageMatched", "domEvaluateAttempted", "observationCompleted", "dispatched"] {
+                assert_eq!(result["evidence"][key], false, "{field} {key}");
+            }
+            assert_eq!(result["ok"], false);
+            assert!(!result.contains_key("data"));
+        }
+        let mock = MockCdp::start(vec![Some(page), Some(hit)]);
+        let runtime = direct_page_runtime(&mock);
+        let result = runtime.run_tool("target.resolve", &json!({"kind":"dom", "query":query}));
+        let requests = mock.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+        assert_eq!(requests[1]["method"], "Runtime.evaluate");
+        assert_eq!(result["ok"], true);
+        let target = runtime.get_target(result["data"]["targetId"].as_str().unwrap()).unwrap();
+        assert_eq!(target["pageId"], "ABC");
+        assert_eq!(target["pageUrl"], "about:blank");
+        assert_eq!(target["pageTitle"], "Demo Alpha");
+    }
+
+    #[test]
+    fn dom_find_direct_page_unavailable_is_not_a_completed_miss_or_a_fallback() {
+        let page = json!({"type":"page", "targetId":"a", "url":"about:blank", "title":"Title"});
+        let mut replies = vec![None, Some(json!({})), Some(json!({"targetInfo":null}))];
+        for (field, value) in [("targetId", json!("")), ("title", json!(3)), ("url", Value::Null), ("type", json!(false))] {
+            let mut invalid = page.clone();
+            invalid[field] = value;
+            replies.push(Some(json!({"targetInfo":invalid})));
+        }
+        for reply in replies {
+            let disconnected = reply.is_none();
+            let mock = MockCdp::start(vec![reply, Some(json!({"result":{"value":{}}}))]);
+            let result = direct_page_runtime(&mock).run_tool("target.resolve", &json!({
+                "kind":"dom", "query":{"selector":"#test", "pageTitle":"Title"}
+            }));
+            let requests = mock.finish();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], "Target.getTargetInfo");
+            assert_eq!(result["error"]["code"], "provider_unavailable");
+            let ev = &result["evidence"];
+            assert_eq!(ev["degradedReason"], "dom_page_info_unavailable");
+            assert_eq!(ev["domEvaluateAttempted"], false);
+            assert_eq!(ev["observationCompleted"], false);
+            assert_eq!(ev["dispatched"], false);
+            if disconnected {
+                assert_eq!(ev["cdpRequestWriteAttempted"], true);
+            }
+        }
+        let mut worker = page;
+        worker["type"] = json!("worker");
+        let mock = MockCdp::start(vec![Some(json!({"targetInfo":worker}))]);
+        let result = direct_page_runtime(&mock).run_tool("dom.find", &json!({"selector":"#test", "pageId":"a"}));
+        assert_eq!(result["error"]["code"], "target_not_found");
+        assert_eq!(result["evidence"]["domEvaluateAttempted"], false);
+        assert_eq!(mock.finish().len(), 1);
     }
 
     #[test]

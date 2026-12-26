@@ -232,7 +232,9 @@ impl Runtime {
                 } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_query_script_exception") {
                     "Inspect providerScriptError and fix the CSS selector or page query expression."
                 } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_page_not_found") {
-                    "Verify pageId, pageUrl, or pageTitle against /json/list page targets."
+                    "Check the selected page and all filters. A direct WebSocket only matches its attached page."
+                } else if ev.get("degradedReason").and_then(Value::as_str) == Some("dom_page_info_unavailable") {
+                    "Use a page WebSocket supporting Target.getTargetInfo or a loopback HTTP endpoint with /json/list."
                 } else {
                     "Configure WINDOWS_CONTROL_MCP_DOM_CDP_URL on loopback and verify the target selector, text, or role."
                 };
