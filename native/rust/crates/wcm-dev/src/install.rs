@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 use wcm_core::{AUTOMATION_PROFILE_NAMES, IncomingJson};
 
@@ -173,6 +175,34 @@ pub(crate) fn ensure_json_servers(
         .ok_or_else(|| "mcpServers must be a JSON object; client config was not modified".to_owned())
 }
 
+type RawFields = BTreeMap<String, Box<RawValue>>;
+
+#[derive(Default, Serialize)]
+struct EditableConfig {
+    #[serde(rename = "mcpServers")]
+    servers: RawFields,
+    #[serde(flatten)]
+    other: RawFields,
+}
+
+impl EditableConfig {
+    fn read(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|err| format!("read {}: {err}", path.display()))?;
+        // Validate nested duplicates and object shape before treating any values as opaque.
+        ensure_json_servers(&mut parse_json_object(path, &raw)?)?;
+        // Value can round numbers. Only decode the two sets of keys we edit.
+        let fields = |text: &str| serde_json::from_str::<RawFields>(text)
+            .map_err(|err| format!("parse JSON {}: {err}", path.display()));
+        let mut other = fields(raw.trim_start_matches('\u{feff}'))?;
+        let servers = match other.remove("mcpServers") {
+            Some(value) => fields(value.get())?,
+            None => RawFields::new(),
+        };
+        Ok(Self { servers, other })
+    }
+}
+
 pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> {
     let entry_paths = resolve_paths(options.root.as_deref(), options.entrypoint_path.as_deref())?;
     let profile = options
@@ -254,11 +284,12 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
 
     let existing = config_file_exists(&config_path)?;
     let mut config_obj = if existing {
-        read_json_object(&config_path)?
+        EditableConfig::read(&config_path)?
     } else {
-        Map::new()
+        EditableConfig::default()
     };
-    ensure_json_servers(&mut config_obj)?.insert(SERVER_NAME.to_owned(), entry_value);
+    let entry = to_raw_value(&entry_value).map_err(|err| format!("serialize JSON: {err}"))?;
+    config_obj.servers.insert(SERVER_NAME.to_owned(), entry);
 
     let backup_path = if existing {
         fs::create_dir_all(&backup_dir)
@@ -269,7 +300,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         None
     };
 
-    write_json_object(&config_path, &Value::Object(config_obj))?;
+    write_json_object(&config_path, &config_obj)?;
 
     Ok(InstallResult {
         ok: true,
@@ -325,9 +356,8 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
         });
     }
 
-    let mut config_obj = read_json_object(&config_path)?;
-    let servers = ensure_json_servers(&mut config_obj)?;
-    let has_entry = servers.contains_key(SERVER_NAME);
+    let mut config_obj = EditableConfig::read(&config_path)?;
+    let has_entry = config_obj.servers.contains_key(SERVER_NAME);
 
     if !options.apply {
         return Ok(UninstallResult {
@@ -352,8 +382,8 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
             "claude_desktop_config.before-uninstall",
         )?;
         backup_path = Some(created.to_string_lossy().to_string());
-        servers.remove(SERVER_NAME);
-        write_json_object(&config_path, &Value::Object(config_obj))?;
+        config_obj.servers.remove(SERVER_NAME);
+        write_json_object(&config_path, &config_obj)?;
     }
 
     Ok(UninstallResult {
@@ -447,7 +477,7 @@ pub(crate) fn parse_json_object(path: &Path, raw: &str) -> Result<Map<String, Va
     }
 }
 
-fn write_json_object(path: &Path, value: &Value) -> Result<(), String> {
+fn write_json_object(path: &Path, value: &EditableConfig) -> Result<(), String> {
     let mut rendered = serde_json::to_vec_pretty(value)
         .map_err(|err| format!("serialize JSON: {err}"))?;
     rendered.push(b'\n');
