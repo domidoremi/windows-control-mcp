@@ -2,11 +2,10 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Value, json};
 use wcm_core::{
-    Runtime, SERVER_VERSION, TOOL_ERROR_CODES, ToolDefinition, apply_evidence_level, failure,
+    IncomingJson, Runtime, SERVER_VERSION, TOOL_ERROR_CODES, ToolDefinition, apply_evidence_level, failure,
     is_tool_enabled, now_ms, tool_by_name,
 };
 
-use crate::incoming::Incoming;
 use crate::schema_validation::{validate_mcp_tool_arguments, validation_failure_evidence};
 
 pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -62,7 +61,7 @@ impl<'a> Server<'a> {
             if trimmed.is_empty() {
                 continue;
             }
-            let request: Incoming = match serde_json::from_str(trimmed) {
+            let request: IncomingJson = match serde_json::from_str(trimmed) {
                 Ok(val) => val,
                 Err(err) => {
                     let resp = error_response(Value::Null, -32700, "Parse error", json!(err.to_string()));
@@ -77,7 +76,7 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
-    fn handle_message(&self, incoming: &Incoming) -> Option<Value> {
+    fn handle_message(&self, incoming: &IncomingJson) -> Option<Value> {
         let request = &incoming.value;
         // A reply must never start another request/response exchange.
         let has_reply_fields = request.get("result").is_some() || request.get("error").is_some();
