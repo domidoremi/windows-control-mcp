@@ -566,7 +566,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     },
                     "windowHandleHash": {
                         "type": "string",
-                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText and pressKey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. No activation or fallback."
+                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText and pressKey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. For intrusive click, the supplied or target-bound hash must match the top-level window at the screen point before movement and before button input. Inspect pointerWindowMatched and pointerWindowCheckPhase. A match does not verify the recipient or outcome. No automatic activation or fallback."
                     },
                     "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming. Intrusive typeText and pressKey reject targetId because system keyboard input cannot address a specific element." },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },

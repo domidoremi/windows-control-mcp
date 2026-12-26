@@ -8,7 +8,7 @@ use crate::types::{JsonObject, ToolDefinition};
 use super::Runtime;
 
 enum IntrusiveAction<'a> {
-    Click(i32, i32),
+    Click(i32, i32, Option<&'a str>),
     Keyboard(input::KeyboardAction<'a>, Option<&'a str>),
 }
 
@@ -1202,7 +1202,7 @@ impl Runtime {
 
         // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
         if execution_mode == "intrusive" {
-            let planned = match self.plan_intrusive_action(tool, started_at, action, args, target) {
+            let planned = match self.plan_intrusive_action(tool, started_at, action, args, (target, window_hash)) {
                 Ok(planned) => planned,
                 Err(invalid) => return invalid,
             };
@@ -1722,7 +1722,7 @@ impl Runtime {
         started_at: i64,
         action: &str,
         args: &'a JsonObject,
-        target: Option<&JsonObject>,
+        (target, window_hash): (Option<&JsonObject>, Option<&'a str>),
     ) -> Result<IntrusiveAction<'a>, JsonObject> {
         match action {
             "click" => {
@@ -1777,7 +1777,7 @@ impl Runtime {
                         "Intrusive click requires i32 x/y or non-empty target bounds.",
                     ));
                 };
-                Ok(IntrusiveAction::Click(x, y))
+                Ok(IntrusiveAction::Click(x, y, window_hash))
             }
             "typeText" | "pressKey" if target.is_some() => {
                 let mut result = self.action_interact_validation_failure(
@@ -1805,7 +1805,7 @@ impl Runtime {
                     };
                     input::KeyboardAction::Key(key)
                 };
-                Ok(IntrusiveAction::Keyboard(command, interaction_window_hash(args)))
+                Ok(IntrusiveAction::Keyboard(command, window_hash))
             }
             other => Err(self.action_interact_validation_failure(
                 tool, started_at, Some("$.action"),
@@ -1821,7 +1821,11 @@ impl Runtime {
         action: IntrusiveAction<'_>,
     ) -> JsonObject {
         let (result, next_action) = match action {
-            IntrusiveAction::Click(x, y) => (input::pointer_click(x, y), "Retry with visible screen coordinates."),
+            IntrusiveAction::Click(x, y, Some(hash)) => (
+                input::pointer_click_bound(x, y, hash),
+                "Check that the requested window is visible at the screen point before continuing.",
+            ),
+            IntrusiveAction::Click(x, y, None) => (input::pointer_click(x, y), "Retry with visible screen coordinates."),
             IntrusiveAction::Keyboard(command, expected_window) => (
                 input::keyboard_input(command, expected_window),
                 "Review the keyboard request and check the foreground window and focused control before continuing.",
@@ -5095,7 +5099,7 @@ mod tests {
                 let args = json!({"executionMode":"intrusive", "action":action, "targetId":"saved", field:value});
                 // Only validate arguments, never call the system input provider.
                 let Err(result) = runtime.plan_intrusive_action(
-                    &tool, crate::result::now_ms(), action, args.as_object().unwrap(), target.as_object(),
+                    &tool, crate::result::now_ms(), action, args.as_object().unwrap(), (target.as_object(), None),
                 ) else { panic!("SendInput cannot direct keyboard events to a resolved element") };
                 assert_eq!(result["error"]["code"], "validation_failed");
                 let ev = &result["evidence"];
@@ -5118,8 +5122,9 @@ mod tests {
                     args["windowHandleHash"] = json!(" ABC ");
                 }
                 let action = args["action"].as_str().unwrap();
+                let args = args.as_object().unwrap();
                 let plan = runtime.plan_intrusive_action(
-                    &tool, crate::result::now_ms(), action, args.as_object().unwrap(), None,
+                    &tool, crate::result::now_ms(), action, args, (None, interaction_window_hash(args)),
                 ).unwrap();
                 let IntrusiveAction::Keyboard(keyboard, hash) = plan else { panic!("expected keyboard input") };
                 assert_eq!(hash, expected);
@@ -5128,6 +5133,30 @@ mod tests {
                     input::KeyboardAction::Key(key) => assert_eq!(key, "Enter"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn intrusive_click_keeps_the_resolved_window_for_cached_and_explicit_points() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        let target = json!({
+            "route":"point", "kind":"point", "bounds":{"left":-10, "top":20, "width":4, "height":6},
+            "windowHandleHash":" cached "
+        });
+        for (args, cached, point, expected) in [
+            (json!({"targetId":"saved"}), target.as_object(), (-8, 23), Some("cached")),
+            (json!({"targetId":"saved", "x":2, "y":3}), target.as_object(), (2, 3), Some("cached")),
+            (json!({"windowHandleHash":" explicit ", "x":2, "y":3}), None, (2, 3), Some("explicit")),
+            (json!({"x":2, "y":3}), None, (2, 3), None),
+        ] {
+            let args = args.as_object().unwrap();
+            let hash = interaction_window_hash(args).or_else(|| cached.and_then(interaction_window_hash));
+            let plan = runtime.plan_intrusive_action(
+                &tool, crate::result::now_ms(), "click", args, (cached, hash),
+            ).unwrap();
+            let IntrusiveAction::Click(x, y, guard) = plan else { panic!("expected click") };
+            assert_eq!(((x, y), guard), (point, expected));
         }
     }
 
