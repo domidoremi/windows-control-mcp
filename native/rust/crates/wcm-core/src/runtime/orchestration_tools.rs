@@ -880,11 +880,15 @@ impl Runtime {
         let mut step_results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut step_receipts = JsonObject::new();
         let mut admin_request_ids = JsonObject::new();
+        let mut observation_session_ids = JsonObject::new();
         for (idx, step) in steps.into_iter().enumerate() {
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
             if step.tool == "admin.request" && ok {
                 admin_request_ids.insert(idx.to_string(), step_res["data"]["requestId"].clone());
+            }
+            if step.tool == "observe.start" && ok {
+                observation_session_ids.insert(idx.to_string(), step_res["data"]["sessionId"].clone());
             }
             step_receipts.insert(
                 idx.to_string(),
@@ -923,6 +927,10 @@ impl Runtime {
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("failedStepIndex".to_string(), json!(idx));
                 ev.insert("failedStep".to_string(), json!(step.tool));
+                // A later failure does not stop sessions started by earlier steps.
+                if !observation_session_ids.is_empty() {
+                    ev.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
+                }
                 return failure(
                     tool,
                     started_at,
@@ -962,9 +970,12 @@ impl Runtime {
         data.insert("planId".to_string(), json!(plan_id));
         data.insert("stepsRun".to_string(), json!(step_results.len()));
         data.insert("steps".to_string(), Value::Array(step_results));
-        // Replay carries historical IDs, never fresh receipts or approval state.
+        // Replay carries historical IDs, not current approval or session state.
         if !admin_request_ids.is_empty() {
             data.insert("adminRequestIds".to_string(), Value::Object(admin_request_ids));
+        }
+        if !observation_session_ids.is_empty() {
+            data.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
         }
         data.insert("replayed".to_string(), json!(false));
         data.insert("auditId".to_string(), json!(audit_id));

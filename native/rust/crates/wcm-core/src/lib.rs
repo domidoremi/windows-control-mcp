@@ -4,6 +4,7 @@ pub mod admin;
 pub mod audit;
 pub mod catalog;
 pub mod exec;
+mod incoming;
 pub mod plan;
 pub mod providers;
 pub mod result;
@@ -19,6 +20,7 @@ pub use catalog::{
     list_visible_tool_definitions, profile_gate_manifest, resolve_automation_profile, tool_by_name,
     tool_catalog, with_mcp_response_control_properties,
 };
+pub use incoming::Incoming as IncomingJson;
 pub use result::{
     apply_evidence_level, failure, now_ms, output_budget, success, summarize_data,
     summarize_error, summarize_evidence, trace_id,

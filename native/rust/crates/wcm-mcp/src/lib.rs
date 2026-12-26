@@ -1244,6 +1244,35 @@ mod tests {
     }
 
     #[test]
+    fn stdio_rejects_duplicate_fields_without_dispatch_and_keeps_reading() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let input = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown","name":"health"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health","arguments":{"evidenceLevel":"full","\u0065videnceLevel":"summary"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{"steps":[{"id":1,"id":2}]}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"id":5,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"result":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":"ok","method":"ping","params":{"steps":[{"id":1},{"id":2}]}}"#,
+        ];
+        let mut output = Vec::new();
+        Server::new(&runtime)
+            .serve(Cursor::new(input.join("\n")), &mut output)
+            .unwrap();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 5);
+        for (reply, id) in replies.iter().zip([json!(1), json!(2), json!(3), Value::Null]) {
+            assert_eq!(reply.get("id"), Some(&id));
+            assert_eq!(reply["error"]["code"], -32600, "id={id}");
+            assert!(reply.get("result").is_none());
+        }
+        assert_eq!(replies[4], json!({"jsonrpc":"2.0","id":"ok","result":{}}));
+    }
+
+    #[test]
     fn stdio_rejects_invalid_tool_names_before_dispatch_and_recovers() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let requests = [
@@ -1710,6 +1739,67 @@ mod tests {
             assert_eq!(failed["evidence"]["verified"], json!(false));
             assert!(failed["evidence"].get("templatePngStage").is_none());
         }
+    }
+
+    #[test]
+    fn workflow_observation_ids_allow_stop_and_replay_without_reopening() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
+        let mut call = json!({
+            "name": "workflow.run",
+            "arguments": {
+                "steps": [start, {"tool":"health"}, start],
+                "idempotencyKey": "workflow-observe",
+            }
+        });
+        let fresh = server.handle(json!(1), "tools/call", &call);
+        let result = &fresh["result"]["structuredContent"];
+        assert_eq!(result["ok"], true);
+        let ids = &result["summary"]["observationSessionIds"];
+        assert_eq!(ids.as_object().map(|map| map.len()), Some(2));
+        assert_ne!(ids["0"], ids["2"]);
+        for index in ["0", "2"] {
+            let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids[index]}));
+            assert_eq!(stop["data"]["stopped"], true);
+        }
+
+        call["arguments"]["evidenceLevel"] = json!("standard");
+        let replay = server.handle(json!(2), "tools/call", &call);
+        let result = &replay["result"]["structuredContent"];
+        assert_eq!(result["data"]["observationSessionIds"], *ids);
+        assert_eq!(result["data"]["replayed"], true);
+        assert_eq!(result["evidence"]["stepsRun"], 0);
+        assert!(result["evidence"].get("stepReceipts").is_none());
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
+        assert_eq!(stop["data"]["stopped"], false);
+    }
+
+    #[test]
+    fn workflow_observation_ids_allow_cleanup_after_later_failure() {
+        let audit_dir = WorkflowAuditDir::new();
+        let runtime = Runtime::new(audit_dir.runtime_env());
+        let server = Server::new(&runtime);
+        let start = json!({"tool":"observe.start","arguments":{"includeWindowSummary":false}});
+        let call = json!({
+            "name": "workflow.run",
+            "arguments": {"steps": [
+                start,
+                {"tool":"target.preview","arguments":{"targetId":"point:missing"}},
+                start
+            ]}
+        });
+        let failed = server.handle(json!(1), "tools/call", &call);
+        let result = &failed["result"]["structuredContent"];
+        assert_eq!(result["ok"], false);
+        let evidence = &result["evidence"];
+        assert_eq!(evidence["failedStepIndex"], 1);
+        assert!(evidence["stepReceipts"]["0"]["result"].get("data").is_none());
+        let ids = &evidence["observationSessionIds"];
+        assert_eq!(ids.as_object().map(|map| map.len()), Some(1));
+        let stop = runtime.run_tool("observe.stop", &json!({"sessionId":ids["0"]}));
+        assert_eq!(stop["data"]["stopped"], true);
     }
 
     #[test]

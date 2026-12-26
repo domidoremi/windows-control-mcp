@@ -174,6 +174,83 @@ mod tests {
     }
 
     #[test]
+    fn client_config_rejects_duplicate_fields_before_modifying_files() -> Result<(), String> {
+        let temp = make_temp_dir("config-ambiguous")?;
+        seed_rust_repo(&temp)?;
+        let config = temp.join("client.json");
+        let backups = temp.join("backups");
+        let original = br#"{"other":[{"mode":1,"m\u006fde":2}],"mcpServers":{"windows-control-mcp":{}}}"#;
+        let reset = || fs::write(&config, original).map_err(|e| e.to_string());
+        reset()?;
+        let checked = check_client_config(ClientConfigOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            ..Default::default()
+        });
+        let install = install_client(InstallOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            backup_dir: Some(backups.clone()),
+            apply: true,
+            ..Default::default()
+        });
+        let installed = fs::read(&config).map_err(|e| e.to_string())?;
+        reset()?;
+        let uninstall = uninstall_client(UninstallOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            backup_dir: Some(backups.clone()),
+            apply: true,
+        });
+        let uninstalled = fs::read(&config).map_err(|e| e.to_string())?;
+        let created_backup = backups.exists();
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        assert_eq!(installed, original);
+        assert_eq!(uninstalled, original);
+        assert!(install.unwrap_err().starts_with("duplicate JSON field"));
+        assert!(uninstall.unwrap_err().starts_with("duplicate JSON field"));
+        assert!(!created_backup);
+        assert_eq!(checked.config_status, "parse-error");
+        assert!(checked.next_actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_rejects_ambiguous_or_malformed_server_lists() -> Result<(), String> {
+        let temp = make_temp_dir("rollback-invalid")?;
+        let config = temp.join("client.json");
+        let backup = temp.join("backup.json");
+        let original = br#"{"preserve":true}"#;
+        fs::write(&config, original).map_err(|e| e.to_string())?;
+        for (invalid, reason) in [
+            (r#"{"mcpServers":{"other":{}},"mcpServers":{}}"#, "duplicate JSON field"),
+            (r#"{"mcpServers":[]}"#, "mcpServers must be a JSON object"),
+            (r#"{"mcpServers":null}"#, "mcpServers must be a JSON object"),
+        ] {
+            fs::write(&backup, invalid).map_err(|e| e.to_string())?;
+            let err = rollback_client(&backup, &config).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(fs::read(&config).map_err(|e| e.to_string())?, original);
+        }
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn rollback_restores_the_validated_bytes_without_reserializing() -> Result<(), String> {
+        let temp = make_temp_dir("rollback-exact")?;
+        let config = temp.join("client.json");
+        let backup = temp.join("backup.json");
+        let original = "\u{feff}{\r\n  \"other\": 18446744073709551617\r\n}";
+        fs::write(&backup, original).map_err(|e| e.to_string())?;
+        rollback_client(&backup, &config)?;
+        let restored = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        assert_eq!(restored, original);
+        Ok(())
+    }
+
+    #[test]
     fn install_uninstall_rollback_roundtrip_and_rejects_toml() -> Result<(), String> {
         let temp = make_temp_dir("install-roundtrip")?;
         seed_rust_repo(&temp)?;
