@@ -254,7 +254,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. Frames and signals do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. evidence.nativeUiaReceipts retains newly drained UIA signals by sequence even in summary mode. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -277,7 +277,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts and evidence.frameReceipts keep this page's historical window events and frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts, evidence.frameReceipts and evidence.nativeUiaReceipts keep only this page's window events, frame outcomes and native UIA signals by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
