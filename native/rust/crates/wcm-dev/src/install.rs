@@ -179,6 +179,8 @@ type RawFields = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Default, Serialize)]
 struct EditableConfig {
+    #[serde(skip)]
+    original: Option<String>,
     #[serde(rename = "mcpServers")]
     servers: RawFields,
     #[serde(flatten)]
@@ -199,7 +201,22 @@ impl EditableConfig {
             Some(value) => fields(value.get())?,
             None => RawFields::new(),
         };
-        Ok(Self { servers, other })
+        Ok(Self { original: Some(raw), servers, other })
+    }
+
+    fn save(&self, path: &Path, backup_dir: &Path, prefix: &str) -> Result<Option<String>, String> {
+        let mut rendered = serde_json::to_vec_pretty(self)
+            .map_err(|err| format!("serialize JSON: {err}"))?;
+        rendered.push(b'\n');
+        let (intent, backup_path) = match &self.original {
+            Some(raw) => {
+                let backup = backup_config(raw.as_bytes(), backup_dir, prefix)?;
+                (ConfigWrite::Edit(raw.as_bytes()), Some(backup.to_string_lossy().into_owned()))
+            }
+            None => (ConfigWrite::Create, None),
+        };
+        write_config(path, &rendered, intent)?;
+        Ok(backup_path)
     }
 }
 
@@ -282,8 +299,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
         });
     }
 
-    let existing = config_file_exists(&config_path)?;
-    let mut config_obj = if existing {
+    let mut config_obj = if config_file_exists(&config_path)? {
         EditableConfig::read(&config_path)?
     } else {
         EditableConfig::default()
@@ -291,16 +307,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
     let entry = to_raw_value(&entry_value).map_err(|err| format!("serialize JSON: {err}"))?;
     config_obj.servers.insert(SERVER_NAME.to_owned(), entry);
 
-    let backup_path = if existing {
-        fs::create_dir_all(&backup_dir)
-            .map_err(|err| format!("create client config backup directory: {err}"))?;
-        let created_backup = backup_config(&config_path, &backup_dir, "claude_desktop_config")?;
-        Some(created_backup.to_string_lossy().to_string())
-    } else {
-        None
-    };
-
-    write_json_object(&config_path, &config_obj)?;
+    let backup_path = config_obj.save(&config_path, &backup_dir, "claude_desktop_config")?;
 
     Ok(InstallResult {
         ok: true,
@@ -372,19 +379,16 @@ pub fn uninstall_client(options: UninstallOptions) -> Result<UninstallResult, St
         });
     }
 
-    let mut backup_path = None;
-    if has_entry {
-        fs::create_dir_all(&backup_dir)
-            .map_err(|err| format!("create client config backup directory: {err}"))?;
-        let created = backup_config(
+    let backup_path = if has_entry {
+        config_obj.servers.remove(SERVER_NAME);
+        config_obj.save(
             &config_path,
             &backup_dir,
             "claude_desktop_config.before-uninstall",
-        )?;
-        backup_path = Some(created.to_string_lossy().to_string());
-        config_obj.servers.remove(SERVER_NAME);
-        write_json_object(&config_path, &config_obj)?;
-    }
+        )?
+    } else {
+        None
+    };
 
     Ok(UninstallResult {
         ok: true,
@@ -411,7 +415,7 @@ pub fn rollback_client(backup_path: &Path, config_path: &Path) -> Result<Rollbac
     let mut validated = parse_json_object(backup_path, &raw)?;
     ensure_json_servers(&mut validated)?;
     // Restore the exact snapshot we validated, including the original numeric literals.
-    write_config(config_path, raw.as_bytes())?;
+    write_config(config_path, raw.as_bytes(), ConfigWrite::Restore)?;
     Ok(RollbackResult {
         ok: true,
         config_path: config_path.to_string_lossy().to_string(),
@@ -419,14 +423,14 @@ pub fn rollback_client(backup_path: &Path, config_path: &Path) -> Result<Rollbac
     })
 }
 
-fn backup_config(config_path: &Path, backup_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+fn backup_config(original: &[u8], backup_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(backup_dir)
+        .map_err(|err| format!("create client config backup directory: {err}"))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let data = fs::read(config_path)
-        .map_err(|err| format!("read client config backup source: {err}"))?;
-    write_backup(backup_dir, &format!("{prefix}.{nanos}"), |file| file.write_all(&data))
+    write_backup(backup_dir, &format!("{prefix}.{nanos}"), |file| file.write_all(original))
         .map_err(|err| format!("write client config backup: {err}"))
 }
 
@@ -477,23 +481,36 @@ pub(crate) fn parse_json_object(path: &Path, raw: &str) -> Result<Map<String, Va
     }
 }
 
-fn write_json_object(path: &Path, value: &EditableConfig) -> Result<(), String> {
-    let mut rendered = serde_json::to_vec_pretty(value)
-        .map_err(|err| format!("serialize JSON: {err}"))?;
-    rendered.push(b'\n');
-    write_config(path, &rendered)
+enum ConfigWrite<'a> {
+    Create,
+    Edit(&'a [u8]),
+    Restore,
 }
 
-fn write_config(path: &Path, contents: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+fn write_config(path: &Path, contents: &[u8], intent: ConfigWrite<'_>) -> Result<(), String> {
+    if !matches!(intent, ConfigWrite::Edit(_)) && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("create parent directory {}: {err}", parent.display()))?;
     }
-    replace_config(path, |file| file.write_all(contents))
+    replace_config(path, intent, |file| file.write_all(contents))
         .map_err(|err| format!("write {}: {err}", path.display()))
 }
 
-fn replace_config(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+fn replace_config(
+    path: &Path, intent: ConfigWrite<'_>, write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let pending = path.with_file_name(format!(".wcm-config-{}.tmp", wcm_core::trace_id()));
+    let file = create_config_file(&pending)?;
+    write_and_sync(file, write)
+        .and_then(|()| {
+            // Check after syncing the temporary file. External editors can still race the final rename.
+            let existing = check_config_target(path, intent)?;
+            commit_config(&pending, path, existing)
+        })
+        .map_err(|err| remove_incomplete(&pending, err))
+}
+
+fn check_config_target(path: &Path, intent: ConfigWrite<'_>) -> io::Result<bool> {
     let existing = match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => {
             return Err(io::Error::new(
@@ -508,11 +525,14 @@ fn replace_config(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    let pending = path.with_file_name(format!(".wcm-config-{}.tmp", wcm_core::trace_id()));
-    let file = create_config_file(&pending)?;
-    write_and_sync(file, write)
-        .and_then(|()| commit_config(&pending, path, existing))
-        .map_err(|err| remove_incomplete(&pending, err))
+    match intent {
+        ConfigWrite::Restore => Ok(existing),
+        ConfigWrite::Create if !existing => Ok(false),
+        ConfigWrite::Edit(original) if existing && fs::read(path)? == original => Ok(true),
+        _ => Err(io::Error::other(
+            "client config changed since it was read; review the current file and retry",
+        )),
+    }
 }
 
 fn create_config_file(path: &Path) -> io::Result<fs::File> {
@@ -565,8 +585,15 @@ fn commit_config(pending: &Path, path: &Path, existing: bool) -> io::Result<()> 
 }
 
 #[cfg(not(windows))]
-fn commit_config(pending: &Path, path: &Path, _existing: bool) -> io::Result<()> {
-    fs::rename(pending, path)
+fn commit_config(pending: &Path, path: &Path, existing: bool) -> io::Result<()> {
+    if existing {
+        return fs::rename(pending, path);
+    }
+    // rename would replace a file created after the last existence check.
+    fs::hard_link(pending, path)?;
+    fs::remove_file(pending).map_err(|err| {
+        io::Error::new(err.kind(), format!("config created, remove temporary link: {err}"))
+    })
 }
 
 #[cfg(test)]
@@ -627,13 +654,69 @@ mod tests {
     }
 
     #[test]
+    fn stale_client_edits_do_not_overwrite_a_newer_save_or_recreate_a_deleted_file() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-config-edit-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("client.json");
+        let original = br#"{"id":18446744073709551617,"mcpServers":{"windows-control-mcp":{}}}"#;
+        let newer = br#"{"id":18446744073709551618,"mcpServers":{"other":{}}}"#;
+        fs::write(&path, original)?;
+        let mut edit = EditableConfig::read(&path).map_err(io::Error::other)?;
+        edit.servers.remove(SERVER_NAME);
+
+        fs::write(&path, newer)?;
+        let backups = dir.join("backups");
+        let changed = edit.save(&path, &backups, "edit");
+        let after_change = fs::read(&path)?;
+        let created = EditableConfig::default().save(&path, &backups, "create");
+        let after_create = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        let deleted = edit.save(&path, &backups, "edit");
+        let saved = fs::read_dir(&backups)?
+            .map(|entry| fs::read(entry?.path())).collect::<io::Result<Vec<_>>>()?;
+        let remaining = fs::read_dir(&dir)?.count();
+        fs::remove_dir_all(&dir)?;
+
+        for result in [changed, created, deleted] {
+            let error = result.unwrap_err();
+            assert!(error.contains("config changed"), "{error}");
+        }
+        assert_eq!(after_change, newer);
+        assert_eq!(after_create, newer);
+        assert_eq!(saved, [original.as_slice(), original.as_slice()]);
+        assert_eq!(remaining, 1); // Only the backup directory.
+        Ok(())
+    }
+
+    #[test]
+    fn save_during_staging_prevents_the_final_replacement() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("wcm-staging-{}", wcm_core::trace_id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("client.json");
+        let original = br#"{"before":true}"#;
+        let newer = br#"{"saved":true}"#;
+        fs::write(&path, original)?;
+        let result = replace_config(&path, ConfigWrite::Edit(original), |file| {
+            file.write_all(b"{}")?;
+            fs::write(&path, newer)
+        });
+        let after = fs::read(&path)?;
+        let count = fs::read_dir(&dir)?.count();
+        fs::remove_dir_all(&dir)?;
+        assert!(result.unwrap_err().to_string().contains("config changed"));
+        assert_eq!(after, newer);
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
     fn partial_config_write_preserves_original_and_cleans_up() -> io::Result<()> {
         let dir = env::temp_dir().join(format!("wcm-write-{}", wcm_core::trace_id()));
         fs::create_dir(&dir)?;
         let config = dir.join("client.json");
         let original = br#"{"current":true}"#;
         fs::write(&config, original)?;
-        let result = replace_config(&config, |file| {
+        let result = replace_config(&config, ConfigWrite::Edit(original), |file| {
             file.write_all(b"{\"partial\":")?;
             Err(io::Error::other("interrupted config write"))
         });
