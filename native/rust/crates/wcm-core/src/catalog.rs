@@ -935,7 +935,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.observationSessionIds retains earlier successful starts for observe.stop.",
+            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.adminRequestIds and evidence.observationSessionIds retain earlier requests and starts. For executed plans, evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,
@@ -974,7 +974,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. To recover pending request IDs, filter workflow.run by idempotencyKey with includeSummary=true. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
