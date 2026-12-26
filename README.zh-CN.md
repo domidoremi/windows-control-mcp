@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.324](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.325](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -81,6 +81,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
+- 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
 - action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText 和 pressKey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。
 - action.interact 的 intrusive 点击只支持屏幕像素坐标下的左键。DOM 目标须显式提供屏幕坐标 x 和 y。其他按键、客户区坐标或仅有 DOM 边界时，在请求授权或移动光标前返回 validation_failed。
 - Win32 系统输入在移动后检查光标位置。读取失败或坐标不符时不发送点击；检查与点击并非原子操作。inputEventsRequested 和 inputEventsInserted 统计 SendInput 事件数，不是字符数。部分分发返回 dispatched=null；分发完成后回读失败仍保留 dispatched=true。两者均不能证明应用达到了预期结果。遇到这两种失败时，先检查目标及按键状态，不要重复执行。

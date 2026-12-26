@@ -1242,8 +1242,12 @@ impl Runtime {
                 Err(err) => {
                     let next_action = if err.code == "validation_failed" {
                         "Correct the invalid DOM interaction argument and retry; no CDP command was dispatched."
+                    } else if err.payload.get("dispatched") == Some(&json!(false))
+                        && (err.code == "stale_target" || err.payload.contains_key("domHitTestPhase"))
+                    {
+                        "No input was dispatched. Check target visibility and overlap, then resolve the DOM target again."
                     } else if err.payload.get("dispatched") == Some(&json!(false)) {
-                        "Verify the DOM target and CDP endpoint before retrying; no CDP command was dispatched."
+                        "Verify the DOM target and CDP endpoint before retrying; no input was dispatched."
                     } else {
                         "Inspect CDP state before retrying; the failed request may have partially executed."
                     };

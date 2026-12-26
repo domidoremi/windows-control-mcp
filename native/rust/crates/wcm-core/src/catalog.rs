@@ -577,7 +577,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["screen", "client"],
                         "default": "screen",
-                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP explicit x and y are viewport coordinates, not checked against the element. Otherwise the cached center must hit the current DOM query match or a descendant before input and before each press. Inspect domHitTestMatched and domHitTestPhase. A match does not verify the action. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
                     },
                     "button": {
                         "type": "string",
