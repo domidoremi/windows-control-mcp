@@ -369,7 +369,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Check actionResult.evidence.dispatched before retrying after an observation failure. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,

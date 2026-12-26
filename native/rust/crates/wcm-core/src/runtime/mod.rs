@@ -610,13 +610,18 @@ impl Runtime {
         let mut ev = err.payload.clone();
         let replay_warning = if tool.name == "isolation.session" {
             isolation_tools::replay_warning(&ev)
-        } else if matches!(
-            ev.get("route").and_then(Value::as_str),
-            Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input")
-        ) && ev.get("dispatched") != Some(&Value::Bool(false)) {
-            Some("Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing.")
-        } else {
+        } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
             None
+        } else {
+            match ev.get("route").and_then(Value::as_str) {
+                Some("dom-script" | "uia-semantic") =>
+                    Some("Do not repeat the action. Inspect the current control state and any application changes before continuing."),
+                Some("win32-bg-message") =>
+                    Some("Do not repeat the input. Messages may already be queued. Check the target and pendingReleaseCount before continuing."),
+                Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input") =>
+                    Some("Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."),
+                _ => None,
+            }
         };
         let window_unconfirmed = ["keyboardForegroundMatched", "pointerWindowMatched"].iter()
             .any(|key| ev.get(*key).is_some_and(|matched| matched != &Value::Bool(true)));
@@ -1217,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn intrusive_input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
+    fn input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, route, dispatched, recoverable) in [
             ("input.key", "win32-intrusive-sendinput", Value::Null, false),
@@ -1225,6 +1230,11 @@ mod tests {
             ("pointer.click", "win32-intrusive-sendinput", json!(true), false),
             ("pointer.move", "win32-intrusive-setcursorpos", json!(true), false),
             ("action.interact", "win32-intrusive-sendinput", Value::Null, false),
+            ("action.interact", "win32-bg-message", json!(false), true),
+            ("action.interact", "win32-bg-message", Value::Null, false),
+            ("action.click", "win32-bg-message", json!(true), false),
+            ("action.select", "uia-semantic", Value::Null, false),
+            ("action.setValue", "dom-script", Value::Null, false),
         ] {
             let tool = tool_by_name(name).unwrap();
             let payload = json!({"route":route, "dispatched":dispatched, "verified":false});
