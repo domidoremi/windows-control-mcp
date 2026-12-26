@@ -1,3 +1,8 @@
+pub(crate) enum KeyboardAction<'a> {
+    Type(&'a str),
+    Key(&'a str),
+}
+
 #[cfg(windows)]
 mod imp {
     use serde_json::{Value, json};
@@ -11,7 +16,8 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
-    use crate::providers::ProviderError;
+    use super::KeyboardAction;
+    use crate::providers::{ProviderError, hash_handle, window};
     use crate::providers::action_evidence::DispatchProgress;
     use crate::types::JsonObject;
 
@@ -230,13 +236,10 @@ mod imp {
         });
     }
 
-    enum KeyboardAction<'a> {
-        Type(&'a str),
-        Key(&'a str),
-    }
-
     fn keyboard_action(
         action: KeyboardAction<'_>,
+        expected_window: Option<&str>,
+        foreground: impl FnOnce() -> isize,
         send: impl FnOnce(&[INPUT]) -> usize,
     ) -> Result<JsonObject, ProviderError> {
         let mut data = JsonObject::new();
@@ -273,16 +276,41 @@ mod imp {
                     }
                 }
             }
+            // Sample after preparing the batch. SendInput cannot bind to a window or control.
+            if let Some(expected) = expected_window {
+                let hwnd = foreground();
+                let matched = (hwnd != 0).then(|| hash_handle(hwnd).eq_ignore_ascii_case(expected));
+                payload.insert("keyboardForegroundMatched".into(), json!(matched));
+                if matched != Some(true) {
+                    let (code, reason) = if matched.is_none() {
+                        ("provider_unavailable", "keyboard_foreground_unavailable")
+                    } else {
+                        ("stale_target", "keyboard_foreground_mismatch")
+                    };
+                    payload.insert("degradedReason".into(), json!(reason));
+                    return Err(ProviderError::new(
+                        code, "Cannot confirm the requested foreground window. No keys were sent.", JsonObject::new(),
+                    ));
+                }
+                payload.insert("windowHandleHash".into(), json!(expected));
+            }
             dispatch_batch(progress, payload, &inputs, send)
         })
     }
 
+    pub(crate) fn keyboard_input(
+        action: KeyboardAction<'_>,
+        expected_window: Option<&str>,
+    ) -> Result<JsonObject, ProviderError> {
+        keyboard_action(action, expected_window, window::foreground_hwnd_raw, send_inputs)
+    }
+
     pub fn keyboard_type(text: &str) -> Result<JsonObject, ProviderError> {
-        keyboard_action(KeyboardAction::Type(text), send_inputs)
+        keyboard_input(KeyboardAction::Type(text), None)
     }
 
     pub fn keyboard_key(key: &str) -> Result<JsonObject, ProviderError> {
-        keyboard_action(KeyboardAction::Key(key), send_inputs)
+        keyboard_input(KeyboardAction::Key(key), None)
     }
 
     #[cfg(test)]
@@ -296,7 +324,7 @@ mod imp {
                 (3, Value::Null, "partial_or_unconfirmed"),
                 (8, json!(true), "acknowledged"),
             ] {
-                let result = keyboard_action(KeyboardAction::Type("A\r\n😀"), |inputs| {
+                let result = keyboard_action(KeyboardAction::Type("A\r\n😀"), None, || unreachable!(), |inputs| {
                     // One character, a normalized Return, and a UTF-16 surrogate pair.
                     assert_eq!(inputs.len(), 8);
                     sent
@@ -313,13 +341,51 @@ mod imp {
                 assert_eq!(receipt["verified"], false);
                 assert!(!serde_json::to_string(&receipt).unwrap().contains('😀'));
             }
-            let key = keyboard_action(KeyboardAction::Key("Enter"), |_| 1).unwrap_err();
+            let key = keyboard_action(KeyboardAction::Key("Enter"), None, || unreachable!(), |_| 1).unwrap_err();
             assert_eq!(key.payload["inputEventsRequested"], 2);
             assert_eq!(key.payload["keyboardInput"], true);
             assert_eq!(key.payload["partialDispatchPossible"], true);
-            let invalid = keyboard_action(KeyboardAction::Key("invalid"), |_| panic!("unexpected SendInput")).unwrap_err();
+            let invalid = keyboard_action(
+                KeyboardAction::Key("invalid"), Some("fixture"), || unreachable!(), |_| panic!("unexpected SendInput"),
+            ).unwrap_err();
             assert_eq!(invalid.code, "validation_failed");
             assert_eq!(invalid.payload["dispatchStage"], "before_dispatch");
+        }
+
+        #[test]
+        fn intrusive_keyboard_checks_foreground_after_validation_before_the_only_batch() {
+            let expected = hash_handle(42).to_ascii_uppercase();
+            for (hwnd, matched, code) in [(0, Value::Null, "provider_unavailable"), (43, json!(false), "stale_target")] {
+                for action in [KeyboardAction::Type("sample"), KeyboardAction::Key("Enter")] {
+                    let err = keyboard_action(action, Some(&expected), || hwnd, |_| panic!("unexpected SendInput")).unwrap_err();
+                    assert_eq!(err.code, code);
+                    assert_eq!(err.payload.get("keyboardForegroundMatched"), Some(&matched));
+                    assert_eq!(err.payload["keyboardInput"], false);
+                    assert_eq!(err.payload["dispatched"], false);
+                    assert_eq!(err.payload["dispatchStage"], "before_dispatch");
+                    assert_eq!(err.payload["dispatchPrimitiveAttempts"], 0);
+                    assert_eq!(err.payload["fallbackAttempted"], false);
+                    assert!(!err.payload.contains_key("inputEventsInserted"));
+                }
+            }
+            for (sent, dispatched) in [(0, json!(false)), (1, Value::Null), (2, json!(true))] {
+                for action in [KeyboardAction::Type("A"), KeyboardAction::Key("Enter")] {
+                    let sampled = std::cell::Cell::new(false);
+                    let result = keyboard_action(action, Some(&expected), || { sampled.set(true); 42 }, |inputs| {
+                        assert!(sampled.get());
+                        assert_eq!(inputs.len(), 2);
+                        sent
+                    });
+                    assert_eq!(result.is_ok(), sent == 2);
+                    let ev = result.unwrap_or_else(|e| e.payload);
+                    assert_eq!(ev["keyboardForegroundMatched"], true);
+                    assert_eq!(ev["windowHandleHash"], expected);
+                    assert_eq!(ev["dispatchPrimitiveAttempts"], 1);
+                    assert_eq!(ev["inputEventsInserted"], sent);
+                    assert_eq!(ev["dispatched"], dispatched);
+                    assert_eq!(ev["verified"], false);
+                }
+            }
         }
 
         const TARGET: POINT = POINT { x: -40, y: 10 };
@@ -398,6 +464,20 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{keyboard_key, keyboard_type, pointer_click, pointer_move};
+
+#[cfg(windows)]
+pub(crate) use imp::keyboard_input;
+
+#[cfg(not(windows))]
+pub(crate) fn keyboard_input(
+    action: KeyboardAction<'_>,
+    _expected_window: Option<&str>,
+) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    match action {
+        KeyboardAction::Type(text) => keyboard_type(text),
+        KeyboardAction::Key(key) => keyboard_key(key),
+    }
+}
 
 #[cfg(not(windows))]
 pub fn pointer_move(

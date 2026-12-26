@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.326](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.327](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -84,6 +84,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
 - 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
 - action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText 和 pressKey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。
+- 系统键盘输入不能指定控件。action.interact 的 intrusive typeText 和 pressKey 拒绝 targetId；如需操作特定控件，请使用支持该控件的语义操作。只指定 windowHandleHash 时，在 SendInput 前检查前台窗口，不会切换焦点。keyboardForegroundMatched 为 false（不匹配）或 null（无法读取）时不发送按键；为 true 也不证明控件有焦点或收到了输入。检查与发送并非原子操作。未指定窗口时，输入仍发往当前焦点。
 - action.interact 的 intrusive 点击只支持屏幕像素坐标下的左键。DOM 目标须显式提供屏幕坐标 x 和 y。其他按键、客户区坐标或仅有 DOM 边界时，在请求授权或移动光标前返回 validation_failed。
 - Win32 系统输入在移动后检查光标位置。读取失败或坐标不符时不发送点击；检查与点击并非原子操作。inputEventsRequested 和 inputEventsInserted 统计 SendInput 事件数，不是字符数。部分分发返回 dispatched=null；分发完成后回读失败仍保留 dispatched=true。两者均不能证明应用达到了预期结果。遇到这两种失败时，先检查目标及按键状态，不要重复执行。
 - window.isolation 管理虚拟桌面归属，不会创建隔离执行平面。隐藏工具 isolation.session 需要 WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1；显式 startWorker 还需要 exec 确认和 reason。它在自有非输入桌面和关闭时终止的 Job 中执行有限且依赖应用兼容性的捕获与 UIA 操作。它不会切换桌面、提供系统输入或消息回退，不保证兼容任意应用，也不是安全边界。关闭自有隔离会话并停止观察会话；原生回调移除未确认时，检查清理证据并用同一 sessionId 重试 observe.stop，会话过期后也可重试。TTL 清理回执单独保存在 ttlCleanup 中，包含派发确认及可用的前台/光标观测；它不会替换 lastOperation，也不会伪造调用方请求。后续 inspect 会报告 cleanupAttempted=false；TTL 清理成功后的重复 close 也会报告该值。TTL 清理失败仍可检查，并可由显式 close 重试。已封存会话拒绝 launch 时会报告 cleanupAttempted=false，并保留原 cleanupReason 与 ttlCleanup；只有显式 close 会重试清理。

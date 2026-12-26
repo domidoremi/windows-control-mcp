@@ -7,6 +7,11 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::Runtime;
 
+enum IntrusiveAction<'a> {
+    Click(i32, i32),
+    Keyboard(input::KeyboardAction<'a>, Option<&'a str>),
+}
+
 pub(super) fn prepare_uia_target(mut payload: JsonObject) -> Result<(JsonObject, String, JsonObject), ProviderError> {
     let target = payload.remove("target");
     let Some(Value::Object(mut target)) = target else {
@@ -1197,15 +1202,14 @@ impl Runtime {
 
         // 1. Explicit intrusive mode: strictly gated by intrusive_action_preflight.
         if execution_mode == "intrusive" {
-            if let Some(invalid) =
-                self.validate_intrusive_interact_args(tool, started_at, action, args, target)
-            {
-                return invalid;
-            }
+            let planned = match self.plan_intrusive_action(tool, started_at, action, args, target) {
+                Ok(planned) => planned,
+                Err(invalid) => return invalid,
+            };
             if let Some(blocked) = self.intrusive_action_preflight(tool, started_at, args) {
                 return blocked;
             }
-            return self.action_interact_intrusive(tool, started_at, action, args, target);
+            return self.action_interact_intrusive(tool, started_at, planned);
         }
 
         // 2. DOM / CDP route. A protocol acknowledgement is not an outcome assertion.
@@ -1712,19 +1716,19 @@ impl Runtime {
         result
     }
 
-    fn validate_intrusive_interact_args(
+    fn plan_intrusive_action<'a>(
         &self,
         tool: &ToolDefinition,
         started_at: i64,
         action: &str,
-        args: &JsonObject,
+        args: &'a JsonObject,
         target: Option<&JsonObject>,
-    ) -> Option<JsonObject> {
+    ) -> Result<IntrusiveAction<'a>, JsonObject> {
         match action {
             "click" => {
                 // The system click provider only emits a left click at a screen point.
                 if !matches!(parse_interact_button(action, args), Ok(bg_input::MouseButton::Left)) {
-                    return Some(self.action_interact_validation_failure(
+                    return Err(self.action_interact_validation_failure(
                         tool,
                         started_at,
                         Some("$.button"),
@@ -1734,7 +1738,7 @@ impl Runtime {
                 if let Some(space) = args.get("coordSpace")
                     && !space.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("screen"))
                 {
-                    return Some(self.action_interact_validation_failure(
+                    return Err(self.action_interact_validation_failure(
                         tool,
                         started_at,
                         Some("$.coordSpace"),
@@ -1744,14 +1748,14 @@ impl Runtime {
                 if !args.contains_key("x") && !args.contains_key("y")
                     && target.and_then(|t| t.get("route")).and_then(Value::as_str) == Some("dom")
                 {
-                    return Some(self.action_interact_validation_failure(
+                    return Err(self.action_interact_validation_failure(
                         tool,
                         started_at,
                         Some("$.x"),
                         "DOM bounds are viewport-relative. Provide explicit screen x and y for intrusive click.",
                     ));
                 }
-                if extract_point_from_args_or_target(args, target).is_none() {
+                let Some((x, y)) = extract_point_from_args_or_target(args, target) else {
                     let path = if args.contains_key("x") || args.contains_key("y") {
                         let i32_range = i64::from(i32::MIN)..=i64::from(i32::MAX);
                         if args
@@ -1766,49 +1770,46 @@ impl Runtime {
                     } else {
                         "$.x"
                     };
-                    return Some(self.action_interact_validation_failure(
+                    return Err(self.action_interact_validation_failure(
                         tool,
                         started_at,
                         Some(path),
                         "Intrusive click requires i32 x/y or non-empty target bounds.",
                     ));
-                }
-                None
+                };
+                Ok(IntrusiveAction::Click(x, y))
             }
-            "typeText" => {
-                if args.get("text").and_then(Value::as_str).is_none_or(str::is_empty) {
-                    return Some(self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.text"),
-                        "Intrusive typeText requires non-empty text.",
-                    ));
+            "typeText" | "pressKey" if target.is_some() => {
+                let mut result = self.action_interact_validation_failure(
+                    tool, started_at, Some("$.targetId"),
+                    "Intrusive keyboard input cannot address a targetId. Use a supported semantic action for the element.",
+                );
+                if let Some(ev) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                    ev.insert("keyboardInput".into(), json!(false));
                 }
-                None
+                Err(result)
             }
-            "pressKey" => {
-                if args
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)
-                {
-                    return Some(self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.key"),
-                        "Intrusive pressKey requires non-empty key.",
-                    ));
-                }
-                None
+            "typeText" | "pressKey" => {
+                let command = if action == "typeText" {
+                    let Some(text) = args.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        return Err(self.action_interact_validation_failure(
+                            tool, started_at, Some("$.text"), "Intrusive typeText requires non-empty text.",
+                        ));
+                    };
+                    input::KeyboardAction::Type(text)
+                } else {
+                    let Some(key) = args.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(self.action_interact_validation_failure(
+                            tool, started_at, Some("$.key"), "Intrusive pressKey requires non-empty key.",
+                        ));
+                    };
+                    input::KeyboardAction::Key(key)
+                };
+                Ok(IntrusiveAction::Keyboard(command, interaction_window_hash(args)))
             }
-            other => Some(self.action_interact_validation_failure(
-                tool,
-                started_at,
-                Some("$.action"),
-                &format!(
-                    "Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."
-                ),
+            other => Err(self.action_interact_validation_failure(
+                tool, started_at, Some("$.action"),
+                &format!("Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."),
             )),
         }
     }
@@ -1817,73 +1818,23 @@ impl Runtime {
         &self,
         tool: &ToolDefinition,
         started_at: i64,
-        action: &str,
-        args: &JsonObject,
-        target: Option<&JsonObject>,
+        action: IntrusiveAction<'_>,
     ) -> JsonObject {
-        match action {
-            "click" => {
-                let Some((x, y)) = extract_point_from_args_or_target(args, target) else {
-                    return self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.x"),
-                        "Intrusive click requires x/y or target bounds.",
-                    );
-                };
-                match input::pointer_click(x, y) {
-                    Ok(mut payload) => {
-                        payload.insert("backgroundSafe".to_string(), json!(false));
-                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
-                    }
-                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Retry with visible screen coordinates."),
-                }
-            }
-            "typeText" => {
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                if text.is_empty() {
-                    return self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.text"),
-                        "Intrusive typeText requires text.",
-                    );
-                }
-                match input::keyboard_type(text) {
-                    Ok(mut payload) => {
-                        payload.insert("backgroundSafe".to_string(), json!(false));
-                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
-                    }
-                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Focus target and retry."),
-                }
-            }
-            "pressKey" => {
-                let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
-                if key.is_empty() {
-                    return self.action_interact_validation_failure(
-                        tool,
-                        started_at,
-                        Some("$.key"),
-                        "Intrusive pressKey requires key.",
-                    );
-                }
-                match input::keyboard_key(key) {
-                    Ok(mut payload) => {
-                        payload.insert("backgroundSafe".to_string(), json!(false));
-                        payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
-                        success(tool, started_at, payload.clone(), self.intrusive_action_evidence(&payload))
-                    }
-                    Err(err) => self.windows_provider_failure(tool, started_at, &err, "Focus target and retry."),
-                }
-            }
-            other => self.action_interact_validation_failure(
-                tool,
-                started_at,
-                Some("$.action"),
-                &format!("Intrusive executionMode currently supports click, typeText, and pressKey (got '{other}')."),
+        let (result, next_action) = match action {
+            IntrusiveAction::Click(x, y) => (input::pointer_click(x, y), "Retry with visible screen coordinates."),
+            IntrusiveAction::Keyboard(command, expected_window) => (
+                input::keyboard_input(command, expected_window),
+                "Review the keyboard request and check the foreground window and focused control before continuing.",
             ),
+        };
+        match result {
+            Ok(mut payload) => {
+                payload.insert("backgroundSafe".to_string(), json!(false));
+                payload.insert("intrusiveFallbackRequired".to_string(), json!(false));
+                let evidence = self.intrusive_action_evidence(&payload);
+                success(tool, started_at, payload, evidence)
+            }
+            Err(err) => self.windows_provider_failure(tool, started_at, &err, next_action),
         }
     }
 }
@@ -5127,6 +5078,55 @@ mod tests {
                 }
                 assert_eq!(ev.get("visualChangeObserved"), Some(&Value::Null));
                 assert!(ev.get("foregroundPreserved").is_some() && ev.get("cursorPreserved").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn intrusive_keyboard_rejects_element_targets_before_requesting_authorization() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        for route in ["point", "uia", "dom"] {
+            let mut target = json!({"route":route});
+            if route != "dom" {
+                target["windowHandleHash"] = json!("synthetic");
+            }
+            for (action, field, value) in [("typeText", "text", "sample"), ("pressKey", "key", "Enter")] {
+                let args = json!({"executionMode":"intrusive", "action":action, "targetId":"saved", field:value});
+                // Only validate arguments, never call the system input provider.
+                let Err(result) = runtime.plan_intrusive_action(
+                    &tool, crate::result::now_ms(), action, args.as_object().unwrap(), target.as_object(),
+                ) else { panic!("SendInput cannot direct keyboard events to a resolved element") };
+                assert_eq!(result["error"]["code"], "validation_failed");
+                let ev = &result["evidence"];
+                assert_eq!(ev["inputPath"], "$.targetId");
+                assert_eq!(ev["keyboardInput"], false);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["fallbackAttempted"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn intrusive_keyboard_keeps_the_requested_foreground_guard_in_the_validated_plan() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("action.interact").unwrap();
+        for mut args in [json!({"action":"typeText", "text":" A "}), json!({"action":"pressKey", "key":" Enter "})] {
+            for expected in [None, Some("ABC")] {
+                if expected.is_some() {
+                    args["windowHandleHash"] = json!(" ABC ");
+                }
+                let action = args["action"].as_str().unwrap();
+                let plan = runtime.plan_intrusive_action(
+                    &tool, crate::result::now_ms(), action, args.as_object().unwrap(), None,
+                ).unwrap();
+                let IntrusiveAction::Keyboard(keyboard, hash) = plan else { panic!("expected keyboard input") };
+                assert_eq!(hash, expected);
+                match keyboard {
+                    input::KeyboardAction::Type(text) => assert_eq!(text, " A "),
+                    input::KeyboardAction::Key(key) => assert_eq!(key, "Enter"),
+                }
             }
         }
     }

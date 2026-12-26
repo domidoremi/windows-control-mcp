@@ -578,6 +578,7 @@ impl Runtime {
             "pointerMoved",
             "pointerClicked",
             "keyboardInput",
+            "keyboardForegroundMatched",
             "route",
             "verified",
             "inputEventsRequested",
@@ -609,6 +610,8 @@ impl Runtime {
             ev.get("route").and_then(Value::as_str),
             Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input")
         ) && ev.get("dispatched") != Some(&Value::Bool(false));
+        let foreground_unconfirmed = ev.get("keyboardForegroundMatched")
+            .is_some_and(|matched| matched != &Value::Bool(true));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -624,7 +627,7 @@ impl Runtime {
                 next_action
             },
             ev,
-            !input_may_have_taken_effect,
+            !input_may_have_taken_effect && !foreground_unconfirmed,
         )
     }
 
@@ -1233,11 +1236,20 @@ mod tests {
             "route":"win32-intrusive-sendinput", "dispatched":true, "verified":false,
             "dispatchStage":"acknowledged", "dispatchPrimitiveAttempts":1,
             "dispatchPrimitiveAcknowledgements":1, "partialDispatchPossible":false,
-            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true
+            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true,
+            "keyboardForegroundMatched":true, "windowHandleHash":"fixture"
         });
         let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
         for (key, value) in receipt.as_object().unwrap() {
             assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for matched in [Value::Null, json!(false)] {
+            let payload = json!({"route":"win32-intrusive-sendinput", "dispatched":false, "keyboardForegroundMatched":matched});
+            let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+            let tool = tool_by_name("action.interact").unwrap();
+            let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Check the foreground window.");
+            assert_eq!(response["error"]["recoverable"], false);
+            assert_eq!(response["evidence"].get("keyboardForegroundMatched"), Some(&matched));
         }
     }
 
