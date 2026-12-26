@@ -493,7 +493,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.click",
             title: "Click Target",
-            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. SelectionItemPattern reports selectionChangeObserved and selectionVerified for the same item. ListItem InvokePattern only observes selection when readable. ExpandCollapsePattern invoke reports expansionChangeObserved and requires acknowledgement and the requested state for expansionVerified. No automatic intrusive fallback.",
+            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. DOM rejects disabled controls before calling click. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. SelectionItemPattern reports selectionChangeObserved and selectionVerified for the same item. ListItem InvokePattern only observes selection when readable. ExpandCollapsePattern invoke reports expansionChangeObserved and requires acknowledgement and the requested state for expansionVerified. No automatic intrusive fallback.",
             capability: "action.click",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -1027,7 +1027,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
-            description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
+            description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM requires a native editable input or textarea. Disabled, read-only and unsupported controls return unsupported_target with domActionBlockedReason before writing or sending events. Use action.select for a single-select. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
