@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_default_annotations_preserve_risk_for_explicit_background_wake() {
+    fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
         assert_eq!(tools.len(), 19);
@@ -131,10 +131,10 @@ mod tests {
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
             ("provider.health", "read", true, false),
-            ("observe.start", "observe", true, false),
-            ("observe.snapshot", "observe", false, false),
-            ("observe.events", "observe", true, false),
-            ("observe.stop", "observe", true, false),
+            ("observe.start", "observe", false, true),
+            ("observe.snapshot", "observe", false, true),
+            ("observe.events", "observe", false, true),
+            ("observe.stop", "observe", false, true),
             ("observe.waitFor", "observe", false, false),
             ("automation.step", "low-impact", false, true),
             ("target.resolve", "observe", false, false),
