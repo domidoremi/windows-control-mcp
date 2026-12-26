@@ -89,7 +89,7 @@ fn bounds_schema() -> Value {
 fn resolve_window_hash_schema() -> Value {
     json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
-        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. For DOM, omit both and select a page using query.pageId, query.pageUrl or query.pageTitle. Conflicts stop planning and resolution before provider lookup."
+        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. Conflicts stop planning and resolution before provider lookup. For DOM, omit both and select a page using query.pageId (exact), query.pageUrl or query.pageTitle (case-sensitive substrings). All non-empty filters must match, including on a direct page WebSocket."
     })
 }
 
@@ -1017,9 +1017,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "role": { "type": "string" },
-                    "pageId": { "type": "string" },
-                    "pageUrl": { "type": "string" },
-                    "pageTitle": { "type": "string" }
+                    "pageId": { "type": "string", "description": "Exact CDP page ID. All non-empty page filters must match. A direct WebSocket checks only its attached page using Target.getTargetInfo." },
+                    "pageUrl": { "type": "string", "description": "Case-sensitive substring of the page URL, not the WebSocket endpoint." },
+                    "pageTitle": { "type": "string", "description": "Case-sensitive substring of the page title." }
                 }),
                 &[],
             ),
