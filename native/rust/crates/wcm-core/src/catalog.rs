@@ -635,7 +635,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "window.list",
             title: "List Windows",
-            description: "List top-level windows through the Rust Win32 provider. An unreadable or possibly truncated title has titleReadComplete=false. When filtering out untitled windows, an unknown title sets titleFilterComplete=false and observationCompleted=false independently of the result limit.",
+            description: "List top-level windows through the Rust Win32 provider. An unreadable or possibly truncated title has titleReadComplete=false. When filtering by title or excluding untitled windows, an unknown title sets titleFilterComplete=false and observationCompleted=false independently of the result limit.",
             capability: "window.read",
             provider: "windows-rust",
             risk: ToolRisk::Read,
@@ -644,7 +644,11 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             input_schema: object_schema(
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
-                    "includeUntitled": { "type": "boolean", "default": false }
+                    "includeUntitled": { "type": "boolean", "default": false },
+                    "titleContains": {
+                        "type": "string", "minLength": 1,
+                        "description": "Match a non-blank literal substring before applying limit. ASCII letters ignore case. Spaces are significant. Only readable matching titles qualify, even with includeUntitled=true."
+                    }
                 }),
                 &[],
             ),
@@ -890,7 +894,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "admin.request",
             title: "Admin Request",
-            description: "Create a pending admin request without elevating the agent.",
+            description: "Create a pending admin request without elevating the agent. The request file retains supplied expectedImpact. Evidence includes requestCreated, requestId, status, elevated and auditRecorded on success. An audit failure does not undo a created request; do not resubmit it.",
             capability: "admin.request",
             provider: "admin-broker",
             risk: ToolRisk::Admin,
@@ -931,7 +935,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools.",
+            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows with admin.request steps return adminRequestIds keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,

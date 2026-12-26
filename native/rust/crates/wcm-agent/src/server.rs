@@ -219,7 +219,14 @@ fn handle_connection(
     let mut header_count: usize = 0;
     loop {
         let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
-            BoundedLine::Eof => break,
+            BoundedLine::Eof => {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": "incomplete request headers" }),
+                );
+            }
             BoundedLine::TooLong => {
                 return write_json(
                     &mut stream,
@@ -457,6 +464,20 @@ mod tests {
         assert!(!constant_time_eq(b"secret-123", b"secret-12"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn health_requires_a_blank_line_after_request_headers() {
+        let (addr, shutdown, handle) = start_test_server("test", 8);
+        let missing = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n");
+        let complete = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(missing.0, 400);
+        assert_eq!(missing.1["error"], "incomplete request headers");
+        assert_eq!(complete.0, 200);
+        assert_eq!(complete.1["ok"], true);
     }
 
     #[test]

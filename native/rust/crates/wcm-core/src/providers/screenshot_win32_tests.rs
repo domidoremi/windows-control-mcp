@@ -338,18 +338,19 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
             assert_eq!(&baseline.rgba[offset..offset + 4], &pixel, "pixel ({x},{y})");
         }
     }
-    let mut template_png = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut template_png, 24, 24);
+    let encode_marker = |height: u32| {
+        let mut template_png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut template_png, 24, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&template_rgba).unwrap();
+        writer.write_image_data(&template_rgba[..height as usize * 24 * 4]).unwrap();
         writer.finish().unwrap();
-    }
+        base64::engine::general_purpose::STANDARD.encode(&template_png)
+    };
     let query = json!({
         "windowHandleHash": hash,
-        "templateBase64": base64::engine::general_purpose::STANDARD.encode(&template_png),
+        "templateBase64": encode_marker(24),
         "minScore": 1.0,
         // Every coarse origin is an odd horizontal displacement from the marker.
         "region": { "left": local_left - 5, "top": local_top - 5, "width": 34, "height": 34 },
@@ -365,6 +366,13 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
     let absent = runtime.run_tool("observe.waitFor", &json!({
         "condition": "image_absent", "query": query,
         "timeoutMs": 250, "intervalMs": 50, "evidenceLevel": "debug",
+    }));
+    let aligned = runtime.run_tool("target.resolve", &json!({
+        "kind": "image", "evidenceLevel": "standard",
+        "query": {
+            "windowHandleHash": hash, "templateBase64": encode_marker(16), "minScore": 1.0,
+            "region": { "left": local_left, "top": local_top, "width": 32, "height": 24 },
+        },
     }));
     let after = SessionSnapshot::capture();
     let input_after = input_tick();
@@ -401,6 +409,12 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
         "left": client.left + 13, "top": client.top + 17,
         "width": 24, "height": 24,
     }));
+    assert_eq!(aligned["ok"], json!(true));
+    assert_eq!(aligned["data"]["target"]["bounds"], json!({
+        "left": client.left + 13, "top": client.top + 17,
+        "width": 24, "height": 16,
+    }));
+    assert_eq!(aligned["evidence"]["imageMatch"]["sampleComparisons"], 24 * 16);
     assert_eq!(present["ok"], json!(true));
     assert_eq!(present["data"]["matched"], json!(true));
     assert_eq!(present["data"]["conditionVerified"], json!(true));
@@ -408,7 +422,7 @@ fn live_image_template_exact_search_preserves_resolution_and_presence_waits() {
     assert_eq!(absent["error"]["code"], json!("timeout"));
     assert_eq!(absent["evidence"]["lastObservation"]["observationStatus"], json!("found"));
     assert_eq!(absent["evidence"]["matched"], json!(false));
-    for evidence in [&resolved["evidence"], &present["evidence"], &absent["evidence"]] {
+    for evidence in [&resolved["evidence"], &present["evidence"], &absent["evidence"], &aligned["evidence"]] {
         let capture_route = evidence["captureRoute"]
             .as_str()
             .expect("capture route evidence");

@@ -1244,6 +1244,39 @@ mod tests {
     }
 
     #[test]
+    fn stdio_rejects_invalid_tool_names_before_dispatch_and_recovers() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let requests = [
+            json!({"jsonrpc":"2.0","id":"missing","method":"tools/call"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":null}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":42}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"  "}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"unknown.tool"}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"health"}}),
+        ];
+        let mut output = Vec::new();
+        let input = requests.each_ref().map(Value::to_string).join("\n");
+        Server::new(&runtime).serve(Cursor::new(input), &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(replies.len(), requests.len());
+        for (reply, request) in replies.iter().zip(&requests) {
+            assert_eq!(reply["id"], request["id"]);
+        }
+        for reply in &replies[..4] {
+            assert_eq!(reply["error"]["code"], -32602);
+            assert!(reply["error"]["data"].as_str().unwrap().contains("params.name"));
+            assert!(reply.get("result").is_none());
+        }
+        assert_eq!(replies[4]["result"]["isError"], true);
+        assert_eq!(replies[5]["result"]["isError"], false);
+    }
+
+    #[test]
     fn stdio_only_skips_json_whitespace_and_recovers_after_invalid_padding() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;

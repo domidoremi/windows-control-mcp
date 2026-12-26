@@ -152,7 +152,18 @@ impl<'a> Server<'a> {
     }
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> Value {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(name) = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params",
+                json!("tools/call params.name must be a non-blank string."),
+            );
+        };
         let arguments = match params.get("arguments") {
             None | Some(Value::Null) => &json!({}),
             Some(val) => val,

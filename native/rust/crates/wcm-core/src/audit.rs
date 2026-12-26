@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -67,6 +67,35 @@ pub fn redact_sensitive_value(value: Value) -> Value {
     }
 }
 
+// Windows locks also affect reads. Coordinate both sides without letting a busy
+// log stall the stdio server indefinitely.
+fn lock_audit(try_lock: impl Fn() -> Result<(), fs::TryLockError>) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match try_lock() {
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < Duration::from_millis(250) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result.map_err(Into::into),
+        }
+    }
+}
+
+fn append_audit_line(mut file: fs::File, mut line: Vec<u8>) -> io::Result<()> {
+    // Hold the same lock across the tail check and append, including short writes.
+    lock_audit(|| file.try_lock())?;
+    if file.seek(SeekFrom::End(0))? > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            line.insert(0, b'\n');
+        }
+    }
+    line.push(b'\n');
+    file.write_all(&line)
+}
+
 pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<JsonObject, String> {
     let path = audit_log_path(env);
     if let Some(parent) = path.parent() {
@@ -83,14 +112,14 @@ pub fn write_audit_record(env: &RuntimeEnv, mut record: JsonObject) -> Result<Js
         _ => JsonObject::new(),
     };
 
-    let line =
-        serde_json::to_string(&sanitized).map_err(|e| format!("serialize audit failed: {e}"))?;
-    let mut file = OpenOptions::new()
+    let line = serde_json::to_vec(&sanitized).map_err(|e| format!("serialize audit failed: {e}"))?;
+    let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("open audit log failed: {e}"))?;
-    writeln!(file, "{line}").map_err(|e| format!("write audit log failed: {e}"))?;
+    append_audit_line(file, line).map_err(|e| format!("write audit log failed: {e}"))?;
     Ok(sanitized)
 }
 
@@ -244,17 +273,38 @@ pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
     .unwrap_or_else(|_| audit_query_result(Vec::new(), 0))
 }
 
-fn read_audit_tail(reader: impl BufRead, max_scan: usize) -> io::Result<VecDeque<Vec<u8>>> {
-    // Decode only the tail so malformed UTF-8 consumes one scan slot, not the rest of the log.
-    let mut ring = VecDeque::with_capacity(max_scan);
-    for line in reader.split(b'\n') {
-        let line = line?;
-        if ring.len() == max_scan {
-            ring.pop_front();
+const AUDIT_BLOCK_BYTES: usize = 8192;
+
+fn read_audit_tail(mut reader: impl Read + Seek, max_scan: usize) -> io::Result<Vec<Vec<u8>>> {
+    // Fix the end offset once so concurrent appends belong to the next query.
+    let end = reader.seek(SeekFrom::End(0))?;
+    let mut offset = end;
+    let mut block = [0; AUDIT_BLOCK_BYTES];
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    while offset > 0 {
+        let len = offset.min(block.len() as u64) as usize;
+        offset -= len as u64;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut block[..len])?;
+        for (i, &byte) in block[..len].iter().enumerate().rev() {
+            if byte != b'\n' {
+                line.push(byte);
+            } else if offset + i as u64 + 1 != end {
+                // A final LF terminates the last record; other empty lines count as scan slots.
+                line.reverse();
+                lines.push(std::mem::take(&mut line));
+                if lines.len() == max_scan {
+                    return Ok(lines);
+                }
+            }
         }
-        ring.push_back(line);
     }
-    Ok(ring)
+    if end > 0 {
+        line.reverse();
+        lines.push(line);
+    }
+    Ok(lines)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,9 +331,9 @@ fn query_audit_records_filtered(
     };
     let mut matched: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
-    let ring = read_audit_tail(BufReader::new(file), max_scan)?;
-    for line in ring.into_iter().rev() {
-        if scanned >= max_scan || matched.len() >= limit {
+    lock_audit(|| file.try_lock_shared())?;
+    for line in read_audit_tail(file, max_scan)? {
+        if matched.len() >= limit {
             break;
         }
         scanned += 1;
@@ -354,18 +404,121 @@ fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
 mod tests {
     use super::*;
 
+    struct TailOnly(io::Cursor<Vec<u8>>);
+
+    impl Seek for TailOnly {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    impl Read for TailOnly {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() < AUDIT_BLOCK_BYTES as u64 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.read(buf)
+        }
+    }
+
     #[test]
-    fn audit_tail_does_not_return_partial_records_on_read_error() {
-        struct FailedRead;
-        impl io::Read for FailedRead {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::BrokenPipe.into())
+    fn audit_tail_skips_old_blocks_and_propagates_errors_in_required_blocks() {
+        let mut log = vec![b'x'; 2 * AUDIT_BLOCK_BYTES - 4];
+        log.extend_from_slice(b"\n{}\n");
+        let mut reader = TailOnly(io::Cursor::new(log));
+        assert_eq!(read_audit_tail(&mut reader, 1).unwrap(), [b"{}".to_vec()]);
+        let err = read_audit_tail(reader, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn audit_tail_preserves_line_boundaries_across_blocks() {
+        use std::io::BufRead;
+
+        let long = format!("before\n{}\nafter", "日志".repeat(AUDIT_BLOCK_BYTES));
+        for log in ["", "\n", "\n\n", "one\n\nlast", "one\r\ntwo\r\n", &long] {
+            let mut expected = BufRead::split(log.as_bytes(), b'\n')
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            expected.reverse();
+            for max_scan in 1..=4 {
+                let tail = read_audit_tail(io::Cursor::new(log), max_scan).unwrap();
+                assert_eq!(tail, expected[..max_scan.min(expected.len())]);
             }
         }
+    }
 
-        let reader = io::Read::chain(&b"{}\n"[..], FailedRead);
-        let err = read_audit_tail(BufReader::new(reader), 1).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    #[test]
+    fn audit_append_preserves_unterminated_records_and_isolates_partial_tails() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-append-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let path = audit_log_path(&env);
+        let mut args = JsonObject::new();
+        args.insert("maxScan".to_string(), json!(2));
+        for (prefix, old_record) in [
+            ("{\"auditId\":\"old\"}", true),
+            ("{\"auditId\":", false),
+            ("{\"auditId\":\"old\"}\n", true),
+            ("{\"auditId\":\"old\"}\r\n", true),
+            ("", false),
+        ] {
+            fs::create_dir(&dir).unwrap();
+            fs::write(&path, prefix).unwrap();
+            let written = write_audit_record(&env, JsonObject::new()).unwrap();
+            let result = query_audit_records_checked(&env, &args).unwrap();
+            let log = fs::read_to_string(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            assert_eq!(
+                result["records"][0]["auditId"], written["auditId"],
+                "{prefix:?}"
+            );
+            assert_eq!(result["count"], if old_record { 2 } else { 1 });
+            if old_record {
+                assert_eq!(result["records"][1]["auditId"], "old");
+            }
+            assert!(log.starts_with(prefix));
+            assert!(log.ends_with('\n'));
+            assert_eq!(log.lines().count(), if prefix.is_empty() { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn simultaneous_audit_appends_share_one_repaired_boundary() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-writers-{}", trace_id()));
+        fs::create_dir(&dir).unwrap();
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let path = audit_log_path(&env);
+        fs::write(&path, r#"{"auditId":"old"}"#).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let append = || {
+            start.wait();
+            write_audit_record(&env, JsonObject::new()).unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let writer = scope.spawn(append);
+            (append(), writer.join().unwrap())
+        });
+        let mut args = JsonObject::new();
+        args.insert("maxScan".to_string(), json!(3));
+        let result = query_audit_records_checked(&env, &args).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(result["count"], 3);
+        assert_eq!(result["records"][2]["auditId"], "old");
+        let records = result["records"].as_array().unwrap();
+        for written in [first, second] {
+            assert!(records.iter().any(|r| r["auditId"] == written["auditId"]));
+        }
     }
 
     #[test]

@@ -675,17 +675,16 @@ fn find_template_in_frame_with_budget(
     let max_y = ry + rh - tpl_h;
 
     let min_dim = tpl_w.min(tpl_h);
-    let search_step: u32 = if min_dim >= 24 {
+    let use_sparse_samples = min_dim >= 24;
+    let search_step: u32 = if use_sparse_samples {
         4
     } else if min_dim >= 12 {
         2
     } else {
         1
     };
-    let coarse_pixel_step: u32 = if min_dim >= 24 { 2 } else { 1 };
-
     let mut exact_samples: Vec<(u32, u32, u8, u8, u8)> = Vec::new();
-    let mut coarse_samples: Vec<(u32, u32, u8, u8, u8)> = Vec::new();
+    let mut sparse_samples = Vec::new();
 
     for ty in 0..tpl_h {
         let row_off = (ty as usize) * (tpl_w as usize) * 4;
@@ -699,8 +698,8 @@ fn find_template_in_frame_with_budget(
             let g = tpl_rgba[off + 1];
             let b = tpl_rgba[off + 2];
             exact_samples.push((tx, ty, r, g, b));
-            if tx % coarse_pixel_step == 0 && ty % coarse_pixel_step == 0 {
-                coarse_samples.push((tx, ty, r, g, b));
+            if use_sparse_samples && tx % 2 == 0 && ty % 2 == 0 {
+                sparse_samples.push((tx, ty, r, g, b));
             }
         }
     }
@@ -708,10 +707,6 @@ fn find_template_in_frame_with_budget(
     if exact_samples.is_empty() {
         return Ok(work.finish(None, tpl_w, tpl_h));
     }
-    if coarse_samples.is_empty() {
-        coarse_samples.push(exact_samples[0]);
-    }
-
     let clamp_min_score = min_score.clamp(0.0, 1.0);
 
     if search_step == 1 {
@@ -739,6 +734,15 @@ fn find_template_in_frame_with_budget(
     }
 
     const TOP_K: usize = 8;
+    let coarse_samples = if !use_sparse_samples {
+        exact_samples.as_slice()
+    } else if sparse_samples.is_empty() {
+        &exact_samples[..1]
+    } else {
+        &sparse_samples
+    };
+    // The grid skips origins, but its samples can still cover the entire alpha mask.
+    let grid_scores_are_exact = coarse_samples.len() == exact_samples.len();
     let coarse_floor = (clamp_min_score - 0.15).max(0.0);
     let coarse_max_possible = (coarse_samples.len() as u64) * 3 * 255;
     let coarse_max_err = ((1.0 - coarse_floor) * coarse_max_possible as f64).ceil() as u64;
@@ -749,7 +753,10 @@ fn find_template_in_frame_with_budget(
     while oy <= max_y {
         let mut ox = rx;
         while ox <= max_x {
-            if let Some(score) = work.evaluate(ox, oy, &coarse_samples, coarse_max_err)? {
+            if let Some(score) = work.evaluate(ox, oy, coarse_samples, coarse_max_err)? {
+                if grid_scores_are_exact && score == 1.0 {
+                    return Ok(work.finish(Some((ox, oy, score)), tpl_w, tpl_h));
+                }
                 let should_insert = top_candidates.len() < TOP_K
                     || top_candidates.last().is_some_and(|c| score > c.2);
                 if should_insert {
@@ -2114,6 +2121,40 @@ mod tests {
         assert_eq!(error.payload["templatePngStage"], json!("base64_decode"));
         assert_eq!(error.payload["captureAttempted"], json!(false));
         assert!(!error.payload.contains_key("regionValidationAttempted"));
+    }
+
+    #[test]
+    fn template_matching_finishes_on_a_full_grid_match_before_budget_exhaustion() {
+        let mut frame = make_solid(1280, 720, [128, 128, 128, 255]);
+        let template = make_solid(16, 16, [127, 127, 127, 255]);
+        blit(&mut frame, 1280, 4, 0, &template, 16, 16);
+
+        let search = find_template_in_frame(&frame, 1280, 720, &template, 16, 16, 0.9, None)
+            .expect("a fully scored perfect match must not require the rest of the grid");
+        let matched = search.matched.unwrap();
+        assert_eq!((matched.left, matched.top, matched.score), (4, 0, 1.0));
+        assert_eq!(search.sample_comparisons, 3 * 16 * 16);
+    }
+
+    #[test]
+    fn template_matching_grid_requires_every_unmasked_pixel_for_early_completion() {
+        let frame = make_solid(24, 24, [127, 127, 127, 255]);
+        let mut template = make_solid(24, 24, [0, 0, 0, 127]);
+        template[..4].copy_from_slice(&[127, 127, 127, 128]);
+        let search = find_template_in_frame_with_budget(
+            &frame, 24, 24, &template, 24, 24, 1.0, None, 1,
+        ).unwrap();
+        assert_eq!(search.matched.unwrap().score, 1.0);
+        assert_eq!(search.sample_comparisons, 1);
+
+        template[7] = 128;
+        let error = find_template_in_frame_with_budget(
+            &frame, 24, 24, &template, 24, 24, 1.0, None, 1,
+        ).unwrap_err();
+        assert_eq!(error.best_candidate_score, None);
+        let search = find_template_in_frame(&frame, 24, 24, &template, 24, 24, 1.0, None)
+            .unwrap();
+        assert_eq!(search.matched, None);
     }
 
     #[test]
