@@ -935,7 +935,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows with admin.request steps return adminRequestIds keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval.",
+            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.observationSessionIds retains earlier successful starts for observe.stop.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,
