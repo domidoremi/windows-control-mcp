@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.306](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.307](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -56,6 +56,7 @@ Restart the client after configuration changes.
 
 1. Call window.list with {"evidenceLevel":"standard"} and keep the target windowHandleHash. Resolve it again if the application recreates the window.
    Add {"titleContains":"Report"} to match a title substring before applying limit (ASCII case-insensitive). If titleFilterComplete=false, some titles could not be read reliably and an empty list does not establish absence.
+   For observe.waitFor with window_present or window_absent, put titleContains in query. Without a handle, known title mismatches do not count toward the 200 candidates. An unreadable title prevents confirming absence unless another selector rules out that window.
 2. Call screenshot.capture with the hash, usually using minimizedStrategy: "report_only" first. Check ok, error and frame reliability before using the result.
 
 | Task | Route and default behavior |
