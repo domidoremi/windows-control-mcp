@@ -687,7 +687,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "default": "inspect"
                     },
                     "windowHandleHash": { "type": "string" },
-                    "desktopId": { "type": "string" },
+                    "desktopId": { "type": "string", "description": "For move_to_desktop: 8-4-4-4-12 hexadecimal UUID with one optional pair of braces. If dispatch is confirmed or uncertain on failure, use inspect instead of repeating the move." },
                     "cdpPorts": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
