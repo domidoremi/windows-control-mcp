@@ -1228,6 +1228,10 @@ fn dom_action_dispatch(
 {preamble}
   if (!el) return {{ ok: false, reason: 'stale_target', dispatched: false }};
   const act = {act};
+  // Query live form state here: a control can change after dom.find. :disabled
+  // also accounts for disabled fieldsets and the first legend exception.
+  const blocked = blockedBy => ({{ ok: false, reason: 'unsupported_target', dispatched: false, blockedBy }});
+  if ((act === 'click' || act === 'setValue') && el.matches(':disabled')) return blocked('disabled');
   if (act === 'click') {{
     if (typeof el.click !== 'function') return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
     el.click(); return {{ ok: true, dispatched: true }};
@@ -1262,7 +1266,11 @@ fn dom_action_dispatch(
     return {{ ok: true, dispatched: true, selectedBefore: before, selectedAfter: sameItem ? item.selected : null }};
   }}
   if (act === 'setValue') {{
-    if (!('value' in el)) return {{ ok: false, reason: 'unsupported_target', dispatched: false }};
+    const editableInput = el instanceof HTMLInputElement && ![
+      'hidden', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button'
+    ].includes(el.type);
+    if (!editableInput && !(el instanceof HTMLTextAreaElement)) return blocked('unsupported_control');
+    if (el.readOnly) return blocked('read_only');
     const sample = () => {{
       try {{
         if (!el.isConnected || el.ownerDocument !== document) return null;
@@ -1311,15 +1319,27 @@ fn dom_action_dispatch(
                 .and_then(|v| v.get("reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("provider_response_invalid");
+            let not_dispatched = val.and_then(|v| v.get("dispatched")) == Some(&json!(false));
+            let block = val.and_then(|v| v.get("blockedBy")).and_then(Value::as_str);
+            let hint = match (action, block) {
+                ("click" | "setValue", Some("disabled")) => Some("The target control is disabled."),
+                ("setValue", Some("read_only")) => Some("The target control is read-only."),
+                ("setValue", Some("unsupported_control")) => {
+                    Some("Use an editable input or textarea. For a single-select, use action.select.")
+                }
+                _ => None,
+            };
             let mut payload = json_err(reason, &format!("DOM {action} failed"));
-            if val.and_then(|v| v.get("dispatched")) == Some(&json!(false)) {
+            if not_dispatched {
                 payload.insert("dispatched".to_string(), json!(false));
             }
-            return Err(ProviderError::new(
-                reason,
-                format!("DOM {action} failed ({reason})."),
-                payload,
-            ));
+            let message = if not_dispatched && reason == "unsupported_target" && let Some(hint) = hint {
+                payload.insert("domActionBlockedReason".into(), json!(block));
+                format!("DOM {action} was not dispatched. {hint}")
+            } else {
+                format!("DOM {action} failed ({reason}).")
+            };
+            return Err(ProviderError::new(reason, message, payload));
         }
         if val.and_then(|v| v.get("dispatched")) != Some(&json!(true)) {
             return Err(ProviderError::unavailable("DOM response did not acknowledge action dispatch."));
@@ -2851,6 +2871,9 @@ mod tests {
         for response in [
             json!({ "exceptionDetails": { "text": "fixture JavaScript failure" } }),
             json!({ "result": { "value": { "ok": true } } }),
+            json!({ "result": { "value": {
+                "ok": false, "reason": "unsupported_target", "blockedBy": "disabled"
+            } } }),
         ] {
             let exception = response.get("exceptionDetails").is_some();
             let mock = MockCdp::start(vec![Some(response)]);
@@ -2860,6 +2883,7 @@ mod tests {
             assert_eq!(requests.len(), 1);
             assert_eq!(err.payload["dispatched"], Value::Null);
             assert_eq!(err.payload["partialDispatchPossible"], json!(true));
+            assert!(!err.payload.contains_key("domActionBlockedReason"));
             assert_eq!(err.payload["verified"], json!(false));
             assert_eq!(err.payload["dispatchPrimitiveAcknowledgements"], json!(0));
             if exception {
@@ -3944,6 +3968,39 @@ mod tests {
             assert_eq!(evidence["verified"], false);
             assert!(evidence.get("foregroundPreserved").is_some());
             assert!(evidence.get("cursorPreserved").is_some());
+        }
+    }
+
+    #[test]
+    fn dom_rejected_form_actions_report_no_mutation_and_the_live_control_state() {
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        for (tool, reason) in [
+            ("action.setValue", "disabled"),
+            ("action.setValue", "read_only"),
+            ("action.setValue", "unsupported_control"),
+            ("action.click", "disabled"),
+        ] {
+            let mock = MockCdp::start(vec![Some(json!({"result":{"value":{
+                "ok":false, "dispatched":false, "reason":"unsupported_target", "blockedBy":reason,
+            }}}))]);
+            let runtime = crate::runtime::Runtime::new(env.clone());
+            runtime.set_target("fixture", mock.target.clone());
+            let mut args = json!({"targetId":"fixture"});
+            if tool == "action.setValue" {
+                args["value"] = json!("private-edit");
+            }
+            let result = runtime.run_tool(tool, &args);
+            assert_eq!(mock.finish().len(), 1);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "unsupported_target");
+            let evidence = &result["evidence"];
+            assert_eq!(evidence["domActionBlockedReason"], reason);
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["partialDispatchPossible"], false);
+            assert_eq!(evidence["fallbackAttempted"], false);
+            assert!(!evidence.to_string().contains("private-edit"));
         }
     }
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.323](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.324](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -80,6 +80,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 - observe.start の応答が届かない場合は自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
+- DOM の action.setValue は編集可能なネイティブの input と textarea にのみ書き込みます。単一選択の select には action.select を使います。無効なコントロールは action.click も拒否します。これらの拒否では unsupported_target と dispatched=false を返し、domActionBlockedReason に disabled、read_only または unsupported_control を記録します。
 - action.interact で executionMode=intrusive を使う場合、影響を確認してから acknowledgeIntrusive=true、reason、expectedImpact 配列を指定してください。click には "pointerClicked"、typeText と pressKey には "keyboardInput" が必要です。intrusive_ack_required が返った場合は既存の影響を上書きせずに見直し、承認の自動入力や自動再試行を避けてください。
 - action.interact の intrusive クリックは画面ピクセル座標での左クリックのみ対応します。DOM 対象には画面座標 x と y の明示が必要です。他のボタン、クライアント座標、DOM の境界のみの指定では、承認要求やカーソル移動の前に validation_failed を返します。
 - Win32 のシステム入力は移動後にカーソル位置を確認し、読み取り失敗時や座標不一致時はクリックを送りません。確認とクリックは原子的ではありません。inputEventsRequested と inputEventsInserted は文字数ではなく SendInput のイベント数です。一部のみ送信した場合は dispatched=null、送信完了後の読み取り失敗では dispatched=true を保持します。どちらもアプリでの結果を証明しません。再送せず、対象とキーやボタンの状態を確認してください。

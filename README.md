@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.323](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.324](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -80,6 +80,7 @@ The active window or a screen region is never substituted for a requested target
 - Do not automatically retry observe.start after a lost reply. Each successful call creates a separate session and can evict another at capacity. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
+- For DOM targets, action.setValue writes only to editable native inputs and textareas. Use action.select for a single-select. Disabled controls also reject action.click. A rejected form action returns unsupported_target and dispatched=false. Check domActionBlockedReason for disabled, read_only or unsupported_control.
 - For action.interact with executionMode=intrusive, review the effect before providing acknowledgeIntrusive=true, a reason and an expectedImpact array including "pointerClicked" for click or "keyboardInput" for typeText and pressKey. On intrusive_ack_required, do not fill in consent or retry automatically. Review any existing impacts rather than replacing them.
 - In action.interact, intrusive click only supports a left click in screen pixels. For DOM targets, provide explicit screen x and y. Other buttons, client coordinates and implicit DOM bounds return validation_failed before authorization or cursor movement.
 - Win32 system input checks the cursor position after movement and skips the click if the sample is missing or differs. This check is not atomic with the click. inputEventsRequested and inputEventsInserted count SendInput events, not characters. Partial dispatch returns dispatched=null. Failed readback can follow a completed action (dispatched=true). Neither proves an application outcome. On either failure, inspect the target and key or button state without repeating the action.
