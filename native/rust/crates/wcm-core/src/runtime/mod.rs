@@ -558,6 +558,7 @@ impl Runtime {
             json!(resolve_automation_profile(&self.env)),
         );
         ev.insert("nativeStatus".to_string(), json!("rust-win32-intrusive-action"));
+        crate::providers::action_evidence::copy_dispatch_and_readback(action, &mut ev);
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         ev.insert("nativeHostRoute".to_string(), json!(true));
         ev.insert(
@@ -577,6 +578,10 @@ impl Runtime {
             "pointerMoved",
             "pointerClicked",
             "keyboardInput",
+            "route",
+            "verified",
+            "inputEventsRequested",
+            "inputEventsInserted",
             "alreadyForeground",
             "x",
             "y",
@@ -600,6 +605,10 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut ev = err.payload.clone();
+        let input_may_have_taken_effect = matches!(
+            ev.get("route").and_then(Value::as_str),
+            Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos")
+        ) && ev.get("dispatched") != Some(&Value::Bool(false));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -609,9 +618,13 @@ impl Runtime {
             started_at,
             &err.code,
             err.message.clone(),
-            next_action,
+            if input_may_have_taken_effect {
+                "Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."
+            } else {
+                next_action
+            },
             ev,
-            true,
+            !input_may_have_taken_effect,
         )
     }
 
@@ -1191,6 +1204,38 @@ mod tests {
         assert!(rt.live_session("newest-short-ttl").is_some());
         assert!(rt.live_session("s:5").is_none());
         assert_eq!(rt.state.read().unwrap().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn intrusive_input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        for (name, route, dispatched, recoverable) in [
+            ("input.key", "win32-intrusive-sendinput", Value::Null, false),
+            ("input.type", "win32-intrusive-sendinput", json!(false), true),
+            ("pointer.click", "win32-intrusive-sendinput", json!(true), false),
+            ("pointer.move", "win32-intrusive-setcursorpos", json!(true), false),
+            ("action.interact", "win32-intrusive-sendinput", Value::Null, false),
+        ] {
+            let tool = tool_by_name(name).unwrap();
+            let payload = json!({"route":route, "dispatched":dispatched, "verified":false});
+            let error = ProviderError::new("provider_unavailable", "fixture", payload.as_object().unwrap().clone());
+            let response = rt.windows_provider_failure(&tool, now_ms(), &error, "Retry.");
+            let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+            assert_eq!(response["error"]["recoverable"], recoverable, "{name}");
+            assert_eq!(response["error"]["nextAction"] == "Retry.", recoverable, "{name}");
+            assert_eq!(response["evidence"].get("dispatched"), Some(&dispatched));
+            assert_eq!(response["evidence"]["verified"], false);
+        }
+        let receipt = json!({
+            "route":"win32-intrusive-sendinput", "dispatched":true, "verified":false,
+            "dispatchStage":"acknowledged", "dispatchPrimitiveAttempts":1,
+            "dispatchPrimitiveAcknowledgements":1, "partialDispatchPossible":false,
+            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true
+        });
+        let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
+        for (key, value) in receipt.as_object().unwrap() {
+            assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
     }
 
     #[test]

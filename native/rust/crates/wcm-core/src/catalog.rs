@@ -555,7 +555,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "executionMode": {
                         "type": "string",
                         "enum": ["auto", "background", "semantic", "intrusive"],
-                        "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback.",
+                        "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback. For intrusive input, inspect dispatched and inputEventsInserted. Partial input or failed readback after dispatch must not be replayed.",
                         "default": "auto"
                     },
                     "windowHandleHash": {
@@ -796,7 +796,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "input.type",
             title: "Type Text",
-            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive keyboard fallback; hidden by default. inputEventsInserted counts Win32 events, not characters. Do not repeat partially inserted text.",
             capability: "input.keyboard",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -815,7 +815,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "input.key",
             title: "Press Key",
-            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive keyboard fallback; hidden by default. Partial Win32 input returns dispatched=null. Check key state before continuing.",
             capability: "input.keyboard",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -834,7 +834,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "pointer.move",
             title: "Move Pointer",
-            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive Win32 pointer movement; hidden by default. Cursor readback must match the requested position. Failure can still report dispatched=true.",
             capability: "input.pointer",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -854,7 +854,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "pointer.click",
             title: "Pointer Click",
-            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive Win32 left click; hidden by default. Checks cursor position before sending button events. Inspect pointerClicked and inputEventsInserted after failure. Do not repeat a partial or acknowledged action.",
             capability: "input.pointer",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
