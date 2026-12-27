@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.336](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.337](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -85,6 +85,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 - UIA コンテナー内で選択する場合、action.select の value または isolation.session select の text には空白だけでない完全一致の名前が必要です。同名の選択可能な項目が複数あると ambiguous_target を返し、検索が完了しない場合も選択しません。対象の項目を直接指定すると名前で再検索せずに選択します。すでに展開されたコンテナーは状態を確認してください。
 - DOM の action.setValue は編集可能なネイティブの input と textarea にのみ書き込みます。単一選択の select には action.select を使います。無効なコントロールは action.click も拒否します。これらの拒否では unsupported_target と dispatched=false を返し、domActionBlockedReason に disabled、read_only または unsupported_control を記録します。
 - ネイティブの input には、ブラウザーがそのまま保持できる文字列を指定します（数値欄では 1,234 ではなく 1234）。値が空になるか変換される場合、action.setValue は validation_failed、domActionBlockedReason=value_would_change、dispatched=false を返します。元の値は変更せず、input/change イベントも発生しません。アプリ側の検証や保存の確認は行いません。
+- Win32 バックグラウンドの typeText は CRLF、CR、LF ごとに復帰文字を 1 回送り、Enter キーのイベントは生成しません。キー操作には pressKey を使用します。Unicode ウィンドウにはサロゲートペアを含む UTF-16 の文字メッセージを順に送ります。キューの受付は入力結果を保証しません。途中で失敗したら、続行前に内容を確認してください。
 - DOM スクリプト、UIA 操作、Win32 バックグラウンドメッセージが失敗し、送信済みまたは送信の可能性がある場合は error.recoverable=false を返します。操作を繰り返さず、対象の状態と未解放のキーやボタンを確認してください。automation.step で検証だけが失敗した場合は actionResult.evidence.dispatched を確認し、観測だけを再試行します。スクリーンショットの失敗でクリックが取り消されることはありません。
 - x/y を省略した DOM ポインター操作では、action.interact は入力前と各押下前に、保存した中心点が現在の検索結果またはその子孫に当たるかを確認します。最後の確認は domHitTestPhase と domHitTestMatched に記録され、失敗時は以降の入力を止めます。dispatched=null なら移動や最初のクリックが済んでいる可能性があるため、再送せずページを確認してください。確認と入力は不可分ではなく、同一ノードの保証もありません。明示した x/y はビューポート座標で、この確認は行いません。
 - action.interact で executionMode=intrusive を使う場合、影響を確認してから acknowledgeIntrusive=true、reason、expectedImpact 配列を指定してください。click には "pointerClicked"、typeText と pressKey には "keyboardInput" が必要です。intrusive_ack_required が返った場合は既存の影響を上書きせずに見直し、承認の自動入力や自動再試行を避けてください。

@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.336](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.337](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -85,6 +85,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - 选择 UIA 容器内的选项时，action.select 的 value 或 isolation.session select 的 text 必须是非空白的完整名称。若多个可选项同名，返回 ambiguous_target；搜索未完成也不会执行选择。可直接定位要选的列表项，此时不再按名称搜索。若容器已展开，请先核对当前状态。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
 - 原生 input 需要能原样保留传入的字符串，例如数字框用 1234 而非 1,234。若浏览器会清空或改写该值，action.setValue 返回 validation_failed、domActionBlockedReason=value_would_change 和 dispatched=false，保留原值且不触发 input/change 事件。此检查不代替应用校验，也不确认已保存。
+- Win32 后台 typeText 把每个 CRLF、CR 或 LF 作为一个回车字符发送，不额外模拟按键。要按回车键，请使用 pressKey。向 Unicode 窗口按顺序发送 UTF-16 字符消息，支持表情和扩展汉字。入队成功不代表文本已写入，部分发送后请先检查控件内容。
 - DOM 脚本、UIA 操作或 Win32 后台消息失败时，若动作已派发或可能已派发，返回 error.recoverable=false。不要重复执行，请检查目标状态及待释放的按键或按钮。automation.step 仅核验失败时，检查 actionResult.evidence.dispatched，只重试观测。截图失败不会撤销点击。
 - 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
 - action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText 和 pressKey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。
