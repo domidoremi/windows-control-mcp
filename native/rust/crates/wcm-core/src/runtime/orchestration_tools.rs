@@ -1179,6 +1179,8 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
         "automation.step"
             | "observe.start"
             | "observe.stop"
+            | "observe.snapshot"
+            | "observe.events"
             | "clipboard.set"
             | "window.focus"
             | "window.restore"
@@ -1232,7 +1234,8 @@ fn workflow_receipt_may_have_side_effect(value: &Value) -> bool {
                     | "minimizedWakeAttempted"
                     | "wokeFromMinimized"
                     | "windowStateChanged"
-                    | "domFocusCallAttempted" => value == &Value::Bool(true),
+                    | "domFocusCallAttempted"
+                    | "nativeEventBufferDrained" => value == &Value::Bool(true),
                     "dispatchPrimitiveAttempts"
                     | "cleanupPrimitiveAttempts"
                     | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
@@ -1511,6 +1514,22 @@ mod tests {
             "observe.start",
             json!({"ok": true, "data": {"sessionId": "session-1"}})
         ));
+        for tool in ["observe.snapshot", "observe.events"] {
+            assert!(
+                has_effect(
+                    tool,
+                    json!({"ok": false, "evidence": {"nativeEventBufferDrained": true}})
+                ),
+                "{tool} must preserve a drained native UIA buffer on a later failure"
+            );
+            assert!(
+                !has_effect(
+                    tool,
+                    json!({"ok": false, "evidence": {"nativeEventBufferDrained": false}})
+                ),
+                "{tool} must not infer a drain when its receipt explicitly denies one"
+            );
+        }
         assert!(has_effect(
             "window.isolation",
             json!({"ok": true, "data": {"action": "move_to_desktop"}})
