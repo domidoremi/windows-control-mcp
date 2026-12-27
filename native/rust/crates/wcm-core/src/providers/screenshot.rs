@@ -2025,9 +2025,9 @@ mod imp {
         #[test]
         fn synthetic_fallback_frames_keep_route_and_reject_black_visual_input() {
             let budget = FrameByteBudget::default();
-            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+            let output = PrintFixturePng::new(format!(
                 "wcm-fallback-{}.png", crate::result::trace_id(),
-            )));
+            ));
             for (size, red, wgc_black) in [(1, 0, false), (2, 0, true), (2, 1, false), (2, 255, true)] {
                 let bounds = normalize_capture_bounds(0, 0, size, size);
                 let pixels = [red, 0, 0, 255].repeat((size * size) as usize);
@@ -2070,9 +2070,9 @@ mod imp {
 
         #[test]
         fn synthetic_black_wgc_pixel_reports_degradation_without_fallback() {
-            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+            let output = PrintFixturePng::new(format!(
                 "wcm-black-wgc-{}.png", crate::result::trace_id(),
-            )));
+            ));
             let frame = wgc::CapturedFrame {
                 width: 1, height: 1, rgba: vec![0, 0, 0, 255], ..controlled_wgc_frame()
             };
@@ -2089,9 +2089,9 @@ mod imp {
 
         #[test]
         fn placeholder_png_preserves_missing_frame_reason_on_write_failure() {
-            let output = PrintFixturePng(std::env::temp_dir().join(format!(
+            let output = PrintFixturePng::new(format!(
                 "wcm-placeholder-{}.png", crate::result::trace_id(),
-            )));
+            ));
             let mut progress = JsonObject::new();
             mark_capture_not_attempted(&mut progress);
             write_placeholder_png(&stable_output(&output.0), &mut progress, "minimized_no_frame").unwrap();
@@ -2160,14 +2160,13 @@ mod imp {
 
         #[test]
         fn write_rgba_png_writes_valid_png_file() {
-            let tmp = std::env::temp_dir().join(format!(
+            let tmp = PrintFixturePng::new(format!(
                 "wcm-shot-unit-{}.png",
                 std::process::id()
             ));
             let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
-            let digest = write_rgba_png(&tmp, 2, 2, &rgba).unwrap();
-            let bytes = fs::read(&tmp).unwrap();
-            let _ = fs::remove_file(&tmp);
+            let digest = write_rgba_png(&tmp.0, 2, 2, &rgba).unwrap();
+            let bytes = fs::read(&tmp.0).unwrap();
             assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
             assert!(bytes.len() > 24);
