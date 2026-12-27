@@ -16,6 +16,24 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::{ObservationSession, Runtime, SessionStoreFailure};
 
+const NATIVE_CLEANUP_CAPACITY_NEXT_ACTION: &str = concat!(
+    "Stop an existing UIA observation, or retry observe.stop for a pending sessionId, ",
+    "then retry observe.start after native cleanup completes.",
+);
+
+fn add_native_cleanup_capacity_limit(payload: &mut JsonObject) {
+    // Preserve the historical field for existing clients; the limit also
+    // covers active leases and reservations, not just pending cleanups.
+    payload.insert(
+        "pendingNativeCleanupLimit".to_string(),
+        json!(super::MAX_PENDING_NATIVE_CLEANUPS),
+    );
+    payload.insert(
+        "nativeCleanupLeaseLimit".to_string(),
+        json!(super::MAX_PENDING_NATIVE_CLEANUPS),
+    );
+}
+
 struct NativeWait {
     session_id: String,
     subscription: uia_events::NativeSubscription,
@@ -500,10 +518,7 @@ impl Runtime {
                     "degradedReason".to_string(),
                     json!("native_cleanup_retry_capacity_exhausted"),
                 );
-                error.payload.insert(
-                    "pendingNativeCleanupLimit".to_string(),
-                    json!(super::MAX_PENDING_NATIVE_CLEANUPS),
-                );
+                add_native_cleanup_capacity_limit(&mut error.payload);
                 error.payload.insert("sessionStored".to_string(), json!(false));
                 error.payload.insert(
                     "nativeUiaSubscriptionAttempted".to_string(),
@@ -515,7 +530,7 @@ impl Runtime {
                     tool,
                     started_at,
                     &error,
-                    "Retry observe.stop for a pending sessionId before starting another observation.",
+                    NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
                 );
             };
             Some(reservation)
@@ -753,8 +768,8 @@ impl Runtime {
                     "Native UIA cleanup retry capacity is exhausted.",
                 );
                 error.payload.insert("degradedReason".to_string(), json!("native_cleanup_retry_capacity_exhausted"));
-                error.payload.insert("pendingNativeCleanupLimit".to_string(), json!(super::MAX_PENDING_NATIVE_CLEANUPS));
-                (session, error, "Retry observe.stop for a pending sessionId before starting another observation.")
+                add_native_cleanup_capacity_limit(&mut error.payload);
+                (session, error, NATIVE_CLEANUP_CAPACITY_NEXT_ACTION)
             }
         };
         error.payload.insert("sessionId".to_string(), json!(session.id));
@@ -4179,6 +4194,75 @@ mod tests {
         );
         assert_eq!(rejected["evidence"]["sessionStored"], false);
         assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(
+            rejected["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["evidence"]["pendingNativeCleanupLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_native_observation_capacity_returns_recovery_for_active_leases() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            let mut observed = session();
+            observed.id = format!("active-{index}");
+            observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+            store_native_session(&runtime, observed);
+        }
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:new",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(
+            rejected["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
+    }
+
+    #[test]
+    fn cleanup_capacity_store_failure_exposes_aggregate_lease_limit_and_recovery() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let failed = runtime.observation_store_failure(
+            &crate::catalog::tool_by_name("observe.start").unwrap(),
+            now_ms(),
+            SessionStoreFailure::CleanupCapacity(Box::new(session())),
+            window::SessionSnapshot::capture(),
+            None,
+            None,
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(
+            failed["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            failed["evidence"]["pendingNativeCleanupLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            failed["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
     }
 
     #[cfg(windows)]
