@@ -616,6 +616,8 @@ impl Runtime {
             None
         } else {
             match ev.get("route").and_then(Value::as_str) {
+                Some("windows-virtual-desktop") if ev.contains_key("desktopId") =>
+                    Some("Do not repeat the move. Use window.isolation with action=inspect and the same windowHandleHash to check the desktop ID."),
                 Some("dom-script" | "uia-semantic") =>
                     Some("Do not repeat the action. Inspect the current control state and any application changes before continuing."),
                 Some("win32-bg-message") =>
@@ -1221,6 +1223,29 @@ mod tests {
         assert!(rt.live_session("newest-short-ttl").is_some());
         assert!(rt.live_session("s:5").is_none());
         assert_eq!(rt.state.read().unwrap().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn desktop_move_recovery_distinguishes_readback_failure_from_no_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = tool_by_name("window.isolation").unwrap();
+        for (dispatch, observed, recoverable) in [
+            (json!(true), Value::Null, false),
+            (Value::Null, json!(true), false),
+            (json!(false), Value::Null, true),
+        ] {
+            let payload = json!({
+                "route":"windows-virtual-desktop", "dispatched":dispatch, "desktopId":"fixture",
+                "expectedDesktopObserved":observed, "verified":observed == true,
+            });
+            let err = ProviderError::new("provider_unavailable", "fixture", payload.as_object().unwrap().clone());
+            let result = runtime.windows_provider_failure(&tool, now_ms(), &err, "Inspect the window.");
+            let view = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(view["error"]["recoverable"], recoverable);
+            assert_eq!(view["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"), !recoverable);
+            assert_eq!(view["evidence"].get("expectedDesktopObserved"), Some(&observed));
+            assert_eq!(view["evidence"].get("dispatched"), Some(&dispatch));
+        }
     }
 
     #[test]

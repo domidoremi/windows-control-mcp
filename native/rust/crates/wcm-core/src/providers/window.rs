@@ -1049,9 +1049,9 @@ mod imp {
         })
     }
 
-    pub fn window_move_to_virtual_desktop(
+    pub(crate) fn move_to_parsed_desktop(
         window_handle_hash: &str,
-        desktop_id: &str,
+        desktop_id: isolation::DesktopIdParts,
     ) -> Result<JsonObject, ProviderError> {
         let target = json!({ "windowHandleHash": window_handle_hash })
             .as_object().cloned().unwrap_or_default();
@@ -1076,7 +1076,10 @@ mod imp {
             Err(err) => &mut err.payload,
         };
         payload.insert("windowHandleHash".to_string(), json!(window_handle_hash));
-        payload.entry("desktopId".to_string()).or_insert(json!(desktop_id));
+        payload.entry("desktopId".to_string()).or_insert_with(|| {
+            let (d1, d2, d3, d4) = desktop_id;
+            json!(isolation::format_uuid_parts(d1, d2, d3, d4))
+        });
         isolation::finish_desktop_move(result)
     }
 
@@ -1421,7 +1424,7 @@ pub use imp::{
     cursor_pos, find_window_by_hash, foreground_hwnd_raw,
     hash_handle_from_hwnd, hwnd_raw, is_window_minimized, wake_minimized_window_background,
     wake_window_by_hash_background, window_active, window_focus, window_info,
-    window_isolation_inspect, window_list, window_list_by_hash, window_move_to_virtual_desktop, window_rect,
+    window_isolation_inspect, window_list, window_list_by_hash, window_rect,
     window_restore, window_title,
 };
 
@@ -1492,11 +1495,31 @@ pub fn window_isolation_inspect(
     ))
 }
 
-#[cfg(not(windows))]
 pub fn window_move_to_virtual_desktop(
-    _window_handle_hash: &str,
-    _desktop_id: &str,
+    window_handle_hash: &str,
+    desktop_id: &str,
 ) -> Result<crate::types::JsonObject, crate::providers::ProviderError> {
+    let Some(parts) = super::isolation::parse_uuid_parts(desktop_id) else {
+        return Err(crate::providers::ProviderError::new(
+            "validation_failed", "desktopId must be a UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).",
+            JsonObject::from_iter([
+                ("inputPath".to_string(), json!("$.desktopId")),
+                ("dispatched".to_string(), json!(false)),
+                ("verified".to_string(), json!(false)),
+            ]),
+        ));
+    };
+    move_to_parsed_desktop(window_handle_hash, parts)
+}
+
+#[cfg(windows)]
+pub(crate) use imp::move_to_parsed_desktop;
+
+#[cfg(not(windows))]
+pub(crate) fn move_to_parsed_desktop(
+    _window_handle_hash: &str,
+    _desktop_id: super::isolation::DesktopIdParts,
+) -> Result<JsonObject, crate::providers::ProviderError> {
     Err(crate::providers::ProviderError::unavailable(
         "Virtual desktop window migration is only available on Windows.",
     ))

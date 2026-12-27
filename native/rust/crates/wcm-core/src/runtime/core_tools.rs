@@ -2086,17 +2086,16 @@ impl Runtime {
                 let Some(desktop_id) = args
                     .get("desktopId")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .and_then(isolation::parse_uuid_parts)
                 else {
                     return self.window_isolation_validation_failure(
                         tool,
                         started_at,
                         "$.desktopId",
-                        "window.isolation(action=move_to_desktop) requires desktopId.",
+                        "window.isolation(action=move_to_desktop) requires a desktopId UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).",
                     );
                 };
-                match window::window_move_to_virtual_desktop(window_hash, desktop_id) {
+                match window::move_to_parsed_desktop(window_hash, desktop_id) {
                     Ok(mut data) => {
                         data.insert("action".to_string(), json!("move_to_desktop"));
                         let mut ev = JsonObject::new();
@@ -2108,7 +2107,7 @@ impl Runtime {
                         tool,
                         started_at,
                         &err,
-                        "Inspect the original HRESULT, desktop-ID readback and session observations before retrying. This route does not switch desktops or establish an isolated execution plane.",
+                        "Check the window and desktop ID with action=inspect. Review the original HRESULT and session observations before retrying.",
                     ),
                 }
             }
@@ -7517,6 +7516,8 @@ mod tests {
             ),
             (json!({ "action": "move_to_desktop" }), "$.windowHandleHash"),
             (json!({ "action": "move_to_desktop", "windowHandleHash": "abc" }), "$.desktopId"),
+            (json!({ "action": "move_to_desktop", "windowHandleHash": "abc",
+                "desktopId": "{12345678-9abc-def0-1234-56789abcdef0" }), "$.desktopId"),
         ] {
             let called = std::cell::Cell::new(false);
             let res = runtime.window_isolation_with_discover(
@@ -7533,6 +7534,8 @@ mod tests {
             assert_eq!(res["error"]["code"], json!("validation_failed"), "{args}");
             assert_eq!(res["evidence"]["inputPath"], json!(expected_path), "{args}");
             assert_eq!(res["evidence"]["cdpDiscoveryAttempted"], json!(false));
+            assert_eq!(res["evidence"]["route"], json!("none"));
+            assert_eq!(res["evidence"]["dispatchPrimitiveAttempts"], json!(0));
             assert_eq!(res["evidence"]["dispatched"], json!(false));
             assert_eq!(res["evidence"]["verified"], json!(false));
         }

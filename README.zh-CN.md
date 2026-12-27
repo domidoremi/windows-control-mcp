@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.331](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.334](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -82,6 +82,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
+- DOM 的 targetId 只在当前运行实例中有效。页面端点、页面 ID、选择器、文本和角色分别参与定位，CSS 和文本中的冒号不会混淆字段。DOM 脚本操作会重新查找当前匹配项，不绑定固定节点。重启或页面跳转后请重新定位。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
 - DOM 脚本、UIA 操作或 Win32 后台消息失败时，若动作已派发或可能已派发，返回 error.recoverable=false。不要重复执行，请检查目标状态及待释放的按键或按钮。automation.step 仅核验失败时，检查 actionResult.evidence.dispatched，只重试观测。截图失败不会撤销点击。
 - 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
@@ -91,4 +92,5 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - intrusive 点击如有显式指定或目标绑定的 windowHandleHash，在移动前和发送鼠标按键前分别核对物理屏幕点命中的顶层窗口。pointerWindowMatched 为 false（不匹配）或 null（无法读取）时不点击。此时 pointerWindowCheckPhase 为 before_move 表示尚未移动，为 before_click 表示光标可能已经移动，请勿自动重放。核对与点击并非原子操作，匹配也不证明具体控件收到输入。
 - Win32 系统输入在移动后检查光标位置。读取失败或坐标不符时不发送点击；检查与点击并非原子操作。inputEventsRequested 和 inputEventsInserted 统计 SendInput 事件数，不是字符数。部分分发返回 dispatched=null；分发完成后回读失败仍保留 dispatched=true。两者均不能证明应用达到了预期结果。遇到这两种失败时，先检查目标及按键状态，不要重复执行。
 - window.isolation 管理虚拟桌面归属，不会创建隔离执行平面。隐藏工具 isolation.session 需要 WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1；显式 startWorker 还需要 exec 确认和 reason。它在自有非输入桌面和关闭时终止的 Job 中执行有限且依赖应用兼容性的捕获与 UIA 操作。它不会切换桌面、提供系统输入或消息回退，不保证兼容任意应用，也不是安全边界。关闭自有隔离会话并停止观察会话；原生回调移除未确认时，检查清理证据并用同一 sessionId 重试 observe.stop，会话过期后也可重试。TTL 清理回执单独保存在 ttlCleanup 中，包含派发确认及可用的前台/光标观测；它不会替换 lastOperation，也不会伪造调用方请求。后续 inspect 会报告 cleanupAttempted=false；TTL 清理成功后的重复 close 也会报告该值。TTL 清理失败仍可检查，并可由显式 close 重试。已封存会话拒绝 launch 时会报告 cleanupAttempted=false，并保留原 cleanupReason 与 ttlCleanup；只有显式 close 会重试清理。
+- window.isolation 的 move_to_desktop 要求 desktopId 为 8-4-4-4-12 位十六进制 UUID，可带一对花括号。移动已派发或派发情况不明时，报错不代表窗口没移动。请用原 windowHandleHash 执行 action=inspect 核对当前归属，不要自动重试移动。
 - isolation.session 丢失回执、操作已派发或可能已派发、唤醒窗口后捕获失败时，返回 error.recoverable=false，请勿自动重放。用 sessionId 执行 inspect，对照 lastOperation.requestId 和失败请求的 requestId。检查排队过期记录时，不传 sessionId 运行 inspect，按 requestId 查 expiredRequestReceipts。只有 requestExpiredBeforeExecution=true 才能确认执行前过期；找不到记录不能据此推断未执行。
