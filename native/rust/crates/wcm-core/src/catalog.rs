@@ -588,7 +588,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
                     "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls right. Omitted means zero. UIA accepts one nonzero axis and uses only its sign to request three small steps. On provider failure, amount is the planned step count. See dispatchPrimitiveAcknowledgements for acknowledged steps. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120. After parsing, CDP receipts retain both planned deltas in tool coordinates even on failure. Only the CDP request reverses deltaY. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",

@@ -320,7 +320,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
     use windows::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-        IsWindow, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
+        IsWindow, IsWindowUnicode, PostMessageW, RealChildWindowFromPoint, WM_CHAR,
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_UNICHAR,
@@ -1401,40 +1401,35 @@ mod imp {
         observe_background(window_handle_hash, BackgroundWindow::Bound(target), "typeText", |ctx| type_text_dispatch(ctx, text))
     }
 
-    fn type_text_dispatch(ctx: &mut BackgroundContext<'_>, text: &str) -> Result<JsonObject, ProviderError> {
-        let target = ctx.top;
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let enter_scan = scan_code_for_vk(0x0D);
-
-        let releases = ctx.sequence(target, |sequence| {
-            for ch in normalized.chars() {
-                if ch == '\n' {
-                    sequence.post(
-                        WM_KEYDOWN,
-                        0x0D,
-                        build_key_lparam(enter_scan, false, false, 1, false),
-                    )?;
-                    sequence.post(
-                        WM_CHAR,
-                        0x0D,
-                        build_key_lparam(enter_scan, false, false, 1, false),
-                    )?;
-                    sequence.post(
-                        WM_KEYUP,
-                        0x0D,
-                        build_key_lparam(enter_scan, false, true, 1, false),
-                    )?;
-                } else if (ch as u32) <= 0xFFFF {
-                    sequence.post(WM_CHAR, ch as usize, 1)?;
-                } else {
-                    sequence.post(WM_UNICHAR, ch as usize, 1)?;
+    fn post_text(
+        sequence: &mut MessageSequence<'_, '_>, text: &str, unicode_window: bool,
+    ) -> Result<(), ProviderError> {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                chars.next_if_eq(&'\n');
+            }
+            if matches!(ch, '\r' | '\n') {
+                // TranslateMessage can enqueue a second WM_CHAR for a synthetic Enter keydown.
+                sequence.post(WM_CHAR, 0x0D, 1)?;
+            } else if !unicode_window && ch.len_utf16() == 2 {
+                // Keep the UTF-32 compatibility path for ANSI window procedures.
+                sequence.post(WM_UNICHAR, ch as usize, 1)?;
+            } else {
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    sequence.post(WM_CHAR, usize::from(*unit), 1)?;
                 }
             }
-            Ok(())
-        })?;
+        }
+        Ok(())
+    }
 
+    fn type_text_dispatch(ctx: &mut BackgroundContext<'_>, text: &str) -> Result<JsonObject, ProviderError> {
+        let target = ctx.top;
+        let unicode_window = unsafe { IsWindowUnicode(target) }.as_bool();
+        let releases = ctx.sequence(target, |sequence| post_text(sequence, text, unicode_window))?;
         let mut out = build_bg_result(ctx.hash, target, releases);
-        if normalized.is_empty() {
+        if text.is_empty() {
             out.insert("noOp".to_string(), json!(true));
             out.insert("noOpReason".to_string(), json!("empty_text"));
         }
@@ -1993,6 +1988,31 @@ mod imp {
         }
 
         #[test]
+        fn rejected_second_utf16_unit_stops_text_without_cleanup_or_replay() {
+            let mut sender = Sender { rejected: vec![2], ..Sender::default() };
+            let error = run(&mut sender, |sequence| post_text(sequence, "🚀Z", true)).unwrap_err();
+            let attempts: Vec<_> = sender.calls.iter().map(|(msg, cleanup)| (msg.kind, msg.wparam, *cleanup)).collect();
+            assert_eq!(attempts, [(WM_CHAR, 0xD83D, false), (WM_CHAR, 0xDE80, false)]);
+            assert_eq!(error.payload["dispatchPrimitiveAttempts"], 2);
+            assert_eq!(error.payload["dispatchPrimitiveAcknowledgements"], 1);
+            assert_eq!(error.payload["dispatched"], serde_json::Value::Null);
+            assert_eq!(error.payload["partialDispatchPossible"], true);
+            assert_eq!(error.payload["cleanupAttempted"], false);
+            assert_eq!(error.payload["pendingReleaseCount"], 0);
+        }
+
+        #[test]
+        fn ansi_text_preserves_unichar_and_posts_only_one_return_per_break() {
+            let mut sender = Sender::default();
+            run(&mut sender, |sequence| post_text(sequence, "a\r\n🚀\rb\n", false)).unwrap();
+            let messages: Vec<_> = sender.calls.iter().map(|(msg, _)| (msg.kind, msg.wparam)).collect();
+            assert_eq!(messages, [
+                (WM_CHAR, 97), (WM_CHAR, 13), (WM_UNICHAR, 0x1F680),
+                (WM_CHAR, 13), (WM_CHAR, 98), (WM_CHAR, 13),
+            ]);
+        }
+
+        #[test]
         fn first_queue_rejection_has_no_acknowledgements_or_cleanup() {
             let mut sender = Sender { rejected: vec![1], ..Default::default() };
             let error = run(&mut sender, |sequence| sequence.post(WM_KEYDOWN, 0x11, 1)).unwrap_err();
@@ -2513,6 +2533,58 @@ mod tests {
             assert!(error.payload.contains_key("cursorPreserved"));
             assert!(error.payload.contains_key("windowMinimizedBefore"));
         }
+    }
+
+    #[cfg(windows)]
+    fn check_background_edit(text: &str, expected: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+            GetWindowTextW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WINDOW_STYLE,
+            WM_CHAR, WM_KEYFIRST, WM_KEYLAST, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        // Hidden, owned by this test thread. Pump only this edit's keyboard messages,
+        // including any additional WM_CHAR generated by a normal TranslateMessage loop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE, w!("EDIT"), w!(""),
+                WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32),
+                0, 0, 400, 160, None, None, None, None,
+            )
+        }.unwrap();
+        let _window = TestWindow(hwnd);
+        let hash = crate::providers::window::hash_handle_from_hwnd(hwnd);
+        let receipt = bg_type_text_hwnd(hwnd, &hash, text).unwrap();
+        assert_eq!(receipt["dispatched"], true);
+        assert_eq!(receipt["verified"], false);
+        let mut message = MSG::default();
+        let mut messages = Vec::new();
+        while unsafe { PeekMessageW(&mut message, Some(hwnd), WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) }.as_bool() {
+            messages.push((message.message, message.wParam.0));
+            assert!(messages.len() < 64, "unexpected input loop");
+            let _ = unsafe { TranslateMessage(&message) };
+            unsafe { DispatchMessageW(&message) };
+        }
+        let mut buffer = [0u16; 128];
+        let count = unsafe { GetWindowTextW(hwnd, &mut buffer) } as usize;
+        assert_eq!(String::from_utf16(&buffer[..count]).unwrap(), expected, "{messages:?}");
+        let units: Vec<_> = expected.replace("\r\n", "\r").encode_utf16().map(|u| (WM_CHAR, usize::from(u))).collect();
+        assert_eq!(messages, units);
+        assert_eq!(receipt["dispatchPrimitiveAcknowledgements"], units.len());
+        assert_eq!(receipt["textLength"], text.chars().count());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_edit_receives_each_line_break_once_in_order() {
+        check_background_edit("甲\r\n乙\n丙\r丁\n\n", "甲\r\n乙\r\n丙\r\n丁\r\n\r\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_edit_receives_supplementary_characters_in_order() {
+        check_background_edit("A🚀乙𠮷Z", "A🚀乙𠮷Z");
     }
 
     #[cfg(windows)]
