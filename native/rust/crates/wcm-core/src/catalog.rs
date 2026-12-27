@@ -89,7 +89,7 @@ fn bounds_schema() -> Value {
 fn resolve_window_hash_schema() -> Value {
     json!({
         "type": "string", "minLength": 1, "pattern": "\\S",
-        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. For DOM, omit both and select a page using query.pageId, query.pageUrl or query.pageTitle. Conflicts stop planning and resolution before provider lookup."
+        "description": "Supply here or in query.windowHandleHash. Both must match after trimming and ignoring ASCII case. Conflicts stop planning and resolution before provider lookup. For DOM, omit both and select a page using query.pageId (exact), query.pageUrl or query.pageTitle (case-sensitive substrings). All non-empty filters must match, including on a direct page WebSocket."
     })
 }
 
@@ -126,7 +126,7 @@ fn idempotency_key_schema() -> Value {
     json!({
         "type": "string",
         "minLength": 1,
-        "description": "Optional non-blank key, trimmed and scoped to this tool and Runtime. Concurrent reuse is rejected. Only completed successes are replayed while cached. Inspect prior dispatch before retrying a failure."
+        "description": "Optional non-blank key, trimmed and scoped to this tool and Runtime. Concurrent reuse is rejected. Only completed successes are replayed while cached. A failed workflow that started a process blocks reuse while cached. Inspect prior dispatch before retrying a failure."
     })
 }
 
@@ -136,6 +136,12 @@ fn expected_impact_schema() -> Value {
         "items": { "type": "string" },
         "default": []
     })
+}
+
+fn interaction_impact_schema() -> Value {
+    let mut schema = expected_impact_schema();
+    schema["description"] = json!("For intrusive mode, review and include pointerClicked for click or keyboardInput for typeText and pressKey. Also provide acknowledgeIntrusive=true and a reason.");
+    schema
 }
 
 fn evidence_level_schema() -> Value {
@@ -254,7 +260,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.snapshot",
             title: "Observation Snapshot",
-            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. Frames and signals do not verify an action.",
+            description: "Read or refresh bounded window observations and an optional per-window frame baseline. budgetUsage counts recorded frame requests (screenshotsStarted), samples with captureAttempted=true (captureAttempts) and missing or unknown attempt status (captureAttemptsUnknown). Fallbacks count once per request. Drain opt-in native UIA signals even with refresh=false, without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately. evidence.windowReceipts retains this refresh's window delta events by sequence even in summary mode and on later capture or native-read failure. evidence.nativeUiaReceipts retains newly drained UIA signals by sequence even in summary mode. Frames and signals do not verify an action.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -277,7 +283,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.events",
             title: "Observation Events",
-            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts and evidence.frameReceipts keep this page's historical window events and frame outcomes by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
+            description: "Read bounded observation events from a cursor and drain opt-in native UIA signals without a tree scan. Enumeration failure skips capture and event draining. Native read failures report windowRefreshApplied and nativeEventBufferDrained separately and retain the requested cached page receipts and cursor bounds. evidence.windowReceipts, evidence.frameReceipts and evidence.nativeUiaReceipts keep only this page's window events, frame outcomes and native UIA signals by sequence even in summary mode. Top-level session samples describe the read. Signals remain unverified and incomplete. Truncated enumeration must not establish closure, and unknown focus samples must not establish a focus change.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -363,7 +369,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "automation.step",
             title: "Automation Step",
-            description: "Resolve a target, preview or act, then optionally observe. Check actionResult.evidence.dispatched before retrying after an observation failure. Preview does not dispatch input.",
+            description: "Resolve a target, preview or act, then optionally observe. Do not repeat the step on error.recoverable=false. If observation fails after possible dispatch, inspect actionResult.evidence.dispatched and retry only the observation. Preview does not dispatch input.",
             capability: "automation.step",
             provider: "automation",
             risk: ToolRisk::LowImpact,
@@ -487,7 +493,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.click",
             title: "Click Target",
-            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. SelectionItemPattern reports selectionChangeObserved and selectionVerified for the same item. ListItem InvokePattern only observes selection when readable. ExpandCollapsePattern invoke reports expansionChangeObserved and requires acknowledgement and the requested state for expansionVerified. No automatic intrusive fallback.",
+            description: "Click a resolved UIA/DOM target or explicitly selected compatible Maa target. DOM rejects disabled controls before calling click. Reports route, acknowledgements and session observations. UIA TogglePattern reports toggleChangeVerified for an acknowledged state transition only. SelectionItemPattern reports selectionChangeObserved and selectionVerified for the same item. ListItem InvokePattern only observes selection when readable. ExpandCollapsePattern invoke reports expansionChangeObserved and requires acknowledgement and the requested state for expansionVerified. No automatic intrusive fallback.",
             capability: "action.click",
             provider: "action-router",
             risk: ToolRisk::LowImpact,
@@ -555,14 +561,14 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "executionMode": {
                         "type": "string",
                         "enum": ["auto", "background", "semantic", "intrusive"],
-                        "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback.",
+                        "description": "auto and semantic require a supported semantic target and action. An unavailable route or unsupported UIA action stops before dispatch with fallbackAttempted=false. No window messages or system input are sent as a fallback. For intrusive input, inspect dispatched and inputEventsInserted. Partial input or failed readback after dispatch must not be replayed.",
                         "default": "auto"
                     },
                     "windowHandleHash": {
                         "type": "string",
-                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch."
+                        "description": "Must match the window bound to targetId, if any, after trimming and ignoring ASCII case. Omit for DOM targets. Conflicts stop before wake, capture or dispatch. For intrusive typeText and pressKey, a supplied hash must match the foreground window just before SendInput. keyboardForegroundMatched does not verify control focus or delivery. For intrusive click, the supplied or target-bound hash must match the top-level window at the screen point before movement and before button input. Inspect pointerWindowMatched and pointerWindowCheckPhase. A match does not verify the recipient or outcome. No automatic activation or fallback."
                     },
-                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming." },
+                    "targetId": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Omit when using only a window or coordinates. A supplied ID must resolve after trimming. Intrusive typeText and pressKey reject targetId because system keyboard input cannot address a specific element." },
                     "x": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "y": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
                     "toX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64 },
@@ -571,18 +577,18 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["screen", "client"],
                         "default": "screen",
-                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP routes retain application-specific coordinates."
+                        "description": "For Win32 background routing: physical pixels in screen space or relative to the top-level target client. UIA, OCR and image target bounds are in screen pixels. For these targets, client pointer actions require explicit x and y. Messages use a scoped PMv2 sender; receiver-native units may differ. DOM/CDP explicit x and y are viewport coordinates, not checked against the element. Otherwise the cached center must hit the current DOM query match or a descendant before input and before each press. Inspect domHitTestMatched and domHitTestPhase. A match does not verify the action. Intrusive click requires screen coordinates and explicit x and y for DOM targets."
                     },
                     "button": {
                         "type": "string",
                         "enum": ["left", "right", "middle"],
-                        "description": "For Win32 background and CDP mouse button actions, an explicit button overrides the default (right for rightClick, left otherwise). For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback."
+                        "description": "For Win32 background and CDP mouse button actions, an explicit button overrides the default (right for rightClick, left otherwise). For UIA click, omit button or specify left to invoke the default action. Right and middle return semantic_action_unsupported without dispatch or fallback. Intrusive click accepts only left (default)."
                     },
                     "durationMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
                     "deltaX": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls right. Omitted means zero. UIA accepts one nonzero axis and uses only its sign to request three small steps. On provider failure, amount is the planned step count. See dispatchPrimitiveAcknowledgements for acknowledged steps. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
                     "deltaY": { "type": "integer", "minimum": -2147483648_i64, "maximum": 2147483647_i64, "description": "Positive scrolls up. Omitted means zero when deltaX is present, otherwise -120. After parsing, CDP receipts retain both planned deltas in tool coordinates even on failure. Only the CDP request reverses deltaY. Win32 background wheel messages require -32768 through 32767 on both axes before wake or dispatch." },
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "Win32 background typeText queues one carriage return per CRLF, CR or LF, without Enter key events. Unicode windows receive UTF-16 WM_CHAR units. Use pressKey for a key action. Queue acknowledgement does not verify the resulting text." },
                     "key": { "type": "string" },
                     "keys": {
                         "type": "array",
@@ -600,7 +606,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "verifyDelayMs": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 80 },
                     "verifyMinChangeRatio": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "default": 0.001, "description": "With verifyVisualChange, verification.changeRatioMet compares the changed pixel fraction to this threshold. Smaller changes still set visualChangeObserved=true. A resize or incomparable frames yield no pixel ratio. Meeting the threshold does not verify the action." },
                     "acknowledgeIntrusive": { "type": "boolean", "default": false },
-                    "expectedImpact": expected_impact_schema(),
+                    "expectedImpact": interaction_impact_schema(),
                     "reason": { "type": "string" }
                 }),
                 &["action"],
@@ -681,7 +687,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                         "default": "inspect"
                     },
                     "windowHandleHash": { "type": "string" },
-                    "desktopId": { "type": "string" },
+                    "desktopId": { "type": "string", "description": "For move_to_desktop: 8-4-4-4-12 hexadecimal UUID with one optional pair of braces. If dispatch is confirmed or uncertain on failure, use inspect instead of repeating the move." },
                     "cdpPorts": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
@@ -702,7 +708,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION"),
             input_schema: object_schema(json!({
-                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations. Check workerExitObserved separately from workerRequestThreadReleased and workerStderrThreadReleased. workerIoReleased does not rule out workerRequestThreadPanicked or workerStderrThreadPanicked. A panic status is null until the thread has been joined." },
+                "action": { "type": "string", "enum": ["create", "launch", "inspect", "close", "startWorker", "capture", "find", "interact"], "default": "inspect", "description": "Missing replies, confirmed or possible dispatch, or an applied wake on failure return recoverable=false. Do not replay automatically. Match requestId to lastOperation or expiredRequestReceipts; requestExpiredBeforeExecution=true confirms no execution. After close succeeds, workerProcessHandleRetained=false indicates that the session released its worker object. An archived inspect or repeated close reports cleanupAttempted=false and keeps the prior workerCleanup observations. Check workerExitObserved separately from workerRequestThreadReleased and workerStderrThreadReleased. workerIoReleased does not rule out workerRequestThreadPanicked or workerStderrThreadPanicked. A panic status is null until the thread has been joined." },
                 "sessionId": { "type": "string" },
                 "windowHandleHash": { "type": "string", "description": "Owned window hash returned by this session's inspect; not imported into ordinary desktop tools." },
                 "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 60000 },
@@ -719,7 +725,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "controlType": { "type": "string" }, "className": { "type": "string" },
                     "runtimeIdHash": { "type": "string" }
                 }, "additionalProperties": false },
-                "text": { "type": "string" },
+                "text": { "type": "string", "description": "For select on a UIA container, supply a non-blank exact name matching one selectable descendant. Duplicate names return ambiguous_target. Direct selection acts on the target itself." },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
                 "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "Planned UIA small scroll steps. See interactionPlan in the receipt and lastOperation. dispatchPrimitiveAcknowledgements counts acknowledged calls. scrollDirectionVerified covers only the observed direction after all steps and the window identity check." },
                 "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 1000 },
@@ -796,7 +802,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "input.type",
             title: "Type Text",
-            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive keyboard fallback; hidden by default. inputEventsInserted counts Win32 events, not characters. Do not repeat partially inserted text.",
             capability: "input.keyboard",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -815,7 +821,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "input.key",
             title: "Press Key",
-            description: "Intrusive keyboard fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive keyboard fallback; hidden by default. Partial Win32 input returns dispatched=null. Check key state before continuing.",
             capability: "input.keyboard",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -834,7 +840,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "pointer.move",
             title: "Move Pointer",
-            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive Win32 pointer movement; hidden by default. Cursor readback must match the requested position. Failure can still report dispatched=true.",
             capability: "input.pointer",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -854,7 +860,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "pointer.click",
             title: "Pointer Click",
-            description: "Intrusive pointer fallback through the Rust Win32 provider; hidden by default.",
+            description: "Intrusive Win32 left click; hidden by default. Checks cursor position before sending button events. Inspect pointerClicked and inputEventsInserted after failure. Do not repeat a partial or acknowledged action.",
             capability: "input.pointer",
             provider: "windows-rust",
             risk: ToolRisk::Intrusive,
@@ -874,7 +880,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "exec.run",
             title: "Run Command",
-            description: "Argv-only local execution plane; hidden by default.",
+            description: "Run a local argv command; hidden by default. Success requires exit code 0 without timeout. Nonzero exit (process_failed) and timeout stop workflows. Check evidence.dispatched before retrying. Standard or debug evidence includes captured output even on nonzero exit or timeout.",
             capability: "exec.run",
             provider: "exec",
             risk: ToolRisk::Exec,
@@ -912,8 +918,8 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "maa.run",
-            title: "Run Maa Pipeline",
-            description: "Run a gated Maa pipeline after dry-run scan; hidden by default.",
+            title: "Scan Maa Pipeline",
+            description: "Scan a gated Maa pipeline without dispatch (dryRun defaults to true). Native execution (dryRun=false and execute=true) returns provider_unavailable. Mock execution reports simulated=true. A successful scan or simulation does not execute the pipeline.",
             capability: "maa.pipeline",
             provider: "maa",
             risk: ToolRisk::Workflow,
@@ -935,7 +941,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "workflow.run",
             title: "Run Workflow",
-            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.observationSessionIds retains earlier successful starts for observe.stop.",
+            description: "Run a gated serial workflow of allowlisted Windows Control MCP tools. Successful workflows return adminRequestIds for admin.request and observationSessionIds for observe.start, keyed by zero-based step index, including on idempotent replay. These IDs do not indicate approval or a still-active session. If a later step fails, evidence.adminRequestIds and evidence.observationSessionIds retain earlier requests and starts. For executed plans, evidence.auditRecorded reports the workflow audit write, not request creation. Do not resubmit requests after an audit failure.",
             capability: "workflow.run",
             provider: "workflow",
             risk: ToolRisk::Workflow,
@@ -974,7 +980,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query compact local audit records; hidden by default.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. To recover pending request IDs, filter workflow.run by idempotencyKey with includeSummary=true. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
@@ -1000,7 +1006,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "dom.find",
             title: "Find DOM Node",
-            description: "Optional CDP DOM resolver; hidden unless DOM provider is enabled.",
+            description: "Optional CDP DOM resolver; hidden unless DOM provider is enabled. The runtime-local targetId identifies a page and locator, not a fixed node. DOM script actions re-evaluate the locator.",
             capability: "dom.provider",
             provider: "dom",
             risk: ToolRisk::Optional,
@@ -1011,9 +1017,9 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "role": { "type": "string" },
-                    "pageId": { "type": "string" },
-                    "pageUrl": { "type": "string" },
-                    "pageTitle": { "type": "string" }
+                    "pageId": { "type": "string", "description": "Exact CDP page ID. All non-empty page filters must match. A direct WebSocket checks only its attached page using Target.getTargetInfo." },
+                    "pageUrl": { "type": "string", "description": "Case-sensitive substring of the page URL, not the WebSocket endpoint." },
+                    "pageTitle": { "type": "string", "description": "Case-sensitive substring of the page title." }
                 }),
                 &[],
             ),
@@ -1021,7 +1027,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.setValue",
             title: "Set Value",
-            description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
+            description: "Optional UIA/DOM set-value action, hidden by default. UIA samples only explicitly unprotected values. DOM requires a native editable input or textarea. Disabled, read-only and unsupported controls return unsupported_target with domActionBlockedReason before writing or sending events. If a native input would clear or normalize the supplied string, validation_failed (domActionBlockedReason=value_would_change) leaves the control untouched. Supply the exact format accepted by the input. Use action.select for a single-select. DOM compares the same connected text input or textarea before and after synchronous input/change handlers, only with empty, on or off autocomplete. valueChangeObserved and expectedValueObserved are null when unavailable. valueVerified requires acknowledgement and an exact immediate readback. No readback text is returned. Saving is not verified.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,
@@ -1039,7 +1045,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.select",
             title: "Select",
-            description: "Optional UIA/DOM select action, hidden by default. UIA direct mode selects the target itself. DOM requires an enabled native single-select and one enabled option with a unique exact value. selectionChangeObserved compares the same item's selected state before and after dispatch. selectionVerified requires acknowledgement and itemSelectedAfter=true. Retains partial expansion and session observations.",
+            description: "Optional UIA/DOM select action, hidden by default. UIA direct mode selects the target itself. UIA containers require a non-blank exact name and a complete search with one selectable descendant matching it. For ambiguous_target, resolve the intended item directly. DOM requires an enabled native single-select and one enabled option with a unique exact value. selectionChangeObserved compares the same item's selected state before and after dispatch. selectionVerified requires acknowledgement and itemSelectedAfter=true. Retains partial expansion and session observations.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,

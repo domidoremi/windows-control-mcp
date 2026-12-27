@@ -45,7 +45,7 @@ impl DispatchProgress {
         self.message_sequence_completed = true;
     }
 
-    fn attach(&self, payload: &mut JsonObject, completed: bool, method: &str) {
+    pub(super) fn attach(&self, payload: &mut JsonObject, completed: bool, method: &str) {
         let completed = completed || self.message_sequence_completed;
         let dispatched = if completed && self.acknowledgements > 0 && !self.unconfirmed {
             Some(true)
@@ -232,6 +232,7 @@ pub(crate) fn copy_action_evidence(source: &JsonObject, destination: &mut JsonOb
         "minimizedWakeAttempted", "cdpRequestWriteAttempted", "providerObservation",
         "domFocusRequestAttempted", "domFocusResultReceived", "domFocusCallAttempted",
         "domTargetFocused", "domFocusChanged",
+        "domHitTestPhase", "domHitTestMatched",
         "cleanupAttempted", "cleanupPrimitiveAttempts", "cleanupPrimitiveAcknowledgements",
         "cleanupDispatchAcknowledged", "pendingReleaseCount", "inputStateVerified", "cleanupErrors",
         "inputPath", "noOp", "noOpReason", "button", "deltaX", "deltaY",

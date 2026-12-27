@@ -1339,6 +1339,10 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     loop {
         last_snapshot = runtime.run_tool("observe.snapshot", &json!({"sessionId": session_id}));
         assert_eq!(last_snapshot["ok"], json!(true), "{last_snapshot:?}");
+        let summary = crate::result::apply_evidence_level(last_snapshot.clone(), None, None);
+        for event in last_snapshot["data"]["deltaEvents"].as_array().unwrap() {
+            assert_eq!(&summary["evidence"]["nativeUiaReceipts"][event["seq"].to_string()], event);
+        }
         deltas.extend(
             last_snapshot["data"]["deltaEvents"]
                 .as_array()
@@ -1383,6 +1387,7 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     );
     assert_eq!(page["data"]["events"].as_array().unwrap().len(), 1);
     assert_eq!(page["data"]["nextCursor"], json!(1));
+    assert!(page["evidence"].get("nativeUiaReceipts").is_none());
     let remaining = runtime.run_tool(
         "observe.events",
         &json!({
@@ -1397,6 +1402,10 @@ fn native_uia_provider_signals_are_observed_but_do_not_verify_the_expected_resul
     }));
     assert_eq!(remaining["data"]["verified"], json!(false));
     assert_eq!(remaining["evidence"]["refreshed"], json!(false));
+    let summary = crate::result::apply_evidence_level(remaining, None, None);
+    for event in &deltas {
+        assert_eq!(&summary["evidence"]["nativeUiaReceipts"][event["seq"].to_string()], event);
+    }
 
     // Independent expected-state read, separate from the unverified MCP signals.
     let apartment = ComGuard::init_mta().unwrap();

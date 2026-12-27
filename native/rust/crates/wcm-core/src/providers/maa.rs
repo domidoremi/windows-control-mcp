@@ -21,18 +21,25 @@ pub fn validate_client_point(x: i32, y: i32, left: i32, top: i32, right: i32, bo
     x >= left && x < right && y >= top && y < bottom
 }
 
+/// Legacy convenience helper. Missing or invalid bounds return the origin;
+/// native dispatch must use the checked result instead of this fallback.
 pub fn center_of_bounds(bounds: Option<&JsonObject>) -> (i32, i32) {
-    let Some(b) = bounds else {
-        return (0, 0);
+    bounds.and_then(|b| pixel_center(b, true)).unwrap_or_default()
+}
+
+fn pixel_center(bounds: &JsonObject, allow_zero_extent: bool) -> Option<(i32, i32)> {
+    let axis = |start: &str, extent: &str| -> Option<i32> {
+        let max = i64::from(i32::MAX);
+        let origin = crate::plan::integral_json_i64(bounds.get(start)?, i64::from(i32::MIN)..=max)?;
+        let min = if allow_zero_extent { 0 } else { 1 };
+        let size = crate::plan::integral_json_i64(bounds.get(extent)?, min..=max)?;
+        // The last included pixel must fit, even if the midpoint alone would fit.
+        if origin + size - 1 > max {
+            return None;
+        }
+        i32::try_from(origin + size / 2).ok()
     };
-    let left = b.get("left").and_then(Value::as_f64).unwrap_or(0.0);
-    let top = b.get("top").and_then(Value::as_f64).unwrap_or(0.0);
-    let width = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-    let height = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-    (
-        (left + width / 2.0).round() as i32,
-        (top + height / 2.0).round() as i32,
-    )
+    Some((axis("left", "width")?, axis("top", "height")?))
 }
 
 /// Pack already validated signed 16-bit message coordinates.
@@ -65,7 +72,7 @@ mod imp {
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     };
 
-    use super::{center_of_bounds, make_wheel_wparam, scroll_delta, validate_client_point};
+    use super::{make_wheel_wparam, pixel_center, scroll_delta, validate_client_point};
     use crate::providers::action_evidence::{DispatchProgress, observe_action};
     use crate::providers::bg_input::{
         CoordSpace, WindowMessageTarget, attach_message_cleanup_defaults, checked_message_lparam,
@@ -94,6 +101,42 @@ mod imp {
         result
     }
 
+    fn native_maa_target(
+        target: &JsonObject,
+        action: &str,
+    ) -> Result<(HWND, (i32, i32)), ProviderError> {
+        let hash = target
+            .get("windowHandleHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if hash.is_empty() {
+            return Err(ProviderError::new(
+                "validation_failed",
+                format!("Maa native {action} requires a resolved windowHandleHash."),
+                JsonObject::new(),
+            ));
+        }
+        let is_point = target.get("kind").and_then(Value::as_str) == Some("point");
+        let Some(center) = target.get("bounds").and_then(Value::as_object)
+            .and_then(|bounds| pixel_center(bounds, is_point))
+        else {
+            return Err(ProviderError::new(
+                "validation_failed",
+                "Maa requires integer screen bounds in i32 pixels. Only point targets may have zero width or height.",
+                JsonObject::from_iter([("degradedReason".into(), json!("maa_target_bounds_invalid"))]),
+            ));
+        };
+        let Some(hwnd) = find_window_by_hash(hash) else {
+            return Err(ProviderError::new(
+                "target_not_found",
+                "Maa native target window is no longer available.",
+                JsonObject::new(),
+            ));
+        };
+        Ok((hwnd, center))
+    }
+
     pub fn native_maa_click(target: &JsonObject) -> Result<JsonObject, ProviderError> {
         observe_maa(target, "click", |dispatch| {
             native_maa_click_dispatch(target, dispatch)
@@ -104,27 +147,8 @@ mod imp {
         target: &JsonObject,
         dispatch: &mut DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
-        let hash = target
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if hash.is_empty() {
-            return Err(ProviderError::new(
-                "validation_failed",
-                "Maa native click requires a resolved windowHandleHash.",
-                JsonObject::new(),
-            ));
-        }
-        let Some(hwnd) = find_window_by_hash(hash) else {
-            return Err(ProviderError::new(
-                "target_not_found",
-                "Maa native target window is no longer available.",
-                JsonObject::new(),
-            ));
-        };
+        let (hwnd, (sx, sy)) = native_maa_target(target, "click")?;
         let receiver = WindowMessageTarget::new(hwnd)?;
-        let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
         let (cx, cy) = physical_maa_client_point(hwnd, sx, sy)?;
         let lparam = checked_message_lparam(cx, cy, CoordSpace::Client)?;
         // Preserve the legacy top-level receiver and two-message click contract.
@@ -192,25 +216,7 @@ mod imp {
         amount: usize,
         dispatch: &mut DispatchProgress,
     ) -> Result<JsonObject, ProviderError> {
-        let hash = target
-            .get("windowHandleHash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if hash.is_empty() {
-            return Err(ProviderError::new(
-                "validation_failed",
-                "Maa native scroll requires a resolved windowHandleHash.",
-                JsonObject::new(),
-            ));
-        }
-        let Some(hwnd) = find_window_by_hash(hash) else {
-            return Err(ProviderError::new(
-                "target_not_found",
-                "Maa native target window is no longer available.",
-                JsonObject::new(),
-            ));
-        };
+        let (hwnd, (sx, sy)) = native_maa_target(target, "scroll")?;
         let receiver = WindowMessageTarget::new(hwnd)?;
         let steps = amount.clamp(1, 20) as i32;
         let (dx, dy) = scroll_delta(direction, amount).ok_or_else(|| ProviderError::new(
@@ -221,7 +227,6 @@ mod imp {
         let msg = if dx != 0 { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
         let delta = if msg == WM_MOUSEHWHEEL { dx } else { dy };
         // WM_MOUSEWHEEL / WM_MOUSEHWHEEL keep screen coordinates in lParam!
-        let (sx, sy) = center_of_bounds(target.get("bounds").and_then(Value::as_object));
         let lparam = checked_message_lparam(sx, sy, CoordSpace::Screen)?;
         let mut out = receiver.post_messages(dispatch, &[(msg, make_wheel_wparam(delta), lparam)])?;
         out.insert("direction".to_string(), json!(direction));
@@ -472,28 +477,35 @@ pub fn maa_run_pipeline(args: &JsonObject, env: &RuntimeEnv) -> Result<JsonObjec
             }
         })
         .collect();
+    let mut out = JsonObject::new();
+    out.insert("mode".to_string(), json!(mode));
+    out.insert("blockedActions".to_string(), json!(blocked_actions));
+    out.insert("pipelineExecuted".to_string(), json!(false));
+    out.insert("dispatched".to_string(), json!(false));
+    out.insert("verified".to_string(), json!(false));
     if !blocked_actions.is_empty() {
-        let mut ev = JsonObject::new();
-        ev.insert("blockedActions".to_string(), json!(blocked_actions));
-        ev.insert("mode".to_string(), json!(mode));
-        ev.insert("pipelineExecuted".to_string(), json!(false));
-        ev.insert("dispatched".to_string(), json!(false));
-        ev.insert("verified".to_string(), json!(false));
         return Err(ProviderError::new(
             "permission_boundary",
             "Maa pipeline contains blocked unsafe actions.",
-            ev,
+            out,
         ));
     }
-    let executed = !dry_run && execute;
-    let mut out = JsonObject::new();
+    // Native click and scroll are separate primitives, not a pipeline executor.
+    let execution_requested = !dry_run && execute;
+    if execution_requested && mode != "mock" {
+        out.insert("degradedReason".into(), json!("maa_pipeline_execution_unavailable"));
+        return Err(ProviderError::new(
+            "provider_unavailable",
+            "This runtime can scan a Maa pipeline but cannot execute it natively.",
+            out,
+        ));
+    }
     out.insert("ok".to_string(), json!(true));
     out.insert("provider".to_string(), json!("maa"));
-    out.insert("mode".to_string(), json!(mode));
     out.insert("dryRun".to_string(), json!(dry_run));
-    out.insert("execute".to_string(), json!(executed));
+    out.insert("execute".to_string(), json!(execution_requested));
+    out.insert("simulated".to_string(), json!(execution_requested && mode == "mock"));
     out.insert("actionCount".to_string(), json!(pipeline.len()));
-    out.insert("blockedActions".to_string(), json!(blocked_actions));
     Ok(out)
 }
 
@@ -541,6 +553,64 @@ mod tests {
     }
 
     #[test]
+    fn maa_center_selects_an_interior_pixel_on_both_sides_of_the_origin() {
+        for (left, top, width, height, expected) in [
+            (10, 20, 1, 1, (10, 20)),
+            (10, -20, 5, 7, (12, -17)),
+            (-4, -3, 5, 1, (-2, -3)),
+            (i32::MAX, i32::MIN, 1, 1, (i32::MAX, i32::MIN)),
+        ] {
+            let bounds = json!({ "left":left, "top":top, "width":width, "height":height });
+            assert_eq!(center_of_bounds(bounds.as_object()), expected, "{bounds}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maa_legacy_actions_reject_invalid_bounds_without_dispatch() {
+        let runtime = crate::Runtime::new(RuntimeEnv::new());
+        let valid = json!({ "left": -10.0, "top": 8, "width": 3, "height": 1 });
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("top");
+        for bounds in [
+            Value::Null,
+            missing,
+            json!({ "left":0, "top":0, "width":0, "height":1 }),
+            json!({ "left":0, "top":0, "width":1, "height":-1 }),
+            json!({ "left":1.5, "top":0, "width":1, "height":1 }),
+            json!({ "left":0, "top":"0", "width":1, "height":1 }),
+            json!({ "left":0, "top":0, "width":u64::MAX, "height":1 }),
+            json!({ "left":0, "top":i32::MAX, "width":1, "height":2 }),
+        ] {
+            runtime.set_target("invalid", json!({
+                "route":"maa", "windowHandleHash":"not-a-window", "bounds":bounds,
+            }).as_object().unwrap().clone());
+            for (tool, args) in [
+                ("action.click", json!({ "targetId":"invalid" })),
+                ("action.scroll", json!({ "targetId":"invalid", "direction":"right" })),
+            ] {
+                let result = runtime.run_tool(tool, &args);
+                assert_eq!(result["error"]["code"], "validation_failed", "{tool}: {bounds}");
+                let ev = &result["evidence"];
+                assert_eq!(ev["degradedReason"], "maa_target_bounds_invalid");
+                assert_eq!(ev["adapter"], "maa");
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["partialDispatchPossible"], false);
+                assert_eq!(ev["verified"], false);
+            }
+        }
+        for (kind, bounds) in [
+            ("window-region", valid),
+            ("point", json!({ "left":12, "top":13, "width":0, "height":0 })),
+        ] {
+            let target = json!({"kind":kind, "windowHandleHash":"not-a-window", "bounds":bounds});
+            let err = native_maa_click(target.as_object().unwrap()).unwrap_err();
+            assert_eq!(err.code, "target_not_found", "{target}");
+        }
+    }
+
+    #[test]
     fn center_of_bounds_and_win32_packing_helpers_work() {
         let mut bounds = JsonObject::new();
         bounds.insert("left".to_string(), json!(10));
@@ -554,6 +624,30 @@ mod tests {
         assert_eq!((lparam & 0xffff) as i32, 320);
         assert_eq!(((lparam >> 16) & 0xffff) as i32, 240);
         assert_ne!(make_wheel_wparam(120), 0);
+    }
+
+    #[test]
+    fn pipeline_scan_and_mock_execution_never_claim_a_real_dispatch() {
+        for (mode, dry_run, execute, simulated) in [
+            ("native", true, true, false),
+            ("native", false, false, false),
+            ("mock", false, true, true),
+            ("mock", true, true, false),
+        ] {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_MAA_MODE".into(), mode.into());
+            let args = json!({
+                "pipeline": {"check": {"action": "DoNothing"}},
+                "dryRun": dry_run, "execute": execute
+            });
+            let result = maa_run_pipeline(args.as_object().unwrap(), &env).unwrap();
+            assert_eq!(result["mode"], mode);
+            assert_eq!(result["actionCount"], 1);
+            assert_eq!(result["simulated"], simulated);
+            for field in ["pipelineExecuted", "dispatched", "verified"] {
+                assert_eq!(result[field], false, "{mode}: {field}");
+            }
+        }
     }
 
     #[test]

@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_default_annotations_preserve_risk_for_explicit_background_wake() {
+    fn mcp_default_annotations_cover_background_wake_and_session_mutations() {
         let definitions = wcm_core::list_mcp_tool_definitions(&RuntimeEnv::new());
         let tools: Vec<Value> = definitions.iter().map(to_mcp_tool).collect();
         assert_eq!(tools.len(), 19);
@@ -131,10 +131,10 @@ mod tests {
             ("health", "read", true, false),
             ("capabilities.list", "read", true, false),
             ("provider.health", "read", true, false),
-            ("observe.start", "observe", true, false),
-            ("observe.snapshot", "observe", false, false),
-            ("observe.events", "observe", true, false),
-            ("observe.stop", "observe", true, false),
+            ("observe.start", "observe", false, true),
+            ("observe.snapshot", "observe", false, true),
+            ("observe.events", "observe", false, true),
+            ("observe.stop", "observe", false, true),
             ("observe.waitFor", "observe", false, false),
             ("automation.step", "low-impact", false, true),
             ("target.resolve", "observe", false, false),
@@ -1012,6 +1012,64 @@ mod tests {
     }
 
     #[test]
+    fn intrusive_click_rejects_other_buttons_and_non_screen_points_before_approval() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        for route in ["dom", "uia"] {
+            let target = json!({"route":route, "bounds":{"left":5, "top":7, "width":16, "height":12}});
+            runtime.set_target(route.to_string(), target.as_object().unwrap().clone());
+        }
+        let server = Server::new(&runtime);
+        // No acknowledgement: supported requests must stop at the ordinary approval gate.
+        let call = |mut args: Value| {
+            args["action"] = json!("click");
+            args["executionMode"] = json!("intrusive");
+            let params = json!({"name":"action.interact", "arguments":args});
+            let response = server.handle(json!(1), "tools/call", &params);
+            assert_eq!(response["result"]["isError"], true);
+            let result = &response["result"]["structuredContent"];
+            assert_interaction_not_started(result["evidence"].as_object().unwrap(), "intrusive click");
+            result.clone()
+        };
+        for (args, path) in [
+            (json!({"x":10,"y":20,"button":"right"}), "$.button"),
+            (json!({"targetId":"uia","button":"middle"}), "$.button"),
+            (json!({"x":10,"y":20,"coordSpace":"client"}), "$.coordSpace"),
+            (json!({"targetId":"dom"}), "$.x"),
+            (json!({"targetId":"dom","x":10}), "$.y"),
+        ] {
+            let result = call(args);
+            assert_eq!(result["error"]["code"], "validation_failed", "{path}");
+            assert_eq!(result["evidence"]["inputPath"], path);
+            assert!(result["evidence"].get("recoverySummary").is_none());
+        }
+        for args in [
+            json!({"targetId":"uia"}),
+            json!({"targetId":"dom", "x":-10, "y":15, "button":"left", "coordSpace":"screen"}),
+        ] {
+            assert_eq!(call(args)["error"]["code"], "intrusive_ack_required");
+        }
+    }
+
+    #[test]
+    fn intrusive_impact_suggestion_in_a_step_summary_matches_the_mcp_schema() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = wcm_core::tool_by_name("action.interact").unwrap();
+        let mut args = json!({
+            "action":"typeText", "text":"sample", "executionMode":"intrusive",
+            "acknowledgeIntrusive":true, "reason":"fixture"
+        });
+        // Exercise the permission check and schema only, never the input provider.
+        let blocked = runtime.intrusive_action_preflight(&tool, 0, args.as_object().unwrap()).unwrap();
+        let evidence = json!({"stepReceipts":{"0":{"result":blocked}}});
+        let summary = wcm_core::result::summarize_evidence(Some(&evidence));
+        let recovery = &summary["stepReceipts"]["0"]["result"]["evidence"]["recoverySummary"];
+        assert_eq!(recovery["retryable"], false);
+        args["expectedImpact"] = recovery["nextInputValue"].clone();
+        assert_eq!(args["expectedImpact"], json!(["keyboardInput"]));
+        assert!(schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none());
+    }
+
+    #[test]
     fn action_interact_intrusive_preflight_preserves_block_reason_and_dispatch_state() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
@@ -1023,6 +1081,8 @@ mod tests {
         let evidence = blocked["evidence"].as_object().unwrap();
         assert_eq!(evidence["planSummary"]["willExecute"], false);
         assert_eq!(evidence["executionSummary"]["stepsRun"], 0);
+        assert_eq!(evidence["risk"], "intrusive");
+        assert_eq!(evidence["requiredImpact"], "pointerClicked");
         assert_interaction_not_started(evidence, "missing acknowledgement");
 
         // Direct runtime callers do not go through the MCP schema validator.

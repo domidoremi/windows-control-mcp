@@ -217,6 +217,53 @@ mod tests {
     }
 
     #[test]
+    fn client_edits_preserve_unrelated_numeric_literals() -> Result<(), String> {
+        let temp = make_temp_dir("config-numbers")?;
+        seed_rust_repo(&temp)?;
+        let config = temp.join("client.json");
+        let backups = temp.join("backups");
+        let original = concat!(
+            "\u{feff}",
+            r#"{"id":18446744073709551617,"mcp\u0053ervers":{"other":{"args":[-18446744073709551619,0.123456789012345678901,1.00e-12]},"windows-control-mcp":{"command":"old"}}}"#,
+        );
+        let reset = || fs::write(&config, original).map_err(|e| e.to_string());
+        reset()?;
+        let install = install_client(InstallOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            backup_dir: Some(backups.clone()),
+            apply: true,
+            ..Default::default()
+        })?;
+        let installed = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+        reset()?;
+        let uninstall = uninstall_client(UninstallOptions {
+            root: Some(temp.clone()),
+            config_path: Some(config.clone()),
+            backup_dir: Some(backups),
+            apply: true,
+        })?;
+        let removed = fs::read_to_string(&config).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+
+        assert!(uninstall.changed);
+        for (action, output) in [("install", &installed), ("uninstall", &removed)] {
+            let parsed: Value = serde_json::from_str(output).map_err(|e| e.to_string())?;
+            assert!(parsed["mcpServers"]["other"]["args"].is_array());
+            for literal in ["18446744073709551617", "-18446744073709551619", "0.123456789012345678901", "1.00e-12"] {
+                assert!(output.contains(literal), "{action} changed {literal}: {output}");
+            }
+            let servers = &parsed["mcpServers"];
+            if action == "install" {
+                assert_eq!(servers["windows-control-mcp"]["command"], install.command);
+            } else {
+                assert!(servers.get("windows-control-mcp").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rollback_rejects_ambiguous_or_malformed_server_lists() -> Result<(), String> {
         let temp = make_temp_dir("rollback-invalid")?;
         let config = temp.join("client.json");

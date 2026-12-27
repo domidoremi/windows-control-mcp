@@ -81,6 +81,7 @@ pub const TOOL_ERROR_CODES: &[&str] = &[
     "target_not_found",
     "stale_target",
     "provider_unavailable",
+    "process_failed",
     "observation_cancelled",
     "timeout",
     "budget_exceeded",

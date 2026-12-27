@@ -121,12 +121,23 @@ pub(crate) fn validate_exec_run_args(
 }
 
 pub fn run_argv_command(args: &JsonObject) -> Result<JsonObject, (String, String)> {
+    let validated = validate_exec_run_args(args)
+        .map_err(|err| ("validation_failed".to_string(), err.message))?;
+    run_validated_command(validated).map_err(|err| (err.code.to_string(), err.message))
+}
+
+pub(crate) struct ProcessError {
+    pub code: &'static str,
+    pub message: String,
+    pub dispatched: bool,
+}
+
+pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObject, ProcessError> {
     let ValidatedExecArgs {
         argv,
         cwd,
         timeout_ms,
-    } = validate_exec_run_args(args)
-        .map_err(|err| ("validation_failed".to_string(), err.message))?;
+    } = args;
 
     let mut cmd = Command::new(&argv[0]);
     if argv.len() > 1 {
@@ -137,9 +148,11 @@ pub fn run_argv_command(args: &JsonObject) -> Result<JsonObject, (String, String
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ("provider_unavailable".to_string(), format!("exec.run spawn failed: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| ProcessError {
+        code: "provider_unavailable",
+        message: format!("exec.run spawn failed: {e}"),
+        dispatched: false,
+    })?;
     let stdout_handle = spawn_pipe_reader(child.stdout.take(), MAX_CAPTURE_BYTES);
     let stderr_handle = spawn_pipe_reader(child.stderr.take(), MAX_CAPTURE_BYTES);
 
@@ -160,10 +173,11 @@ pub fn run_argv_command(args: &JsonObject) -> Result<JsonObject, (String, String
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err((
-                    "internal_error".to_string(),
-                    format!("exec.run wait failed: {e}"),
-                ));
+                return Err(ProcessError {
+                    code: "internal_error",
+                    message: format!("exec.run wait failed: {e}"),
+                    dispatched: true,
+                });
             }
         }
     };

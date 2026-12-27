@@ -221,11 +221,17 @@ pub fn to_mcp_tool(tool: &ToolDefinition) -> Value {
 }
 
 fn into_mcp_tool(tool: ToolDefinition) -> Value {
-    let risk_read_only = tool.risk.is_read_only();
-    let read_only = risk_read_only
+    // Session changes can evict a session, drain or replace buffered events, or
+    // release the session. The observe risk class alone does not imply a safe retry.
+    let destructive = !tool.risk.is_read_only()
+        || matches!(
+            tool.name,
+            "observe.start" | "observe.snapshot" | "observe.events" | "observe.stop"
+        );
+    let read_only = !destructive
         && !matches!(
             tool.name,
-            "target.resolve" | "observe.snapshot" | "observe.waitFor" | "screenshot.capture"
+            "target.resolve" | "observe.waitFor" | "screenshot.capture"
         );
     let mut meta = serde_json::Map::new();
     meta.insert(
@@ -253,7 +259,7 @@ fn into_mcp_tool(tool: ToolDefinition) -> Value {
         "description": tool.description,
         "annotations": {
             "readOnlyHint": read_only,
-            "destructiveHint": !risk_read_only,
+            "destructiveHint": destructive,
             "idempotentHint": read_only,
             "openWorldHint": tool.provider != "core"
         }

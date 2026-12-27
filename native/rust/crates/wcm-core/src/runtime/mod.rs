@@ -101,6 +101,22 @@ pub struct CompletedIdempotencyRecord {
     pub source_audit_id: String,
 }
 
+enum CachedPlan {
+    Completed(CompletedIdempotencyRecord),
+    FailedAfterExec { plan_id: String, prior_failure: JsonObject },
+    FailedWorkflow { plan_id: String, prior_failure: JsonObject },
+}
+
+impl CachedPlan {
+    fn plan_id(&self) -> &str {
+        match self {
+            Self::Completed(record) => &record.plan_id,
+            Self::FailedAfterExec { plan_id, .. } => plan_id,
+            Self::FailedWorkflow { plan_id, .. } => plan_id,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
     targets: HashMap<String, JsonObject>,
@@ -108,8 +124,8 @@ struct RuntimeState {
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
     in_flight_plans: HashMap<String, String>,
-    completed_idempotency_keys: HashMap<String, CompletedIdempotencyRecord>,
-    completed_idempotency_order: Vec<String>,
+    cached_plans: HashMap<String, CachedPlan>,
+    cached_plan_order: Vec<String>,
     last_screenshot_at: i64,
     screenshot_in_flight: bool,
 }
@@ -258,7 +274,10 @@ impl Runtime {
         replay_key: &str,
     ) -> Option<CompletedIdempotencyRecord> {
         let guard = self.state.read().ok()?;
-        guard.completed_idempotency_keys.get(replay_key).cloned()
+        match guard.cached_plans.get(replay_key)? {
+            CachedPlan::Completed(record) => Some(record.clone()),
+            CachedPlan::FailedAfterExec { .. } | CachedPlan::FailedWorkflow { .. } => None,
+        }
     }
 
     pub fn remember_completed_idempotency_record(
@@ -266,16 +285,17 @@ impl Runtime {
         replay_key: impl Into<String>,
         record: CompletedIdempotencyRecord,
     ) {
-        let replay_key = replay_key.into();
+        self.remember_plan(replay_key.into(), CachedPlan::Completed(record));
+    }
+
+    fn remember_plan(&self, replay_key: String, record: CachedPlan) {
         let Ok(mut guard) = self.state.write() else {
             return;
         };
-        if !guard.completed_idempotency_keys.contains_key(&replay_key) {
-            guard.completed_idempotency_order.push(replay_key.clone());
+        if !guard.cached_plans.contains_key(&replay_key) {
+            guard.cached_plan_order.push(replay_key.clone());
         }
-        guard
-            .completed_idempotency_keys
-            .insert(replay_key.clone(), record);
+        guard.cached_plans.insert(replay_key.clone(), record);
 
         let replay_prefix = replay_key
             .find(':')
@@ -283,21 +303,21 @@ impl Runtime {
             .unwrap_or("");
 
         let mut namespace_count = guard
-            .completed_idempotency_keys
+            .cached_plans
             .keys()
             .filter(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix))
             .count();
 
         while namespace_count > MAX_IDEMPOTENCY_KEYS {
             let oldest_pos = guard
-                .completed_idempotency_order
+                .cached_plan_order
                 .iter()
                 .position(|k| replay_prefix.is_empty() || k.starts_with(replay_prefix));
             let Some(pos) = oldest_pos else {
                 break;
             };
-            let oldest_key = guard.completed_idempotency_order.remove(pos);
-            guard.completed_idempotency_keys.remove(&oldest_key);
+            let oldest_key = guard.cached_plan_order.remove(pos);
+            guard.cached_plans.remove(&oldest_key);
             namespace_count = namespace_count.saturating_sub(1);
         }
     }
@@ -586,6 +606,7 @@ impl Runtime {
             json!(resolve_automation_profile(&self.env)),
         );
         ev.insert("nativeStatus".to_string(), json!("rust-win32-intrusive-action"));
+        crate::providers::action_evidence::copy_dispatch_and_readback(action, &mut ev);
         ev.insert("nativeRuntime".to_string(), json!("rust"));
         ev.insert("nativeHostRoute".to_string(), json!(true));
         ev.insert(
@@ -604,7 +625,14 @@ impl Runtime {
             "boundsChanged",
             "pointerMoved",
             "pointerClicked",
+            "pointerWindowMatched",
+            "pointerWindowCheckPhase",
             "keyboardInput",
+            "keyboardForegroundMatched",
+            "route",
+            "verified",
+            "inputEventsRequested",
+            "inputEventsInserted",
             "alreadyForeground",
             "x",
             "y",
@@ -628,6 +656,25 @@ impl Runtime {
         next_action: &str,
     ) -> JsonObject {
         let mut ev = err.payload.clone();
+        let replay_warning = if tool.name == "isolation.session" {
+            isolation_tools::replay_warning(&ev)
+        } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
+            None
+        } else {
+            match ev.get("route").and_then(Value::as_str) {
+                Some("windows-virtual-desktop") if ev.contains_key("desktopId") =>
+                    Some("Do not repeat the move. Use window.isolation with action=inspect and the same windowHandleHash to check the desktop ID."),
+                Some("dom-script" | "uia-semantic") =>
+                    Some("Do not repeat the action. Inspect the current control state and any application changes before continuing."),
+                Some("win32-bg-message") =>
+                    Some("Do not repeat the input. Messages may already be queued. Check the target and pendingReleaseCount before continuing."),
+                Some("win32-intrusive-sendinput" | "win32-intrusive-setcursorpos" | "cdp-input") =>
+                    Some("Do not repeat the input. Inspect the target, cursor and pressed key or button state before continuing."),
+                _ => None,
+            }
+        };
+        let window_unconfirmed = ["keyboardForegroundMatched", "pointerWindowMatched"].iter()
+            .any(|key| ev.get(*key).is_some_and(|matched| matched != &Value::Bool(true)));
         ev.entry("provider".to_string()).or_insert_with(|| json!("windows-rust"));
         ev.insert("hostTransport".to_string(), json!("in-process"));
         ev.insert("nativeRuntime".to_string(), json!("rust"));
@@ -637,9 +684,9 @@ impl Runtime {
             started_at,
             &err.code,
             err.message.clone(),
-            next_action,
+            replay_warning.unwrap_or(next_action),
             ev,
-            true,
+            replay_warning.is_none() && !window_unconfirmed,
         )
     }
 
@@ -689,17 +736,32 @@ impl Runtime {
         if is_tool_enabled_by_profile(tool, &self.env) {
             return None;
         }
+        // action.interact is low-impact by default. Only its explicit system-input
+        // route enters this check and must declare the same effect as the direct tool.
+        let required_impact = if tool.name == "action.interact" {
+            match args.get("action").and_then(Value::as_str).map(str::trim) {
+                Some("click") => Some("pointerClicked"),
+                Some("typeText" | "pressKey") => Some("keyboardInput"),
+                _ => return invalid("$.action", "Unsupported intrusive action.interact action."),
+            }
+        } else if tool.risk == ToolRisk::Intrusive {
+            Some(required_intrusive_impact(tool))
+        } else {
+            None
+        };
         if args.get("acknowledgeIntrusive").and_then(Value::as_bool) != Some(true) {
             return Some(self.intrusive_preflight_failure(
                 tool,
                 started_at,
                 "acknowledgeIntrusive",
-                "acknowledgeIntrusive",
-                json!(true),
-                true,
-                None,
+                Value::Null,
+                required_impact,
                 format!("{} requires acknowledgeIntrusive=true.", tool.name),
-                "Provide acknowledgeIntrusive=true, reason, and expectedImpact after reviewing the risk.",
+                if required_impact.is_some() {
+                    "Review the effect before providing acknowledgeIntrusive=true, reason, and expectedImpact."
+                } else {
+                    "Review the operation before providing acknowledgeIntrusive=true and a reason."
+                },
             ));
         }
         let reason = args
@@ -712,37 +774,26 @@ impl Runtime {
                 tool,
                 started_at,
                 "reason",
-                "reason",
                 Value::Null,
-                false,
-                None,
+                required_impact,
                 format!("{} requires a reason.", tool.name),
                 "Provide a concise reason for the intrusive operation.",
             ));
         }
-        if tool.risk == ToolRisk::Intrusive {
-            let required_impact = required_intrusive_impact(tool);
-            let has_impact = args
-                .get("expectedImpact")
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|item| item == required_impact)
-                });
-            if !has_impact {
+        if let Some(impact) = required_impact {
+            let declared = args.get("expectedImpact").and_then(Value::as_array);
+            if !declared.is_some_and(|items| items.iter().any(|item| item == impact)) {
+                // Never suggest overwriting a nonempty set of previously reviewed effects.
+                let empty = declared.is_none_or(Vec::is_empty);
                 return Some(self.intrusive_preflight_failure(
                     tool,
                     started_at,
                     "expectedImpact",
-                    "expectedImpact",
-                    json!(required_impact),
-                    true,
-                    Some(required_impact),
+                    if empty { json!([impact]) } else { Value::Null },
+                    required_impact,
                     format!(
                         "{} requires expectedImpact to include {}.",
-                        tool.name, required_impact
+                        tool.name, impact
                     ),
                     "Add the required expectedImpact after reviewing the visible side effect.",
                 ));
@@ -757,16 +808,15 @@ impl Runtime {
         tool: &ToolDefinition,
         started_at: i64,
         reason: &str,
-        next_input_path: &str,
         next_input_value: Value,
-        next_input_feasible: bool,
         required_impact: Option<&str>,
         message: String,
         next_action: &str,
     ) -> JsonObject {
         let mut evidence = JsonObject::new();
         mark_tool_not_dispatched(tool, &mut evidence);
-        evidence.insert("risk".to_string(), json!(tool.risk.as_str()));
+        let risk = if required_impact.is_some() { ToolRisk::Intrusive } else { tool.risk };
+        evidence.insert("risk".to_string(), json!(risk.as_str()));
         evidence.insert(
             "automationProfile".to_string(),
             json!(resolve_automation_profile(&self.env)),
@@ -782,7 +832,7 @@ impl Runtime {
                 "readyToRun": false,
                 "willExecute": false,
                 "blockedReason": reason,
-                "recommendedAction": "submit-plan",
+                "recommendedAction": "review-input",
             }),
         );
         evidence.insert(
@@ -799,16 +849,16 @@ impl Runtime {
             "recoverySummary".to_string(),
             json!({
                 "status": "recommended",
-                "action": "submit-plan",
-                "recoveryState": "ready-to-submit",
+                "action": "review-input",
+                "recoveryState": "review-required",
                 "nextTool": "same-tool",
                 "nextEvidenceLevel": "summary",
-                "retryable": true,
+                "retryable": false,
                 "reason": reason,
                 "nextPlanRequired": false,
-                "nextInputPath": next_input_path,
+                "nextInputPath": reason,
                 "nextInputValue": next_input_value,
-                "nextInputFeasible": next_input_feasible,
+                "nextInputFeasible": !next_input_value.is_null(),
                 "nextRetryClass": "input-refinement",
             }),
         );
@@ -1222,6 +1272,152 @@ mod tests {
     }
 
     #[test]
+    fn desktop_move_recovery_distinguishes_readback_failure_from_no_dispatch() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        let tool = tool_by_name("window.isolation").unwrap();
+        for (dispatch, observed, recoverable) in [
+            (json!(true), Value::Null, false),
+            (Value::Null, json!(true), false),
+            (json!(false), Value::Null, true),
+        ] {
+            let payload = json!({
+                "route":"windows-virtual-desktop", "dispatched":dispatch, "desktopId":"fixture",
+                "expectedDesktopObserved":observed, "verified":observed == true,
+            });
+            let err = ProviderError::new("provider_unavailable", "fixture", payload.as_object().unwrap().clone());
+            let result = runtime.windows_provider_failure(&tool, now_ms(), &err, "Inspect the window.");
+            let view = crate::result::apply_evidence_level(result, Some("summary"), None);
+            assert_eq!(view["error"]["recoverable"], recoverable);
+            assert_eq!(view["error"]["nextAction"].as_str().unwrap().contains("Do not repeat"), !recoverable);
+            assert_eq!(view["evidence"].get("expectedDesktopObserved"), Some(&observed));
+            assert_eq!(view["evidence"].get("dispatched"), Some(&dispatch));
+        }
+    }
+
+    #[test]
+    fn input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        for (name, route, dispatched, recoverable) in [
+            ("input.key", "win32-intrusive-sendinput", Value::Null, false),
+            ("input.type", "win32-intrusive-sendinput", json!(false), true),
+            ("pointer.click", "win32-intrusive-sendinput", json!(true), false),
+            ("pointer.move", "win32-intrusive-setcursorpos", json!(true), false),
+            ("action.interact", "win32-intrusive-sendinput", Value::Null, false),
+            ("action.interact", "win32-bg-message", json!(false), true),
+            ("action.interact", "win32-bg-message", Value::Null, false),
+            ("action.click", "win32-bg-message", json!(true), false),
+            ("action.select", "uia-semantic", Value::Null, false),
+            ("action.setValue", "dom-script", Value::Null, false),
+        ] {
+            let tool = tool_by_name(name).unwrap();
+            let payload = json!({"route":route, "dispatched":dispatched, "verified":false});
+            let error = ProviderError::new("provider_unavailable", "fixture", payload.as_object().unwrap().clone());
+            let response = rt.windows_provider_failure(&tool, now_ms(), &error, "Retry.");
+            let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+            assert_eq!(response["error"]["recoverable"], recoverable, "{name}");
+            assert_eq!(response["error"]["nextAction"] == "Retry.", recoverable, "{name}");
+            assert_eq!(response["evidence"].get("dispatched"), Some(&dispatched));
+            assert_eq!(response["evidence"]["verified"], false);
+        }
+        let receipt = json!({
+            "route":"win32-intrusive-sendinput", "dispatched":true, "verified":false,
+            "dispatchStage":"acknowledged", "dispatchPrimitiveAttempts":1,
+            "dispatchPrimitiveAcknowledgements":1, "partialDispatchPossible":false,
+            "inputEventsRequested":4, "inputEventsInserted":4, "keyboardInput":true,
+            "keyboardForegroundMatched":true, "windowHandleHash":"fixture"
+        });
+        let evidence = rt.intrusive_action_evidence(receipt.as_object().unwrap());
+        for (key, value) in receipt.as_object().unwrap() {
+            assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for matched in [Value::Null, json!(false)] {
+            let payload = json!({"route":"win32-intrusive-sendinput", "dispatched":false, "keyboardForegroundMatched":matched});
+            let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+            let tool = tool_by_name("action.interact").unwrap();
+            let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Check the foreground window.");
+            assert_eq!(response["error"]["recoverable"], false);
+            assert_eq!(response["evidence"].get("keyboardForegroundMatched"), Some(&matched));
+        }
+    }
+
+    #[test]
+    fn intrusive_click_receipts_keep_the_window_check_and_block_blind_retries() {
+        let rt = Runtime::new(RuntimeEnv::new());
+        let tool = tool_by_name("action.interact").unwrap();
+        let clicked = json!({
+            "windowHandleHash":"fixture", "pointerWindowMatched":true,
+            "pointerWindowCheckPhase":"before_click", "pointerClicked":true, "verified":false
+        });
+        let evidence = rt.intrusive_action_evidence(clicked.as_object().unwrap());
+        for (key, value) in clicked.as_object().unwrap() {
+            assert_eq!(evidence.get(key), Some(value), "{key}");
+        }
+        for (phase, dispatched) in [("before_move", json!(false)), ("before_click", Value::Null)] {
+            for matched in [json!(false), Value::Null] {
+                let payload = json!({
+                    "route":"win32-intrusive-sendinput", "pointerWindowMatched":matched,
+                    "pointerWindowCheckPhase":phase, "dispatched":dispatched, "pointerClicked":false
+                });
+                let err = ProviderError::new("stale_target", "fixture", payload.as_object().unwrap().clone());
+                let response = rt.windows_provider_failure(&tool, now_ms(), &err, "Inspect the screen point.");
+                let response = crate::result::apply_evidence_level(response, Some("summary"), None);
+                assert_eq!(response["error"]["recoverable"], false);
+                let ev = &response["evidence"];
+                assert_eq!(ev.get("pointerWindowMatched"), Some(&matched));
+                assert_eq!(ev["pointerWindowCheckPhase"], phase);
+                assert_eq!(ev.get("dispatched"), Some(&dispatched));
+                assert_eq!(ev["pointerClicked"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn intrusive_interaction_requires_the_effect_of_the_requested_action() {
+        let tool = tool_by_name("action.interact").unwrap();
+        for profile in ["manual", "input-auto", "dev-auto"] {
+            let mut env = RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), profile.into());
+            let rt = Runtime::new(env);
+            // Only call the permission check. No input provider is invoked even on regression.
+            let preflight = |args: &Value| {
+                rt.intrusive_action_preflight(&tool, now_ms(), args.as_object().unwrap())
+            };
+            for (action, required, other) in [
+                ("click", "pointerClicked", "keyboardInput"),
+                ("typeText", "keyboardInput", "pointerClicked"),
+                (" pressKey ", "keyboardInput", "pointerMoved"),
+            ] {
+                let mut args = json!({
+                    "executionMode":"intrusive", "action":action,
+                    "acknowledgeIntrusive":true, "reason":"fixture"
+                });
+                let blocked = preflight(&args).expect("an acknowledgement alone cannot authorize an effect");
+                assert_eq!(blocked["error"]["code"], "intrusive_ack_required");
+                let summary = crate::result::apply_evidence_level(blocked, Some("summary"), None);
+                let ev = &summary["evidence"];
+                assert_eq!(ev["risk"], "intrusive");
+                assert_eq!(ev["requiredImpact"], required);
+                assert_eq!(ev["dispatched"], false);
+                assert_eq!(ev["dispatchPrimitiveAttempts"], 0);
+                assert_eq!(ev["recoverySummary"]["nextInputPath"], "expectedImpact");
+                assert_eq!(ev["recoverySummary"]["nextInputValue"], json!([required]));
+                args["expectedImpact"] = json!([other]);
+                let wrong = preflight(&args).unwrap();
+                assert_eq!(wrong["evidence"]["requiredImpact"], required);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["nextInputFeasible"], false);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["nextInputValue"], Value::Null);
+                assert_eq!(wrong["evidence"]["recoverySummary"]["retryable"], false);
+                args["expectedImpact"] = json!([]);
+                assert_eq!(preflight(&args).unwrap()["evidence"]["requiredImpact"], required);
+                args["expectedImpact"] = ev["recoverySummary"]["nextInputValue"].clone();
+                assert!(preflight(&args).is_none());
+                args["expectedImpact"] = json!([other, required]);
+                assert!(preflight(&args).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn intrusive_preflight_reports_unexecuted_effects_and_the_missing_input() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, effect, impact) in [
@@ -1244,9 +1440,16 @@ mod tests {
                 assert_eq!(res["error"]["code"], "intrusive_ack_required", "{name}");
                 let ev = &res["evidence"];
                 assert_eq!(ev["recoverySummary"]["nextInputPath"], missing, "{name}");
+                assert_eq!(ev["recoverySummary"]["recoveryState"], "review-required");
+                assert_eq!(ev["recoverySummary"]["retryable"], false);
                 assert_eq!(ev["executionSummary"]["stepsRun"], 0, "{name}");
                 if missing == "expectedImpact" {
                     assert_eq!(ev["requiredImpact"], impact, "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputValue"], json!([impact]), "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputFeasible"], true, "{name}");
+                } else {
+                    assert_eq!(ev["recoverySummary"]["nextInputValue"], Value::Null, "{name}");
+                    assert_eq!(ev["recoverySummary"]["nextInputFeasible"], false, "{name}");
                 }
                 for key in ["dispatched", "verified", effect] {
                     assert_eq!(ev[key], false, "{name}/{missing}/{key}");
@@ -1260,6 +1463,9 @@ mod tests {
             let tool = tool_by_name(name).unwrap();
             let res = rt.intrusive_action_preflight(&tool, now_ms(), &JsonObject::new()).unwrap();
             assert_eq!(res["error"]["code"], "intrusive_ack_required");
+            assert_eq!(res["evidence"]["recoverySummary"]["retryable"], false);
+            assert_eq!(res["evidence"]["recoverySummary"]["nextInputFeasible"], false);
+            assert!(!res["evidence"].as_object().unwrap().contains_key("requiredImpact"));
             for &key in effects {
                 assert_eq!(res["evidence"][key], false, "{name}/{key}");
             }

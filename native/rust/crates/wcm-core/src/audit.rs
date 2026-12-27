@@ -201,13 +201,16 @@ pub(crate) fn query_audit_records_checked(
     };
     let filter_audit_id = parse_optional_audit_string(args, "auditId", "$.auditId")?;
     let filter_plan_id = parse_optional_audit_string(args, "planId", "$.planId")?;
-    let filter_idemp = parse_optional_audit_string(args, "idempotencyKey", "$.idempotencyKey")?;
+    // Match workflow.run's stored identifiers, keeping blank filters explicit.
+    let filter_idemp =
+        parse_optional_audit_string(args, "idempotencyKey", "$.idempotencyKey")?.map(str::trim);
     let filter_source = parse_optional_audit_string(args, "sourceAuditId", "$.sourceAuditId")?;
     let filter_patch_source = parse_optional_audit_string(
         args,
         "recoveryPatchSourceAuditId",
         "$.recoveryPatchSourceAuditId",
-    )?;
+    )?
+    .map(str::trim);
     let filter_action = parse_optional_audit_string(args, "action", "$.action")?;
     let since_ns = parse_audit_since(args)?;
     let filter_outcome = match args.get("outcome") {
@@ -238,44 +241,20 @@ pub(crate) fn query_audit_records_checked(
 }
 
 pub fn query_audit_records(env: &RuntimeEnv, args: &JsonObject) -> JsonObject {
-    // This infallible entry point must not broaden a malformed time filter to all records.
-    let Ok(since_ns) = parse_audit_since(args) else {
-        return audit_query_result(Vec::new(), 0);
-    };
-    let limit = args
-        .get("limit")
-        .and_then(|v| crate::plan::integral_json_i64(v, 1..=50))
-        .unwrap_or(10)
-        .clamp(1, 50) as usize;
-    let max_scan = args
-        .get("maxScan")
-        .and_then(|v| crate::plan::integral_json_i64(v, 1..=1000))
-        .unwrap_or(200)
-        .clamp(1, 1000) as usize;
-    let include_summary = args
-        .get("includeSummary")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    query_audit_records_filtered(
-        env,
-        limit,
-        max_scan,
-        include_summary,
-        args.get("auditId").and_then(Value::as_str),
-        args.get("planId").and_then(Value::as_str),
-        args.get("idempotencyKey").and_then(Value::as_str),
-        args.get("sourceAuditId").and_then(Value::as_str),
-        args.get("recoveryPatchSourceAuditId").and_then(Value::as_str),
-        args.get("action").and_then(Value::as_str),
-        args.get("outcome").and_then(Value::as_str),
-        since_ns,
-    )
-    .unwrap_or_else(|_| audit_query_result(Vec::new(), 0))
+    // Never turn a malformed filter into a broader query.
+    query_audit_records_checked(env, args).unwrap_or_else(|_| {
+        let mut result = audit_query_result(Vec::new(), 0, 0, false);
+        result.insert("scanComplete".to_string(), json!(false));
+        result
+    })
 }
 
 const AUDIT_BLOCK_BYTES: usize = 8192;
 
-fn read_audit_tail(mut reader: impl Read + Seek, max_scan: usize) -> io::Result<Vec<Vec<u8>>> {
+fn read_audit_tail(
+    mut reader: impl Read + Seek,
+    max_scan: usize,
+) -> io::Result<(Vec<Vec<u8>>, bool)> {
     // Fix the end offset once so concurrent appends belong to the next query.
     let end = reader.seek(SeekFrom::End(0))?;
     let mut offset = end;
@@ -295,7 +274,8 @@ fn read_audit_tail(mut reader: impl Read + Seek, max_scan: usize) -> io::Result<
                 line.reverse();
                 lines.push(std::mem::take(&mut line));
                 if lines.len() == max_scan {
-                    return Ok(lines);
+                    // The delimiter proves there is an earlier line, even if empty.
+                    return Ok((lines, true));
                 }
             }
         }
@@ -304,7 +284,7 @@ fn read_audit_tail(mut reader: impl Read + Seek, max_scan: usize) -> io::Result<
         line.reverse();
         lines.push(line);
     }
-    Ok(lines)
+    Ok((lines, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,23 +305,28 @@ fn query_audit_records_filtered(
     let file = match fs::File::open(audit_log_path(env)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(audit_query_result(Vec::new(), 0));
+            return Ok(audit_query_result(Vec::new(), 0, 0, false));
         }
         Err(err) => return Err(err),
     };
     let mut matched: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
+    let mut unreadable = 0usize;
     lock_audit(|| file.try_lock_shared())?;
-    for line in read_audit_tail(file, max_scan)? {
+    let (lines, mut truncated) = read_audit_tail(file, max_scan)?;
+    for line in lines {
         if matched.len() >= limit {
+            truncated = true;
             break;
         }
         scanned += 1;
         let Ok(Value::Object(mut rec)) = serde_json::from_slice::<Value>(&line) else {
+            unreadable += 1;
             continue;
         };
         if let Some(since) = since_ns {
             let Some(ms) = rec.get("timestampMs").and_then(Value::as_i64) else {
+                unreadable += 1;
                 continue;
             };
             if i128::from(ms) * 1_000_000 < since {
@@ -389,13 +374,24 @@ fn query_audit_records_filtered(
         matched.push(Value::Object(rec));
     }
 
-    Ok(audit_query_result(matched, scanned))
+    Ok(audit_query_result(matched, scanned, unreadable, truncated))
 }
 
-fn audit_query_result(matched: Vec<Value>, scanned: usize) -> JsonObject {
+fn audit_query_result(
+    matched: Vec<Value>,
+    scanned: usize,
+    unreadable: usize,
+    truncated: bool,
+) -> JsonObject {
     let mut data = JsonObject::new();
     data.insert("count".to_string(), json!(matched.len()));
     data.insert("scanned".to_string(), json!(scanned));
+    data.insert("scanTruncated".to_string(), json!(truncated));
+    data.insert("unreadableRecords".to_string(), json!(unreadable));
+    data.insert(
+        "scanComplete".to_string(),
+        json!(!truncated && unreadable == 0),
+    );
     data.insert("records".to_string(), Value::Array(matched));
     data
 }
@@ -426,7 +422,9 @@ mod tests {
         let mut log = vec![b'x'; 2 * AUDIT_BLOCK_BYTES - 4];
         log.extend_from_slice(b"\n{}\n");
         let mut reader = TailOnly(io::Cursor::new(log));
-        assert_eq!(read_audit_tail(&mut reader, 1).unwrap(), [b"{}".to_vec()]);
+        let (tail, truncated) = read_audit_tail(&mut reader, 1).unwrap();
+        assert_eq!(tail, [b"{}".to_vec()]);
+        assert!(truncated);
         let err = read_audit_tail(reader, 2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
@@ -442,8 +440,9 @@ mod tests {
                 .collect::<Vec<_>>();
             expected.reverse();
             for max_scan in 1..=4 {
-                let tail = read_audit_tail(io::Cursor::new(log), max_scan).unwrap();
+                let (tail, truncated) = read_audit_tail(io::Cursor::new(log), max_scan).unwrap();
                 assert_eq!(tail, expected[..max_scan.min(expected.len())]);
+                assert_eq!(truncated, expected.len() > max_scan);
             }
         }
     }
@@ -570,6 +569,97 @@ mod tests {
     }
 
     #[test]
+    fn audit_query_matches_workflow_identifiers_without_broadening_invalid_filters() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-keys-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
+            "dev-auto".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(),
+            "1".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let runtime = crate::Runtime::new(env.clone());
+        let args = json!({
+            "steps": [{"tool": "health", "arguments": {}}],
+            "idempotencyKey": " shared key ",
+            "recoveryPatchSourceAuditId": "\taud_source\n"
+        });
+        let workflow = runtime.run_tool("workflow.run", &args);
+        let by_key = runtime.run_tool(
+            "audit.query",
+            &json!({"idempotencyKey": args["idempotencyKey"]}),
+        );
+        let by_source = runtime.run_tool(
+            "audit.query",
+            &json!({
+                "recoveryPatchSourceAuditId": args["recoveryPatchSourceAuditId"]
+            }),
+        );
+        let blank = runtime.run_tool("audit.query", &json!({"idempotencyKey": " "}));
+        let invalid = query_audit_records(&env, json!({"planId": 42}).as_object().unwrap());
+        fs::remove_file(audit_log_path(&env)).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(workflow["ok"], true);
+        assert_eq!(invalid["count"], 0);
+        assert_eq!(invalid["scanned"], 0);
+        assert_eq!(invalid["scanComplete"], false);
+        for query in [by_key, by_source] {
+            assert_eq!(query["data"]["count"], 1);
+            assert_eq!(
+                query["data"]["records"][0]["auditId"],
+                workflow["data"]["auditId"]
+            );
+        }
+        assert_eq!(blank["data"]["count"], 0);
+    }
+
+    #[test]
+    fn audit_query_distinguishes_incomplete_scans_from_no_matches() {
+        let dir = std::env::temp_dir().join(format!("wcm-audit-coverage-{}", trace_id()));
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
+            dir.display().to_string(),
+        );
+        let query =
+            |args: Value| query_audit_records_checked(&env, args.as_object().unwrap()).unwrap();
+        let path = audit_log_path(&env);
+        let missing = query(json!({}));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, b"{\"action\":\"old\"}\n{\"action\":\"new\"}\n").unwrap();
+        let limited = query(json!({"limit": 1}));
+        let partial = query(json!({"maxScan": 1, "action": "old"}));
+        let full = query(json!({"maxScan": 2, "action": "other"}));
+        fs::write(&path, b"{\"action\":\"old\"}\n{\"action\":").unwrap();
+        let damaged = query(json!({"action": "other"}));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(missing["scanComplete"], true);
+        assert_eq!(partial["count"], 0);
+        for result in [limited, partial] {
+            assert_eq!(result["scanned"], 1);
+            assert_eq!(result["scanComplete"], false);
+            assert_eq!(result["scanTruncated"], true);
+            assert_eq!(result["unreadableRecords"], 0);
+        }
+        assert_eq!(full["count"], 0);
+        assert_eq!(full["scanComplete"], true);
+        assert_eq!(full["scanTruncated"], false);
+        assert_eq!(damaged["count"], 0);
+        assert_eq!(damaged["scanComplete"], false);
+        assert_eq!(damaged["scanTruncated"], false);
+        assert_eq!(damaged["unreadableRecords"], 1);
+    }
+
+    #[test]
     fn audit_since_is_inclusive_and_preserves_submillisecond_cutoffs() {
         let dir = std::env::temp_dir().join(format!("wcm-audit-since-{}", trace_id()));
         fs::create_dir(&dir).unwrap();
@@ -602,6 +692,9 @@ mod tests {
         fs::remove_dir(dir).unwrap();
 
         assert_eq!(inclusive["scanned"], 4);
+        assert_eq!(inclusive["unreadableRecords"], 1);
+        assert_eq!(inclusive["scanComplete"], false);
+        assert_eq!(unfiltered["scanComplete"], true);
         assert_eq!(
             inclusive["records"],
             json!([{"timestampMs": 1001}, {"timestampMs": 1000}])

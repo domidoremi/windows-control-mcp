@@ -2,13 +2,16 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.311](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.339](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
 ## 機能境界
 
 - ネイティブ実行には Windows 10 または 11 が必要です。仮想デスクトップの所属管理には Windows 11 API を使用します。
+- `maa.run` の既定動作はパイプラインの検査のみです。ネイティブ実行は `provider_unavailable` を返し、模擬実行では `simulated=true` になります。検査と模擬実行では操作を送信しません（`pipelineExecuted=false`）。
+- `exec.run` はタイムアウトせず終了コードが 0 の場合のみ成功します。非ゼロ終了（`process_failed`）とタイムアウト（`timeout`）でワークフローは停止します。プロセス起動後にそのステップまたは後続ステップが失敗すると、同じランタイムのキャッシュ内では同一の `idempotencyKey` による再実行を拒否します。再起動やキャッシュからの削除でこの保護は失われます。再試行前に実行済みの処理の影響を確認してください。
+- `workflow.run` は、前のステップで副作用が発生した場合、または送信の成否を確認できない試行があった場合に、有界な拒否レシートを記録します。このレコードがキャッシュに残る間は同じ `idempotencyKey` を再実行せず、復旧を開始する前に `evidence.priorFailure` を確認して新しいキーを使用してください。
 - 他のウィンドウに遮られたウィンドウの画像取得、セマンティック操作、互換バックグラウンドメッセージは、アプリ、バージョン、操作ごとの検証が必要です。未対応のセマンティック操作は送信前に停止し、ウィンドウメッセージやシステム入力へフォールバックしません。
 - 任意のアプリへの対応や、最小化中の前面相当操作は保証しません。
 
@@ -75,6 +78,22 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 ## 実行時制御
 
+- observe.start の応答が届かない場合は自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
+- dom.find と DOM の target.resolve は解決時に空でないページ条件をすべて確認します。pageId は完全一致、pageUrl と pageTitle は大文字と小文字を区別する部分一致です。ページの WebSocket に直接接続した場合、接続先だけを確認し、タブを切り替えません。不一致なら dom_page_not_found、Target.getTargetInfo で確認できなければ dom_page_info_unavailable を返し、どちらも要素を検索しません。後者の場合は /json/list をサポートするループバック HTTP 接続を使用できます。条件なしの直接接続で返る direct は仮の値で、絞り込み用のページ ID ではありません。
+- DOM の targetId は現在のランタイム内だけで有効です。ページの接続先、ページ ID、セレクター、テキスト、ロールを別々に扱うため、CSS やラベルのコロンで項目の区切りが変わることはありません。DOM スクリプトは固定ノードではなく、その時点で一致する要素を操作します。再起動やページ遷移後は再検索してください。
+- UIA コンテナー内で選択する場合、action.select の value または isolation.session select の text には空白だけでない完全一致の名前が必要です。同名の選択可能な項目が複数あると ambiguous_target を返し、検索が完了しない場合も選択しません。対象の項目を直接指定すると名前で再検索せずに選択します。すでに展開されたコンテナーは状態を確認してください。
+- DOM の action.setValue は編集可能なネイティブの input と textarea にのみ書き込みます。単一選択の select には action.select を使います。無効なコントロールは action.click も拒否します。これらの拒否では unsupported_target と dispatched=false を返し、domActionBlockedReason に disabled、read_only または unsupported_control を記録します。
+- ネイティブの input には、ブラウザーがそのまま保持できる文字列を指定します（数値欄では 1,234 ではなく 1234）。値が空になるか変換される場合、action.setValue は validation_failed、domActionBlockedReason=value_would_change、dispatched=false を返します。元の値は変更せず、input/change イベントも発生しません。アプリ側の検証や保存の確認は行いません。
+- Win32 バックグラウンドの typeText は CRLF、CR、LF ごとに復帰文字を 1 回送り、Enter キーのイベントは生成しません。キー操作には pressKey を使用します。Unicode ウィンドウにはサロゲートペアを含む UTF-16 の文字メッセージを順に送ります。キューの受付は入力結果を保証しません。途中で失敗したら、続行前に内容を確認してください。
+- DOM スクリプト、UIA 操作、Win32 バックグラウンドメッセージが失敗し、送信済みまたは送信の可能性がある場合は error.recoverable=false を返します。操作を繰り返さず、対象の状態と未解放のキーやボタンを確認してください。automation.step で検証だけが失敗した場合は actionResult.evidence.dispatched を確認し、観測だけを再試行します。スクリーンショットの失敗でクリックが取り消されることはありません。
+- x/y を省略した DOM ポインター操作では、action.interact は入力前と各押下前に、保存した中心点が現在の検索結果またはその子孫に当たるかを確認します。最後の確認は domHitTestPhase と domHitTestMatched に記録され、失敗時は以降の入力を止めます。dispatched=null なら移動や最初のクリックが済んでいる可能性があるため、再送せずページを確認してください。確認と入力は不可分ではなく、同一ノードの保証もありません。明示した x/y はビューポート座標で、この確認は行いません。
+- action.interact で executionMode=intrusive を使う場合、影響を確認してから acknowledgeIntrusive=true、reason、expectedImpact 配列を指定してください。click には "pointerClicked"、typeText と pressKey には "keyboardInput" が必要です。intrusive_ack_required が返った場合は既存の影響を上書きせずに見直し、承認の自動入力や自動再試行を避けてください。
+- システムのキーボード入力は要素を指定できません。action.interact の intrusive typeText と pressKey は targetId を拒否します。特定の要素には対応するセマンティック操作を使用してください。windowHandleHash を指定すると、SendInput の直前にフォーカスを移さず前面ウィンドウを確認します。keyboardForegroundMatched が false（不一致）または null（取得不可）の場合は送信しません。一致しても要素のフォーカスや入力の到達は保証されず、確認と送信の間に状態が変わることがあります。ウィンドウを指定しない場合は現在のフォーカスに送信します。
+- action.interact の intrusive クリックは画面ピクセル座標での左クリックのみ対応します。DOM 対象には画面座標 x と y の明示が必要です。他のボタン、クライアント座標、DOM の境界のみの指定では、承認要求やカーソル移動の前に validation_failed を返します。
+- intrusive クリックでは、明示または対象に紐づいた windowHandleHash があれば、移動前とボタン入力直前に物理画面座標の最上位ウィンドウを照合します。pointerWindowMatched が false（不一致）または null（取得不可）ならクリックしません。その場合、pointerWindowCheckPhase が before_move なら移動前、before_click ならカーソルが既に移動した可能性があります。自動再実行はしないでください。照合とクリックの間に状態が変わる可能性があり、一致しても特定のコントロールへの到達は保証されません。
+- Win32 のシステム入力は移動後にカーソル位置を確認し、読み取り失敗時や座標不一致時はクリックを送りません。確認とクリックは原子的ではありません。inputEventsRequested と inputEventsInserted は文字数ではなく SendInput のイベント数です。一部のみ送信した場合は dispatched=null、送信完了後の読み取り失敗では dispatched=true を保持します。どちらもアプリでの結果を証明しません。再送せず、対象とキーやボタンの状態を確認してください。
 - window.isolation は仮想デスクトップの所属を管理し、分離実行環境は作成しません。非表示の isolation.session ツールには WINDOWS_CONTROL_MCP_ENABLE_ISOLATED_EXECUTION=1 が必要です。明示的な startWorker には exec の確認と理由も必要です。自分が所有する非入力デスクトップと終了時にプロセスを終了する Job で、アプリ依存の限定的な画像取得と UIA 操作を行います。デスクトップ切り替え、システム入力、メッセージフォールバック、任意アプリへの対応は提供せず、セキュリティ境界でもありません。自分の分離セッションを閉じ、観測セッションを停止してください。ネイティブコールバックの削除が未確認の場合は、清掃状況を確認し、同じ sessionId で observe.stop を再試行できます。有効期限後も再試行できます。TTL クリーンアップは ttlCleanup に分けて記録し、ディスパッチ確認と取得可能なフォアグラウンド/カーソル観測を保持します。lastOperation を置き換えず、呼び出し元のリクエストも作成しません。後続の inspect は cleanupAttempted=false を返し、TTL クリーンアップ成功後の重複 close も同じ値を返します。TTL クリーンアップの失敗は確認でき、明示的な close で再試行できます。すでに封印されたセッションが launch を拒否した場合は cleanupAttempted=false を返し、元の cleanupReason と ttlCleanup を保持します。再試行できる清掃は明示的な close だけです。
+- window.isolation の move_to_desktop では、desktopId に 8-4-4-4-12 桁の 16 進 UUID を指定します。一対の波括弧で囲むこともできます。移動要求の送信後に失敗した場合や送信の有無が不明な場合は、自動で再実行せず、同じ windowHandleHash で action=inspect を実行して現在の所属先を確認してください。
+- isolation.session で応答がない場合、送信済みまたは送信の可能性がある場合、ウィンドウ復元後にキャプチャが失敗した場合は error.recoverable=false を返します。自動再実行はしないでください。sessionId を指定して inspect を実行し、lastOperation.requestId を失敗した requestId と照合します。キューの期限切れは sessionId なしで inspect を実行し、expiredRequestReceipts で確認します。実行前の期限切れを示すのは requestExpiredBeforeExecution=true です。記録がなくても未実行とは限りません。
