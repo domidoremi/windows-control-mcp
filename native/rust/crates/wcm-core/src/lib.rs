@@ -314,7 +314,9 @@ mod tests {
         assert!(!providers::maa::validate_client_point(100, 10, 0, 0, 100, 100));
         assert!(!providers::maa::validate_client_point(0, 0, 0, 0, 0, 0));
 
-        let temp_dir = std::env::temp_dir().join(format!("wcm-rust-test-{}", trace_id()));
+        let temp_dir = std::env::current_dir()
+            .expect("test cwd")
+            .join(format!(".wcm-rust-test-{}", trace_id()));
         let mut env = RuntimeEnv::new();
         env.insert(
             "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
@@ -322,6 +324,10 @@ mod tests {
         );
         env.insert(
             "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(),
+            "1".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".to_string(),
             "1".to_string(),
         );
         env.insert(
@@ -439,7 +445,11 @@ mod tests {
         // admin.request
         let adm = runtime.run_tool(
             "admin.request",
-            &json!({ "action": "restart-service", "reason": "test" }),
+            &json!({
+                "action": "restart-service",
+                "reason": "test",
+                "acknowledgeIntrusive": true
+            }),
         );
         assert_eq!(adm.get("ok"), Some(&json!(true)));
         assert_eq!(adm["data"]["elevated"], json!(false));

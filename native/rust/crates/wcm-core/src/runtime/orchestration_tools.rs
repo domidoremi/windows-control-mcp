@@ -1205,38 +1205,46 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
 
 fn workflow_receipt_may_have_side_effect(value: &Value) -> bool {
     match value {
-        Value::Object(fields) => fields.iter().any(|(field, value)| {
-            let indicates_effect = match field.as_str() {
-                "dispatched"
-                | "systemInputDispatched"
-                | "requestCreated"
-                | "clipboardEmptied"
-                | "wroteText"
-                | "pointerMoved"
-                | "pointerClicked"
-                | "keyboardInput"
-                | "foregroundChanged"
-                | "restoreApplied"
-                | "desktopChanged"
-                | "moved"
-                | "processSpawnAttempted"
-                | "requestSubmitted"
-                | "requestExecutionStarted"
-                | "pipelineExecuted"
-                | "minimizedWakeAttempted"
-                | "wokeFromMinimized"
-                | "windowStateChanged"
-                | "domFocusCallAttempted" => value == &Value::Bool(true),
-                "dispatchPrimitiveAttempts"
-                | "cleanupPrimitiveAttempts"
-                | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
-                "requestId" | "sessionId" => {
-                    value.as_str().is_some_and(|id| !id.trim().is_empty())
-                }
-                _ => false,
-            };
-            indicates_effect || workflow_receipt_may_have_side_effect(value)
-        }),
+        Value::Object(fields) => {
+            // exec.run records that it attempted to spawn before calling
+            // the OS. A spawn error reports dispatched=false, which is a
+            // confirmed no-dispatch result and remains safe to retry. Do not
+            // let the bookkeeping flag alone turn that failed pre-dispatch
+            // attempt into a consumed workflow.
+            let dispatch_was_rejected = fields.get("dispatched") == Some(&Value::Bool(false));
+            fields.iter().any(|(field, value)| {
+                let indicates_effect = match field.as_str() {
+                    "dispatched"
+                    | "systemInputDispatched"
+                    | "requestCreated"
+                    | "clipboardEmptied"
+                    | "wroteText"
+                    | "pointerMoved"
+                    | "pointerClicked"
+                    | "keyboardInput"
+                    | "foregroundChanged"
+                    | "restoreApplied"
+                    | "desktopChanged"
+                    | "moved"
+                    | "requestSubmitted"
+                    | "requestExecutionStarted"
+                    | "pipelineExecuted"
+                    | "minimizedWakeAttempted"
+                    | "wokeFromMinimized"
+                    | "windowStateChanged"
+                    | "domFocusCallAttempted" => value == &Value::Bool(true),
+                    "dispatchPrimitiveAttempts"
+                    | "cleanupPrimitiveAttempts"
+                    | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
+                    "processSpawnAttempted" => value == &Value::Bool(true) && !dispatch_was_rejected,
+                    "requestId" | "sessionId" => {
+                        value.as_str().is_some_and(|id| !id.trim().is_empty())
+                    }
+                    _ => false,
+                };
+                indicates_effect || workflow_receipt_may_have_side_effect(value)
+            })
+        }
         Value::Array(values) => values.iter().any(workflow_receipt_may_have_side_effect),
         _ => false,
     }
@@ -1487,6 +1495,14 @@ mod tests {
         assert!(!has_effect(
             "action.click",
             json!({"ok": false, "evidence": {"dispatched": false, "dispatchPrimitiveAttempts": 0}})
+        ));
+        assert!(!has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": false}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true}})
         ));
         assert!(!has_effect(
             "maa.run",
