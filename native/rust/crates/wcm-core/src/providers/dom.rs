@@ -1238,6 +1238,9 @@ fn dom_action_dispatch(
             JsonObject::new(),
         ));
     }
+    if matches!(action, "setValue" | "select") && value.is_none() {
+        return Err(dom_input_validation_err("$.value", format!("DOM {action} requires a value string.")));
+    }
     let ws_url = target
         .get("wsUrl")
         .and_then(Value::as_str)
@@ -1301,6 +1304,23 @@ fn dom_action_dispatch(
     ].includes(el.type);
     if (!editableInput && !(el instanceof HTMLTextAreaElement)) return blocked('unsupported_control');
     if (el.readOnly) return blocked('read_only');
+    if (editableInput) {{
+      // Native setters can silently clear, clamp or normalize the supplied string.
+      // Check a detached input first; never write and roll back the live control.
+      const probe = document.createElement('input');
+      probe.type = el.type;
+      if (el.type === 'email') probe.multiple = el.multiple;
+      // The range step base can come from the value attribute when min is absent.
+      const attrs = el.type === 'range' ? ['min', 'max', 'step', 'value']
+                  : el.type === 'color' ? ['alpha', 'colorspace'] : [];
+      for (const name of attrs) {{
+        const attr = el.getAttribute(name);
+        if (attr !== null) probe.setAttribute(name, attr);
+      }}
+      probe.value = expected;
+      if (probe.value !== expected)
+        return {{ ok: false, reason: 'validation_failed', dispatched: false, blockedBy: 'value_would_change' }};
+    }}
     const sample = () => {{
       try {{
         if (!el.isConnected || el.ownerDocument !== document) return null;
@@ -1322,7 +1342,7 @@ fn dom_action_dispatch(
   return {{ ok: false, reason: 'validation_failed', dispatched: false }};
 }})()"#,
         act = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string()),
-        val = serde_json::to_string(value.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string()),
+        val = json!(value),
         dir = serde_json::to_string(direction.unwrap_or("down"))
             .unwrap_or_else(|_| "\"down\"".to_string()),
         amt = amount.clamp(1, 20),
@@ -1363,7 +1383,13 @@ fn dom_action_dispatch(
             if not_dispatched {
                 payload.insert("dispatched".to_string(), json!(false));
             }
-            let message = if not_dispatched && reason == "unsupported_target" && let Some(hint) = hint {
+            let message = if not_dispatched && action == "setValue" && reason == "validation_failed"
+                && block == Some("value_would_change")
+            {
+                payload.insert("inputPath".into(), json!("$.value"));
+                payload.insert("domActionBlockedReason".into(), json!(block));
+                "DOM setValue was not dispatched. The browser would clear or change the supplied value.".to_string()
+            } else if not_dispatched && reason == "unsupported_target" && let Some(hint) = hint {
                 payload.insert("domActionBlockedReason".into(), json!(block));
                 format!("DOM {action} was not dispatched. {hint}")
             } else {
@@ -2961,6 +2987,9 @@ mod tests {
             json!({ "result": { "value": {
                 "ok": false, "reason": "unsupported_target", "blockedBy": "disabled"
             } } }),
+            json!({ "result": { "value": {
+                "ok": false, "reason": "validation_failed", "blockedBy": "value_would_change"
+            } } }),
         ] {
             let exception = response.get("exceptionDetails").is_some();
             let mock = MockCdp::start(vec![Some(response)]);
@@ -4179,6 +4208,50 @@ mod tests {
             assert_eq!(evidence["partialDispatchPossible"], false);
             assert_eq!(evidence["fallbackAttempted"], false);
             assert!(!evidence.to_string().contains("private-edit"));
+        }
+    }
+
+    #[test]
+    fn dom_action_does_not_turn_a_missing_value_into_an_explicit_clear() {
+        for action in ["setValue", "select"] {
+            let ack = json!({"result":{"value":{"ok":true, "dispatched":true}}});
+            let mock = MockCdp::start(vec![Some(ack)]);
+            let missing = dom_action(&mock.target, action, None, None, 1).unwrap_err();
+            assert_eq!(missing.code, "validation_failed");
+            assert_eq!(missing.payload["inputPath"], "$.value");
+            assert_eq!(missing.payload["dispatchPrimitiveAttempts"], 0);
+            let clear = dom_action(&mock.target, action, Some(""), None, 1).unwrap();
+            assert_eq!(clear["dispatched"], true);
+            assert_eq!(mock.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dom_set_value_reports_lossy_input_before_mutation_without_echoing_text() {
+        let mock = MockCdp::start(vec![Some(json!({"result":{"value":{
+            "ok":false, "dispatched":false, "reason":"validation_failed", "blockedBy":"value_would_change",
+        }}}))]);
+        let mut env = RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_OPTIONAL_SEMANTIC_ACTIONS".into(), "1".into());
+        let runtime = crate::runtime::Runtime::new(env);
+        runtime.set_target("fixture", mock.target.clone());
+        let result = runtime.run_tool("action.setValue", &json!({
+            "targetId":"fixture", "value":"private-edit",
+        }));
+        assert_eq!(mock.finish().len(), 1);
+        let summary = crate::result::apply_evidence_level(result.clone(), Some("summary"), None);
+        for view in [result, summary] {
+            assert_eq!(view["ok"], false);
+            assert_eq!(view["error"]["code"], "validation_failed");
+            let evidence = &view["evidence"];
+            assert_eq!(evidence["inputPath"], "$.value");
+            assert_eq!(evidence["domActionBlockedReason"], "value_would_change");
+            assert_eq!(evidence["dispatched"], false);
+            assert_eq!(evidence["dispatchPrimitiveAcknowledgements"], 0);
+            assert_eq!(evidence["partialDispatchPossible"], false);
+            assert_eq!(evidence["fallbackAttempted"], false);
+            assert!(view["error"]["nextAction"].as_str().unwrap().contains("value"));
+            assert!(!serde_json::to_string(&view).unwrap().contains("private-edit"));
         }
     }
 
