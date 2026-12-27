@@ -84,6 +84,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
 - DOM 的 targetId 只在当前运行实例中有效。页面端点、页面 ID、选择器、文本和角色分别参与定位，CSS 和文本中的冒号不会混淆字段。DOM 脚本操作会重新查找当前匹配项，不绑定固定节点。重启或页面跳转后请重新定位。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
+- 原生 input 需要能原样保留传入的字符串，例如数字框用 1234 而非 1,234。若浏览器会清空或改写该值，action.setValue 返回 validation_failed、domActionBlockedReason=value_would_change 和 dispatched=false，保留原值且不触发 input/change 事件。此检查不代替应用校验，也不确认已保存。
 - DOM 脚本、UIA 操作或 Win32 后台消息失败时，若动作已派发或可能已派发，返回 error.recoverable=false。不要重复执行，请检查目标状态及待释放的按键或按钮。automation.step 仅核验失败时，检查 actionResult.evidence.dispatched，只重试观测。截图失败不会撤销点击。
 - 对未指定 x/y 的 DOM 指针操作，action.interact 在输入前和每次按下前检查原中心点是否仍命中当前查询匹配的元素或其子元素。domHitTestPhase 和 domHitTestMatched 记录最后一次检查。检查失败会停止后续输入；若 dispatched=null，移动或第一次点击可能已经发生，应检查页面，不要重放。检查与输入并非原子操作，也不能证明节点身份未变。显式 x/y 是视口坐标，不做此检查。
 - action.interact 使用 executionMode=intrusive 时，先核对影响，再提供 acknowledgeIntrusive=true、reason 和 expectedImpact 数组。click 须包含 "pointerClicked"，typeText 和 pressKey 须包含 "keyboardInput"。遇到 intrusive_ack_required 时，复核已声明的影响，不要覆盖已有列表、自动补确认或自动重试。

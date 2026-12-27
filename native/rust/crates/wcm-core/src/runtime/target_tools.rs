@@ -792,7 +792,10 @@ impl Runtime {
                     ev.insert("nativeRuntime".to_string(), json!("rust"));
                     success(tool, started_at, payload, ev)
                 }
-                Err(err) => self.interaction_provider_failure(tool, started_at, &err, "dom-script", "Re-resolve DOM target."),
+                Err(err) => self.interaction_provider_failure(
+                    tool, started_at, &err, "dom-script",
+                    "Re-resolve the DOM target and supply a value the input can preserve exactly.",
+                ),
             };
         }
         if route == "uia" {
