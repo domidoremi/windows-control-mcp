@@ -200,6 +200,23 @@ fn validate_against_schema_depth(
                 actual: char_len.to_string(),
             });
         }
+
+        // The catalog currently uses the JSON Schema `\\S` pattern for
+        // nonblank identifiers.  Enforce that contract before dispatch so a
+        // whitespace-only value cannot reach a provider and fail later with a
+        // less actionable runtime error.  Keep unsupported patterns for the
+        // runtime, rather than pretending this small validator is a regex
+        // engine.
+        if schema.get("pattern").and_then(Value::as_str) == Some(r"\S")
+            && !s.chars().any(|character| !character.is_whitespace())
+        {
+            return Some(SchemaValidationIssue {
+                path: path.to_string(),
+                reason: "pattern".to_string(),
+                expected: json!(r"\S"),
+                actual: value_type(value).to_string(),
+            });
+        }
     }
 
     if let Some(items) = value.as_array() {
@@ -506,6 +523,18 @@ mod tests {
         .expect("toggle state is unsupported for text conditions");
         assert_eq!(unsupported.path, "$.expectedToggleState");
         assert_eq!(unsupported.reason, "not");
+    }
+
+    #[test]
+    fn rejects_whitespace_only_nonblank_target_before_dispatch() {
+        let tool = wcm_core::tool_by_name("observe.start").expect("catalog tool");
+        let issue = validate_mcp_tool_arguments(
+            &tool,
+            &json!({ "includeUiaEvents": true, "windowHandleHash": "  \t" }),
+        )
+        .expect("windowHandleHash must contain a non-whitespace character");
+        assert_eq!(issue.path, "$.windowHandleHash");
+        assert_eq!(issue.reason, "pattern");
     }
 
     #[test]
