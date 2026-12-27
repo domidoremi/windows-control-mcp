@@ -27,7 +27,8 @@ mod imp {
         UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
         UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-        UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+        UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
+        UIA_ListControlTypeId, UIA_ListItemControlTypeId,
         UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
         UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
         UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
@@ -276,6 +277,7 @@ mod imp {
         Ok(target)
     }
 
+    #[derive(Default)]
     struct UiaQuery<'a> {
         name: Option<&'a str>,
         exact_name: bool,
@@ -288,6 +290,16 @@ mod imp {
     }
 
     impl<'a> UiaQuery<'a> {
+        fn selection_item(name: &'a str) -> Result<Self, ProviderError> {
+            if name.trim().is_empty() {
+                return Err(selection_child_error(
+                    "validation_failed",
+                    "Selecting by container requires a non-blank item name.",
+                ));
+            }
+            Ok(Self { name: Some(name), exact_name: true, ..Self::default() })
+        }
+
         fn from_object(query: &'a JsonObject) -> Result<Self, ProviderError> {
             let value_type_name = |value: &Value| match value {
                 Value::Null => "null",
@@ -1645,15 +1657,10 @@ mod imp {
         Ok(unsafe { BSTR::from_raw(raw) })
     }
 
-    fn selection_error(
-        code: &str,
-        message: impl Into<String>,
-        match_mode: &'static str,
-        search_scope: &'static str,
-    ) -> ProviderError {
+    fn selection_child_error(code: &str, message: impl Into<String>) -> ProviderError {
         let mut error = uia_error(code, message, "select");
-        error.payload.insert("selectionMatchMode".to_string(), json!(match_mode));
-        error.payload.insert("selectionSearchScope".to_string(), json!(search_scope));
+        error.payload.insert("selectionMatchMode".to_string(), json!("container-exact-name"));
+        error.payload.insert("selectionSearchScope".to_string(), json!(UiaSearchScope::Descendants.as_str()));
         error
     }
 
@@ -1709,11 +1716,9 @@ mod imp {
         if now < deadline {
             return Ok(());
         }
-        let mut error = selection_error(
+        let mut error = selection_child_error(
             "timeout",
             "UIA search budget expired before child traversal.",
-            "container-exact-name",
-            UiaSearchScope::Descendants.as_str(),
         );
         error.payload.insert("visitedNodes".into(), json!(0));
         error.payload.insert("searchComplete".into(), json!(false));
@@ -1724,18 +1729,29 @@ mod imp {
         Err(error)
     }
 
-    fn find_selection_child<T>(
+    fn find_selection_child<T: Clone, F: Fn() -> Instant + Copy>(
+        root: T,
         deadline: Instant,
-        value: &str,
-        now: impl Fn() -> Instant,
-        search: impl FnOnce(Instant) -> Result<WalkOutcome<T>, ProviderError>,
+        now: F,
+        mut is_item: impl FnMut(&T, &mut TraversalBudget<F>) -> Result<bool, ProviderError>,
+        navigate: impl FnMut(&T, WalkStep) -> Result<Option<T>, ProviderError>,
     ) -> Result<T, ProviderError> {
         check_child_search_time(deadline, now())?;
-        let mut outcome = search(deadline)?;
+        // Keep the first candidate, but stop only at a second match (zero-based index 1).
+        // A partial walk cannot establish uniqueness, even if it already found an item.
+        let mut first = None;
+        let mut outcome = walk_breadth_first(
+            root, UiaSearchScope::Descendants, 1, TraversalBudget { deadline, now, crossed_by: None },
+            |node, budget| {
+                let matched = is_item(node, budget)?;
+                if matched && first.is_none() {
+                    first = Some(node.clone());
+                }
+                Ok(matched)
+            },
+            navigate,
+        );
         outcome.finish_by(deadline, now());
-        if let Some(item) = outcome.found.take() {
-            return Ok(item);
-        }
         let (code, message) = if let Some(error) = &outcome.read_error {
             (error.code.as_str(), error.message.clone())
         } else if outcome.truncated_by_timeout {
@@ -1743,20 +1759,38 @@ mod imp {
                 "timeout",
                 "UIA child item search exceeded its time budget.".to_string(),
             )
+        } else if outcome.found.is_some() {
+            (
+                "ambiguous_target",
+                "Multiple selectable items have that exact name. Resolve the intended item directly.".to_string(),
+            )
+        } else if outcome.is_truncated() {
+            (
+                "provider_unavailable",
+                "UIA traversal limit reached before confirming a unique item. Resolve the item directly.".to_string(),
+            )
+        } else if let Some(item) = first {
+            return Ok(item);
         } else {
             (
                 "target_not_found",
-                format!("No selectable child item exactly matched '{value}'."),
+                "No selectable child item exactly matched the requested name.".to_string(),
             )
         };
-        let mut err = selection_error(
-            code,
-            message,
-            "container-exact-name",
-            UiaSearchScope::Descendants.as_str(),
-        );
+        let mut err = selection_child_error(code, message);
         outcome.insert_evidence(&mut err.payload);
         Err(err)
+    }
+
+    fn selection_item_available(node: &IUIAutomationElement) -> Result<bool, ProviderError> {
+        // A list item's own text label can have the same Name. Unknown availability
+        // cannot rule out a second selectable item, so do not use UIA defaults.
+        let flag = unsafe { node.GetCurrentPropertyValueEx(UIA_IsSelectionItemPatternAvailablePropertyId, true) }
+            .map_err(|e| ProviderError::unavailable(format!("UIA selection availability read failed: {e}")))?;
+        if flag.vt() != VT_BOOL {
+            return Err(ProviderError::unavailable("Unknown UIA selection availability."));
+        }
+        bool::try_from(&flag).map_err(|_| ProviderError::unavailable("Invalid UIA selection availability."))
     }
 
     fn uia_select_dispatch(
@@ -1779,6 +1813,7 @@ mod imp {
             (sel, "direct-target", "element")
         } else {
             // Re-finding the container and locating its item share one search budget.
+            let query = UiaQuery::selection_item(value)?;
             check_child_search_time(deadline, Instant::now())?;
             // If container is collapsed (e.g., ComboBox/TreeItem), expand before searching children.
             if let Ok(ec) = unsafe {
@@ -1808,29 +1843,40 @@ mod imp {
                 }
             }
             let search_scope = UiaSearchScope::Descendants;
-            let item_el = find_selection_child(deadline, value, Instant::now, |deadline| {
-                let walker = unsafe { automation.ControlViewWalker() }.map_err(|e| {
-                    ProviderError::unavailable(format!("ControlViewWalker failed: {e}"))
-                })?;
-                let mut child_query = JsonObject::new();
-                child_query.insert("name".to_string(), json!(value));
-                let mut q = UiaQuery::from_object(&child_query)?;
-                q.name = Some(value);
-                q.exact_name = true;
-                Ok(walk_and_find(&walker, el, &q, search_scope, deadline))
+            check_child_search_time(deadline, Instant::now())?;
+            let walker = unsafe { automation.ControlViewWalker() }.map_err(|e| {
+                ProviderError::unavailable(format!("ControlViewWalker failed: {e}"))
             })?;
+            let item_el = find_selection_child(
+                el, deadline, Instant::now,
+                |node, budget| {
+                    if !query.matches(node, budget)? {
+                        return Ok(false);
+                    }
+                    let available = budget.read("IsSelectionItemPatternAvailable", || selection_item_available(node))?;
+                    Ok(available == Some(true))
+                },
+                |node, step| walk_element(&walker, node, step),
+            )?;
             let sel = unsafe {
                 item_el
                     .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             }
             .map_err(|_| {
-                selection_error(
+                selection_child_error(
                     "intrusive_fallback_required",
                     "Matched UIA child item does not expose SelectionItemPattern.",
-                    "container-exact-name",
-                    search_scope.as_str(),
                 )
             })?;
+            // The item may have changed while its remaining peers were being inspected.
+            let mut budget = TraversalBudget { deadline, now: Instant::now, crossed_by: None };
+            let still_matches = query.matches(&item_el, &mut budget)?;
+            if Instant::now() >= deadline {
+                return Err(selection_child_error("timeout", "UIA item confirmation exceeded the search budget."));
+            }
+            if !still_matches {
+                return Err(selection_child_error("stale_target", "UIA item name changed during the search."));
+            }
             (sel, "container-exact-name", search_scope.as_str())
         };
 
@@ -2285,29 +2331,16 @@ mod imp {
             for finished in [49, 50, 60] {
                 let now = std::cell::Cell::new(at(45));
                 let result = find_selection_child(
-                    deadline,
-                    "A",
+                    0, deadline,
                     || now.get(),
-                    |cutoff| {
-                        let budget = TraversalBudget {
-                            deadline: cutoff,
-                            now: || now.get(),
-                            crossed_by: None,
-                        };
-                        Ok(walk_breadth_first(
-                            0,
-                            UiaSearchScope::Descendants,
-                            0,
-                            budget,
-                            |node, _| {
-                                now.set(at(finished));
-                                Ok(*node == 1)
-                            },
-                            |node, step| match (*node, step) {
-                                (0, WalkStep::FirstChild) => Ok(Some(1)),
-                                _ => panic!("unexpected child navigation"),
-                            },
-                        ))
+                    |node, _| {
+                        now.set(at(finished));
+                        Ok(*node == 1)
+                    },
+                    |node, step| match (*node, step) {
+                        (0, WalkStep::FirstChild) => Ok(Some(1)),
+                        (1, _) if finished < 50 => Ok(None),
+                        _ => panic!("unexpected child navigation"),
                     },
                 );
                 if finished < 50 {
@@ -2326,11 +2359,11 @@ mod imp {
         fn selection_child_search_skips_setup_when_container_consumed_the_budget() {
             let deadline = Instant::now();
             for now in [deadline, deadline + Duration::from_millis(1)] {
-                let error = find_selection_child::<()>(
-                    deadline,
-                    "A",
+                let error = find_selection_child(
+                    (), deadline,
                     || now,
-                    |_| panic!("started child search after deadline"),
+                    |_, _| panic!("read child after deadline"),
+                    |_, _| panic!("started child search after deadline"),
                 )
                 .unwrap_err();
                 assert_eq!(error.code, "timeout");
@@ -2343,20 +2376,79 @@ mod imp {
         }
 
         #[test]
+        fn selection_child_rejects_duplicates_before_dispatch_and_keeps_expansion_receipts() {
+            let now = Instant::now();
+            for expanded in [false, true] {
+                let error = observe_action(&JsonObject::new(), "uia-semantic", "uia_selection_readback", |dispatch| {
+                    if expanded {
+                        dispatch.call("ExpandCollapsePattern.Expand", true, || Ok(()))?;
+                    }
+                    find_selection_child(
+                        0, now + Duration::from_millis(50), || now,
+                        |node, _| Ok(*node == 1 || *node == 3),
+                        |node, step| match (*node, step) {
+                            (0, WalkStep::FirstChild) => Ok(Some(1)),
+                            (1, WalkStep::NextSibling) => Ok(Some(2)),
+                            (2, WalkStep::FirstChild) => Ok(Some(3)),
+                            (3, _) => panic!("continued after the second match"),
+                            _ => Ok(None),
+                        },
+                    )?;
+                    panic!("selected an ambiguous child")
+                }).unwrap_err();
+                assert_eq!(error.code, "ambiguous_target");
+                assert_eq!(error.payload["visitedNodes"], 4);
+                assert_eq!(error.payload["dispatchPrimitiveAttempts"], usize::from(expanded));
+                assert_eq!(error.payload["dispatched"], json!((!expanded).then_some(false)));
+                assert_eq!(error.payload["partialDispatchPossible"], expanded);
+            }
+        }
+
+        #[test]
+        fn selection_child_never_uses_a_candidate_from_an_incomplete_search() {
+            for reason in ["timeout", "read_error", "depth_limit", "node_limit"] {
+                let start = Instant::now();
+                let now = std::cell::Cell::new(start);
+                let deadline = start + Duration::from_millis(50);
+                let error = find_selection_child(
+                    0usize, deadline, || now.get(),
+                    |node, _| Ok(*node == 1),
+                    |node, step| match (*node, step, reason) {
+                        (0, WalkStep::FirstChild, _) => Ok(Some(1)),
+                        (1, WalkStep::NextSibling, "timeout") => { now.set(deadline); Ok(None) }
+                        (1, WalkStep::NextSibling, "read_error") => Err(ProviderError::unavailable("lost sibling")),
+                        (_, WalkStep::FirstChild, "depth_limit") | (_, WalkStep::NextSibling, "node_limit") => Ok(Some(*node + 1)),
+                        _ => Ok(None),
+                    },
+                ).unwrap_err();
+                assert_eq!(error.code, if reason == "timeout" { "timeout" } else { "provider_unavailable" });
+                assert_eq!(error.payload["searchComplete"], false);
+                if reason == "read_error" {
+                    assert_eq!(error.payload["providerReadError"]["message"], "lost sibling");
+                } else {
+                    assert_eq!(error.payload["truncationReason"], reason);
+                }
+            }
+        }
+
+        #[test]
         fn selection_names_are_exact_while_general_find_retains_substring_matching() {
             let source = json!({"name":"Item 02"});
-            let mut query = UiaQuery::from_object(source.as_object().unwrap()).unwrap();
+            let query = UiaQuery::from_object(source.as_object().unwrap()).unwrap();
             assert!(query.matches_name("Item 02 suffix"));
             assert!(query.matches_name("prefix ITEM 02"));
-            query.exact_name = true;
+            for name in ["", "  ", "　"] {
+                assert!(matches!(UiaQuery::selection_item(name), Err(err) if err.code == "validation_failed"));
+            }
+            let query = UiaQuery::selection_item("Item 02").unwrap();
             assert!(query.matches_name("Item 02"));
             assert!(!query.matches_name("Item 02 suffix"));
             assert!(!query.matches_name("prefix Item 02"));
             assert!(!query.matches_name("item 02"));
-            query.name = Some(" Item 02 ");
+            let query = UiaQuery::selection_item(" Item 02 ").unwrap();
             assert!(query.matches_name(" Item 02 "));
             assert!(!query.matches_name("Item 02"));
-            query.name = Some("選択 中文");
+            let query = UiaQuery::selection_item("選択 中文").unwrap();
             assert!(query.matches_name("選択 中文"));
             assert!(!query.matches_name("選択 中文 suffix"));
         }
