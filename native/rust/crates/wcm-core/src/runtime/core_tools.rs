@@ -17,8 +17,8 @@ use crate::types::{JsonObject, ToolDefinition};
 use super::{ObservationSession, Runtime, SessionStoreFailure};
 
 const NATIVE_CLEANUP_CAPACITY_NEXT_ACTION: &str = concat!(
-    "Stop an existing UIA observation, or retry observe.stop for a pending sessionId, ",
-    "then retry observe.start after native cleanup completes.",
+    "Stop an active UIA observation by its sessionId, or retry observe.stop for a known pending sessionId. ",
+    "If no sessionId is available, wait until native cleanup releases a capacity slot; an in-flight start completing may retain its slot.",
 );
 
 fn add_native_cleanup_capacity_limit(payload: &mut JsonObject) {
@@ -510,30 +510,54 @@ impl Runtime {
             );
         }
         let mut cleanup_reservation = if include_uia_events {
-            let Some(reservation) = self.reserve_observation_cleanup() else {
-                let mut error = crate::providers::ProviderError::unavailable(
-                    "Native UIA cleanup retry capacity is exhausted.",
-                );
-                error.payload.insert(
-                    "degradedReason".to_string(),
-                    json!("native_cleanup_retry_capacity_exhausted"),
-                );
-                add_native_cleanup_capacity_limit(&mut error.payload);
-                error.payload.insert("sessionStored".to_string(), json!(false));
-                error.payload.insert(
-                    "nativeUiaSubscriptionAttempted".to_string(),
-                    json!(false),
-                );
-                error.payload.insert("dispatched".to_string(), json!(false));
-                error.payload.insert("verified".to_string(), json!(false));
-                return self.windows_provider_failure(
-                    tool,
-                    started_at,
-                    &error,
-                    NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
-                );
-            };
-            Some(reservation)
+            match self.reserve_observation_cleanup() {
+                Ok(Some(reservation)) => Some(reservation),
+                Ok(None) => {
+                    let mut error = crate::providers::ProviderError::unavailable(
+                        "Native UIA cleanup retry capacity is exhausted.",
+                    );
+                    error.payload.insert(
+                        "degradedReason".to_string(),
+                        json!("native_cleanup_retry_capacity_exhausted"),
+                    );
+                    add_native_cleanup_capacity_limit(&mut error.payload);
+                    error.payload.insert("sessionStored".to_string(), json!(false));
+                    error.payload.insert(
+                        "nativeUiaSubscriptionAttempted".to_string(),
+                        json!(false),
+                    );
+                    error.payload.insert("dispatched".to_string(), json!(false));
+                    error.payload.insert("verified".to_string(), json!(false));
+                    return self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &error,
+                        NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+                    );
+                }
+                Err(super::NativeCleanupReservationError::StateUnavailable) => {
+                    let mut error = crate::providers::ProviderError::unavailable(
+                        "Observation session storage is unavailable.",
+                    );
+                    error.payload.insert(
+                        "degradedReason".to_string(),
+                        json!("observation_storage_unavailable"),
+                    );
+                    error.payload.insert("sessionStored".to_string(), json!(false));
+                    error.payload.insert(
+                        "nativeUiaSubscriptionAttempted".to_string(),
+                        json!(false),
+                    );
+                    error.payload.insert("dispatched".to_string(), json!(false));
+                    error.payload.insert("verified".to_string(), json!(false));
+                    return self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &error,
+                        "Restart the runtime before retrying observe.start; this runtime cannot access observation storage.",
+                    );
+                }
+            }
         } else {
             None
         };
@@ -4014,7 +4038,7 @@ mod tests {
         let mut expired = session();
         expired.expires_at = 0;
         expired.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
-        let mut reservation = runtime.reserve_observation_cleanup().unwrap();
+        let mut reservation = runtime.reserve_observation_cleanup().unwrap().unwrap();
         let rejected = runtime.store_session_with_reservation(expired, Some(&mut reservation)).unwrap_err();
         let failed = runtime.observation_store_failure(
             &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(), rejected,
@@ -4173,7 +4197,7 @@ mod tests {
                 uia_events::NativeSubscription::test_only_lease(),
             ));
         }
-        assert!(runtime.reserve_observation_cleanup().is_none());
+        assert!(runtime.reserve_observation_cleanup().unwrap().is_none());
         assert_eq!(
             runtime.state.read().unwrap().pending_native_cleanup.len(),
             crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
@@ -4287,6 +4311,43 @@ mod tests {
         assert_eq!(stopped["ok"], true, "{stopped:?}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn reserved_native_cleanup_capacity_gives_recovery_without_a_session_id() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let _reservations: Vec<_> = (0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS)
+            .map(|_| {
+                runtime
+                    .reserve_observation_cleanup()
+                    .expect("runtime storage is available")
+                    .expect("each in-flight reservation holds one capacity slot")
+            })
+            .collect();
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:new",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(
+            rejected["evidence"]["degradedReason"],
+            "native_cleanup_retry_capacity_exhausted",
+        );
+        assert!(rejected["evidence"].get("sessionId").is_none());
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("wait until native cleanup releases a capacity slot"));
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("an in-flight start completing may retain its slot"));
+    }
+
     #[test]
     fn unavailable_session_storage_must_not_report_a_created_session() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
@@ -4304,6 +4365,41 @@ mod tests {
         assert_eq!(stopped["ok"], false);
         assert_eq!(stopped["error"]["code"], "provider_unavailable");
         assert_eq!(stopped["evidence"]["releasedBuffers"], false);
+    }
+
+    #[test]
+    fn poisoned_storage_for_native_start_is_not_reported_as_capacity_exhaustion() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = runtime.state.write().unwrap();
+            assert_ne!(0, 0, "controlled storage poison");
+        }));
+
+        let failed = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:test",
+            }),
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(
+            failed["evidence"]["degradedReason"],
+            "observation_storage_unavailable",
+        );
+        assert_eq!(failed["evidence"]["sessionStored"], false);
+        assert_eq!(failed["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(failed["evidence"]["dispatched"], false);
+        assert_eq!(failed["evidence"]["verified"], false);
+        assert!(failed["evidence"].get("sessionId").is_none());
+        assert!(failed["evidence"].get("nativeCleanupLeaseLimit").is_none());
+        assert!(failed["evidence"].get("pendingNativeCleanupLimit").is_none());
+        assert!(failed["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("Restart the runtime before retrying observe.start"));
     }
 
     #[cfg(windows)]
@@ -4733,6 +4829,7 @@ mod tests {
 
     fn store_native_session(runtime: &Runtime, observed: ObservationSession) {
         let mut reservation = runtime.reserve_observation_cleanup()
+            .expect("test runtime storage is available")
             .expect("test native session reserves cleanup capacity");
         runtime.store_session_with_reservation(observed, Some(&mut reservation)).unwrap();
     }

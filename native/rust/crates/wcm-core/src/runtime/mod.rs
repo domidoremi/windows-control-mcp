@@ -212,6 +212,11 @@ pub(super) struct NativeCleanupReservation<'a> {
     held: bool,
 }
 
+#[derive(Debug)]
+pub(super) enum NativeCleanupReservationError {
+    StateUnavailable,
+}
+
 impl NativeCleanupReservation<'_> {
     fn consume_locked(&mut self, state: &mut RuntimeState) -> bool {
         if !self.held || state.reserved_native_cleanup == 0 {
@@ -270,12 +275,20 @@ impl Runtime {
     // Count active leases and pending retries against one bound. Moving an
     // active lease to pending cleanup keeps the count unchanged; a reservation
     // protects the slot while native subscription work runs outside this lock.
-    pub(super) fn reserve_observation_cleanup(&self) -> Option<NativeCleanupReservation<'_>> {
-        let mut state = self.state.write().ok()?;
+    pub(super) fn reserve_observation_cleanup(
+        &self,
+    ) -> Result<Option<NativeCleanupReservation<'_>>, NativeCleanupReservationError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| NativeCleanupReservationError::StateUnavailable)?;
         if !state.reserve_native_cleanup() {
-            return None;
+            return Ok(None);
         }
-        Some(NativeCleanupReservation { runtime: self, held: true })
+        Ok(Some(NativeCleanupReservation {
+            runtime: self,
+            held: true,
+        }))
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
@@ -1261,7 +1274,7 @@ mod tests {
 
     #[cfg(windows)]
     fn store_native_session(runtime: &Runtime, session: ObservationSession) {
-        let mut reservation = runtime.reserve_observation_cleanup().unwrap();
+        let mut reservation = runtime.reserve_observation_cleanup().unwrap().unwrap();
         runtime.store_session_with_reservation(session, Some(&mut reservation)).unwrap();
     }
 
@@ -1289,7 +1302,7 @@ mod tests {
             std::thread::spawn(move || {
                 start.wait();
                 let reservation = runtime.reserve_observation_cleanup();
-                tx.send(reservation.is_some()).unwrap();
+                tx.send(reservation.as_ref().is_ok_and(Option::is_some)).unwrap();
                 attempted.wait();
                 release.wait();
                 drop(reservation);
@@ -1310,10 +1323,10 @@ mod tests {
         assert_eq!(in_use, MAX_PENDING_NATIVE_CLEANUPS);
         assert_eq!(runtime.state.read().unwrap().reserved_native_cleanup, 0);
 
-        let dropped = runtime.reserve_observation_cleanup().unwrap();
+        let dropped = runtime.reserve_observation_cleanup().unwrap().unwrap();
         drop(dropped);
         assert_eq!(runtime.state.read().unwrap().reserved_native_cleanup, 0);
-        let mut converted = runtime.reserve_observation_cleanup().unwrap();
+        let mut converted = runtime.reserve_observation_cleanup().unwrap().unwrap();
         assert!(converted.retain(
             "reserved-cleanup", 0,
             crate::providers::uia_events::NativeSubscription::test_only_lease(),
