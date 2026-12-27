@@ -477,7 +477,16 @@ impl Runtime {
                 false,
             );
         };
-        match clipboard::clipboard_set(text) {
+        self.clipboard_write_result(tool, started_at, clipboard::clipboard_set(text))
+    }
+
+    fn clipboard_write_result(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        result: Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        match result {
             Ok(payload) => {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("windows-rust"));
@@ -488,12 +497,29 @@ impl Runtime {
                 ev.insert("nativeHostRoute".to_string(), json!(true));
                 success(tool, started_at, payload, ev)
             }
-            Err(err) => self.windows_provider_failure(
-                tool,
-                started_at,
-                &err,
-                "Verify clipboard access on Windows and retry.",
-            ),
+            Err(err) => {
+                let clipboard_emptied =
+                    err.payload.get("clipboardEmptied").and_then(Value::as_bool) == Some(true);
+                let next_action = if clipboard_emptied {
+                    "Do not automatically retry. Check the current clipboard; the previous contents cannot be restored by this call."
+                } else {
+                    "Verify clipboard access on Windows and retry."
+                };
+                let mut result =
+                    self.windows_provider_failure(tool, started_at, &err, next_action);
+                if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+                    evidence.insert("clipboardEmptied".to_string(), json!(clipboard_emptied));
+                    evidence.insert("wroteText".to_string(), json!(false));
+                    evidence.insert("dispatched".to_string(), json!(clipboard_emptied));
+                    evidence.insert("verified".to_string(), json!(false));
+                }
+                if clipboard_emptied
+                    && let Some(error) = result.get_mut("error").and_then(Value::as_object_mut)
+                {
+                    error.insert("recoverable".to_string(), json!(false));
+                }
+                result
+            }
         }
     }
 
@@ -1897,6 +1923,35 @@ mod tests {
             }
             let preflight_blocked = pointer_rt.run_tool(tool_name, &json!({ "x": 10.0, "y": -20.0 }));
             assert_eq!(preflight_blocked["error"]["code"], json!("intrusive_ack_required"));
+        }
+    }
+
+    #[test]
+    fn clipboard_write_receipts_distinguish_unmodified_and_emptied_on_failure() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("clipboard.set").unwrap();
+        for emptied in [true, false] {
+            let mut error = ProviderError::unavailable("controlled clipboard failure");
+            if emptied {
+                error.payload.insert("clipboardEmptied".into(), json!(true));
+            }
+            let raw = runtime.clipboard_write_result(&tool, now_ms(), Err(error));
+            let result = crate::apply_evidence_level(raw, None, None);
+
+            assert_eq!(result["ok"], json!(false));
+            assert_eq!(result["error"]["recoverable"], json!(!emptied));
+            assert_eq!(result["evidence"]["clipboardEmptied"], json!(emptied));
+            assert_eq!(result["evidence"]["dispatched"], json!(emptied));
+            assert_eq!(result["evidence"]["wroteText"], json!(false));
+            assert_eq!(result["evidence"]["verified"], json!(false));
+            if emptied {
+                assert!(
+                    result["error"]["nextAction"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Do not automatically retry")
+                );
+            }
         }
     }
 

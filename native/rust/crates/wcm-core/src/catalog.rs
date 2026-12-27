@@ -753,7 +753,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.set",
             title: "Write Clipboard",
-            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled.",
+            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled. The replacement is prepared before clearing existing text. If setting new text fails after the clear, evidence includes clipboardEmptied=true and the call is non-recoverable; inspect the clipboard before any manual retry.",
             capability: "clipboard.write",
             provider: "windows-rust",
             risk: ToolRisk::Optional,
