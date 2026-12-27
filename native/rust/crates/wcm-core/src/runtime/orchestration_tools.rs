@@ -101,6 +101,34 @@ impl Runtime {
                         ev, false,
                     );
                 }
+                if let Some(CachedPlan::FailedWorkflow { prior_failure, .. }) = cached {
+                    let side_effect_observed = prior_failure
+                        .get("sideEffectObserved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    ev.insert(
+                        "degradedReason".into(),
+                        json!(if side_effect_observed {
+                            "prior_workflow_side_effect"
+                        } else {
+                            "prior_non_recoverable_failure"
+                        }),
+                    );
+                    if let Some(id) = prior_failure.get("auditId") {
+                        ev.insert("sourceAuditId".into(), id.clone());
+                    }
+                    ev.insert("priorFailure".into(), Value::Object(prior_failure.clone()));
+                    return failure(
+                        tool, started_at, "observation_cancelled",
+                        if side_effect_observed {
+                            "The previous workflow recorded a side effect before failing. No steps were repeated."
+                        } else {
+                            "The previous workflow failed with a non-recoverable result. No steps were repeated."
+                        },
+                        "Inspect evidence.priorFailure before using a new key or starting a recovery workflow.",
+                        ev, false,
+                    );
+                }
                 if let Some(CachedPlan::Completed(record)) = cached {
                     let mut data = record.data.clone();
                     data.insert("replayed".to_string(), json!(true));
@@ -978,9 +1006,11 @@ impl Runtime {
         let mut admin_request_ids = JsonObject::new();
         let mut observation_session_ids = JsonObject::new();
         let mut exec_dispatched = false;
+        let mut side_effect_observed = false;
         for (idx, step) in steps.into_iter().enumerate() {
             let step_res = self.run_tool(&step.tool, &Value::Object(step.arguments));
             let ok = step_res.get("ok") == Some(&json!(true));
+            side_effect_observed |= workflow_step_may_have_side_effect(&step.tool, &step_res);
             if step.tool == "exec.run" && step_res["evidence"]["dispatched"] == true {
                 exec_dispatched = true;
             }
@@ -1005,8 +1035,12 @@ impl Runtime {
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("internal_error");
-                let recoverable = !exec_dispatched
+                let recoverable = !side_effect_observed
                     && step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
+                // A non-recoverable provider or validation error can still be retried when
+                // it proves that no action was dispatched. Only retain the key when the
+                // receipts show an effect (or an indeterminate attempt) that a replay could duplicate.
+                let should_cache_failure = side_effect_observed;
                 let audit_id = record_audit("failure", &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -1022,21 +1056,33 @@ impl Runtime {
                 if !observation_session_ids.is_empty() {
                     ev.insert("observationSessionIds".to_string(), Value::Object(observation_session_ids));
                 }
-                if exec_dispatched && !idempotency_key.is_empty() {
-                    // Keep a bounded refusal, not a success replay or a copy of the step output.
-                    // The workflow reservation is held until after this record is installed.
+                if should_cache_failure && !idempotency_key.is_empty() {
+                    // Cache only a bounded refusal, not a success replay or a copy of step output.
+                    // The workflow reservation is held until after the record is installed.
                     let mut prior_failure = JsonObject::new();
                     prior_failure.insert("errorCode".into(), json!(code));
-                    prior_failure.insert("execDispatched".into(), json!(true));
+                    prior_failure.insert("sideEffectObserved".into(), json!(side_effect_observed));
+                    if exec_dispatched {
+                        prior_failure.insert("execDispatched".into(), json!(true));
+                    }
                     for field in ["failedStep", "failedStepIndex", "auditId", "auditRecorded",
                                   "adminRequestIds", "observationSessionIds"] {
                         if let Some(value) = ev.get(field) {
                             prior_failure.insert(field.into(), value.clone());
                         }
                     }
+                    ev.insert("idempotencyKeyConsumed".into(), json!(true));
+                    let cached = if exec_dispatched {
+                        CachedPlan::FailedAfterExec { plan_id: plan_id.to_string(), prior_failure }
+                    } else {
+                        CachedPlan::FailedWorkflow {
+                            plan_id: plan_id.to_string(),
+                            prior_failure,
+                        }
+                    };
                     self.remember_plan(
                         format!("{}{idempotency_key}", super::WORKFLOW_RUN_REPLAY_PREFIX),
-                        CachedPlan::FailedAfterExec { plan_id: plan_id.to_string(), prior_failure },
+                        cached,
                     );
                 }
                 return failure(
@@ -1091,6 +1137,109 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
     receipt.insert("tool".to_string(), json!(tool));
     receipt.insert("result".to_string(), Value::Object(result));
     Value::Object(receipt)
+}
+
+fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> bool {
+    if result.get("ok") == Some(&Value::Bool(true))
+        && matches!(
+            tool_name,
+            "observe.start"
+                | "observe.stop"
+                | "clipboard.set"
+                | "window.focus"
+                | "window.restore"
+                | "action.click"
+                | "action.scroll"
+                | "action.interact"
+                | "action.setValue"
+                | "action.select"
+                | "input.type"
+                | "input.key"
+                | "pointer.move"
+                | "pointer.click"
+                | "exec.run"
+                | "admin.request"
+        )
+    {
+        return true;
+    }
+    if tool_name == "window.isolation"
+        && result.get("ok") == Some(&Value::Bool(true))
+        && result
+            .get("data")
+            .and_then(|data| data.get("action"))
+            .and_then(Value::as_str)
+            == Some("move_to_desktop")
+    {
+        return true;
+    }
+
+    if !matches!(
+        tool_name,
+        "automation.step"
+            | "observe.start"
+            | "observe.stop"
+            | "clipboard.set"
+            | "window.focus"
+            | "window.restore"
+            | "window.isolation"
+            | "action.click"
+            | "action.scroll"
+            | "action.interact"
+            | "action.setValue"
+            | "action.select"
+            | "input.type"
+            | "input.key"
+            | "pointer.move"
+            | "pointer.click"
+            | "screenshot.capture"
+            | "exec.run"
+            | "admin.request"
+            | "maa.run"
+    ) {
+        return false;
+    }
+
+    result.values().any(workflow_receipt_may_have_side_effect)
+}
+
+fn workflow_receipt_may_have_side_effect(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(field, value)| {
+            let indicates_effect = match field.as_str() {
+                "dispatched"
+                | "systemInputDispatched"
+                | "requestCreated"
+                | "clipboardEmptied"
+                | "wroteText"
+                | "pointerMoved"
+                | "pointerClicked"
+                | "keyboardInput"
+                | "foregroundChanged"
+                | "restoreApplied"
+                | "desktopChanged"
+                | "moved"
+                | "processSpawnAttempted"
+                | "requestSubmitted"
+                | "requestExecutionStarted"
+                | "pipelineExecuted"
+                | "minimizedWakeAttempted"
+                | "wokeFromMinimized"
+                | "windowStateChanged"
+                | "domFocusCallAttempted" => value == &Value::Bool(true),
+                "dispatchPrimitiveAttempts"
+                | "cleanupPrimitiveAttempts"
+                | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
+                "requestId" | "sessionId" => {
+                    value.as_str().is_some_and(|id| !id.trim().is_empty())
+                }
+                _ => false,
+            };
+            indicates_effect || workflow_receipt_may_have_side_effect(value)
+        }),
+        Value::Array(values) => values.iter().any(workflow_receipt_may_have_side_effect),
+        _ => false,
+    }
 }
 
 fn workflow_run_evidence(plan_id: &str, step_receipts: JsonObject) -> JsonObject {
@@ -1248,6 +1397,139 @@ mod tests {
             assert!(replay["evidence"].get(field).is_none());
         }
         assert_eq!(runtime.state.read().unwrap().targets.len(), 2);
+    }
+
+    #[test]
+    fn partial_workflow_failure_blocks_replay_after_publishing_admin_request() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".wcm-workflow-partial-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let args = json!({
+            "idempotencyKey": "workflow-partial-admin",
+            "steps": [
+                {"tool": "admin.request", "arguments": {"action": "fixture", "reason": "fixture"}},
+                {"tool": "admin.request", "arguments": {"action": ""}}
+            ]
+        });
+
+        let first = runtime.run_tool("workflow.run", &args);
+        let count_after_first = std::fs::read_dir(dir.join("admin-requests")).unwrap().count();
+        let first_request_id = first["evidence"]["adminRequestIds"]["0"].clone();
+        let retry = runtime.run_tool("workflow.run", &args);
+        let mut changed_plan = args.clone();
+        changed_plan["recoveryPatches"] = json!([
+            {"stepIndex": 1, "arguments": {"action": "recovered"}}
+        ]);
+        let changed_plan_retry = runtime.run_tool("workflow.run", &changed_plan);
+        let count_after_retries = std::fs::read_dir(dir.join("admin-requests")).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(count_after_first, 1, "workflow result: {first:?}");
+        assert_eq!(count_after_retries, 1, "retry must not publish another request");
+        assert_eq!(first["ok"], false);
+        assert_eq!(first["evidence"]["failedStepIndex"], 1);
+        assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+        assert_eq!(first["error"]["recoverable"], false);
+        assert_eq!(retry["ok"], false);
+        assert_eq!(retry["error"]["code"], "observation_cancelled");
+        assert_eq!(retry["error"]["recoverable"], false);
+        assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+        assert_eq!(retry["evidence"]["stepsRun"], 0);
+        assert_eq!(retry["evidence"]["priorFailure"]["failedStepIndex"], 1);
+        assert_eq!(retry["evidence"]["priorFailure"]["adminRequestIds"]["0"], first_request_id);
+        assert_eq!(changed_plan_retry["error"]["code"], "validation_failed");
+        assert_eq!(changed_plan_retry["evidence"]["inputPath"], "$.idempotencyKey");
+    }
+
+    #[test]
+    fn workflow_side_effect_detection_covers_nested_and_secondary_receipts() {
+        let has_effect = |tool: &str, result: Value| {
+            workflow_step_may_have_side_effect(tool, result.as_object().unwrap())
+        };
+
+        assert!(has_effect(
+            "clipboard.set",
+            json!({"ok": true, "evidence": {"wroteText": true}})
+        ));
+        assert!(has_effect(
+            "action.click",
+            json!({"ok": true, "data": {"dispatched": true}})
+        ));
+        assert!(has_effect(
+            "action.select",
+            json!({"ok": false, "data": {"dispatchPrimitiveAttempts": 2}})
+        ));
+        assert!(has_effect(
+            "automation.step",
+            json!({"ok": false, "evidence": {"actionResult": {"evidence": {"dispatched": true}}}})
+        ));
+        assert!(has_effect(
+            "observe.start",
+            json!({"ok": true, "data": {"sessionId": "session-1"}})
+        ));
+        assert!(has_effect(
+            "window.isolation",
+            json!({"ok": true, "data": {"action": "move_to_desktop"}})
+        ));
+        assert!(!has_effect(
+            "window.isolation",
+            json!({"ok": true, "data": {"action": "inspect"}})
+        ));
+        assert!(!has_effect(
+            "health",
+            json!({"ok": true, "data": {"previous": {"dispatched": true}}})
+        ));
+        assert!(!has_effect(
+            "action.click",
+            json!({"ok": false, "evidence": {"dispatched": false, "dispatchPrimitiveAttempts": 0}})
+        ));
+        assert!(!has_effect(
+            "maa.run",
+            json!({"ok": true, "evidence": {"simulated": true, "pipelineExecuted": false, "dispatched": false, "verified": false}})
+        ));
+        assert!(has_effect(
+            "maa.run",
+            json!({"ok": true, "evidence": {"pipelineExecuted": true}})
+        ));
+    }
+
+    #[test]
+    fn simulated_maa_success_does_not_consume_workflow_idempotency_key() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".wcm-workflow-maa-mock-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_MAA_MODE".into(), "mock".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let args = json!({
+            "idempotencyKey": "maa-simulated",
+            "steps": [
+                {"tool": "maa.run", "arguments": {
+                    "pipeline": {"check": {"action": "DoNothing"}},
+                    "dryRun": false, "execute": true
+                }},
+                {"tool": "admin.request", "arguments": {"action": "", "reason": "fixture"}}
+            ]
+        });
+
+        let first = runtime.run_tool("workflow.run", &args);
+        let retry = runtime.run_tool("workflow.run", &args);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for result in [first, retry] {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["stepsRun"], 2);
+            assert!(result["evidence"].get("idempotencyKeyConsumed").is_none());
+        }
     }
 
     #[test]

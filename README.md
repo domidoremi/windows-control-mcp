@@ -11,6 +11,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 - Native execution requires Windows 10 or 11; virtual desktop placement uses Windows 11 APIs.
 - `maa.run` scans pipelines by default. Native pipeline execution returns `provider_unavailable`; mock execution reports `simulated=true`. Neither a scan nor a simulation dispatches actions (`pipelineExecuted=false`).
 - `exec.run` succeeds only on exit code 0 without a timeout. Nonzero exit (`process_failed`) and timeout (`timeout`) stop the workflow. Once a process starts, a failure in that or any later step blocks reruns with the same `idempotencyKey` while cached in this runtime. Restart or eviction removes this protection. Check prior effects before retrying.
+- `workflow.run` records a bounded refusal after a prior step has produced a side effect or an indeterminate dispatch attempt. The same `idempotencyKey` is not replayed while that record remains cached; inspect `evidence.priorFailure` before starting recovery with a new key.
 - Covered-window capture, semantic actions and compatible background messages require validation for each application, version and action. Unsupported semantic actions stop before dispatch and do not fall back to window messages or system input.
 - Arbitrary applications and foreground-equivalent interaction while a window remains minimized are not guaranteed.
 
