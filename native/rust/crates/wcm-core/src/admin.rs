@@ -128,11 +128,32 @@ mod tests {
     use super::*;
     use crate::{Runtime, apply_evidence_level};
 
+    struct TestAdminDirectory(std::path::PathBuf);
+
+    impl TestAdminDirectory {
+        fn new() -> Self {
+            let path = std::env::current_dir()
+                .expect("test cwd")
+                .join(format!(".tmp-wcm-rust-test-admin-{}", trace_id()));
+            fs::create_dir(&path).expect("create test admin directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestAdminDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn publication_preserves_existing_and_in_progress_requests() {
-        let dir = std::env::temp_dir().join(format!("wcm-admin-{}", trace_id()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("request.json");
+        let dir = TestAdminDirectory::new();
+        let path = dir.path().join("request.json");
         let pending = path.with_extension("tmp");
         fs::write(&pending, b"writing").unwrap();
         assert_eq!(publish_request(&path, b"other").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
@@ -143,29 +164,30 @@ mod tests {
         assert_eq!(publish_request(&path, b"second").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert!(!pending.exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn request_and_audit_failures_have_distinct_receipts() {
-        let dir = std::env::temp_dir().join(format!("wcm-admin-{}", trace_id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = TestAdminDirectory::new();
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
-        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.path().display().to_string(),
+        );
         let runtime = Runtime::new(env);
         let args = json!({
             "action": "restart-service", "reason": "fixture", "acknowledgeIntrusive": true
         });
-        let requests = dir.join("admin-requests");
+        let requests = dir.path().join("admin-requests");
         fs::write(&requests, b"occupied").unwrap();
         let failed = runtime.run_tool("admin.request", &args);
         assert_eq!(failed["ok"], false);
         assert_eq!(failed["evidence"]["requestCreated"], false);
         assert_eq!(failed["evidence"]["elevated"], false);
-        assert!(!dir.join("audit.jsonl").exists());
+        assert!(!dir.path().join("audit.jsonl").exists());
         fs::remove_file(&requests).unwrap();
-        fs::create_dir(dir.join("audit.jsonl")).unwrap();
+        fs::create_dir(dir.path().join("audit.jsonl")).unwrap();
         let created = runtime.run_tool("admin.request", &args);
         assert_eq!(created["ok"], true);
         assert_eq!(created["evidence"]["requestCreated"], true);
@@ -173,15 +195,17 @@ mod tests {
         assert_eq!(created["evidence"]["auditRecorded"], false);
         assert!(created["evidence"].get("auditId").is_none());
         assert_eq!(fs::read_dir(requests).unwrap().count(), 1);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn pending_request_keeps_declared_impact_out_of_audit_and_links_workflow_receipt() {
-        let dir = std::env::temp_dir().join(format!("wcm-admin-{}", trace_id()));
+        let dir = TestAdminDirectory::new();
         let mut env = RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
-        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.path().display().to_string(),
+        );
         let runtime = Runtime::new(env.clone());
         let impacts = json!(["serviceInterruption", "未保存的内容"]);
         let args = json!({
@@ -201,11 +225,12 @@ mod tests {
             "audit.query",
             &json!({"idempotencyKey": "pending-request", "includeSummary": true}),
         );
-        let files: Vec<_> = fs::read_dir(dir.join("admin-requests")).unwrap()
-            .map(|entry| entry.unwrap().path()).collect();
+        let files: Vec<_> = fs::read_dir(dir.path().join("admin-requests"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
         let request: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
-        let audit = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
+        let audit = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
 
         assert_eq!(files.len(), 1);
         assert_eq!(request["expectedImpact"], impacts);
@@ -236,14 +261,16 @@ mod tests {
     #[test]
     fn failed_workflow_retains_only_published_request_ids_even_when_audit_is_unavailable() {
         for writable in [true, false] {
-            let dir = std::env::temp_dir().join(format!("wcm-admin-{}", trace_id()));
-            fs::create_dir(&dir).unwrap();
+            let dir = TestAdminDirectory::new();
             if !writable {
-                fs::create_dir(dir.join("audit.jsonl")).unwrap();
+                fs::create_dir(dir.path().join("audit.jsonl")).unwrap();
             }
             let mut env = RuntimeEnv::new();
             env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
-            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+            env.insert(
+                "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+                dir.path().display().to_string(),
+            );
             env.insert("WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".into(), "1".into());
             let request = json!({"tool": "admin.request", "arguments": {"action": "fixture"}});
             let result = Runtime::new(env.clone()).run_tool("workflow.run", &json!({
@@ -260,8 +287,9 @@ mod tests {
             let mut with_summary = query;
             with_summary["includeSummary"] = json!(true);
             let recovered = runtime.run_tool("audit.query", &with_summary);
-            let files = fs::read_dir(dir.join("admin-requests")).unwrap().count();
-            fs::remove_dir_all(dir).unwrap();
+            let files = fs::read_dir(dir.path().join("admin-requests"))
+                .unwrap()
+                .count();
 
             assert_eq!(files, 2);
             let summary = apply_evidence_level(result, None, None);
