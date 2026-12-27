@@ -725,7 +725,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "controlType": { "type": "string" }, "className": { "type": "string" },
                     "runtimeIdHash": { "type": "string" }
                 }, "additionalProperties": false },
-                "text": { "type": "string" },
+                "text": { "type": "string", "description": "For select on a UIA container, supply a non-blank exact name matching one selectable descendant. Duplicate names return ambiguous_target. Direct selection acts on the target itself." },
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
                 "units": { "type": "integer", "minimum": 1, "maximum": 20, "default": 3, "description": "Planned UIA small scroll steps. See interactionPlan in the receipt and lastOperation. dispatchPrimitiveAcknowledgements counts acknowledged calls. scrollDirectionVerified covers only the observed direction after all steps and the window identity check." },
                 "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 1000 },
@@ -1045,7 +1045,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "action.select",
             title: "Select",
-            description: "Optional UIA/DOM select action, hidden by default. UIA direct mode selects the target itself. DOM requires an enabled native single-select and one enabled option with a unique exact value. selectionChangeObserved compares the same item's selected state before and after dispatch. selectionVerified requires acknowledgement and itemSelectedAfter=true. Retains partial expansion and session observations.",
+            description: "Optional UIA/DOM select action, hidden by default. UIA direct mode selects the target itself. UIA containers require a non-blank exact name and a complete search with one selectable descendant matching it. For ambiguous_target, resolve the intended item directly. DOM requires an enabled native single-select and one enabled option with a unique exact value. selectionChangeObserved compares the same item's selected state before and after dispatch. selectionVerified requires acknowledgement and itemSelectedAfter=true. Retains partial expansion and session observations.",
             capability: "action.semantic.optional",
             provider: "action-router",
             risk: ToolRisk::Optional,

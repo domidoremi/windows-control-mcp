@@ -1790,6 +1790,9 @@ mod windows_test {
 
     fn start_owned_fixture() -> OwnedFixture {
         let mut args = vec!["--owned-control-fixture"];
+        if std::env::args().any(|arg| arg == "--selection-readback-fixture") {
+            args.push("--duplicate-list-item");
+        }
         if std::env::args().any(|arg| arg == "--batched-fixture-draws") {
             args.push("--batched-fixture-draws");
         }
@@ -2060,11 +2063,13 @@ mod windows_test {
         assert_eq!(desktop.list_state(hwnd, fixture_pid).0, -1);
         record_session_stage("list-resolve", started, &mut previous);
         let mut results = Vec::new();
-        for (selectors, text, index, changed) in [
-            (&list, "Item 02", SELECTED_INDEX, Some(true)),
-            (&list, "Item 02", SELECTED_INDEX, Some(false)),
-            (&list, "Item 0", SELECTED_INDEX, None),
-            (&item, "Item 03", 3, Some(true)),
+        for (selectors, text, index, expected) in [
+            (&list, "Item 02", SELECTED_INDEX, Ok(true)),
+            (&list, "Item 02", SELECTED_INDEX, Ok(false)),
+            (&list, "Item 01", SELECTED_INDEX, Err("ambiguous_target")),
+            (&list, "  ", SELECTED_INDEX, Err("validation_failed")),
+            (&list, "Item 0", SELECTED_INDEX, Err("target_not_found")),
+            (&item, "Item 03", 3, Ok(true)),
         ] {
             let step_before = SessionEndpoint::capture();
             let result = call(&runtime, json!({
@@ -2075,8 +2080,8 @@ mod windows_test {
             let observed = desktop.list_state(hwnd, fixture_pid).0;
             let input_changed = step_before.input_tick.zip(step_after.input_tick).map(|(a,b)| a != b);
             println!("selection-receipt={} independentIndex={observed} lastInputTickChanged={input_changed:?}", semantic_evidence(&result));
-            let expected_status = result["ok"] == json!(changed.is_some());
-            results.push((result, index, observed, changed, step_before, step_after));
+            let expected_status = result["ok"] == json!(expected.is_ok());
+            results.push((result, index, observed, expected, step_before, step_after));
             if !expected_status { break; }
         }
         record_session_stage("list-initial-selections", started, &mut previous);
@@ -2097,8 +2102,8 @@ mod windows_test {
         let endpoints = close_semantic_fixture(&runtime, &id, desktop, before);
         record_session_stage("list-close", started, &mut previous);
         let mut steps_preserved = true;
-        for (result, index, observed, changed, step_before, step_after) in results {
-            assert_eq!(result["ok"], json!(changed.is_some()), "{}", result["error"]["code"]);
+        for (result, index, observed, expected, step_before, step_after) in results {
+            assert_eq!(result["ok"], json!(expected.is_ok()), "expected {expected:?}, index={observed}, error={}", result["error"]["code"]);
             assert_eq!(index, observed);
             let receipt = &result["evidence"];
             steps_preserved &= receipt["foregroundPreserved"] == json!(true)
@@ -2106,17 +2111,18 @@ mod windows_test {
                 && step_before.foreground.zip(step_after.foreground).is_some_and(|(a,b)| a == b)
                 && step_before.cursor.zip(step_after.cursor).is_some_and(|(a,b)| a == b);
             assert_eq!(receipt["verified"], json!(false));
-            assert_eq!(receipt["dispatched"], json!(changed.is_some()));
+            assert_eq!(receipt["dispatched"], json!(expected.is_ok()));
             assert_eq!(receipt["selectionMatchMode"], json!(if index == 3 { "direct-target" } else { "container-exact-name" }));
-            if let Some(changed) = changed {
+            if let Ok(changed) = expected {
                 assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(1));
                 assert_eq!(receipt["itemSelectedBefore"], json!(!changed));
                 assert_eq!(receipt["itemSelectedAfter"], json!(true));
                 assert_eq!(receipt["selectionChangeObserved"], json!(changed));
                 assert_eq!(receipt["selectionVerified"], json!(true));
                 assert_eq!(receipt["postDispatchWindowIdentityVerified"], json!(true));
-            } else {
-                assert_eq!(result["error"]["code"], json!("target_not_found"));
+            } else if let Err(code) = expected {
+                assert_eq!(result["error"]["code"], json!(code));
+                assert!(!result["error"]["message"].as_str().unwrap().contains("Item 0"));
                 assert_eq!(receipt["dispatchPrimitiveAttempts"], json!(0));
                 assert!(receipt.get("selectionVerified").is_none());
             }
@@ -3897,6 +3903,8 @@ mod windows_test {
         for index in 0..40 {
             let text = if index == 0 {
                 "Item 02 suffix".to_string()
+            } else if index == 39 && std::env::args().any(|arg| arg == "--duplicate-list-item") {
+                "Item 01".to_string()
             } else {
                 format!("Item {index:02}")
             };
