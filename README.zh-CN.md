@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.335](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.337](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -83,6 +83,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
 - DOM 的 targetId 只在当前运行实例中有效。页面端点、页面 ID、选择器、文本和角色分别参与定位，CSS 和文本中的冒号不会混淆字段。DOM 脚本操作会重新查找当前匹配项，不绑定固定节点。重启或页面跳转后请重新定位。
+- 选择 UIA 容器内的选项时，action.select 的 value 或 isolation.session select 的 text 必须是非空白的完整名称。若多个可选项同名，返回 ambiguous_target；搜索未完成也不会执行选择。可直接定位要选的列表项，此时不再按名称搜索。若容器已展开，请先核对当前状态。
 - 对 DOM 目标，action.setValue 只写入可编辑的原生输入框和文本区。单选下拉框使用 action.select。禁用控件也会拒绝 action.click。上述拦截返回 unsupported_target 和 dispatched=false，domActionBlockedReason 标明 disabled、read_only 或 unsupported_control。
 - 原生 input 需要能原样保留传入的字符串，例如数字框用 1234 而非 1,234。若浏览器会清空或改写该值，action.setValue 返回 validation_failed、domActionBlockedReason=value_would_change 和 dispatched=false，保留原值且不触发 input/change 事件。此检查不代替应用校验，也不确认已保存。
 - DOM 脚本、UIA 操作或 Win32 后台消息失败时，若动作已派发或可能已派发，返回 error.recoverable=false。不要重复执行，请检查目标状态及待释放的按键或按钮。automation.step 仅核验失败时，检查 actionResult.evidence.dispatched，只重试观测。截图失败不会撤销点击。

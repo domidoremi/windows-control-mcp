@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.335](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.337](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -83,6 +83,7 @@ The active window or a screen region is never substituted for a requested target
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
 - Treat a DOM targetId as an opaque, runtime-local locator. The page endpoint, page ID, selector, text and role are separate fields, including colons in CSS or labels. DOM script actions look up the current match, not a fixed node. Resolve again after a restart or navigation.
 - At resolution, dom.find and DOM target.resolve require all non-empty page filters to match. pageId is exact; pageUrl and pageTitle are case-sensitive substrings. A direct page WebSocket checks only the attached page and never switches tabs. A mismatch returns dom_page_not_found. If Target.getTargetInfo cannot confirm the page, dom_page_info_unavailable indicates that a loopback HTTP endpoint with /json/list may be needed. Neither failure runs the element query. Without filters, the direct connection's placeholder ID (direct) is not a CDP page ID for filtering.
+- For UIA containers, action.select (value) and isolation.session select (text) require a non-blank, exact name. Two selectable descendants with that name return ambiguous_target. An incomplete search also blocks selection. Resolve the item directly to disambiguate. Direct mode selects that item without searching by name. If the container already expanded, inspect it before proceeding.
 - For DOM targets, action.setValue writes only to editable native inputs and textareas. Use action.select for a single-select. Disabled controls also reject action.click. These control restrictions return unsupported_target and dispatched=false. Check domActionBlockedReason for disabled, read_only or unsupported_control.
 - For a native input, supply the exact string the browser can retain (e.g. 1234 instead of 1,234 for a number). If the browser would clear or normalize it, action.setValue returns validation_failed, domActionBlockedReason=value_would_change and dispatched=false without changing the field or firing input/change events. This check does not run application validation or verify saving.
 - For DOM scripts, UIA actions and Win32 background messages, a failure with confirmed or possible dispatch returns error.recoverable=false. Do not repeat the action. Inspect the target and any pending releases. If only verification failed in automation.step, check actionResult.evidence.dispatched and repeat only the observation. A failed screenshot does not undo a click.
