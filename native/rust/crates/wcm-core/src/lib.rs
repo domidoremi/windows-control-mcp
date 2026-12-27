@@ -56,6 +56,27 @@ mod tests {
 
     use super::*;
 
+    struct TestRuntimeDirectory(std::path::PathBuf);
+
+    impl TestRuntimeDirectory {
+        fn new(name: &str) -> Self {
+            let path = std::env::current_dir()
+                .expect("test cwd")
+                .join(format!(".tmp-wcm-rust-test-{name}-{}", trace_id()));
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestRuntimeDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn server_version_is_populated() {
         assert!(!SERVER_VERSION.is_empty());
@@ -314,9 +335,7 @@ mod tests {
         assert!(!providers::maa::validate_client_point(100, 10, 0, 0, 100, 100));
         assert!(!providers::maa::validate_client_point(0, 0, 0, 0, 0, 0));
 
-        let temp_dir = std::env::current_dir()
-            .expect("test cwd")
-            .join(format!(".wcm-rust-test-{}", trace_id()));
+        let temp_dir = TestRuntimeDirectory::new("phase3");
         let mut env = RuntimeEnv::new();
         env.insert(
             "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
@@ -336,7 +355,7 @@ mod tests {
         );
         env.insert(
             "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
-            temp_dir.display().to_string(),
+            temp_dir.path().display().to_string(),
         );
         let runtime = Runtime::new(env);
 
@@ -454,7 +473,6 @@ mod tests {
         assert_eq!(adm.get("ok"), Some(&json!(true)));
         assert_eq!(adm["data"]["elevated"], json!(false));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
