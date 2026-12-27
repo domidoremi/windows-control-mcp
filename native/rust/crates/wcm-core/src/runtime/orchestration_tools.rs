@@ -1037,7 +1037,10 @@ impl Runtime {
                     .unwrap_or("internal_error");
                 let recoverable = !side_effect_observed
                     && step_error.and_then(|e| e.get("recoverable")) == Some(&Value::Bool(true));
-                let should_cache_failure = side_effect_observed || !recoverable;
+                // A non-recoverable provider or validation error can still be retried when
+                // it proves that no action was dispatched. Only retain the key when the
+                // receipts show an effect (or an indeterminate attempt) that a replay could duplicate.
+                let should_cache_failure = side_effect_observed;
                 let audit_id = record_audit("failure", &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
@@ -1156,7 +1159,6 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
                 | "pointer.click"
                 | "exec.run"
                 | "admin.request"
-                | "maa.run"
         )
     {
         return true;
@@ -1220,6 +1222,7 @@ fn workflow_receipt_may_have_side_effect(value: &Value) -> bool {
                 | "processSpawnAttempted"
                 | "requestSubmitted"
                 | "requestExecutionStarted"
+                | "pipelineExecuted"
                 | "minimizedWakeAttempted"
                 | "wokeFromMinimized"
                 | "windowStateChanged"
@@ -1485,6 +1488,48 @@ mod tests {
             "action.click",
             json!({"ok": false, "evidence": {"dispatched": false, "dispatchPrimitiveAttempts": 0}})
         ));
+        assert!(!has_effect(
+            "maa.run",
+            json!({"ok": true, "evidence": {"simulated": true, "pipelineExecuted": false, "dispatched": false, "verified": false}})
+        ));
+        assert!(has_effect(
+            "maa.run",
+            json!({"ok": true, "evidence": {"pipelineExecuted": true}})
+        ));
+    }
+
+    #[test]
+    fn simulated_maa_success_does_not_consume_workflow_idempotency_key() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".wcm-workflow-maa-mock-{}", crate::trace_id()));
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        env.insert("WINDOWS_CONTROL_MCP_MAA_MODE".into(), "mock".into());
+        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
+        let runtime = Runtime::new(env);
+        let args = json!({
+            "idempotencyKey": "maa-simulated",
+            "steps": [
+                {"tool": "maa.run", "arguments": {
+                    "pipeline": {"check": {"action": "DoNothing"}},
+                    "dryRun": false, "execute": true
+                }},
+                {"tool": "admin.request", "arguments": {"action": "", "reason": "fixture"}}
+            ]
+        });
+
+        let first = runtime.run_tool("workflow.run", &args);
+        let retry = runtime.run_tool("workflow.run", &args);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for result in [first, retry] {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["code"], "validation_failed");
+            assert_eq!(result["evidence"]["stepsRun"], 2);
+            assert!(result["evidence"].get("idempotencyKeyConsumed").is_none());
+        }
     }
 
     #[test]
