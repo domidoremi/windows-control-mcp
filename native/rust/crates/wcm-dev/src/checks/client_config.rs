@@ -120,7 +120,7 @@ pub fn check_client_config(options: ClientConfigOptions) -> ClientConfigCheckRes
         .expected_profile
         .clone()
         .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| "desktop-auto".to_owned());
+        .unwrap_or_else(|| "manual".to_owned());
 
     let install_hint = if target.config_format == "codex-toml" {
         format!(
