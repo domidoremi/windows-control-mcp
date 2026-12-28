@@ -303,7 +303,38 @@ mod imp {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("GraphicsCaptureItem interop factory failed: {e}"))?;
         unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(hwnd) }
-            .map_err(|e| format!("CreateForWindow failed: {e}"))
+            .map_err(|e| {
+                #[cfg(test)]
+                report_capture_environment(hwnd);
+                format!("CreateForWindow failed: {e}")
+            })
+    }
+
+    #[cfg(test)]
+    fn report_capture_environment(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_CLOAKED, DwmGetWindowAttribute, DwmIsCompositionEnabled,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, IsIconic, IsWindowVisible, SM_CMONITORS, SM_REMOTESESSION,
+        };
+
+        // Keep CI diagnostics free of window handles, titles and captured content.
+        let mut cloaked = 0_u32;
+        let cloak = unsafe {
+            DwmGetWindowAttribute(
+                hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32,
+            )
+        }.map(|_| cloaked).map_err(|e| e.code());
+        let composition = unsafe { DwmIsCompositionEnabled() }
+            .map(|value| value.as_bool()).map_err(|e| e.code());
+        eprintln!(
+            "WGC CreateForWindow: visible={} minimized={} cloak={cloak:?} composition={composition:?} monitors={} remote={}",
+            unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            unsafe { IsIconic(hwnd) }.as_bool(),
+            unsafe { GetSystemMetrics(SM_CMONITORS) },
+            unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0,
+        );
     }
 
     fn positive_dimensions(source: &str, content: SizeInt32) -> Result<(u32, u32), String> {
