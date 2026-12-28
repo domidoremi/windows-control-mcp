@@ -307,6 +307,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                 json!({
                     "sessionId": { "type": "string" },
                     "cursor": { "type": "integer", "minimum": 0, "default": 0 },
+                    "cachedOnly": { "type": "boolean", "default": false, "description": "Read retained events without draining native signals. Requires refresh=false. After a drain failure retry the original cursor, not nextCursor." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                     "refresh": { "type": "boolean", "default": false }
                 }),
