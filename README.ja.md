@@ -2,7 +2,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · **日本語**
 
-バージョン [0.10.350](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
+バージョン [0.10.351](./native/rust/Cargo.toml) · [変更履歴](./CHANGELOG.md) · [ツールカタログ](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP はローカルで動作する stdio MCP サーバーです。Windows アプリの調査、指定ウィンドウの画像取得、コントロールの特定、対応する操作後のアプリ状態の読み取りを提供します。
 
@@ -13,6 +13,7 @@ Windows Control MCP はローカルで動作する stdio MCP サーバーです�
 - 応答を受け取れなかった場合は、同じプランと `idempotencyKey` で `automation.step` または `workflow.run` を再度呼び出し、`replayOnly: true` を指定して `dryRun` を省略します。ステップを実行せず、キャッシュのみを照会します。再起動やキャッシュ削除後の `idempotency_receipt_unavailable` は未実行を意味しません。
 - ワークフロー失敗時は、有効な場合に audit.query で同じ idempotencyKey、action=workflow.run、includeSummary=true、evidenceLevel=standard を指定し、failedStepIndex（0 始まり）、failedStep、sideEffectObserved を確認します。記録がない場合やフラグが false の場合も再実行の安全性は保証されません。
 - `exec.run` はタイムアウトせず終了コードが 0 の場合のみ成功します。非ゼロ終了（`process_failed`）とタイムアウト（`timeout`）でワークフローは停止します。プロセス起動後にそのステップまたは後続ステップが失敗すると、同じランタイムのキャッシュ内では同一の `idempotencyKey` による再実行を拒否します。再起動やキャッシュからの削除でこの保護は失われます。再試行前に実行済みの処理の影響を確認してください。
+- 適用済みのウィンドウ更新、ネイティブイベントの取り出し、フレーム観測は副作用として扱います。キャッシュの参照だけでは失敗時にキーを消費しません。
 - `workflow.run` は、前のステップで副作用が発生した場合、または送信の成否を確認できない試行があった場合に、有界な拒否レシートを記録します。このレコードがキャッシュに残る間は同じ `idempotencyKey` を再実行せず、復旧を開始する前に `evidence.priorFailure` を確認して新しいキーを使用してください。
 - 他のウィンドウに遮られたウィンドウの画像取得、セマンティック操作、互換バックグラウンドメッセージは、アプリ、バージョン、操作ごとの検証が必要です。未対応のセマンティック操作は送信前に停止し、ウィンドウメッセージやシステム入力へフォールバックしません。
 - 任意のアプリへの対応や、最小化中の前面相当操作は保証しません。

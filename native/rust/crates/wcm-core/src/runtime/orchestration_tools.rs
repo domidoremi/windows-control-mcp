@@ -1203,6 +1203,15 @@ fn workflow_step_receipt(index: usize, tool: &str, result: &JsonObject) -> Value
 }
 
 fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> bool {
+    if matches!(tool_name, "observe.events" | "observe.snapshot") {
+        // A later drain failure does not undo an already applied refresh.
+        return result.get("evidence").is_some_and(|evidence| {
+            ["windowRefreshApplied", "nativeEventBufferDrained"]
+                .iter()
+                .any(|key| evidence.get(*key) == Some(&Value::Bool(true)))
+                || evidence.get("frameObservation").is_some_and(Value::is_object)
+        });
+    }
     if result.get("ok") == Some(&Value::Bool(true))
         && matches!(
             tool_name,
@@ -1590,6 +1599,22 @@ mod tests {
 
     #[test]
     fn workflow_side_effect_detection_covers_nested_and_secondary_receipts() {
+        let frame = json!({"ok":false,"evidence":{"frameObservation":{"baselineReset":true}}});
+        assert!(workflow_step_may_have_side_effect("observe.snapshot", frame.as_object().unwrap()));
+        for name in ["observe.events", "observe.snapshot"] {
+            for (ok, refreshed, drained) in [
+                (true, false, false),
+                (true, false, true),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                let result = json!({"ok":ok, "evidence":{
+                    "windowRefreshApplied":refreshed, "nativeEventBufferDrained":drained,
+                }});
+                assert_eq!(workflow_step_may_have_side_effect(name, result.as_object().unwrap()),
+                           refreshed || drained, "{name}: {result}");
+            }
+        }
         for name in ["window.focus", "window.restore"] {
             for dispatched in [true, false] {
                 let result = json!({"ok": false, "error": {"code": "verification_failed"},

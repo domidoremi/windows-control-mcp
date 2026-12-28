@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.350](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.351](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -13,6 +13,7 @@ Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows �
 - 响应丢失时，使用原计划和原 `idempotencyKey` 再次调用 `automation.step` 或 `workflow.run`，设置 `replayOnly: true` 并省略 `dryRun`。此时只查缓存，不执行步骤。重启或缓存淘汰后，`idempotency_receipt_unavailable` 不代表计划从未执行。
 - 工作流失败后，如已启用 audit.query，可用原 idempotencyKey、action=workflow.run、includeSummary=true 和 evidenceLevel=standard 查询失败步骤序号（failedStepIndex，从 0 开始）、工具名（failedStep）和副作用标记（sideEffectObserved）。记录缺失或标记为 false 均不能证明重试安全。
 - `exec.run` 仅在未超时且退出码为 0 时成功。非零退出（`process_failed`）或超时（`timeout`）会中止工作流。进程启动后，即使工作流在后续步骤失败，同一运行时仍会在缓存期内阻止同一 `idempotencyKey` 重跑。重启或缓存淘汰后此保护失效；重试前须检查已产生的影响。
+- 已应用的窗口刷新、原生事件队列读取和帧采样都计入工作流副作用。仅查看缓存事件不会在工作流失败时消耗幂等键。
 - `workflow.run` 在前序步骤已产生副作用或出现无法确认是否派发的尝试后，会记录有界拒绝回执。该回执仍在缓存时不会重放同一 `idempotencyKey`；开始恢复前须检查 `evidence.priorFailure` 并使用新的键。
 - 遮挡窗口捕获、语义操作和兼容后台消息均须按应用、版本和动作验证。不支持的语义操作会在分发前停止，不会回退到窗口消息或系统输入。
 - 不保证任意应用兼容，也不保证窗口仍最小化时具备前台等价交互。
