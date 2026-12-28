@@ -1121,7 +1121,7 @@ impl Runtime {
         };
         let mut refresh_applied = false;
         let mut session = if refresh {
-            if self.live_session(session_id).is_none() {
+            if self.with_live_session(session_id, |_| ()).is_none() {
                 return self.missing_observation_read(tool, started_at, None);
             }
             let curr_windows = match collect_lightweight_window_summary(64) {
@@ -1582,7 +1582,7 @@ impl Runtime {
                 "eventFallbackMs must be at least intervalMs for native UIA waiting.",
             ));
         }
-        let Some(session) = self.live_session(session_id) else {
+        let Some(native) = self.with_live_session(session_id, |session| session.native_uia.clone()) else {
             let mut result = self.missing_observation_session(tool, started_at);
             if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
                 mark_wait_skipped(evidence, "observation_session_unavailable");
@@ -1590,7 +1590,7 @@ impl Runtime {
             }
             return Err(result);
         };
-        let Some(subscription) = session.native_uia else {
+        let Some(subscription) = native else {
             let mut evidence = JsonObject::new();
             mark_wait_skipped(&mut evidence, "native_uia_subscription_unavailable");
             evidence.insert("nativeEventsRequired".to_string(), json!(true));
