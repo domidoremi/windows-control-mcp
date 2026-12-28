@@ -15,7 +15,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
 ) -> thread::JoinHandle<(Vec<u8>, bool)> {
     thread::spawn(move || {
         let Some(mut reader) = pipe else {
-            return (Vec::new(), false);
+            return (Vec::new(), true);
         };
         let mut captured = Vec::new();
         let mut truncated = false;
@@ -35,7 +35,8 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                         truncated = true;
                     }
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return (captured, true),
             }
         }
         (captured, truncated)
@@ -182,8 +183,8 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
         }
     };
 
-    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or((Vec::new(), true));
+    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or((Vec::new(), true));
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -206,6 +207,34 @@ pub(crate) fn run_validated_command(args: ValidatedExecArgs) -> Result<JsonObjec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_reader_retries_interrupted_reads_and_marks_incomplete_output() {
+        struct FailOnce(Option<std::io::ErrorKind>);
+        impl Read for FailOnce {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.take() {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok(0),
+                }
+            }
+        }
+        let capture = |kind| {
+            let pipe = b"prefix"
+                .as_slice()
+                .chain(FailOnce(Some(kind)))
+                .chain(b"tail".as_slice());
+            spawn_pipe_reader(Some(pipe), 10).join().unwrap()
+        };
+        assert_eq!(
+            capture(std::io::ErrorKind::Interrupted),
+            (b"prefixtail".to_vec(), false)
+        );
+        assert_eq!(
+            capture(std::io::ErrorKind::Other),
+            (b"prefix".to_vec(), true)
+        );
+    }
 
     #[cfg(windows)]
     #[test]
