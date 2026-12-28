@@ -33,6 +33,10 @@ jobs:
             if ("$_" -cmatch '^test ([A-Za-z0-9_:]+) \.\.\. FAILED$') {
               Write-Host "::error title=Rust test failed::$($Matches[1])"
             }
+            if ("$_" -cmatch "^thread '([A-Za-z0-9_:]+)'(?: \([0-9]+\))? panicked at (crates[\\/][A-Za-z0-9_.\\/-]+\.rs):([0-9]+):([0-9]+):$") {
+              $source = $Matches[2].Replace('\', '/')
+              Write-Host "::error file=native/rust/$source,line=$($Matches[3]),col=$($Matches[4]),title=Rust panic::$($Matches[1]) at $source`:$($Matches[3])"
+            }
           }
           exit $LASTEXITCODE
         working-directory: native/rust
