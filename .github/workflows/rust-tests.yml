@@ -19,7 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build debug executables for worker and stdio tests
+        run: cargo build --locked --workspace -j 1
+        working-directory: native/rust
       - name: Test workspace
+        env:
+          # Native tests share a desktop and a process-wide PrintWindow worker.
+          RUST_TEST_THREADS: '1'
         shell: pwsh
         run: |
           cargo test --locked --workspace -j 1 2>&1 | ForEach-Object {
