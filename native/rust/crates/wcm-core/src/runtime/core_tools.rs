@@ -1119,6 +1119,14 @@ impl Runtime {
                 );
             }
         };
+        let cached_only = match args.get("cachedOnly") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if !refresh => true,
+            _ => return self.observe_read_validation_failure(
+                tool, started_at, "$.cachedOnly",
+                "observe.events.cachedOnly must be boolean and cannot be true with refresh=true.",
+            ),
+        };
         let mut refresh_applied = false;
         let mut session = if refresh {
             if self.with_live_session(session_id, |_| ()).is_none() {
@@ -1146,7 +1154,11 @@ impl Runtime {
             session
         };
 
-        let native = self.drain_native_events(&mut session, refresh_applied, None);
+        let native = if cached_only {
+            Ok(None)
+        } else {
+            self.drain_native_events(&mut session, refresh_applied, None)
+        };
         let (effective_cursor, events) = observation_event_page(&session, requested_cursor, limit);
         let next_cursor = effective_cursor + events.len();
 
@@ -1157,6 +1169,10 @@ impl Runtime {
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
         data.insert("missedEvents".to_string(), json!(session.dropped_events.saturating_sub(requested_cursor)));
         let mut evidence = JsonObject::new();
+        if cached_only {
+            data.insert("cachedOnly".to_string(), json!(true));
+            evidence.insert("nativeEventBufferDrained".to_string(), json!(false));
+        }
         attach_observation_receipts(&mut evidence, events.iter());
         attach_frame_event_receipts(&mut evidence, events.iter());
         let native_status = match native {
@@ -4587,6 +4603,7 @@ mod tests {
         for (field, values) in [
             ("cursor", vec![Value::Null, json!(true), json!("1"), json!(0.5), json!(-1)]),
             ("limit", vec![Value::Null, json!(true), json!("1"), json!(1.5), json!(0), json!(101)]),
+            ("cachedOnly", vec![Value::Null, json!("true"), json!(1), json!(true)]),
         ] {
             for value in values {
                 let mut args = json!({ "sessionId": "must-not-be-read", "refresh": true }).as_object().cloned().unwrap();
@@ -4811,6 +4828,16 @@ mod tests {
             assert_eq!(evidence["cursor"], effective_cursor);
             assert_eq!(evidence["nextCursor"], next_cursor);
             assert_eq!(evidence["droppedEvents"], 1);
+            let recovered = runtime.run_tool("observe.events", &json!({
+                "sessionId":"test", "cachedOnly":true, "cursor":cursor, "limit":limit,
+            }));
+            assert_eq!(recovered["ok"], true);
+            assert_eq!(recovered["data"]["cachedOnly"], true);
+            assert_eq!(recovered["evidence"]["nativeEventBufferDrained"], false);
+            assert_eq!(recovered["data"]["nextCursor"], next_cursor);
+            assert_eq!(recovered["data"]["events"], json!(&retained.events[
+                effective_cursor - retained.dropped_events..next_cursor - retained.dropped_events
+            ]));
             if (effective_cursor..next_cursor).contains(&1) {
                 let cached = &evidence["nativeUiaReceipts"]["1"];
                 assert_eq!(cached["property"], "enabled");
