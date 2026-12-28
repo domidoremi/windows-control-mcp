@@ -1173,6 +1173,16 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
     {
         return true;
     }
+    if tool_name == "exec.run"
+        && let Some(dispatched) = result
+            .get("evidence")
+            .and_then(|evidence| evidence.get("dispatched"))
+            .and_then(Value::as_bool)
+    {
+        // processSpawnAttempted records entering Command::spawn, not a process start.
+        // Trust explicit dispatch evidence; retain the conservative fallback when absent.
+        return dispatched;
+    }
 
     if !matches!(
         tool_name,
@@ -1463,6 +1473,18 @@ mod tests {
         assert!(has_effect(
             "action.select",
             json!({"ok": false, "data": {"dispatchPrimitiveAttempts": 2}})
+        ));
+        assert!(!has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": false}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": true}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true}})
         ));
         assert!(has_effect(
             "automation.step",
@@ -1905,6 +1927,40 @@ mod tests {
                 assert!(evidence.get("resolveResult").is_none());
             }
         }
+    }
+
+    #[test]
+    fn automation_step_forwards_observation_session_scope_to_target_resolution() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "windowHandleHash": "controlled-window",
+                "includeWindowSummary": false
+            }),
+        );
+        assert_eq!(started["ok"], json!(true), "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap();
+
+        let result = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "sessionId": session_id,
+                    "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+                },
+                "action": { "type": "preview" }
+            }),
+        );
+        assert_eq!(result["ok"], json!(true), "{result:?}");
+        assert_eq!(
+            result["evidence"]["resolveResult"]["data"]["target"]["windowHandleHash"],
+            json!("controlled-window")
+        );
+        assert_eq!(result["evidence"]["actionAttempted"], json!(true));
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["previewOnly"], json!(true));
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], json!(false));
     }
 
     #[test]

@@ -93,6 +93,13 @@ fn resolve_window_hash_schema() -> Value {
     })
 }
 
+fn resolve_session_id_schema() -> Value {
+    json!({
+        "type": "string", "minLength": 1, "pattern": "\\S",
+        "description": "Use a live observation session's explicit windowHandleHash as the non-DOM resolution scope. Any supplied windowHandleHash must match. This does not consume events or extend session TTL; sessionId is not supported for DOM targets."
+    })
+}
+
 fn visual_query_schema() -> Value {
     json!({
         "type": "object",
@@ -390,7 +397,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                             "bounds": bounds_schema(),
                             "guardBounds": bounds_schema(),
                             "windowHandleHash": resolve_window_hash_schema(),
-                            "sessionId": { "type": "string" },
+                            "sessionId": resolve_session_id_schema(),
                             "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800 }
                         },
                         "required": ["kind"],
@@ -450,7 +457,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "target.resolve",
             title: "Resolve Target",
-            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence.",
+            description: "Resolve UIA, DOM, OCR, image, guarded point, or window-region targets with evidence. Optional sessionId scopes non-DOM resolution to the explicit windowHandleHash hint of a live observation session; any supplied windowHandleHash must match. It does not consume observation events or extend the session TTL.",
             capability: "target.resolve",
             provider: "resolver",
             risk: ToolRisk::Observe,
@@ -463,7 +470,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "bounds": bounds_schema(),
                     "guardBounds": bounds_schema(),
                     "windowHandleHash": resolve_window_hash_schema(),
-                    "sessionId": { "type": "string" },
+                    "sessionId": resolve_session_id_schema(),
                     "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 800, "description": "UIA search uses a shared deadline. uiaSearchTiming reports windowLookupMs and elementFromHandleMs separately, with null for skipped steps. In-flight provider calls may return after the deadline." }
                 }),
                 &["kind"],
@@ -753,13 +760,16 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "clipboard.set",
             title: "Write Clipboard",
-            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled.",
+            description: "Write clipboard text through the Rust Win32 provider when clipboard write capability is explicitly enabled. The replacement is prepared before clearing existing text. If setting new text fails after the clear, evidence includes clipboardEmptied=true and the call is non-recoverable; inspect the clipboard before any manual retry.",
             capability: "clipboard.write",
             provider: "windows-rust",
             risk: ToolRisk::Optional,
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE"),
-            input_schema: object_schema(json!({ "text": { "type": "string" } }), &["text"]),
+            input_schema: object_schema(
+                json!({ "text": { "type": "string", "description": "Text without NUL (U+0000) characters." } }),
+                &["text"],
+            ),
         },
         ToolDefinition {
             name: "window.focus",

@@ -225,7 +225,7 @@ pub fn install_client(options: InstallOptions) -> Result<InstallResult, String> 
     let profile = options
         .profile
         .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| "desktop-auto".to_owned());
+        .unwrap_or_else(|| "manual".to_owned());
     if !AUTOMATION_PROFILE_NAMES.contains(&profile.as_str()) {
         return Err(format!("unsupported automation profile {profile:?}"));
     }
