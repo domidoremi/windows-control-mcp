@@ -203,7 +203,8 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"health\",\"arguments\":{\"evidenceLevel\":\"standard\"}}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.snapshot\",\"arguments\":{\"unknownProp\":1}}}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"observe.snapshot\",\"arguments\":{\"unknownProp\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"target.resolve\",\"arguments\":{\"kind\":\"point\",\"sessionId\":\"   \",\"bounds\":{\"left\":0,\"top\":0,\"width\":1,\"height\":1}}}}\n"
         );
         let mut output = Vec::new();
         server.serve(Cursor::new(input), &mut output).unwrap();
@@ -213,7 +214,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
 
         // initialize
         assert_eq!(
@@ -247,6 +248,17 @@ mod tests {
         let wait = tools.iter().find(|tool| tool["name"] == "observe.waitFor").unwrap();
         assert_eq!(wait["inputSchema"]["properties"]["sessionId"]["type"], json!("string"));
         assert_eq!(wait["inputSchema"]["properties"]["eventFallbackMs"]["default"], json!(2000));
+        let target_resolve = tools.iter().find(|tool| tool["name"] == "target.resolve").unwrap();
+        assert_eq!(target_resolve["inputSchema"]["properties"]["sessionId"]["minLength"], json!(1));
+        assert!(target_resolve["inputSchema"]["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("non-DOM resolution scope"));
+        let automation = tools.iter().find(|tool| tool["name"] == "automation.step").unwrap();
+        assert_eq!(
+            automation["inputSchema"]["properties"]["resolve"]["properties"]["sessionId"]["minLength"],
+            json!(1),
+        );
+        assert!(automation["inputSchema"]["properties"]["resolve"]["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("non-DOM resolution scope"));
         let wait_error_codes = wait["outputSchema"]["properties"]["error"]["properties"]["code"]["enum"]
             .as_array().unwrap();
         for code in ["observation_cancelled", "timeout"] {
@@ -266,8 +278,25 @@ mod tests {
             lines[4]["result"]["structuredContent"]["error"]["code"],
             json!("validation_failed")
         );
+        assert_eq!(lines[5]["result"]["isError"], json!(true));
+        assert_eq!(
+            lines[5]["result"]["structuredContent"]["error"]["code"],
+            json!("validation_failed")
+        );
+        assert_eq!(
+            lines[5]["result"]["structuredContent"]["evidence"]["inputPath"],
+            json!("$.sessionId")
+        );
+        assert_eq!(
+            lines[5]["result"]["structuredContent"]["evidence"]["route"],
+            json!("none")
+        );
+        assert_eq!(
+            lines[5]["result"]["structuredContent"]["evidence"]["targetStored"],
+            json!(false)
+        );
 
-        for response in &lines[3..=4] {
+        for response in &lines[3..=5] {
             let result = &response["result"];
             let content = result["content"].as_array().unwrap();
             assert_eq!(content.len(), 1);

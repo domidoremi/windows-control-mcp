@@ -1930,6 +1930,40 @@ mod tests {
     }
 
     #[test]
+    fn automation_step_forwards_observation_session_scope_to_target_resolution() {
+        let runtime = Runtime::new(crate::RuntimeEnv::new());
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "windowHandleHash": "controlled-window",
+                "includeWindowSummary": false
+            }),
+        );
+        assert_eq!(started["ok"], json!(true), "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap();
+
+        let result = runtime.run_tool(
+            "automation.step",
+            &json!({
+                "resolve": {
+                    "kind": "point",
+                    "sessionId": session_id,
+                    "bounds": { "left": 1, "top": 2, "width": 1, "height": 1 }
+                },
+                "action": { "type": "preview" }
+            }),
+        );
+        assert_eq!(result["ok"], json!(true), "{result:?}");
+        assert_eq!(
+            result["evidence"]["resolveResult"]["data"]["target"]["windowHandleHash"],
+            json!("controlled-window")
+        );
+        assert_eq!(result["evidence"]["actionAttempted"], json!(true));
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["previewOnly"], json!(true));
+        assert_eq!(result["evidence"]["actionResult"]["evidence"]["dispatched"], json!(false));
+    }
+
+    #[test]
     fn automation_step_visual_plan_matches_equal_numbers_only() {
         let runtime = Runtime::new(crate::RuntimeEnv::new());
         for (kind, field, different) in [

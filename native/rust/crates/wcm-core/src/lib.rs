@@ -77,6 +77,17 @@ mod tests {
             isolation.input_schema["properties"]["minimizedStrategy"]["default"],
             json!("report_only"),
         );
+        let target_resolve = catalog.iter().find(|tool| tool.name == "target.resolve").unwrap();
+        assert_eq!(target_resolve.input_schema["properties"]["sessionId"]["type"], json!("string"));
+        assert!(target_resolve.input_schema["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("explicit windowHandleHash"));
+        let automation = catalog.iter().find(|tool| tool.name == "automation.step").unwrap();
+        assert_eq!(
+            automation.input_schema["properties"]["resolve"]["properties"]["sessionId"]["minLength"],
+            json!(1),
+        );
+        assert!(automation.input_schema["properties"]["resolve"]["properties"]["sessionId"]["description"]
+            .as_str().unwrap().contains("non-DOM resolution scope"));
 
         let manual = RuntimeEnv::new();
         assert_eq!(list_visible_tool_definitions(&manual).len(), 19);
@@ -314,7 +325,9 @@ mod tests {
         assert!(!providers::maa::validate_client_point(100, 10, 0, 0, 100, 100));
         assert!(!providers::maa::validate_client_point(0, 0, 0, 0, 0, 0));
 
-        let temp_dir = std::env::temp_dir().join(format!("wcm-rust-test-{}", trace_id()));
+        let temp_dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".wcm-rust-test-{}", trace_id()));
         let mut env = RuntimeEnv::new();
         env.insert(
             "WINDOWS_CONTROL_MCP_PROFILE".to_string(),
@@ -322,6 +335,10 @@ mod tests {
         );
         env.insert(
             "WINDOWS_CONTROL_MCP_ENABLE_AUDIT_QUERY".to_string(),
+            "1".to_string(),
+        );
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".to_string(),
             "1".to_string(),
         );
         env.insert(
@@ -441,7 +458,7 @@ mod tests {
             "admin.request",
             &json!({ "action": "restart-service", "reason": "test" }),
         );
-        assert_eq!(adm.get("ok"), Some(&json!(true)));
+        assert_eq!(adm.get("ok"), Some(&json!(true)), "admin result: {adm:?}");
         assert_eq!(adm["data"]["elevated"], json!(false));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
