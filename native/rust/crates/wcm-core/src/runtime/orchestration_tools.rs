@@ -1173,6 +1173,16 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
     {
         return true;
     }
+    if tool_name == "exec.run"
+        && let Some(dispatched) = result
+            .get("evidence")
+            .and_then(|evidence| evidence.get("dispatched"))
+            .and_then(Value::as_bool)
+    {
+        // processSpawnAttempted records entering Command::spawn, not a process start.
+        // Trust explicit dispatch evidence; retain the conservative fallback when absent.
+        return dispatched;
+    }
 
     if !matches!(
         tool_name,
@@ -1463,6 +1473,18 @@ mod tests {
         assert!(has_effect(
             "action.select",
             json!({"ok": false, "data": {"dispatchPrimitiveAttempts": 2}})
+        ));
+        assert!(!has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": false}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": true}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true}})
         ));
         assert!(has_effect(
             "automation.step",
