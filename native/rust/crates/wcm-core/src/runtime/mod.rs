@@ -614,6 +614,10 @@ impl Runtime {
             isolation_tools::replay_warning(&ev)
         } else if ev.get("dispatched") == Some(&Value::Bool(false)) {
             None
+        } else if matches!(tool.name, "window.focus" | "window.restore")
+            && ev.get("dispatched") == Some(&Value::Bool(true))
+        {
+            Some("Do not repeat the window action. Use window.list to inspect the target and foreground state first.")
         } else {
             match ev.get("route").and_then(Value::as_str) {
                 Some("windows-virtual-desktop") if ev.contains_key("desktopId") =>
@@ -1252,6 +1256,9 @@ mod tests {
     fn input_receipts_keep_progress_and_do_not_recommend_repeating_effects() {
         let rt = Runtime::new(RuntimeEnv::new());
         for (name, route, dispatched, recoverable) in [
+            ("window.focus", "rust-win32", json!(true), false),
+            ("window.restore", "rust-win32", json!(true), false),
+            ("window.restore", "rust-win32", json!(false), true),
             ("input.key", "win32-intrusive-sendinput", Value::Null, false),
             ("input.type", "win32-intrusive-sendinput", json!(false), true),
             ("pointer.click", "win32-intrusive-sendinput", json!(true), false),
