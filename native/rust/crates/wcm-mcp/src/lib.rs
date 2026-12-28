@@ -173,6 +173,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_catalog_preserves_partial_clipboard_write_warning() {
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE".into(),
+            "1".into(),
+        );
+        let tool = wcm_core::list_mcp_tool_definitions(&env)
+            .into_iter()
+            .find(|tool| tool.name == "clipboard.set")
+            .unwrap();
+        let mcp_tool = to_mcp_tool(&tool);
+
+        assert!(
+            mcp_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("clipboardEmptied=true")
+        );
+        assert!(
+            mcp_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("non-recoverable")
+        );
+    }
+
+    #[test]
     fn initialize_negotiates_only_supported_protocol_versions() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);
