@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.348](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.349](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -81,6 +81,7 @@ The active window or a screen region is never substituted for a requested target
 ## Runtime controls
 
 - Do not automatically retry observe.start after a lost reply. Each successful call creates a separate session and can evict another at capacity. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
+- observe.events reports missedEvents relative to the requested cursor (default 0), while droppedEvents counts all events evicted from the session buffer. If missedEvents is positive, refresh the snapshot before relying on incremental changes. Resume with nextCursor.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
 - Treat a DOM targetId as an opaque, runtime-local locator. The page endpoint, page ID, selector, text and role are separate fields, including colons in CSS or labels. DOM script actions look up the current match, not a fixed node. Resolve again after a restart or navigation.
