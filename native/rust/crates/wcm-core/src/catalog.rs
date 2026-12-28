@@ -766,7 +766,10 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             risk: ToolRisk::Optional,
             default_visible: false,
             enable_env: Some("WINDOWS_CONTROL_MCP_ENABLE_CLIPBOARD_WRITE"),
-            input_schema: object_schema(json!({ "text": { "type": "string" } }), &["text"]),
+            input_schema: object_schema(
+                json!({ "text": { "type": "string", "description": "Text without NUL (U+0000) characters." } }),
+                &["text"],
+            ),
         },
         ToolDefinition {
             name: "window.focus",

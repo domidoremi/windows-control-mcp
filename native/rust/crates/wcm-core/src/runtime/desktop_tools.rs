@@ -459,7 +459,18 @@ impl Runtime {
         started_at: i64,
         args: &JsonObject,
     ) -> JsonObject {
-        let Some(text) = args.get("text").and_then(Value::as_str) else {
+        self.clipboard_set_with_provider(tool, started_at, args, clipboard::clipboard_set)
+    }
+
+    fn clipboard_set_with_provider(
+        &self,
+        tool: &ToolDefinition,
+        started_at: i64,
+        args: &JsonObject,
+        write: impl FnOnce(&str) -> Result<JsonObject, ProviderError>,
+    ) -> JsonObject {
+        // CF_UNICODETEXT readers stop at the first NUL, even inside a Rust string.
+        let Some(text) = args.get("text").and_then(Value::as_str).filter(|s| !s.contains('\0')) else {
             let mut ev = JsonObject::new();
             ev.insert("provider".to_string(), json!("windows-rust"));
             ev.insert("inputPath".to_string(), json!("$.text"));
@@ -471,22 +482,13 @@ impl Runtime {
                 tool,
                 started_at,
                 "validation_failed",
-                "clipboard.set requires string text.",
-                "Pass a string text argument.",
+                "clipboard.set requires a string without NUL characters.",
+                "Pass text without U+0000 to avoid truncation on Windows.",
                 ev,
                 false,
             );
         };
-        self.clipboard_write_result(tool, started_at, clipboard::clipboard_set(text))
-    }
-
-    fn clipboard_write_result(
-        &self,
-        tool: &ToolDefinition,
-        started_at: i64,
-        result: Result<JsonObject, ProviderError>,
-    ) -> JsonObject {
-        match result {
+        match write(text) {
             Ok(payload) => {
                 let mut ev = JsonObject::new();
                 ev.insert("provider".to_string(), json!("windows-rust"));
@@ -1927,6 +1929,36 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_set_rejects_nul_before_writing_and_preserves_valid_text() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let tool = crate::catalog::tool_by_name("clipboard.set").unwrap();
+        for text in ["\0start", "左\0右", "end\0"] {
+            let result = runtime.clipboard_set_with_provider(
+                &tool,
+                now_ms(),
+                json!({"text": text}).as_object().unwrap(),
+                |_| panic!("invalid text reached the clipboard"),
+            );
+            assert_eq!(result["error"]["code"], json!("validation_failed"));
+            assert_eq!(result["evidence"]["inputPath"], json!("$.text"));
+            assert_eq!(result["evidence"]["dispatched"], json!(false));
+            assert_eq!(result["evidence"]["wroteText"], json!(false));
+        }
+        for text in ["", "中文😀\r\n", r"\0"] {
+            let result = runtime.clipboard_set_with_provider(
+                &tool,
+                now_ms(),
+                json!({"text": text}).as_object().unwrap(),
+                |received| {
+                    assert_eq!(received, text);
+                    Ok(JsonObject::new())
+                },
+            );
+            assert_eq!(result["ok"], json!(true));
+        }
+    }
+
+    #[test]
     fn clipboard_write_receipts_distinguish_unmodified_and_emptied_on_failure() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let tool = crate::catalog::tool_by_name("clipboard.set").unwrap();
@@ -1935,7 +1967,12 @@ mod tests {
             if emptied {
                 error.payload.insert("clipboardEmptied".into(), json!(true));
             }
-            let raw = runtime.clipboard_write_result(&tool, now_ms(), Err(error));
+            let raw = runtime.clipboard_set_with_provider(
+                &tool,
+                now_ms(),
+                json!({"text": "fixture"}).as_object().unwrap(),
+                |_| Err(error),
+            );
             let result = crate::apply_evidence_level(raw, None, None);
 
             assert_eq!(result["ok"], json!(false));
