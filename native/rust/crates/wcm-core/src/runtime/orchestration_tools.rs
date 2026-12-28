@@ -48,6 +48,7 @@ impl Runtime {
         started_at: i64,
         key: &str,
         plan_id: &str,
+        replay_only: bool,
         execute: impl FnOnce() -> JsonObject,
     ) -> JsonObject {
         if key.is_empty() {
@@ -148,6 +149,16 @@ impl Runtime {
                     }
                     return success(tool, started_at, data, ev);
                 }
+            }
+            if replay_only {
+                let mut ev = skipped_plan_evidence(plan_id);
+                ev.insert("degradedReason".into(), json!("idempotency_receipt_unavailable"));
+                return failure(
+                    tool, started_at, "observation_cancelled",
+                    "No cached receipt is available. No stages were executed.",
+                    "A missing receipt does not rule out prior execution. Inspect the target or audit records before continuing.",
+                    ev, false,
+                );
             }
             state.in_flight_plans.insert(replay_key.clone(), plan_id.to_string());
             PlanReservation { runtime: self, key: replay_key }
@@ -722,7 +733,8 @@ impl Runtime {
             return success(tool, started_at, data, ev);
         }
 
-        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, || {
+        let replay_only = args.get("replayOnly") == Some(&Value::Bool(true));
+        self.run_idempotent_plan(tool, started_at, idempotency_key, &plan.current_plan_id, replay_only, || {
             self.execute_automation_plan(tool, started_at, args, &plan)
         })
     }
@@ -1009,7 +1021,8 @@ impl Runtime {
         }
 
         let plan_id = &plan.current_plan_id;
-        self.run_idempotent_plan(tool, started_at, idempotency_key, plan_id, || {
+        let replay_only = args.get("replayOnly") == Some(&Value::Bool(true));
+        self.run_idempotent_plan(tool, started_at, idempotency_key, plan_id, replay_only, || {
             self.execute_workflow_plan(tool, started_at, plan_id, plan.steps, idempotency_key, patch_source_audit_id)
         })
     }
@@ -1375,7 +1388,7 @@ mod tests {
         patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"timeoutMs":100}}]);
         let audit = dir.join("audit.jsonl");
         let start = crate::now_ms();
-        let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, || {
+        let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, false, || {
             // Hold the first reservation, without holding a Runtime lock or relying on sleeps.
             assert!(runtime.state.try_write().is_ok());
             let pending = std::thread::scope(|scope| {
@@ -1414,6 +1427,48 @@ mod tests {
     }
 
     #[test]
+    fn replay_only_never_executes_on_a_missing_receipt() {
+        for (name, mut args) in [("automation.step", point_plan()), ("workflow.run", json!({
+            "idempotencyKey":"shared", "steps":[{"tool":"health", "arguments":{}}]
+        }))] {
+            let dir = std::env::temp_dir().join(format!("wcm-replay-{}", crate::trace_id()));
+            let mut env = crate::RuntimeEnv::new();
+            env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+            env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+            let rt = Runtime::new(env.clone());
+            let audit = dir.join("audit.jsonl");
+            args["replayOnly"] = json!(true);
+            let missing = rt.run_tool(name, &args);
+            assert_eq!(missing["evidence"]["degradedReason"], "idempotency_receipt_unavailable", "{name}: {missing:?}");
+            assert_eq!(missing["evidence"]["stepsRun"], 0);
+            assert_eq!(missing["error"]["recoverable"], false);
+            assert!(rt.state.read().unwrap().targets.is_empty());
+            assert!(!audit.exists());
+            args["replayOnly"] = json!(false);
+            let first = rt.run_tool(name, &args);
+            assert_eq!(first["ok"], true, "{name}: {first:?}");
+            args["replayOnly"] = json!(true);
+            let hit = rt.run_tool(name, &args);
+            assert_eq!(hit["data"]["replayed"], true);
+            assert_eq!(hit["evidence"]["stepsRun"], 0);
+            let restarted = Runtime::new(env).run_tool(name, &args);
+            assert_eq!(restarted["evidence"]["degradedReason"], "idempotency_receipt_unavailable");
+            for (field, value) in [("dryRun", json!(true)), ("replayOnly", json!("true")), ("idempotencyKey", json!(" "))] {
+                let mut invalid = args.clone();
+                invalid[field] = value;
+                assert_eq!(rt.run_tool(name, &invalid)["error"]["code"], "validation_failed");
+            }
+            args.as_object_mut().unwrap().remove("idempotencyKey");
+            assert_eq!(rt.run_tool(name, &args)["error"]["code"], "validation_failed");
+            if name == "workflow.run" {
+                assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
+                std::fs::remove_file(audit).unwrap();
+                std::fs::remove_dir(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn failed_automation_step_keeps_key_after_dispatch_or_window_wake() {
         let tool = crate::catalog::tool_by_name("automation.step").unwrap();
         for (dispatch, wake) in [(json!(true), false), (Value::Null, false), (json!(false), true)] {
@@ -1424,8 +1479,8 @@ mod tests {
                 "actionResult":{"evidence":{"dispatched":dispatch}},
                 "screenshotResult":{"evidence":{"dispatched":false}}
             }});
-            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", || receipt.as_object().unwrap().clone());
-            let retry = runtime.run_idempotent_plan(&tool, 0, "key", "plan", || panic!("step repeated"));
+            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || receipt.as_object().unwrap().clone());
+            let retry = runtime.run_idempotent_plan(&tool, 0, "key", "plan", false, || panic!("step repeated"));
             assert_eq!(first["error"]["recoverable"], false);
             assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
             assert_eq!(retry["error"]["recoverable"], false);
@@ -1434,7 +1489,7 @@ mod tests {
             let summary = summarize_evidence(retry.get("evidence"));
             assert_eq!(summary["priorFailure"]["actionDispatched"], dispatch);
             assert_eq!(summary["priorFailure"]["windowEffectPossible"], wake);
-            let changed = runtime.run_idempotent_plan(&tool, 0, "key", "other", || panic!("key rebound"));
+            let changed = runtime.run_idempotent_plan(&tool, 0, "key", "other", false, || panic!("key rebound"));
             assert_eq!(changed["error"]["code"], "validation_failed");
         }
     }
@@ -1637,7 +1692,7 @@ mod tests {
         let args = point_plan();
         let plan = build_automation_plan_checked(args.as_object().unwrap()).unwrap();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.run_idempotent_plan(&tool, crate::now_ms(), "shared", &plan.current_plan_id, || {
+            runtime.run_idempotent_plan(&tool, crate::now_ms(), "shared", &plan.current_plan_id, false, || {
                 let pending = runtime.run_tool(tool.name, &args);
                 assert_eq!(pending["error"]["code"], "observation_cancelled");
                 panic!("controlled plan unwind");

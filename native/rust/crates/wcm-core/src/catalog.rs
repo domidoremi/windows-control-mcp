@@ -129,6 +129,13 @@ fn visual_query_schema() -> Value {
     })
 }
 
+fn replay_only_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Require a cached receipt for this plan and idempotencyKey. Never execute on a miss. A miss does not prove the plan never ran. Cannot be combined with dryRun=true."
+    })
+}
+
 fn idempotency_key_schema() -> Value {
     json!({
         "type": "string",
@@ -389,6 +396,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean", "default": false },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "resolve": {
                         "type": "object",
                         "properties": {
@@ -980,6 +988,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
                     "dryRun": { "type": "boolean" },
                     "expectedPlanId": { "type": "string" },
                     "idempotencyKey": idempotency_key_schema(),
+                    "replayOnly": replay_only_schema(),
                     "recoveryPatchSourceAuditId": { "type": "string" },
                     "acknowledgeIntrusive": { "type": "boolean" },
                     "reason": { "type": "string" }
