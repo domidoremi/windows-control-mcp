@@ -88,6 +88,16 @@ impl Runtime {
                         ev, true,
                     );
                 }
+                if let Some(CachedPlan::FailedStep { prior_failure, .. }) = cached {
+                    ev.insert("degradedReason".into(), json!("prior_step_possible_side_effect"));
+                    ev.insert("priorFailure".into(), Value::Object(prior_failure.clone()));
+                    return failure(
+                        tool, started_at, "observation_cancelled",
+                        "The previous automation step may have changed the target. No stages were repeated.",
+                        "Inspect evidence.priorFailure and the current target. Do not repeat the step.",
+                        ev, false,
+                    );
+                }
                 if let Some(CachedPlan::FailedAfterExec { prior_failure, .. }) = cached {
                     ev.insert("degradedReason".into(), json!("prior_exec_dispatched"));
                     if let Some(id) = prior_failure.get("auditId") {
@@ -143,7 +153,38 @@ impl Runtime {
             PlanReservation { runtime: self, key: replay_key }
         };
 
-        let result = execute();
+        let mut result = execute();
+        if tool.name == "automation.step" && result.get("ok") == Some(&Value::Bool(false))
+            && let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut)
+        {
+            let action = evidence.get("actionResult");
+            let dispatched = action.and_then(|r| r.get("evidence")?.get("dispatched"));
+            let may_have_run = action.is_some() && dispatched != Some(&Value::Bool(false));
+            let wake = ["resolveResult", "actionResult", "screenshotResult"].iter().any(|stage| {
+                evidence.get(*stage).and_then(|r| r.get("evidence")).is_some_and(|ev| {
+                    ["minimizedWakeAttempted", "minimizedWakeApplied", "windowStateChanged"]
+                        .iter().any(|field| ev.get(*field) == Some(&Value::Bool(true)))
+                })
+            });
+            if may_have_run || wake {
+                let mut prior_failure = JsonObject::new();
+                prior_failure.insert("actionDispatched".into(), dispatched.cloned().unwrap_or(Value::Null));
+                prior_failure.insert("windowEffectPossible".into(), json!(wake));
+                if let Some(stage) = evidence.get("failedStep") {
+                    prior_failure.insert("failedStep".into(), stage.clone());
+                }
+                self.remember_plan(reservation.key.clone(), CachedPlan::FailedStep {
+                    plan_id: plan_id.to_string(), prior_failure,
+                });
+                evidence.insert("idempotencyKeyConsumed".into(), json!(true));
+                if let Some(error) = result.get_mut("error").and_then(Value::as_object_mut)
+                    && error.get("recoverable") == Some(&Value::Bool(true))
+                {
+                    error.insert("recoverable".into(), json!(false));
+                    error.insert("nextAction".into(), json!("Do not repeat the step. Inspect the target and stage receipts first."));
+                }
+            }
+        }
         if result.get("ok") == Some(&Value::Bool(true))
             && let Some(data) = result.get("data").and_then(Value::as_object)
         {
@@ -1373,6 +1414,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_automation_step_keeps_key_after_dispatch_or_window_wake() {
+        let tool = crate::catalog::tool_by_name("automation.step").unwrap();
+        for (dispatch, wake) in [(json!(true), false), (Value::Null, false), (json!(false), true)] {
+            let runtime = Runtime::new(crate::RuntimeEnv::new());
+            let receipt = json!({"ok":false, "error":{"recoverable":true}, "evidence":{
+                "failedStep":"screenshot.capture", "actionAttempted":true,
+                "resolveResult":{"evidence":{"minimizedWakeAttempted":wake}},
+                "actionResult":{"evidence":{"dispatched":dispatch}},
+                "screenshotResult":{"evidence":{"dispatched":false}}
+            }});
+            let first = runtime.run_idempotent_plan(&tool, 0, "key", "plan", || receipt.as_object().unwrap().clone());
+            let retry = runtime.run_idempotent_plan(&tool, 0, "key", "plan", || panic!("step repeated"));
+            assert_eq!(first["error"]["recoverable"], false);
+            assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+            assert_eq!(retry["error"]["recoverable"], false);
+            assert_eq!(retry["evidence"]["stepsRun"], 0);
+            assert_eq!(retry["evidence"]["priorFailure"]["failedStep"], "screenshot.capture");
+            let summary = summarize_evidence(retry.get("evidence"));
+            assert_eq!(summary["priorFailure"]["actionDispatched"], dispatch);
+            assert_eq!(summary["priorFailure"]["windowEffectPossible"], wake);
+            let changed = runtime.run_idempotent_plan(&tool, 0, "key", "other", || panic!("key rebound"));
+            assert_eq!(changed["error"]["code"], "validation_failed");
+        }
+    }
+
+    #[test]
     fn idempotency_releases_failed_steps_and_distinguishes_replay_from_a_new_observation() {
         let runtime = Runtime::new(crate::RuntimeEnv::new());
         let mut args = point_plan();
@@ -1384,6 +1451,7 @@ mod tests {
         assert_eq!(failed["evidence"]["actionResult"]["evidence"]["previewOnly"], true);
         assert_eq!(failed["evidence"]["screenshotResult"]["evidence"]["captureAttempted"], false);
         assert_eq!(failed["evidence"]["failedStep"], "screenshot.capture");
+        assert_ne!(failed["evidence"].get("idempotencyKeyConsumed"), Some(&json!(true)));
 
         let args = point_plan();
         let mut dry = args.clone();
