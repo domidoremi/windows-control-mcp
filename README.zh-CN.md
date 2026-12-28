@@ -2,7 +2,7 @@
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
-版本 [0.10.348](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
+版本 [0.10.349](./native/rust/Cargo.toml) · [更新记录](./CHANGELOG.md) · [工具目录](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP 是本地运行的 stdio MCP 服务，用于检查 Windows 应用、捕获指定窗口、定位控件，并在支持的操作后读回应用状态。
 
@@ -81,6 +81,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 ## 运行时控制
 
 - observe.start 回执丢失时，不要自动重试。每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
+- observe.events 的 missedEvents 表示从请求游标（默认 0）起已被淘汰的事件数，droppedEvents 表示会话缓冲区累计淘汰数。missedEvents 大于 0 时，先刷新快照再依赖增量变化，使用 nextCursor 续读。
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。

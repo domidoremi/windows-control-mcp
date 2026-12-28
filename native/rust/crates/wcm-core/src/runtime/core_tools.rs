@@ -1155,6 +1155,7 @@ impl Runtime {
         data.insert("nextCursor".to_string(), json!(next_cursor));
         data.insert("totalEvents".to_string(), json!(session.cursor));
         data.insert("droppedEvents".to_string(), json!(session.dropped_events));
+        data.insert("missedEvents".to_string(), json!(session.dropped_events.saturating_sub(requested_cursor)));
         let mut evidence = JsonObject::new();
         attach_observation_receipts(&mut evidence, events.iter());
         attach_frame_event_receipts(&mut evidence, events.iter());
@@ -4615,6 +4616,11 @@ mod tests {
         let args = json!({ "sessionId": "test", "cursor": 0.0, "limit": 1.0 });
         let first = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
         assert_eq!(first["data"]["cursor"], json!(1));
+        assert_eq!(first["data"]["missedEvents"], 1);
+        let resume = json!({ "sessionId": "test", "cursor": first["data"]["nextCursor"] });
+        let resumed = runtime.observe_events_dispatch(&tool, now_ms(), resume.as_object().unwrap());
+        assert_eq!(resumed["data"]["droppedEvents"], 1);
+        assert_eq!(resumed["data"]["missedEvents"], 0);
         assert_eq!(first["data"]["nextCursor"], json!(2));
         assert_eq!(first["data"]["events"].as_array().unwrap().len(), 1);
         assert_eq!(first["data"]["events"][0]["seq"], json!(1));
@@ -4622,6 +4628,7 @@ mod tests {
             let args = json!({ "sessionId": "test", "cursor": cursor, "limit": 1.0 });
             let page = runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
             assert_eq!(page["data"]["cursor"], json!(3));
+            assert_eq!(page["data"]["missedEvents"], 0);
             assert_eq!(page["data"]["nextCursor"], json!(3));
             assert!(page["data"]["events"].as_array().unwrap().is_empty());
         }
@@ -4659,6 +4666,7 @@ mod tests {
         let summary = read(0, 100, "summary");
         assert!(summary.get("data").is_none());
         assert_eq!(summary["summary"]["eventsCount"], 8);
+        assert_eq!(summary["summary"]["missedEvents"], 1);
         let receipts = summary["evidence"]["windowReceipts"].as_object().unwrap();
         assert_eq!(receipts.len(), 6);
         let by_type = |kind| receipts.values().find(|receipt| receipt["type"] == kind).unwrap();
