@@ -1458,6 +1458,14 @@ mod tests {
 
     #[test]
     fn workflow_side_effect_detection_covers_nested_and_secondary_receipts() {
+        for name in ["window.focus", "window.restore"] {
+            for dispatched in [true, false] {
+                let result = json!({"ok": false, "error": {"code": "verification_failed"},
+                    "evidence": {"dispatched": dispatched, "verified": false,
+                        "foregroundChanged": false, "restoreApplied": false}});
+                assert_eq!(workflow_step_may_have_side_effect(name, result.as_object().unwrap()), dispatched);
+            }
+        }
         let has_effect = |tool: &str, result: Value| {
             workflow_step_may_have_side_effect(tool, result.as_object().unwrap())
         };
