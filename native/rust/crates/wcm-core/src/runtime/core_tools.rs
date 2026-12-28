@@ -4790,6 +4790,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn workflow_native_drain_consumes_key_but_cached_page_does_not() {
+        let mut env = crate::RuntimeEnv::new();
+        env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
+        let runtime = Runtime::new(env);
+        let mut observed = session();
+        observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+        runtime.store_session(observed).unwrap();
+        for cached in [true, false] {
+            let plan = json!({
+                "idempotencyKey": format!("observe-drain-{cached}"),
+                "steps": [
+                    {"tool":"observe.events", "arguments":{"sessionId":"test", "cachedOnly":cached}},
+                    {"tool":"observe.events", "arguments":{"sessionId":"missing"}}
+                ]
+            });
+            let first = runtime.run_tool("workflow.run", &plan);
+            assert_eq!(first["evidence"]["failedStepIndex"], 1, "{first:?}");
+            let retry = runtime.run_tool("workflow.run", &plan);
+            if cached {
+                assert_eq!(retry["evidence"]["failedStepIndex"], 1);
+            } else {
+                assert_eq!(first["evidence"]["idempotencyKeyConsumed"], true);
+                assert_eq!(retry["evidence"]["degradedReason"], "prior_workflow_side_effect");
+                assert_eq!(retry["evidence"]["stepsRun"], 0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn window_receipts_survive_native_drain_failure_on_bounded_event_pages() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let native = uia_events::NativeSubscription::test_only_lease();

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
-Version [0.10.350](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
+Version [0.10.351](./native/rust/Cargo.toml) · [Changelog](./CHANGELOG.md) · [Tool catalog](./native/rust/crates/wcm-core/src/catalog.rs)
 
 Windows Control MCP is a local stdio MCP server for inspecting Windows applications, capturing selected windows, resolving controls and reading application state after supported actions.
 
@@ -13,6 +13,7 @@ Windows Control MCP is a local stdio MCP server for inspecting Windows applicati
 - If a response is lost, resend the same `automation.step` or `workflow.run` plan and `idempotencyKey` with `replayOnly: true` (omit `dryRun`). This checks the cache without executing steps. After restart or eviction, `idempotency_receipt_unavailable` does not mean the plan never ran.
 - For a failed workflow, use audit.query (if enabled) with the same idempotencyKey, action=workflow.run, includeSummary=true and evidenceLevel=standard. Check failedStepIndex (zero-based), failedStep and sideEffectObserved. Missing records or a false flag do not establish that retrying is safe.
 - `exec.run` succeeds only on exit code 0 without a timeout. Nonzero exit (`process_failed`) and timeout (`timeout`) stop the workflow. Once a process starts, a failure in that or any later step blocks reruns with the same `idempotencyKey` while cached in this runtime. Restart or eviction removes this protection. Check prior effects before retrying.
+- Applied window refreshes, native event drains and frame observations count as workflow side effects. Reading cached events alone does not consume the key on failure.
 - `workflow.run` records a bounded refusal after a prior step has produced a side effect or an indeterminate dispatch attempt. The same `idempotencyKey` is not replayed while that record remains cached; inspect `evidence.priorFailure` before starting recovery with a new key.
 - Covered-window capture, semantic actions and compatible background messages require validation for each application, version and action. Unsupported semantic actions stop before dispatch and do not fall back to window messages or system input.
 - Arbitrary applications and foreground-equivalent interaction while a window remains minimized are not guaranteed.
