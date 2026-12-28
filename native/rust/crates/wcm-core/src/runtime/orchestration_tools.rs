@@ -1036,12 +1036,12 @@ impl Runtime {
         idempotency_key: &str,
         patch_source_audit_id: &str,
     ) -> JsonObject {
-        let record_audit = |outcome: &str, request_ids: &JsonObject| {
+        let record_audit = |failed: Option<(usize, &str, bool)>, request_ids: &JsonObject| {
             let mut record = JsonObject::new();
             record.insert("action".into(), json!(tool.name));
             record.insert("capability".into(), json!(tool.capability));
             record.insert("profile".into(), json!(resolve_automation_profile(&self.env)));
-            record.insert("outcome".into(), json!(outcome));
+            record.insert("outcome".into(), json!(if failed.is_some() { "failure" } else { "success" }));
             record.insert("planId".into(), json!(plan_id));
             if !idempotency_key.is_empty() {
                 record.insert("idempotencyKey".into(), json!(idempotency_key));
@@ -1049,9 +1049,18 @@ impl Runtime {
             if !patch_source_audit_id.is_empty() {
                 record.insert("recoveryPatchSourceAuditId".into(), json!(patch_source_audit_id));
             }
-            // A later failure does not undo published requests. Persist only their IDs.
+            // Persist recovery metadata, never step arguments, output or provider messages.
+            let mut summary = JsonObject::new();
+            if let Some((index, name, effect)) = failed {
+                summary.insert("failedStepIndex".into(), json!(index));
+                summary.insert("failedStep".into(), json!(name));
+                summary.insert("sideEffectObserved".into(), json!(effect));
+            }
             if !request_ids.is_empty() {
-                record.insert("summary".into(), json!({ "adminRequestIds": request_ids }));
+                summary.insert("adminRequestIds".into(), json!(request_ids));
+            }
+            if !summary.is_empty() {
+                record.insert("summary".into(), Value::Object(summary));
             }
             write_audit_record(&self.env, record).ok()?.remove("auditId")
         };
@@ -1095,7 +1104,7 @@ impl Runtime {
                 // it proves that no action was dispatched. Only retain the key when the
                 // receipts show an effect (or an indeterminate attempt) that a replay could duplicate.
                 let should_cache_failure = side_effect_observed;
-                let audit_id = record_audit("failure", &admin_request_ids);
+                let audit_id = record_audit(Some((idx, &step.tool, side_effect_observed)), &admin_request_ids);
                 let mut ev = workflow_run_evidence(plan_id, step_receipts);
                 ev.insert("auditRecorded".into(), json!(audit_id.is_some()));
                 if let Some(id) = audit_id {
@@ -1155,7 +1164,7 @@ impl Runtime {
             }
         }
 
-        let audit_id = record_audit("success", &admin_request_ids);
+        let audit_id = record_audit(None, &admin_request_ids);
 
         let mut data = JsonObject::new();
         data.insert("planId".to_string(), json!(plan_id));
