@@ -999,7 +999,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "audit.query",
             title: "Query Audit",
-            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. To recover pending request IDs, filter workflow.run by idempotencyKey with includeSummary=true. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
+            description: "Query local audit records newest first. scanComplete covers only the current log. scanTruncated means limit or maxScan left older lines unchecked. unreadableRecords counts invalid lines and, with since, missing or invalid timestamps. Use standard evidence for records. Filter workflow.run by idempotencyKey with includeSummary=true. Failed runs can include summary.failedStepIndex (zero-based), failedStep and sideEffectObserved (includes uncertain dispatch). Missing or false does not prove retry safety. Check each record's summary.adminRequestIds even on failure. Missing IDs do not prove no request was created.",
             capability: "audit.query",
             provider: "audit",
             risk: ToolRisk::Read,
