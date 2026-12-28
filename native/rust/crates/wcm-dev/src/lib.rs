@@ -68,8 +68,13 @@ mod tests {
         };
         let created = install_client(options.clone())?;
         assert!(created.backup_path.is_none());
+        assert_eq!(created.profile, "manual");
         let config = crate::install::read_json_object(&config_path)?;
         assert!(config["mcpServers"]["windows-control-mcp"].is_object());
+        assert_eq!(
+            config["mcpServers"]["windows-control-mcp"]["env"]["WINDOWS_CONTROL_MCP_PROFILE"],
+            "manual"
+        );
 
         for servers in [json!([{"command": "other"}]), json!("other"), json!(null)] {
             let original = json!({"mcpServers": servers, "other": true}).to_string();
@@ -381,6 +386,16 @@ mod tests {
         });
         assert!(!after_uninstall.ok);
         assert_eq!(after_uninstall.config_status, "missing-entry");
+        let install_hint = after_uninstall
+            .next_actions
+            .iter()
+            .find(|action| action.action == "install-client-config")
+            .ok_or_else(|| "expected install-client-config action".to_owned())?;
+        assert!(
+            install_hint.command.contains("--profile \"manual\""),
+            "default install hint should use the manual profile: {}",
+            install_hint.command
+        );
 
         let restored = rollback_client(Path::new(&first_backup), &config_path)?;
         assert!(restored.ok);
