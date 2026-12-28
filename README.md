@@ -78,7 +78,7 @@ The active window or a screen region is never substituted for a requested target
 
 ## Runtime controls
 
-- Do not automatically retry observe.start after a lost reply. Each successful call creates a separate session and can evict another at capacity. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
+- Without requestKey, do not automatically retry observe.start after a lost reply: each successful call creates a separate session and can evict another at capacity. When requestKey is supplied, retry only with the same key and equivalent parameters; the key is scoped to this runtime and remains bound while its session or tracked native cleanup exists. If cleanup is unconfirmed and no retry lease is available, it remains bound until the original TTL expires. It does not survive restart. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.
 - Set WINDOWS_CONTROL_MCP_DOM_CDP_URL for browser DOM targets. System input requires explicit authorization for the intrusive route and is never replayed after failure.
 - Treat a DOM targetId as an opaque, runtime-local locator. The page endpoint, page ID, selector, text and role are separate fields, including colons in CSS or labels. DOM script actions look up the current match, not a fixed node. Resolve again after a restart or navigation.

@@ -27,6 +27,7 @@ pub const MAX_SESSIONS: usize = 64;
 // Bound those retry leases just like live sessions; otherwise repeated failures
 // can retain an unbounded number of callbacks and native handles.
 pub const MAX_PENDING_NATIVE_CLEANUPS: usize = MAX_SESSIONS;
+pub const MAX_OBSERVATION_START_REQUEST_KEYS: usize = 128;
 pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
 pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 
@@ -125,6 +126,7 @@ struct RuntimeState {
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
     reserved_native_cleanup: usize,
+    observation_start_requests: HashMap<String, ObservationStartRequest>,
     in_flight_plans: HashMap<String, String>,
     cached_plans: HashMap<String, CachedPlan>,
     cached_plan_order: Vec<String>,
@@ -135,6 +137,14 @@ struct RuntimeState {
 struct PendingNativeCleanup {
     expires_at: i64,
     subscription: crate::providers::uia_events::NativeSubscription,
+}
+
+struct ObservationStartRequest {
+    fingerprint: JsonObject,
+    session_id: String,
+    expires_at: i64,
+    result: Option<JsonObject>,
+    retain_until_expiry: bool,
 }
 
 impl RuntimeState {
@@ -199,6 +209,34 @@ impl RuntimeState {
             self.retain_native_cleanup(session.id, session.expires_at, subscription, None);
         }
     }
+
+    fn prune_expired_sessions(&mut self, now: i64) {
+        let expired_ids: Vec<_> = self.sessions.values()
+            .filter(|session| session.expires_at <= now)
+            .map(|session| session.id.clone()).collect();
+        for id in expired_ids {
+            if let Some(expired) = self.sessions.remove(&id) {
+                self.retire_session(expired);
+            }
+        }
+    }
+
+    fn prune_observation_start_requests(&mut self, now: i64) {
+        self.prune_completed_native_cleanup();
+        let sessions = &self.sessions;
+        let pending_native_cleanup = &self.pending_native_cleanup;
+        self.observation_start_requests.retain(|_, request| {
+            if request.result.is_none() {
+                return true;
+            }
+            if request.retain_until_expiry && now < request.expires_at {
+                return true;
+            }
+            sessions.contains_key(&request.session_id)
+                || pending_native_cleanup.get(&request.session_id)
+                    .is_some_and(|pending| !pending.subscription.cleanup_complete())
+        });
+    }
 }
 
 pub struct Runtime {
@@ -210,6 +248,22 @@ pub struct Runtime {
 pub(super) struct NativeCleanupReservation<'a> {
     runtime: &'a Runtime,
     held: bool,
+}
+
+pub(super) enum ObservationStartAdmission<'a> {
+    Reserved(ObservationStartReservation<'a>),
+    Replay(JsonObject),
+    InProgress,
+    Conflict,
+    Capacity,
+    Unavailable,
+}
+
+pub(super) struct ObservationStartReservation<'a> {
+    runtime: &'a Runtime,
+    request_key: String,
+    session_id: String,
+    finalized: bool,
 }
 
 #[derive(Debug)]
@@ -252,6 +306,26 @@ impl Drop for NativeCleanupReservation<'_> {
     }
 }
 
+impl ObservationStartReservation<'_> {
+    pub(super) fn finish(&mut self, result: JsonObject, retain_until_expiry: bool) {
+        self.runtime.finish_observation_start_request(
+            &self.request_key,
+            &self.session_id,
+            result,
+            retain_until_expiry,
+        );
+        self.finalized = true;
+    }
+}
+
+impl Drop for ObservationStartReservation<'_> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.runtime.release_observation_start_request(&self.request_key, &self.session_id);
+        }
+    }
+}
+
 impl Runtime {
     pub fn new(env: RuntimeEnv) -> Self {
         let worker_executable = env.get("WINDOWS_CONTROL_MCP_ISOLATED_WORKER_BIN")
@@ -289,6 +363,73 @@ impl Runtime {
             runtime: self,
             held: true,
         }))
+    }
+
+    pub(super) fn reserve_observation_start(
+        &self,
+        request_key: String,
+        fingerprint: JsonObject,
+        session_id: String,
+        expires_at: i64,
+    ) -> ObservationStartAdmission<'_> {
+        let Ok(mut state) = self.state.write() else {
+            return ObservationStartAdmission::Unavailable;
+        };
+        let now = now_ms();
+        state.prune_expired_sessions(now);
+        state.prune_observation_start_requests(now);
+        if let Some(existing) = state.observation_start_requests.get(&request_key) {
+            if existing.fingerprint != fingerprint {
+                return ObservationStartAdmission::Conflict;
+            }
+            return match &existing.result {
+                Some(result) => ObservationStartAdmission::Replay(result.clone()),
+                None => ObservationStartAdmission::InProgress,
+            };
+        }
+        if state.observation_start_requests.len() >= MAX_OBSERVATION_START_REQUEST_KEYS {
+            return ObservationStartAdmission::Capacity;
+        }
+        state.observation_start_requests.insert(request_key.clone(), ObservationStartRequest {
+            fingerprint,
+            session_id: session_id.clone(),
+            expires_at,
+            result: None,
+            retain_until_expiry: false,
+        });
+        ObservationStartAdmission::Reserved(ObservationStartReservation {
+            runtime: self,
+            request_key,
+            session_id,
+            finalized: false,
+        })
+    }
+
+    fn finish_observation_start_request(
+        &self,
+        request_key: &str,
+        session_id: &str,
+        result: JsonObject,
+        retain_until_expiry: bool,
+    ) {
+        let Ok(mut state) = self.state.write() else { return; };
+        if let Some(request) = state.observation_start_requests.get_mut(request_key)
+            && request.session_id == session_id
+            && request.result.is_none()
+        {
+            request.result = Some(result);
+            request.retain_until_expiry = retain_until_expiry;
+        }
+        state.prune_observation_start_requests(now_ms());
+    }
+
+    fn release_observation_start_request(&self, request_key: &str, session_id: &str) {
+        let Ok(mut state) = self.state.write() else { return; };
+        if state.observation_start_requests.get(request_key)
+            .is_some_and(|request| request.session_id == session_id && request.result.is_none())
+        {
+            state.observation_start_requests.remove(request_key);
+        }
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
@@ -401,7 +542,9 @@ impl Runtime {
         let Ok(mut guard) = self.state.write() else {
             return Err(SessionStoreFailure::Unavailable(Box::new(session)));
         };
-        guard.prune_completed_native_cleanup();
+        let now = now_ms();
+        guard.prune_expired_sessions(now);
+        guard.prune_observation_start_requests(now);
         let new_session_has_native_lease = session
             .native_uia
             .as_ref()
@@ -410,16 +553,6 @@ impl Runtime {
         if new_session_has_native_lease && !has_reservation {
             return Err(SessionStoreFailure::CleanupCapacity(Box::new(session)));
         }
-        let now = now_ms();
-        let expired_ids: Vec<_> = guard.sessions.values()
-            .filter(|session| session.expires_at <= now)
-            .map(|session| session.id.clone()).collect();
-        for id in expired_ids {
-            if let Some(expired) = guard.sessions.remove(&id) {
-                guard.retire_session(expired);
-            }
-        }
-        guard.prune_completed_native_cleanup();
         // Enumeration, registration and waiting for the lock consume the new session's TTL.
         if session.expires_at <= now_ms() {
             return Err(SessionStoreFailure::Expired(Box::new(session)));
@@ -447,6 +580,7 @@ impl Runtime {
                 guard.retire_session(evicted);
             }
         }
+        guard.prune_observation_start_requests(now_ms());
         Ok(())
     }
 
@@ -491,6 +625,7 @@ impl Runtime {
             if let Some(expired) = guard.sessions.remove(session_id) {
                 guard.retire_session(expired);
             }
+            guard.prune_observation_start_requests(now_ms());
             return None;
         }
         guard.sessions.get_mut(session_id).map(f)

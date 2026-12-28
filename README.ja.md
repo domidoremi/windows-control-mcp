@@ -78,7 +78,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 ## 実行時制御
 
-- observe.start の応答が届かない場合は自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
+- requestKey なしで observe.start の応答が届かない場合は、自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。requestKey を指定した場合は、同じキーと同等のパラメーターでのみ再試行してください。キーは現在のランタイム内で有効で、セッションまたは追跡中のネイティブクリーンアップが残る間は固定されます。クリーンアップが未確認で再試行リースを保持できない場合、元の TTL が切れるまでキーを固定します。再起動後には引き継がれません。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。
 - ブラウザー DOM には WINDOWS_CONTROL_MCP_DOM_CDP_URL を指定します。システム入力には intrusive 経路への明示的な承認が必要で、失敗時に再送しません。
 - dom.find と DOM の target.resolve は解決時に空でないページ条件をすべて確認します。pageId は完全一致、pageUrl と pageTitle は大文字と小文字を区別する部分一致です。ページの WebSocket に直接接続した場合、接続先だけを確認し、タブを切り替えません。不一致なら dom_page_not_found、Target.getTargetInfo で確認できなければ dom_page_info_unavailable を返し、どちらも要素を検索しません。後者の場合は /json/list をサポートするループバック HTTP 接続を使用できます。条件なしの直接接続で返る direct は仮の値で、絞り込み用のページ ID ではありません。

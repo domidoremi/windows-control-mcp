@@ -78,7 +78,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ## 运行时控制
 
-- observe.start 回执丢失时，不要自动重试。每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
+- 未提供 requestKey 时，observe.start 回执丢失后不要自动重试：每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。提供 requestKey 后，只能使用相同 key 和等价参数重试；key 在当前运行时内有效，并在会话或已跟踪的原生清理租约仍存在时保持绑定。若清理未确认且没有可用重试租约，key 将保持绑定至原 TTL 到期；运行时重启后不保留。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。
 - 浏览器 DOM 目标使用 WINDOWS_CONTROL_MCP_DOM_CDP_URL。系统输入需要明确授权的 intrusive 路径，失败后不会重放。
 - dom.find 和 DOM 类型的 target.resolve 在定位时同时检查全部非空页面条件。pageId 精确匹配，pageUrl 和 pageTitle 区分大小写、按子串匹配。直连页面 WebSocket 只检查当前连接的页面，不切换标签页。条件不符返回 dom_page_not_found；无法通过 Target.getTargetInfo 确认页面时返回 dom_page_info_unavailable，可改用本机 HTTP 端点的 /json/list。两者均不查询元素。直连时若未指定页面条件，返回的 direct 是占位符，不是可用于筛选的页面 ID。
