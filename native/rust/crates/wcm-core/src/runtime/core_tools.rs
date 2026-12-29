@@ -16,6 +16,42 @@ use crate::types::{JsonObject, ToolDefinition};
 
 use super::{ObservationSession, Runtime, SessionStoreFailure};
 
+const NATIVE_CLEANUP_CAPACITY_NEXT_ACTION: &str = concat!(
+    "Stop an active UIA observation by its sessionId, or retry observe.stop for a known pending sessionId. ",
+    "If no sessionId is available, wait until native cleanup releases a capacity slot; an in-flight start completing may retain its slot.",
+);
+
+fn add_native_cleanup_capacity_limit(payload: &mut JsonObject) {
+    // Preserve the historical field for existing clients; the limit also
+    // covers active leases and reservations, not just pending cleanups.
+    payload.insert(
+        "pendingNativeCleanupLimit".to_string(),
+        json!(super::MAX_PENDING_NATIVE_CLEANUPS),
+    );
+    payload.insert(
+        "nativeCleanupLeaseLimit".to_string(),
+        json!(super::MAX_PENDING_NATIVE_CLEANUPS),
+    );
+}
+
+fn replay_observation_start_result(mut result: JsonObject, started_at: i64) -> JsonObject {
+    result.insert("durationMs".to_string(), json!(now_ms().saturating_sub(started_at)));
+    result.insert("traceId".to_string(), json!(trace_id()));
+    if let Some(evidence) = result.get_mut("evidence").and_then(Value::as_object_mut) {
+        evidence.insert("idempotentReplay".to_string(), json!(true));
+    }
+    result
+}
+
+fn observation_start_requires_key_retention(result: &JsonObject) -> bool {
+    let Some(evidence) = result.get("evidence").and_then(Value::as_object) else {
+        return false;
+    };
+    evidence.get("nativeCleanupRetryAvailable") != Some(&json!(true))
+        && (evidence.get("registrationOutcomeUnconfirmed") == Some(&json!(true))
+            || evidence.get("nativeCleanupPending") == Some(&json!(true)))
+}
+
 struct NativeWait {
     session_id: String,
     subscription: uia_events::NativeSubscription,
@@ -494,13 +530,165 @@ impl Runtime {
         if let Some(hash) = &uia_hash {
             hints.insert("windowHandleHash".to_string(), json!(hash));
         }
+        let request_key = match args.get("requestKey") {
+            None => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() && raw.chars().count() <= 128 => {
+                Some(raw.trim().to_string())
+            }
+            Some(_) => {
+                return self.observe_start_validation_failure(
+                    tool,
+                    started_at,
+                    "$.requestKey",
+                    "observe.start.requestKey must be a non-empty string of at most 128 characters when provided.",
+                );
+            }
+        };
+        let now = now_ms();
+        let session_id = format!("obs_{}", trace_id());
+        let expires_at = now.saturating_add(ttl_ms);
+        let mut start_reservation = if let Some(request_key) = request_key {
+            let mut fingerprint = JsonObject::new();
+            fingerprint.insert("ttlMs".to_string(), json!(ttl_ms));
+            fingerprint.insert("includeWindowSummary".to_string(), json!(include_window_summary));
+            fingerprint.insert("includeUiaEvents".to_string(), json!(include_uia_events));
+            fingerprint.insert("hints".to_string(), Value::Object(hints.clone()));
+            match self.reserve_observation_start(request_key, fingerprint, session_id.clone(), expires_at) {
+                super::ObservationStartAdmission::Reserved(reservation) => Some(reservation),
+                super::ObservationStartAdmission::Replay(result) => {
+                    return replay_observation_start_result(result, started_at);
+                }
+                super::ObservationStartAdmission::InProgress => {
+                    let mut evidence = JsonObject::new();
+                    evidence.insert("requestInProgress".to_string(), json!(true));
+                    evidence.insert("dispatched".to_string(), json!(false));
+                    evidence.insert("verified".to_string(), json!(false));
+                    return failure(
+                        tool,
+                        started_at,
+                        "idempotency_in_progress",
+                        "An observe.start call with this requestKey and parameters is still in progress.",
+                        "Wait for it to finish, then retry observe.start with the same requestKey and parameters.",
+                        evidence,
+                        true,
+                    );
+                }
+                super::ObservationStartAdmission::Conflict => {
+                    let mut evidence = JsonObject::new();
+                    evidence.insert("idempotencyKeyConflict".to_string(), json!(true));
+                    evidence.insert("dispatched".to_string(), json!(false));
+                    evidence.insert("verified".to_string(), json!(false));
+                    return failure(
+                        tool,
+                        started_at,
+                        "validation_failed",
+                        "This observe.start requestKey is already bound to different parameters.",
+                        "Use a new requestKey for different parameters or repeat the original request.",
+                        evidence,
+                        false,
+                    );
+                }
+                super::ObservationStartAdmission::Capacity => {
+                    let mut evidence = JsonObject::new();
+                    evidence.insert("degradedReason".to_string(), json!("observation_start_idempotency_capacity_exhausted"));
+                    evidence.insert("requestKeyCapacity".to_string(), json!(super::MAX_OBSERVATION_START_REQUEST_KEYS));
+                    evidence.insert("sessionStored".to_string(), json!(false));
+                    evidence.insert("dispatched".to_string(), json!(false));
+                    evidence.insert("verified".to_string(), json!(false));
+                    return failure(
+                        tool,
+                        started_at,
+                        "provider_unavailable",
+                        "Observation start request-key capacity is exhausted.",
+                        "Wait for keyed sessions or pending native cleanup to expire or finish before retrying.",
+                        evidence,
+                        true,
+                    );
+                }
+                super::ObservationStartAdmission::Unavailable => {
+                    let mut evidence = JsonObject::new();
+                    evidence.insert("degradedReason".to_string(), json!("observation_storage_unavailable"));
+                    evidence.insert("sessionStored".to_string(), json!(false));
+                    evidence.insert("dispatched".to_string(), json!(false));
+                    evidence.insert("verified".to_string(), json!(false));
+                    return failure(
+                        tool,
+                        started_at,
+                        "provider_unavailable",
+                        "Observation session storage is unavailable.",
+                        "Restart the runtime before retrying observe.start; this runtime cannot access observation storage.",
+                        evidence,
+                        true,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let mut cleanup_reservation = if include_uia_events {
+            match self.reserve_observation_cleanup() {
+                Ok(Some(reservation)) => Some(reservation),
+                Ok(None) => {
+                    let mut error = crate::providers::ProviderError::unavailable(
+                        "Native UIA cleanup retry capacity is exhausted.",
+                    );
+                    error.payload.insert(
+                        "degradedReason".to_string(),
+                        json!("native_cleanup_retry_capacity_exhausted"),
+                    );
+                    add_native_cleanup_capacity_limit(&mut error.payload);
+                    error.payload.insert("sessionStored".to_string(), json!(false));
+                    error.payload.insert(
+                        "nativeUiaSubscriptionAttempted".to_string(),
+                        json!(false),
+                    );
+                    error.payload.insert("dispatched".to_string(), json!(false));
+                    error.payload.insert("verified".to_string(), json!(false));
+                    let result = self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &error,
+                        NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+                    );
+                    if let Some(reservation) = start_reservation.as_mut() {
+                        reservation.finish(result.clone(), false);
+                    }
+                    return result;
+                }
+                Err(super::NativeCleanupReservationError::StateUnavailable) => {
+                    let mut error = crate::providers::ProviderError::unavailable(
+                        "Observation session storage is unavailable.",
+                    );
+                    error.payload.insert(
+                        "degradedReason".to_string(),
+                        json!("observation_storage_unavailable"),
+                    );
+                    error.payload.insert("sessionStored".to_string(), json!(false));
+                    error.payload.insert(
+                        "nativeUiaSubscriptionAttempted".to_string(),
+                        json!(false),
+                    );
+                    error.payload.insert("dispatched".to_string(), json!(false));
+                    error.payload.insert("verified".to_string(), json!(false));
+                    let result = self.windows_provider_failure(
+                        tool,
+                        started_at,
+                        &error,
+                        "Restart the runtime before retrying observe.start; this runtime cannot access observation storage.",
+                    );
+                    if let Some(reservation) = start_reservation.as_mut() {
+                        reservation.finish(result.clone(), false);
+                    }
+                    return result;
+                }
+            }
+        } else {
+            None
+        };
         let before_session = window::SessionSnapshot::capture();
         let minimized_before = if include_uia_events {
             crate::providers::action_evidence::minimized_state(uia_hash.as_deref())
         } else { None };
-        let now = now_ms();
-        let session_id = format!("obs_{}", trace_id());
-        let expires_at = now.saturating_add(ttl_ms);
         let initial_summary = if include_window_summary {
             match collect_lightweight_window_summary(64) {
                 Ok(summary) => summary,
@@ -515,10 +703,14 @@ impl Runtime {
                         &mut error.payload, before_session, window::SessionSnapshot::capture(),
                         minimized_before, minimized_after,
                     );
-                    return self.windows_provider_failure(
+                    let result = self.windows_provider_failure(
                         tool, started_at, &error,
                         "Inspect the window enumeration diagnostics. No observation session was created.",
                     );
+                    if let Some(reservation) = start_reservation.as_mut() {
+                        reservation.finish(result.clone(), false);
+                    }
+                    return result;
                 }
             }
         } else {
@@ -531,10 +723,19 @@ impl Runtime {
         let native_uia = match uia_hash.as_deref().filter(|_| include_uia_events) {
             Some(hash) => {
                 let remaining_ttl = expires_at.saturating_sub(now_ms()).max(0) as u64;
-                match uia_events::subscribe(&session_id, hash, Duration::from_millis(remaining_ttl)) {
+                match uia_events::subscribe(
+                    &session_id,
+                    hash,
+                    Duration::from_millis(remaining_ttl),
+                ) {
                     Ok(subscription) => Some(subscription),
                     Err(failure) => {
-                        let mut error = self.failed_observation_subscription(failure, &session_id, expires_at);
+                        let mut error = self.failed_observation_subscription(
+                            failure,
+                            &session_id,
+                            expires_at,
+                            cleanup_reservation.as_mut(),
+                        );
                         crate::providers::action_evidence::attach_session(
                             &mut error.payload, before_session, window::SessionSnapshot::capture(),
                             minimized_before, crate::providers::action_evidence::minimized_state(Some(hash)),
@@ -548,7 +749,7 @@ impl Runtime {
                         error.payload.insert("dispatched".into(), json!(false));
                         error.payload.insert("fallbackAttempted".to_string(), json!(false));
                         error.payload.insert("verified".to_string(), json!(false));
-                        return self.windows_provider_failure(
+                        let result = self.windows_provider_failure(
                             tool, started_at, &error,
                             if error.payload.get("nativeCleanupRetryAvailable") == Some(&json!(true)) {
                                 "Retry observe.stop with this sessionId to acknowledge native handler removal."
@@ -558,6 +759,11 @@ impl Runtime {
                                 "Inspect native UIA diagnostics or explicitly retry request-driven observation; no session was created."
                             },
                         );
+                        if let Some(reservation) = start_reservation.as_mut() {
+                            let retain_until_expiry = observation_start_requires_key_retention(&result);
+                            reservation.finish(result.clone(), retain_until_expiry);
+                        }
+                        return result;
                     }
                 }
             }
@@ -598,10 +804,22 @@ impl Runtime {
             start_ev.insert("activeWindowHash".to_string(), json!(ah));
         }
         session.push_event(start_ev);
-        if let Err(failure) = self.store_session(session) {
-            return self.observation_store_failure(
-                tool, started_at, failure, before_session, minimized_before,
+        if let Err(failure) = self
+            .store_session_with_reservation(session, cleanup_reservation.as_mut())
+        {
+            let result = self.observation_store_failure(
+                tool,
+                started_at,
+                failure,
+                before_session,
+                minimized_before,
+                cleanup_reservation.as_mut(),
             );
+            if let Some(reservation) = start_reservation.as_mut() {
+                let retain_until_expiry = observation_start_requires_key_retention(&result);
+                reservation.finish(result.clone(), retain_until_expiry);
+            }
+            return result;
         }
 
         let mut data = JsonObject::new();
@@ -641,6 +859,9 @@ impl Runtime {
         );
         evidence.insert("windowSummaryComplete".to_string(), json!(initial_summary.complete));
         evidence.insert("nativeRuntime".to_string(), json!("rust"));
+        if start_reservation.is_some() {
+            evidence.insert("requestKeyAccepted".to_string(), json!(true));
+        }
         mark_observation_only(&mut data);
         mark_observation_only(&mut evidence);
         if let Some(native_status) = native_status {
@@ -655,32 +876,44 @@ impl Runtime {
                 payload.insert("route".to_string(), json!("uia-native-events"));
             }
         }
-        success(tool, started_at, data, evidence)
+        let result = success(tool, started_at, data, evidence);
+        if let Some(reservation) = start_reservation.as_mut() {
+            reservation.finish(result.clone(), false);
+        }
+        result
     }
 
-    fn retain_observation_cleanup(
+    pub(super) fn retain_observation_cleanup(
         &self, session_id: &str, expires_at: i64, subscription: uia_events::NativeSubscription,
     ) -> bool {
         if let Ok(mut state) = self.state.write() {
-            state.retain_native_cleanup(session_id.to_string(), expires_at, subscription)
+            state.retain_native_cleanup(session_id.to_string(), expires_at, subscription, None)
         } else { false }
     }
 
     fn failed_observation_subscription(
         &self, failure: uia_events::SubscriptionFailure, session_id: &str, expires_at: i64,
+        reservation: Option<&mut super::NativeCleanupReservation<'_>>,
     ) -> crate::providers::ProviderError {
         let mut error = failure.error;
+        let cleanup_pending = failure.cleanup.is_some();
         let retry_available = failure.cleanup.is_some_and(|subscription| {
-            self.retain_observation_cleanup(session_id, expires_at, subscription)
+            if let Some(reservation) = reservation {
+                reservation.retain(session_id, expires_at, subscription)
+            } else {
+                self.retain_observation_cleanup(session_id, expires_at, subscription)
+            }
         });
         error.payload.insert("sessionId".to_string(), json!(session_id));
         error.payload.insert("nativeCleanupRetryAvailable".to_string(), json!(retry_available));
+        error.payload.insert("nativeCleanupPending".to_string(), json!(cleanup_pending));
         error
     }
 
     fn observation_store_failure(
         &self, tool: &ToolDefinition, started_at: i64, failure: SessionStoreFailure,
         before: window::SessionSnapshot, minimized_before: Option<bool>,
+        reservation: Option<&mut super::NativeCleanupReservation<'_>>,
     ) -> JsonObject {
         use crate::providers::ProviderError;
         let (session, mut error, mut next_action) = match failure {
@@ -695,6 +928,14 @@ impl Runtime {
                 error.payload.insert("degradedReason".to_string(), json!("observation_expired_before_storage"));
                 (session, error, "Inspect any native cleanup diagnostics and retry observe.start with a longer ttlMs.")
             }
+            SessionStoreFailure::CleanupCapacity(session) => {
+                let mut error = ProviderError::unavailable(
+                    "Native UIA cleanup retry capacity is exhausted.",
+                );
+                error.payload.insert("degradedReason".to_string(), json!("native_cleanup_retry_capacity_exhausted"));
+                add_native_cleanup_capacity_limit(&mut error.payload);
+                (session, error, NATIVE_CLEANUP_CAPACITY_NEXT_ACTION)
+            }
         };
         error.payload.insert("sessionId".to_string(), json!(session.id));
         error.payload.insert("expiresAt".to_string(), json!(session.expires_at));
@@ -706,12 +947,17 @@ impl Runtime {
             let cleanup = subscription.close();
             error.payload.insert("nativeHandlerRemovalAcknowledged".to_string(), json!(cleanup.is_ok()));
             if let Err(cleanup) = cleanup {
+                error.payload.insert("nativeCleanupPending".to_string(), json!(true));
                 error.payload.insert("nativeUiaCleanupError".to_string(), json!({
                     "code": cleanup.code, "message": cleanup.message, "evidence": cleanup.payload,
                 }));
-                let retry_available = self.retain_observation_cleanup(
-                    &session.id, session.expires_at, subscription.clone(),
-                );
+                let retry_available = if let Some(reservation) = reservation {
+                    reservation.retain(&session.id, session.expires_at, subscription.clone())
+                } else {
+                    self.retain_observation_cleanup(
+                        &session.id, session.expires_at, subscription.clone(),
+                    )
+                };
                 error.payload.insert("nativeCleanupRetryAvailable".to_string(), json!(retry_available));
                 if retry_available {
                     next_action = "Retry observe.stop with this sessionId to acknowledge native handler removal before starting another session.";
@@ -3299,7 +3545,7 @@ mod tests {
         let mut observed = session();
         observed.id = "native-toggle-wait".to_string();
         observed.native_uia = Some(native);
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
         let args = json!({"sessionId":"native-toggle-wait","eventFallbackMs":100});
         let mut query = JsonObject::new();
@@ -3429,7 +3675,7 @@ mod tests {
         let mut observed = session();
         observed.id = "native-wait-numbers".to_string();
         observed.native_uia = Some(native);
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
         let args: Value = serde_json::from_str(
             r#"{"sessionId":"native-wait-numbers","eventFallbackMs":100.0}"#,
@@ -3616,7 +3862,7 @@ mod tests {
         let mut observed = session();
         observed.id = "native-wait".to_string();
         observed.native_uia = Some(native.clone());
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         let tool = crate::catalog::tool_by_name("observe.waitFor").unwrap();
         let args = json!({"sessionId": "native-wait"});
         let mut query = JsonObject::new();
@@ -3766,6 +4012,230 @@ mod tests {
         assert_eq!(payload["degradedReason"], "subscription_cancelled");
         assert_eq!(payload["verified"], false);
         assert_eq!(payload["dispatched"], false);
+    }
+
+    #[test]
+    fn observation_start_request_key_replays_the_original_session_result() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let args = json!({"requestKey":" lost-reply ", "includeWindowSummary":false, "ttlMs":60000});
+        let first = runtime.run_tool("observe.start", &args);
+        assert_eq!(first["ok"], true, "{first:?}");
+        let replay = runtime.run_tool("observe.start", &json!({
+            "requestKey":"lost-reply", "includeWindowSummary":false, "ttlMs":60000,
+        }));
+        assert_eq!(replay["ok"], true, "{replay:?}");
+        assert_eq!(replay["data"]["sessionId"], first["data"]["sessionId"]);
+        assert_eq!(replay["data"]["expiresAt"], first["data"]["expiresAt"]);
+        assert_eq!(replay["evidence"]["idempotentReplay"], true);
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(runtime.state.read().unwrap().observation_start_requests.len(), 1);
+    }
+
+    #[test]
+    fn observation_start_rejects_raw_request_key_over_schema_length_before_reserving() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let request_key = format!(" {} ", "x".repeat(128));
+        let result = runtime.run_tool("observe.start", &json!({
+            "requestKey": request_key, "includeWindowSummary": false,
+        }));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "validation_failed");
+        assert_eq!(result["evidence"]["inputPath"], "$.requestKey");
+        assert!(runtime.state.read().unwrap().sessions.is_empty());
+        assert!(runtime.state.read().unwrap().observation_start_requests.is_empty());
+    }
+
+    #[test]
+    fn observation_start_request_key_is_released_after_its_session_is_stopped() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let args = json!({
+            "requestKey": "reuse-after-stop",
+            "includeWindowSummary": false,
+            "ttlMs": 60000,
+        });
+        let first = runtime.run_tool("observe.start", &args);
+        assert_eq!(first["ok"], true, "{first:?}");
+        let stopped = runtime.run_tool(
+            "observe.stop",
+            &json!({"sessionId": first["data"]["sessionId"]}),
+        );
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
+        assert_eq!(stopped["data"]["stopped"], true);
+
+        let next = runtime.run_tool("observe.start", &args);
+        assert_eq!(next["ok"], true, "{next:?}");
+        assert_ne!(next["data"]["sessionId"], first["data"]["sessionId"]);
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(runtime.state.read().unwrap().observation_start_requests.len(), 1);
+    }
+
+    #[test]
+    fn observation_start_request_key_conflict_is_rejected_before_creating_another_session() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let first = runtime.run_tool("observe.start", &json!({
+            "requestKey":"single-use", "includeWindowSummary":false, "ttlMs":60000,
+        }));
+        assert_eq!(first["ok"], true, "{first:?}");
+        let conflict = runtime.run_tool("observe.start", &json!({
+            "requestKey":"single-use", "includeWindowSummary":false, "ttlMs":61000,
+        }));
+        assert_eq!(conflict["ok"], false);
+        assert_eq!(conflict["error"]["code"], "validation_failed");
+        assert_eq!(conflict["evidence"]["idempotencyKeyConflict"], true);
+        assert_eq!(conflict["evidence"]["dispatched"], false);
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(runtime.state.read().unwrap().observation_start_requests.len(), 1);
+    }
+
+    #[test]
+    fn observation_start_without_request_key_keeps_creating_distinct_sessions() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let first = runtime.run_tool("observe.start", &json!({"includeWindowSummary":false}));
+        let second = runtime.run_tool("observe.start", &json!({"includeWindowSummary":false}));
+        assert_eq!(first["ok"], true, "{first:?}");
+        assert_eq!(second["ok"], true, "{second:?}");
+        assert_ne!(first["data"]["sessionId"], second["data"]["sessionId"]);
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 2);
+        assert!(runtime.state.read().unwrap().observation_start_requests.is_empty());
+    }
+
+    #[test]
+    fn observation_start_concurrent_same_key_creates_at_most_one_session() {
+        let runtime = std::sync::Arc::new(Runtime::new(crate::types::RuntimeEnv::new()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8).map(|_| {
+            let runtime = runtime.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                runtime.run_tool("observe.start", &json!({
+                    "requestKey":"parallel-start", "includeWindowSummary":false, "ttlMs":60000,
+                }))
+            })
+        }).collect();
+        let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
+        let successful: Vec<_> = results.iter().filter(|result| result["ok"] == true).collect();
+        assert!(!successful.is_empty(), "{results:?}");
+        let session_id = successful[0]["data"]["sessionId"].clone();
+        assert!(successful.iter().all(|result| result["data"]["sessionId"] == session_id));
+        assert!(results.iter().all(|result| result["ok"] == true
+            || result["error"]["code"] == "idempotency_in_progress"));
+        assert_eq!(runtime.state.read().unwrap().sessions.len(), 1);
+        assert_eq!(runtime.state.read().unwrap().observation_start_requests.len(), 1);
+    }
+
+    #[test]
+    fn observation_start_unconfirmed_result_keeps_its_key_bound_until_expiry() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let expires_at = now_ms().saturating_add(60_000);
+        let reservation = runtime.reserve_observation_start(
+            "unconfirmed".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+            "obs_unconfirmed".to_string(), expires_at,
+        );
+        let super::super::ObservationStartAdmission::Reserved(mut reservation) = reservation else {
+            panic!("expected request reservation");
+        };
+        let error = failure(
+            &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(),
+            "timeout", "registration reply unavailable", "inspect cleanup", JsonObject::new(), true,
+        );
+        reservation.finish(error.clone(), true);
+        match runtime.reserve_observation_start(
+            "unconfirmed".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+            "obs_retry".to_string(), expires_at,
+        ) {
+            super::super::ObservationStartAdmission::Replay(replay) => assert_eq!(replay["error"]["code"], "timeout"),
+            _ => panic!("unconfirmed registration must not be replayed as a new subscription"),
+        }
+        {
+            let mut state = runtime.state.write().unwrap();
+            state.prune_observation_start_requests(expires_at);
+            assert!(state.observation_start_requests.is_empty());
+        }
+        assert!(matches!(
+            runtime.reserve_observation_start(
+                "unconfirmed".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+                "obs_after_expiry".to_string(), expires_at + 1,
+            ),
+            super::super::ObservationStartAdmission::Reserved(_),
+        ));
+    }
+
+    #[test]
+    fn observation_start_cleanup_without_retry_lease_keeps_its_key_bound_until_expiry() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let expires_at = now_ms().saturating_add(60_000);
+        let reservation = runtime.reserve_observation_start(
+            "untracked-cleanup".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+            "obs_untracked_cleanup".to_string(), expires_at,
+        );
+        let super::super::ObservationStartAdmission::Reserved(mut reservation) = reservation else {
+            panic!("expected request reservation");
+        };
+        let mut result = JsonObject::new();
+        result.insert("evidence".to_string(), json!({
+            "nativeCleanupPending": true,
+            "nativeCleanupRetryAvailable": false,
+        }));
+        assert!(super::observation_start_requires_key_retention(&result));
+        reservation.finish(
+            result.clone(),
+            super::observation_start_requires_key_retention(&result),
+        );
+        assert!(matches!(
+            runtime.reserve_observation_start(
+                "untracked-cleanup".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+                "obs_retry".to_string(), expires_at,
+            ),
+            super::super::ObservationStartAdmission::Replay(_)
+        ));
+        {
+            let mut state = runtime.state.write().unwrap();
+            state.prune_observation_start_requests(expires_at);
+            assert!(state.observation_start_requests.is_empty());
+        }
+        assert!(matches!(
+            runtime.reserve_observation_start(
+                "untracked-cleanup".to_string(), json!({"includeUiaEvents":true}).as_object().unwrap().clone(),
+                "obs_after_expiry".to_string(), expires_at + 1,
+            ),
+            super::super::ObservationStartAdmission::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn observation_start_request_key_storage_is_bounded_and_releases_in_flight_entries() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let expires_at = now_ms().saturating_add(60_000);
+        let mut reservations = Vec::new();
+        for index in 0..super::super::MAX_OBSERVATION_START_REQUEST_KEYS {
+            let admission = runtime.reserve_observation_start(
+                format!("capacity-{index}"),
+                JsonObject::new(),
+                format!("obs_capacity_{index}"),
+                expires_at,
+            );
+            let super::super::ObservationStartAdmission::Reserved(reservation) = admission else {
+                panic!("request-key capacity should admit its configured maximum");
+            };
+            reservations.push(reservation);
+        }
+        assert!(matches!(
+            runtime.reserve_observation_start(
+                "capacity-overflow".to_string(),
+                JsonObject::new(),
+                "obs_capacity_overflow".to_string(),
+                expires_at,
+            ),
+            super::super::ObservationStartAdmission::Capacity
+        ));
+        assert_eq!(
+            runtime.state.read().unwrap().observation_start_requests.len(),
+            super::super::MAX_OBSERVATION_START_REQUEST_KEYS,
+        );
+
+        drop(reservations);
+        assert!(runtime.state.read().unwrap().observation_start_requests.is_empty());
     }
 
     #[test]
@@ -3933,7 +4403,7 @@ mod tests {
         let rejected = runtime.store_session(expired).unwrap_err();
         let failed = runtime.observation_store_failure(
             &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(), rejected,
-            window::SessionSnapshot::capture(), None,
+            window::SessionSnapshot::capture(), None, None,
         );
         assert_eq!(failed["error"]["code"], "timeout");
         assert_eq!(failed["evidence"]["degradedReason"], "observation_expired_before_storage");
@@ -3951,10 +4421,11 @@ mod tests {
         let mut expired = session();
         expired.expires_at = 0;
         expired.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
-        let rejected = runtime.store_session(expired).unwrap_err();
+        let mut reservation = runtime.reserve_observation_cleanup().unwrap().unwrap();
+        let rejected = runtime.store_session_with_reservation(expired, Some(&mut reservation)).unwrap_err();
         let failed = runtime.observation_store_failure(
             &crate::catalog::tool_by_name("observe.start").unwrap(), now_ms(), rejected,
-            window::SessionSnapshot::capture(), None,
+            window::SessionSnapshot::capture(), None, Some(&mut reservation),
         );
         let summary = crate::result::apply_evidence_level(failed, Some("summary"), None);
         assert_eq!(summary["error"]["code"], "timeout");
@@ -3975,7 +4446,11 @@ mod tests {
     }
 
     fn store_then_expire(runtime: &Runtime, observed: ObservationSession) {
-        runtime.store_session(observed).unwrap();
+        if observed.native_uia.is_some() {
+            store_native_session(runtime, observed);
+        } else {
+            runtime.store_session(observed).unwrap();
+        }
         runtime.state.write().unwrap().sessions.get_mut("test").unwrap().expires_at = 0;
     }
 
@@ -4012,6 +4487,32 @@ mod tests {
         assert_eq!(evidence["releasedBuffers"], false);
         assert_eq!(evidence["dispatched"], false);
         assert!(runtime.state.read().unwrap().sessions.contains_key("test"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn observation_stop_acknowledges_live_pending_cleanup_without_marking_session_expired() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let expires_at = now_ms().saturating_add(60_000);
+        let (native, worker) = uia_events::NativeSubscription::test_only_cleanup_retry();
+        assert!(runtime.retain_observation_cleanup(
+            "live-start",
+            expires_at,
+            native,
+        ));
+
+        let failed = runtime.run_tool("observe.stop", &json!({"sessionId": "live-start"}));
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["evidence"]["sessionExpired"], false);
+        assert!(runtime.state.read().unwrap().pending_native_cleanup.contains_key("live-start"));
+
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": "live-start"}));
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
+        assert_eq!(stopped["data"]["stopped"], true);
+        assert_eq!(stopped["evidence"]["sessionExpired"], false);
+        assert_eq!(stopped["evidence"]["nativeHandlerRemovalAcknowledged"], true);
+        assert!(runtime.state.read().unwrap().pending_native_cleanup.is_empty());
+        assert_eq!(worker.join().unwrap(), 2);
     }
 
     #[cfg(windows)]
@@ -4056,7 +4557,7 @@ mod tests {
     fn failed_native_registration_retains_cleanup_without_an_observation_session() {
         let runtime = Runtime::new(crate::types::RuntimeEnv::new());
         let (failure, worker) = uia_events::test_only_failed_subscription();
-        let error = runtime.failed_observation_subscription(failure, "failed-start", 0);
+        let error = runtime.failed_observation_subscription(failure, "failed-start", 0, None);
         assert_eq!(error.message, "controlled partial registration failure");
         assert_eq!(error.payload["sessionId"], "failed-start");
         assert_eq!(error.payload["nativeCleanupRetryAvailable"], true);
@@ -4087,11 +4588,173 @@ mod tests {
         let error = runtime.failed_observation_subscription(uia_events::SubscriptionFailure {
             error: crate::providers::ProviderError::unavailable("controlled registration failure"),
             cleanup: Some(native),
-        }, "finished-start", 0);
+        }, "finished-start", 0, None);
         assert_eq!(error.payload["nativeCleanupRetryAvailable"], false);
         assert!(runtime.state.read().unwrap().pending_native_cleanup.is_empty());
         assert_eq!(runtime.run_tool("observe.stop", &json!({"sessionId": "finished-start"}))["data"]["stopped"], false);
         assert_eq!(worker.join().unwrap(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cleanup_retry_leases_reject_new_native_observations() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"),
+                0,
+                uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+        assert!(runtime.reserve_observation_cleanup().unwrap().is_none());
+        assert_eq!(
+            runtime.state.read().unwrap().pending_native_cleanup.len(),
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:test",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(
+            rejected["evidence"]["degradedReason"],
+            "native_cleanup_retry_capacity_exhausted",
+        );
+        assert_eq!(rejected["evidence"]["sessionStored"], false);
+        assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(
+            rejected["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["evidence"]["pendingNativeCleanupLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_native_observation_capacity_returns_recovery_for_active_leases() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            let mut observed = session();
+            observed.id = format!("active-{index}");
+            observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
+            store_native_session(&runtime, observed);
+        }
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:new",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(
+            rejected["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            rejected["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
+    }
+
+    #[test]
+    fn cleanup_capacity_store_failure_exposes_aggregate_lease_limit_and_recovery() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let failed = runtime.observation_store_failure(
+            &crate::catalog::tool_by_name("observe.start").unwrap(),
+            now_ms(),
+            SessionStoreFailure::CleanupCapacity(Box::new(session())),
+            window::SessionSnapshot::capture(),
+            None,
+            None,
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(
+            failed["evidence"]["nativeCleanupLeaseLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            failed["evidence"]["pendingNativeCleanupLimit"],
+            crate::runtime::MAX_PENDING_NATIVE_CLEANUPS,
+        );
+        assert_eq!(
+            failed["error"]["nextAction"],
+            NATIVE_CLEANUP_CAPACITY_NEXT_ACTION,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_native_cleanup_capacity_still_allows_lightweight_observations() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        for index in 0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"),
+                0,
+                uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+        let started = runtime.run_tool(
+            "observe.start",
+            &json!({"includeWindowSummary": false}),
+        );
+        assert_eq!(started["ok"], true, "{started:?}");
+        let session_id = started["data"]["sessionId"].as_str().unwrap_or_default();
+        assert!(!session_id.is_empty());
+        let stopped = runtime.run_tool("observe.stop", &json!({"sessionId": session_id}));
+        assert_eq!(stopped["ok"], true, "{stopped:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reserved_native_cleanup_capacity_gives_recovery_without_a_session_id() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let _reservations: Vec<_> = (0..crate::runtime::MAX_PENDING_NATIVE_CLEANUPS)
+            .map(|_| {
+                runtime
+                    .reserve_observation_cleanup()
+                    .expect("runtime storage is available")
+                    .expect("each in-flight reservation holds one capacity slot")
+            })
+            .collect();
+
+        let rejected = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:new",
+            }),
+        );
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(
+            rejected["evidence"]["degradedReason"],
+            "native_cleanup_retry_capacity_exhausted",
+        );
+        assert!(rejected["evidence"].get("sessionId").is_none());
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("wait until native cleanup releases a capacity slot"));
+        assert!(rejected["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("an in-flight start completing may retain its slot"));
     }
 
     #[test]
@@ -4113,6 +4776,41 @@ mod tests {
         assert_eq!(stopped["evidence"]["releasedBuffers"], false);
     }
 
+    #[test]
+    fn poisoned_storage_for_native_start_is_not_reported_as_capacity_exhaustion() {
+        let runtime = Runtime::new(crate::types::RuntimeEnv::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = runtime.state.write().unwrap();
+            assert_ne!(0, 0, "controlled storage poison");
+        }));
+
+        let failed = runtime.run_tool(
+            "observe.start",
+            &json!({
+                "includeWindowSummary": false,
+                "includeUiaEvents": true,
+                "windowHandleHash": "window:test",
+            }),
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"]["code"], "provider_unavailable");
+        assert_eq!(
+            failed["evidence"]["degradedReason"],
+            "observation_storage_unavailable",
+        );
+        assert_eq!(failed["evidence"]["sessionStored"], false);
+        assert_eq!(failed["evidence"]["nativeUiaSubscriptionAttempted"], false);
+        assert_eq!(failed["evidence"]["dispatched"], false);
+        assert_eq!(failed["evidence"]["verified"], false);
+        assert!(failed["evidence"].get("sessionId").is_none());
+        assert!(failed["evidence"].get("nativeCleanupLeaseLimit").is_none());
+        assert!(failed["evidence"].get("pendingNativeCleanupLimit").is_none());
+        assert!(failed["error"]["nextAction"]
+            .as_str()
+            .unwrap()
+            .contains("Restart the runtime before retrying observe.start"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_read_after_stop_or_expiry_leaves_signals_queued() {
@@ -4123,7 +4821,7 @@ mod tests {
             let mut original = session();
             original.native_uia = Some(native.clone());
             original.push_event(JsonObject::new());
-            runtime.store_session(original).unwrap();
+            store_native_session(&runtime, original);
             let mut held = runtime.live_session("test").unwrap();
             if expired {
                 runtime.state.write().unwrap().sessions.get_mut("test").unwrap().expires_at = 0;
@@ -4175,7 +4873,7 @@ mod tests {
                 native.test_only_poison_event_queue();
             }
             observed.native_uia = Some(native);
-            runtime.store_session(observed).unwrap();
+            store_native_session(&runtime, observed);
             let args = json!({"sessionId":"test", "refresh":false, "cursor":0, "limit":2});
             let result =
                 runtime.observe_events_dispatch(&tool, now_ms(), args.as_object().unwrap());
@@ -4238,7 +4936,7 @@ mod tests {
         let native = uia_events::NativeSubscription::test_only_lease();
         let mut original = session();
         original.native_uia = Some(native.clone());
-        runtime.store_session(original).unwrap();
+        store_native_session(&runtime, original);
         native.test_only_record("uia_property_changed");
         let args = json!({"sessionId":"test", "refresh":false});
         let snapshot = runtime.observe_snapshot_dispatch(
@@ -4285,7 +4983,7 @@ mod tests {
             original.id = "native-lifecycle".to_string();
             original.expires_at = now_ms() + 60_000;
             original.native_uia = Some(native.clone());
-            runtime.store_session(original).unwrap();
+            store_native_session(&runtime, original);
             let held = runtime.live_session("native-lifecycle").unwrap();
             if removal.starts_with("expire") || removal == "prune" {
                 runtime.state.write().unwrap().sessions
@@ -4536,6 +5234,13 @@ mod tests {
             last_frame_observed_at: None,
             native_uia: None,
         }
+    }
+
+    fn store_native_session(runtime: &Runtime, observed: ObservationSession) {
+        let mut reservation = runtime.reserve_observation_cleanup()
+            .expect("test runtime storage is available")
+            .expect("test native session reserves cleanup capacity");
+        runtime.store_session_with_reservation(observed, Some(&mut reservation)).unwrap();
     }
 
     #[test]
@@ -4796,7 +5501,7 @@ mod tests {
         let runtime = Runtime::new(env);
         let mut observed = session();
         observed.native_uia = Some(uia_events::NativeSubscription::test_only_lease());
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         for cached in [true, false] {
             let plan = json!({
                 "idempotencyKey": format!("observe-drain-{cached}"),
@@ -4838,7 +5543,7 @@ mod tests {
         }
         observed.events.remove(0);
         observed.dropped_events = 1;
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         for (cursor, limit, expected_sequences) in [
             (0, 1, vec![]), (0, 3, vec![2, 3]), (4, 2, vec![4, 5]), (9999, 2, vec![]),
         ] {
@@ -4937,7 +5642,7 @@ mod tests {
         let retained_events = observed.events.clone();
         control.store_session(observed.clone()).unwrap();
         observed.native_uia = Some(native);
-        runtime.store_session(observed).unwrap();
+        store_native_session(&runtime, observed);
         for level in ["summary", "standard"] {
             for (cursor, limit, expected_sequences) in [
                 (0_usize, 1, vec![]), (0, 2, vec![2]), (2, 1, vec![2]),

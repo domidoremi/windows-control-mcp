@@ -2244,7 +2244,10 @@ mod tests {
     #[cfg(windows)]
     impl LiveTestResources {
         fn temp_image(&mut self, label: &str) -> std::path::PathBuf {
-            let path = std::env::temp_dir().join(format!("wcm-{label}-{}.png", crate::result::trace_id()));
+            // These files are committed through MoveFileExW, so stage them on the workspace volume.
+            let path = std::env::current_dir()
+                .expect("test cwd")
+                .join(format!("wcm-{label}-{}.png", crate::result::trace_id()));
             self.files.push(path.clone());
             path
         }

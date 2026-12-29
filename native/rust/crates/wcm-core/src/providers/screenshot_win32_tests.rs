@@ -205,6 +205,12 @@ impl Drop for PrintFixtureClass {
 }
 
 struct PrintFixturePng(std::path::PathBuf);
+impl PrintFixturePng {
+    fn new(file_name: String) -> Self {
+        // Keep MoveFileExW output fixtures on the workspace filesystem, not a sandboxed system-temp path.
+        Self(std::env::current_dir().expect("test cwd").join(file_name))
+    }
+}
 impl Drop for PrintFixturePng {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -1623,9 +1629,9 @@ fn wgc_budget_failure_must_not_attempt_print_window_fallback() {
         (FrameByteBudget::default(), 4096, 4097, 67_125_248),
     ] {
         let exceeded = budget.validate(width, height, "wgc_frame_content_size").unwrap_err();
-        let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        let output = PrintFixturePng::new(format!(
             "wcm-wgc-budget-{}.png", crate::result::trace_id(),
-        )));
+        ));
         assert!(!output.0.exists());
         let memory_error = capture_window_rgba_from_wgc_result(
             synthetic_target(), normalize_capture_bounds(0, 0, 2, 2),
@@ -1759,9 +1765,9 @@ fn bound_frame_lost_before_fallback_preserves_wgc_progress_without_creating_a_wo
 
 #[test]
 fn bound_file_stops_before_native_capture_fallback_or_output_without_overwriting_files() {
-    let file = PrintFixturePng(std::env::temp_dir().join(format!(
+    let file = PrintFixturePng::new(format!(
         "wcm-bound-file-{}.png", crate::result::trace_id(),
-    )));
+    ));
     fs::write(&file.0, b"original").unwrap();
     let bounds = normalize_capture_bounds(0, 0, 2, 2);
     let budget = FrameByteBudget::default();
@@ -2023,7 +2029,10 @@ fn deferred_file_output_preserves_locked_target_when_commit_fails() {
 }
 
 fn deferred_output_fixture(prefix: &str) -> PrintFixturePng {
-    PrintFixturePng(std::env::temp_dir().join(format!("{prefix}-{}.png", crate::result::trace_id())))
+    PrintFixturePng::new(format!(
+        "{prefix}-{}.png",
+        crate::result::trace_id(),
+    ))
 }
 
 #[test]
@@ -2327,9 +2336,9 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
     assert_eq!(PRINT_WINDOW_CALLS.load(Ordering::SeqCst), print_calls);
     assert!(report_only_minimized);
 
-    let placeholder = PrintFixturePng(std::env::temp_dir().join(format!(
+    let placeholder = PrintFixturePng::new(format!(
         "wcm-minimized-placeholder-{}.png", crate::result::trace_id(),
-    )));
+    ));
     let before = SessionSnapshot::capture();
     let metadata = screenshot_capture_with_options(&hash, &placeholder.0, CaptureOptions::default()).unwrap();
     let external = SessionSnapshot::capture().observation_since(before);
@@ -2499,9 +2508,9 @@ fn live_minimized_image_query_requires_explicit_wake_and_retains_capture_evidenc
 #[test]
 fn wgc_cleanup_failure_withholds_memory_and_png_after_completed_readback() {
     let bounds = normalize_capture_bounds(20, 30, 22, 32);
-    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+    let output = PrintFixturePng::new(format!(
         "wcm-wgc-cleanup-{}.png", crate::result::trace_id(),
-    )));
+    ));
     assert!(!output.0.exists());
     let memory_error = capture_window_rgba_from_wgc_result(
         synthetic_target(), bounds, Ok(controlled_wgc_frame()), controlled_wgc_cleanup(true), FrameByteBudget::default(),
@@ -2660,9 +2669,9 @@ fn sparse_wgc_content_survives_memory_and_png_without_fallback() {
     assert_eq!(frame.capture_evidence()["printWindowFallbackAttempted"], json!(false));
     assert_eq!(frame.rgba, source.rgba);
 
-    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+    let output = PrintFixturePng::new(format!(
         "wcm-sparse-wgc-{}.png", crate::result::trace_id(),
-    )));
+    ));
     let result = capture_window_background_from_wgc_result(
         synthetic_target(), bounds, &stable_output(&output.0), Ok(source), controlled_wgc_cleanup(false), budget,
     );
@@ -2702,9 +2711,9 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
     assert_eq!(evidence["wgcCleanup"]["resourceReleaseVerified"], json!(false));
     assert_eq!(evidence["foregroundPreserved"], json!(null));
     assert_eq!(evidence["backgroundSafe"], json!(false));
-    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+    let output = PrintFixturePng::new(format!(
         "wcm-wgc-cleanup-ack-{}.png", crate::result::trace_id(),
-    )));
+    ));
     let outcome = capture_window_background_from_wgc_result(
         synthetic_target(), bounds, &stable_output(&output.0), Ok(controlled_wgc_frame()), controlled_wgc_cleanup(false),
         FrameByteBudget::default(),
@@ -2725,9 +2734,9 @@ fn acknowledged_wgc_cleanup_is_retained_without_claiming_verified_resource_relea
 
 #[test]
 fn png_metadata_failure_preserves_native_frame_diagnostics_without_delivery() {
-    let file = PrintFixturePng(std::env::temp_dir().join(format!(
+    let file = PrintFixturePng::new(format!(
         "wcm-metadata-{}.png", crate::result::trace_id(),
-    )));
+    ));
     let output = stable_output(&file.0);
     let bounds = normalize_capture_bounds(0, 0, 2, 2);
     let budget = FrameByteBudget::default();
@@ -2771,9 +2780,9 @@ fn png_metadata_failure_preserves_native_frame_diagnostics_without_delivery() {
 #[test]
 fn completed_native_frames_retain_readback_when_png_output_write_fails() {
     let (_class, window, outer, _, visible) = print_fixture(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let output = PrintFixturePng(std::env::temp_dir().join(format!(
+    let output = PrintFixturePng::new(format!(
         "wcm-capture-output-blocker-{}.png", crate::result::trace_id(),
-    )));
+    ));
     // Own an exclusive file so its child path cannot become an output directory.
     drop(fs::OpenOptions::new().write(true).create_new(true).open(&output.0).unwrap());
     let blocked_path = output.0.join("shot.png");
@@ -2932,10 +2941,10 @@ fn print_window_png_fallback_preserves_outer_extent_and_client_edge_marker() {
         let (_class, window, outer, _, visible) = print_fixture(target_context);
         let (marker_center, edge_center) = print_marker_centers(window.0);
         let _host = PrintFixtureDpi::enter(DPI_AWARENESS_CONTEXT_UNAWARE);
-        let output = PrintFixturePng(std::env::temp_dir().join(format!(
+        let output = PrintFixturePng::new(format!(
             "wcm-print-window-{}.png",
             crate::result::trace_id(),
-        )));
+        ));
         let before = SessionSnapshot::capture();
         let outcome = capture_window_background_from_wgc_result(
             (window.0, TargetIdentity::capture(window.0).unwrap()),

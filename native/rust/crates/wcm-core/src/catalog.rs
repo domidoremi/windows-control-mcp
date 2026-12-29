@@ -251,7 +251,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "observe.start",
             title: "Start Observation",
-            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back. If nativeCleanupRetryAvailable=true after failure, use its sessionId with observe.stop to retry pending handler removal. Initial enumeration failure reports sessionStored=false and nativeUiaSubscriptionAttempted=false.",
+            description: "Create a bounded observation session without screenshot, OCR, or full UIA scan. An optional requestKey makes same-parameter retries idempotent within this runtime while its session or tracked native cleanup exists; if cleanup is unconfirmed and no retry lease is available, the key remains bound until its TTL expires. Keys do not survive restart. includeUiaEvents opt-in requires an explicit target window or hint and registers native structure/property signals without waking it. Signals do not verify state or an action; registration failures do not fall back. If nativeCleanupRetryAvailable=true after failure, use its sessionId with observe.stop to retry pending handler removal. Initial enumeration failure reports sessionStored=false and nativeUiaSubscriptionAttempted=false.",
             capability: "observe.session",
             provider: "core",
             risk: ToolRisk::Observe,
@@ -259,6 +259,7 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
             enable_env: None,
             input_schema: object_schema(
                 json!({
+                    "requestKey": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S", "description": "Optional per-runtime idempotency key. Repeating the same key with equivalent parameters reuses the original result while its session or tracked native cleanup remains. If cleanup is unconfirmed and no retry lease is available, the key remains bound until its TTL expires. Keys do not survive runtime restart." },
                     "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 1800000, "default": 300000, "description": "Includes initial enumeration and registration. Expiry during registration or at storage returns timeout with sessionStored=false and any native cleanup diagnostics. registrationOutcomeUnconfirmed=true means the registration reply was unavailable." },
                     "includeUiaEvents": { "type": "boolean", "default": false, "description": "Opt in to native target-subtree signals; no event is not proof of unchanged state." },
                     "windowHandleHash": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Nonblank target for frames and native UIA. Overrides hints.windowHandleHash. Required directly or in hints when includeUiaEvents=true." },

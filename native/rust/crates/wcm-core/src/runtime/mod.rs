@@ -23,6 +23,11 @@ pub const SCREENSHOT_MIN_INTERVAL_MS: i64 = 1000;
 pub const MAX_IDEMPOTENCY_KEYS: usize = 100;
 pub const MAX_TARGETS: usize = 512;
 pub const MAX_SESSIONS: usize = 64;
+// A failed native UIA removal keeps a lease alive so `observe.stop` can retry.
+// Bound those retry leases just like live sessions; otherwise repeated failures
+// can retain an unbounded number of callbacks and native handles.
+pub const MAX_PENDING_NATIVE_CLEANUPS: usize = MAX_SESSIONS;
+pub const MAX_OBSERVATION_START_REQUEST_KEYS: usize = 128;
 pub const AUTOMATION_STEP_REPLAY_PREFIX: &str = "automation.step:";
 pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 
@@ -30,6 +35,7 @@ pub const WORKFLOW_RUN_REPLAY_PREFIX: &str = "workflow.run:";
 enum SessionStoreFailure {
     Unavailable(Box<ObservationSession>),
     Expired(Box<ObservationSession>),
+    CleanupCapacity(Box<ObservationSession>),
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +130,8 @@ struct RuntimeState {
     target_order: VecDeque<String>,
     sessions: HashMap<String, ObservationSession>,
     pending_native_cleanup: HashMap<String, PendingNativeCleanup>,
+    reserved_native_cleanup: usize,
+    observation_start_requests: HashMap<String, ObservationStartRequest>,
     in_flight_plans: HashMap<String, String>,
     cached_plans: HashMap<String, CachedPlan>,
     cached_plan_order: Vec<String>,
@@ -136,14 +144,64 @@ struct PendingNativeCleanup {
     subscription: crate::providers::uia_events::NativeSubscription,
 }
 
+struct ObservationStartRequest {
+    fingerprint: JsonObject,
+    session_id: String,
+    expires_at: i64,
+    result: Option<JsonObject>,
+    retain_until_expiry: bool,
+}
+
 impl RuntimeState {
+    fn prune_completed_native_cleanup(&mut self) {
+        self.pending_native_cleanup
+            .retain(|_, pending| !pending.subscription.cleanup_complete());
+    }
+
+    fn native_cleanup_leases_in_use(&self) -> usize {
+        self.pending_native_cleanup.len()
+            + self.reserved_native_cleanup
+            + self
+                .sessions
+                .values()
+                .filter(|session| {
+                    session
+                        .native_uia
+                        .as_ref()
+                        .is_some_and(|subscription| !subscription.cleanup_complete())
+                })
+                .count()
+    }
+
+    fn reserve_native_cleanup(&mut self) -> bool {
+        self.prune_completed_native_cleanup();
+        if self.native_cleanup_leases_in_use() >= MAX_PENDING_NATIVE_CLEANUPS {
+            return false;
+        }
+        self.reserved_native_cleanup += 1;
+        true
+    }
+
     fn retain_native_cleanup(
-        &mut self, session_id: String, expires_at: i64,
+        &mut self,
+        session_id: String,
+        expires_at: i64,
         subscription: crate::providers::uia_events::NativeSubscription,
+        reservation: Option<&mut NativeCleanupReservation<'_>>,
     ) -> bool {
-        self.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
+        self.prune_completed_native_cleanup();
         subscription.cancel();
         if !subscription.cleanup_complete() {
+            if let Some(reservation) = reservation {
+                if !reservation.consume_locked(self) {
+                    return false;
+                }
+            } else if self.native_cleanup_leases_in_use() >= MAX_PENDING_NATIVE_CLEANUPS {
+                // Do not silently grow the retry lease set. The caller reports
+                // that an explicit retry is unavailable and the dropped lease
+                // still performs its best-effort cancellation.
+                return false;
+            }
             self.pending_native_cleanup.insert(session_id, PendingNativeCleanup { expires_at, subscription });
             return true;
         }
@@ -153,8 +211,36 @@ impl RuntimeState {
     fn retire_session(&mut self, session: ObservationSession) {
         if let Some(subscription) = session.native_uia {
             // Release observation buffers; retain only the cancelled lease until handler removal.
-            self.retain_native_cleanup(session.id, session.expires_at, subscription);
+            self.retain_native_cleanup(session.id, session.expires_at, subscription, None);
         }
+    }
+
+    fn prune_expired_sessions(&mut self, now: i64) {
+        let expired_ids: Vec<_> = self.sessions.values()
+            .filter(|session| session.expires_at <= now)
+            .map(|session| session.id.clone()).collect();
+        for id in expired_ids {
+            if let Some(expired) = self.sessions.remove(&id) {
+                self.retire_session(expired);
+            }
+        }
+    }
+
+    fn prune_observation_start_requests(&mut self, now: i64) {
+        self.prune_completed_native_cleanup();
+        let sessions = &self.sessions;
+        let pending_native_cleanup = &self.pending_native_cleanup;
+        self.observation_start_requests.retain(|_, request| {
+            if request.result.is_none() {
+                return true;
+            }
+            if request.retain_until_expiry && now < request.expires_at {
+                return true;
+            }
+            sessions.contains_key(&request.session_id)
+                || pending_native_cleanup.get(&request.session_id)
+                    .is_some_and(|pending| !pending.subscription.cleanup_complete())
+        });
     }
 }
 
@@ -162,6 +248,87 @@ pub struct Runtime {
     env: RuntimeEnv,
     state: RwLock<RuntimeState>,
     isolated_sessions: crate::providers::isolated_desktop::IsolationSessions,
+}
+
+pub(super) struct NativeCleanupReservation<'a> {
+    runtime: &'a Runtime,
+    held: bool,
+}
+
+pub(super) enum ObservationStartAdmission<'a> {
+    Reserved(ObservationStartReservation<'a>),
+    Replay(JsonObject),
+    InProgress,
+    Conflict,
+    Capacity,
+    Unavailable,
+}
+
+pub(super) struct ObservationStartReservation<'a> {
+    runtime: &'a Runtime,
+    request_key: String,
+    session_id: String,
+    finalized: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum NativeCleanupReservationError {
+    StateUnavailable,
+}
+
+impl NativeCleanupReservation<'_> {
+    fn consume_locked(&mut self, state: &mut RuntimeState) -> bool {
+        if !self.held || state.reserved_native_cleanup == 0 {
+            return false;
+        }
+        state.reserved_native_cleanup -= 1;
+        self.held = false;
+        true
+    }
+
+    fn retain(
+        &mut self,
+        session_id: &str,
+        expires_at: i64,
+        subscription: crate::providers::uia_events::NativeSubscription,
+    ) -> bool {
+        let runtime = self.runtime;
+        let Ok(mut state) = runtime.state.write() else { return false; };
+        state.retain_native_cleanup(session_id.to_string(), expires_at, subscription, Some(self))
+    }
+}
+
+impl Drop for NativeCleanupReservation<'_> {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        if let Ok(mut state) = self.runtime.state.write() {
+            debug_assert!(state.reserved_native_cleanup > 0);
+            state.reserved_native_cleanup = state.reserved_native_cleanup.saturating_sub(1);
+            self.held = false;
+        }
+    }
+}
+
+impl ObservationStartReservation<'_> {
+    pub(super) fn finish(&mut self, result: JsonObject, retain_until_expiry: bool) {
+        self.runtime.finish_observation_start_request(
+            &self.request_key,
+            &self.session_id,
+            result,
+            retain_until_expiry,
+        );
+        self.finalized = true;
+    }
+}
+
+impl Drop for ObservationStartReservation<'_> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.runtime.release_observation_start_request(&self.request_key, &self.session_id);
+        }
+    }
 }
 
 impl Runtime {
@@ -182,6 +349,92 @@ impl Runtime {
 
     pub fn env(&self) -> &RuntimeEnv {
         &self.env
+    }
+
+    // Count active leases and pending retries against one bound. Moving an
+    // active lease to pending cleanup keeps the count unchanged; a reservation
+    // protects the slot while native subscription work runs outside this lock.
+    pub(super) fn reserve_observation_cleanup(
+        &self,
+    ) -> Result<Option<NativeCleanupReservation<'_>>, NativeCleanupReservationError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| NativeCleanupReservationError::StateUnavailable)?;
+        if !state.reserve_native_cleanup() {
+            return Ok(None);
+        }
+        Ok(Some(NativeCleanupReservation {
+            runtime: self,
+            held: true,
+        }))
+    }
+
+    pub(super) fn reserve_observation_start(
+        &self,
+        request_key: String,
+        fingerprint: JsonObject,
+        session_id: String,
+        expires_at: i64,
+    ) -> ObservationStartAdmission<'_> {
+        let Ok(mut state) = self.state.write() else {
+            return ObservationStartAdmission::Unavailable;
+        };
+        let now = now_ms();
+        state.prune_expired_sessions(now);
+        state.prune_observation_start_requests(now);
+        if let Some(existing) = state.observation_start_requests.get(&request_key) {
+            if existing.fingerprint != fingerprint {
+                return ObservationStartAdmission::Conflict;
+            }
+            return match &existing.result {
+                Some(result) => ObservationStartAdmission::Replay(result.clone()),
+                None => ObservationStartAdmission::InProgress,
+            };
+        }
+        if state.observation_start_requests.len() >= MAX_OBSERVATION_START_REQUEST_KEYS {
+            return ObservationStartAdmission::Capacity;
+        }
+        state.observation_start_requests.insert(request_key.clone(), ObservationStartRequest {
+            fingerprint,
+            session_id: session_id.clone(),
+            expires_at,
+            result: None,
+            retain_until_expiry: false,
+        });
+        ObservationStartAdmission::Reserved(ObservationStartReservation {
+            runtime: self,
+            request_key,
+            session_id,
+            finalized: false,
+        })
+    }
+
+    fn finish_observation_start_request(
+        &self,
+        request_key: &str,
+        session_id: &str,
+        result: JsonObject,
+        retain_until_expiry: bool,
+    ) {
+        let Ok(mut state) = self.state.write() else { return; };
+        if let Some(request) = state.observation_start_requests.get_mut(request_key)
+            && request.session_id == session_id
+            && request.result.is_none()
+        {
+            request.result = Some(result);
+            request.retain_until_expiry = retain_until_expiry;
+        }
+        state.prune_observation_start_requests(now_ms());
+    }
+
+    fn release_observation_start_request(&self, request_key: &str, session_id: &str) {
+        let Ok(mut state) = self.state.write() else { return; };
+        if state.observation_start_requests.get(request_key)
+            .is_some_and(|request| request.session_id == session_id && request.result.is_none())
+        {
+            state.observation_start_requests.remove(request_key);
+        }
     }
 
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
@@ -282,23 +535,40 @@ impl Runtime {
         }
     }
 
+    #[cfg(test)]
     fn store_session(&self, session: ObservationSession) -> Result<(), SessionStoreFailure> {
+        self.store_session_with_reservation(session, None)
+    }
+
+    fn store_session_with_reservation(
+        &self,
+        session: ObservationSession,
+        mut reservation: Option<&mut NativeCleanupReservation<'_>>,
+    ) -> Result<(), SessionStoreFailure> {
         let Ok(mut guard) = self.state.write() else {
             return Err(SessionStoreFailure::Unavailable(Box::new(session)));
         };
         let now = now_ms();
-        let expired_ids: Vec<_> = guard.sessions.values()
-            .filter(|session| session.expires_at <= now)
-            .map(|session| session.id.clone()).collect();
-        for id in expired_ids {
-            if let Some(expired) = guard.sessions.remove(&id) {
-                guard.retire_session(expired);
-            }
+        guard.prune_expired_sessions(now);
+        guard.prune_observation_start_requests(now);
+        let new_session_has_native_lease = session
+            .native_uia
+            .as_ref()
+            .is_some_and(|subscription| !subscription.cleanup_complete());
+        let has_reservation = reservation.as_deref().is_some_and(|reservation| reservation.held);
+        if new_session_has_native_lease && !has_reservation {
+            return Err(SessionStoreFailure::CleanupCapacity(Box::new(session)));
         }
-        guard.pending_native_cleanup.retain(|_, pending| !pending.subscription.cleanup_complete());
         // Enumeration, registration and waiting for the lock consume the new session's TTL.
         if session.expires_at <= now_ms() {
             return Err(SessionStoreFailure::Expired(Box::new(session)));
+        }
+        if new_session_has_native_lease {
+            if let Some(reservation) = reservation.as_deref_mut() {
+                if !reservation.consume_locked(&mut guard) {
+                    return Err(SessionStoreFailure::Unavailable(Box::new(session)));
+                }
+            }
         }
         let new_id = session.id.clone();
         guard.sessions.insert(new_id.clone(), session);
@@ -316,6 +586,7 @@ impl Runtime {
                 guard.retire_session(evicted);
             }
         }
+        guard.prune_observation_start_requests(now_ms());
         Ok(())
     }
 
@@ -360,6 +631,7 @@ impl Runtime {
             if let Some(expired) = guard.sessions.remove(session_id) {
                 guard.retire_session(expired);
             }
+            guard.prune_observation_start_requests(now_ms());
             return None;
         }
         guard.sessions.get_mut(session_id).map(f)
@@ -1129,6 +1401,118 @@ fn extract_xy(args: &JsonObject) -> Result<(i32, i32), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_session(id: &str, expires_at: i64) -> ObservationSession {
+        let now = now_ms();
+        ObservationSession {
+            id: id.to_string(), created_at: now, last_refreshed_at: now, expires_at,
+            cursor: 0, dropped_events: 0, events: Vec::new(), hints: JsonObject::new(),
+            window_summary: Vec::new(), window_summary_complete: false, active_window_hash: None,
+            last_window_observed_at: None, last_frame_hash: None, last_frame_window_hash: None,
+            last_frame_route: None,
+            #[cfg(windows)]
+            last_frame_identity: None,
+            last_frame_composed_100ns: None, last_frame_observed_at: None,
+            screenshots_started: 0, capture_attempts: 0, capture_attempts_unknown: 0, native_uia: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn store_native_session(runtime: &Runtime, session: ObservationSession) {
+        let mut reservation = runtime.reserve_observation_cleanup().unwrap().unwrap();
+        runtime.store_session_with_reservation(session, Some(&mut reservation)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_native_cleanup_reservations_cannot_claim_the_same_slot() {
+        let runtime = std::sync::Arc::new(Runtime::new(RuntimeEnv::new()));
+        for index in 0..(MAX_PENDING_NATIVE_CLEANUPS - 1) {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"), 0,
+                crate::providers::uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let attempted = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2).map(|_| {
+            let runtime = runtime.clone();
+            let start = start.clone();
+            let attempted = attempted.clone();
+            let release = release.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                let reservation = runtime.reserve_observation_cleanup();
+                tx.send(reservation.as_ref().is_ok_and(Option::is_some)).unwrap();
+                attempted.wait();
+                release.wait();
+                drop(reservation);
+            })
+        }).collect();
+        drop(tx);
+        start.wait();
+        attempted.wait();
+        let results: Vec<_> = (0..2).map(|_| rx.recv().unwrap()).collect();
+        let (reserved, in_use) = {
+            let state = runtime.state.read().unwrap();
+            (state.reserved_native_cleanup, state.native_cleanup_leases_in_use())
+        };
+        release.wait();
+        for worker in workers { worker.join().unwrap(); }
+        assert_eq!(results.iter().filter(|reserved| **reserved).count(), 1);
+        assert_eq!(reserved, 1);
+        assert_eq!(in_use, MAX_PENDING_NATIVE_CLEANUPS);
+        assert_eq!(runtime.state.read().unwrap().reserved_native_cleanup, 0);
+
+        let dropped = runtime.reserve_observation_cleanup().unwrap().unwrap();
+        drop(dropped);
+        assert_eq!(runtime.state.read().unwrap().reserved_native_cleanup, 0);
+        let mut converted = runtime.reserve_observation_cleanup().unwrap().unwrap();
+        assert!(converted.retain(
+            "reserved-cleanup", 0,
+            crate::providers::uia_events::NativeSubscription::test_only_lease(),
+        ));
+        let state = runtime.state.read().unwrap();
+        assert_eq!(state.reserved_native_cleanup, 0);
+        assert_eq!(state.pending_native_cleanup.len(), MAX_PENDING_NATIVE_CLEANUPS);
+        assert_eq!(state.native_cleanup_leases_in_use(), MAX_PENDING_NATIVE_CLEANUPS);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pruning_multiple_expired_native_sessions_preserves_all_retry_handles() {
+        let runtime = Runtime::new(RuntimeEnv::new());
+        for index in 0..(MAX_PENDING_NATIVE_CLEANUPS - 2) {
+            assert!(runtime.retain_observation_cleanup(
+                &format!("pending-{index}"), 0,
+                crate::providers::uia_events::NativeSubscription::test_only_lease(),
+            ));
+        }
+        for id in ["expired-a", "expired-b"] {
+            let mut session = test_session(id, now_ms() + 60_000);
+            session.native_uia = Some(
+                crate::providers::uia_events::NativeSubscription::test_only_lease(),
+            );
+            store_native_session(&runtime, session);
+        }
+        {
+            let mut state = runtime.state.write().unwrap();
+            state.sessions.get_mut("expired-a").unwrap().expires_at = 0;
+            state.sessions.get_mut("expired-b").unwrap().expires_at = 0;
+        }
+        runtime.store_session(test_session("fresh", now_ms() + 60_000)).unwrap();
+        let state = runtime.state.read().unwrap();
+        assert!(!state.sessions.contains_key("expired-a"));
+        assert!(!state.sessions.contains_key("expired-b"));
+        assert!(state.pending_native_cleanup.contains_key("expired-a"));
+        assert!(state.pending_native_cleanup.contains_key("expired-b"));
+        assert_eq!(state.pending_native_cleanup.len(), MAX_PENDING_NATIVE_CLEANUPS);
+        assert_eq!(state.native_cleanup_leases_in_use(), MAX_PENDING_NATIVE_CLEANUPS);
+    }
 
     #[test]
     fn tool_arguments_borrow_clean_payloads_and_only_strip_top_level_controls() {

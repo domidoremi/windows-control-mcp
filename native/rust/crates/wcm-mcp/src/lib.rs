@@ -869,6 +869,46 @@ mod tests {
     }
 
     #[test]
+    fn observation_start_schema_preserves_request_key_length_bounds() {
+        let tool = wcm_core::tool_by_name("observe.start").unwrap();
+        let property = &tool.input_schema["properties"]["requestKey"];
+        assert_eq!(property["type"], json!("string"));
+        assert_eq!(property["minLength"], json!(1));
+        assert_eq!(property["maxLength"], json!(128));
+        assert_eq!(property["pattern"], json!(r"\S"));
+
+        assert!(schema_validation::validate_mcp_tool_arguments(
+            &tool,
+            &json!({"includeWindowSummary": false}),
+        )
+        .is_none());
+        for request_key in [
+            "x".to_string(),
+            "x".repeat(128),
+            "键".repeat(128),
+        ] {
+            let args = json!({"requestKey": request_key});
+            assert!(
+                schema_validation::validate_mcp_tool_arguments(&tool, &args).is_none(),
+                "{args}"
+            );
+        }
+        for (request_key, reason) in [
+            (Value::Null, "type"),
+            (json!(true), "type"),
+            (json!(""), "minLength"),
+            (json!(" "), "pattern"),
+            (json!("x".repeat(129)), "maxLength"),
+            (json!("键".repeat(129)), "maxLength"),
+        ] {
+            let args = json!({"requestKey": request_key});
+            let issue = schema_validation::validate_mcp_tool_arguments(&tool, &args).unwrap();
+            assert_eq!(issue.path, "$.requestKey");
+            assert_eq!(issue.reason, reason);
+        }
+    }
+
+    #[test]
     fn stdio_observation_start_ttl_rejection_retains_non_creation_evidence() {
         let runtime = Runtime::new(RuntimeEnv::new());
         let server = Server::new(&runtime);

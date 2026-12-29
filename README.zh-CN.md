@@ -81,7 +81,7 @@ action.interact 指定 executionMode=background 和 verifyVisualChange=true 时�
 
 ## 运行时控制
 
-- observe.start 回执丢失时，不要自动重试。每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
+- 未提供 requestKey 时，observe.start 回执丢失后不要自动重试：每次成功调用都会新建会话，达到容量上限时可能淘汰其他会话。提供 requestKey 后，只能使用相同 key 和等价参数重试；key 在当前运行时内有效，并在会话或已跟踪的原生清理租约仍存在时保持绑定。若清理未确认且没有可用重试租约，key 将保持绑定至原 TTL 到期；运行时重启后不保留。tools/list 将 observe.start、observe.snapshot、observe.events 和 observe.stop 标记为 destructiveHint=true，涵盖会话及其有界缓冲区的变更，包括取走原生信号。
 - observe.events 的 missedEvents 表示从请求游标（默认 0）起已被淘汰的事件数，droppedEvents 表示会话缓冲区累计淘汰数。missedEvents 大于 0 时，先刷新快照再依赖增量变化，使用 nextCursor 续读。
 - 原生事件读取失败时，使用原游标和 cachedOnly=true、refresh=false 重试 observe.events。该模式只读已缓存事件，不取走待处理的原生信号。使用 standard 证据级别读取原始事件，读完该页后再推进游标。
 - WINDOWS_CONTROL_MCP_PROFILE 默认 manual；capabilities.list 传入 includeHidden=true 可查看其他开关。

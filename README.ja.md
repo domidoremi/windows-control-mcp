@@ -81,7 +81,7 @@ action.interact で executionMode=background と verifyVisualChange=true を指�
 
 ## 実行時制御
 
-- observe.start の応答が届かない場合は自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
+- requestKey なしで observe.start の応答が届かない場合は、自動で再試行しないでください。成功するたびに別のセッションが作成され、上限に達すると既存のセッションが削除されることがあります。requestKey を指定した場合は、同じキーと同等のパラメーターでのみ再試行してください。キーは現在のランタイム内で有効で、セッションまたは追跡中のネイティブクリーンアップが残る間は固定されます。クリーンアップが未確認で再試行リースを保持できない場合、元の TTL が切れるまでキーを固定します。再起動後には引き継がれません。tools/list で observe.start、observe.snapshot、observe.events、observe.stop に付く destructiveHint=true は、ネイティブシグナルの取り出しを含む、セッションとその有限バッファの変更を示します。
 - observe.events の missedEvents は指定カーソル（既定値 0）以降に失われたイベント数、droppedEvents はセッションのバッファから削除された累計数です。missedEvents が正の場合は差分に依存する前にスナップショットを更新し、nextCursor で読み取りを再開します。
 - ネイティブイベントの取得に失敗した場合は、元のカーソルで cachedOnly=true、refresh=false を指定して observe.events を再実行します。保留中の信号を取り出さずに保存済みのイベントを読み取れます。生のイベントには standard を使用し、ページを読んでからカーソルを進めます。
 - WINDOWS_CONTROL_MCP_PROFILE の既定値は manual です。capabilities.list に includeHidden=true を指定すると追加の有効化条件を確認できます。

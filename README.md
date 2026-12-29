@@ -81,7 +81,7 @@ The active window or a screen region is never substituted for a requested target
 
 ## Runtime controls
 
-- Do not automatically retry observe.start after a lost reply. Each successful call creates a separate session and can evict another at capacity. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
+- Without requestKey, do not automatically retry observe.start after a lost reply: each successful call creates a separate session and can evict another at capacity. When requestKey is supplied, retry only with the same key and equivalent parameters; the key is scoped to this runtime and remains bound while its session or tracked native cleanup exists. If cleanup is unconfirmed and no retry lease is available, it remains bound until the original TTL expires. It does not survive restart. In tools/list, destructiveHint=true for observe.start, observe.snapshot, observe.events and observe.stop covers changes to sessions and their bounded buffers, including draining native signals.
 - observe.events reports missedEvents relative to the requested cursor (default 0), while droppedEvents counts all events evicted from the session buffer. If missedEvents is positive, refresh the snapshot before relying on incremental changes. Resume with nextCursor.
 - If a native drain fails, retry observe.events with the original cursor, cachedOnly=true and refresh=false. This reads retained events without draining pending signals. Use standard evidence for raw events and advance only after reading the page.
 - WINDOWS_CONTROL_MCP_PROFILE defaults to manual; capabilities.list with includeHidden=true shows additional gates.

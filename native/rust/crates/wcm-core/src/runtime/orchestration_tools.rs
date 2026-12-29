@@ -1296,6 +1296,8 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
         "automation.step"
             | "observe.start"
             | "observe.stop"
+            | "observe.snapshot"
+            | "observe.events"
             | "clipboard.set"
             | "window.focus"
             | "window.restore"
@@ -1322,38 +1324,47 @@ fn workflow_step_may_have_side_effect(tool_name: &str, result: &JsonObject) -> b
 
 fn workflow_receipt_may_have_side_effect(value: &Value) -> bool {
     match value {
-        Value::Object(fields) => fields.iter().any(|(field, value)| {
-            let indicates_effect = match field.as_str() {
-                "dispatched"
-                | "systemInputDispatched"
-                | "requestCreated"
-                | "clipboardEmptied"
-                | "wroteText"
-                | "pointerMoved"
-                | "pointerClicked"
-                | "keyboardInput"
-                | "foregroundChanged"
-                | "restoreApplied"
-                | "desktopChanged"
-                | "moved"
-                | "processSpawnAttempted"
-                | "requestSubmitted"
-                | "requestExecutionStarted"
-                | "pipelineExecuted"
-                | "minimizedWakeAttempted"
-                | "wokeFromMinimized"
-                | "windowStateChanged"
-                | "domFocusCallAttempted" => value == &Value::Bool(true),
-                "dispatchPrimitiveAttempts"
-                | "cleanupPrimitiveAttempts"
-                | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
-                "requestId" | "sessionId" => {
-                    value.as_str().is_some_and(|id| !id.trim().is_empty())
-                }
-                _ => false,
-            };
-            indicates_effect || workflow_receipt_may_have_side_effect(value)
-        }),
+        Value::Object(fields) => {
+            // exec.run records that it attempted to spawn before calling
+            // the OS. A spawn error reports dispatched=false, which is a
+            // confirmed no-dispatch result and remains safe to retry. Do not
+            // let the bookkeeping flag alone turn that failed pre-dispatch
+            // attempt into a consumed workflow.
+            let dispatch_was_rejected = fields.get("dispatched") == Some(&Value::Bool(false));
+            fields.iter().any(|(field, value)| {
+                let indicates_effect = match field.as_str() {
+                    "dispatched"
+                    | "systemInputDispatched"
+                    | "requestCreated"
+                    | "clipboardEmptied"
+                    | "wroteText"
+                    | "pointerMoved"
+                    | "pointerClicked"
+                    | "keyboardInput"
+                    | "foregroundChanged"
+                    | "restoreApplied"
+                    | "desktopChanged"
+                    | "moved"
+                    | "requestSubmitted"
+                    | "requestExecutionStarted"
+                    | "pipelineExecuted"
+                    | "minimizedWakeAttempted"
+                    | "wokeFromMinimized"
+                    | "windowStateChanged"
+                    | "domFocusCallAttempted"
+                    | "nativeEventBufferDrained" => value == &Value::Bool(true),
+                    "dispatchPrimitiveAttempts"
+                    | "cleanupPrimitiveAttempts"
+                    | "inputEventsInserted" => value.as_u64().is_some_and(|count| count > 0),
+                    "processSpawnAttempted" => value == &Value::Bool(true) && !dispatch_was_rejected,
+                    "requestId" | "sessionId" => {
+                        value.as_str().is_some_and(|id| !id.trim().is_empty())
+                    }
+                    _ => false,
+                };
+                indicates_effect || workflow_receipt_may_have_side_effect(value)
+            })
+        }
         Value::Array(values) => values.iter().any(workflow_receipt_may_have_side_effect),
         _ => false,
     }
@@ -1417,6 +1428,27 @@ mod tests {
 
     use super::*;
 
+    struct TestWorkflowRuntimeDirectory(std::path::PathBuf);
+
+    impl TestWorkflowRuntimeDirectory {
+        fn new(name: &str) -> Self {
+            let path = std::env::current_dir()
+                .expect("test cwd")
+                .join(format!(".tmp-wcm-rust-test-{name}-{}", crate::trace_id()));
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestWorkflowRuntimeDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn point_plan() -> Value {
         json!({
             "resolve": {"kind":"point", "bounds":{"left":5,"top":5,"width":10,"height":10}},
@@ -1426,10 +1458,13 @@ mod tests {
 
     #[test]
     fn idempotency_blocks_concurrent_workflow_before_target_creation_or_audit() {
-        let dir = std::env::temp_dir().join(format!("wcm-plan-{}", crate::trace_id()));
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-idempotency");
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
-        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.path().display().to_string(),
+        );
         let runtime = Runtime::new(env);
         let tool = crate::tool_by_name("workflow.run").unwrap();
         let args = json!({
@@ -1439,7 +1474,7 @@ mod tests {
         let plan = build_workflow_plan_checked(args.as_object().unwrap()).unwrap();
         let mut patched = args.clone();
         patched["recoveryPatches"] = json!([{"stepIndex":0,"arguments":{"timeoutMs":100}}]);
-        let audit = dir.join("audit.jsonl");
+        let audit = dir.path().join("audit.jsonl");
         let start = crate::now_ms();
         let original = runtime.run_idempotent_plan(&tool, start, "shared", &plan.current_plan_id, false, || {
             // Hold the first reservation, without holding a Runtime lock or relying on sleeps.
@@ -1476,7 +1511,10 @@ mod tests {
         assert_eq!(runtime.state.read().unwrap().targets.len(), 2);
         assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
         std::fs::remove_file(audit).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "runtime directory should be empty after removing audit"
+        );
     }
 
     #[test]
@@ -1719,12 +1757,13 @@ mod tests {
 
     #[test]
     fn partial_workflow_failure_blocks_replay_after_publishing_admin_request() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join(format!(".wcm-workflow-partial-{}", crate::trace_id()));
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-partial");
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
-        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.path().display().to_string(),
+        );
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
         let runtime = Runtime::new(env);
         let args = json!({
@@ -1736,7 +1775,9 @@ mod tests {
         });
 
         let first = runtime.run_tool("workflow.run", &args);
-        let count_after_first = std::fs::read_dir(dir.join("admin-requests")).unwrap().count();
+        let count_after_first = std::fs::read_dir(dir.path().join("admin-requests"))
+            .unwrap()
+            .count();
         let first_request_id = first["evidence"]["adminRequestIds"]["0"].clone();
         let retry = runtime.run_tool("workflow.run", &args);
         let mut changed_plan = args.clone();
@@ -1744,8 +1785,9 @@ mod tests {
             {"stepIndex": 1, "arguments": {"action": "recovered"}}
         ]);
         let changed_plan_retry = runtime.run_tool("workflow.run", &changed_plan);
-        let count_after_retries = std::fs::read_dir(dir.join("admin-requests")).unwrap().count();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let count_after_retries = std::fs::read_dir(dir.path().join("admin-requests"))
+            .unwrap()
+            .count();
 
         assert_eq!(count_after_first, 1, "workflow result: {first:?}");
         assert_eq!(count_after_retries, 1, "retry must not publish another request");
@@ -1826,6 +1868,22 @@ mod tests {
             "observe.start",
             json!({"ok": true, "data": {"sessionId": "session-1"}})
         ));
+        for tool in ["observe.snapshot", "observe.events"] {
+            assert!(
+                has_effect(
+                    tool,
+                    json!({"ok": false, "evidence": {"nativeEventBufferDrained": true}})
+                ),
+                "{tool} must preserve a drained native UIA buffer on a later failure"
+            );
+            assert!(
+                !has_effect(
+                    tool,
+                    json!({"ok": false, "evidence": {"nativeEventBufferDrained": false}})
+                ),
+                "{tool} must not infer a drain when its receipt explicitly denies one"
+            );
+        }
         assert!(has_effect(
             "window.isolation",
             json!({"ok": true, "data": {"action": "move_to_desktop"}})
@@ -1843,6 +1901,14 @@ mod tests {
             json!({"ok": false, "evidence": {"dispatched": false, "dispatchPrimitiveAttempts": 0}})
         ));
         assert!(!has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true, "dispatched": false}})
+        ));
+        assert!(has_effect(
+            "exec.run",
+            json!({"ok": false, "evidence": {"processSpawnAttempted": true}})
+        ));
+        assert!(!has_effect(
             "maa.run",
             json!({"ok": true, "evidence": {"simulated": true, "pipelineExecuted": false, "dispatched": false, "verified": false}})
         ));
@@ -1854,13 +1920,14 @@ mod tests {
 
     #[test]
     fn simulated_maa_success_does_not_consume_workflow_idempotency_key() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join(format!(".wcm-workflow-maa-mock-{}", crate::trace_id()));
+        let dir = TestWorkflowRuntimeDirectory::new("workflow-maa-mock");
         let mut env = crate::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".into(), "dev-auto".into());
         env.insert("WINDOWS_CONTROL_MCP_MAA_MODE".into(), "mock".into());
-        env.insert("WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(), dir.display().to_string());
+        env.insert(
+            "WINDOWS_CONTROL_MCP_RUNTIME_DIR".into(),
+            dir.path().display().to_string(),
+        );
         env.insert("WINDOWS_CONTROL_MCP_ENABLE_ADMIN_REQUEST".into(), "1".into());
         let runtime = Runtime::new(env);
         let args = json!({
@@ -1876,7 +1943,6 @@ mod tests {
 
         let first = runtime.run_tool("workflow.run", &args);
         let retry = runtime.run_tool("workflow.run", &args);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         for result in [first, retry] {
             assert_eq!(result["ok"], false);
@@ -2730,12 +2796,12 @@ mod tests {
 
     #[test]
     fn maa_admin_workflow_and_automation_verify_validate_before_side_effects_and_preserve_stage_scoping() {
-        let temp_dir = std::env::temp_dir().join(format!("wcm-orch-v87-{}", crate::result::trace_id()));
+        let temp_dir = TestWorkflowRuntimeDirectory::new("workflow-validation");
         let mut env = crate::types::RuntimeEnv::new();
         env.insert("WINDOWS_CONTROL_MCP_PROFILE".to_string(), "system-auto".to_string());
         env.insert(
             "WINDOWS_CONTROL_MCP_RUNTIME_DIR".to_string(),
-            temp_dir.display().to_string(),
+            temp_dir.path().display().to_string(),
         );
         let runtime = Runtime::new(env);
 
@@ -2798,7 +2864,7 @@ mod tests {
             assert_eq!(res["evidence"]["dispatched"], json!(false));
             assert_eq!(res["evidence"]["verified"], json!(false));
         }
-        assert!(!temp_dir.join("admin-requests").exists());
+        assert!(!temp_dir.path().join("admin-requests").exists());
 
         for (args, expected_path) in [
             (
@@ -2908,6 +2974,5 @@ mod tests {
         assert_eq!(summary["previewResult"]["ok"], json!(true));
         assert_eq!(summary["screenshotResult"]["data"]["pngBase64Length"], json!(200));
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

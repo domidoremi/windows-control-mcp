@@ -686,17 +686,69 @@ mod imp {
         }
     }
 
+    // Keep failed handler removals leased until acknowledged; retry without a busy loop.
+    const CLEANUP_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
+    const CLEANUP_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+
+    struct CleanupRetrySchedule {
+        attempted: bool,
+        retry_at: Option<Instant>,
+        next_delay: Duration,
+    }
+
+    impl Default for CleanupRetrySchedule {
+        fn default() -> Self {
+            Self {
+                attempted: false,
+                retry_at: None,
+                next_delay: CLEANUP_RETRY_INITIAL_DELAY,
+            }
+        }
+    }
+
+    impl CleanupRetrySchedule {
+        fn begin_attempt(&mut self) {
+            self.attempted = true;
+            self.retry_at = None;
+        }
+
+        fn schedule_retry(&mut self, now: Instant) {
+            self.retry_at = Some(now + self.next_delay);
+            self.next_delay = self
+                .next_delay
+                .checked_mul(2)
+                .unwrap_or(CLEANUP_RETRY_MAX_DELAY)
+                .min(CLEANUP_RETRY_MAX_DELAY);
+        }
+
+        fn acknowledge(&mut self) {
+            self.retry_at = None;
+        }
+
+        fn is_due(&self, now: Instant) -> bool {
+            !self.attempted || self.retry_at.is_some_and(|retry_at| now >= retry_at)
+        }
+
+        fn next_deadline(&self, expires_at: Instant) -> Option<Instant> {
+            if self.attempted {
+                self.retry_at
+            } else {
+                Some(expires_at)
+            }
+        }
+    }
+
     struct Registration {
         element: IUIAutomationElement,
         structure: Option<IUIAutomationStructureChangedEventHandler>,
         property: Option<IUIAutomationPropertyChangedEventHandler>,
         buffer: Arc<EventBuffer>,
-        cleanup_attempted: bool,
+        cleanup_retry: CleanupRetrySchedule,
     }
 
     impl Registration {
         fn cleanup(&mut self, automation: &IUIAutomation) -> Result<JsonObject, ProviderError> {
-            self.cleanup_attempted = true;
+            self.cleanup_retry.begin_attempt();
             self.buffer.cancel(CancellationReason::HandlerCleanup);
             self.buffer.phase.store(CLOSING, Ordering::Release);
             let mut failures = Vec::new();
@@ -733,6 +785,11 @@ mod imp {
             self.buffer
                 .pending_handlers
                 .store(pending, Ordering::Relaxed);
+            if pending == 0 {
+                self.cleanup_retry.acknowledge();
+            } else {
+                self.cleanup_retry.schedule_retry(Instant::now());
+            }
             for failure in &failures {
                 self.buffer.diagnostic(failure);
             }
@@ -937,7 +994,7 @@ mod imp {
             structure: None,
             property: None,
             buffer: Arc::clone(buffer),
-            cleanup_attempted: false,
+            cleanup_retry: CleanupRetrySchedule::default(),
         })
     }
 
@@ -1000,7 +1057,8 @@ mod imp {
         let mut registrations: HashMap<String, Registration> = HashMap::new();
         loop {
             registrations.retain(|_, registration| {
-                if !registration.cleanup_attempted && registration.buffer.is_cancelled() {
+                let cancelled = registration.buffer.is_cancelled();
+                if cancelled && registration.cleanup_retry.is_due(Instant::now()) {
                     if let Ok(mut in_flight) = metrics.in_flight.lock() {
                         *in_flight = Some((
                             "expired_or_cancelled_cleanup",
@@ -1018,8 +1076,7 @@ mod imp {
             metrics.update(&registrations);
             let deadline = registrations
                 .values()
-                .filter(|r| !r.cleanup_attempted)
-                .map(|r| r.buffer.expires_at)
+                .filter_map(|r| r.cleanup_retry.next_deadline(r.buffer.expires_at))
                 .min();
             let received = match deadline {
                 Some(deadline) => {
@@ -1097,7 +1154,7 @@ mod imp {
                         let Some(registration) = registrations.get_mut(&buffer.id) else {
                             continue;
                         };
-                        if registration.cleanup_attempted && reply.is_none() {
+                        if registration.cleanup_retry.attempted && reply.is_none() {
                             Err(ProviderError::unavailable(
                                 "UIA handler removal remains unacknowledged.",
                             ))
@@ -1400,6 +1457,37 @@ mod imp {
                 "controlled-window".to_string(),
                 Instant::now() + Duration::from_secs(30),
             ))
+        }
+
+        #[test]
+        fn cleanup_retry_schedule_uses_bounded_backoff_without_early_wakeups() {
+            let started_at = Instant::now();
+            let expires_at = started_at + Duration::from_secs(90);
+            let mut schedule = CleanupRetrySchedule::default();
+            assert_eq!(schedule.next_deadline(expires_at), Some(expires_at));
+            assert!(schedule.is_due(started_at));
+
+            let mut attempted_at = started_at;
+            let mut expected_delay = CLEANUP_RETRY_INITIAL_DELAY;
+            for _ in 0..10 {
+                schedule.begin_attempt();
+                schedule.schedule_retry(attempted_at);
+                let retry_at = attempted_at + expected_delay;
+                assert_eq!(schedule.next_deadline(expires_at), Some(retry_at));
+                assert!(!schedule.is_due(retry_at - Duration::from_nanos(1)));
+                assert!(schedule.is_due(retry_at));
+                attempted_at = retry_at;
+                expected_delay = expected_delay
+                    .checked_mul(2)
+                    .unwrap_or(CLEANUP_RETRY_MAX_DELAY)
+                    .min(CLEANUP_RETRY_MAX_DELAY);
+            }
+
+            assert_eq!(expected_delay, CLEANUP_RETRY_MAX_DELAY);
+            schedule.begin_attempt();
+            schedule.acknowledge();
+            assert_eq!(schedule.next_deadline(expires_at), None);
+            assert!(!schedule.is_due(attempted_at + CLEANUP_RETRY_MAX_DELAY));
         }
 
         #[test]
